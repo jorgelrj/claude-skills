@@ -576,7 +576,19 @@ class Claim(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("TASK: AV-1", r.stdout)
         self.assertEqual(sorted(p.name for p in f.iterdir()) , [".claim"])  # the old start's files went with it
-        self.assertEqual([p.name for p in self.d.parent.iterdir()], ["AV-1"])  # nothing left aside
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])  # nothing left aside
+
+    def test_two_starts_on_one_orphan_take_it_once(self):
+        self.left_claim(self.dead_pid())
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import tempo_state as t; real = t.orphaned\n"
+                "def slow(f):\n    r = real(f); time.sleep(float(sys.argv[3])); return r\n"
+                "t.orphaned = slow; print(t.claim(sys.argv[2], 'AV-1', owner=int(sys.argv[4]))[1])")
+        runs = [subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent), pause, owner],
+                                 stdout=subprocess.PIPE, text=True, env=self.env)
+                for pause, owner in (("0.5", str(os.getpid())), ("1.0", str(os.getpid())))]  # live owners, as real ones are
+        took = sorted(r.communicate()[0].strip() for r in runs)
+        self.assertEqual(took, ["False", "True"])
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])
 
     def test_a_live_unknown_or_started_claim_still_says_exists(self):
         for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):

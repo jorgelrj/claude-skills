@@ -404,21 +404,24 @@ def claim(root, key=None, owner=0):
     root.mkdir(parents=True, exist_ok=True)
     note = json.dumps({"claimed": now(), "pid": os.getpid(), "owner": owner}) + "\n"
     if key:
-        try:
-            (root / key).mkdir()
-        except FileExistsError:
-            # An earlier start stopped before `init` and its session is gone (#131): move the folder aside and claim
-            # again. The rename is atomic, so of two starts that both see the orphan only one takes it.
-            aside = root / f".{key}.orphan-{os.getpid()}"
+        # One lock over check, takeover, mkdir and the .claim write: two starts that both see an orphan would
+        # otherwise each move the other's fresh folder aside and both print TASK (#131).
+        with open(root / ".claim.lock", "a+", encoding="utf-8") as held:
+            tempo_os.lock(held)
             try:
-                if not orphaned(root / key):
-                    return key, False
-                (root / key).rename(aside)
                 (root / key).mkdir()
-            except OSError:
-                return key, False
-            shutil.rmtree(aside, ignore_errors=True)
-        (root / key / ".claim").write_text(note, encoding="utf-8")
+            except FileExistsError:
+                # An earlier start stopped before `init` and its session is gone: move its folder aside, claim again.
+                aside = root / f".{key}.orphan-{os.getpid()}"
+                try:
+                    if not orphaned(root / key):
+                        return key, False
+                    (root / key).rename(aside)
+                    (root / key).mkdir()
+                except OSError:
+                    return key, False
+                shutil.rmtree(aside, ignore_errors=True)
+            (root / key / ".claim").write_text(note, encoding="utf-8")
         return key, True
     used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]
     n = max(used, default=0)
