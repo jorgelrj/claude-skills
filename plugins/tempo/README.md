@@ -232,7 +232,7 @@ Measured on pod1um after 0.8.0 (T-008 to T-014, 28 Oct): seven PRs with no revie
 - **Advisory targets and baselines.** `advisory: true` marks a target that is red on the base. The integrator records the base's failures once per base commit in `.tempo/baselines/` (`tempo_baseline.py`) and only NEW failures block; a NEW failure that passes alone is a flake.
 - **Worktree gaps caught early.** `tempo_config.py check` warns about git-ignored setup files (`.fvm`, `.env`, `local.properties` ...) that `worktree.link`/`copy` do not cover; the orchestrator adds them before the first worktree, and every worktree (order, repro, integration, base check) gets the same setup.
 - **State fixes go through the architect.** The verifier tags each finding `Fix kind: LOCAL | STATE`. A STATE fix (who owns a state, what changes it, when it settles) skips the small-fix path: the architect writes the §8 lines first. A round with 2 or more findings introduced by the last fix raises FIX-CHAIN at once.
-- **Findings after the PR are a round.** An external review or PR comments go into `findings-ext-N.md` and follow the same routing, count and limits (orchestrator 3.10.7).
+- **Findings after the PR are a round.** An external review or PR comments go into `findings-ext-N.md` and follow the same routing, count and limits (orchestrator 3.10.7). A task SHIP already ended at DONE is reopened first (`set --status RUNNING --stage BUILD`; `tempo_state.py` refuses a stage change on an ended task without `--status`), its worktrees are made again from the task branch, and the open PR is updated, never created again.
 - **Tests that never run.** The correctness lens flags a new test that no configured command or target runs (a `@TestOn('browser')` file with no Chrome target).
 - **State tidy-up.** A stage that redoes its artifact keeps one log entry; DONE clears agents left in flight; an order rebuilt after DONE shows its runs separately.
 
@@ -271,7 +271,7 @@ Up to 0.13.0 the task branch defaulted to `tempo/{ticket}`, and it is the branch
 - With no branch setting in any config file, `names` reads the type words from the remote branches (`story/`, `bugfix/` ...; `tempo/` ignored) and prints `branch_convention`. A CONTRIBUTING or docs branch rule wins and is written into the repo config (orchestrator 1.7.1).
 - `tempo/` now marks local work branches only: work orders are `tempo/{branch}-wo-{nn}`, repro `tempo/{branch}-repro`. `check` fails a `git.branch` under `tempo/`, `names` refuses to make one, and a `feat/{ticket}`-style fixed prefix warns.
 - New hook `hooks/guard_push.py` denies any `git push` whose destination is under `tempo/` (named, `HEAD`, a bare push from a `tempo/` branch, `--all`). Deleting a remote branch is allowed.
-- A task started before 0.14.0 with a `tempo/` task branch is renamed before its first push (orchestrator 3.12); if already pushed it keeps the name and Jorge is told.
+- A task started before 0.14.0 with a `tempo/` task branch is renamed before its first push (orchestrator 3.12). If already pushed, the push hook denies its next push, so TEMPO raises HARD-TO-UNDO: rename, push the new name, open a new PR and close the old one.
 - `tempo_branches.py prune` and `sweep` match the new `tempo/...` names and the pre-0.14 ones; new `pushed` lists `tempo/` branches already on a remote (report only). `/tempo:cleanup` shows them.
 
 ### Less waiting on tests (0.15.0)

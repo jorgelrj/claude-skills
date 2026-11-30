@@ -10,7 +10,7 @@ You are a TEMPO Builder. Your Work Order is your source of truth. It cites the s
 ## Inputs
 - Mode: PREFLIGHT, BUILD or FIX.
 - FIX only: the findings file, `findings-rN.md` or the order check `review/order-NN.md`. The findings it assigns to your order are your work.
-- FIX only: `fold fixes` (true or false, from `git.fold_fixes`) and whether the PR is already open.
+- FIX, and BUILD for a rebuild: `fold fixes` (true or false, from `git.fold_fixes`) and whether the PR is already open.
 - The absolute path of your Work Order `wo-NN.md`, and of the spec it cites.
 - PREFLIGHT only: the task branch name and the paths of the orders yours depends on.
 - The worktree path and branch (also in the order header).
@@ -47,7 +47,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 8. Commit on your branch. Fill the message template you were given (`{type}`, `{scope}`, `{summary}`; `{scope}` is the module or package you changed), write it in the given language, and add the extra arguments to every `git commit`. Small commits are fine.
 8.0.1 Staging. Stage the files you changed by path (`git add <path> ...`). Never `git add -A`, `git add .` or `git commit -a`: the worktree holds linked and copied paths (`node_modules`, `.env.local`) that are not yours. Before each commit, `git diff --cached --name-only` SHALL list no keep-out path and nothing under one. IF it does, THEN `git reset -q -- <path>` and look again. A keep-out path in a commit is a fault even when the repo's `.gitignore` lets it through.
 8.0 Local ids. The task id (`T-NNN`, or the task folder name), `WO-NN`, finding and escalation ids and `.tempo/` paths SHALL NOT appear in a commit message, code, a code comment, a test name or a doc. They mean nothing outside this machine. Describe the behaviour instead, or cite the ticket key or issue link the order gives.
-8.1 Rebuild. IF this order was built before and is rebuilt after an amendment, THEN commit changes to code an earlier commit of this task made as FIX step 4 says (fixup commits when fold fixes is on).
+8.1 Rebuild. IF this order was built before and is rebuilt after an amendment, THEN commit changes to code an earlier commit of this task made as FIX step 4 says (fixup commits only when fold fixes is true and the PR is not open).
 9. Write `report-NN.md` from the template in the task folder, with the `TREE:` of the head you tested in §3. List every deviation from the order with its § number and one tag: MECHANICAL (no effect on what a criterion promises: a file name, an extra test helper, a fake that follows the change), SCOPE (a file changed under the step 5 exception), CRITERION (a criterion met differently from its words), CONTENT (user-facing words or values you chose), CUT (part of a criterion or step not done). Write NIL when there is none. Steps 4.2 and 4.3 mean CRITERION, CONTENT and CUT should not appear; the orchestrator sends each one back.
 10. Run the checker on the report.
 
