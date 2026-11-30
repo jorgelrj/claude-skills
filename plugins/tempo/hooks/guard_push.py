@@ -13,8 +13,9 @@ NAME=value words, wrapper commands with their options (`env -i`, `env -S '...'`,
 `{ ... }` groups, `!`, `@` for HEAD and `sh -c '...'` (`bash -lc` too) are read through; the
 line is split on ;, &&, ||, | and & outside quotes. The branch is read from the repo the push
 runs in: earlier `cd`s, `env -C`/`sudo -D`, `-C`, `--git-dir`, and a `GIT_DIR=` set before the
-git word or earlier in the line (`export GIT_DIR=`, `unset GIT_DIR`). Anything it cannot read
-($VAR refspecs) passes. Any error in the hook lets the command through.
+git word or earlier in the line (`export GIT_DIR=`, `unset GIT_DIR`). A push under
+`find -execdir`/`-okdir` runs in directories it cannot know, so it is denied. Anything else it
+cannot read ($VAR refspecs) passes. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -47,6 +48,7 @@ WRAPPERS = {
 }
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+PUSH = re.compile(r"\bpush\b")
 
 
 def git(cwd, *args):
@@ -105,19 +107,22 @@ def shell_command(words):
 
 
 def find_exec(words):
-    """The command of `find ... -exec CMD ... ;|+`: the first -exec block naming push, else the first; None if
-    there is none. segments() already split on `\\;`, so a later block starts its own segment with -exec."""
+    """The command of `find ... -exec CMD ... ;|+` and whether it runs in each found directory (-execdir,
+    -okdir): the first block naming push, else the first; (None, False) if there is none. segments() already
+    split on `\\;`, so a later block starts its own segment with -exec."""
     blocks = []
     for k, w in enumerate(words):
         if w in FIND_EXEC:
             cmd = words[k + 1:]
-            blocks.append(cmd[:next((n for n, x in enumerate(cmd) if x in (";", "+") or x in FIND_EXEC), len(cmd))])
-    return next((b for b in blocks if "push" in b), blocks[0] if blocks else None)
+            cmd = cmd[:next((n for n, x in enumerate(cmd) if x in (";", "+") or x in FIND_EXEC), len(cmd))]
+            blocks.append((cmd, w.endswith("dir")))
+    return next((b for b in blocks if PUSH.search(" ".join(b[0]))), blocks[0] if blocks else (None, False))
 
 
 def strip_prefixes(words, here):
     """The words after leading NAME=value words, wrapper commands (WRAPPERS) and their options, `find ... -exec`,
-    `{` and `!`, with the NAME=value pairs it passed and the cwd an `env -C`/`sudo -D` moved to."""
+    `{` and `!`, with the NAME=value pairs it passed and the cwd an `env -C`/`sudo -D` moved to (None under
+    `find -execdir`, where it is each found directory)."""
     env = {}
     while words:
         w, name = words[0], os.path.basename(words[0])
@@ -128,9 +133,11 @@ def strip_prefixes(words, here):
         elif w in ("{", "!"):
             words = words[1:]
         elif name == "find" or w in FIND_EXEC:
-            words = find_exec(words)
+            words, per_dir = find_exec(words)
             if words is None:
                 return [], env, here
+            if per_dir:
+                here = None
         elif name in WRAPPERS:
             opts, words = WRAPPERS[name], words[1:]
             while words and words[0].startswith("-") and len(words[0]) > 1:
@@ -138,18 +145,20 @@ def strip_prefixes(words, here):
                 if w == "--":
                     words = words[1:]
                     break
-                opt, eq, val = w.partition("=")
-                if eq and opt.startswith("--"):
-                    words = words[1:]
-                elif opt in opts and len(words) > 1:
-                    val, words = words[1], words[2:]
-                elif not opt.startswith("--") and opt[:2] in opts:  # -Cdir, -n1
-                    opt, val, words = opt[:2], w[2:], words[1:]
-                else:
-                    val, words = None, words[1:]
+                opt, val, words = w, None, words[1:]
+                if w.startswith("--"):
+                    opt, eq, val = w.partition("=")
+                    if not eq:
+                        val = words.pop(0) if opt in opts and words else None
+                else:  # a group of short flags (-iC dir, -n1, -Eu bob): a value option takes the rest or the next word
+                    k = next((k for k in range(1, len(w)) if "-" + w[k] in opts), None)
+                    if k is not None:
+                        opt, val = "-" + w[k], w[k + 1:]
+                        if not val:
+                            val = words.pop(0) if words else None
                 if val is None:
                     continue
-                if (name, opt) in CHDIR and "$" not in val:
+                if (name, opt) in CHDIR and "$" not in val and here is not None:
                     here = os.path.realpath(os.path.join(here, os.path.expanduser(val)))
                 elif name == "env" and opt in ("-S", "--split-string"):
                     try:
@@ -174,6 +183,10 @@ def bad_pushes(command, cwd, depth=0, gd=None):
             here, gd = outer.pop() if outer else (here, gd)
             continue
         words, env, where = strip_prefixes(words, here)
+        if where is None:  # find -execdir/-okdir: each found directory, maybe another repo on a tempo/ branch
+            if words and PUSH.search(" ".join(words)):
+                out.append("a push under find -execdir/-okdir (it runs in each found directory, so its branch cannot be read)")
+            continue
         if not words:
             gd = env.get("GIT_DIR", gd)  # a bare assignment
             continue

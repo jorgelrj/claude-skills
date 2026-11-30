@@ -73,6 +73,11 @@ class BadPushes(unittest.TestCase):
             "find . -maxdepth 0 -execdir git push origin HEAD +",
             "find . -name x -print -exec timeout 9 git push origin HEAD \\;",
             "find . -maxdepth 0 -exec true \\; -exec git push origin HEAD \\;",
+            "env -iS 'git push origin HEAD'",
+            "env -vS'git push origin HEAD'",
+            "echo x | xargs -rn 1 git push origin HEAD",
+            "echo x | xargs -0rI{} git push origin HEAD",
+            "sudo -Eu bob git push origin HEAD",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -92,6 +97,7 @@ class BadPushes(unittest.TestCase):
             "echo x | xargs git push origin HEAD:feat/x",
             "find . -exec git push origin HEAD:feat/x \\;",
             "find . -name push -print",
+            "env -iS 'git push origin HEAD:feat/x'",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bad(command), [])
@@ -143,6 +149,15 @@ class BadPushes(unittest.TestCase):
             (f"cd {self.repo}; git push origin HEAD", True),
             (f"echo x | xargs git -C {self.repo} push origin HEAD", True),
             (f"find . -exec git --git-dir {gd} push origin HEAD \\;", True),
+            (f"env -iC {self.repo} git push origin HEAD", True),
+            (f"env -iC{self.repo} git push origin HEAD", True),
+            (f"sudo -ED {self.repo} git push origin HEAD", True),
+            (f"env -iC {self.repo} git push origin HEAD:feat/x", False),
+            # -execdir/-okdir run in each found directory, which may be another repo: a push there is denied
+            (f"find {self.repo} -name .git -execdir git push origin HEAD \\;", True),
+            ("find . -okdir sh -c 'git push origin HEAD' \\;", True),
+            ("find . -name x -execdir git push origin HEAD:feat/x +", True),
+            ("find . -execdir git status \\;", False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(guard.bad_pushes(command, str(wt))), denied)
