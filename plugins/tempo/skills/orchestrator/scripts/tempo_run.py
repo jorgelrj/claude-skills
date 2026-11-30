@@ -14,6 +14,10 @@ and app builds: too many at once run slower than a queue. The wait happens insid
 worker and is reported as WAITED. Scoped runs (one package, a few test files) do not
 take a slot, and never wait for load.
 
+--lock NAME holds a machine-wide lock of that name for the whole run, so runs that write one shared
+place (QA's Playwright install in <git.worktree_root>/.qa-tools) take turns instead of corrupting it.
+The wait is reported as WAITED, like a slot's.
+
 Load. Holding its slot, a heavy run also waits while the machine is busy: the 1-minute load
 average per CPU above limits.heavy_max_load (default 1.5; 0 turns it off), or free memory
 under limits.heavy_min_free_mb (default 0, off). It starts as soon as the machine has room,
@@ -34,7 +38,7 @@ named in the summary as LEFTOVERS. Build daemons that make the next build faster
 pattern, and an empty value keeps nothing. A long-lived process that should outlive the
 command (a dev server, an emulator for QA) is started with `tempo_procs.py start`.
 
-Usage: tempo_run.py [--task DIR] [--heavy] [--slots N] [--label L] [--log-dir DIR] [--tail N]
+Usage: tempo_run.py [--task DIR] [--heavy] [--slots N] [--lock NAME] [--label L] [--log-dir DIR] [--tail N]
                     [--timeout SECONDS] [--max SECONDS] -- COMMAND [ARG ...]
        tempo_run.py [--task DIR] wait ID [--max SECONDS]
        tempo_run.py [--task DIR] stop ID
@@ -332,13 +336,22 @@ def worker(run, opts, cmd):
     """Runs in its own session: takes the slot, runs the command, writes result.txt, then exit."""
     (run / "state").write_text("waiting for a slot" if opts["heavy"] else "running", encoding="utf-8")
     lock, waited, holder, load_wait, why, capped = None, 0.0, None, 0.0, None, False
+    named, t0 = None, time.monotonic()
+    if opts.get("lock"):
+        (run / "state").write_text(f"waiting for lock {opts['lock']}", encoding="utf-8")
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        named = open(LOCK_DIR / f"{opts['lock']}.lock", "a+", encoding="utf-8")
+        tempo_os.lock(named)  # released when the worker closes it, or dies
+    named_wait = time.monotonic() - t0
     if opts["heavy"]:
+        (run / "state").write_text("waiting for a slot", encoding="utf-8")
         lock, waited, holder = take_slot(max(1, opts["slots"]), opts["label"])
         try:  # holding the slot, so the runs queued behind it do not all start the moment load drops
             load_wait, why, capped = wait_for_room(opts.get("room") or {"max_load": 0},
                                                    lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"))
         except Exception:  # the load check never fails the run, nor keeps its slot taken
             pass
+    waited += named_wait
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
     log, code = Path(opts["log"]), 0
@@ -359,6 +372,8 @@ def worker(run, opts, cmd):
     finally:
         if lock:
             lock.seek(0); lock.truncate(); lock.close()
+        if named:
+            named.close()
     took = time.monotonic() - start
     if tempo_os.WINDOWS and code > 255 and not code & 0xFF:
         code = -(code >> 8)  # Git Bash exits with signal n << 8 when a signal kills it
@@ -515,6 +530,7 @@ def main(argv=None):
     p.add_argument("--heavy", action="store_true", help="take a machine-wide slot first")
     p.add_argument("--task", help="the task folder, .tempo/<task-id>")
     p.add_argument("--slots", type=int, help="heavy slots (default: env TEMPO_HEAVY_SLOTS, limits.heavy_slots, CPUs / 4)")
+    p.add_argument("--lock", help="hold this machine-wide lock for the whole run (runs that share one install folder)")
     p.add_argument("--label", help="a few words naming the run (default: the command)")
     p.add_argument("--log-dir", help="folder for the log (default: a new private temp folder)")
     p.add_argument("--tail", type=int, default=25)
@@ -546,7 +562,8 @@ def main(argv=None):
     log = log_dir.resolve() / f"{time.strftime('%H%M%S')}-{slug}.log"
     before = before_run(steps, os.getcwd())  # first, so TREE sees the tree the command runs on
     head, tidy = tree(os.getcwd())
-    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "slots": a.slots, "tail": a.tail,
+    lock = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.lock).strip("-.") if a.lock else None
+    opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "lock": lock, "slots": a.slots, "tail": a.tail,
             "timeout": a.timeout, "room": room_settings(limits), "cmd": cmd, "cwd": os.getcwd(), "started": time.time(),
             "task": os.path.abspath(task) if task else None, "head": head, "clean": tidy, "before": before}
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")

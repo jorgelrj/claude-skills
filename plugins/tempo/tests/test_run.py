@@ -157,6 +157,19 @@ class BeforeRun(Base):
         self.assertIn(" clean", r.stdout)  # TREE is taken after the sweep
 
 
+class Lock(Base):
+    def test_runs_with_the_same_lock_never_overlap(self):
+        out = self.tmp / "order.txt"
+        cmd = f"echo in >> {out}; sleep 1; echo out >> {out}"
+        runs = [subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_run.py"), "--lock", "qa-tools", "--max", "0", "--", cmd],
+                                 env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(3)]
+        res = [r.communicate(timeout=60) for r in runs]
+        self.assertEqual([r.returncode for r in runs], [0] * 3, res)
+        self.assertEqual(out.read_text().split(), ["in", "out"] * 3)
+        self.assertTrue((self.tmp / "locks" / "qa-tools.lock").exists())
+
+
 class Killed(Base):
     KEYS = {"at", "ev", "id", "exit", "seconds", "waited", "load_wait", "load1", "killed", "leftovers", "head", "clean"}
 
