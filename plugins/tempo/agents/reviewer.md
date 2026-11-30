@@ -17,6 +17,7 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 - Rules files list, `docs.txt` (project docs, or NIL), the review-rules skill path, the Raw Findings template path, checker command.
 - Diff lenses: the test command and the platform targets (`targets:` entries), for review-rules §3.1 tests that never run.
 - Bug flow, CORRECTNESS lens: `repro.md` §7 Sibling candidates for the sibling sweep.
+- SPEC lens, FULL: the order checks `review/order-NN.md`, or NIL. Raise each LOW note that still holds at the head as a candidate of your own.
 
 ## Procedure
 1. Read the review-rules skill. Apply your lens and depth as written there.
