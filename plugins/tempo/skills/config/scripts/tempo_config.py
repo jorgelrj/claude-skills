@@ -776,6 +776,99 @@ def keep_out(cfg):
     return [p.strip().strip("/") for p in (w.get("link") or []) + (w.get("copy") or []) if p.strip().strip("/")]
 
 
+# The shell function `setup` emits for each worktree.link entry. It links SRC at DST and then checks that DST resolves to
+# SRC: `ln -s` under Git Bash copies or leaves a broken or self-pointing link unless symlinks are allowed (Developer
+# Mode, MSYS=winsymlinks:nativestrict), and nothing noticed (#97). On Windows (uname MINGW*, MSYS*, CYGWIN*) it falls
+# back to a directory junction, then to a copy with a warning; anywhere, a result that does not resolve exits 1.
+# A link that already resolves to SRC stays; any other link at DST (broken, self-pointing, stale) is removed first.
+# A fallback copy is listed in the worktree's own git dir (tempo-copies, outside the tree, so nothing to stage); a rerun
+# deletes a listed copy and tries the link again, so the copy never goes stale and becomes a link once Windows allows
+# it. Any other real folder or file at DST is left alone with a warning: `ln -sfn` onto a folder puts the link inside.
+# `cmd //c mklink //J`: MSYS turns a lone `/J` into a path (C:/Program Files/Git/J); `//J` reaches cmd as `/J`, the
+# same escape as `//c`. mklink's output is kept for the copy WARN, so the reason a junction failed is visible.
+LINK_FN = r"""tempo_link() {
+  s=$1 d=$2 win= m= jerr=
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+  if [ ! -e "$s" ]; then echo "WARN: worktree.link: $s does not exist, so $d is not linked" >&2; return 0; fi
+  [ "$d" -ef "$s" ] && return 0
+  m=$(git -C "$(dirname "$d")" rev-parse --absolute-git-dir 2>/dev/null) && m="$m/tempo-copies"
+  if [ -L "$d" ]; then
+    rm -f "$d" 2>/dev/null
+    if [ -L "$d" ] && [ -n "$win" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; fi
+    if [ -L "$d" ]; then echo "ERROR: worktree.link: cannot remove the old link $d" >&2; return 1; fi
+  fi
+  if [ -e "$d" ] && [ -n "$m" ] && grep -qxF -- "$d" "$m" 2>/dev/null; then
+    rm -rf "$d"
+    grep -vxF -- "$d" "$m" > "$m.tmp"; mv -f "$m.tmp" "$m"
+  fi
+  if [ -e "$d" ]; then
+    echo "WARN: worktree.link: $d exists and is not a link or a copy setup made; left as it is" >&2; return 0
+  fi
+  if [ -n "$win" ]; then MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -sn "$s" "$d" 2>/dev/null
+  else ln -sn "$s" "$d"; fi
+  [ "$d" -ef "$s" ] && return 0
+  if [ -z "$win" ]; then echo "ERROR: worktree.link: $d does not resolve to $s after ln -s" >&2; return 1; fi
+  if [ -L "$d" ]; then rm -f "$d"; fi
+  if [ -d "$s" ] && [ ! -e "$d" ]; then
+    jerr=$(cmd //c mklink //J "$(cygpath -w "$d")" "$(cygpath -w "$s")" 2>&1 | tr -d '\r')
+    if [ "$d" -ef "$s" ]; then echo "NOTE: worktree.link: $d is a directory junction to $s (no symlink permission)" >&2; return 0; fi
+    if [ -L "$d" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; rm -f "$d" 2>/dev/null; fi
+  fi
+  if [ ! -e "$d" ] && [ ! -L "$d" ] && cp -R "$s" "$d" && [ -e "$d" ]; then
+    if [ -n "$m" ]; then printf '%s\n' "$d" >> "$m"; fi
+    echo "WARN: worktree.link: copied $s to $d, not linked (no symlink or junction${jerr:+: mklink said $jerr}); setup refreshes the copy on a rerun; turn on Windows Developer Mode for symlinks" >&2
+    return 0
+  fi
+  echo "ERROR: worktree.link: $d does not resolve to $s (symlink, junction and copy all failed${jerr:+; mklink said $jerr})" >&2; return 1
+}"""
+# On one line, so each link step stands alone: an agent may run the printed lines one at a time.
+LINK_FN = "".join(l.strip() + (" " if l.rstrip().endswith(("{", "then", "else")) else "; ")
+                  for l in LINK_FN.splitlines()).rstrip("; ")
+
+
+def _sh(path):
+    """A path quoted for the bash lines setup and teardown print. Forward slashes: on native Windows the paths are
+    WindowsPaths, and Git Bash reads C:/x as a path in every tool, while C:\\x is up to each tool."""
+    return shlex.quote(path.as_posix())
+
+
+def setup_steps(cfg, repo, wt):
+    """The shell lines that make worktree wt of repo usable: exclude, copy, link, then the setup commands."""
+    w = cfg.get("worktree") or {}
+    steps = []
+    if keep_out(cfg):
+        # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
+        # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
+        pats = " ".join(shlex.quote(exclude_line(p)) for p in keep_out(cfg))
+        steps.append(f"x=\"$(git -C {_sh(wt)} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
+                     f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
+                     f"printf '%s\\n' \"$p\" >> \"$x\"; done")
+    for f in w.get("copy", []):
+        # A rerun refreshes the copy: a folder's contents go into the folder (`cp -R src dst` onto an existing
+        # folder nests src inside it), a file is overwritten, and a link left there (say from worktree.link) goes
+        # first, so the copy never writes through it into the main checkout.
+        s, d = _sh(repo / f), _sh(wt / f)
+        steps.append(f"if [ -L {d} ]; then rm -f {d}; fi; "
+                     f"if [ -d {s} ]; then mkdir -p {d} && cp -R {s}/. {d}; "
+                     f"elif [ -e {s} ]; then mkdir -p {_sh((wt / f).parent)} && cp {s} {d}; "
+                     f"else echo 'WARN: missing {f}' >&2; fi")
+    for f in w.get("link", []):
+        steps.append(f"{LINK_FN}; mkdir -p {_sh((wt / f).parent)} && tempo_link {_sh(repo / f)} {_sh(wt / f)} || exit 1")
+    env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
+    name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
+    for cmd in w.get("setup", []):
+        steps.append(f"(cd {_sh(wt)} && {env_prefix(env)}{fill(cmd, {'worktree': name})})")
+    return steps
+
+
+def teardown_steps(cfg, wt):
+    """The shell lines worktree.teardown runs in worktree wt."""
+    w = cfg.get("worktree") or {}
+    env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
+    name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
+    return [f"(cd {_sh(wt)} && {env_prefix(env)}{fill(c, {'worktree': name})})" for c in w.get("teardown", [])]
+
+
 def link_gaps(repo, cfg):
     """Warn about worktree.link paths that .gitignore does not ignore as a symlink (`node_modules/` matches a folder only)."""
     links = [p.strip().strip("/") for p in ((cfg.get("worktree") or {}).get("link") or []) if p.strip().strip("/")]
@@ -786,6 +879,8 @@ def link_gaps(repo, cfg):
         return []
     out = []
     for rel in links:
+        if not Path(repo, rel).exists():
+            out.append(f"worktree.link {rel}: {Path(repo, rel)} does not exist, so setup has nothing to link there")
         # Ask git about the path in an empty tree that holds only the .gitignore files on its way: a missing path is
         # matched as a file, the way a link is, while the real folder in the checkout would match `node_modules/`.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1434,32 +1529,10 @@ def main(argv=None):
             return 3 if found else 0
 
         if a.cmd == "teardown":
-            wt = Path(a.worktree)
-            w = cfg.get("worktree") or {}
-            env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
-            name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
-            print("\n".join(f"(cd {shlex.quote(str(wt))} && {env_prefix(env)}{fill(c, {'worktree': name})})"
-                            for c in w.get("teardown", [])) or "# no worktree teardown configured"); return 0
+            print("\n".join(teardown_steps(cfg, Path(a.worktree))) or "# no worktree teardown configured"); return 0
 
         if a.cmd == "setup":
-            wt, repo = Path(a.worktree), Path(info["repo"] or ".")
-            w = cfg.get("worktree") or {}
-            steps = []
-            if keep_out(cfg):
-                # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
-                # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
-                pats = " ".join(shlex.quote(exclude_line(p)) for p in keep_out(cfg))
-                steps.append(f"x=\"$(git -C {shlex.quote(str(wt))} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
-                             f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
-                             f"printf '%s\\n' \"$p\" >> \"$x\"; done")
-            for f in w.get("copy", []):
-                steps.append(f"if [ -e {shlex.quote(str(repo / f))} ]; then mkdir -p {shlex.quote(str((wt / f).parent))} && cp -R {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))}; else echo 'WARN: missing {f}' >&2; fi")
-            for f in w.get("link", []):
-                steps.append(f"mkdir -p {shlex.quote(str((wt / f).parent))} && ln -sfn {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))}")
-            env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
-            name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
-            for cmd in w.get("setup", []):
-                steps.append(f"(cd {shlex.quote(str(wt))} && {env_prefix(env)}{fill(cmd, {'worktree': name})})")
+            steps = setup_steps(cfg, Path(info["repo"] or "."), Path(a.worktree))
             print("\n".join(steps) if steps else "# no worktree setup configured"); return 0
 
         if a.cmd == "docs":

@@ -1,6 +1,7 @@
 """Tests for tempo_config.py: a config written for 0.21.0 still passes, gates.full_bars: verify, task.trackers,
 run: final targets, tests.always and tests.slow, dupes and the space WARN, the ci tier, run: ci targets, the
-machine override file, sync merged, the qa surfaces, worktree links kept out of commits, distill.suggest_after, and the
+machine override file, sync merged, the qa surfaces, worktree links kept out of commits and checked to resolve (with
+the Windows junction and copy fallbacks run through fake uname, cmd and cygpath), distill.suggest_after, and the
 scoped build and lint commands, and the keys, record and machine commands /tempo:init uses.
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
@@ -85,6 +86,7 @@ class Config(unittest.TestCase):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("")
         (self.repo / ".gitignore").write_text(".fvm\n")  # OLD links app/.fvm, which a real repo ignores
+        (self.repo / "app" / ".fvm").mkdir()  # and has: check warns about a link whose source is missing
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "add", "app"], check=True)  # targets reads the tracked files
         self.write(OLD)
@@ -432,6 +434,10 @@ class Config(unittest.TestCase):
         self.assertIn("WARN: worktree.link node_modules is not git-ignored", self.cfg("check"))
         (self.repo / "app" / ".gitignore").write_text("/node_modules\n")  # a nested .gitignore counts for a nested link
         self.write(OLD.replace("link: [app/.fvm]", "link: [app/.fvm, app/node_modules]"))
+        self.assertEqual([l for l in self.cfg("check").splitlines() if l.startswith("WARN")],
+                         [f"WARN: worktree.link app/node_modules: {self.repo / 'app' / 'node_modules'} does not exist, "
+                          "so setup has nothing to link there"])
+        (self.repo / "app" / "node_modules").mkdir()
         self.assertNotIn("WARN", self.cfg("check"))
 
     def test_a_worktree_commit_never_holds_a_link_or_copy_whatever_gitignore_says(self):
@@ -457,6 +463,168 @@ class Config(unittest.TestCase):
             self.assertEqual(staged, ["app/lib/foo.dart"])
             exclude = (self.repo / ".git" / "info" / "exclude").read_text().splitlines()
             self.assertEqual([l for l in exclude if not l.startswith("#")], ["/node_modules", "/app/.fvm", "/.env.local"])
+
+    def link_setup(self, link="app/.fvm", fakes=None):
+        """A worktree folder, the setup lines for worktree.link [link], and a PATH with `fakes` (name -> sh body) first."""
+        self.write(OLD.replace("link: [app/.fvm]", f"link: [{link}]"))
+        (self.repo / "app" / ".fvm" / "flutter_sdk").write_text("sdk")
+        wt = self.tmp / "wt"
+        wt.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)  # setup asks git for the exclude file
+        bin_ = self.tmp / "bin"
+        bin_.mkdir(exist_ok=True)
+        for name, body in (fakes or {}).items():
+            (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
+            (bin_ / name).chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_}{os.pathsep}{self.env['PATH']}"}
+        return wt, self.cfg("setup", "--worktree", wt), env
+
+    def run_setup(self, steps, env, code=0):
+        r = subprocess.run(["sh", "-ec", steps], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stderr
+
+    def test_setup_links_verify_and_replace_a_broken_leftover(self):
+        self.write(OLD.replace("link: [app/.fvm]", "link: [app/.fvm, node_modules]"))
+        steps = self.cfg("setup", "--worktree", self.tmp / "wt")
+        links = [l for l in steps.splitlines() if l.startswith("tempo_link() {")]  # one self-contained line per link
+        self.assertEqual(len(links), 2)
+        self.assertTrue(links[0].endswith(f"; mkdir -p {self.tmp / 'wt' / 'app'} && "
+                                          f"tempo_link {self.repo / 'app' / '.fvm'} {self.tmp / 'wt' / 'app' / '.fvm'} || exit 1"))
+        self.assertNotIn("ln -sfn", steps)
+        wt, steps, env = self.link_setup()
+        src, dst = self.repo / "app" / ".fvm", wt / "app" / ".fvm"
+        (wt / "app").mkdir()
+        dst.symlink_to(".fvm")  # the issue #97 leftover: a link that points at itself
+        self.assertEqual(self.run_setup(steps, env), "")
+        self.assertTrue(dst.is_symlink())
+        self.assertEqual(dst.resolve(), src)
+        self.assertEqual(self.run_setup(steps, env), "")  # a rerun keeps the good link
+        self.assertEqual(dst.resolve(), src)
+        dst.unlink()
+        self.assertEqual(self.run_setup(steps.splitlines()[-1], env), "")  # the link line alone, as an agent may run it
+        self.assertEqual(dst.resolve(), src)
+        dst.unlink()
+        dst.mkdir()  # a real folder (an earlier copy): `ln -sfn` would have put a link inside it
+        self.assertIn("exists and is not a link or a copy setup made", self.run_setup(steps, env))
+        self.assertEqual(list(dst.iterdir()), [])
+        dst.rmdir()
+        shutil.rmtree(src)  # no source: warn, link nothing
+        self.assertIn("does not exist, so", self.run_setup(steps, env))
+        self.assertFalse(dst.is_symlink())
+
+    def test_setup_fails_loudly_when_a_link_does_not_resolve(self):
+        # ln "succeeds" but leaves a self-pointing link, the way Git Bash can; on macOS or Linux that is an error
+        wt, steps, env = self.link_setup(fakes={"ln": 'eval d=\\${$#}; /bin/ln -s "$(basename "$d")" "$d"'})
+        err = self.run_setup(steps, env, code=1)
+        self.assertIn(f"ERROR: worktree.link: {wt / 'app' / '.fvm'} does not resolve to {self.repo / 'app' / '.fvm'}", err)
+
+    WINDOWS = {"uname": "echo MINGW64_NT-10.0-26100", "cygpath": 'echo "$2"',
+               "ln": 'eval d=\\${$#}; /bin/ln -s "$(basename "$d")" "$d"'}  # no symlink permission: a self-pointing link
+    # A fake `cmd` that sees its switches the way Git Bash hands them over: MSYS turns `//c` into `/c` and an
+    # unescaped `/J` into a path (C:/Program Files/Git/J), which mklink rejects. A junction is a symlink here.
+    MSYS_ARGS = ('conv() { case "$1" in //*) printf %s "${1#/}" ;; /*) printf %s "C:/Program Files/Git$1" ;; '
+                 '*) printf %s "$1" ;; esac; }; [ "$(conv "$1")" = /c ] || exit 1; ')
+    JUNCTION = MSYS_ARGS + ('[ "$2" = mklink ] && [ "$(conv "$3")" = /J ] && exec /bin/ln -s "$5" "$4"; '
+                            '[ "$2" = rmdir ] && exec rm -f "$3"; echo "The syntax of the command is incorrect."; exit 1')
+    NO_JUNCTION = MSYS_ARGS + 'echo "Local NTFS volumes are required to complete the operation."; exit 1'
+
+    def test_setup_on_windows_falls_back_to_a_junction(self):
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.JUNCTION})
+        err = self.run_setup(steps, env)
+        dst = wt / "app" / ".fvm"
+        self.assertIn(f"NOTE: worktree.link: {dst} is a directory junction to {self.repo / 'app' / '.fvm'}", err)
+        self.assertEqual(dst.resolve(), self.repo / "app" / ".fvm")
+        self.assertIn("mklink //J", steps)
+        self.assertIn("cygpath -w", steps)
+        self.assertEqual(self.run_setup(steps, env), "")  # a rerun finds the junction resolves and keeps it
+
+    def test_setup_on_windows_copies_when_no_junction_and_fails_when_nothing_works(self):
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
+        dst = wt / "app" / ".fvm"
+        err = self.run_setup(steps, env)
+        self.assertIn("WARN: worktree.link: copied", err)
+        self.assertIn("Local NTFS volumes are required", err)  # mklink's own reason reaches the WARN
+        self.assertFalse(dst.is_symlink())
+        self.assertEqual((dst / "flutter_sdk").read_text(), "sdk")
+        shutil.rmtree(dst)
+        (self.repo / ".env.local").write_text("x")  # a file takes no junction: straight to the copy
+        wt, steps, env = self.link_setup(link=".env.local", fakes={**self.WINDOWS, "cmd": "exit 1"})
+        self.assertIn("WARN: worktree.link: copied", self.run_setup(steps, env))
+        self.assertEqual((wt / ".env.local").read_text(), "x")
+        (wt / ".env.local").unlink()
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": "exit 1", "cp": "exit 1"})
+        self.assertIn("ERROR: worktree.link:", self.run_setup(steps, env, code=1))
+        self.assertFalse(os.path.lexists(wt / "app" / ".fvm"))
+
+    def test_setup_on_windows_refreshes_a_fallback_copy_and_links_once_it_can(self):
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
+        src, dst = self.repo / "app" / ".fvm", wt / "app" / ".fvm"
+        self.run_setup(steps, env)
+        (src / "flutter_sdk").write_text("sdk 2")  # the SDK moves on: a rerun refreshes the copy
+        self.assertIn("WARN: worktree.link: copied", self.run_setup(steps, env))
+        self.assertEqual((dst / "flutter_sdk").read_text(), "sdk 2")
+        self.assertEqual(sorted(p.name for p in dst.iterdir()), ["flutter_sdk"])  # the mark is not in the folder
+        (self.tmp / "bin" / "cmd").write_text(f"#!/bin/sh\n{self.JUNCTION}\n")  # junctions work now
+        self.assertIn("directory junction", self.run_setup(steps, env))
+        self.assertEqual(dst.resolve(), src)
+        (self.tmp / "bin" / "cmd").write_text(f"#!/bin/sh\n{self.NO_JUNCTION}\n")
+        (self.repo / ".env.local").write_text("a=1")  # a file: the copy is marked the same way
+        wt, steps, env = self.link_setup(link=".env.local", fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
+        self.run_setup(steps, env)
+        (self.repo / ".env.local").write_text("a=2")
+        self.run_setup(steps, env)
+        self.assertEqual((wt / ".env.local").read_text(), "a=2")
+        (self.tmp / "bin" / "ln").unlink()  # Developer Mode on: ln -s works
+        self.assertEqual(self.run_setup(steps, env), "")
+        self.assertTrue((wt / ".env.local").is_symlink())
+        (wt / ".env.local").unlink()
+        (wt / ".env.local").write_text("mine")  # a file setup did not copy stays
+        self.assertIn("exists and is not a link or a copy setup made", self.run_setup(steps, env))
+        self.assertEqual((wt / ".env.local").read_text(), "mine")
+
+    def test_setup_copy_refreshes_on_a_rerun_and_never_nests(self):
+        self.write(OLD.replace("link: [app/.fvm]", "copy: [app/.fvm, .env.local]"))
+        (self.repo / "app" / ".fvm" / "flutter_sdk").write_text("v1")
+        (self.repo / ".env.local").write_text("a=1")
+        wt = self.tmp / "wt"
+        wt.mkdir()
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        steps = self.cfg("setup", "--worktree", wt)
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)
+        (self.repo / "app" / ".fvm" / "flutter_sdk").write_text("v2")
+        (self.repo / ".env.local").write_text("a=2")
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)  # the rerun
+        self.assertEqual(sorted(p.name for p in (wt / "app" / ".fvm").iterdir()), ["flutter_sdk"])  # no .fvm/.fvm
+        self.assertEqual((wt / "app" / ".fvm" / "flutter_sdk").read_text(), "v2")
+        self.assertEqual((wt / ".env.local").read_text(), "a=2")
+        shutil.rmtree(wt / "app" / ".fvm")
+        (wt / "app" / ".fvm").symlink_to(self.repo / "app" / ".fvm")  # was a link before the config made it a copy
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)
+        self.assertFalse((wt / "app" / ".fvm").is_symlink())
+        self.assertEqual(sorted(p.name for p in (self.repo / "app" / ".fvm").iterdir()), ["flutter_sdk"])
+
+    def test_setup_and_teardown_print_forward_slash_paths_for_windows_paths(self):
+        # On native Windows the repo and worktree are WindowsPaths; Git Bash wants C:/... in the script, not C:\...
+        helper = self.tmp / "win_paths.py"
+        helper.write_text(
+            "# /// script\n# dependencies = [\"pyyaml>=6\", \"jsonschema>=4.18\"]\n# ///\n"
+            "import importlib.util, json, sys\nfrom pathlib import PureWindowsPath as W\n"
+            "spec = importlib.util.spec_from_file_location('tc', sys.argv[1])\n"
+            "tc = importlib.util.module_from_spec(spec); spec.loader.exec_module(tc)\n"
+            "cfg = {'worktree': {'link': ['app/.fvm'], 'copy': ['.env.local'], 'setup': ['make'], 'teardown': ['make clean']}}\n"
+            "print('\\n'.join(tc.setup_steps(cfg, W(r'C:\\POD1UM\\ws'), W(r'C:\\POD1UM\\ws\\.tempo\\worktrees\\T-1-wo-01'))))\n"
+            "print('\\n'.join(tc.teardown_steps(cfg, W(r'C:\\POD1UM\\ws\\.tempo\\worktrees\\T-1-wo-01'))))\n")
+        r = subprocess.run([*RUN, str(helper), str(CONFIG / "scripts" / "tempo_config.py")], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("C:\\", r.stdout)
+        self.assertNotIn("\\POD1UM", r.stdout)
+        wt = "C:/POD1UM/ws/.tempo/worktrees/T-1-wo-01"
+        for want in (f"git -C {wt} rev-parse", f"C:/POD1UM/ws/.env.local", f"{wt}/.env.local",
+                     f"tempo_link C:/POD1UM/ws/app/.fvm {wt}/app/.fvm", f"mkdir -p {wt}/app &&", f"(cd {wt} && make)",
+                     f"(cd {wt} && make clean)"):
+            self.assertIn(want, r.stdout)
 
     def test_init_covers_every_schema_key_in_its_table(self):
         keys = [r["key"] for r in json.loads(self.cfg("keys", "--format", "json"))]
