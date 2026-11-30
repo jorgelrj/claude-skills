@@ -121,5 +121,19 @@ class Ledger(unittest.TestCase):
         self.assertEqual([(r["label"], "stopped" in r) for r in tempo_procs.load_ledger(d)], [("old", True), ("late", False)])
 
 
+    def test_a_machine_wide_stop_command_is_refused(self):
+        for cmd in ("docker compose down", "docker-compose -f x.yml down -v", "adb emu kill", "cd x && docker compose stop"):
+            self.assertTrue(tempo_procs.unscoped_stop(cmd), cmd)
+        for cmd in (None, "docker compose -p t1 down", "docker compose --project-name t1 down", "COMPOSE_PROJECT_NAME=t1 docker compose down",
+                    "adb -s emulator-5556 emu kill", "kill 123", "docker compose up"):
+            self.assertIsNone(tempo_procs.unscoped_stop(cmd), cmd)
+        d = Path(tempfile.mkdtemp(prefix="tempo-procs-test-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(tempo_procs.main(["adopt", "--task", str(d), "--label", "db", "--stop", "docker compose down"]), 2)
+            self.assertEqual(tempo_procs.main(["start", "--task", str(d), "--label", "db", "--stop", "adb emu kill", "--", "true"]), 2)
+        self.assertEqual(tempo_procs.load_ledger(d), [])
+
+
 if __name__ == "__main__":
     unittest.main()

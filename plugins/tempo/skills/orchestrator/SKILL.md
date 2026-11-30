@@ -412,7 +412,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 ## 10 Teardown
 
 10.1 A task cleans up after itself. Every process it started for building or testing stops when the task stops, and nothing it did not start is touched. A leftover emulator, Java stack and two watchers once held 13 GB on Jorge's Mac for up to 42 hours.
-10.2 What TEMPO started is known, not guessed. `<run>` and `<procs> start` mark each process with the task (`TEMPO_TAG`) and the session (`TEMPO_OWNER`), and every child inherits the marks, even one a helper script starts with nohup. `<procs> start` also records each service in `procs.json`. Teardown stops exactly the marked processes and the ledger's process groups, and runs each ledger `--stop` command (a `docker compose down`, an `adb emu kill`).
+10.2 What TEMPO started is known, not guessed. `<run>` and `<procs> start` mark each process with the task (`TEMPO_TAG`) and the session (`TEMPO_OWNER`), and every child inherits the marks, even one a helper script starts with nohup. `<procs> start` also records each service in `procs.json`. Teardown stops exactly the marked processes and the ledger's process groups, and runs each ledger `--stop` command (a `docker compose -p <project> down`, an `adb -s <serial> emu kill`). A stop command names only what the task started; `<procs>` refuses a bare `docker compose down` or `adb emu kill`.
 10.3 When it runs. `<state>` runs it, so no path forgets it:
 | Event | What stops |
 |---|---|
@@ -426,7 +426,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 10.5 SHIP calls `<procs> teardown --task <dir>` before it removes worktrees (3.12).
 10.6 Report. Teardown prints one STOPPED line per process and a RAN line per stop command, and appends them to `procs.log`. Do not relay them to Jorge. Tell Jorge only a FAILED line (a process that would not stop), with `/tempo:sweep`.
 10.7 Agents never detach. In a TEMPO session the plugin's spawn guard denies `nohup`, `setsid`, `disown`, a trailing `&` and `run_in_background` in Bash, and names the `<procs> start` line instead. Prompts SHALL NOT tell an agent to background anything. The orchestrator's stall watcher (2.7.0) and the CI watcher (3.12.1) are the exceptions; the guard allows them by name. Cancel a run with `<run> stop <ID>`, never by name.
-10.8 Shared stacks. A stack that was already running when the task started (Jorge's own dev stack) is not the task's: use it, do not `<procs> adopt` it, and do not stop it. Adopt only what this task launched another way.
+10.8 Shared stacks. A stack that was already running when the task started (Jorge's own dev stack) is not the task's: use it, do not `<procs> adopt` it, record no `--stop` for it, and do not stop it. A surface whose `health` answers before its start is such a stack. Adopt only what this task launched another way.
 10.9 Leftovers from before 0.17.0, a crash, or a session killed without its hook: `/tempo:sweep` lists them; Jorge decides.
 
 ## 11 End of a task

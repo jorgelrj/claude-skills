@@ -27,7 +27,9 @@ Usage: tempo_procs.py <command> [args]
   start    --task DIR --label L [--stop CMD] [--ready REGEX] [--max S] [--cwd D] -- COMMAND [ARG ...]
            Launch a long-lived process in its own session, record it, return at once. One COMMAND
            argument runs through bash -c. --ready waits up to --max seconds (default 100) for
-           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG.
+           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. A --stop that would stop a
+           stack or device machine-wide (`docker compose down` without -p, `adb emu kill` without -s) is
+           refused (start and adopt): another task or Jorge may be using it.
   adopt    --task DIR --label L [--pid PID] [--stop CMD]
            Record something started another way: a PID (its process group too) or a stop command.
   list     --task DIR                      the ledger and every live process marked with the task
@@ -348,6 +350,22 @@ def ledger_lock(d):
         yield
 
 
+# Stop commands that act on whatever answers to a shared name: each needs the scope that names only ours.
+GLOBAL_STOPS = (
+    (re.compile(r"\bdocker(-compose|\s+compose)\b.*\s(down|stop|kill|rm)\b"),
+     re.compile(r"\s(-p\s*\S|--project-name\b)|\bCOMPOSE_PROJECT_NAME="), "docker compose needs -p <the project you started>"),
+    (re.compile(r"\badb\b.*\semu\s+kill\b"), re.compile(r"\s-s\s+\S"), "adb emu kill needs -s <the serial you booted>"),
+)
+
+
+def unscoped_stop(cmd):
+    """Why a --stop command would stop more than this task started, or None."""
+    for hit, scope, why in GLOBAL_STOPS:
+        if cmd and hit.search(cmd) and not scope.search(cmd):
+            return why
+    return None
+
+
 def task_status(d):
     try:
         s = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
@@ -484,6 +502,8 @@ def start(a):
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         print("tempo_procs: start needs a command after --", file=sys.stderr); return 2
+    if unscoped_stop(a.stop):
+        print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     owner = find_owner()
     register(d, owner)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
@@ -525,6 +545,8 @@ def adopt(a):
     owner = find_owner(); register(d, owner)
     if not a.pid and not a.stop:
         print("tempo_procs: adopt needs --pid or --stop", file=sys.stderr); return 2
+    if unscoped_stop(a.stop):
+        print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
            "stop": a.stop, "owner": owner, "cwd": os.getcwd(), "command": "adopted"}
