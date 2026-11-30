@@ -268,7 +268,7 @@ The PR's CI runs the suites and the review, and the CI or Jorge merges. TEMPO wa
 ### 3.14 Resume from PLANNED
 - `/tempo:resume <task-id> build` starts here.
 - Run the base sync (1.3.0). On `BASE: STOP`, stop and tell Jorge as 1.3.0.2 says; do not build. IF its `HEAD:` differs from the base commit in `state.md` §1 Base branch, THEN call `reviewer` with lens SPEC-PRECHECK on `spec.md` (or `repro.md`) against the new head. IF it has candidate findings, THEN call `architect` in AMEND mode, then HANDOFF again. Record the new base with `<state> set <dir> --base-commit <hash>`.
-- `<state> set <dir> --mode FULL --stage BUILD`, run the ticket sync `start` (1.10), then continue at 3.8.
+- `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4), then `<state> set <dir> --mode FULL --stage BUILD`, run the ticket sync `start` (1.10), then continue at 3.8.
 
 ## 4 Gates and escalations
 
@@ -366,7 +366,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 6.3 TRIAGE: call `triage` with `Scope: WORKSPACE` and the output of `<cfg> repos`. Raise GATE-CLARIFY as in 3.1.
 6.4 EXPLORE: run `<cfg> docs --repo <path>` for each repo the Task Card names and save the lists under `<workspace>/.tempo/<task-id>/docs/<repo>.txt`. Call one `scout` with lens CROSS-REPO per repo, with its docs list and its `bases.txt` line (the scout reads the repo at that commit, in the base worktree when the line names one), in parallel, at most `limits.max_parallel_builders` at a time. Merge their replies into `context.md`, one block of §2 lines per repo, copy every CONTRACTS line into §3 and every BEHAVIOUR line into §8. The architect copies the §8 lines each slice consumes into the slice, so the child's scouts and spec start from them.
 6.5 PLAN: call `architect` in mode PLAN. Output: `plan.md`. Check it. Each slice SHALL carry its criteria text, production files, test files, pattern and test command (template §3), because the child builds from it. Then raise GATE-PLAN, always. In PLAN-ONLY mode, `<state> set <dir> --stage PLANNED` first and stop at the gate.
-6.6 REPOS: run `<state> set <dir> --stage REPOS` first, so the children's time is logged as REPOS, then the ticket sync `start` (1.10) with `--repo <workspace>`. For each slice, in §6 ORDER:
+6.6 REPOS: run `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4) and `<state> set <dir> --mode FULL --stage REPOS` first, so the children's time is logged as REPOS, then the ticket sync `start` (1.10) with `--repo <workspace>`. For each slice, in §6 ORDER:
   - 6.6.1 Claim and register it: `<state> claim <repo>/.tempo --id <task-id>`. IF it prints `EXISTS` and that folder is not this task's child (its `state.json` names another parent, or a repo task started it), THEN run `<state> claim <repo>/.tempo` and use the `T-NNN` it prints as the child's folder. Then `<state> child <dir> <repo> --folder <repo>/.tempo/<child id>`.
   - 6.6.2 A slice starts only when every blocks-start source has passed INTEGRATE. Slices whose sources are all blocks-merge or blocks-validation start at once.
   - 6.6.3 Before it builds, run each blocks-start source's `build` command on that source's task branch, so local artifacts (installed libraries, generated clients) match it.

@@ -14,6 +14,7 @@ Resume TEMPO task: $ARGUMENTS
 4.1 IF §8 Agents in flight is not NIL, THEN restart them as orchestrator section 7 says, without asking me.
 4.2 CI-WAIT. IF the stage is CI-WAIT (orchestrator 3.12.1), THEN the task waits on its PR, not on an answer. IF the words after the ID are `ci-limit <N>`, THEN run `<state> set <dir> --ci-limit <N>`. IF the state is WAITING-ON-JORGE, THEN record any answer in the open `esc-N.md` §6 Answer and run `<state> wait <dir> --clear`. Step 5.2 and step 6 still apply. Then, instead of step 7: IF §7 Next action starts `CI round <N>:`, THEN that round is open: continue it from §7 Next action without a new `bump ci`; the same red head would count it twice. Anything else (`CI-WAIT:`, NIL, an abort or failure reason) means no round is open: start the watcher again (3.12.1 step 1); it reports a merge that happened while no session ran.
 5. IF the state is WAITING-ON-JORGE:
+   - IF the word after the ID is `build`, THEN go to orchestrator 3.14 (or 6.6): it clears the plan wait. `build` is not an answer to an escalation.
    - IF an answer is given above, THEN record it in the open `esc-N.md` §6 Answer and continue.
 5.1 IF the words after the ID are `review-limit <N>`, THEN I raise the review round limit: run `<state> set <dir> --review-limit <N>` and continue. This is the only way past the review hard stop (orchestrator 3.10.6).
    - IF no answer is given and autopilot is ON and orchestrator 4.5.2 lists the open stop, THEN accept its recommendation as 4.5.3 says and continue.
