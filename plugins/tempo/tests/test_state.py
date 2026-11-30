@@ -538,6 +538,10 @@ class Waiting(Base):
         r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("waits on nothing", r.stderr)
+        self.state("wait", "esc-1.md")
+        r = subprocess.run(self.cmd("wait", ""), capture_output=True, text=True, env=self.env)  # an empty $ESC
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("needs a file", r.stderr)
 
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")

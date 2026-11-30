@@ -510,7 +510,7 @@ def main(argv=None):
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
     st = load(d)
-    if a.cmd == "wait" and not (a.file or a.clear):  # the reminder: read-only, no event
+    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: read-only, no event
         if not st.get("waiting"):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
         print(waiting_line(d, st)); return 0
@@ -636,7 +636,7 @@ def main(argv=None):
         elif a.file:
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
-            sys.exit("tempo_state: wait needs a file or --clear")  # unreachable: a bare `wait` returns early
+            sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
     elif a.cmd == "decide" and a.accept_audit:
         if not (re.fullmatch(r"[0-9a-f]{7,64}", (a.hash or "").strip()) and (a.gate or "").strip()):
             sys.exit("tempo_state: --accept-audit needs --hash <tree or blob> and --gate '<Jorge's answer>'")
