@@ -254,6 +254,13 @@ class Critical(Base):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("does not accept CHILD-STOPPED", r.stderr)
 
+    def test_decide_refuses_an_unreviewed_repro_test(self):
+        self.init()
+        r = subprocess.run(self.cmd("decide", "REPRO-TEST", "--question", "q", "--choice", "c", "--why", "w"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("does not accept REPRO-TEST", r.stderr)
+
     def test_decide_refuses_the_stops_4_5_1_keeps_beyond_the_kinds(self):
         def decide(kind, q="q", c="c", w="w"):
             return subprocess.run(self.cmd("decide", kind, "--question", q, "--choice", c, "--why", w),
