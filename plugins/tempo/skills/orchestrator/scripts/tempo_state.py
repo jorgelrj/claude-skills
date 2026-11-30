@@ -47,8 +47,13 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    (EXPLORE also closes the scouts, REVIEW the round's reviewers);
                                                    the same stage and artifact again right after extends that entry;
                                                    warns when STAGE is not the current stage)
-  bump      <dir> review|qa|reissue|ci [--hold]   (exit 1: past the limit, raise LOOP-LIMIT;
-                                                   exit 2: past limit + extensions, HARD STOP.
+  bump      <dir> review|qa|reissue|ci [--hold] [--next TEXT]
+                                                  (exit 1: past the limit, raise LOOP-LIMIT;
+                                                   exit 2: past limit + extensions, HARD STOP; a plain review bump
+                                                   refused there gives the count back, so `review-limit <old + 1>`
+                                                   gives exactly one more round. --next sets the next step in the
+                                                   same write when the round counts, {n} replaced by the new count
+                                                   (a CI round: no crash gap between the count and its next step).
                                                    review: --hold (a round counted before its fix: an integrate
                                                    FAIL, findings after the PR) and exit 1 hold the count for the
                                                    round; the next plain bump takes it, prints HELD, exits 0 and
@@ -414,6 +419,7 @@ def main(argv=None):
     l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
     b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
     b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
+    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
@@ -572,9 +578,11 @@ def main(argv=None):
         elif a.counter == "review" and not code:  # open until its first reviewer starts
             c["review_open"] = c["review"]
         if code:
-            if a.counter == "ci":  # no round ran: `ci-limit <old + 1>` then gives exactly one more
-                st["counters"]["ci"] -= 1
+            if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
+                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
             save(d, st); emit(st); print(line); return code
+        if a.next:
+            st["next"] = a.next.replace("{n}", str(c[a.counter]))
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
         for k in ("worktree", "branch", "status"):

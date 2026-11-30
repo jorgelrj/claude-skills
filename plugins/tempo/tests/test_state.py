@@ -178,10 +178,15 @@ class Counters(Base):
         self.assertIn("LIMIT: review rounds 4 of 3", self.state("bump", "review", code=1))
         self.assertIn("HELD: review round 4", self.review_round())  # Jorge chose the extension: no second bump
         self.assertIn("HARD STOP: review rounds 5 of 3", self.state("bump", "review", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 4)  # no round ran: the refused count is given back (#110)
         self.state("set", "--review-limit", "5")
+        self.assertIn("STATE:", self.review_round())  # `review-limit 5` gives exactly round 5
         self.assertIn("LIMIT: review rounds 6 of 5", self.state("bump", "review", code=1))
         self.state("set", "--review-hold", "off")  # Jorge shipped at LOOP-LIMIT: the held round never runs
         self.assertIn("HARD STOP: review rounds 7 of 5", self.state("bump", "review", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 6)
+        self.assertIn("HARD STOP: review rounds 7 of 5", self.state("bump", "review", "--hold", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 7)  # an integrate FAIL past it keeps its held count (3.9)
         self.state("bump", "qa", "--hold", code=1)
 
     def test_a_round_counted_but_never_started_is_reused(self):
@@ -402,8 +407,10 @@ class OldState(Base):
         self.state("set", "--ci-limit", "2", "--pr", "https://example.test/pull/1", "--stage", "CI-WAIT")
         self.assertEqual((self.json()["stage"], self.json()["status"]), ("CI-WAIT", "RUNNING"))
         self.assertIn("CI rounds: 1 of 2", self.state("show"))
-        self.state("bump", "ci")
-        self.assertEqual(self.state("bump", "ci", code=1), "LIMIT: ci rounds 3 of 2; raise CI-STUCK\n")
+        self.state("bump", "ci", "--next", "CI round {n}: collect the evidence")  # one write: no crash gap (#110)
+        self.assertEqual((self.json()["counters"]["ci"], self.json()["next"]), (2, "CI round 2: collect the evidence"))
+        self.assertEqual(self.state("bump", "ci", "--next", "CI round {n}: collect", code=1), "LIMIT: ci rounds 3 of 2; raise CI-STUCK\n")
+        self.assertEqual(self.json()["next"], "CI round 2: collect the evidence")  # a refused round sets no next step
         self.assertEqual(self.json()["counters"]["ci"], 2)  # the refused round is not counted
         self.state("set", "--ci-limit", "3")
         self.assertNotIn("LIMIT", self.state("bump", "ci"))  # `ci-limit <old + 1>` gives one more round
