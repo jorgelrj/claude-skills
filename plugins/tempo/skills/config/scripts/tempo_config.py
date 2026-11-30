@@ -1191,6 +1191,7 @@ def main(argv=None):
     t.add_argument("--scoped-only", action="store_true", help="never print a whole command: a `# DEFERRED whole suite` line instead")
     t.add_argument("--verify", action="store_true", help="/tempo:verify only: print whole commands even under gates.full_bars: verify")
     bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[]); bs.add_argument("--critical", action="store_true")
+    bs.add_argument("--final", action="store_true", help="the final integrate, the one FULL bars run at (at most once per task)")
     s = add("setup"); s.add_argument("--worktree", required=True)
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
@@ -1392,14 +1393,16 @@ def main(argv=None):
                     print("DEFERRED: critical change")
                 elif hit:
                     print(f"DEFERRED: gates.full_paths matches {' '.join(hit[:5])}")
-            elif gates.get("full_bars") == "integrate":
-                print("BARS: FULL  WHY: gates.full_bars is integrate")
-            elif a.critical:
-                print("BARS: FULL  WHY: critical change")
-            elif hit:
-                print(f"BARS: FULL  WHY: gates.full_paths matches {' '.join(hit[:5])}")
             else:
-                print("BARS: NARROW  WHY: routine change")
+                why = ("gates.full_bars is integrate" if gates.get("full_bars") == "integrate" else
+                       "critical change" if a.critical else
+                       f"gates.full_paths matches {' '.join(hit[:5])}" if hit else None)
+                if why and a.final:
+                    print(f"BARS: FULL  WHY: {why}")
+                elif why:  # FULL runs once per task, at the final integrate
+                    print(f"BARS: NARROW  WHY: {why}; FULL runs at the final integrate (--final)")
+                else:
+                    print("BARS: NARROW  WHY: routine change")
             tests = cfg.get("tests") or {}
             for f in tests.get("always") or []:
                 print(f"ALWAYS: {f}")

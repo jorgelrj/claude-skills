@@ -112,11 +112,14 @@ class Config(unittest.TestCase):
         lock = "app/pubspec.lock"
         for text in (OLD, OLD + "gates:\n  full_bars: on_demand\n"):  # the default did not change
             self.write(text)
-            self.assertEqual(self.cfg("bars", "--critical"), "BARS: FULL  WHY: critical change\n")
-            self.assertEqual(self.cfg("bars", "--paths", lock), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
+            self.assertEqual(self.cfg("bars", "--critical", "--final"), "BARS: FULL  WHY: critical change\n")
+            self.assertEqual(self.cfg("bars", "--critical"),
+                             "BARS: NARROW  WHY: critical change; FULL runs at the final integrate (--final)\n")
+            self.assertEqual(self.cfg("bars", "--paths", lock, "--final"), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
             self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), "BARS: NARROW  WHY: routine change\n")
         self.write(OLD + "gates:\n  full_bars: integrate\n")
-        self.assertEqual(self.cfg("bars"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
+        self.assertEqual(self.cfg("bars", "--final"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
+        self.assertEqual(self.cfg("bars"), "BARS: NARROW  WHY: gates.full_bars is integrate; FULL runs at the final integrate (--final)\n")
         self.write(OLD + "gates:\n  full_bars: verify\n")
         narrow = "BARS: NARROW  WHY: gates.full_bars is verify\n"
         self.assertEqual(self.cfg("bars", "--critical", "--paths", lock), narrow + "DEFERRED: critical change\n")
@@ -182,7 +185,7 @@ class Config(unittest.TestCase):
         self.write(OLD + "gates:\n  no_code_paths: ['*.txt']\n  full_paths: ['CODEOWNERS.md']\n")
         self.assertIn("PASS: ", self.cfg("check"))
         self.assertEqual(self.cfg("bars", "--paths", "notes.txt", "README.md"), none)
-        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md"), "BARS: FULL  WHY: gates.full_paths matches CODEOWNERS.md\n")
+        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md", "--final"), "BARS: FULL  WHY: gates.full_paths matches CODEOWNERS.md\n")
 
     def test_scoped_build_and_lint_print_with_their_package_placeholder(self):
         lint = "  lint: cd app && dart format --output=none --set-exit-if-changed .\n"
