@@ -269,12 +269,13 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 - In PLAN-ONLY mode, run the route up to and including HANDOFF, then stop. Do not create work-order worktrees or branches, and do not BUILD.
 - The bug route keeps REPRODUCE and ROOT-CAUSE: they commit only a test, on the repro branch.
 - Write `plan.md` from the template, SCOPE: REPO. One slice per Work Order. Each Work Order's DEPENDS ON becomes a blocks-start edge. Open decisions come from Spec §1 (or Repro §6). Check it.
-- `<state> log <dir> HANDOFF plan.md PASS`, then `<state> set <dir> --stage PLANNED --next "Run BUILD wave 1 (resume with build)"`, then raise GATE-PLAN.
+- Split. IF the architect replied `SPLIT` (9.1), THEN keep its `plan.md` (9.2) and do not write one: the orders sit in the slice folders. Register no slice and init none. The next action is "Run slices S-1 to S-<n> (resume with build)".
+- `<state> log <dir> HANDOFF plan.md PASS`, then `<state> set <dir> --stage PLANNED --next "Run BUILD wave 1 (resume with build)"` (or the split's next action), then raise GATE-PLAN.
 
 ### 3.14 Resume from PLANNED
 - `/tempo:resume <task-id> build` starts here.
 - Run the base sync (1.3.0). On `BASE: STOP`, stop and tell Jorge as 1.3.0.2 says; do not build. IF its `HEAD:` differs from the base commit in `state.md` §1 Base branch, THEN call `reviewer` with lens SPEC-PRECHECK on `spec.md` (or `repro.md`) against the new head. IF it has candidate findings, THEN call `architect` in AMEND mode, then HANDOFF again. Record the new base with `<state> set <dir> --base-commit <hash>`.
-- `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4), then `<state> set <dir> --mode FULL --stage BUILD`, run the ticket sync `start` (1.10), then continue at 3.8.
+- `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4), then `<state> set <dir> --mode FULL --stage BUILD`, run the ticket sync `start` (1.10), then continue at 3.8. A split plan (3.13) has no orders in the task folder: after the clear, run `<state> set <dir> --mode FULL --stage SLICES --next "Slices S-1 to S-<n>"` instead, the ticket sync `start`, then continue at 9.3.
 
 ## 4 Gates and escalations
 
