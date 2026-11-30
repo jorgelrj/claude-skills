@@ -71,6 +71,7 @@ def _blank_heredocs(text):
     """Blank heredoc bodies, but only up to a terminator that is there: a << that is a shift or sits in quotes
     has none, and must not hide the rest of the command."""
     lines, out, end = text.split("\n"), [], None
+    last = {x.strip(): k for k, x in enumerate(lines)}
     for line in lines:
         if end is not None:
             out.append("")
@@ -79,7 +80,7 @@ def _blank_heredocs(text):
             continue
         out.append(line)
         m = HEREDOC.search(line)
-        if m and any(x.strip() == m.group(2) for x in lines[len(out):]):
+        if m and last.get(m.group(2), -1) >= len(out):
             end = m.group(2)
     return "\n".join(out)
 
@@ -104,9 +105,12 @@ def _commands(text):
 
     while i < n:
         c = text[i]
-        if quote == "'":
+        if quote in ("'", "$'"):
             word += c
-            if c == "'":
+            if quote == "$'" and c == "\\" and i + 1 < n:
+                word += text[i + 1]
+                i += 1
+            elif c == "'":
                 quote = None
         elif quote == '"':
             word += c
@@ -129,6 +133,10 @@ def _commands(text):
             flush_word()
         elif c in ";&|\n()`":
             flush_cmd()
+        elif c == "$" and i + 1 < n and text[i + 1] == "'":
+            quote = "$'"
+            word += "$'"
+            i += 1
         elif c == "$" and i + 1 < n and text[i + 1] == "(":
             flush_cmd()
             i += 1
@@ -147,14 +155,14 @@ def _unquote(word):
     return None
 
 
-def _risky(word):
-    if word.startswith("'"):
+def _risky(word, expanded=False):
+    if word.startswith("'") and not expanded:
         return False
-    m = LEAD.match(word.replace('"', ""))
+    m = LEAD.match(word.replace('"', "").replace("'", "") if expanded else word.replace('"', ""))
     return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
 
 
-def _check(words, depth):
+def _check(words, depth, expanded=False):
     i, n = 0, len(words)
     while i < n:
         w = words[i]
@@ -183,12 +191,12 @@ def _check(words, depth):
                 continue
             if re.match(r"[0-9]*(?:[<>]|&>)", w):
                 continue
-            if _risky(w):
+            if _risky(w, expanded):
                 return " ".join(words[i:])
         return None
     if name == "eval" and depth < 3:
         script = " ".join(x if _unquote(x) is None else _unquote(x) for x in rest)
-        return unguarded_rm(script, depth + 1)
+        return unguarded_rm(script, depth + 1, expanded or any(x.startswith('"') for x in rest))
     if name == "find":
         for j, w in enumerate(rest):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -197,7 +205,7 @@ def _check(words, depth):
                     if x in ("\;", "';'", '";"', "+"):
                         break
                     sub.append(x)
-                hit = _check(sub, depth)
+                hit = _check(sub, depth, expanded)
                 if hit:
                     return hit
         return None
@@ -206,14 +214,14 @@ def _check(words, depth):
             if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
                 script = _unquote(rest[j + 1])
                 if script is not None:
-                    return unguarded_rm(script, depth + 1)
+                    return unguarded_rm(script, depth + 1, expanded or rest[j + 1].startswith('"'))
     return None
 
 
-def unguarded_rm(command, depth=0):
+def unguarded_rm(command, depth=0, expanded=False):
     """The first rm or rmdir (with its arguments) whose path starts with an unguarded variable, or None."""
     for words in _commands(_blank_heredocs(command)):
-        hit = _check(words, depth)
+        hit = _check(words, depth, expanded)
         if hit:
             return hit
     return None
