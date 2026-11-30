@@ -116,6 +116,8 @@ class Config(unittest.TestCase):
             self.assertEqual(self.cfg("bars", "--critical"),
                              "BARS: NARROW  WHY: critical change; FULL runs at the final integrate (--final)\n")
             self.assertEqual(self.cfg("bars", "--paths", lock, "--final"), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
+            # a fix round passes --final while FULL never ran: its own diff decides, and a routine fix stays NARROW
+            self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart", "--final"), "BARS: NARROW  WHY: routine change\n")
             self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), "BARS: NARROW  WHY: routine change\n")
         self.write(OLD + "gates:\n  full_bars: integrate\n")
         self.assertEqual(self.cfg("bars", "--final"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
