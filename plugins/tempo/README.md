@@ -608,7 +608,7 @@ Heavy runs were capped only by a fixed number of slots, so a heavy run took a fr
 - **Not covered.** TEMPO has no key for PR reviewers or labels; init says so when you name some.
 - **Upgrade order.** A config that sets `limits.heavy_slots` fails `check` on 0.35 and older, so update every machine first.
 
-### A task removes its own worktrees and branches, remote ones too (#134)
+### A task removes its own worktrees and branches, remote ones too (0.36.20, #134)
 
 A split task (XIPP-24847: four slices, slice PRs #15 to #19 closed, everything shipped as one squash PR #20) ended with 20 clean worktrees, 15 local branches and 5 remote branches left behind. The agent tried a bulk `git worktree list | ... | xargs git worktree remove --force`, Claude Code stopped it, and Jorge got three `!` commands to run. `prune` keeps a pushed branch, and `shipped` needs the branch's own PR merged, so slice branches whose content shipped through another PR never qualified. Remote deletes were Jorge's by design.
 
