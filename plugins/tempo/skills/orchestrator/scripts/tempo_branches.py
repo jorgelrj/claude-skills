@@ -13,7 +13,9 @@ A branch is deleted only when one of these holds:
   patches  every commit it has that the task branch lacks has an equal patch there (git cherry)
   folded   its tip is an ancestor of an earlier tip of the task branch (reflog or --from)
            whose tree is the tree of a commit the task branch still has: FOLD squashed
-           the fixups and kept the content
+           the fixups and kept the content. A later rebase (UPDATE, REBASE) changes every
+           tree, so the trees of an earlier tip whose commits all have an equal patch in
+           the task branch count too
 A branch is always kept when it is the task or base branch, is checked out in a
 worktree, has an upstream, or exists on a remote under the same name. Remote
 branches are never touched.
@@ -129,8 +131,11 @@ def contained(repo, tip, task, tips, extra):
         lines = out(repo, "cherry", t, tip).splitlines()
         if lines and all(l.startswith("-") for l in lines):
             return "patches"
-    trees = task_trees(repo, tips)
-    for r in earlier_tips(repo, task, extra):
+    earlier = earlier_tips(repo, task, extra)
+    # a rebase after the fold: the rebased-away tip's patches are all in the task branch
+    rebased = [e for e in earlier if any(all(l.startswith("-") for l in out(repo, "cherry", t, e).splitlines()) for t in tips)]
+    trees = task_trees(repo, tips + rebased)
+    for r in earlier:
         if ok(repo, "merge-base", "--is-ancestor", tip, r) and out(repo, "rev-parse", r + "^{tree}") in trees:
             return "folded"
     return None
