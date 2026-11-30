@@ -408,7 +408,7 @@ From the 2026-11-17 audit of pod1um runs (Mac and two Windows machines). Each to
 
 From PD-47 in pod1um: Flutter runs in a task worktree leave plugin sources under `build/ios/SourcePackages/` and an untracked `ios/Podfile`. The next run's pub resolution and `dart format` pick them up and fail, and every prompt had to tell agents to clear them by hand.
 
-- **`worktree.before_run`.** `tempo_run.py` runs these commands at the root of a linked worktree before each command it runs, and before it records `TREE`. They never run in the main checkout or outside git.
+- **`worktree.before_run`.** `tempo_run.py` runs these commands at the root of a linked worktree before each command it runs, and before it records `TREE`. They never run in the main checkout or outside git. When it cannot resolve the config, it says so in one `CONFIG: not resolved` line and runs the command without them.
 - A step that fails prints `BEFORE RUN: exit <n>: <step>` in the summary. The command runs anyway.
 - **Upgrade order.** A config that sets `worktree.before_run` fails `check` on 0.26.0 and older, so update every machine first.
 

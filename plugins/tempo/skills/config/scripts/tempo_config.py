@@ -439,11 +439,11 @@ def repo_order(ws):
     return order
 
 
-def interpolate(value, ctx, where, errors):
+def interpolate(value, ctx, where, errors, warnings=None):
     if isinstance(value, dict):
-        return {k: interpolate(v, ctx, f"{where}.{k}" if where else k, errors) for k, v in value.items()}
+        return {k: interpolate(v, ctx, f"{where}.{k}" if where else k, errors, warnings) for k, v in value.items()}
     if isinstance(value, list):
-        return [interpolate(v, ctx, f"{where}[{i}]", errors) for i, v in enumerate(value)]
+        return [interpolate(v, ctx, f"{where}[{i}]", errors, warnings) for i, v in enumerate(value)]
     if isinstance(value, str):
         def sub(m):
             key = m.group(1)
@@ -452,6 +452,9 @@ def interpolate(value, ctx, where, errors):
                 if re.search(r"(^|\.)env\.", where):
                     return "${" + name + "}"  # inside an env map: left for the shell to expand
                 if name not in os.environ:
+                    if where.startswith("qa.accounts") and warnings is not None:  # only QA needs it: QA blocks that sign-in
+                        warnings.append(f"{where}: environment variable {name} is not set; QA cannot use this account")
+                        return m.group(0)
                     errors.append(f"{where}: environment variable {name} is not set")
                     return m.group(0)
                 return os.environ[name]
@@ -563,7 +566,7 @@ def resolve(repo_arg):
                                 "Use '{type}/...' (and git.branch_types for words like feature/ or bugfix/).")
     merged["docs"] = merge_docs(doc_layers)
     ctx = {"workspace": info["workspace"], "repo": info["repo"]}
-    merged = interpolate(merged, ctx, "", errors)
+    merged = interpolate(merged, ctx, "", errors, info["warnings"])
     if ws and not repo:
         info["repos"] = [{"name": n, "path": str((ws_root / ws["repos"][n]["path"]).resolve()),
                           "depends_on": ws["repos"][n].get("depends_on", []) or []}

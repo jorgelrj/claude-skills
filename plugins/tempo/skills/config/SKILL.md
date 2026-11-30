@@ -25,7 +25,7 @@ description: TEMPO's structured configuration. The YAML files (.tempo/config.yam
 
 ## 2 Values
 
-2.1 `${env:NAME}` is replaced with the environment variable when the config is resolved. Inside an `env:` map it stays `${NAME}` and the shell expands it, so `PATH: "/x/bin:${env:PATH}"` works.
+2.1 `${env:NAME}` is replaced with the environment variable when the config is resolved. Inside an `env:` map it stays `${NAME}` and the shell expands it, so `PATH: "/x/bin:${env:PATH}"` works. An unset variable fails `check` and `resolve`, except under `qa.accounts`: there it stays `${env:NAME}` and every command prints a WARN, since only QA needs it (2.8.3).
 2.2 `${workspace}` and `${repo}` are the workspace root and the repo root.
 2.3 Single-brace placeholders are filled at run time, not in the file: `{ticket}` `{slug}` `{branch}` `{nn}` `{type}` `{scope}` `{summary}` `{pattern}` `{module}`. `{type}` is the Conventional Commits type (2.4.1.1).
   - 2.3.1 `{ticket}` is the tracker key (`AV-5696`, a GitHub issue number). In a branch name, a task with no ticket gets its slug instead. In a commit message or PR title, an empty `{ticket}` is dropped with the brackets around it: `{type}({ticket}): {summary}` becomes `{type}: {summary}`.
@@ -72,7 +72,7 @@ task:
 2.8 QA. `qa:` says how QA brings up the product and shows each acceptance criterion working in it.
   - 2.8.1 `surfaces` lists what QA starts, in start order: a db or emulator `service`, an `api` with `url` and `health`, a `web` app with `url`, an `android` or `ios` app with `screenshot` (`{out}` is the file it writes), a `cli`. Each has `start` and MAY have `ready` (a regex in its output), `stop`, `needs` and `paths`. A `stop` names only what `start` started (`docker compose -p <project>`, `adb -s <serial>`): `tempo_procs.py start` refuses a bare `docker compose down` or `adb emu kill`.
   - 2.8.2 A `needs` entry SHALL name a surface listed before it; `check` fails otherwise. A surface with `paths` applies only when a changed file matches; the surfaces it needs come with it.
-  - 2.8.3 `accounts` (`role`, `user`, `password`) are the sign-ins QA uses, and `seed` is the command that creates them and their data, run once after the surfaces are up. Real passwords go in `config.local.yaml` or `${env:NAME}`, never in `config.yaml`.
+  - 2.8.3 `accounts` (`role`, `user`, `password`) are the sign-ins QA uses, and `seed` is the command that creates them and their data, run once after the surfaces are up. Real passwords go in `config.local.yaml` or `${env:NAME}`, never in `config.yaml`. An account value that still reads `${env:NAME}` in `qa` output names an unset variable.
   - 2.8.4 `live: true` is the default. Set `live: false` only for a repo with nothing to run (a library).
   - 2.8.5 A config with no `qa.surfaces` and a `commands.run_app` still works: `qa` prints it as one surface named `app`.
 

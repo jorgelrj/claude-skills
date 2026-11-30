@@ -359,6 +359,14 @@ class Config(unittest.TestCase):
         self.write(OLD + "qa:\n  live: false\n")
         self.assertEqual(self.qa(), {"live": False, "surfaces": [], "accounts": [], "seed": None})
 
+    def test_an_unset_qa_secret_warns_and_other_unset_vars_still_fail(self):
+        self.env.pop("TEMPO_TEST_UNSET", None)
+        self.write(OLD + 'qa:\n  live: false\n  accounts:\n    - {role: admin, user: a@x.io, password: "${env:TEMPO_TEST_UNSET}"}\n')
+        self.assertIn("WARN: qa.accounts[0].password: environment variable TEMPO_TEST_UNSET is not set", self.cfg("check"))
+        self.assertEqual(self.qa()["accounts"][0]["password"], "${env:TEMPO_TEST_UNSET}")  # left as written
+        self.write(OLD + 'env:\n  X: "${env:TEMPO_TEST_UNSET}"\nqa:\n  seed: "echo ${env:TEMPO_TEST_UNSET}"\n')
+        self.assertIn("qa.seed: environment variable TEMPO_TEST_UNSET is not set", self.cfg("check", code=1))
+
     def test_qa_needs_must_name_an_earlier_surface(self):
         self.write(OLD + QA.replace("needs: [stack]", "needs: [coach-web]"))
         self.assertIn("qa.surfaces.api.needs: 'coach-web' is not a surface listed before it", self.cfg("check", code=1))
