@@ -232,8 +232,8 @@ class TempoSession(unittest.TestCase):
             ("sh -c 'gh pr merge 12'", True),
             ("gh pr view 12 --json mergeable", False),
             ("git merge origin/develop", False),
-            ("git push origin --delete tempo/x-wo-01", False),
-            ("git push origin :tempo/x-wo-01", False),
+            ("git push origin --delete tempo/x-wo-01", True),  # every remote delete is Jorge's call
+            ("git push origin :tempo/x-wo-01", True),
             ("git push -d origin tempo/x-wo-01 feat/old", True),
             ("git push origin --delete feat/old", True),
             ("git push origin :feat/old", True),
@@ -248,7 +248,19 @@ class TempoSession(unittest.TestCase):
             ("find . -execdir git push origin HEAD:feat/x \\;", True),
             ("echo origin main | xargs git push", True),  # review 1: xargs supplies remote and refspecs
             ("echo x | xargs -n 1 git push origin HEAD:feat/x", True),
-            ("echo x | xargs -I {} git push origin feat/x", False),
+            ("echo x | xargs -I {} git push origin feat/x", True),  # any push under xargs
+            ("echo main | xargs -I{} git push origin {}", True),
+            ("echo main | xargs -i git push origin feat/x:{}", True),
+            ("git push $ARGS", True),  # a word the guard cannot read, remote included
+            ('git push "$@"', True),
+            ("git push $(echo origin main)", True),
+            ('git -C "$WT" push origin HEAD', True),  # the directory it runs in
+            ("cd $WT && git push origin HEAD", True),
+            ("cd `pwd` && sh -c 'git push origin feat/x'", True),
+            ("env -C $WT git push origin feat/x", True),
+            ("export GIT_DIR=$G; git push origin feat/x", True),
+            ("GIT_DIR=$G git push origin feat/x", True),
+            ("(cd $WT); git push origin feat/x", False),
             ("git push --all origin", True),  # review 2: a local base branch exists (main)
             ("git push --branches origin", True),
             ("git push origin 'refs/heads/*:refs/heads/*'", True),  # review 5: glob, matching, DWIM
@@ -275,6 +287,22 @@ class TempoSession(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
                 self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session the destination counts
+
+    def test_multiline_bodies(self):
+        # PR text quoting commands is not a command; a real push on a later line still is
+        body = "Summary\n\ngit push origin main\ngh pr merge --auto is off\ngit push --force origin feat/old\n"
+        for command, denied in (
+            (f'gh pr create --title t --body "{body}"', False),
+            (f"gh pr create --title t --body \"$(cat <<'EOF'\n{body}EOF\n)\"", False),
+            (f"gh pr create --title t --body-file - <<'EOF'\n{body}EOF", False),
+            (f"cat <<-EOF > b.md\n\t{body}\tEOF\ngh pr create --body-file b.md", False),
+            (f'gh pr edit 5 --body "{body}"\ngit push origin main', True),
+            (f"gh pr create --body-file - <<'EOF'\n{body}EOF\ngit push origin main", True),
+            (f'gh pr create --body "{body}" && git push origin main', True),
+            ("echo hi # it's fine\ngit push origin main", True),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
 
     def test_matching_default(self):
         subprocess.run(["git", "config", "push.default", "matching"], cwd=self.repo, check=True)
