@@ -70,7 +70,7 @@ task:
   - None of these set, a repo runs as before.
 
 2.8 QA. `qa:` says how QA brings up the product and shows each acceptance criterion working in it.
-  - 2.8.1 `surfaces` lists what QA starts, in start order: a db or emulator `service`, an `api` with `url` and `health`, a `web` app with `url`, an `android` or `ios` app with `screenshot` (`{out}` is the file it writes), a `cli`. Each has `start` and MAY have `ready` (a regex in its output), `stop`, `needs` and `paths`.
+  - 2.8.1 `surfaces` lists what QA starts, in start order: a db or emulator `service`, an `api` with `url` and `health`, a `web` app with `url`, an `android` or `ios` app with `screenshot` (`{out}` is the file it writes), a `cli`. Each has `start` and MAY have `ready` (a regex in its output), `stop`, `needs` and `paths`. A `stop` names only what `start` started (`docker compose -p <project>`, `adb -s <serial>`): `tempo_procs.py start` refuses a bare `docker compose down` or `adb emu kill`.
   - 2.8.2 A `needs` entry SHALL name a surface listed before it; `check` fails otherwise. A surface with `paths` applies only when a changed file matches; the surfaces it needs come with it.
   - 2.8.3 `accounts` (`role`, `user`, `password`) are the sign-ins QA uses, and `seed` is the command that creates them and their data, run once after the surfaces are up. Real passwords go in `config.local.yaml` or `${env:NAME}`, never in `config.yaml`.
   - 2.8.4 `live: true` is the default. Set `live: false` only for a repo with nothing to run (a library).
@@ -79,7 +79,7 @@ task:
 ```yaml
 qa:
   surfaces:
-    - {name: db, kind: service, start: docker compose up db, stop: docker compose down}
+    - {name: db, kind: service, start: docker compose -p app-qa up db, stop: docker compose -p app-qa down}
     - {name: api, kind: api, needs: [db], start: npm run dev, ready: "listening on", url: http://localhost:3000,
        health: curl -fsS http://localhost:3000/health, paths: [server/**]}
   accounts:

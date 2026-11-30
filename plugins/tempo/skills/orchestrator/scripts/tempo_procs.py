@@ -27,7 +27,9 @@ Usage: tempo_procs.py <command> [args]
   start    --task DIR --label L [--stop CMD] [--ready REGEX] [--max S] [--cwd D] -- COMMAND [ARG ...]
            Launch a long-lived process in its own session, record it, return at once. One COMMAND
            argument runs through bash -c. --ready waits up to --max seconds (default 100) for
-           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG.
+           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. A --stop that would stop a
+           stack or device machine-wide (`docker compose down` without -p, `adb emu kill` without -s) is
+           refused (start and adopt): another task or Jorge may be using it.
   adopt    --task DIR --label L [--pid PID] [--stop CMD]
            Record something started another way: a PID (its process group too) or a stop command.
   list     --task DIR                      the ledger and every live process marked with the task
@@ -51,6 +53,7 @@ Usage: tempo_procs.py <command> [args]
 Exit 0 ok, 1 something could not be stopped, 2 usage error.
 """
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -336,9 +339,31 @@ def load_ledger(d):
 
 
 def save_ledger(d, rows):
-    tmp = ledger_path(d).with_suffix(".tmp")
-    tmp.write_text(json.dumps(rows, indent=1), encoding="utf-8")
-    tempo_os.replace(tmp, ledger_path(d))
+    _write(ledger_path(d), json.dumps(rows, indent=1))
+
+
+@contextlib.contextmanager
+def ledger_lock(d):
+    """Held from a ledger read to its write, so parallel starts and teardowns never drop a row."""
+    with open(Path(d) / ".procs.lock", "a+", encoding="utf-8") as f:
+        tempo_os.lock(f)
+        yield
+
+
+# Stop commands that act on whatever answers to a shared name: each needs the scope that names only ours.
+GLOBAL_STOPS = (
+    (re.compile(r"\bdocker(-compose|\s+compose)\b.*\s(down|stop|kill|rm)\b"),
+     re.compile(r"\s(-p\s*\S|--project-name\b)|\bCOMPOSE_PROJECT_NAME="), "docker compose needs -p <the project you started>"),
+    (re.compile(r"\badb\b.*\semu\s+kill\b"), re.compile(r"\s-s\s+\S"), "adb emu kill needs -s <the serial you booted>"),
+)
+
+
+def unscoped_stop(cmd):
+    """Why a --stop command would stop more than this task started, or None."""
+    for hit, scope, why in GLOBAL_STOPS:
+        if cmd and hit.search(cmd) and not scope.search(cmd):
+            return why
+    return None
 
 
 def task_status(d):
@@ -432,7 +457,7 @@ def children_of(d):
 
 def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     d = Path(d).resolve()
-    lines, bad = [], 0
+    lines, bad, began = [], 0, time.time()
     for c in ([] if label else children_of(d)):
         cl, cb = teardown(c, services_only, dry_run, quiet=True)
         lines += cl; bad += cb
@@ -453,11 +478,13 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
             lines.append(f"FAILED: pid {pid} still running after SIGKILL")
         bad += len(left)
         now = time.time()
-        for r in rows:
-            if not r.get("stopped") and (label is None or r["label"] == label):
-                r["stopped"] = now
         if rows:
-            save_ledger(d, rows)
+            with ledger_lock(d):
+                rows = load_ledger(d)  # again: a start while the stop commands ran added its row, which stays live
+                for r in rows:
+                    if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
+                        r["stopped"] = now
+                save_ledger(d, rows)
         if targets or any(l.startswith("RAN") for l in lines):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
@@ -475,6 +502,8 @@ def start(a):
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         print("tempo_procs: start needs a command after --", file=sys.stderr); return 2
+    if unscoped_stop(a.stop):
+        print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     owner = find_owner()
     register(d, owner)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
@@ -491,8 +520,9 @@ def start(a):
     row = {"label": slug, "pid": proc.pid, "pgid": proc.pid, "start": (table.get(proc.pid) or {}).get("start"),
            "started_at": time.time(), "command": " ".join(cmd), "cwd": a.cwd or os.getcwd(), "stop": a.stop,
            "log": str(log), "owner": owner}
-    rows = [r for r in load_ledger(d) if not (r["label"] == slug and r.get("stopped"))]
-    save_ledger(d, rows + [row])
+    with ledger_lock(d):
+        rows = [r for r in load_ledger(d) if not (r["label"] == slug and r.get("stopped"))]
+        save_ledger(d, rows + [row])
     if a.ready:
         rx, end = re.compile(a.ready), time.monotonic() + a.max
         while time.monotonic() < end:
@@ -515,6 +545,8 @@ def adopt(a):
     owner = find_owner(); register(d, owner)
     if not a.pid and not a.stop:
         print("tempo_procs: adopt needs --pid or --stop", file=sys.stderr); return 2
+    if unscoped_stop(a.stop):
+        print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
            "stop": a.stop, "owner": owner, "cwd": os.getcwd(), "command": "adopted"}
@@ -525,7 +557,8 @@ def adopt(a):
         if p["pid"] in protected(table):
             print("tempo_procs: refusing to adopt this shell or Claude Code", file=sys.stderr); return 2
         row.update(pgid=p["pgid"] if p["pgid"] == p["pid"] else None, start=p["start"], command=p["command"][:300])
-    save_ledger(d, load_ledger(d) + [row])
+    with ledger_lock(d):
+        save_ledger(d, load_ledger(d) + [row])
     print(f"ADOPTED: {row['label']}" + (f"  PID: {a.pid}" if a.pid else "") + (f"  STOP: {a.stop}" if a.stop else ""))
     return 0
 
@@ -637,13 +670,14 @@ def reap_job(path):
         run_stop_cmd(r)
     kill_all(job["pids"])
     for d in job["dirs"]:
-        rows = load_ledger(d)
-        if rows:
-            for r in rows:
-                if r.get("owner") == job.get("owner"):  # another session's services in the same task still run
-                    r.setdefault("stopped", time.time())
+        if load_ledger(d):
             try:
-                save_ledger(d, rows)
+                with ledger_lock(d):
+                    rows = load_ledger(d)
+                    for r in rows:
+                        if r.get("owner") == job.get("owner"):  # another session's services in the same task still run
+                            r.setdefault("stopped", time.time())
+                    save_ledger(d, rows)
                 with open(Path(d) / "procs.log", "a", encoding="utf-8") as f:
                     f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} session ended: stopped {len(job['pids'])} process(es)\n")
             except OSError:

@@ -101,7 +101,7 @@ def main():
             "the agent and the session (leftover emulators and servers filled the Mac's memory). "
             "For a server, emulator, simulator, watcher or container that must keep running, start it with: "
             f"python3 {procs} start --task {task} --label <short name> [--ready '<log line regex>'] "
-            "[--stop '<command that stops it, e.g. docker compose down>'] -- '<command>'  "
+            "[--stop '<command that stops it, e.g. docker compose -p <project> down>'] -- '<command>'  "
             f"and stop it when done with: python3 {procs} stop --task {task} --label <short name>. "
             "For a test, build or other command that ends, use the run script <run> instead. "
             "Only if Jorge asked for this process outside the task, put TEMPO_ALLOW_DETACH=1 in the command. "

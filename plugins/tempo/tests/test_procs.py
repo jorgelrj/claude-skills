@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -85,6 +86,53 @@ class SessionEnd(unittest.TestCase):
         tempo_procs.reap_job(job)
         self.assertEqual([(r["label"], "stopped" in r) for r in tempo_procs.load_ledger(d)], [("mine", True), ("theirs", False)])
         self.assertFalse(job.exists())
+
+
+class Ledger(unittest.TestCase):
+    def test_parallel_adopts_keep_every_row(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "repo" / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache")}
+        procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_procs.py"), "adopt", "--task", str(d), "--label",
+                                   f"svc{i}", "--stop", "true"], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                 for i in range(12)]
+        errs = [p.communicate(timeout=60)[1] for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0] * 12, errs)
+        self.assertEqual(sorted(r["label"] for r in tempo_procs.load_ledger(d)), sorted(f"svc{i}" for i in range(12)))
+        self.assertEqual(list(d.glob("*.tmp")), [])
+
+    def test_teardown_keeps_a_row_added_while_it_ran(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "T-001"
+        d.mkdir()
+        tempo_procs.save_ledger(d, [{"label": "old", "started_at": 1, "stop": "true"}])
+        late = {"label": "late", "started_at": 9e12}
+
+        def stop_cmd(row):  # a start lands while the stop command runs
+            tempo_procs.save_ledger(d, tempo_procs.load_ledger(d) + [late])
+            return "exit 0"
+        with mock.patch.object(tempo_procs, "run_stop_cmd", side_effect=stop_cmd), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={}):
+            tempo_procs.teardown(d)
+        self.assertEqual([(r["label"], "stopped" in r) for r in tempo_procs.load_ledger(d)], [("old", True), ("late", False)])
+
+
+    def test_a_machine_wide_stop_command_is_refused(self):
+        for cmd in ("docker compose down", "docker-compose -f x.yml down -v", "adb emu kill", "cd x && docker compose stop"):
+            self.assertTrue(tempo_procs.unscoped_stop(cmd), cmd)
+        for cmd in (None, "docker compose -p t1 down", "docker compose --project-name t1 down", "COMPOSE_PROJECT_NAME=t1 docker compose down",
+                    "adb -s emulator-5556 emu kill", "kill 123", "docker compose up"):
+            self.assertIsNone(tempo_procs.unscoped_stop(cmd), cmd)
+        d = Path(tempfile.mkdtemp(prefix="tempo-procs-test-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(tempo_procs.main(["adopt", "--task", str(d), "--label", "db", "--stop", "docker compose down"]), 2)
+            self.assertEqual(tempo_procs.main(["start", "--task", str(d), "--label", "db", "--stop", "adb emu kill", "--", "true"]), 2)
+        self.assertEqual(tempo_procs.load_ledger(d), [])
 
 
 if __name__ == "__main__":
