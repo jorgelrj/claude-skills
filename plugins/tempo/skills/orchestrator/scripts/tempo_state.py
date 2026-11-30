@@ -37,6 +37,14 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   the last log is a QA FAIL at the limit, a second FIX-CHAIN,
                                                   a NEEDS-JORGE question, a blank --choice or --why, and a
                                                   question that reads like a missing source unless --not-a-source)
+  decide    <dir> --supersede D-n --gate ANSWER  (an AUDIT found D-n should have stopped, and Jorge answered that
+                                                  stop, or accepted the decision as it is (AUDIT (b)): mark D-n
+                                                  superseded by his answer. The line stays, marked)
+  decide    <dir> --accept-audit 3|4 --hash H --gate ANSWER
+                                                 (Jorge accepted an AUDIT mismatch that is not a decision (AUDIT (b)):
+                                                  check 3, QA, with H the head's tree; check 4, the repro guard, with
+                                                  H the head's test blob. A later audit passes that check at that
+                                                  hash only, so a new head is checked again)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED [--to STAGE] [--next TEXT]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
@@ -113,7 +121,9 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
 # FAIL at the limit, a second FIX-CHAIN, a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST"}
+# The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
+SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
+STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
@@ -222,9 +232,14 @@ def render_decisions(s):
          "## 1 Decisions"]
     L.extend(f"- D-{n} | {e['at']} | {e['kind']} | {e['question']} | Chose: {e['choice']} | Why: {e['why']}"
              + (f" | From: {e['from']}" if e.get("from") else "")
+             + (f" | SUPERSEDED {e['superseded']['at']}: Jorge answered: {e['superseded']['gate']}" if e.get("superseded") else "")
              for n, e in enumerate(s.get("decisions", []), 1))
     if not s.get("decisions"):
         L.append("- NIL")
+    if s.get("audit_accepts"):
+        L += ["", "## 2 Accepted audit mismatches"]
+        L.extend(f"- A-{n} | {e['at']} | check {e['check']} | {'tree' if e['check'] == '3' else 'blob'} {e['hash']} | "
+                 f"Jorge answered: {e['gate']}" for n, e in enumerate(s["audit_accepts"], 1))
     return "\n".join(L) + "\n"
 
 
@@ -410,9 +425,13 @@ def main(argv=None):
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
     wa.add_argument("--agent", help="the agent id `agent start` listed: DONE when `agent done` takes it off")
-    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind")
+    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
     for x in ("--question", "--choice", "--why"):
-        dc.add_argument(x, required=True)
+        dc.add_argument(x)
+    dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
+    dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
+    dc.add_argument("--accept-audit", choices=["3", "4"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro")
+    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3) or the test's blob (4)")
     dc.add_argument("--from", dest="source")
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
@@ -604,7 +623,23 @@ def main(argv=None):
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
             sys.exit("tempo_state: wait needs a file or --clear")
+    elif a.cmd == "decide" and a.accept_audit:
+        if not (re.fullmatch(r"[0-9a-f]{7,64}", (a.hash or "").strip()) and (a.gate or "").strip()):
+            sys.exit("tempo_state: --accept-audit needs --hash <tree or blob> and --gate '<Jorge's answer>'")
+        st.setdefault("audit_accepts", []).append({"at": now(), "check": a.accept_audit, "hash": a.hash.strip(),
+                                                   "gate": a.gate})
+        (d / "decisions.md").write_text(render_decisions(st), encoding="utf-8")
+    elif a.cmd == "decide" and a.supersede:
+        m, ds = re.fullmatch(r"D-(\d+)", a.supersede.strip()), st.get("decisions", [])
+        if not (m and 1 <= int(m.group(1)) <= len(ds)):
+            sys.exit(f"tempo_state: no decision {a.supersede}: decisions.md lists D-1 to D-{len(ds)}")
+        if not (a.gate or "").strip():
+            sys.exit("tempo_state: --supersede needs --gate '<Jorge's answer>': only his answer overrides a decision")
+        ds[int(m.group(1)) - 1]["superseded"] = {"at": now(), "gate": a.gate}
+        (d / "decisions.md").write_text(render_decisions(st), encoding="utf-8")
     elif a.cmd == "decide":
+        if not (a.kind and a.question is not None and a.choice is not None and a.why is not None):
+            sys.exit("tempo_state: decide needs KIND, --question, --choice and --why (or --supersede D-n --gate ANSWER)")
         kind = a.kind.upper()
         if kind in STOP_KINDS:
             sys.exit(f"tempo_state: autopilot does not accept {kind} (orchestrator 4.5.1). Write the esc file, "
@@ -616,6 +651,9 @@ def main(argv=None):
                       x["kind"].upper() == "FIX-CHAIN" for x in st.get("decisions", [])) else
                   "a NEEDS-JORGE question" if "NEEDS-JORGE" in f"{a.question} {a.choice}".upper() else
                   "an option without a recommendation" if not (a.choice.strip() and a.why.strip()) else None)
+        if kind == "SMALL-ASK" and (a.source or "").strip() not in SMALL_ASKS:
+            sys.exit(f"tempo_state: a SMALL-ASK needs --from naming its section: one of {', '.join(SMALL_ASKS)} "
+                     "(orchestrator 4.5.2). Any other stop is its own kind, with its esc file, spec.md or plan.md.")
         if refuse:
             sys.exit(f"tempo_state: autopilot does not accept {refuse} (orchestrator 4.5.1). Write the esc file, "
                      f"run `wait`, and ask Jorge.")

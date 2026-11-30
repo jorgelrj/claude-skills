@@ -17,7 +17,8 @@ import tempo_ci  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
 # runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
-# joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`).
+# joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
+# protection.json or protection.err (its classic protection, or gh's error for it).
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
@@ -30,6 +31,14 @@ def out(name, code=0):
 if a[:2] == ["pr", "view"]: out("pr.json")
 if a[:2] == ["pr", "checks"]: out("checks.json", int((d / "checks.exit").read_text()) if (d / "checks.exit").exists() else 0)
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
+if a[:1] == ["api"] and "/rules/branches/" in a[1]:
+    if (d / "rules.err").exists():
+        sys.stderr.write((d / "rules.err").read_text()); sys.exit(1)
+    out("rules.json")
+if a[:1] == ["api"] and a[1].endswith("/protection"):
+    if (d / "protection.err").exists():
+        sys.stderr.write((d / "protection.err").read_text()); sys.exit(1)
+    out("protection.json")
 if a[:1] == ["api"]: out("job-" + a[1].rsplit("/", 1)[-1] + ".json")
 if a[:2] == ["run", "list"]: out("runs-prt.json" if "--event" in a else "runs.json")
 if a[:2] == ["run", "download"]:
@@ -102,6 +111,30 @@ class Stub(unittest.TestCase):
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), "RED: ci-gate\n")
         self.put("pr.json", {**PR, "state": "MERGED"})
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), f"MERGED: {PR['url']}\n")
+
+    def test_approvals_reads_rulesets_and_classic_protection(self):
+        def approvals():
+            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "approvals", "--base", "main", "--repo", str(self.tmp)],
+                               capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+        self.put("rules.json", []); self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: 0\n")
+        self.put("rules.json", [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": 1}}])
+        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")
+        (self.tmp / "protection.err").unlink()
+        self.put("protection.json", {"required_pull_request_reviews": {"required_approving_review_count": 2}})
+        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
+        self.put("rules.json", []); self.put("protection.err", "gh: Must have admin rights to Repository. (HTTP 403)\n")
+        self.assertEqual(approvals(), "APPROVALS: UNKNOWN  WHY: gh api repos/{owner}/{repo}/branches/main/protection: gh: Must have admin rights to Repository. (HTTP 403)\n")
+        self.put("rules.json", [{"type": "pull_request", "parameters": {"required_approving_review_count": 0, "require_code_owner_review": True}}])
+        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")  # a code owner must approve
+        # the rulesets call fails: the protection still answers, and UNKNOWN only when it finds none
+        self.put("rules.err", "gh: Not Found (HTTP 404)\n")
+        (self.tmp / "protection.err").unlink()
+        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
+        self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: UNKNOWN  WHY: gh api repos/{owner}/{repo}/rules/branches/main: gh: Not Found (HTTP 404)\n")
 
     def test_watch_survives_gh_that_does_not_answer(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n")

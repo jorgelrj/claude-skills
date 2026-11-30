@@ -4,7 +4,7 @@
 Used by the CI-WAIT stage (orchestrator 3.12.1), which runs after SHIP when `limits.ci_rounds` is above 0.
 TEMPO never merges: the repo's CI (or Jorge) does. This script only reads the PR with `gh`.
 
-Usage: tempo_ci.py <command> --pr N [--repo DIR]
+Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base instead of --pr)
   watch   --pr N [--poll S] [--max S] [--require NAME]...
                                         poll `gh pr view` and `gh pr checks` every --poll seconds (default 60)
                                         for at most --max seconds (default 3600), then print one line and exit 0:
@@ -35,6 +35,15 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]
                                         still gives that step's log, read through the job's steps. A job cancelled
                                         with no failed step of its own counts under CANCELLED, not NO-EVIDENCE,
                                         unless no check in the round failed on its own (a runner died).
+  approvals --base BRANCH              how many approving reviews a PR into BRANCH needs, from the branch's rulesets
+                                        (`gh api repos/{owner}/{repo}/rules/branches/BRANCH`, readable by anyone who
+                                        can read the repo) and its classic protection (needs admin). Prints one line:
+                                          APPROVALS: <n>  FROM: rules|protection   n reviews required (the highest)
+                                          APPROVALS: 0                             none required
+                                          APPROVALS: UNKNOWN  WHY: <gh error>      none found, and the rulesets or the
+                                                                                   protection could not be read
+                                        A required code-owner review counts as one.
+                                        TEMPO's reviewers never approve on GitHub, so n above 0 means the PR waits on Jorge.
 Exit 0 ok, 1 gh failed or usage error.
 """
 import argparse
@@ -254,9 +263,42 @@ def collect(cwd, pr, out, lines, artifact):
     return 0
 
 
+def reviews(rule, count, owners):
+    """Approving reviews a rule needs; a code-owner review needs at least one even with a count of 0."""
+    return max(int(rule.get(count) or 0), 1 if rule.get(owners) else 0)
+
+
+def approvals(cwd, base):
+    need, src, unread = 0, None, None
+    try:
+        for r in json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/rules/branches/{base}") or "[]"):
+            n = reviews(r.get("parameters") or {}, "required_approving_review_count", "require_code_owner_review") \
+                if r.get("type") == "pull_request" else 0
+            if n > need:
+                need, src = n, "rules"
+    except (RuntimeError, ValueError) as e:
+        unread = e  # an older GHES, a 403, the network: the protection may still answer
+    try:
+        prot = json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/branches/{base}/protection") or "{}")
+        n = reviews(prot.get("required_pull_request_reviews") or {}, "required_approving_review_count",
+                    "require_code_owner_reviews")
+        if n > need:
+            need, src = n, "protection"
+    except (RuntimeError, ValueError) as e:
+        if "not protected" not in str(e).lower():  # 404 Branch not protected is an answer; 403 is not
+            unread = unread or e
+    if not need and unread:
+        print(f"APPROVALS: UNKNOWN  WHY: {unread}"); return 0
+    print(f"APPROVALS: {need}  FROM: {src}" if need else "APPROVALS: 0")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_ci.py", description="TEMPO CI wait")
     sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("approvals")
+    s.add_argument("--base", required=True)
+    s.add_argument("--repo", default=".")
     for name in ("watch", "collect"):
         s = sp.add_parser(name)
         s.add_argument("--pr", required=True)
@@ -271,6 +313,8 @@ def main(argv=None):
             s.add_argument("--artifact", default="ai-review")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "approvals":
+            return approvals(a.repo, a.base)
         if a.cmd == "watch":
             return watch(a.repo, a.pr, a.poll, a.max, a.require)
         return collect(a.repo, a.pr, a.out, a.lines, a.artifact)

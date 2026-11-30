@@ -2,7 +2,7 @@
 Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 
 ## 1 Scope
-- Branch: {{branch}} at {{commit hash}} (tree {{tree hash}})
+- Branch: {{branch}} at {{commit hash}} (tree {{tree hash}}){{; JOINT mode: one such line per repo, prefixed `<repo>:`}}
 - Criteria source: {{spec.md §3 | repro.md §5 | plan slice | wo-01.md §2}}
 
 ## 2 Environment
