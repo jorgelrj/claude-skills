@@ -97,5 +97,65 @@ class Shipped(unittest.TestCase):
         self.assertTrue(self.exists())
 
 
+
+class Prune(unittest.TestCase):
+    """A work-order branch merged into the task branch, then FOLD, then an UPDATE onto a newer base."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.git("init", "-q", "-b", "main")
+        self.commit("base.txt", "base")
+        self.git("switch", "-q", "-c", "feat/1")
+        self.git("switch", "-q", "-c", "tempo/1-wo-01")
+        self.commit("a.txt", "a")
+        self.commit("a.txt", "fixup! a", text="a2")
+        self.git("switch", "-q", "feat/1")
+        self.git("merge", "-q", "--no-ff", "tempo/1-wo-01", "-m", "Merge a")
+
+    def git(self, *a, env=None):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+    def commit(self, name, msg, text=None):
+        (self.repo / name).write_text(text or msg)
+        self.git("add", name)
+        self.git("commit", "-q", "-m", msg)
+
+    def fold(self):
+        self.git("rebase", "-q", "-i", "--autosquash", "--no-rebase-merges", "main",
+                 env={**os.environ, "GIT_SEQUENCE_EDITOR": ":"})
+
+    def update(self):
+        self.git("switch", "-q", "main")
+        self.commit("other.txt", "base moved")
+        self.git("switch", "-q", "feat/1")
+        self.git("rebase", "-q", "main")
+
+    def prune(self):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "prune", "--repo", str(self.repo),
+                            "--task-branch", "feat/1", "--base-branch", "main", "--branch", "tempo/1-wo-01"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_fold_is_deleted(self):
+        self.fold()
+        self.assertIn("(folded)", self.prune())
+
+    def test_fold_then_update_is_deleted(self):
+        self.fold()
+        self.update()
+        self.assertIn("(folded)", self.prune())
+
+    def test_work_not_in_task_branch_is_kept(self):
+        self.fold()
+        self.update()
+        self.git("switch", "-q", "tempo/1-wo-01")
+        self.commit("b.txt", "b")
+        self.git("switch", "-q", "feat/1")
+        self.assertRegex(self.prune(), r"KEPT tempo/1-wo-01 \(\d+ commits not in feat/1\)")
+
+
 if __name__ == "__main__":
     unittest.main()
