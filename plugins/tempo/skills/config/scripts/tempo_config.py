@@ -781,19 +781,28 @@ def keep_out(cfg):
 # Mode, MSYS=winsymlinks:nativestrict), and nothing noticed (#97). On Windows (uname MINGW*, MSYS*, CYGWIN*) it falls
 # back to a directory junction, then to a copy with a warning; anywhere, a result that does not resolve exits 1.
 # A link that already resolves to SRC stays; any other link at DST (broken, self-pointing, stale) is removed first.
-# A real folder or file at DST is left alone with a warning, since `ln -sfn` onto a folder puts the link inside it.
+# A fallback copy is listed in the worktree's own git dir (tempo-copies, outside the tree, so nothing to stage); a rerun
+# deletes a listed copy and tries the link again, so the copy never goes stale and becomes a link once Windows allows
+# it. Any other real folder or file at DST is left alone with a warning: `ln -sfn` onto a folder puts the link inside.
+# `cmd //c mklink //J`: MSYS turns a lone `/J` into a path (C:/Program Files/Git/J); `//J` reaches cmd as `/J`, the
+# same escape as `//c`. mklink's output is kept for the copy WARN, so the reason a junction failed is visible.
 LINK_FN = r"""tempo_link() {
-  s=$1 d=$2 win=
+  s=$1 d=$2 win= m= jerr=
   case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
   if [ ! -e "$s" ]; then echo "WARN: worktree.link: $s does not exist, so $d is not linked" >&2; return 0; fi
   [ "$d" -ef "$s" ] && return 0
+  m=$(git -C "$(dirname "$d")" rev-parse --absolute-git-dir 2>/dev/null) && m="$m/tempo-copies"
   if [ -L "$d" ]; then
     rm -f "$d" 2>/dev/null
     if [ -L "$d" ] && [ -n "$win" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; fi
     if [ -L "$d" ]; then echo "ERROR: worktree.link: cannot remove the old link $d" >&2; return 1; fi
   fi
+  if [ -e "$d" ] && [ -n "$m" ] && grep -qxF -- "$d" "$m" 2>/dev/null; then
+    rm -rf "$d"
+    grep -vxF -- "$d" "$m" > "$m.tmp"; mv -f "$m.tmp" "$m"
+  fi
   if [ -e "$d" ]; then
-    echo "WARN: worktree.link: $d exists and is not a link (an earlier copy?); left as it is" >&2; return 0
+    echo "WARN: worktree.link: $d exists and is not a link or a copy setup made; left as it is" >&2; return 0
   fi
   if [ -n "$win" ]; then MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -sn "$s" "$d" 2>/dev/null
   else ln -sn "$s" "$d"; fi
@@ -801,15 +810,16 @@ LINK_FN = r"""tempo_link() {
   if [ -z "$win" ]; then echo "ERROR: worktree.link: $d does not resolve to $s after ln -s" >&2; return 1; fi
   if [ -L "$d" ]; then rm -f "$d"; fi
   if [ -d "$s" ] && [ ! -e "$d" ]; then
-    cmd //c mklink /J "$(cygpath -w "$d")" "$(cygpath -w "$s")" >/dev/null 2>&1
+    jerr=$(cmd //c mklink //J "$(cygpath -w "$d")" "$(cygpath -w "$s")" 2>&1 | tr -d '\r')
     if [ "$d" -ef "$s" ]; then echo "NOTE: worktree.link: $d is a directory junction to $s (no symlink permission)" >&2; return 0; fi
     if [ -L "$d" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; rm -f "$d" 2>/dev/null; fi
   fi
   if [ ! -e "$d" ] && [ ! -L "$d" ] && cp -R "$s" "$d" && [ -e "$d" ]; then
-    echo "WARN: worktree.link: copied $s to $d, not linked (no symlink or junction): turn on Windows Developer Mode for symlinks" >&2
+    if [ -n "$m" ]; then printf '%s\n' "$d" >> "$m"; fi
+    echo "WARN: worktree.link: copied $s to $d, not linked (no symlink or junction${jerr:+: mklink said $jerr}); setup refreshes the copy on a rerun; turn on Windows Developer Mode for symlinks" >&2
     return 0
   fi
-  echo "ERROR: worktree.link: $d does not resolve to $s (symlink, junction and copy all failed)" >&2; return 1
+  echo "ERROR: worktree.link: $d does not resolve to $s (symlink, junction and copy all failed${jerr:+; mklink said $jerr})" >&2; return 1
 }"""
 # On one line, so each link step stands alone: an agent may run the printed lines one at a time.
 LINK_FN = "".join(l.strip() + (" " if l.rstrip().endswith(("{", "then", "else")) else "; ")

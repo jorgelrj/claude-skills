@@ -506,7 +506,7 @@ class Config(unittest.TestCase):
         self.assertEqual(dst.resolve(), src)
         dst.unlink()
         dst.mkdir()  # a real folder (an earlier copy): `ln -sfn` would have put a link inside it
-        self.assertIn("exists and is not a link", self.run_setup(steps, env))
+        self.assertIn("exists and is not a link or a copy setup made", self.run_setup(steps, env))
         self.assertEqual(list(dst.iterdir()), [])
         dst.rmdir()
         shutil.rmtree(src)  # no source: warn, link nothing
@@ -521,8 +521,13 @@ class Config(unittest.TestCase):
 
     WINDOWS = {"uname": "echo MINGW64_NT-10.0-26100", "cygpath": 'echo "$2"',
                "ln": 'eval d=\\${$#}; /bin/ln -s "$(basename "$d")" "$d"'}  # no symlink permission: a self-pointing link
-    JUNCTION = ('[ "$2" = mklink ] && [ "$3" = /J ] && exec /bin/ln -s "$5" "$4"; '
-                '[ "$2" = rmdir ] && exec rm -f "$3"; exit 1')  # `cmd //c mklink /J <link> <target>`, as a symlink here
+    # A fake `cmd` that sees its switches the way Git Bash hands them over: MSYS turns `//c` into `/c` and an
+    # unescaped `/J` into a path (C:/Program Files/Git/J), which mklink rejects. A junction is a symlink here.
+    MSYS_ARGS = ('conv() { case "$1" in //*) printf %s "${1#/}" ;; /*) printf %s "C:/Program Files/Git$1" ;; '
+                 '*) printf %s "$1" ;; esac; }; [ "$(conv "$1")" = /c ] || exit 1; ')
+    JUNCTION = MSYS_ARGS + ('[ "$2" = mklink ] && [ "$(conv "$3")" = /J ] && exec /bin/ln -s "$5" "$4"; '
+                            '[ "$2" = rmdir ] && exec rm -f "$3"; echo "The syntax of the command is incorrect."; exit 1')
+    NO_JUNCTION = MSYS_ARGS + 'echo "Local NTFS volumes are required to complete the operation."; exit 1'
 
     def test_setup_on_windows_falls_back_to_a_junction(self):
         wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.JUNCTION})
@@ -530,14 +535,16 @@ class Config(unittest.TestCase):
         dst = wt / "app" / ".fvm"
         self.assertIn(f"NOTE: worktree.link: {dst} is a directory junction to {self.repo / 'app' / '.fvm'}", err)
         self.assertEqual(dst.resolve(), self.repo / "app" / ".fvm")
-        self.assertIn("mklink /J", steps)
+        self.assertIn("mklink //J", steps)
         self.assertIn("cygpath -w", steps)
         self.assertEqual(self.run_setup(steps, env), "")  # a rerun finds the junction resolves and keeps it
 
     def test_setup_on_windows_copies_when_no_junction_and_fails_when_nothing_works(self):
-        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": "exit 1"})
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
         dst = wt / "app" / ".fvm"
-        self.assertIn("WARN: worktree.link: copied", self.run_setup(steps, env))
+        err = self.run_setup(steps, env)
+        self.assertIn("WARN: worktree.link: copied", err)
+        self.assertIn("Local NTFS volumes are required", err)  # mklink's own reason reaches the WARN
         self.assertFalse(dst.is_symlink())
         self.assertEqual((dst / "flutter_sdk").read_text(), "sdk")
         shutil.rmtree(dst)
@@ -549,6 +556,32 @@ class Config(unittest.TestCase):
         wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": "exit 1", "cp": "exit 1"})
         self.assertIn("ERROR: worktree.link:", self.run_setup(steps, env, code=1))
         self.assertFalse(os.path.lexists(wt / "app" / ".fvm"))
+
+    def test_setup_on_windows_refreshes_a_fallback_copy_and_links_once_it_can(self):
+        wt, steps, env = self.link_setup(fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
+        src, dst = self.repo / "app" / ".fvm", wt / "app" / ".fvm"
+        self.run_setup(steps, env)
+        (src / "flutter_sdk").write_text("sdk 2")  # the SDK moves on: a rerun refreshes the copy
+        self.assertIn("WARN: worktree.link: copied", self.run_setup(steps, env))
+        self.assertEqual((dst / "flutter_sdk").read_text(), "sdk 2")
+        self.assertEqual(sorted(p.name for p in dst.iterdir()), ["flutter_sdk"])  # the mark is not in the folder
+        (self.tmp / "bin" / "cmd").write_text(f"#!/bin/sh\n{self.JUNCTION}\n")  # junctions work now
+        self.assertIn("directory junction", self.run_setup(steps, env))
+        self.assertEqual(dst.resolve(), src)
+        (self.tmp / "bin" / "cmd").write_text(f"#!/bin/sh\n{self.NO_JUNCTION}\n")
+        (self.repo / ".env.local").write_text("a=1")  # a file: the copy is marked the same way
+        wt, steps, env = self.link_setup(link=".env.local", fakes={**self.WINDOWS, "cmd": self.NO_JUNCTION})
+        self.run_setup(steps, env)
+        (self.repo / ".env.local").write_text("a=2")
+        self.run_setup(steps, env)
+        self.assertEqual((wt / ".env.local").read_text(), "a=2")
+        (self.tmp / "bin" / "ln").unlink()  # Developer Mode on: ln -s works
+        self.assertEqual(self.run_setup(steps, env), "")
+        self.assertTrue((wt / ".env.local").is_symlink())
+        (wt / ".env.local").unlink()
+        (wt / ".env.local").write_text("mine")  # a file setup did not copy stays
+        self.assertIn("exists and is not a link or a copy setup made", self.run_setup(steps, env))
+        self.assertEqual((wt / ".env.local").read_text(), "mine")
 
     def test_setup_copy_refreshes_on_a_rerun_and_never_nests(self):
         self.write(OLD.replace("link: [app/.fvm]", "copy: [app/.fvm, .env.local]"))
