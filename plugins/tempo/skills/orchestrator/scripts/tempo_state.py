@@ -32,8 +32,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   in-flight list; then exits 0. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
                                                  (record a decision autopilot accepted; writes decisions.md.
-                                                  Refuses the stop kinds of orchestrator 4.5.1, and a question
-                                                  that reads like a missing source unless --not-a-source)
+                                                  Refuses the stop kinds of orchestrator 4.5.1, LOOP-LIMIT when
+                                                  the last log is a QA FAIL at the limit, a second FIX-CHAIN,
+                                                  a NEEDS-JORGE question, a blank --choice or --why, and a
+                                                  question that reads like a missing source unless --not-a-source)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED   (logging findings-rN.md raises the review count to N, and
                                                    qa-rN.md under QA or CI-WAIT (qa-joint-rN.md under JOINT-QA) the QA count; a QA
                                                    or joint QA FAIL past the limit prints the line `bump` prints, and exit 0;
@@ -95,7 +97,8 @@ RESULTS = ["PASS", "FAIL", "BLOCKED"]
 WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
 # A label or output left with a template hole: "scout-", "explore/.md", "<LENS>".
 UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$")
-# Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, and refuses a question
+# Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
+# FAIL at the limit, a second FIX-CHAIN, a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED"}
 MISSING_SOURCE = re.compile(
@@ -570,6 +573,16 @@ def main(argv=None):
         kind = a.kind.upper()
         if kind in STOP_KINDS:
             sys.exit(f"tempo_state: autopilot does not accept {kind} (orchestrator 4.5.1). Write the esc file, "
+                     f"run `wait`, and ask Jorge.")
+        last, c = (st["log"] or [[None] * 3])[-1], st["counters"]
+        qa_limit = last[-3] in ("QA", "JOINT-QA") and last[-1] == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
+        refuse = ("a LOOP-LIMIT from QA" if kind == "LOOP-LIMIT" and qa_limit else
+                  "the second FIX-CHAIN" if kind == "FIX-CHAIN" and any(
+                      x["kind"].upper() == "FIX-CHAIN" for x in st.get("decisions", [])) else
+                  "a NEEDS-JORGE question" if "NEEDS-JORGE" in f"{a.question} {a.choice}".upper() else
+                  "an option without a recommendation" if not (a.choice.strip() and a.why.strip()) else None)
+        if refuse:
+            sys.exit(f"tempo_state: autopilot does not accept {refuse} (orchestrator 4.5.1). Write the esc file, "
                      f"run `wait`, and ask Jorge.")
         if not a.not_a_source and MISSING_SOURCE.search(f"{a.question} {a.choice}"):
             sys.exit("tempo_state: this reads like a missing source (orchestrator 4.5.1.1). A stand-in for something "

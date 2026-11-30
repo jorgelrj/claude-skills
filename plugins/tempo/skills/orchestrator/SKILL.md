@@ -335,7 +335,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 | GATE-PR | the end of the run, not a question: Jorge reviews the decisions and merges |
 | GATE-PR with a HIGH known risk (3.10.6.1.1) | a confirmed HIGH ships only on Jorge's word; under CI-WAIT a green CI could merge it unseen |
 
-4.5.1.1 A stand-in is not a recommendation. "An option exists" is not enough to accept a stop. IF the only options replace something Jorge, the ticket or a linked doc named as the source (an asset, a design or its version, copy text, a linked ticket's content, a product choice the ticket leaves to that source), THEN it is MISSING-SOURCE or NEEDS-JORGE, not a decision. Never record one with `<state> decide`: the script refuses the kinds in 4.5.1 and questions that read like a missing source.
+4.5.1.1 A stand-in is not a recommendation. "An option exists" is not enough to accept a stop. IF the only options replace something Jorge, the ticket or a linked doc named as the source (an asset, a design or its version, copy text, a linked ticket's content, a product choice the ticket leaves to that source), THEN it is MISSING-SOURCE or NEEDS-JORGE, not a decision. Never record one, or any other 4.5.1 stop, with `<state> decide`. The script refuses the kinds that always stop, LOOP-LIMIT while the last log is a QA FAIL at the limit, a second FIX-CHAIN, a question marked NEEDS-JORGE, a blank choice or reason, and questions that read like a missing source. It cannot see a LOOP-LIMIT from an integrate FAIL or an option the esc file, Spec §1 or `plan.md` left without a recommendation: those rest on you.
 
 4.5.2 These no longer stop. Accept the recommendation, record it (4.5.3) and continue at once:
 
