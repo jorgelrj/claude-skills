@@ -73,7 +73,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
-  wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only)
+  wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
+                                                 and prints, last, the line the question to Jorge starts with:
+                                                 TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>)
+  wait      <dir>                              (print that line again for the open wait, changing nothing: a reminder
+                                                 repeats it. Exit 1 when the task waits on nothing)
   agent     <dir> start ID --label L --output PATH [--prompt FILE]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
@@ -123,12 +127,18 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
 SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT"}
+STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
     r"(asset|attachment|prototype|design|figma)s? (is |are )?(missing|unavailable)|only (an )?(older|newer|other) version",
     re.IGNORECASE)
+
+
+def waiting_line(d, st):
+    """The first line of every message that asks Jorge something (orchestrator 4.2 step 3): fixed, so a person or a
+    watcher reading the session tells a question from a progress line."""
+    return f"TEMPO WAITING: {st['task']} {st['stage']} {(d / st['waiting']).as_posix()}"
 
 
 def now():
@@ -500,6 +510,10 @@ def main(argv=None):
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
     st = load(d)
+    if a.cmd == "wait" and not (a.file or a.clear):  # the reminder: read-only, no event
+        if not st.get("waiting"):
+            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
+        print(waiting_line(d, st)); return 0
     if a.cmd == "set":
         past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
@@ -622,7 +636,7 @@ def main(argv=None):
         elif a.file:
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
-            sys.exit("tempo_state: wait needs a file or --clear")
+            sys.exit("tempo_state: wait needs a file or --clear")  # unreachable: a bare `wait` returns early
     elif a.cmd == "decide" and a.accept_audit:
         if not (re.fullmatch(r"[0-9a-f]{7,64}", (a.hash or "").strip()) and (a.gate or "").strip()):
             sys.exit("tempo_state: --accept-audit needs --hash <tree or blob> and --gate '<Jorge's answer>'")
@@ -708,6 +722,7 @@ def main(argv=None):
         teardown(d, services_only=False)
     elif a.cmd == "wait" and a.file:
         teardown(d, services_only=True)
+        print(waiting_line(d, st))
     return 0
 
 

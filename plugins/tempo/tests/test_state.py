@@ -522,5 +522,30 @@ class OldState(Base):
         self.assertIn("| S-1 |", (self.d / "tracker.md").read_text())
 
 
+class Waiting(Base):
+    """#129: a question to Jorge starts with one fixed line, so a person or a watcher tells it from progress."""
+
+    def test_wait_prints_the_marker_last_and_a_bare_wait_repeats_it(self):
+        self.init()
+        line = f"TEMPO WAITING: T-001 TRIAGE {self.d.as_posix()}/esc-1.md"
+        out = self.state("wait", "esc-1.md").splitlines()
+        self.assertEqual(out[-1], line)
+        self.assertEqual((self.json()["status"], self.json()["waiting"]), ("WAITING-ON-JORGE", "esc-1.md"))
+        events = (self.d / "events.jsonl").read_text().splitlines()
+        self.assertEqual(self.state("wait"), line + "\n")  # the reminder changes nothing
+        self.assertEqual((self.d / "events.jsonl").read_text().splitlines(), events)
+        self.state("wait", "--clear")
+        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("waits on nothing", r.stderr)
+
+    def test_autopilot_never_accepts_an_ask(self):
+        self.init("--autopilot")
+        r = subprocess.run(self.cmd("decide", "ASK", "--question", "Another branch works the ticket. Go on?",
+                                    "--choice", "(a) go on", "--why", "w"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not accept ASK", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
