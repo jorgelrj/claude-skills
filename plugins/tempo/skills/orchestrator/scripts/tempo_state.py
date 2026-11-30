@@ -22,8 +22,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   action unless --next comes with it. --pr logs SHIP when the last
                                                   log entry is not SHIP. Stage DONE and status DONE, FAILED or
                                                   ABORTED tear the task down: every process it started stops, see
-                                                  tempo_procs.py. --critical on past TRIAGE needs --gate with
-                                                  Jorge's answer, which the state keeps)
+                                                  tempo_procs.py. --stage other than DONE on a DONE, FAILED or
+                                                  ABORTED task needs --status (RUNNING reopens it). --critical on
+                                                  past TRIAGE needs --gate with Jorge's answer, which the state keeps)
   watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
                                                  (wait on a background agent: prints STALL when F, events.jsonl and
                                                   every tempo_run run of the task were quiet --idle seconds (default
@@ -452,6 +453,8 @@ def main(argv=None):
             if not a.gate:
                 sys.exit("critical after triage needs Jorge's gate: pass --gate '<his answer>'")
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": "critical on", "answer": a.gate})
+        if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
+            sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
         if a.pr and (not st["log"] or st["log"][-1][-3] != "SHIP"):  # only a FOLD logs SHIP (3.12): the PR is its record
             st["log"].append([st.get("stage_since") or st["started"], now(), "SHIP", "pr.md", "PASS"])
             st["stage_since"] = now()

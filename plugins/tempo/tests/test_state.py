@@ -262,6 +262,23 @@ class Ship(Base):
         self.assertIn("## 7 Next action\n- NIL", (self.d / "state.md").read_text())
 
 
+    def test_an_ended_task_moves_stage_only_when_reopened(self):
+        self.init()
+        self.state("set", "--pr", "https://example.test/pull/1", "--stage", "DONE")
+        r = subprocess.run(self.cmd("set", "--stage", "BUILD"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the task is DONE; reopen it with --status RUNNING --stage BUILD", r.stderr)
+        self.assertEqual((self.json()["stage"], self.json()["status"]), ("DONE", "DONE"))
+        self.state("set", "--status", "RUNNING", "--stage", "BUILD", "--next", "Fix the PR comments")
+        st = self.json()
+        self.assertEqual((st["stage"], st["status"], st["pr"]), ("BUILD", "RUNNING", "https://example.test/pull/1"))
+        self.state("agent", "start", "a1", "--label", "builder", "--output", "report-01.md")
+        self.state("set", "--next", "Integrate")
+        self.assertIn("a1", self.json()["agents"])  # a reopened task keeps its agents in flight
+        self.state("set", "--stage", "DONE")
+        self.assertEqual(self.json()["status"], "DONE")
+
+
 class OldState(Base):
     def test_ci_wait_stage_and_its_counter(self):
         self.init()
