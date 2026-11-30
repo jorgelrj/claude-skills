@@ -382,6 +382,15 @@ class Config(unittest.TestCase):
         (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
         self.assertEqual(json.loads(self.cfg("validation")), {"root": str(self.tmp), "steps": [], "teardown": []})
 
+    def test_a_hand_set_default_branch_pattern_beats_the_remote_words(self):
+        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*g, "commit", "-qm", "x"], check=True)
+        subprocess.run([*g, "update-ref", "refs/remotes/origin/feature/X-1", "HEAD"], check=True)
+        names = lambda: json.loads(self.cfg("names", "--ticket", "X-2"))
+        self.assertEqual((names()["branch"], names()["branch_convention"]), ("feature/X-2", "remote branches: feature/ for feat"))
+        self.write(OLD.replace("git:\n", 'git:\n  branch: "{type}/{ticket}"\n'))  # the default, written by hand
+        self.assertEqual((names()["branch"], names()["branch_convention"]), ("feat/X-2", "config"))
+
     def test_qa_needs_must_name_an_earlier_surface(self):
         self.write(OLD + QA.replace("needs: [stack]", "needs: [coach-web]"))
         self.assertIn("qa.surfaces.api.needs: 'coach-web' is not a surface listed before it", self.cfg("check", code=1))

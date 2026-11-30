@@ -1279,8 +1279,8 @@ def main(argv=None):
                 return 1
             # The repo's convention: the config when a file sets the branch, else its remote branches' words.
             types = {k: str(v).strip("/") for k, v in (git.get("branch_types") or {}).items()}
-            defaults = load_yaml(DEFAULTS_PATH).get("git", {})
-            if git["branch"] != defaults.get("branch") or types:
+            set_by_file = any("branch" in ((layer.get("git") or {})) for kind, layer in info["_layers"] if kind != "default")
+            if set_by_file or types:
                 convention = "config"
             else:
                 types = remote_branch_types(info.get("repo") or a.repo)
