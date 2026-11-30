@@ -17,6 +17,12 @@ to cancel its own test run, and two seconds later the commands of three other ta
 agents died. A run is cancelled with `tempo_run.py stop <ID>`, a service with
 `tempo_procs.py stop`. TEMPO_ALLOW_KILL=1 in the command lets one through.
 
+It also denies an rm whose path holds a shell variable that is not guarded with ${NAME:?}:
+`F=...; rm -f $F/*.pdf`. Claude Code's own check stops such a command with a permission
+prompt ("Dangerous rm operation on possibly-empty variable path"), which reaches Jorge, not
+the agent, and on 2026-11-30 a QA agent's run stopped on it again and again (issue #132).
+The hook runs first and its deny reason tells the agent how to rewrite it, so Jorge never sees it.
+
 Outside TEMPO sessions it does nothing. Any error in the hook lets the command through.
 """
 import json
@@ -48,6 +54,179 @@ def detaches(command):
     return bool(AMP.search(bare))
 
 
+# What Claude Code's own check looks at (read from its source, 2.1.332): rm and rmdir by basename, after shell
+# keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
+# A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
+# when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc"}
+WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
+            "setsid", "ionice", "pkexec", "runuser", "xargs"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+HEREDOC = re.compile(r"""(?<!<)<<-?(?!<)\s*(['"]?)([A-Za-z_][\w.-]*)\1""")
+LEAD = re.compile(r"""\$(?:\{([^}]*)\}|[A-Za-z_]\w*|[0-9@*#?$!-])/""")
+GUARDED = re.compile(r"""(?:[A-Za-z_]\w*(?:\[[^\]]*\])?|[0-9]+|[@*#?$!-]):\?""")
+
+
+def _blank_heredocs(text):
+    """Blank heredoc bodies, but only up to a terminator that is there: a << that is a shift or sits in quotes
+    has none, and must not hide the rest of the command."""
+    lines, out, end = text.split("\n"), [], None
+    last = {x.strip(): k for k, x in enumerate(lines)}
+    for line in lines:
+        if end is not None:
+            out.append("")
+            if line.strip() == end:
+                end = None
+            continue
+        out.append(line)
+        m = HEREDOC.search(line)
+        if m and last.get(m.group(2), -1) >= len(out):
+            end = m.group(2)
+    return "\n".join(out)
+
+
+def _commands(text):
+    """Split a shell text into simple commands, each a list of raw words (quotes kept)."""
+    cmds, words, word, i, n = [], [], "", 0, len(text)
+    quote = None
+
+    def flush_word():
+        nonlocal word
+        if word:
+            words.append(word)
+        word = ""
+
+    def flush_cmd():
+        nonlocal words
+        flush_word()
+        if words:
+            cmds.append(words)
+        words = []
+
+    while i < n:
+        c = text[i]
+        if quote in ("'", "$'"):
+            word += c
+            if quote == "$'" and c == "\\" and i + 1 < n:
+                word += text[i + 1]
+                i += 1
+            elif c == "'":
+                quote = None
+        elif quote == '"':
+            word += c
+            if c == "\\" and i + 1 < n:
+                word += text[i + 1]
+                i += 1
+            elif c == '"':
+                quote = None
+        elif c == "\\" and i + 1 < n:
+            if text[i + 1] != "\n":
+                word += c + text[i + 1]
+            i += 1
+        elif c in "'\"":
+            quote = c
+            word += c
+        elif c == "#" and not word:
+            while i + 1 < n and text[i + 1] != "\n":
+                i += 1
+        elif c in " \t":
+            flush_word()
+        elif c in ";&|\n()`":
+            flush_cmd()
+        elif c == "$" and i + 1 < n and text[i + 1] == "'":
+            quote = "$'"
+            word += "$'"
+            i += 1
+        elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            flush_cmd()
+            i += 1
+        else:
+            word += c
+        i += 1
+    flush_cmd()
+    return cmds
+
+
+def _unquote(word):
+    if len(word) >= 2 and word[0] == word[-1] == "'":
+        return word[1:-1]
+    if len(word) >= 2 and word[0] == word[-1] == '"':
+        return re.sub(r'\\([$"`\\])', r"\1", word[1:-1])
+    return None
+
+
+def _risky(word, expanded=False):
+    if word.startswith("'") and not expanded:
+        return False
+    m = LEAD.match(word.replace('"', "").replace("'", "") if expanded else word.replace('"', ""))
+    return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
+
+
+def _check(words, depth, expanded=False):
+    i, n = 0, len(words)
+    while i < n:
+        w = words[i]
+        if w in KEYWORDS or re.match(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=", w):
+            i += 1
+            continue
+        if w in WRAPPERS:
+            i += 1
+            while i < n and (words[i].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
+                takes = re.fullmatch(r"-[A-Za-z]", words[i]) and i + 1 < n and not words[i + 1].startswith("-")
+                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
+            continue
+        break
+    if i >= n:
+        return None
+    name = os.path.basename(words[i].lstrip("\\"))
+    rest = words[i + 1:]
+    if name in ("rm", "rmdir"):
+        skip = False
+        for w in rest:
+            if skip:
+                skip = False
+                continue
+            if re.fullmatch(r"[0-9]*(?:[<>]{1,2}|&>>?|>&|<&)", w):
+                skip = True
+                continue
+            if re.match(r"[0-9]*(?:[<>]|&>)", w):
+                continue
+            if _risky(w, expanded):
+                return " ".join(words[i:])
+        return None
+    if name == "eval" and depth < 3:
+        script = " ".join(x if _unquote(x) is None else _unquote(x) for x in rest)
+        return unguarded_rm(script, depth + 1, expanded or any(x.startswith('"') for x in rest))
+    if name == "find":
+        for j, w in enumerate(rest):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                sub = []
+                for x in rest[j + 1:]:
+                    if x in ("\;", "';'", '";"', "+"):
+                        break
+                    sub.append(x)
+                hit = _check(sub, depth, expanded)
+                if hit:
+                    return hit
+        return None
+    if name in SHELLS and depth < 3:
+        for j, w in enumerate(rest[:-1]):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                script = _unquote(rest[j + 1])
+                if script is not None:
+                    return unguarded_rm(script, depth + 1, expanded or rest[j + 1].startswith('"'))
+    return None
+
+
+def unguarded_rm(command, depth=0, expanded=False):
+    """The first rm or rmdir (with its arguments) whose path starts with an unguarded variable, or None."""
+    for words in _commands(_blank_heredocs(command)):
+        hit = _check(words, depth, expanded)
+        if hit:
+            return hit
+    return None
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -55,7 +234,8 @@ def main():
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
-        if not kills:
+        rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
+        if not kills and not rm:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -77,6 +257,19 @@ def main():
         return 0
     procs = f"{SCRIPTS}/tempo_procs.py"
     task = open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+    if rm:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                f"TEMPO guard: `{rm}` deletes through a shell variable that could be empty, and Claude Code stops "
+                "that with a permission prompt that blocks the task until Jorge answers. Run it again with each "
+                "variable that starts an rm path written as \"${NAME:?}\" (rm -f \"${F:?}\"/*.pdf, \"${1:?}\"/x), "
+                "or with the literal path. Only if Jorge asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. "
+                "Do not ask the user."
+            ),
+        }}))
+        return 0
     if kills:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

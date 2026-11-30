@@ -579,6 +579,50 @@ class Guard(Base):
                     "python3 /p/tempo_ci.py collect --pr 7 --out o", f"python3 /p/tempo_ci.py watch --pr 7; {nh} x"):
             self.assertIn("deny", self.hook(cmd, bg=True, TEMPO_OWNER="4242"), cmd)
 
+    def test_rm_through_an_unguarded_variable_is_denied_only_in_a_tempo_session(self):
+        # Claude Code asks Jorge about these ("possibly-empty variable path"); the hook makes the agent rewrite them (#132).
+        qa = 'R="python3 /p/tempo_run.py --task /t"; F=/w/.tempo/T-001/examples/fixture; rm -f $F/*.pdf; ls $F'
+        self.assertEqual(self.hook(qa), "")  # no TEMPO session: the hook does nothing
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        task.mkdir(parents=True)
+        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True)
+        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
+        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        deny = (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", "rm -rf ${D}/build",
+                "cd /w && rm $1/x", "true && sudo rm -r $OUT/", "(rm -f $A/x)", "ls | xargs rm -f $B/", "rm -f \"${F:?}\"/a $G/b",
+                "rm -rf \"$TMPDIR\"/x", "x=1\nrm -f $x/y", "rm -f ${F:-/tmp/x}/y",
+                # the shapes Claude Code's parser reaches through (review of #133)
+                "for f in a b; do rm -f $D/$f; done", "if true; then rm -f $F/x; fi", "{ rm -f $F/x; }", "! rm -f $F/x",
+                "env rm -f $F/x", "time rm -f $F/x", "nice -n 5 rm -f $F/x", "exec rm -f $F/x", "F=1 rm -f $F/x",
+                "/bin/rm -f $F/x", "\\rm -f $F/x", "command -p rm $F/x", "sudo -u x rm $F/x", "timeout 5 rm $F/x",
+                "find . -name x -exec rm -f $F/{} \;", "bash -lc 'rm -f $F/x'", "sh -c \"rmdir $F/x\"", "rmdir $F/x",
+                "echo $(rm -f $F/x)",
+                # second review: a comment's apostrophe, a << that is no heredoc, \$ in a "..." script, eval, time -p
+                "# don't keep the old pdfs\nrm -f $F/*.pdf", "F=/w/fix  # the fixture's folder\nrm -f $F/*.pdf",
+                "cat <<< hello\nrm -f $F/x", "echo $((1<<b))\nrm -f $F/x", 'git commit -m "see <<EOF"\nrm -f $F/x',
+                'bash -c "F=/x; rm -f \\$F/*.pdf"', 'eval "rm -f $F/x"', "eval 'rm -f $F/x'", "time -p rm -f $F/x",
+                # third review: quotes the outer shell expands through, an ANSI-C string with an escaped quote
+                "bash -c \"rm -f '$F'/x\"", "echo $'it\\'s'\nrm -f $F/x")
+        for cmd in deny:
+            out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            self.assertIn('"${NAME:?}"', out["permissionDecisionReason"])
+        allow = ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
+                 "echo $F; rm -f a.txt", "git commit -m 'drop the rm $F/x line'", "grep -rn 'rm -f $F' .", "ls $F | grep rm",
+                 "npm run rm $X", "git rm --cached $F/x", "TEMPO_ALLOW_RM=1 rm -rf $F/x",
+                 # the hook's own advice passes for every kind of parameter, so an agent cannot loop on it
+                 'rm -f "${1:?}"/x', 'rm -f "${files[@]:?}"/x', 'rm -f "${$:?}"/x', 'rm -f "${F:?}/a"',
+                 # not paths Claude Code flags: no slash after the variable, a literal, a redirect, a variable mid-path
+                 'rm -rf "$DIR"', "rm -f 'report$1/x.pdf'", "rm -f /tmp/x.$$", "rm -f a.txt 2>$LOG/e", 'rm -f a.txt > "$OUT"/log',
+                 "rm -f /w/x/$NAME.pdf",
+                 # text that is not an rm: a quoted ; or |, a heredoc body
+                 'git commit -m "step 1; rm $F/x"', "gh pr create --body 'cleanup | rm -f $F/x'",
+                 "cat > s.sh <<'EOF'\nrm -f $F/x\nEOF\nls", "echo hi # step; rm -f $F/x", "echo a#b; ls")
+        for cmd in allow:
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

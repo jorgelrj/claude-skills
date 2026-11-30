@@ -151,7 +151,7 @@ agents/
   qa.md            per acceptance criterion, shown in the running API, web or mobile app, evidence in qa/ → qa-rN.md
 hooks/
   guard_push.py    refuses pushes of local tempo/ branches; in a TEMPO session also pushes to the base branch, force pushes other than --force-with-lease, remote branch deletes, gh pr merge, and pushes it cannot fully read
-  guard_spawn.py   in a TEMPO session, refuses detached starts (nohup, &, setsid, run_in_background) and kills by name (pkill, killall)
+  guard_spawn.py   in a TEMPO session, refuses detached starts (nohup, &, setsid, run_in_background) and kills by name (pkill, killall), and rm through an unguarded $VAR
   guard_write.py   in a TEMPO session, refuses Write and Edit by the reviewer, verifier, QA and scout outside their own documents
   check_update.py  at session start, says when a newer TEMPO is on GitHub main and gives the update commands
   hooks.json       the hooks above, plus SessionEnd teardown
@@ -351,6 +351,7 @@ On 2026-11-03 a `/tempo:plan --auto` in xipp (AV-5703) scouted and planned on th
 - New `/tempo:dash` and `tempo_dash.py`: the local page described under Dashboard. `tempo_state.py` and `tempo_run.py` append to `<task>/events.jsonl`, which gives the page finished agents and runs with times to the second. `state.json` and `state.md` are written through a temp file and a rename.
 - New `tempo_run.py stop <ID>`: ends one run, its worker and the command's process group, and nothing else. Until now a run could not be cancelled.
 - `guard_spawn.py` refuses `pkill` and `killall` in a TEMPO session and names `stop` instead. On 2026-11-11, with four tasks running on one Mac, a builder ran `pkill -f flutter_tester` to cancel its own test run; two seconds later the commands of three other tasks' agents ended with exit 137 and their sessions stopped. The link is not proven, but a kill by name on a shared machine is wrong either way. `kill <pid>` stays allowed, and `TEMPO_ALLOW_KILL=1` in the command lets one through when Jorge asks for it.
+- `guard_spawn.py` refuses, in a TEMPO session, an `rm` whose path holds a shell variable not written as `${NAME:?}` (`F=...; rm -f $F/*.pdf`, also inside `bash -c '...'`). Claude Code stops such a command with a "possibly-empty variable path" permission prompt that goes to Jorge, and on 2026-11-30 one QA run stopped on it several times (#132). The hook answers first, and its reason tells the agent to write `"${F:?}"` or the literal path, so the agent rewrites the command and carries on. It follows the shapes Claude Code's own check reaches (keywords like `do`/`then`, `VAR=x`, wrappers such as `sudo`, `env`, `xargs`, `/bin/rm`, `rmdir`, `find -exec rm`, `sh -c`) and skips what it skips (heredoc bodies, quoted text, redirects, single-quoted words). `TEMPO_ALLOW_RM=1` in the command lets one through when Jorge asks for it.
 - Tests for all of it: `python3 -m unittest discover -s tests -v`.
 
 ### Test load and safety (0.23.0)
