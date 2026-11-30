@@ -598,7 +598,11 @@ class Guard(Base):
                 "env rm -f $F/x", "time rm -f $F/x", "nice -n 5 rm -f $F/x", "exec rm -f $F/x", "F=1 rm -f $F/x",
                 "/bin/rm -f $F/x", "\\rm -f $F/x", "command -p rm $F/x", "sudo -u x rm $F/x", "timeout 5 rm $F/x",
                 "find . -name x -exec rm -f $F/{} \;", "bash -lc 'rm -f $F/x'", "sh -c \"rmdir $F/x\"", "rmdir $F/x",
-                "echo $(rm -f $F/x)")
+                "echo $(rm -f $F/x)",
+                # second review: a comment's apostrophe, a << that is no heredoc, \$ in a "..." script, eval, time -p
+                "# don't keep the old pdfs\nrm -f $F/*.pdf", "F=/w/fix  # the fixture's folder\nrm -f $F/*.pdf",
+                "cat <<< hello\nrm -f $F/x", "echo $((1<<b))\nrm -f $F/x", 'git commit -m "see <<EOF"\nrm -f $F/x',
+                'bash -c "F=/x; rm -f \\$F/*.pdf"', 'eval "rm -f $F/x"', "eval 'rm -f $F/x'", "time -p rm -f $F/x")
         for cmd in deny:
             out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny", cmd)
@@ -613,7 +617,7 @@ class Guard(Base):
                  "rm -f /w/x/$NAME.pdf",
                  # text that is not an rm: a quoted ; or |, a heredoc body
                  'git commit -m "step 1; rm $F/x"', "gh pr create --body 'cleanup | rm -f $F/x'",
-                 "cat > s.sh <<'EOF'\nrm -f $F/x\nEOF\nls")
+                 "cat > s.sh <<'EOF'\nrm -f $F/x\nEOF\nls", "echo hi # step; rm -f $F/x", "echo a#b; ls")
         for cmd in allow:
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 

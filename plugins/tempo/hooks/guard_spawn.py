@@ -58,16 +58,18 @@ def detaches(command):
 # keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
 # A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
 # when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
-KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc", "time"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc"}
 WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
-            "setsid", "ionice", "pkexec", "runuser", "eval", "xargs"}
+            "setsid", "ionice", "pkexec", "runuser", "xargs"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][\w.-]*)\1""")
+HEREDOC = re.compile(r"""(?<!<)<<-?(?!<)\s*(['"]?)([A-Za-z_][\w.-]*)\1""")
 LEAD = re.compile(r"""\$(?:\{([^}]*)\}|[A-Za-z_]\w*|[0-9@*#?$!-])/""")
 GUARDED = re.compile(r"""(?:[A-Za-z_]\w*(?:\[[^\]]*\])?|[0-9]+|[@*#?$!-]):\?""")
 
 
 def _blank_heredocs(text):
+    """Blank heredoc bodies, but only up to a terminator that is there: a << that is a shift or sits in quotes
+    has none, and must not hide the rest of the command."""
     lines, out, end = text.split("\n"), [], None
     for line in lines:
         if end is not None:
@@ -77,7 +79,7 @@ def _blank_heredocs(text):
             continue
         out.append(line)
         m = HEREDOC.search(line)
-        if m:
+        if m and any(x.strip() == m.group(2) for x in lines[len(out):]):
             end = m.group(2)
     return "\n".join(out)
 
@@ -120,6 +122,9 @@ def _commands(text):
         elif c in "'\"":
             quote = c
             word += c
+        elif c == "#" and not word:
+            while i + 1 < n and text[i + 1] != "\n":
+                i += 1
         elif c in " \t":
             flush_word()
         elif c in ";&|\n()`":
@@ -135,8 +140,10 @@ def _commands(text):
 
 
 def _unquote(word):
-    if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
+    if len(word) >= 2 and word[0] == word[-1] == "'":
         return word[1:-1]
+    if len(word) >= 2 and word[0] == word[-1] == '"':
+        return re.sub(r'\\([$"`\\])', r"\1", word[1:-1])
     return None
 
 
@@ -179,6 +186,9 @@ def _check(words, depth):
             if _risky(w):
                 return " ".join(words[i:])
         return None
+    if name == "eval" and depth < 3:
+        script = " ".join(x if _unquote(x) is None else _unquote(x) for x in rest)
+        return unguarded_rm(script, depth + 1)
     if name == "find":
         for j, w in enumerate(rest):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
