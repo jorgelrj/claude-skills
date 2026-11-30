@@ -16,7 +16,7 @@ runs in: earlier `cd`s, `env -C`/`sudo -D`, `-C`, `--git-dir`, and a `GIT_DIR=` 
 git word or exported earlier in the line (`export GIT_DIR=`, `GIT_DIR=x; export GIT_DIR`,
 `unset GIT_DIR`). Under `find -execdir`/`-okdir` the directory is each found one, so a push whose
 destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` appends words to
-(no -I/-i) has unknown refspecs and is not read as a bare push. Anything else it cannot read
+(no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Anything else it cannot read
 ($VAR refspecs) passes. Any error in the hook lets the command through.
 """
 import json
@@ -269,8 +269,8 @@ def bad_pushes(command, cwd, depth=0, gd=None):
                 out.append(f"--all would push {', '.join(local[:3])}")
             continue
         refspecs = args[1:]
-        if not refspecs and not appended:  # xargs appends the remote/refspecs: unknown
-            refspecs = ["HEAD"]
+        if not refspecs and not (appended and args):  # remote written, xargs appends the refspecs: unknown
+            refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
         for spec in refspecs:
             if "$" in spec or "`" in spec:
                 continue

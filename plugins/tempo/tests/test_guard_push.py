@@ -79,6 +79,8 @@ class BadPushes(unittest.TestCase):
             "echo x | xargs -0rI{} git push origin HEAD",
             "echo x | xargs -0ri git push origin",
             "echo x | xargs --replace git push origin",
+            "echo origin | xargs git push",  # stdin may hold only the remote: the current branch goes
+            "echo origin feat/x | xargs -r git push",
             "sudo -Eu bob git push origin HEAD",
         ):
             with self.subTest(command=command):
@@ -101,7 +103,6 @@ class BadPushes(unittest.TestCase):
             "find . -name push -print",
             "env -iS 'git push origin HEAD:feat/x'",
             "echo feat/x | xargs git push origin",
-            "echo origin feat/x | xargs -r git push",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bad(command), [])
