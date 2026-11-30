@@ -22,9 +22,10 @@ destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` 
 In a TEMPO session (the session's Claude Code process has registered a task that is still open, see
 tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a base branch (the open tasks'
 `base_branch`, which is `git.base_branch` at init, and origin's default branch), a force push other than
-`--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), and `gh pr merge` (`--auto` too). Outside one,
-only the tempo/ rule holds: pushing to a base branch, merging and force-pushing stay Jorge's own. `gh api` calls are
-not read. Any error in the hook lets the command through.
+`--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), a delete of a remote branch outside tempo/
+(`--delete`, `-d`, `:x`, `--prune`; deleting a pushed tempo/ branch is the cleanup), and `gh pr merge` (`--auto`
+too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging, force-pushing and deleting
+branches stay Jorge's own. `gh api` calls are not read. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -292,8 +293,9 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
                 shorts |= set(f[1:].partition("o")[0])
         if tempo and (flags & {"--force", "--mirror"} or "f" in shorts):
             out.append("a force push (--force, -f or --mirror; only --force-with-lease)")
-        if "--delete" in flags or "-d" in flags:
-            continue  # removing a pushed tempo/ branch is the cleanup, not the problem
+        deleting = "--delete" in flags or "d" in shorts
+        if tempo and "--prune" in flags:
+            out.append("a delete of remote branches (--prune)")
         if flags & {"--all", "--mirror", "--branches"}:
             if unknown:
                 out.append("--all under find -execdir (each found directory's tempo/ branches)")
@@ -313,6 +315,10 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
             if tempo and spec.startswith("+"):
                 out.append(f"a force push ({spec}; only --force-with-lease)")
             src, _, dst = spec.partition(":")
+            if deleting or (dst and not src.lstrip("+")):  # --delete x, or :x
+                if tempo and not short(dst or src).startswith(PREFIX):
+                    out.append(f"a delete of {short(dst or src)} (only tempo/ branches)")
+                continue  # removing a pushed tempo/ branch is the cleanup, not the problem
             dst = short(dst or src)
             if dst in ("HEAD", "@"):
                 if unknown:
@@ -342,8 +348,9 @@ def main():
             "permissionDecision": "deny",
             "permissionDecisionReason": (
                 "TEMPO guard: refused " + "; ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
-                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR, never pushes to the base branch "
-                "and force-pushes only the task branch, with --force-with-lease (orchestrator 5.6). Push only the task "
+                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR, never pushes to the base branch, "
+                "force-pushes only the task branch, with --force-with-lease, and deletes only tempo/ branches on a remote "
+                "(orchestrator 5.6). Push only the task "
                 "branch, named by `tempo_config.py names` after the repo's convention (feat/..., fix/...). If the task "
                 "branch itself is under tempo/, rename it first (orchestrator 3.12) and push the new name. For anything "
                 "else here, raise HARD-TO-UNDO with the exact command for Jorge to run. Never work around this hook."

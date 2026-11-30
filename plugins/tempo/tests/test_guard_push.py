@@ -231,6 +231,12 @@ class TempoSession(unittest.TestCase):
             ("sh -c 'gh pr merge 12'", True),
             ("gh pr view 12 --json mergeable", False),
             ("git merge origin/develop", False),
+            ("git push origin --delete tempo/x-wo-01", False),
+            ("git push origin :tempo/x-wo-01", False),
+            ("git push -d origin tempo/x-wo-01 feat/old", True),
+            ("git push origin --delete feat/old", True),
+            ("git push origin :feat/old", True),
+            ("git push --prune origin 'refs/heads/*:refs/heads/*'", True),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
