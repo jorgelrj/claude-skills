@@ -590,15 +590,31 @@ class Guard(Base):
         sessions.mkdir(parents=True)
         owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
         (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
-        for cmd in (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", 'rm -rf "$DIR"', "rm -rf ${D}/build",
-                    "cd /w && rm $1", "true && sudo rm -r $OUT/", "(rm -f $A/x)", "ls | xargs rm -f $B/", "rm -f \"${F:?}\"/a $G/b",
-                    "rm -rf \"$TMPDIR\"/x", "x=1\nrm -f $x"):
+        deny = (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", "rm -rf ${D}/build",
+                "cd /w && rm $1/x", "true && sudo rm -r $OUT/", "(rm -f $A/x)", "ls | xargs rm -f $B/", "rm -f \"${F:?}\"/a $G/b",
+                "rm -rf \"$TMPDIR\"/x", "x=1\nrm -f $x/y", "rm -f ${F:-/tmp/x}/y",
+                # the shapes Claude Code's parser reaches through (review of #133)
+                "for f in a b; do rm -f $D/$f; done", "if true; then rm -f $F/x; fi", "{ rm -f $F/x; }", "! rm -f $F/x",
+                "env rm -f $F/x", "time rm -f $F/x", "nice -n 5 rm -f $F/x", "exec rm -f $F/x", "F=1 rm -f $F/x",
+                "/bin/rm -f $F/x", "\\rm -f $F/x", "command -p rm $F/x", "sudo -u x rm $F/x", "timeout 5 rm $F/x",
+                "find . -name x -exec rm -f $F/{} \;", "bash -lc 'rm -f $F/x'", "sh -c \"rmdir $F/x\"", "rmdir $F/x",
+                "echo $(rm -f $F/x)")
+        for cmd in deny:
             out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny", cmd)
             self.assertIn('"${NAME:?}"', out["permissionDecisionReason"])
-        for cmd in ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
-                    "echo $F; rm -f a.txt", "git commit -m 'drop the rm $F/x line'", "grep -rn 'rm -f $F' .", "ls $F | grep rm",
-                    "npm run rm $X", "git rm --cached $F"):
+        allow = ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
+                 "echo $F; rm -f a.txt", "git commit -m 'drop the rm $F/x line'", "grep -rn 'rm -f $F' .", "ls $F | grep rm",
+                 "npm run rm $X", "git rm --cached $F/x", "TEMPO_ALLOW_RM=1 rm -rf $F/x",
+                 # the hook's own advice passes for every kind of parameter, so an agent cannot loop on it
+                 'rm -f "${1:?}"/x', 'rm -f "${files[@]:?}"/x', 'rm -f "${$:?}"/x', 'rm -f "${F:?}/a"',
+                 # not paths Claude Code flags: no slash after the variable, a literal, a redirect, a variable mid-path
+                 'rm -rf "$DIR"', "rm -f 'report$1/x.pdf'", "rm -f /tmp/x.$$", "rm -f a.txt 2>$LOG/e", 'rm -f a.txt > "$OUT"/log',
+                 "rm -f /w/x/$NAME.pdf",
+                 # text that is not an rm: a quoted ; or |, a heredoc body
+                 'git commit -m "step 1; rm $F/x"', "gh pr create --body 'cleanup | rm -f $F/x'",
+                 "cat > s.sh <<'EOF'\nrm -f $F/x\nEOF\nls")
+        for cmd in allow:
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
 

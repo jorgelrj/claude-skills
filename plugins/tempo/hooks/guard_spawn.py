@@ -44,10 +44,6 @@ WATCH = re.compile(r"""[^;&|`$()<>\n]*tempo_(?:state|ci)\.py["']?\s+watch\s[^;&|
 # pkill, killall, and the same thing spelled with pgrep: kill $(pgrep ...), kill `pgrep ...`, pgrep ... | xargs kill
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
-# rm where a command starts (also as the start of a bash -c '...' script), with its arguments up to the next ; & | ) or newline.
-RMS = re.compile(r"""(?:^|[;&|(\n`]|-c\s+['"])\s*(?:sudo\s+|command\s+|xargs\s+(?:-\S+\s+)*)?rm(\s[^;&|)\n`]*)""")
-# $NAME, ${NAME}, $1, $@ ... but not ${NAME:?...}, which stops the command when NAME is empty.
-UNGUARDED = re.compile(r"\$(?:\{(?![A-Za-z_]\w*:\?)|[A-Za-z_0-9@*#?!$-])")
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
 
 
@@ -58,11 +54,158 @@ def detaches(command):
     return bool(AMP.search(bare))
 
 
-def unguarded_rm(command):
-    """The first rm argument list that deletes through an unguarded variable, or None."""
-    for m in RMS.finditer(command):
-        if UNGUARDED.search(m.group(1)):
-            return "rm" + m.group(1).rstrip()
+# What Claude Code's own check looks at (read from its source, 2.1.332): rm and rmdir by basename, after shell
+# keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
+# A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
+# when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc", "time"}
+WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
+            "setsid", "ionice", "pkexec", "runuser", "eval", "xargs"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+HEREDOC = re.compile(r"""<<-?\s*(['"]?)([A-Za-z_][\w.-]*)\1""")
+LEAD = re.compile(r"""\$(?:\{([^}]*)\}|[A-Za-z_]\w*|[0-9@*#?$!-])/""")
+GUARDED = re.compile(r"""(?:[A-Za-z_]\w*(?:\[[^\]]*\])?|[0-9]+|[@*#?$!-]):\?""")
+
+
+def _blank_heredocs(text):
+    lines, out, end = text.split("\n"), [], None
+    for line in lines:
+        if end is not None:
+            out.append("")
+            if line.strip() == end:
+                end = None
+            continue
+        out.append(line)
+        m = HEREDOC.search(line)
+        if m:
+            end = m.group(2)
+    return "\n".join(out)
+
+
+def _commands(text):
+    """Split a shell text into simple commands, each a list of raw words (quotes kept)."""
+    cmds, words, word, i, n = [], [], "", 0, len(text)
+    quote = None
+
+    def flush_word():
+        nonlocal word
+        if word:
+            words.append(word)
+        word = ""
+
+    def flush_cmd():
+        nonlocal words
+        flush_word()
+        if words:
+            cmds.append(words)
+        words = []
+
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            word += c
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            word += c
+            if c == "\\" and i + 1 < n:
+                word += text[i + 1]
+                i += 1
+            elif c == '"':
+                quote = None
+        elif c == "\\" and i + 1 < n:
+            if text[i + 1] != "\n":
+                word += c + text[i + 1]
+            i += 1
+        elif c in "'\"":
+            quote = c
+            word += c
+        elif c in " \t":
+            flush_word()
+        elif c in ";&|\n()`":
+            flush_cmd()
+        elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            flush_cmd()
+            i += 1
+        else:
+            word += c
+        i += 1
+    flush_cmd()
+    return cmds
+
+
+def _unquote(word):
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
+        return word[1:-1]
+    return None
+
+
+def _risky(word):
+    if word.startswith("'"):
+        return False
+    m = LEAD.match(word.replace('"', ""))
+    return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
+
+
+def _check(words, depth):
+    i, n = 0, len(words)
+    while i < n:
+        w = words[i]
+        if w in KEYWORDS or re.match(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=", w):
+            i += 1
+            continue
+        if w in WRAPPERS:
+            i += 1
+            while i < n and (words[i].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
+                takes = re.fullmatch(r"-[A-Za-z]", words[i]) and i + 1 < n and not words[i + 1].startswith("-")
+                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
+            continue
+        break
+    if i >= n:
+        return None
+    name = os.path.basename(words[i].lstrip("\\"))
+    rest = words[i + 1:]
+    if name in ("rm", "rmdir"):
+        skip = False
+        for w in rest:
+            if skip:
+                skip = False
+                continue
+            if re.fullmatch(r"[0-9]*(?:[<>]{1,2}|&>>?|>&|<&)", w):
+                skip = True
+                continue
+            if re.match(r"[0-9]*(?:[<>]|&>)", w):
+                continue
+            if _risky(w):
+                return " ".join(words[i:])
+        return None
+    if name == "find":
+        for j, w in enumerate(rest):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                sub = []
+                for x in rest[j + 1:]:
+                    if x in ("\;", "';'", '";"', "+"):
+                        break
+                    sub.append(x)
+                hit = _check(sub, depth)
+                if hit:
+                    return hit
+        return None
+    if name in SHELLS and depth < 3:
+        for j, w in enumerate(rest[:-1]):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                script = _unquote(rest[j + 1])
+                if script is not None:
+                    return unguarded_rm(script, depth + 1)
+    return None
+
+
+def unguarded_rm(command, depth=0):
+    """The first rm or rmdir (with its arguments) whose path starts with an unguarded variable, or None."""
+    for words in _commands(_blank_heredocs(command)):
+        hit = _check(words, depth)
+        if hit:
+            return hit
     return None
 
 
@@ -73,7 +216,7 @@ def main():
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
-        rm = unguarded_rm(command)
+        rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
         if not kills and not rm:
             if not (bg or detaches(command)):
                 return 0
@@ -102,9 +245,10 @@ def main():
             "permissionDecision": "deny",
             "permissionDecisionReason": (
                 f"TEMPO guard: `{rm}` deletes through a shell variable that could be empty, and Claude Code stops "
-                "that with a permission prompt that blocks the task until Jorge answers. Run the command again "
-                "with every variable in an rm path written as \"${NAME:?}\" (for example rm -f \"${F:?}\"/*.pdf), "
-                "or with the literal path. Nothing else in the command needs to change. Do not ask the user."
+                "that with a permission prompt that blocks the task until Jorge answers. Run it again with each "
+                "variable that starts an rm path written as \"${NAME:?}\" (rm -f \"${F:?}\"/*.pdf, \"${1:?}\"/x), "
+                "or with the literal path. Only if Jorge asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. "
+                "Do not ask the user."
             ),
         }}))
         return 0
