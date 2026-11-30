@@ -110,7 +110,7 @@ Run the stages the Task Card's ROUTE lists, in this order.
 
 ### 3.4 REPRODUCE (bug, always)
 - Call `reproducer` in mode REPRODUCE with `task.md` and `hypotheses.md` (if present) and the budget from config.
-- Pass the repro branch name from §1.7.
+- Pass the repro branch name from §1.7, `git.worktree_root` and the worktree setup command (3.8 step 2). It makes `<git.worktree_root>/<task-id>-repro` and works there; ROOT-CAUSE reuses it.
 - Output: `repro.md` §1–3 and a failing test committed on the repro branch.
 - IF §2 Result is NOT REPRODUCED, THEN raise NO-REPRO.
 
