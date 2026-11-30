@@ -171,20 +171,20 @@ For each wave:
 - Never run a whole platform suite to prove one change. `<cfg> targets --full` belongs to `/tempo:verify`, or to a change to the target's own setup (its config, a test helper every test loads, the toolchain pin), and then once on the base too.
 - Pass the task branch and the work-order branch names from §1.7.
 - It merges every WO branch into the task branch and writes `integration.md`.
-- IF FAIL, THEN return the failing orders to BUILD with the evidence (amend the order). This counts as a review round: run `<state> bump <dir> review` and follow 3.10.2. The REVIEW that follows the repaired integration does not bump again.
+- IF FAIL, THEN return the failing orders to BUILD with the evidence (amend the order). This counts as a review round: run `<state> bump <dir> review` and follow 3.10.2. The REVIEW that follows the repaired integration does not bump again. IF `bump` exits 2, THEN the orders still go back to BUILD and integrate again: only a PASS integration goes on to QA (3.10.6.4).
 - After the last wave integrates, continue.
 
 ### 3.10 REVIEW (all)
 1. Round number. Run `<state> bump <dir> review` before the reviewers start. The new count is N. Every review round counts, extensions and fixes after GATE-PR included.
 2. Limits. IF `bump` exits 1, THEN raise LOOP-LIMIT before reviewing. IF it exits 2, THEN follow 3.10.6. Do not review.
-3. Round kind. Round 1 is FULL. A later round is NARROW when all hold:
+3. Round kind. Round 1 is FULL, and so is a round with no `findings-r<N-1>.md` (integrate FAILs took the earlier counts, 3.9). A later round is NARROW when all hold:
    - 3.1 The fix diff, `git diff --shortstat <previous round head>..<head>`, changes `limits.narrow_fix_lines` lines or fewer.
    - 3.2 The amendment changed no criterion Jorge approved.
    - 3.3 The round does not follow a FIX-CHAIN re-spec.
    Otherwise it is FULL. Review-rules §2.1 says which lenses and diff a NARROW round uses.
 4. Review:
    - Depth comes from the lane (triage-rubric §3.3): QUICK for a pattern task and SLICE for a slice of a split task. Lenses come from review-rules §2.
-   - The previous round head is the head hash in `findings-r<N-1>.md` §1 Diff. Round 1 has none.
+   - The previous round head is the head hash in `findings-r<N-1>.md` §1 Diff. Round 1, and a round with no `findings-r<N-1>.md`, has none.
    - Call one `reviewer` per lens, in parallel, in one message. Pass: base and head commit, the integration worktree, the previous round head, kind, lens, depth, criteria source (`spec.md` §3, `repro.md` §5, the plan slice for a child task, or `task.md` for an S lane), rules file list, `docs.txt`, and the test command and the `targets:` entries (review-rules §3.1, tests that never run). Each writes `review/<lens>-rN.md`. S and M lanes: pass `model: sonnet` to the correctness and spec reviewers when the diff has 150 changed lines or fewer (`git diff --shortstat`).
    - Bug flow: the correctness reviewer also runs the sibling sweep from `repro.md` §7.
    - Verifier. IF every reviewer reports 0 candidates, THEN skip the verifier: write `findings-rN.md` yourself from the template with Result PASS and each lens's §3 Checked and clean. IF every candidate is LOW, THEN skip the verifier too and copy them to §5 Left open.
@@ -201,6 +201,7 @@ For each wave:
    - 6.1 Record each open confirmed finding as a known risk: one line in `spec.md` §1 (with a Changes line), and one line in `pr.md` §5 with its follow-up.
    - 6.2 Continue to QA. No escalation and no gate offers another fix round, GATE-PR included.
    - 6.3 Only Jorge's own words naming a higher limit (`/tempo:resume <task-id> review-limit <N>`) reopen review.
+   - 6.4 The hard stop ends only the finding-fix loop. An integrate FAIL still goes back to BUILD and integrates again (3.9); red never goes to QA. Code a QA FAIL changes (3.11) gets one NARROW round outside the counter: skip 3.10.1 and 3.10.2, review its fix diff, and record its confirmed findings as 6.1 says.
 
 ### 3.10.7 Findings after the PR is open
 A review that arrives after GATE-PR (an automated reviewer on the PR or the issue, Jorge's PR comments) is a review round, not a side task. In CI-WAIT (3.12.1), red checks and the CI review's blocking findings follow 3.12.1 instead and count as CI rounds; Jorge's own PR comments still follow this section.
@@ -219,7 +220,7 @@ A review that arrives after GATE-PR (an automated reviewer on the PR or the issu
 
 ### 3.12 SHIP (all)
 - Write `pr.md` from the template, using: Task Card §5, Spec §1 (or Repro §4 and §6, or the plan slice and plan §8 for a child task without a Spec), QA §3 Criteria results (always present), Findings §5, the integration diff stat.
-- SHIP SHALL NOT run without a PASS QA report on the current head. IF the tree moved after QA (`git rev-parse <QA head>^{tree}` differs from `git rev-parse <head>^{tree}`), THEN QA again first (3.10.7.3). FOLD keeps the tree, so it needs no new QA.
+- SHIP SHALL NOT run without a PASS QA report on the current head and a newest `integration.md` whose §5 Result is PASS. IF the tree moved after QA (`git rev-parse <QA head>^{tree}` differs from `git rev-parse <head>^{tree}`), THEN QA again first (3.10.7.3). FOLD keeps the tree, so it needs no new QA.
 - QA evidence goes outward as what was seen: per criterion the surface, the response excerpt or the screenshot. Upload the screenshots to the PR body or a PR comment. `.tempo/` paths never go outward (1.6.1).
 - Assumptions SHALL appear at the top of the PR body, before the summary list.
 - Autopilot decisions. IF `decisions.md` lists any decision, THEN copy each line to `pr.md` §8, and put them in the PR body right after the assumptions, under the heading "Decisions made on autopilot", in `pr.language`. Neither the heading nor its lines name TEMPO. Jorge reviews them there. Otherwise §8 is NIL and the PR body has no such heading.
