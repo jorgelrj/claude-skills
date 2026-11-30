@@ -48,6 +48,21 @@ class BadPushes(unittest.TestCase):
             "# push it\ngit push origin HEAD",
             "echo hi # it's fine\ngit push origin HEAD",
             "(git push origin HEAD)",
+            "env -i git push origin HEAD",
+            "env -i PATH=/usr/bin git push origin HEAD",
+            "env -u FOO -- git push origin HEAD",
+            "timeout 60 git push origin HEAD",
+            "timeout -k 5 --signal=TERM 60s git push origin HEAD",
+            "sudo -E git push origin HEAD",
+            "sudo -u bob git push origin HEAD",
+            "time git push origin HEAD",
+            "time -p git push origin HEAD",
+            "nice git push origin HEAD",
+            "nice -n 10 git push origin HEAD",
+            "nohup timeout 60 git push origin HEAD",
+            "{ git push origin HEAD; }",
+            "{ git push origin HEAD; } && echo ok",
+            "! git push origin HEAD",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -61,6 +76,8 @@ class BadPushes(unittest.TestCase):
             "FOO=1 git push origin $BRANCH",
             "echo 'git push origin HEAD; x'",
             "bash -lc 'git push origin HEAD:feat/x && echo ok'",
+            "timeout 60 git push origin HEAD:feat/x",
+            "{ git push origin HEAD:feat/x; }",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bad(command), [])
@@ -77,6 +94,26 @@ class BadPushes(unittest.TestCase):
             (f"sh -c 'cd {self.repo}' && git push origin HEAD", False),
             (f"( cd {self.repo} ); git push origin HEAD", False),
             (f"(cd {self.repo} && git push origin HEAD)", True),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(guard.bad_pushes(command, str(wt))), denied)
+
+    def test_other_repo(self):
+        # cwd is a worktree on feat/x; -C, --git-dir and GIT_DIR point the push at self.repo, on a tempo/ branch
+        wt = Path(tempfile.mkdtemp()) / "wt"
+        self.addCleanup(shutil.rmtree, wt.parent, True)
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/x", str(wt)], cwd=self.repo, check=True)
+        gd = Path(self.repo) / ".git"
+        for command, denied in (
+            (f"git -C {self.repo} push origin HEAD", True),
+            (f"git --git-dir {gd} push origin HEAD", True),
+            (f"git --git-dir={gd} push origin HEAD", True),
+            (f"git -C {self.repo} --git-dir .git push origin HEAD", True),
+            (f"GIT_DIR={gd} git push origin HEAD", True),
+            (f"env -i GIT_DIR={gd} git push origin HEAD", True),
+            (f"GIT_DIR={gd} git push origin HEAD:feat/x", False),
+            (f"FOO={gd} git push origin HEAD", False),
+            (f"git --git-dir {wt}/.git push origin HEAD", False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(guard.bad_pushes(command, str(wt))), denied)

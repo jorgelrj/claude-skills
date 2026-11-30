@@ -8,9 +8,12 @@ repo's convention (feat/..., fix/...), and this hook denies any `git push` whose
 destination is under tempo/: a named refspec, `HEAD` or a bare push while a tempo/
 branch is checked out, and `--all` or `--mirror` while a local tempo/ branch exists.
 `git push origin tempo/x:feat/x` passes: the remote name is what counts. Leading
-NAME=value words, `@` for HEAD and `sh -c '...'` (`bash -lc` too) are read through;
-the line is split on ;, &&, ||, | and & outside quotes. Anything it cannot
-read ($VAR refspecs) passes. Any error in the hook lets the command through.
+NAME=value words, wrapper commands with their options (`env -i`, `timeout 60`, `sudo -u x`,
+`time`, `nice -n 5`, `nohup`, `command`, `exec`), `{ ... }` groups, `!`, `@` for HEAD and
+`sh -c '...'` (`bash -lc` too) are read through; the line is split on ;, &&, ||, | and &
+outside quotes. The branch is read from the repo `-C`, `--git-dir` or a leading `GIT_DIR=`
+names. Anything it cannot read ($VAR refspecs) passes. Any error in the hook lets the
+command through.
 """
 import json
 import os
@@ -29,6 +32,16 @@ VALUE_OPTS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec", "--re
 GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}  # git's own options that take the next word
 SHELLS = {"sh", "bash", "zsh", "dash"}
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# commands that run the rest of the line as a command, with their options that take the next word
+WRAPPERS = {
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "sudo": {"-u", "-g", "-p", "-C", "-D", "-r", "-t", "-U", "-T", "-R", "-h"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},  # then a duration word
+    "nice": {"-n", "--adjustment"},
+    "time": {"-f", "--format", "-o", "--output"},
+    "exec": {"-a"},
+    "nohup": set(), "command": set(), "builtin": set(),
+}
 
 
 def git(cwd, *args):
@@ -86,6 +99,32 @@ def shell_command(words):
     return None
 
 
+def strip_prefixes(words):
+    """The words after leading NAME=value words, wrapper commands (WRAPPERS) and their options, `{` and `!`,
+    with the NAME=value pairs it passed."""
+    env = {}
+    while words:
+        w = words[0]
+        if ASSIGN.match(w):
+            k, _, v = w.partition("=")
+            env[k] = v
+            words = words[1:]
+        elif w in ("{", "!"):
+            words = words[1:]
+        elif os.path.basename(w) in WRAPPERS:
+            name, opts, words = os.path.basename(w), WRAPPERS[os.path.basename(w)], words[1:]
+            while words and words[0].startswith("-") and len(words[0]) > 1:
+                done, w = words[0] == "--", words[0]
+                words = words[2:] if w in opts else words[1:]
+                if done:
+                    break
+            if name == "timeout" and words:
+                words = words[1:]  # the duration
+        else:
+            break
+    return words, env
+
+
 def bad_pushes(command, cwd, depth=0):
     out, here, outer = [], cwd, []
     for words in segments(command):
@@ -95,8 +134,7 @@ def bad_pushes(command, cwd, depth=0):
         if words == ")":
             here = outer.pop() if outer else here
             continue
-        while words and (words[0] in ("sudo", "command", "builtin", "nohup", "env", "exec") or ASSIGN.match(words[0])):
-            words = words[1:]
+        words, env = strip_prefixes(words)
         if not words:
             continue
         inner = shell_command(words)
@@ -110,14 +148,21 @@ def bad_pushes(command, cwd, depth=0):
         if os.path.basename(words[0]) != "git":
             continue
         # git [-C dir] [-c k=v] [--git-dir d] push ...
-        i, where = 1, here
+        i, where, git_dir = 1, here, env.get("GIT_DIR")
         while i < len(words) and words[i].startswith("-"):
+            if words[i].startswith("--git-dir="):
+                git_dir = words[i].split("=", 1)[1]
             if words[i] in GIT_VALUE_OPTS and i + 1 < len(words):
                 if words[i] == "-C":
                     where = os.path.realpath(os.path.join(where, os.path.expanduser(words[i + 1])))
+                elif words[i] == "--git-dir":
+                    git_dir = words[i + 1]
                 i += 2
             else:
                 i += 1
+        base = []  # git resolves a relative --git-dir/GIT_DIR after every -C
+        if git_dir and "$" not in git_dir and "`" not in git_dir:
+            base = ["--git-dir", os.path.join(where, os.path.expanduser(git_dir))]
         if i >= len(words) or words[i] != "push":
             continue
         args, flags, j = [], set(), i + 1
@@ -134,7 +179,7 @@ def bad_pushes(command, cwd, depth=0):
         if "--delete" in flags or "-d" in flags:
             continue  # removing a pushed tempo/ branch is the cleanup, not the problem
         if flags & {"--all", "--mirror", "--branches"}:
-            local = [b for b in git(where, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if b.startswith(PREFIX)]
+            local = [b for b in git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if b.startswith(PREFIX)]
             if local:
                 out.append(f"--all would push {', '.join(local[:3])}")
             continue
@@ -147,7 +192,7 @@ def bad_pushes(command, cwd, depth=0):
             src, _, dst = spec.partition(":")
             dst = short(dst or src)
             if dst in ("HEAD", "@"):
-                dst = git(where, "rev-parse", "--abbrev-ref", "HEAD")
+                dst = git(where, *base, "rev-parse", "--abbrev-ref", "HEAD")
             if dst.startswith(PREFIX):
                 out.append(dst)
     return out
