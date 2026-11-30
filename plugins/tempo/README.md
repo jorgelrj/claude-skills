@@ -147,6 +147,7 @@ agents/
 hooks/
   guard_push.py    refuses pushes of local tempo/ branches
   guard_spawn.py   in a TEMPO session, refuses detached starts (nohup, &, setsid, run_in_background) and kills by name (pkill, killall)
+  guard_write.py   in a TEMPO session, refuses Write and Edit by the reviewer, verifier, QA and scout outside their own documents
   check_update.py  at session start, says when a newer TEMPO is on GitHub main and gives the update commands
   hooks.json       the hooks above, plus SessionEnd teardown
 skills/
