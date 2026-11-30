@@ -22,6 +22,9 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 - The keep-out paths: `worktree.link` and `worktree.copy` (NIL when none).
 - Integration Report template path and checker command.
 
+## Before any mode
+0. Leftovers. A crashed earlier integrator can leave a half-done rebase or merge. In the worktree you will use: IF `git rev-parse --git-path rebase-merge` or `--git-path rebase-apply` names a folder that exists, THEN `git rebase --abort`. IF `git rev-parse -q --verify MERGE_HEAD` prints a hash, THEN `git merge --abort`. IF HEAD is detached, THEN `git checkout <task branch>`. Take H and every start point from the task branch (`git rev-parse <task branch>`), never from a detached HEAD.
+
 ## Procedure (mode MERGE)
 1. IF the task branch does not exist, THEN create it from the base commit (bug flow: from the repro branch).
 2. Check it out in the main working tree only if the tree is clean. IF it is not clean, THEN use a worktree at `<git.worktree_root>/<task-id>-int` on the task branch, prepared with the worktree setup command.
@@ -53,7 +56,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 ## Mode REBASE
 Inputs: the task branch, its current base commit (old base), the new base commit, and the paths this task changes.
 1. Work in the task branch's worktree. A pushed branch is rebased too; the orchestrator pushes it with a lease (orchestrator 3.12.1.3).
-2. `H=$(git rev-parse HEAD)`. Then `git rebase --onto <new base> <old base> <task branch>`. Fixup commits stay as they are; FOLD squashes them later.
+2. `H=$(git rev-parse <task branch>)`. Then `git rebase --onto <new base> <old base> <task branch>`. Fixup commits stay as they are; FOLD squashes them later.
 3. IF it stops on a conflict that is mechanical (integrator step 4), THEN resolve it and `git rebase --continue`. Generated files (translations, codegen output) are regenerated with the repo's command, not merged by hand. On any other conflict: `git rebase --abort`, `git reset --hard $H`, and reply `REBASE: SKIPPED (conflict in <paths>)`.
 4. Run the typecheck of the packages the task changes (build when typecheck is NIL) through `<run>`; the integrate after the last wave runs build. IF it fails, THEN `git reset --hard $H` and reply `REBASE: SKIPPED (<command> fails after rebase)`.
 5. Reply `REBASE: DONE  HEAD: <hash>  FROM: <H>  BASE: <new base>` and the resolved paths, one per line.
@@ -66,11 +69,11 @@ For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1).
 
 ## Mode FOLD
 1. Work in the task branch's worktree. The branch SHALL NOT be pushed yet: IF `git ls-remote --heads origin <task branch>` prints a line, THEN stop and reply `FOLD: SKIPPED (pushed)`.
-2. Record the head: `H=$(git rev-parse HEAD)`.
+2. Record the head: `H=$(git rev-parse <task branch>)`.
 3. Squash: `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --no-rebase-merges <base commit>`. Merge commits from MERGE mode drop out; the history becomes one line of commits.
 4. IF the rebase stops on a conflict, THEN `git rebase --abort`, leave the branch at H, and reply `FOLD: SKIPPED (conflict in <paths>)`.
 5. Check the tree: `git diff --stat $H HEAD` SHALL print nothing. IF it prints anything, THEN `git reset --hard $H` and reply `FOLD: SKIPPED (tree changed)`.
-6. Each commit green: the tree is unchanged, so typecheck is enough: run the typecheck of the packages the task changes (when NIL, the cheaper of build or lint) on every commit with `git rebase --exec "<command>" <base commit>`. IF a commit fails, THEN `git rebase --abort`, `git reset --hard $H`, and reply `FOLD: SKIPPED (<commit subject> fails <command>)`.
+6. Each commit green: the tree is unchanged, so typecheck is enough. For each commit C in `git rev-list --reverse <base commit>..HEAD`: `git checkout -q --detach C`, then run the typecheck of the packages the task changes (when NIL, the cheaper of build or lint) through `<run>`, one run per commit, with `<run> wait` while it prints `RUNNING`. Never `git rebase --exec`: a run past 110 seconds exits 75 and would stop the rebase. Then `git checkout <task branch>`. IF a commit fails, THEN `git checkout <task branch>`, `git reset --hard $H`, and reply `FOLD: SKIPPED (<commit subject> fails <command>)`.
 7. `git log --format=%s <base commit>..HEAD` SHALL list no subject starting `fixup!`.
 8. Reply `FOLD: DONE  HEAD: <hash>  FROM: <H>  COMMITS: <count>` and the subjects, one per line. FROM lets SHIP prove the work-order branches are in the folded branch.
 

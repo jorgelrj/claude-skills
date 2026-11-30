@@ -43,7 +43,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    warns when STAGE is not the current stage)
   bump      <dir> review|qa|reissue|ci            (exit 1: past the limit, raise LOOP-LIMIT;
                                                    exit 2: past limit + extensions, HARD STOP.
-                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1: raise CI-STUCK)
+                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
   wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only)
@@ -522,6 +522,8 @@ def main(argv=None):
         st["counters"][a.counter] = st["counters"].get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
         code, line = past_limit(st["counters"], a.counter)
         if code:
+            if a.counter == "ci":  # no round ran: `ci-limit <old + 1>` then gives exactly one more
+                st["counters"]["ci"] -= 1
             save(d, st); emit(st); print(line); return code
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})

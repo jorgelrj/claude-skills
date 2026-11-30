@@ -290,6 +290,9 @@ class OldState(Base):
         self.assertIn("CI rounds: 1 of 2", self.state("show"))
         self.state("bump", "ci")
         self.assertEqual(self.state("bump", "ci", code=1), "LIMIT: ci rounds 3 of 2; raise CI-STUCK\n")
+        self.assertEqual(self.json()["counters"]["ci"], 2)  # the refused round is not counted
+        self.state("set", "--ci-limit", "3")
+        self.assertNotIn("LIMIT", self.state("bump", "ci"))  # `ci-limit <old + 1>` gives one more round
         self.state("log", "CI-WAIT", "ci/round-3.md", "PASS")
         self.state("set", "--stage", "DONE")
         self.assertEqual(self.json()["status"], "DONE")
