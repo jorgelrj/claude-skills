@@ -386,6 +386,17 @@ class Config(unittest.TestCase):
         (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
         self.assertEqual(json.loads(self.cfg("validation")), {"root": str(self.tmp), "steps": [], "teardown": []})
 
+    def test_a_workspace_root_reads_its_own_machine_file(self):
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
+        ws = lambda: json.loads(self.cfg("resolve", "--repo", str(self.tmp)))["config"]["limits"]["max_parallel_children"]
+        self.assertEqual(ws(), 2)
+        (self.repo / ".tempo" / "config.local.yaml").write_text("limits:\n  max_parallel_children: 1\n")
+        self.assertEqual(ws(), 2)  # a repo's machine file is not the parent's
+        (self.tmp / ".tempo" / "config.local.yaml").write_text("limits:\n  max_parallel_children: 3\n")
+        self.assertEqual(ws(), 3)
+        self.assertIn("PASS", self.cfg("check", "--repo", str(self.tmp)))
+
     def test_a_hand_set_default_branch_pattern_beats_the_remote_words(self):
         g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run([*g, "commit", "-qm", "x"], check=True)
