@@ -84,8 +84,9 @@ docs:                           # the project's own docs; agents read them befor
   exclude: []                   # globs or re: regexes to drop
   rules: true                   # conventions, ADRs and design-system docs count as review rules
 
-limits:                         # the machine keys (max_parallel_builders, heavy_*) belong in config.local.yaml: /tempo:init machine
+limits:                         # the machine keys (max_parallel_*, heavy_*) belong in config.local.yaml: /tempo:init machine
   max_parallel_builders: 3
+  max_parallel_children: 2      # workspace children at once, each with up to max_parallel_builders builders
   review_rounds: 3
   review_extensions: 1
   narrow_fix_lines: 40

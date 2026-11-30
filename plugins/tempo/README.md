@@ -54,7 +54,7 @@ Run a command from a folder that holds several repos and has `.tempo/workspace.y
 1. Triages the request against the workspace's repo list.
 2. Sends one CROSS-REPO scout per candidate repo, then the architect writes `plan.md`: one slice per repo, typed dependencies (blocks-start, blocks-merge, blocks-validation) and external blockers.
 3. Stops at GATE-PLAN.
-4. Runs one child task per repo (`<repo>/.tempo/<task-id>/`), each ending in its own PR, and keeps `tracker.md` in the workspace task folder up to date. Children start together unless a blocks-start edge orders them. An S or M slice goes straight to Work Orders from the plan slice; only an L slice, or one with an open decision, runs its own triage, explore and spec.
+4. Runs one child task per repo (`<repo>/.tempo/<task-id>/`), each ending in its own PR, and keeps `tracker.md` in the workspace task folder up to date. Children start together, up to `limits.max_parallel_children` at once (default 2), unless a blocks-start edge orders them. Each child runs up to `limits.max_parallel_builders` builders, so one machine runs up to children × builders; `limits.heavy_slots` still caps heavy runs machine-wide. Set `limits.max_parallel_children` in the workspace root's `.tempo/config.local.yaml`. An S or M slice goes straight to Work Orders from the plan slice; only an L slice, or one with an open decision, runs its own triage, explore and spec.
 5. Runs a joint QA across the task branches with the workspace's `validation.steps` (and `validation.teardown` when it is done), then hands over every PR link. It marks the PRs ready in blocks-merge order (a target only after its sources merged); with `limits.ci_rounds` above 0 each child then waits on its own CI (CI-WAIT), and the task ends when no child waits; the ticket moves to merged only once every PR merged.
 
 Only blocks-start orders the work; see `skills/triage-rubric/SKILL.md` §5.
@@ -105,7 +105,7 @@ uv run skills/config/scripts/tempo_config.py --repo <repo> resolve    # merged r
 uv run skills/config/scripts/tempo_config.py migrate <repo>/.tempo/config.md > <repo>/.tempo/config.yaml
 ```
 
-See `skills/config/SKILL.md` for every key and subcommand. A legacy `.tempo/config.md` still works and is converted on the fly with a warning.
+See `skills/config/SKILL.md` for every key and subcommand. Upgrade note: a config that sets `limits.max_parallel_children` fails `check` on TEMPO older than this release, so update every machine first. A legacy `.tempo/config.md` still works and is converted on the fly with a warning.
 
 ## Where Jorge is needed
 
@@ -393,7 +393,7 @@ From the 2026-11-17 audit of pod1um runs (Mac and two Windows machines). Each to
   - A test-only FIX runs those files and the package's typecheck.
 - **Check roles.** Builders and WAVE integrates run `commands.typecheck` (one package, plus the packages that depend on a touched shared module). LAST, FULL and `/tempo:verify` run `build`.
 - **QA reuses clean runs.** `tempo_run.py` prints `TREE: <sha> clean|dirty` and records `head` and `clean` in `run-end`. QA cites an integrator run for §Regression only, never as criterion evidence (0.29.0), and only on the same clean head, and only one that passed. FULL, critical, verify, screenshot, docker-backed and golden runs are always re-run.
-- **Critical belongs to the Task Card.** Under `gates.full_bars: verify`, `targets` prints no whole suite except with `--verify`, which only `/tempo:verify` passes. `tempo_state.py set --critical on` once the task has left TRIAGE needs `--gate '<Jorge's answer>'`. The architect replies `CRITICAL?:` instead of handing the call on.
+- **Critical belongs to the Task Card.** Under `gates.full_bars: verify`, `targets` prints no whole suite except with `--verify`, which only `/tempo:verify` passes. `tempo_state.py set --critical on` or `off` once the task has left TRIAGE needs `--gate '<Jorge's answer>'`, and the orchestrator never turns it off on its own. The architect replies `CRITICAL?:` instead of handing the call on.
 - **Stalls and duplicates.**
   - `tempo_state.py watch --file F --agent ID` runs in the background beside each agent. It prints `STALL:` when nothing moves and no test runs, and `DONE:` when the agent finishes. `guard_spawn.py` allows it.
   - `tempo_config.py dupes` lists open PRs and live branches of the same ticket at claim time, before each integrate and before the first push. On a hit it stops and asks.

@@ -287,7 +287,14 @@
         "max_parallel_builders": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 10
+          "maximum": 10,
+          "description": "Builders at once within one task, or within each child of a workspace task."
+        },
+        "max_parallel_children": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Child tasks of a workspace task that run at once. Each child runs up to max_parallel_builders builders, so one machine runs up to max_parallel_children x max_parallel_builders; heavy_slots still caps heavy runs machine-wide. Per machine: set it in the workspace root's .tempo/config.local.yaml, which the workspace parent reads."
         },
         "review_rounds": {
           "type": "integer",

@@ -527,19 +527,20 @@ def resolve(repo_arg):
             info["warnings"].append(f"{lpath} is the legacy format; run `tempo_config.py migrate {lpath} > {rpath}`")
             for u in unmapped:
                 info["warnings"].append(f"{lpath}: unmapped line kept out of the config: {u}")
-        mpath = local_file(repo)
-        if mpath:
-            mc = load_yaml(mpath)
-            mc.setdefault("version", 1)  # optional here: the file only overrides
-            errors += validate(mc, mpath)
-            mc.pop("version", None)
-            labeled.append(("local", copy.deepcopy(mc)))
-            layers_after_tc.append(mc)
-            info["files"].append(str(mpath))
-            tracked = subprocess.run(["git", "-C", str(mpath.parents[1]), "ls-files", "--error-unmatch", str(LOCAL_FILE)],
-                                     capture_output=True, text=True)
-            if tracked.returncode == 0:
-                info["warnings"].append(f"{mpath} is committed; it holds one machine's settings, so untrack it (git rm --cached) and ignore it")
+    # the workspace root (no git repo) has its own machine file: the parent reads limits.max_parallel_children there
+    mpath = local_file(repo) if repo else ws_root and (ws_root / LOCAL_FILE).is_file() and ws_root / LOCAL_FILE
+    if mpath:
+        mc = load_yaml(mpath)
+        mc.setdefault("version", 1)  # optional here: the file only overrides
+        errors += validate(mc, mpath)
+        mc.pop("version", None)
+        labeled.append(("local", copy.deepcopy(mc)))
+        layers_after_tc.append(mc)
+        info["files"].append(str(mpath))
+        tracked = subprocess.run(["git", "-C", str(mpath.parents[1]), "ls-files", "--error-unmatch", str(LOCAL_FILE)],
+                                 capture_output=True, text=True)
+        if tracked.returncode == 0:
+            info["warnings"].append(f"{mpath} is committed; it holds one machine's settings, so untrack it (git rm --cached) and ignore it")
 
     merged = {}
     for layer in layers_before_tc + layers_after_tc:
@@ -1235,9 +1236,12 @@ def machine_suggest(f):
     """Concurrency for this machine, from its facts. A starting point, tuned after a few runs:
     a builder wants about 3 CPUs and 6 GB, a heavy run about 4 CPUs and 8 GB."""
     cpus, mem_gb = f["cpus"], (f["memory_mb"] or 0) / 1024
-    builders = max(1, min(4, cpus // 3, int(mem_gb // 6) if f["memory_mb"] else 4))
+    fits = max(1, min(cpus // 3, int(mem_gb // 6) if f["memory_mb"] else cpus))  # builders the whole machine holds
+    builders = min(4, fits)
     slots = max(1, min(4, cpus // 4, int(mem_gb // 8) if f["memory_mb"] else 4))
-    limits = {"max_parallel_builders": builders, "heavy_slots": slots}
+    # workspace children multiply the builders: keep children x builders within what the machine holds
+    limits = {"max_parallel_builders": builders, "max_parallel_children": max(1, min(4, fits // builders)),
+              "heavy_slots": slots}
     if f["memory_mb"] and f["free_mb"] is not None:
         limits["heavy_min_free_mb"] = min(2048, max(512, f["memory_mb"] // 16 // 256 * 256))
     notes = []
