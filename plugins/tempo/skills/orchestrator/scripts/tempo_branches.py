@@ -33,8 +33,9 @@ Usage: tempo_branches.py <command> [args]
          (default globs: tempo/N-wo-*, tempo/N-repro with N = B without its type word, the 0.14
          tempo/B-wo-*, tempo/B-repro, and the pre-0.14 B-wo-*, B-repro; --glob takes {branch}, {name})
   sweep  --repo R [--wo-pattern P ...] [--repro-pattern P ...] [--dry-run]
-         prune for every task in R/.tempo/ whose stage is DONE; patterns take {branch} and {name}
-         (defaults: the globs above); then shipped for the task branch when the state has a pr
+         prune for every task in R/.tempo/ whose stage is DONE, with its slices' task branches (a split
+         task); patterns take {branch} and {name} (defaults: the globs above); then shipped for the task
+         branch when the state has a pr
   shipped --repo R --branch B [--pr URL|NUMBER] [--dry-run]
          delete the task branch B when its PR (default: the PR gh finds for B) merged with B's tip
   pushed --repo R
@@ -238,6 +239,20 @@ def fill(pattern, task):
 LOCAL_PREFIX = "tempo/"
 
 
+def slice_branches(root, s):
+    """Task branches of a split task's slices: child folders in this repo's .tempo/ (a workspace child lives elsewhere)."""
+    tempo, names = (root / ".tempo").resolve(), []
+    for c in (s.get("children") or {}).values():
+        f = Path(c.get("folder") or "").resolve()
+        try:
+            b = json.loads((f / "state.json").read_text(encoding="utf-8")).get("task_branch") if f.parent == tempo else None
+        except (OSError, ValueError):
+            b = None
+        if b:
+            names.append(b)
+    return names
+
+
 def pushed_local(repo):
     for r in out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines():
         parts = r.split("/", 3)
@@ -281,14 +296,16 @@ def main():
         else:
             patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
             root = Path(out(repo, "rev-parse", "--show-toplevel"))
-            for f in sorted((root / ".tempo").glob("*/state.json")):
-                s = json.loads(f.read_text(encoding="utf-8"))
+            states = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in (root / ".tempo").glob("*/state.json")]
+            # slices before their parent: the parent's prune deletes a slice's task branch, and the slice's own
+            # prune needs that branch to check its work-order branches against
+            for f, s in sorted(states, key=lambda x: (not x[1].get("parent"), x[0])):
                 task = s.get("task_branch")
                 if s.get("stage") != "DONE" or not task:
                     continue
                 print(f"# {f.parent.name} {task}")
                 globs = list(dict.fromkeys(fill(g, task) for g in patterns))
-                prune(repo, task, s.get("base_branch"), [], globs, [], a.dry_run)
+                prune(repo, task, s.get("base_branch"), slice_branches(root, s), globs, [], a.dry_run)
                 if s.get("pr"):
                     shipped(repo, task, s["pr"], a.dry_run)
     except RuntimeError as e:

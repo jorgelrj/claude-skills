@@ -450,15 +450,17 @@ def task_targets(d, table, services_only=False, label=None):
     return out
 
 
-def children_of(d):
+def children_of(d, skip_running=False):
+    """Child task folders; skip_running leaves out children whose own state says RUNNING."""
     _, s = task_status(d)
-    return [c["folder"] for c in (s.get("children") or {}).values() if c.get("folder")]
+    return [c["folder"] for c in (s.get("children") or {}).values()
+            if c.get("folder") and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
 
 
 def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     d = Path(d).resolve()
     lines, bad, began = [], 0, time.time()
-    for c in ([] if label else children_of(d)):
+    for c in ([] if label else children_of(d, skip_running=services_only)):  # a parent's wait: running children keep theirs
         cl, cb = teardown(c, services_only, dry_run, quiet=True)
         lines += cl; bad += cb
     rows = load_ledger(d)

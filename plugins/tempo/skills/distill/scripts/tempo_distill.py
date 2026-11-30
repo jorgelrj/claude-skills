@@ -172,9 +172,9 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
         elif s.get("children") and depth < 3:
             worst = ("ELIGIBLE", "done, every child shipped")
             for name, ch in s["children"].items():
-                cd = Path(ch.get("folder", ""))
-                if not cd.is_dir():
-                    continue
+                cd = Path(ch.get("folder") or "")
+                if ch.get("dropped") or not ch.get("folder") or not cd.is_dir():
+                    continue  # a child dropped from the plan (orchestrator 6.6.9) never ships
                 crepo = cd.parent.parent
                 v, why = own_verdict(crepo, cd, load(cd), linked_worktrees(crepo), abandon_days, depth + 1)
                 if RANK[v] > RANK[worst[0]]:

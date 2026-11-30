@@ -21,6 +21,39 @@ sys.stderr.write("no pull requests found\\n"); sys.exit(1)
 """
 
 
+class SweepSlices(unittest.TestCase):
+    def test_a_done_split_task_prunes_its_slice_branches(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        for b in ("feat/PD-1-s1", "tempo/PD-1-s1-wo-01"):
+            git("branch", b)
+        git("switch", "-q", "tempo/PD-1-s1-wo-01")
+        git("commit", "-q", "--allow-empty", "-m", "s1 work")
+        git("switch", "-q", "feat/PD-1-s1")
+        git("merge", "-q", "--ff-only", "tempo/PD-1-s1-wo-01")
+        git("switch", "-q", "-c", "feat/PD-1")  # the parent fast-forwarded to the last slice (9.6)
+        git("switch", "-q", "main")
+        for name, st in (("T-001", {"stage": "DONE", "task_branch": "feat/PD-1", "base_branch": "main",
+                                    "children": {"S-1": {"folder": str(repo / ".tempo" / "T-001-s1")}}}),
+                         ("T-001-s1", {"stage": "DONE", "task_branch": "feat/PD-1-s1", "base_branch": "main",
+                                       "parent": str(repo / ".tempo" / "T-001")})):
+            (repo / ".tempo" / name).mkdir(parents=True)
+            (repo / ".tempo" / name / "state.json").write_text(json.dumps(st))
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(repo)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DELETED tempo/PD-1-s1-wo-01 ", r.stdout)
+        self.assertIn("DELETED feat/PD-1-s1 ", r.stdout)
+        self.assertNotIn("SKIPPED", r.stdout)
+        left = git("for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split()
+        self.assertEqual(sorted(left), ["feat/PD-1", "main"])
+
+
 class Shipped(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
