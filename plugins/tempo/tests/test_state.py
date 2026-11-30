@@ -261,6 +261,53 @@ class Critical(Base):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("does not accept REPRO-TEST", r.stderr)
 
+    def test_decide_refuses_a_failed_audit(self):
+        self.init()
+        r = subprocess.run(self.cmd("decide", "AUDIT", "--question", "q", "--choice", "c", "--why", "w"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("does not accept AUDIT", r.stderr)
+
+    def test_decide_takes_a_small_ask_only_from_its_section(self):
+        self.init()
+        def decide(*src):
+            return subprocess.run(self.cmd("decide", "SMALL-ASK", "--question", "q", "--choice", "c", "--why", "w", *src),
+                                  capture_output=True, text=True, env=self.env)
+        for bad in ((), ("--from", "esc-1.md"), ("--from", "3.8")):
+            r = decide(*bad)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("SMALL-ASK needs --from naming its section", r.stderr)
+        self.assertEqual(decide("--from", "1.4").returncode, 0)
+        self.assertEqual(decide("--from", "3.8 step 2").returncode, 0)
+        self.assertIn("| SMALL-ASK | q | Chose: c | Why: w | From: 1.4", (self.d / "decisions.md").read_text())
+
+    def test_decide_supersedes_a_decision_only_with_jorges_answer(self):
+        self.init()
+        self.state("decide", "LOOP-LIMIT", "--question", "Integrate red at the limit?", "--choice", "(a)", "--why", "w")
+        r = subprocess.run(self.cmd("decide", "--supersede", "D-2", "--gate", "yes"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, "no decision D-2" in r.stderr), (1, True), r.stderr)
+        r = subprocess.run(self.cmd("decide", "--supersede", "D-1"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, "needs --gate" in r.stderr), (1, True), r.stderr)
+        r = subprocess.run(self.cmd("decide", "GATE-SPEC"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, "needs KIND, --question" in r.stderr), (1, True), r.stderr)
+        self.state("decide", "--supersede", "D-1", "--gate", "(c) drop AC-3")
+        text = (self.d / "decisions.md").read_text()
+        self.assertRegex(text, r"- D-1 \| .* \| LOOP-LIMIT \| Integrate red at the limit\? \| Chose: \(a\) \| Why: w \| "
+                               r"SUPERSEDED [^:]+:\d\d: Jorge answered: \(c\) drop AC-3\n")
+        self.assertEqual(self.json()["decisions"][0]["superseded"]["gate"], "(c) drop AC-3")
+
+    def test_decide_records_an_accepted_audit_mismatch_by_its_hash(self):
+        self.init()
+        for bad in (("--hash", "abc1234"), ("--gate", "(b)"), ("--hash", "HEAD", "--gate", "(b)")):
+            r = subprocess.run(self.cmd("decide", "--accept-audit", "3", *bad), capture_output=True, text=True, env=self.env)
+            self.assertEqual((r.returncode, "needs --hash" in r.stderr), (1, True), r.stderr)
+        self.state("decide", "--accept-audit", "3", "--hash", "abc1234", "--gate", "(b) accepted: ship it")
+        self.state("decide", "--accept-audit", "4", "--hash", "def5678", "--gate", "(b) accepted")
+        text = (self.d / "decisions.md").read_text()
+        self.assertIn("## 1 Decisions\n- NIL\n\n## 2 Accepted audit mismatches\n", text)
+        self.assertRegex(text, r"- A-1 \| [^|]+ \| check 3 \| tree abc1234 \| Jorge answered: \(b\) accepted: ship it\n"
+                               r"- A-2 \| [^|]+ \| check 4 \| blob def5678 \| Jorge answered: \(b\) accepted\n")
+
     def test_decide_refuses_the_stops_4_5_1_keeps_beyond_the_kinds(self):
         def decide(kind, q="q", c="c", w="w"):
             return subprocess.run(self.cmd("decide", kind, "--question", q, "--choice", c, "--why", w),

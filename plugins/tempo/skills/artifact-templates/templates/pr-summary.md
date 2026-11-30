@@ -26,7 +26,7 @@ Issued by: orchestrator
 - .tempo/{{task-id}}/ (internal record only: never copied into the PR body)
 
 ## 8 Autopilot decisions
-- {{D-n | kind | question | choice | why, copied from decisions.md}}, or NIL
+- {{D-n | kind | question | choice | why, copied from decisions.md, with its SUPERSEDED note when it has one}}, or NIL
 
 ## 9 Questions for the reporter
 - {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL
