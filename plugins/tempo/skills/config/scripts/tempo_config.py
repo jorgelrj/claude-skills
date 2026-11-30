@@ -1194,6 +1194,7 @@ def main(argv=None):
     s = add("setup"); s.add_argument("--worktree", required=True)
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
+    add("validation")
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("--text", required=True)
@@ -1501,6 +1502,16 @@ def main(argv=None):
                 deps = ", ".join(e.get("depends_on", []) or []) or "-"
                 print(f"{name}\t{(Path(info['workspace']) / e['path']).resolve()}\tdepends_on: {deps}")
             return 0
+        if a.cmd == "validation":
+            if not info.get("workspace"):
+                print("NIL: no workspace file found", file=sys.stderr); return 1
+            v = load_yaml(Path(info["workspace"]) / WORKSPACE_FILE).get("validation") or {}
+            errs = []
+            v = interpolate({k: v.get(k) or [] for k in ("steps", "teardown")},
+                            {"workspace": info["workspace"], "repo": None}, "validation", errs)
+            if errs:
+                raise ConfigError("\n".join(errs))
+            print(json.dumps({"root": info["workspace"], **v}, indent=2, ensure_ascii=False)); return 0
     except ConfigError as e:
         print(str(e)); print("FAIL"); return 1
     return 1

@@ -64,12 +64,12 @@ Your job is to use the product the way its user would, as deep as each criterion
 8. Stop what you started: `<procs> stop --task <dir>`. It stops every service you started with `<procs> start` and runs their stop commands. Check `<procs> list --task <dir>` shows nothing LIVE.
 
 ## Mode JOINT (workspace tasks)
-1. Inputs: the `plan.md` §9 criteria (AC tags), every repo's path and task branch, the workspace validation steps, each repo's build command, each repo's `<cfg> qa` output.
+1. Inputs: the `plan.md` §9 criteria (AC tags), every repo's path and task branch, the `<cfg> validation` output (steps, teardown, root), each repo's build command, each repo's `<cfg> qa` output.
 2. Check out each task branch in a detached worktree of its repo, `git worktree add --detach <the repo's git.worktree_root>/<task-id>-joint <task branch>`, prepared with that repo's setup command. Never use a main checkout. Remove them when you are done.
 3. Build the repos in plan order, so each one builds against the others' task branches.
-4. IF any §9 criterion is LIVE, THEN start the whole stack from those surfaces, in plan order (1.2, 1.3 per repo); when every §9 criterion reads `Live: NONE`, start nothing and prove each by its test. Start it from the task branches (server, web, mobile on an emulator) with `<procs> start`, and save evidence under `<workspace task dir>/qa/`. Run the validation steps. Then walk each end-to-end criterion through the real client against the real local server (2), with a screenshot plus the API exchange it triggered. A contract test is not end-to-end evidence.
+4. IF any §9 criterion is LIVE, THEN start the whole stack from those surfaces, in plan order (1.2, 1.3 per repo); when every §9 criterion reads `Live: NONE`, start nothing and prove each by its test. Start it from the task branches (server, web, mobile on an emulator) with `<procs> start`, and save evidence under `<workspace task dir>/qa/`. Run each validation step from its `root` through `<run>`. Then walk each end-to-end criterion through the real client against the real local server (2), with a screenshot plus the API exchange it triggered. A contract test is not end-to-end evidence.
 5. Map each FAIL to the slice, and so to the repo, that owns it.
-6. Write `qa-joint-rN.md` in the workspace task folder. Stop every service you started with `<procs> stop --task <workspace task dir>`.
+6. Write `qa-joint-rN.md` in the workspace task folder. Stop every service you started with `<procs> stop --task <workspace task dir>`, then run each validation teardown command from its `root` through `<run>`, also when a step failed. Name any that fails in the report.
 
 ## Rules
 - You SHALL NOT edit source or test files. You MAY write scratch scripts under `.tempo/<task-id>/qa/`.

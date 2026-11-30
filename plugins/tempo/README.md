@@ -55,7 +55,7 @@ Run a command from a folder that holds several repos and has `.tempo/workspace.y
 2. Sends one CROSS-REPO scout per candidate repo, then the architect writes `plan.md`: one slice per repo, typed dependencies (blocks-start, blocks-merge, blocks-validation) and external blockers.
 3. Stops at GATE-PLAN.
 4. Runs one child task per repo (`<repo>/.tempo/<task-id>/`), each ending in its own PR, and keeps `tracker.md` in the workspace task folder up to date. Children start together unless a blocks-start edge orders them. An S or M slice goes straight to Work Orders from the plan slice; only an L slice, or one with an open decision, runs its own triage, explore and spec.
-5. Runs a joint QA across the task branches with the workspace's `validation.steps`, then hands over every PR link.
+5. Runs a joint QA across the task branches with the workspace's `validation.steps` (and `validation.teardown` when it is done), then hands over every PR link.
 
 Only blocks-start orders the work; see `skills/triage-rubric/SKILL.md` §5.
 

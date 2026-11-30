@@ -17,7 +17,7 @@ description: TEMPO's structured configuration. The YAML files (.tempo/config.yam
 | 4 | `<repo>/.tempo/config.local.yaml` | this machine only; never committed |
 
 1.2 Both project files live in `.tempo/`. TEMPO lists `.tempo/` in `.git/info/exclude`, so config never lands in a team's repo.
-1.3 A workspace file holds `defaults:` (shared settings), `toolchains:` (named sets of env, commands and worktree setup) and `repos:` (path, `depends_on`, toolchain, per-repo overrides).
+1.3 A workspace file holds `defaults:` (shared settings), `toolchains:` (named sets of env, commands and worktree setup) and `repos:` (path, `depends_on`, toolchain, per-repo overrides), and `validation:` (`steps` JOINT-QA runs from the workspace root to bring up the joint stack, and `teardown`, which stops it).
 1.4 Inside the workspace file the merge order is: `defaults:`, then the toolchain the repo names, then the repo's own entry. The repo's `config.yaml` comes last.
 1.5 Mappings merge key by key. Lists and scalars replace. An explicit `null` command means "not available". `docs:` is the exception (2.6).
 1.5.1 The machine file. `config.local.yaml` takes the same keys as `config.yaml`, `version` optional, and holds what one machine needs: a slow laptop sets `limits.max_parallel_builders: 1` and caps its test runs with its own `commands.test_one` (`cd {package} && flutter test -j 2 {tests}`), or its own `commands.test_local` under `gates.full_bars: ci`, since that is the one `cmd test_one` prints there. A machine that runs emulators or other work beside TEMPO sets its own `limits.heavy_max_load` and `limits.heavy_min_free_mb`, and its own `limits.heavy_slots` (heavy runs at once; 0 = CPUs / 4). `/tempo:init machine` suggests these from `machine` (3.2) and writes them here. Keep it out of git; `check` warns when it is committed. A linked worktree with no file of its own uses the main checkout's.
@@ -112,6 +112,7 @@ qa:
 | `<cfg> teardown --worktree <path>` | shell steps from `worktree.teardown`, run before SHIP removes a worktree. In `setup` and `teardown` commands, `{worktree}` is the worktree's name as a safe identifier, so `createdb app_{worktree}` gives each task its own database |
 | `worktree.before_run` (no subcommand) | commands `tempo_run.py` runs at the root of a linked worktree before each command, never in the main checkout: clears what one run leaves that breaks the next. A failed step prints `BEFORE RUN: exit <n>: <step>` and the command still runs |
 | `<cfg> repos` | workspace repos in dependency order, with paths |
+| `<cfg> validation` | the workspace's `validation.steps` and `validation.teardown`, with `root` (the folder they run from), as JSON. NIL and exit 1 outside a workspace |
 | `<cfg> docs [--format json]` | the doc files `docs:` matches, one absolute path per line, index files first; warns on a path that does not exist |
 | `<cfg> migrate <.tempo/config.md>` | the legacy markdown config as YAML on stdout; unmapped lines as comments |
 | `<cfg> keys [<prefix> ...] [--format json]` | one line per schema key: `key  value  file  source  flag`. `file` is the last file that sets it (`default`, `workspace`, `config`, `local`, `unset`); `source` is what `/tempo:init` recorded; `flag` is `CHANGED` (the value differs from the record), `GUESS`, `UNRECORDED` or `-`. A prefix matches whole parts (`limits`, `pr.draft`) |

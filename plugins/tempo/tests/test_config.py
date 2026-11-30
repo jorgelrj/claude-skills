@@ -367,6 +367,18 @@ class Config(unittest.TestCase):
         self.write(OLD + 'env:\n  X: "${env:TEMPO_TEST_UNSET}"\nqa:\n  seed: "echo ${env:TEMPO_TEST_UNSET}"\n')
         self.assertIn("qa.seed: environment variable TEMPO_TEST_UNSET is not set", self.cfg("check", code=1))
 
+    def test_validation_prints_the_workspace_steps_and_teardown(self):
+        self.cfg("validation", code=1)  # no workspace file
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\nvalidation:\n"
+            "  steps: ['docker compose -f ${workspace}/dc.yml up -d']\n  teardown: [docker compose down]\n")
+        self.assertEqual(json.loads(self.cfg("validation")),
+                         {"root": str(self.tmp), "steps": [f"docker compose -f {self.tmp}/dc.yml up -d"],
+                          "teardown": ["docker compose down"]})
+        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
+        self.assertEqual(json.loads(self.cfg("validation")), {"root": str(self.tmp), "steps": [], "teardown": []})
+
     def test_qa_needs_must_name_an_earlier_surface(self):
         self.write(OLD + QA.replace("needs: [stack]", "needs: [coach-web]"))
         self.assertIn("qa.surfaces.api.needs: 'coach-web' is not a surface listed before it", self.cfg("check", code=1))
