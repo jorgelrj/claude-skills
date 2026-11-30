@@ -3,10 +3,13 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import importlib.util
+import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "guard_push.py"
@@ -193,6 +196,61 @@ class BadPushes(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
+
+
+class TempoSession(unittest.TestCase):
+    """In a TEMPO session (bases is a set): base branches, force pushes and gh pr merge are denied too."""
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        for args in (["init", "-q", "-b", "feat/x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True)
+
+    def bad(self, command, bases=frozenset({"develop"})):
+        return guard.bad_pushes(command, self.repo, bases=set(bases))
+
+    def test_base_force_merge(self):
+        for command, denied in (
+            ("git push origin HEAD", False),
+            ("git push --force-with-lease=feat/x:abc origin feat/x", False),
+            ("git push --force-with-lease origin HEAD", False),
+            ("git push origin HEAD:develop", True),  # the task's base_branch
+            ("git push origin feat/x:refs/heads/main", True),  # origin's default branch
+            ("git push origin main", True),
+            ("git push --force origin feat/x", True),
+            ("git push -f origin feat/x", True),
+            ("git push -uf origin feat/x", True),
+            ("git push -o ci.skip origin feat/x", False),
+            ("git push -oci.f origin feat/x", False),  # -o takes the rest of its group
+            ("git push origin +feat/x", True),
+            ("git push --mirror origin", True),
+            ("gh pr merge 12 --squash", True),
+            ("gh pr merge --auto --squash 12", True),
+            ("gh -R o/r pr merge 12", True),
+            ("sh -c 'gh pr merge 12'", True),
+            ("gh pr view 12 --json mergeable", False),
+            ("git merge origin/develop", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+                if denied and "gh" not in command and "develop" not in command:
+                    self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session: Jorge's own
+
+    def test_session(self):
+        # tempo_bases reads the session file of this Claude Code process: open tasks only
+        sys.path.insert(0, guard.SCRIPTS)
+        import tempo_procs
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, st in (("T-1", {"status": "RUNNING", "base_branch": "develop"}), ("T-2", {"status": "DONE", "base_branch": "old"})):
+            (d / name).mkdir()
+            (d / name / "state.json").write_text(json.dumps(st))
+        (d / "7.json").write_text(json.dumps([str(d / "T-1"), str(d / "T-2")]))
+        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=7):
+            self.assertEqual(guard.tempo_bases(), {"develop"})
+        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=8):
+            self.assertIsNone(guard.tempo_bases())
 
 
 if __name__ == "__main__":

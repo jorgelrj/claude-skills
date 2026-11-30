@@ -17,7 +17,14 @@ git word or exported earlier in the line (`export GIT_DIR=`, `GIT_DIR=x; export 
 `unset GIT_DIR`). Under `find -execdir`/`-okdir` the directory is each found one, so a push whose
 destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` appends words to
 (no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Anything else it cannot read
-($VAR refspecs) passes. Any error in the hook lets the command through.
+($VAR refspecs) passes.
+
+In a TEMPO session (the session's Claude Code process has registered a task that is still open, see
+tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a base branch (the open tasks'
+`base_branch`, which is `git.base_branch` at init, and origin's default branch), a force push other than
+`--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), and `gh pr merge` (`--auto` too). Outside one,
+only the tempo/ rule holds: pushing to a base branch, merging and force-pushing stay Jorge's own. `gh api` calls are
+not read. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -51,6 +58,8 @@ WRAPPERS = {
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 PUSH = re.compile(r"\bpush\b")
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "orchestrator", "scripts")
 
 
 def rel(where, path):
@@ -188,8 +197,22 @@ def strip_prefixes(words, here):
     return words, env, here, appended
 
 
-def bad_pushes(command, cwd, depth=0, gd=None):
-    """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line."""
+def tempo_bases():
+    """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session."""
+    sys.path.insert(0, SCRIPTS)
+    import tempo_procs
+    owner = tempo_procs.find_owner()
+    f = tempo_procs.SESSIONS / f"{owner}.json"
+    if not owner or not f.exists():
+        return None
+    states = [s for st, s in map(tempo_procs.task_status, json.loads(f.read_text(encoding="utf-8")))
+              if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
+    return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
+
+
+def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
+    """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line.
+    bases: the base branches in a TEMPO session (tempo_bases), None outside one."""
     out, here, outer, sv = [], cwd, [], None  # sv: a GIT_DIR shell variable not exported (yet)
     for words in segments(command):
         if words == "(":
@@ -219,10 +242,15 @@ def bad_pushes(command, cwd, depth=0, gd=None):
         inner = shell_command(words)
         if inner is not None:
             if depth < 3:
-                out += bad_pushes(inner, where, depth + 1, env.get("GIT_DIR", gd))  # its own cd tracking, starting here
+                out += bad_pushes(inner, where, depth + 1, env.get("GIT_DIR", gd), bases)  # its own cd tracking, starting here
             continue
         if words[0] == "cd" and len(words) > 1 and "$" not in words[1]:
             here = rel(here, words[1])
+            continue
+        tempo = bases is not None
+        nd = [w for w in words[1:] if not w.startswith("-")]
+        if tempo and os.path.basename(words[0]) == "gh" and ["pr", "merge"] in (nd[:2], nd[1:3]):
+            out.append("gh pr merge (TEMPO never merges)")
             continue
         if os.path.basename(words[0]) != "git":
             continue
@@ -258,6 +286,12 @@ def bad_pushes(command, cwd, depth=0, gd=None):
             else:
                 args.append(w)
             j += 1
+        shorts = set()  # the letters of short flag groups (-uf), up to -o, which takes the rest
+        for f in flags:
+            if not f.startswith("--"):
+                shorts |= set(f[1:].partition("o")[0])
+        if tempo and (flags & {"--force", "--mirror"} or "f" in shorts):
+            out.append("a force push (--force, -f or --mirror; only --force-with-lease)")
         if "--delete" in flags or "-d" in flags:
             continue  # removing a pushed tempo/ branch is the cleanup, not the problem
         if flags & {"--all", "--mirror", "--branches"}:
@@ -271,9 +305,13 @@ def bad_pushes(command, cwd, depth=0, gd=None):
         refspecs = args[1:]
         if not refspecs and not (appended and args):  # remote written, xargs appends the refspecs: unknown
             refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
+        if tempo:
+            bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
         for spec in refspecs:
             if "$" in spec or "`" in spec:
                 continue
+            if tempo and spec.startswith("+"):
+                out.append(f"a force push ({spec}; only --force-with-lease)")
             src, _, dst = spec.partition(":")
             dst = short(dst or src)
             if dst in ("HEAD", "@"):
@@ -283,6 +321,8 @@ def bad_pushes(command, cwd, depth=0, gd=None):
                 dst = git(where, *base, "rev-parse", "--abbrev-ref", "HEAD")
             if dst.startswith(PREFIX):
                 out.append(dst)
+            elif tempo and dst in bases_here:
+                out.append(f"{dst}, the base branch")
     return out
 
 
@@ -290,10 +330,10 @@ def main():
     try:
         data = json.load(sys.stdin)
         command = (data.get("tool_input") or {}).get("command") or ""
-        if not re.search(r"\bpush\b", command):
+        if not re.search(r"\b(push|merge)\b", command):
             return 0
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
-        bad = bad_pushes(command, cwd)
+        bad = bad_pushes(command, cwd, bases=tempo_bases())
     except Exception:
         return 0
     if bad:
@@ -301,10 +341,12 @@ def main():
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
-                "TEMPO guard: not pushing " + ", ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
-                "and never go to a remote. Push only the task branch, named by `tempo_config.py names` after the "
-                "repo's convention (feat/..., fix/...). If the task branch itself is under tempo/, rename it first "
-                "(orchestrator 3.12) and push the new name."
+                "TEMPO guard: refused " + "; ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
+                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR, never pushes to the base branch "
+                "and force-pushes only the task branch, with --force-with-lease (orchestrator 5.6). Push only the task "
+                "branch, named by `tempo_config.py names` after the repo's convention (feat/..., fix/...). If the task "
+                "branch itself is under tempo/, rename it first (orchestrator 3.12) and push the new name. For anything "
+                "else here, raise HARD-TO-UNDO with the exact command for Jorge to run. Never work around this hook."
             ),
         }}))
     return 0

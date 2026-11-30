@@ -116,6 +116,8 @@ TEMPO has one approver by design: Jorge answers every gate and escalation, merge
 Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
 Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
+The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch and force-pushes only with a lease" inside a TEMPO session. It reads the Bash command line, so it is a guard against mistakes, not a security boundary: also protect the base branch on the forge (no direct pushes, no force pushes, PRs required).
+
 ### Autopilot (`--auto`, 0.9.0)
 
 With `--auto` on a command (or `task.autopilot: true` in config), TEMPO says "yes" for Jorge wherever its recommendation is grounded, and keeps going. It still stops for:
@@ -148,7 +150,7 @@ agents/
   verifier.md      drop, dedupe, rank, assign → findings-rN.md
   qa.md            per acceptance criterion, shown in the running API, web or mobile app, evidence in qa/ → qa-rN.md
 hooks/
-  guard_push.py    refuses pushes of local tempo/ branches
+  guard_push.py    refuses pushes of local tempo/ branches; in a TEMPO session also pushes to the base branch, force pushes other than --force-with-lease, and gh pr merge
   guard_spawn.py   in a TEMPO session, refuses detached starts (nohup, &, setsid, run_in_background) and kills by name (pkill, killall)
   guard_write.py   in a TEMPO session, refuses Write and Edit by the reviewer, verifier, QA and scout outside their own documents
   check_update.py  at session start, says when a newer TEMPO is on GitHub main and gives the update commands

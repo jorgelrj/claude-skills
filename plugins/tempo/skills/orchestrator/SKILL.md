@@ -377,7 +377,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 5.3 Run independent agents in parallel, in one message.
 5.4 Do not write production code yourself. Builders write code. You MAY fix a document's structure (§2.2).
 5.5 Do not skip a stage the route lists, except the skips this skill names (lane, re-size, verifier with no candidates). QA is never skipped. To skip any other, raise an escalation.
-5.6 Never merge the PR. Never push to the base branch. Never force-push, except the lease push of the task branch (3.12.1.3). Never push a `tempo/` branch (1.7.2).
+5.6 Never merge the PR. Never push to the base branch. Never force-push, except the lease push of the task branch (3.12.1.3). Never push a `tempo/` branch (1.7.2). The push hook (`hooks/guard_push.py`) denies each of these in a TEMPO session: a push to the base branch (`git.base_branch` or origin's default), `--force`, `-f`, `--mirror` or a `+` refspec, and `gh pr merge` (`--auto` too). A HARD-TO-UNDO force-push that Jorge approves is Jorge's to run: give the exact command. Never work around the hook.
 5.7 Keep Jorge's messages short: one line per milestone (2.6), one message per gate. On autopilot, no message for an accepted stop (4.5.4).
 5.8 Models. The frontmatter model is the default for L. Pass the `model` override this skill names for S and M stages. Never override a model upward.
 
