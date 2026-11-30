@@ -156,6 +156,16 @@ class BeforeRun(Base):
         self.assertIn("BEFORE RUN: exit 4: exit 4", r.stdout)
         self.assertIn(" clean", r.stdout)  # TREE is taken after the sweep
 
+    def test_a_task_run_names_a_config_it_cannot_resolve(self):
+        main, wt = self.repo()
+        d = main / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run: [touch ran]\nnot_a_key: 1\n")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
+                            "test ! -e ran"], cwd=wt, capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CONFIG: not resolved, so worktree.before_run and limits are skipped: ", r.stdout)
+
 
 class Lock(Base):
     def test_runs_with_the_same_lock_never_overlap(self):

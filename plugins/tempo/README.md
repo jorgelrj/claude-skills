@@ -55,7 +55,7 @@ Run a command from a folder that holds several repos and has `.tempo/workspace.y
 2. Sends one CROSS-REPO scout per candidate repo, then the architect writes `plan.md`: one slice per repo, typed dependencies (blocks-start, blocks-merge, blocks-validation) and external blockers.
 3. Stops at GATE-PLAN.
 4. Runs one child task per repo (`<repo>/.tempo/<task-id>/`), each ending in its own PR, and keeps `tracker.md` in the workspace task folder up to date. Children start together unless a blocks-start edge orders them. An S or M slice goes straight to Work Orders from the plan slice; only an L slice, or one with an open decision, runs its own triage, explore and spec.
-5. Runs a joint QA across the task branches with the workspace's `validation.steps`, then hands over every PR link.
+5. Runs a joint QA across the task branches with the workspace's `validation.steps` (and `validation.teardown` when it is done), then hands over every PR link.
 
 Only blocks-start orders the work; see `skills/triage-rubric/SKILL.md` §5.
 
@@ -85,7 +85,7 @@ A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py
 | M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review only; QA still checks every criterion at its inferred depth | ~25 min |
 | L | more than 8, new design, schema or dependency | 3 scouts → spec → pre-check → spec gate → parallel Build → 3-lens review → QA → PR | 60+ min |
 
-Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do reviewers on diffs of 150 lines or fewer and the verifier on 3 candidates or fewer; L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.
+Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do the correctness and spec reviewers on diffs of 150 lines or fewer. The order check reviewer (M and L) runs on Sonnet, and so does the verifier on 3 candidates or fewer with none HIGH, in any lane; otherwise L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.
 
 ## Project docs
 
@@ -291,7 +291,7 @@ On 2026-10-29, pod1um #64 ran 10.5 hours in 8 slices. Builders spent 4.5 of thei
 
 On 2026-10-29, after 0.15.0, five tasks ran at once and Integrate took 45 to 96 minutes against 6 to 70 of Build. Integrate had logged 67 rounds with no failure across both projects, and the Chrome target no real catch in its kept reports, while review failed 28 of 86 rounds. Subagent commands were still moved to the background at 3 minutes, a harness cap that no `timeout` lifts, so agents kept polling. AV-6004 showed the other cost: review rounds, not tests. Report: https://claude.ai/artifact/XEVu3g95UqrL9CwpZGbJCB. 0.16.0:
 
-- Full bars at a chosen point. `gates.full_bars: on_demand` (the default): Integrate runs NARROW bars, the touched packages' tests, build and lint. The full suite runs for a critical change, for a change to `gates.full_paths` (lockfiles, toolchain pins), and on the new `/tempo:verify`. The PR body says when it did not run. `<cfg> bars` decides. `full_bars: integrate` restores the old behaviour. `full_bars: verify` (0.23.0) never runs it inside a task: see 0.23.0 below.
+- Full bars at a chosen point. `gates.full_bars: on_demand` (the default): Integrate runs NARROW bars, the touched packages' tests, build and lint. The full suite runs once, at the final integrate (`bars --final`; a fix round after it when it has not run yet), for a critical change or a change to `gates.full_paths` (lockfiles, toolchain pins), and on the new `/tempo:verify`. The PR body says when it did not run. `<cfg> bars` decides. `full_bars: integrate` restores the old behaviour. `full_bars: verify` (0.23.0) never runs it inside a task: see 0.23.0 below.
 - Targets take `run: routine|critical`; an advisory target defaults to critical, so a routine task starts no Chrome and no base comparison.
 - `tempo_run.py` runs the command in a detached worker. Each call blocks up to 110 seconds; a longer run returns `RUNNING` with an ID for `tempo_run.py wait`.
 - QA no longer runs the full suite: it cites the head Integrate proved. That covers regression only; criteria are proven live (0.29.0).
@@ -408,7 +408,7 @@ From the 2026-11-17 audit of pod1um runs (Mac and two Windows machines). Each to
 
 From PD-47 in pod1um: Flutter runs in a task worktree leave plugin sources under `build/ios/SourcePackages/` and an untracked `ios/Podfile`. The next run's pub resolution and `dart format` pick them up and fail, and every prompt had to tell agents to clear them by hand.
 
-- **`worktree.before_run`.** `tempo_run.py` runs these commands at the root of a linked worktree before each command it runs, and before it records `TREE`. They never run in the main checkout or outside git.
+- **`worktree.before_run`.** `tempo_run.py` runs these commands at the root of a linked worktree before each command it runs, and before it records `TREE`. They never run in the main checkout or outside git. When it cannot resolve the config, it says so in one `CONFIG: not resolved` line and runs the command without them.
 - A step that fails prints `BEFORE RUN: exit <n>: <step>` in the summary. The command runs anyway.
 - **Upgrade order.** A config that sets `worktree.before_run` fails `check` on 0.26.0 and older, so update every machine first.
 
@@ -488,7 +488,7 @@ For a repo whose PR checks run the suites and an AI review, so a weak laptop run
 
 - The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including the parallel scouts, builders and reviewers.
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on the work-order branch (default `tempo/{name}-wo-{nn}`, `tempo/AV-1-wo-01` for `feat/AV-1`, local only), prepared by the config's `worktree:` steps. The integrator merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
-- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). That is the L-lane default; the orchestrator passes `sonnet` for S and M stages except QA (orchestrator §5.8).
+- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M (SPEC in M, HANDOFF in S and M), the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the ORDER reviewer (M and L), and the verifier in any lane on 3 candidates or fewer with none HIGH. Everything else keeps its frontmatter model: the investigator, reproducer, security reviewer and QA stay on Opus.
 
 ## How review converges
 

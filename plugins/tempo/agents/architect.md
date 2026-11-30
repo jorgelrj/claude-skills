@@ -80,7 +80,7 @@ You are TEMPO's Architect. You decide what gets built and hand it to builders as
 2. Otherwise run Mode HANDOFF on the Spec you wrote, in the same run. Reply with both reply lines.
 
 ## Mode PLAN (workspace tasks)
-1. Inputs: `task.md`, `context.md` (one CROSS-REPO section per repo), the workspace repo list, the plan template.
+1. Inputs: `task.md`, `context.md` (one CROSS-REPO section per repo), the workspace repo list, the `<cfg> validation` output (or NIL), the plan template.
 2. §3 SLICES: one slice per repo that changes. Each slice is a request a single-repo TEMPO task can run: objective, size, and the criteria it owns. A repo whose scout said NO CHANGE gets no slice.
 2.1 Under each slice, write what a builder needs, because an S or M child goes straight to HANDOFF from it: every criterion with its AC tag, test, `Live:` line and `Design:` line (SPEC 5.2, 3.2), the production files, the test files, the closest pattern (file or commit), and the test command.
 2.2 Size each slice on its own repo's change (triage-rubric §3, §3.7).
@@ -88,7 +88,7 @@ You are TEMPO's Architect. You decide what gets built and hand it to builders as
 4. §5 EXTERNAL BLOCKERS: work owned by other teams or systems. For each, the slices and criteria it holds back. External work never blocks the start of a slice that can be built against a stub or a contract.
 5. §6 ORDER: waves from the blocks-start edges only.
 6. §7 OPEN DECISIONS: only decisions that change the goal or a contract between repos. Recommend one option each.
-7. §9 JOINT VALIDATION: how the slices are checked together locally: the order to start services, the workspace validation steps from config, and the end-to-end criteria in the spec format, tagged after the slice tags. A workspace plan gives every cross-repo Done-when line that triage-rubric 3.11.1 makes LIVE one §9 criterion through the real client; a cross-repo line that is only 3.11.2 reads `Live: NONE (<class>: <why>)` with its contract test.
+7. §9 JOINT VALIDATION: how the slices are checked together locally: the order to start services, the validation steps from `<cfg> validation`, and the end-to-end criteria in the spec format, tagged after the slice tags. A workspace plan gives every cross-repo Done-when line that triage-rubric 3.11.1 makes LIVE one §9 criterion through the real client; a cross-repo line that is only 3.11.2 reads `Live: NONE (<class>: <why>)` with its contract test.
 8. Write `plan.md`. Run the checker. Fix every finding.
 
 ## Mode AMEND

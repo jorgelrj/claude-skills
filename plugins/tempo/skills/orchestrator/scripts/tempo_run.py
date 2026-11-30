@@ -549,8 +549,9 @@ def main(argv=None):
             heavy = decide_heavy(cmd, a.heavy, cfg["config"])
             steps = (cfg["config"].get("worktree") or {}).get("before_run") or []
             limits = cfg["config"].get("limits") or {}
-        except Exception:  # no config, or tempo_config.py cannot run here: the caller's flag decides, as before
-            pass
+        except Exception as e:  # no config, or tempo_config.py cannot run here: the caller's flag decides, as before
+            why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines() or [type(e).__name__]
+            print(f"CONFIG: not resolved, so worktree.before_run and limits are skipped: {why[-1][:200]}")
     a.slots = a.slots or default_slots(limits)
     # a hung run ends on its own; the default clears a whole suite or package folder several times over under load
     a.timeout = a.timeout or DEFAULT_TIMEOUT

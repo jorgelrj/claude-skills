@@ -439,11 +439,11 @@ def repo_order(ws):
     return order
 
 
-def interpolate(value, ctx, where, errors):
+def interpolate(value, ctx, where, errors, warnings=None):
     if isinstance(value, dict):
-        return {k: interpolate(v, ctx, f"{where}.{k}" if where else k, errors) for k, v in value.items()}
+        return {k: interpolate(v, ctx, f"{where}.{k}" if where else k, errors, warnings) for k, v in value.items()}
     if isinstance(value, list):
-        return [interpolate(v, ctx, f"{where}[{i}]", errors) for i, v in enumerate(value)]
+        return [interpolate(v, ctx, f"{where}[{i}]", errors, warnings) for i, v in enumerate(value)]
     if isinstance(value, str):
         def sub(m):
             key = m.group(1)
@@ -452,6 +452,9 @@ def interpolate(value, ctx, where, errors):
                 if re.search(r"(^|\.)env\.", where):
                     return "${" + name + "}"  # inside an env map: left for the shell to expand
                 if name not in os.environ:
+                    if where.startswith("qa.accounts") and warnings is not None:  # only QA needs it: QA blocks that sign-in
+                        warnings.append(f"{where}: environment variable {name} is not set; QA cannot use this account")
+                        return m.group(0)
                     errors.append(f"{where}: environment variable {name} is not set")
                     return m.group(0)
                 return os.environ[name]
@@ -563,7 +566,7 @@ def resolve(repo_arg):
                                 "Use '{type}/...' (and git.branch_types for words like feature/ or bugfix/).")
     merged["docs"] = merge_docs(doc_layers)
     ctx = {"workspace": info["workspace"], "repo": info["repo"]}
-    merged = interpolate(merged, ctx, "", errors)
+    merged = interpolate(merged, ctx, "", errors, info["warnings"])
     if ws and not repo:
         info["repos"] = [{"name": n, "path": str((ws_root / ws["repos"][n]["path"]).resolve()),
                           "depends_on": ws["repos"][n].get("depends_on", []) or []}
@@ -1188,9 +1191,11 @@ def main(argv=None):
     t.add_argument("--scoped-only", action="store_true", help="never print a whole command: a `# DEFERRED whole suite` line instead")
     t.add_argument("--verify", action="store_true", help="/tempo:verify only: print whole commands even under gates.full_bars: verify")
     bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[]); bs.add_argument("--critical", action="store_true")
+    bs.add_argument("--final", action="store_true", help="the final integrate, the one FULL bars run at (at most once per task)")
     s = add("setup"); s.add_argument("--worktree", required=True)
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
+    add("validation")
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("--text", required=True)
@@ -1274,8 +1279,8 @@ def main(argv=None):
                 return 1
             # The repo's convention: the config when a file sets the branch, else its remote branches' words.
             types = {k: str(v).strip("/") for k, v in (git.get("branch_types") or {}).items()}
-            defaults = load_yaml(DEFAULTS_PATH).get("git", {})
-            if git["branch"] != defaults.get("branch") or types:
+            set_by_file = any("branch" in ((layer.get("git") or {})) for kind, layer in info["_layers"] if kind != "default")
+            if set_by_file or types:
                 convention = "config"
             else:
                 types = remote_branch_types(info.get("repo") or a.repo)
@@ -1388,14 +1393,16 @@ def main(argv=None):
                     print("DEFERRED: critical change")
                 elif hit:
                     print(f"DEFERRED: gates.full_paths matches {' '.join(hit[:5])}")
-            elif gates.get("full_bars") == "integrate":
-                print("BARS: FULL  WHY: gates.full_bars is integrate")
-            elif a.critical:
-                print("BARS: FULL  WHY: critical change")
-            elif hit:
-                print(f"BARS: FULL  WHY: gates.full_paths matches {' '.join(hit[:5])}")
             else:
-                print("BARS: NARROW  WHY: routine change")
+                why = ("gates.full_bars is integrate" if gates.get("full_bars") == "integrate" else
+                       "critical change" if a.critical else
+                       f"gates.full_paths matches {' '.join(hit[:5])}" if hit else None)
+                if why and a.final:
+                    print(f"BARS: FULL  WHY: {why}")
+                elif why:  # FULL runs once per task, at the final integrate
+                    print(f"BARS: NARROW  WHY: {why}; FULL runs at the final integrate (--final)")
+                else:
+                    print("BARS: NARROW  WHY: routine change")
             tests = cfg.get("tests") or {}
             for f in tests.get("always") or []:
                 print(f"ALWAYS: {f}")
@@ -1498,6 +1505,16 @@ def main(argv=None):
                 deps = ", ".join(e.get("depends_on", []) or []) or "-"
                 print(f"{name}\t{(Path(info['workspace']) / e['path']).resolve()}\tdepends_on: {deps}")
             return 0
+        if a.cmd == "validation":
+            if not info.get("workspace"):
+                print("NIL: no workspace file found", file=sys.stderr); return 1
+            v = load_yaml(Path(info["workspace"]) / WORKSPACE_FILE).get("validation") or {}
+            errs = []
+            v = interpolate({k: v.get(k) or [] for k in ("steps", "teardown")},
+                            {"workspace": info["workspace"], "repo": None}, "validation", errs)
+            if errs:
+                raise ConfigError("\n".join(errs))
+            print(json.dumps({"root": info["workspace"], **v}, indent=2, ensure_ascii=False)); return 0
     except ConfigError as e:
         print(str(e)); print("FAIL"); return 1
     return 1

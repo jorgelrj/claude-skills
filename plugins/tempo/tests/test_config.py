@@ -112,11 +112,16 @@ class Config(unittest.TestCase):
         lock = "app/pubspec.lock"
         for text in (OLD, OLD + "gates:\n  full_bars: on_demand\n"):  # the default did not change
             self.write(text)
-            self.assertEqual(self.cfg("bars", "--critical"), "BARS: FULL  WHY: critical change\n")
-            self.assertEqual(self.cfg("bars", "--paths", lock), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
+            self.assertEqual(self.cfg("bars", "--critical", "--final"), "BARS: FULL  WHY: critical change\n")
+            self.assertEqual(self.cfg("bars", "--critical"),
+                             "BARS: NARROW  WHY: critical change; FULL runs at the final integrate (--final)\n")
+            self.assertEqual(self.cfg("bars", "--paths", lock, "--final"), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
+            # a fix round passes --final while FULL never ran: its own diff decides, and a routine fix stays NARROW
+            self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart", "--final"), "BARS: NARROW  WHY: routine change\n")
             self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), "BARS: NARROW  WHY: routine change\n")
         self.write(OLD + "gates:\n  full_bars: integrate\n")
-        self.assertEqual(self.cfg("bars"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
+        self.assertEqual(self.cfg("bars", "--final"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
+        self.assertEqual(self.cfg("bars"), "BARS: NARROW  WHY: gates.full_bars is integrate; FULL runs at the final integrate (--final)\n")
         self.write(OLD + "gates:\n  full_bars: verify\n")
         narrow = "BARS: NARROW  WHY: gates.full_bars is verify\n"
         self.assertEqual(self.cfg("bars", "--critical", "--paths", lock), narrow + "DEFERRED: critical change\n")
@@ -182,7 +187,7 @@ class Config(unittest.TestCase):
         self.write(OLD + "gates:\n  no_code_paths: ['*.txt']\n  full_paths: ['CODEOWNERS.md']\n")
         self.assertIn("PASS: ", self.cfg("check"))
         self.assertEqual(self.cfg("bars", "--paths", "notes.txt", "README.md"), none)
-        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md"), "BARS: FULL  WHY: gates.full_paths matches CODEOWNERS.md\n")
+        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md", "--final"), "BARS: FULL  WHY: gates.full_paths matches CODEOWNERS.md\n")
 
     def test_scoped_build_and_lint_print_with_their_package_placeholder(self):
         lint = "  lint: cd app && dart format --output=none --set-exit-if-changed .\n"
@@ -358,6 +363,35 @@ class Config(unittest.TestCase):
         self.assertEqual(self.qa()["surfaces"], [{"name": "app", "kind": "cli", "start": "npm start"}])
         self.write(OLD + "qa:\n  live: false\n")
         self.assertEqual(self.qa(), {"live": False, "surfaces": [], "accounts": [], "seed": None})
+
+    def test_an_unset_qa_secret_warns_and_other_unset_vars_still_fail(self):
+        self.env.pop("TEMPO_TEST_UNSET", None)
+        self.write(OLD + 'qa:\n  live: false\n  accounts:\n    - {role: admin, user: a@x.io, password: "${env:TEMPO_TEST_UNSET}"}\n')
+        self.assertIn("WARN: qa.accounts[0].password: environment variable TEMPO_TEST_UNSET is not set", self.cfg("check"))
+        self.assertEqual(self.qa()["accounts"][0]["password"], "${env:TEMPO_TEST_UNSET}")  # left as written
+        self.write(OLD + 'env:\n  X: "${env:TEMPO_TEST_UNSET}"\nqa:\n  seed: "echo ${env:TEMPO_TEST_UNSET}"\n')
+        self.assertIn("qa.seed: environment variable TEMPO_TEST_UNSET is not set", self.cfg("check", code=1))
+
+    def test_validation_prints_the_workspace_steps_and_teardown(self):
+        self.cfg("validation", code=1)  # no workspace file
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\nvalidation:\n"
+            "  steps: ['docker compose -f ${workspace}/dc.yml up -d']\n  teardown: [docker compose down]\n")
+        self.assertEqual(json.loads(self.cfg("validation")),
+                         {"root": str(self.tmp), "steps": [f"docker compose -f {self.tmp}/dc.yml up -d"],
+                          "teardown": ["docker compose down"]})
+        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
+        self.assertEqual(json.loads(self.cfg("validation")), {"root": str(self.tmp), "steps": [], "teardown": []})
+
+    def test_a_hand_set_default_branch_pattern_beats_the_remote_words(self):
+        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*g, "commit", "-qm", "x"], check=True)
+        subprocess.run([*g, "update-ref", "refs/remotes/origin/feature/X-1", "HEAD"], check=True)
+        names = lambda: json.loads(self.cfg("names", "--ticket", "X-2"))
+        self.assertEqual((names()["branch"], names()["branch_convention"]), ("feature/X-2", "remote branches: feature/ for feat"))
+        self.write(OLD.replace("git:\n", 'git:\n  branch: "{type}/{ticket}"\n'))  # the default, written by hand
+        self.assertEqual((names()["branch"], names()["branch_convention"]), ("feat/X-2", "config"))
 
     def test_qa_needs_must_name_an_earlier_surface(self):
         self.write(OLD + QA.replace("needs: [stack]", "needs: [coach-web]"))

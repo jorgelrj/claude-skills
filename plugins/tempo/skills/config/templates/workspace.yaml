@@ -32,3 +32,7 @@ repos:                          # path is relative to this workspace folder; a r
     path: apps/web
     toolchain: node20
     depends_on: [api]           # web's change builds on api's
+
+validation:                     # JOINT-QA runs steps from this folder, and teardown when it is done
+  steps: []                     # e.g. [docker compose up -d]
+  teardown: []                  # e.g. [docker compose down]
