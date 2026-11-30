@@ -124,7 +124,7 @@ With `--auto` on a command (or `task.autopilot: true` in config), TEMPO says "ye
 - a second fix chain in the same task, and any open decision with no recommended option;
 - the PR, which Jorge reviews and merges as always.
 
-Spec approval, the workspace plan, clarify questions with a recommendation, loop limits and the first fix chain are accepted on their recommendation. Each one is logged with `tempo_state.py decide` into `.tempo/<task-id>/decisions.md`, and SHIP copies the list into the PR body under the assumptions, so Jorge reviews them at the PR. `/tempo:plan --auto` still stops at the plan (the plan is the deliverable) and remembers autopilot for `/tempo:resume <task-id> build`.
+Spec approval, the workspace plan, clarify questions with a recommendation, review loop limits and the first fix chain are accepted on their recommendation. Each one is logged with `tempo_state.py decide` into `.tempo/<task-id>/decisions.md`, and SHIP copies the list into the PR body under the assumptions, so Jorge reviews them at the PR. `/tempo:plan --auto` still stops at the plan (the plan is the deliverable) and remembers autopilot for `/tempo:resume <task-id> build`.
 
 ## Layout
 

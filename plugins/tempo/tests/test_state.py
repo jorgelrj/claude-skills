@@ -198,6 +198,24 @@ class Critical(Base):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("does not accept CHILD-STOPPED", r.stderr)
 
+    def test_decide_refuses_the_stops_4_5_1_keeps_beyond_the_kinds(self):
+        def decide(kind, q="q", c="c", w="w"):
+            return subprocess.run(self.cmd("decide", kind, "--question", q, "--choice", c, "--why", w),
+                                  capture_output=True, text=True, env=self.env)
+        self.init("--qa-limit", "1")
+        self.state("bump", "review"), self.state("bump", "review"), self.state("bump", "review")
+        self.state("bump", "review", code=1)
+        self.assertEqual(decide("LOOP-LIMIT").returncode, 0)  # review's LOOP-LIMIT: autopilot takes it
+        self.state("set", "--stage", "QA")
+        self.assertIn("LIMIT: qa", self.state("log", "QA", "qa-r1.md", "FAIL"))
+        r = decide("loop-limit", c="(a) one more QA round")
+        self.assertEqual((r.returncode, "LOOP-LIMIT from QA" in r.stderr), (1, True), r.stderr)
+        self.assertEqual(decide("FIX-CHAIN").returncode, 0)  # the first one
+        self.assertIn("second FIX-CHAIN", decide("FIX-CHAIN").stderr)
+        self.assertIn("NEEDS-JORGE", decide("GATE-CLARIFY", q="Which tier? NEEDS-JORGE").stderr)
+        self.assertIn("without a recommendation", decide("GATE-SPEC", w=" ").stderr)
+        self.assertEqual(len(self.json()["decisions"]), 2)
+
     def test_critical_on_past_triage_needs_the_gate(self):
         self.init()
         self.state("set", "--critical", "on")  # during TRIAGE: from the Task Card, no gate
