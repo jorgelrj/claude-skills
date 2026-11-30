@@ -21,6 +21,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 - For advisory targets: the baseline script `<bl>` and the base commit.
 - The worktree setup command (`<cfg> setup --worktree <path>`): run the lines it prints in every worktree you make.
 - The keep-out paths: `worktree.link` and `worktree.copy` (NIL when none).
+- REBASE and UPDATE, bug flow: the reproduction test file (`repro.md` §2 Test file), or NIL.
 - Integration Report template path and checker command.
 
 ## Before any mode
@@ -62,12 +63,13 @@ Inputs: the task branch, its current base commit (old base), the new base commit
 4. Run the typecheck of the packages the task changes (build when typecheck is NIL) through `<run>`; the integrate after the last wave runs build. IF it fails, THEN `git reset --hard $H` and reply `REBASE: SKIPPED (<command> fails after rebase)`.
 4.1 Order branches given: only now, with the task branch rebased and checked. Each was cut from `$H` (wave 1 from the base commit, where the task branch was made). Record each tip, then `git -C <its worktree> rebase --onto <task branch> $H <its branch>`, so it holds only its own commits on the new head; merging the old one would bring the pre-rebase commits back. A mechanical conflict is resolved as in step 3. On any other: `git -C <its worktree> rebase --abort`; for each order branch already moved, `git -C <that order's worktree> reset --hard <its recorded tip>` (`git branch -f <its branch> <its recorded tip>` when it has no worktree); then `git -C <wt> reset --hard $H` on the task branch; and reply `REBASE: SKIPPED (conflict in <paths> on <its branch>)`.
 5. Reply `REBASE: DONE  HEAD: <hash>  FROM: <H>  BASE: <new base>` and the resolved paths, one per line.
+5.1 Reproduction test given: IF `git rev-parse $H:<file>` and `git rev-parse HEAD:<file>` differ, THEN add `REPRO-TEST: CHANGED  <file>  FROM-BLOB: <the $H hash>  BLOB: <the HEAD hash>  (<why: the conflict you resolved in it, or what the base changed>)`. Never edit the test for any other reason. The line reports; it accepts nothing: the orchestrator compares FROM-BLOB with the hash `repro.md` recorded and reviews the change before it moves that hash.
 
 ## Mode UPDATE
 For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1). The task branch is a working branch built to land on the base: it is rebased onto the base, never merged with it.
 1. Work in `<wt>`. IF it does not exist (REBASE can be the first call, before any MERGE), THEN make it as MERGE step 2 says, setup lines included; where step 2 replies BLOCKED, reply `UPDATE: SKIPPED (<task branch> checked out at <path>)`. `git fetch origin <base branch>`. Old base: `git merge-base HEAD origin/<base branch>`; new base: `origin/<base branch>`.
 2. Run Mode REBASE steps 2 to 4 with them (merge commits from MERGE mode drop out; the history becomes one line), replying `UPDATE: SKIPPED (<reason>)` where it says `REBASE: SKIPPED`.
-3. Reply `UPDATE: DONE  HEAD: <hash>  FROM: <H>  BASE: <origin/base hash>` and the resolved paths, one per line. The orchestrator force-pushes with a lease; you never push.
+3. Reply `UPDATE: DONE  HEAD: <hash>  FROM: <H>  BASE: <origin/base hash>` and the resolved paths, one per line, plus the `REPRO-TEST:` line of Mode REBASE step 5.1. The orchestrator force-pushes with a lease; you never push.
 
 ## Mode FOLD
 1. Work in `<wt>`. IF it does not exist (REBASE can be the first call, before any MERGE), THEN make it as MERGE step 2 says, setup lines included; where step 2 replies BLOCKED, reply `FOLD: SKIPPED (<task branch> checked out at <path>)`. The branch SHALL NOT be pushed yet: IF `git ls-remote --heads origin <task branch>` prints a line, THEN stop and reply `FOLD: SKIPPED (pushed)`.
@@ -97,6 +99,6 @@ For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1).
 - `INTEGRATION: <path>  CHECK: PASS|FAIL`
 - `RESULT: PASS|FAIL  HEAD: <hash>  TESTS: <pass>/<total>`, or `RESULT: BLOCKED  <reason>` (step 2)
 - `RETURNED: NIL` or `RETURNED: WO-NN (<reason>) ...`
-- REBASE: as Mode REBASE step 5, or `REBASE: SKIPPED (<reason>)`.
-- UPDATE: as Mode UPDATE step 4, or `UPDATE: SKIPPED (<reason>)`.
+- REBASE: as Mode REBASE steps 5 and 5.1, or `REBASE: SKIPPED (<reason>)`.
+- UPDATE: as Mode UPDATE step 3, or `UPDATE: SKIPPED (<reason>)`.
 - FOLD: as Mode FOLD step 8 (with FROM), or `FOLD: SKIPPED (<reason>)`.

@@ -36,19 +36,31 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   the last log is a QA FAIL at the limit, a second FIX-CHAIN,
                                                   a NEEDS-JORGE question, a blank --choice or --why, and a
                                                   question that reads like a missing source unless --not-a-source)
-  log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED   (logging findings-rN.md raises the review count to N, and
+  log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED [--to STAGE] [--next TEXT]
+                                                  (--to and --next move the stage and set the next step in the same
+                                                   write, so a crash never leaves the log without its next step;
+                                                   --to DONE is refused: `set` ends a task.
+                                                   logging findings-rN.md raises the review count to N, and
                                                    qa-rN.md under QA or CI-WAIT (qa-joint-rN.md under JOINT-QA) the QA count; a QA
                                                    or joint QA FAIL past the limit prints the line `bump` prints, and exit 0;
                                                    records start and end, closes the agent that wrote ARTIFACT
                                                    (EXPLORE also closes the scouts, REVIEW the round's reviewers);
                                                    the same stage and artifact again right after extends that entry;
                                                    warns when STAGE is not the current stage)
-  bump      <dir> review|qa|reissue|ci [--hold]   (exit 1: past the limit, raise LOOP-LIMIT;
-                                                   exit 2: past limit + extensions, HARD STOP.
+  bump      <dir> review|qa|reissue|ci [--hold] [--next TEXT]
+                                                  (exit 1: past the limit, raise LOOP-LIMIT;
+                                                   exit 2: past limit + extensions, HARD STOP; a plain review bump
+                                                   refused there gives the count back, so `review-limit <old + 1>`
+                                                   gives exactly one more round. --next sets the next step in the
+                                                   same write when the round counts, {n} replaced by the new count
+                                                   (a CI round: no crash gap between the count and its next step).
                                                    review: --hold (a round counted before its fix: an integrate
                                                    FAIL, findings after the PR) and exit 1 hold the count for the
                                                    round; the next plain bump takes it, prints HELD, exits 0 and
-                                                   counts nothing. `set --review-hold off` drops it (Jorge shipped)
+                                                   counts nothing. `set --review-hold off` drops it (Jorge shipped).
+                                                   A plain review bump while the round it counted (or took held) has
+                                                   not started (no reviewer `agent start`, no review/*-rN.md, no
+                                                   findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
@@ -100,7 +112,7 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
 # FAIL at the limit, a second FIX-CHAIN, a NEEDS-JORGE question, a blank choice or reason, and a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED"}
+STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
@@ -403,8 +415,11 @@ def main(argv=None):
     dc.add_argument("--from", dest="source")
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
+    l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
+    l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
     b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
     b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
+    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
@@ -442,6 +457,9 @@ def main(argv=None):
         except OSError:
             return False
         return any(not str(json.loads(x).get("state", "TRIAGE/")).startswith("TRIAGE/") for x in lines if x.strip())
+
+    def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
+        return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
 
     def emit(st):
         given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
@@ -489,6 +507,7 @@ def main(argv=None):
         if a.pattern: st["pattern"] = a.pattern == "on"
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
+            st["counters"].pop("review_open", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
             if a.next is None:
@@ -525,10 +544,15 @@ def main(argv=None):
         closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
         for aid in closed:
             st["agents"].pop(aid)  # its output is logged, so it is no longer in flight
-        st["next"] = None  # the caller sets the next step; a stale one never survives a log
+        if st["status"] in ENDED and a.to:
+            sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
+        st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
+        if a.to:
+            st["stage"] = a.to
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
+            st["counters"].pop("review_open", None)
         m = re.search(r"(^|/)qa-(joint-)?r(\d+)\.md$", a.artifact)
         if m and a.stage in (("JOINT-QA",) if m.group(2) else ("QA", "CI-WAIT")):  # nothing bumps qa (3.11, 6.7): the report counts, a CI round's too (3.12.1)
             c = st["counters"]
@@ -540,15 +564,25 @@ def main(argv=None):
         if a.hold and a.counter != "review":
             sys.exit("tempo_state: --hold is for the review counter only")
         if a.counter == "review" and not a.hold and c.pop("review_held", False):  # the round's count was taken already
+            c["review_open"] = c["review"]
             save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it"); return 0
+        if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not round_started(c["review"]):
+            # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
+            save(d, st); emit(st); print(f"REUSED: review round {c['review']} was counted and never started; review it"); return 0
+        if a.counter == "review":
+            c.pop("review_open", None)
         c[a.counter] = c.get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
         code, line = past_limit(c, a.counter)
         if a.counter == "review" and (a.hold or code == 1):  # LOOP-LIMIT (a) or (c), or a fix, runs this round next
             c["review_held"] = True
+        elif a.counter == "review" and not code:  # open until its first reviewer starts
+            c["review_open"] = c["review"]
         if code:
-            if a.counter == "ci":  # no round ran: `ci-limit <old + 1>` then gives exactly one more
-                st["counters"]["ci"] -= 1
+            if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
+                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
             save(d, st); emit(st); print(line); return code
+        if a.next:
+            st["next"] = a.next.replace("{n}", str(c[a.counter]))
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
         for k in ("worktree", "branch", "status"):
@@ -601,6 +635,9 @@ def main(argv=None):
                          "Pass the agent's real label and output path, e.g. --label scout-CODE-PATHS "
                          "--output .tempo/T-001/explore/CODE-PATHS.md")
             st["agents"][a.id] = {"label": a.label, "output": a.output, "prompt": a.prompt, "started": now()}
+            n = st["counters"].get("review_open")
+            if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", a.output):
+                st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
         else:
             st["agents"].pop(a.id, None)
     elif a.cmd == "child":
