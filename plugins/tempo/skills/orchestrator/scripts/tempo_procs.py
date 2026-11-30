@@ -39,7 +39,9 @@ Usage: tempo_procs.py <command> [args]
   start    --task DIR --label L [--stop CMD] [--ready REGEX] [--max S] [--cwd D] -- COMMAND [ARG ...]
            Launch a long-lived process in its own session, record it, return at once. One COMMAND
            argument runs through bash -c. --ready waits up to --max seconds (default 100) for
-           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. A --stop that would stop a
+           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. On Windows it writes the
+           service's process tree into the ledger once ready (or at once); without --ready only a later
+           list, adopt, start or teardown refreshes it, so run `list` once the service is up. A --stop that would stop a
            stack or device machine-wide (`docker compose down` without -p, `adb emu kill` without -s) is
            refused (start and adopt): another task or Jorge may be using it.
   adopt    --task DIR --label L [--pid PID] [--stop CMD]
