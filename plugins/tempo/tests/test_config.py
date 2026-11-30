@@ -682,12 +682,28 @@ class Config(unittest.TestCase):
         self.assertIn("TEST_WORKERS: ", out)
         doc = json.loads(self.cfg("machine", "--format", "json"))
         self.assertGreaterEqual(doc["machine"]["cpus"], 1)
-        self.assertTrue({"max_parallel_builders", "heavy_slots"} <= set(doc["limits"]))
+        self.assertTrue({"max_parallel_builders", "max_parallel_children", "heavy_slots"} <= set(doc["limits"]))
         self.assertGreaterEqual(doc["test_workers"], 1)
         lines = "".join(f"  {k}: {v}\n" for k, v in doc["limits"].items())
         (self.repo / ".tempo" / "config.local.yaml").write_text("limits:\n" + lines)
         self.assertIn("PASS", self.cfg("check"))
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["heavy_slots"], doc["limits"]["heavy_slots"])
+
+    def test_machine_keeps_children_times_builders_within_the_machine(self):
+        helper = self.tmp / "suggest.py"
+        helper.write_text(
+            "# /// script\n# dependencies = [\"pyyaml>=6\", \"jsonschema>=4.18\"]\n# ///\n"
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('tc', sys.argv[1])\n"
+            "tc = importlib.util.module_from_spec(spec); spec.loader.exec_module(tc)\n"
+            "for cpus, mb in ((8, 16384), (24, 65536), (64, 262144), (2, None)):\n"
+            "    l = tc.machine_suggest({'cpus': cpus, 'memory_mb': mb, 'free_mb': None, 'load1': None})['limits']\n"
+            "    print(json.dumps([l['max_parallel_builders'], l['max_parallel_children']]))\n")
+        r = subprocess.run([*RUN, str(helper), str(CONFIG / "scripts" / "tempo_config.py")], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # 8 CPUs hold 2 builders, 24 CPUs and 64 GB hold 8 (4 x 2), 64 CPUs and 256 GB 21 (4 x 4 at most)
+        self.assertEqual([json.loads(x) for x in r.stdout.splitlines()], [[2, 1], [4, 2], [4, 4], [1, 1]])
 
 
 

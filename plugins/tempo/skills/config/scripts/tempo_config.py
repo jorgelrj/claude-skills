@@ -1235,9 +1235,12 @@ def machine_suggest(f):
     """Concurrency for this machine, from its facts. A starting point, tuned after a few runs:
     a builder wants about 3 CPUs and 6 GB, a heavy run about 4 CPUs and 8 GB."""
     cpus, mem_gb = f["cpus"], (f["memory_mb"] or 0) / 1024
-    builders = max(1, min(4, cpus // 3, int(mem_gb // 6) if f["memory_mb"] else 4))
+    fits = max(1, min(cpus // 3, int(mem_gb // 6) if f["memory_mb"] else cpus))  # builders the whole machine holds
+    builders = min(4, fits)
     slots = max(1, min(4, cpus // 4, int(mem_gb // 8) if f["memory_mb"] else 4))
-    limits = {"max_parallel_builders": builders, "heavy_slots": slots}
+    # workspace children multiply the builders: keep children x builders within what the machine holds
+    limits = {"max_parallel_builders": builders, "max_parallel_children": max(1, min(4, fits // builders)),
+              "heavy_slots": slots}
     if f["memory_mb"] and f["free_mb"] is not None:
         limits["heavy_min_free_mb"] = min(2048, max(512, f["memory_mb"] // 16 // 256 * 256))
     notes = []
