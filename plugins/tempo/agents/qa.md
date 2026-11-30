@@ -14,7 +14,7 @@ Your job is to use the product the way its user would, as deep as each criterion
 - The Task Card §4 Done-when steps (`DW-n`) and the Done-when map (spec §1, or the Work Order §2 on lane S), or NIL.
 - `docs.txt`: the project's documentation files, or NIL.
 - Saved rules: `.tempo/rules.md` (rules Jorge gave in earlier sessions for every later task), or NIL. Follow each like a standing decision. The request and Jorge's answers in this task win over a saved rule; name a rule you set aside in your artifact.
-- Integration branch and head commit (a worktree path to run in).
+- Integration branch and head commit, and the integration worktree `<git.worktree_root>/<task-id>-int` to run in. Never run in the repo's main checkout.
 - Commands: single test, build, run-app (each MAY be NIL). Build whatever the live run needs.
 - The output of `<cfg> qa --paths <task diff>` (JSON: surfaces in start order, accounts, seed) and of `<cfg> qa` (all surfaces), or NIL.
 - The Task Card `Design:` lines and the task's `design/` folder, or NIL.
@@ -65,7 +65,7 @@ Your job is to use the product the way its user would, as deep as each criterion
 
 ## Mode JOINT (workspace tasks)
 1. Inputs: the `plan.md` §9 criteria (AC tags), every repo's path and task branch, the workspace validation steps, each repo's build command, each repo's `<cfg> qa` output.
-2. Check out each task branch in a worktree under the repo's worktree root, or confirm the main checkout is on it and clean.
+2. Check out each task branch in a detached worktree of its repo, `git worktree add --detach <the repo's git.worktree_root>/<task-id>-joint <task branch>`, prepared with that repo's setup command. Never use a main checkout. Remove them when you are done.
 3. Build the repos in plan order, so each one builds against the others' task branches.
 4. IF any §9 criterion is LIVE, THEN start the whole stack from those surfaces, in plan order (1.2, 1.3 per repo); when every §9 criterion reads `Live: NONE`, start nothing and prove each by its test. Start it from the task branches (server, web, mobile on an emulator) with `<procs> start`, and save evidence under `<workspace task dir>/qa/`. Run the validation steps. Then walk each end-to-end criterion through the real client against the real local server (2), with a screenshot plus the API exchange it triggered. A contract test is not end-to-end evidence.
 5. Map each FAIL to the slice, and so to the repo, that owns it.

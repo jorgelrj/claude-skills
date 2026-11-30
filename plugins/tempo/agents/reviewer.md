@@ -11,7 +11,7 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 - Lens: CORRECTNESS, SECURITY, SPEC, SPEC-PRECHECK or ORDER.
 - ORDER only: the Work Order, its report, and the order's start commit and branch.
 - Depth: QUICK, STANDARD or DEEP.
-- Base and head commits (not used in SPEC-PRECHECK).
+- Base and head commits (not used in SPEC-PRECHECK), and the integration worktree `<git.worktree_root>/<task-id>-int` (diff lenses), the only place you run a test.
 - Kind: FULL or NARROW. NARROW also gets the previous round's head, the last findings file and the interaction-check criteria.
 - Criteria source: `spec.md` §3 or `repro.md` §5.
 - Rules files list, `docs.txt` (project docs, or NIL), the review-rules skill path, the Raw Findings template path, checker command.
