@@ -69,6 +69,7 @@ WRAPPERS = {
     "nohup": set(), "command": set(), "builtin": set(),
 }
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
+KEYWORDS = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}  # read through: the command follows
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 # git push's long options: git takes any unique prefix of one (--dele is --delete)
 PUSH_LONG = ["--all", "--branches", "--mirror", "--delete", "--tags", "--follow-tags", "--no-follow-tags", "--dry-run",
@@ -161,6 +162,8 @@ def segments(command):
     |, & outside quotes. `(` and `)` come through as their own items, so a subshell's cd stays inside it.
     A quote still open at a line's end takes in the next lines up to where it closes, so a multi-line
     --body is one word, and the body lines of a heredoc (<<EOF ... EOF) are skipped: neither is a command.
+    A heredoc on a line that runs a shell reading stdin (`bash <<EOF`, `cat <<EOF | sh`) is a script: its
+    body lines are read as commands.
     Comments are dropped first, so an apostrophe in one opens no quote. A line whose quote never closes is
     skipped."""
     lines, k, heredocs = command.split("\n"), 0, []  # heredocs: (delimiter, tabs stripped) still to read
@@ -185,25 +188,33 @@ def segments(command):
             k += 1  # skip the line, as bash fails on it
             continue
         k = e + 1
-        seg, target = [], None
-        for tok in toks:
+        seg, target, mine, script = [], None, [], False  # mine: this line's heredocs
+        for tok in toks + [";"]:
             if tok and set(tok) <= set("();<>|&"):
                 if set(tok) & set("<>"):  # a redirection: drop it, its fd (`2>`) and its target
                     if seg and seg[-1].isdigit():
                         seg.pop()
                     target = tok
                     continue
+                script = script or stdin_shell(seg)
                 yield seg
                 seg, target = [], None
                 yield from (c for c in tok if c in "()")
                 continue
             if target:
                 if target == "<<":  # a heredoc: its body starts on the next line
-                    heredocs.append((tok[1:], True) if tok.startswith("-") else (tok, False))
+                    mine.append((tok[1:], True) if tok.startswith("-") else (tok, False))
                 target = None
             else:
                 seg.append(tok)
-        yield seg
+        if not script:
+            heredocs += mine
+
+
+def stdin_shell(seg):
+    """True when the simple command is a shell that reads its script from stdin (no -c)."""
+    words = strip_prefixes(seg, None)[0]
+    return bool(words) and os.path.basename(words[0]) in SHELLS and shell_command(words) is None
 
 
 def shell_command(words):
@@ -241,7 +252,7 @@ def strip_prefixes(words, here):
             k, _, v = w.partition("=")
             env[k] = v
             words = words[1:]
-        elif w in ("{", "!"):
+        elif w in KEYWORDS:
             words = words[1:]
         elif name == "find" or w in FIND_EXEC:
             words, per_dir = find_exec(words)

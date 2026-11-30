@@ -86,6 +86,10 @@ class BadPushes(unittest.TestCase):
             "echo origin | xargs git push",  # stdin may hold only the remote: the current branch goes
             "echo origin feat/x | xargs -r git push",
             "sudo -Eu bob git push origin HEAD",
+            "for b in x; do git push origin tempo/x-wo-01; done",
+            "if true; then git push origin HEAD; fi",
+            "bash <<'EOF'\ngit push origin tempo/x-wo-01\nEOF",
+            "cat <<EOF | sh\ngit push origin HEAD\nEOF",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -300,6 +304,21 @@ class TempoSession(unittest.TestCase):
             (f"gh pr create --body-file - <<'EOF'\n{body}EOF\ngit push origin main", True),
             (f'gh pr create --body "{body}" && git push origin main', True),
             ("echo hi # it's fine\ngit push origin main", True),
+            ("for b in feat/a feat/b; do git push origin --delete $b; done", True),  # shell keywords are read through
+            ("for b in feat/a; do git push origin --delete feat/a; done", True),
+            ("if true; then git push origin main; fi", True),
+            ("if git diff --quiet; then echo ok; else git push --force origin feat/x; fi", True),
+            ("while true; do git push origin main; break; done", True),
+            ("until false; do git push origin main; done", True),
+            ("if git push origin main; then :; fi", True),
+            ("if true; then git push origin feat/x; fi", False),
+            ("bash <<'EOF'\ngit push origin main\nEOF", True),  # a heredoc a shell reads is a script
+            ("cat <<EOF | bash\ngit push origin main\nEOF", True),
+            ("sudo sh -s <<-EOF\n\tgit push origin main\n\tEOF", True),
+            ("bash <<'EOF'\ngit status\nEOF\necho done", False),
+            ("cat <<'EOF' > notes.md\ngit push origin main\nEOF", False),  # other heredocs are data
+            ("git commit -F - <<'EOF'\ngit push origin main\nEOF", False),
+            ("bash -c 'echo hi' <<'EOF'\ngit push origin main\nEOF", False),
             ("echo hi # it's fine\ngit push origin main\necho 'done'", True),  # a comment's apostrophe opens no quote
             ("git push \\\norigin main", True),  # a backslash-newline continues the line
             ("git push \\\n  --force-with-lease=feat/x:abc \\\n  origin feat/x", False),
