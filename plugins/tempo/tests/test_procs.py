@@ -67,6 +67,21 @@ class Registry(unittest.TestCase):
             self.assertTrue((tmp / "tasks" / "junk.json").exists())  # unreadable: skipped, not deleted
 
 
+class Children(unittest.TestCase):
+    def test_a_services_teardown_skips_running_children(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        kids = {}
+        for name, status in (("a", "RUNNING"), ("b", "WAITING-ON-JORGE"), ("c", "DONE")):
+            (tmp / name).mkdir()
+            (tmp / name / "state.json").write_text(json.dumps({"status": status}))
+            kids[name] = {"folder": str(tmp / name)}
+        (tmp / "p").mkdir()
+        (tmp / "p" / "state.json").write_text(json.dumps({"status": "WAITING-ON-JORGE", "children": kids}))
+        self.assertEqual(tempo_procs.children_of(tmp / "p"), [str(tmp / n) for n in "abc"])
+        self.assertEqual(tempo_procs.children_of(tmp / "p", skip_running=True), [str(tmp / n) for n in "bc"])
+
+
 class SessionEnd(unittest.TestCase):
     def test_only_the_ending_session_s_rows_are_marked_stopped(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
