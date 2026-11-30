@@ -3,10 +3,14 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import importlib.util
+import io
+import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "guard_push.py"
@@ -82,6 +86,12 @@ class BadPushes(unittest.TestCase):
             "echo origin | xargs git push",  # stdin may hold only the remote: the current branch goes
             "echo origin feat/x | xargs -r git push",
             "sudo -Eu bob git push origin HEAD",
+            "for b in x; do git push origin tempo/x-wo-01; done",
+            "if true; then git push origin HEAD; fi",
+            "bash <<'EOF'\ngit push origin tempo/x-wo-01\nEOF",
+            "cat <<EOF | sh\ngit push origin HEAD\nEOF",
+            "git push --force-with-lease=x:$(git rev-parse HEAD) origin HEAD",
+            "echo \"$(git push origin HEAD)\"",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -193,6 +203,180 @@ class BadPushes(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
+
+
+class TempoSession(unittest.TestCase):
+    """In a TEMPO session (bases is a set): base branches, force pushes and gh pr merge are denied too."""
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        for args in (["init", "-q", "-b", "feat/x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], ["branch", "main"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True)
+
+    def bad(self, command, bases=frozenset({"develop"})):
+        return guard.bad_pushes(command, self.repo, bases=set(bases))
+
+    def test_base_force_merge(self):
+        for command, denied in (
+            ("git push origin HEAD", False),
+            ("git push --force-with-lease=feat/x:abc origin feat/x", False),
+            ("git push --force-with-lease origin HEAD", False),
+            ("git push origin HEAD:develop", True),  # the task's base_branch
+            ("git push origin feat/x:refs/heads/main", True),  # origin's default branch
+            ("git push origin main", True),
+            ("git push --force origin feat/x", True),
+            ("git push -f origin feat/x", True),
+            ("git push -uf origin feat/x", True),
+            ("git push -o ci.skip origin feat/x", False),
+            ("git push -oci.f origin feat/x", False),  # -o takes the rest of its group
+            ("git push origin +feat/x", True),
+            ("git push --mirror origin", True),
+            ("gh pr merge 12 --squash", True),
+            ("gh pr merge --auto --squash 12", True),
+            ("gh -R o/r pr merge 12", True),
+            ("sh -c 'gh pr merge 12'", True),
+            ("gh pr view 12 --json mergeable", False),
+            ("git merge origin/develop", False),
+            ("git push origin --delete tempo/x-wo-01", True),  # every remote delete is Jorge's call
+            ("git push origin :tempo/x-wo-01", True),
+            ("git push -d origin tempo/x-wo-01 feat/old", True),
+            ("git push origin --delete feat/old", True),
+            ("git push origin :feat/old", True),
+            ("git push --prune origin 'refs/heads/*:refs/heads/*'", True),
+            ("git push origin $BRANCH", True),  # unreadable: fails closed
+            ("git push origin \"$(git branch --show-current)\"", True),
+            ("git push origin HEAD:`cat b`", True),
+            ("git push --delete origin $OLD", True),
+            ("echo feat/x | xargs git push origin", True),
+            ("git push origin tempo/x-wo-01:feat/x", True),  # a tempo/ source under another name
+            ("git push origin refs/heads/tempo/x-wo-01:refs/heads/feat/y", True),
+            ("find . -execdir git push origin HEAD:feat/x \\;", True),
+            ("echo origin main | xargs git push", True),  # review 1: xargs supplies remote and refspecs
+            ("echo x | xargs -n 1 git push origin HEAD:feat/x", True),
+            ("echo x | xargs -I {} git push origin feat/x", True),  # any push under xargs
+            ("echo main | xargs -I{} git push origin {}", True),
+            ("echo main | xargs -i git push origin feat/x:{}", True),
+            ("git push $ARGS", True),  # a word the guard cannot read, remote included
+            ('git push "$@"', True),
+            ("git push $(echo origin main)", True),
+            ('git -C "$WT" push origin HEAD', True),  # the directory it runs in
+            ("cd $WT && git push origin HEAD", True),
+            ("cd `pwd` && sh -c 'git push origin feat/x'", True),
+            ("env -C $WT git push origin feat/x", True),
+            ("export GIT_DIR=$G; git push origin feat/x", True),
+            ("GIT_DIR=$G git push origin feat/x", True),
+            ("(cd $WT); git push origin feat/x", False),
+            ("git push --all origin", True),  # review 2: a local base branch exists (main)
+            ("git push --branches origin", True),
+            ("git push origin 'refs/heads/*:refs/heads/*'", True),  # review 5: glob, matching, DWIM
+            ("git push origin :", True),
+            ("git push origin feat/x:heads/main", True),
+            ("git push --dele origin feat/old", True),  # review 6: unique long-option prefixes
+            ("git push --mirr origin", True),
+            ("git push --prun origin feat/x", True),
+            ("git push --set-up origin feat/x", False),
+            ("gh pr -R o/r merge 12", True),  # review 7
+            ("gh pr --repo o/r merge 12", True),
+            ("gh pr -R o/r view 12", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+                if denied and not command.startswith("gh") and "develop" not in command and "tempo/" not in command:
+                    self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session: Jorge's own
+
+    def test_tempo_head_source(self):
+        # on a tempo/ branch, HEAD (or @) pushed under another name is that branch's content
+        subprocess.run(["git", "checkout", "-q", "-b", "tempo/x-wo-01"], cwd=self.repo, check=True)
+        for command, denied in (("git push origin HEAD:feat/x", True), ("git push origin @:feat/x", True),
+                                ("git push origin feat/x", False)):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+                self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session the destination counts
+
+    def test_multiline_bodies(self):
+        # PR text quoting commands is not a command; a real push on a later line still is
+        body = "Summary\n\ngit push origin main\ngh pr merge --auto is off\ngit push --force origin feat/old\n"
+        for command, denied in (
+            (f'gh pr create --title t --body "{body}"', False),
+            (f"gh pr create --title t --body \"$(cat <<'EOF'\n{body}EOF\n)\"", False),
+            (f"gh pr create --title t --body-file - <<'EOF'\n{body}EOF", False),
+            (f"cat <<-EOF > b.md\n\t{body}\tEOF\ngh pr create --body-file b.md", False),
+            (f'gh pr edit 5 --body "{body}"\ngit push origin main', True),
+            (f"gh pr create --body-file - <<'EOF'\n{body}EOF\ngit push origin main", True),
+            (f'gh pr create --body "{body}" && git push origin main', True),
+            ("echo hi # it's fine\ngit push origin main", True),
+            ("git push --force-with-lease=feat/x:$(gh pr view 12 --json headRefOid -q .headRefOid) origin feat/x", False),  # 3.12.1.3
+            ("git push --force-with-lease=feat/x:$SHA origin feat/x", False),
+            ("git push --force-with-lease=feat/x:$SHA origin $B", True),
+            ("git push --force-with-lease=feat/x:$(gh pr view 12 -q .headRefOid) origin main", True),
+            ("git push --force-with-lease=feat/x:`git rev-parse HEAD` origin feat/x", True),  # backticks split words: unreadable, use $(...)
+            ("git push -o ci.skip=$X origin feat/x", False),
+            ("git push -oci.skip=$X origin feat/x", False),
+            ("git push origin $(git branch --show-current)", True),
+            ("echo $(git push origin main)", True),  # the command inside $(...) is read too
+            ("for b in feat/a feat/b; do git push origin --delete $b; done", True),  # shell keywords are read through
+            ("for b in feat/a; do git push origin --delete feat/a; done", True),
+            ("if true; then git push origin main; fi", True),
+            ("if git diff --quiet; then echo ok; else git push --force origin feat/x; fi", True),
+            ("while true; do git push origin main; break; done", True),
+            ("until false; do git push origin main; done", True),
+            ("if git push origin main; then :; fi", True),
+            ("if true; then git push origin feat/x; fi", False),
+            ("bash <<'EOF'\ngit push origin main\nEOF", True),  # a heredoc a shell reads is a script
+            ("cat <<EOF | bash\ngit push origin main\nEOF", True),
+            ("sudo sh -s <<-EOF\n\tgit push origin main\n\tEOF", True),
+            ("bash <<'EOF'\ngit status\nEOF\necho done", False),
+            ("cat <<'EOF' > notes.md\ngit push origin main\nEOF", False),  # other heredocs are data
+            ("git commit -F - <<'EOF'\ngit push origin main\nEOF", False),
+            ("bash -c 'echo hi' <<'EOF'\ngit push origin main\nEOF", False),
+            ("echo hi # it's fine\ngit push origin main\necho 'done'", True),  # a comment's apostrophe opens no quote
+            ("git push \\\norigin main", True),  # a backslash-newline continues the line
+            ("git push \\\n  --force-with-lease=feat/x:abc \\\n  origin feat/x", False),
+            ("echo 'a \\\ngit push origin main'", False),  # inside single quotes it is text
+            ("echo x # note \\\ngit push origin main", True),  # a comment's backslash continues nothing
+            ("# don't\ngit push origin main\necho it's", True),
+            ("echo 'a # b'\ngit push origin main", True),
+            ("echo \"it's # x\ngit push origin main\"", False),  # inside quotes # is text
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+
+    def test_matching_default(self):
+        subprocess.run(["git", "config", "push.default", "matching"], cwd=self.repo, check=True)
+        self.assertTrue(self.bad("git push"))
+        self.assertTrue(self.bad("git push origin"))
+        self.assertEqual(self.bad("git push origin feat/x"), [])
+
+    def test_lookup_lazy_and_failsafe(self):
+        # review 3/4: the session lookup runs only for a push or gh pr merge, and its failure keeps the tempo/ rule
+        lookup = mock.Mock(return_value={"develop"})
+        self.assertEqual(guard.bad_pushes("git merge origin/develop && git status", self.repo, bases=lookup), [])
+        lookup.assert_not_called()
+        self.assertTrue(guard.bad_pushes("git push origin develop", self.repo, bases=lookup))
+        lookup.assert_called()
+        out = []
+        cmd = json.dumps({"tool_input": {"command": "git push origin HEAD:tempo/y"}, "cwd": self.repo})
+        with mock.patch.object(guard, "tempo_bases", side_effect=RuntimeError("no snapshot")), \
+                mock.patch.object(guard.sys, "stdin", io.StringIO(cmd)), \
+                mock.patch("builtins.print", side_effect=out.append):
+            guard.main()
+        self.assertIn('"deny"', out[0])
+
+    def test_session(self):
+        # tempo_bases reads the session file of this Claude Code process: open tasks only
+        sys.path.insert(0, guard.SCRIPTS)
+        import tempo_procs
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, st in (("T-1", {"status": "RUNNING", "base_branch": "develop"}), ("T-2", {"status": "DONE", "base_branch": "old"})):
+            (d / name).mkdir()
+            (d / name / "state.json").write_text(json.dumps(st))
+        (d / "7.json").write_text(json.dumps([str(d / "T-1"), str(d / "T-2")]))
+        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=7):
+            self.assertEqual(guard.tempo_bases(), {"develop"})
+        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=8):
+            self.assertIsNone(guard.tempo_bases())
 
 
 if __name__ == "__main__":

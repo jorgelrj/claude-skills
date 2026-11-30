@@ -7,18 +7,40 @@ pushed, so remotes filled with tempo/... branches. The task branch now follows t
 repo's convention (feat/..., fix/...), and this hook denies any `git push` whose
 destination is under tempo/: a named refspec, `HEAD` or a bare push while a tempo/
 branch is checked out, and `--all` or `--mirror` while a local tempo/ branch exists.
-`git push origin tempo/x:feat/x` passes: the remote name is what counts. Leading
+Outside a TEMPO session `git push origin tempo/x:feat/x` passes: the remote name is what counts. Leading
 NAME=value words, wrapper commands with their options (`env -i`, `env -S '...'`, `timeout 60`,
 `sudo -u x`, `time`, `nice -n 5`, `nohup`, `command`, `exec`, `xargs -n 1`), `find ... -exec`,
 `{ ... }` groups, `!`, `@` for HEAD and `sh -c '...'` (`bash -lc` too) are read through; the
-line is split on ;, &&, ||, | and & outside quotes. The branch is read from the repo the push
+line is split on ;, &&, ||, | and & outside quotes. A quoted string that runs over several lines (a
+multi-line --body) is one word and the body of a heredoc is skipped: neither is a command. The branch is read from the repo the push
 runs in: earlier `cd`s, `env -C`/`sudo -D`, `-C`, `--git-dir`, and a `GIT_DIR=` set before the
 git word or exported earlier in the line (`export GIT_DIR=`, `GIT_DIR=x; export GIT_DIR`,
 `unset GIT_DIR`). Under `find -execdir`/`-okdir` the directory is each found one, so a push whose
 destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` appends words to
-(no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Anything else it cannot read
-($VAR refspecs) passes. Any error in the hook lets the command through.
+(no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Outside a TEMPO session
+anything else it cannot read ($VAR refspecs, refspecs xargs appends) passes.
+
+In a TEMPO session (the session's Claude Code process has registered a task that is still open, see
+tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a base branch (the open tasks'
+`base_branch`, which is `git.base_branch` at init, and origin's default branch; `heads/main` too, and `--all`
+or `--branches` while a local base branch exists, a `*` or bare `:` refspec, a bare push with
+push.default=matching), a force push other than `--force-with-lease` (`--force`, `-f`, `--mirror`, a `+`
+refspec), every remote delete, tempo/ branches included (`--delete`, `-d`, `:x`, `--prune`: HARD-TO-UNDO), and
+`gh pr merge` (`--auto` too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging,
+force-pushing and deleting branches stay Jorge's own. In a TEMPO session it also denies a push it cannot fully
+read: a word of it (remote, refspecs, -C, --git-dir, GIT_DIR, env -C) or an earlier cd or exported GIT_DIR that
+holds `$` or a backtick, and any push under xargs (-I/-i too). A `--force-with-lease` value and `-o` values
+do not decide where the push goes and are not checked, so the lease push of 3.12.1.3 can take its SHA from
+`$(gh pr view ...)`. A `$(...)` is one word of its command, and the command inside it is read on its own. TEMPO's own pushes name the remote, branch and
+directory literally. It also denies a tempo/ source pushed under another name (`tempo/x:feat/x`, `HEAD:feat/x`
+on a tempo/ branch). Long options are read as git reads them: a unique prefix (`--dele`) is the
+option. The session lookup runs only once a push or `gh pr merge` is found, and a failed lookup reads as no
+session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
+
+Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
+so a broken hook never blocks every Bash command. Forge branch protection is the backstop (README).
 """
+import functools
 import json
 import os
 import re
@@ -49,8 +71,18 @@ WRAPPERS = {
     "nohup": set(), "command": set(), "builtin": set(),
 }
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
+KEYWORDS = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}  # read through: the command follows
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+# git push's long options: git takes any unique prefix of one (--dele is --delete)
+PUSH_LONG = ["--all", "--branches", "--mirror", "--delete", "--tags", "--follow-tags", "--no-follow-tags", "--dry-run",
+             "--porcelain", "--force", "--force-with-lease", "--no-force-with-lease", "--force-if-includes",
+             "--no-force-if-includes", "--prune", "--no-prune", "--verbose", "--quiet", "--progress", "--no-progress",
+             "--set-upstream", "--thin", "--no-thin", "--atomic", "--no-atomic", "--signed", "--no-signed", "--verify",
+             "--no-verify", "--recurse-submodules", "--no-recurse-submodules", "--push-option", "--repo",
+             "--receive-pack", "--exec", "--ipv4", "--ipv6"]
 PUSH = re.compile(r"\bpush\b")
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "orchestrator", "scripts")
 
 
 def rel(where, path):
@@ -69,41 +101,187 @@ def git(cwd, *args):
         return ""
 
 
+def long_opt(w):
+    """A push option as git reads it: an unambiguous prefix of a long option is that option."""
+    name, eq, val = w.partition("=")
+    hits = [o for o in PUSH_LONG if o.startswith(name)]
+    return (hits[0] if name not in PUSH_LONG and len(hits) == 1 else name) + eq + val
+
+
+def gh_merge(words):
+    """True for `gh [-R r] pr [-R r] merge ...`."""
+    nd, skip = [], False
+    for w in words[1:]:
+        if skip or w.startswith("-"):
+            skip = not skip and w in ("-R", "--repo")
+            continue
+        nd.append(w)
+    return nd[:2] == ["pr", "merge"]
+
+
 def short(ref):
     ref = ref.lstrip("+")
-    for p in ("refs/heads/", "refs/remotes/"):
+    for p in ("refs/heads/", "refs/remotes/", "heads/"):  # git reads a bare heads/x as refs/heads/x
         if ref.startswith(p):
             return ref[len(p):]
     return ref
 
 
+def tokens(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""  # bash: "#" starts a comment only at a word start; treat it as text
+    return list(lex)
+
+
+def uncomment(line, q=None):
+    """line without its shell comment (a # that starts a word outside quotes, to the line's end), and the
+    quote (' or ") still open at its end, or "\\" when it ends in an unquoted backslash (a line
+    continuation). q: the quote open at its start."""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = None
+        elif c == "\\":
+            if i == len(line) - 1:
+                return line[:-1], "\\"
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()<>"):
+            return line[:i], None
+        i += 1
+    return line, q
+
+
+def substitutions(text):
+    """text with each $(...) outside single quotes replaced by the word $_, and the commands they hold, so
+    the words after one stay in the command (`--force-with-lease=b:$(gh ...) origin b`). One whose closing
+    parenthesis cannot be found is left as it is."""
+    out, inner, i, q = [], [], 0, None
+    while i < len(text):
+        c = text[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif c == "'" and q is None:
+            q = c
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c == "$" and text[i + 1:i + 2] == "(":
+            depth, j, qq = 0, i + 1, None
+            while j < len(text):
+                d = text[j]
+                if qq:
+                    if d == qq:
+                        qq = None
+                    elif d == "\\" and qq == '"':
+                        j += 1
+                elif d in "'\"":
+                    qq = d
+                elif d == "(":
+                    depth += 1
+                elif d == ")":
+                    depth -= 1
+                    if not depth:
+                        break
+                j += 1
+            if j < len(text):
+                inner.append(text[i + 2:j])
+                out.append("$_")
+                i = j + 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out), inner
+
+
+def unread_words(raw):
+    """The words whose $ or backtick makes a push unreadable: all but a lease value and push options, which
+    do not decide where the push goes."""
+    keep, skip = [], False
+    for w in raw:
+        lw = long_opt(w) if w.startswith("--") else w
+        if skip or lw.startswith(("--force-with-lease=", "--push-option=")):
+            skip = False
+        elif lw in ("-o", "--push-option") or re.fullmatch(r"-[A-Za-z]*o", w):
+            skip = True  # -o takes the next word
+        elif not re.fullmatch(r"-[A-Za-z]*o.+", w):  # -o<value>
+            keep.append(w)
+    return keep
+
+
 def segments(command):
     """The simple commands of a command line: split on newlines (as bash reads lines), then on ;, &&, ||,
     |, & outside quotes. `(` and `)` come through as their own items, so a subshell's cd stays inside it.
-    A line with an unclosed quote is skipped."""
-    for line in command.split("\n"):
-        lex = shlex.shlex(line, posix=True, punctuation_chars="();<>|&")
-        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""  # bash: "#" starts a comment only at a word start; treat it as text
-        seg, target = [], False
-        try:
-            for tok in lex:
-                if tok and set(tok) <= set("();<>|&"):
-                    if set(tok) & set("<>"):  # a redirection: drop it, its fd (`2>`) and its target
-                        if seg and seg[-1].isdigit():
-                            seg.pop()
-                        target = True
-                        continue
-                    yield seg
-                    seg, target = [], False
-                    yield from (c for c in tok if c in "()")
-                    continue
-                if target:
-                    target = False
-                else:
-                    seg.append(tok)
-        except ValueError:
+    A quote still open at a line's end takes in the next lines up to where it closes, so a multi-line
+    --body is one word, and the body lines of a heredoc (<<EOF ... EOF) are skipped: neither is a command.
+    A heredoc on a line that runs a shell reading stdin (`bash <<EOF`, `cat <<EOF | sh`) is a script: its
+    body lines are read as commands.
+    Comments are dropped first, so an apostrophe in one opens no quote. A line whose quote never closes is
+    skipped."""
+    lines, k, heredocs = command.split("\n"), 0, []  # heredocs: (delimiter, tabs stripped) still to read
+    while k < len(lines):
+        if heredocs:
+            delim, tabs = heredocs[0]
+            if (lines[k].lstrip("\t") if tabs else lines[k]) == delim:
+                heredocs.pop(0)
+            k += 1
             continue
-        yield seg
+        text, q = "", None
+        for e in range(k, len(lines)):
+            line, q = uncomment(lines[e], None if q == "\\" else q)
+            text += line if q == "\\" else line + "\n"  # bash drops a backslash-newline
+            if q is None:
+                break
+        try:
+            if q not in (None, "\\"):  # a continuation on the last line ends there
+                raise ValueError("a quote that never closes")
+            text, inner = substitutions(text.removesuffix("\n"))
+            toks = tokens(text)
+        except ValueError:
+            k += 1  # skip the line, as bash fails on it
+            continue
+        k = e + 1
+        for cmd in inner:  # a $(...) runs before the command that holds it, in a subshell
+            yield "("
+            yield from segments(cmd)
+            yield ")"
+        seg, target, mine, script = [], None, [], False  # mine: this line's heredocs
+        for tok in toks + [";"]:
+            if tok and set(tok) <= set("();<>|&"):
+                if set(tok) & set("<>"):  # a redirection: drop it, its fd (`2>`) and its target
+                    if seg and seg[-1].isdigit():
+                        seg.pop()
+                    target = tok
+                    continue
+                script = script or stdin_shell(seg)
+                yield seg
+                seg, target = [], None
+                yield from (c for c in tok if c in "()")
+                continue
+            if target:
+                if target == "<<":  # a heredoc: its body starts on the next line
+                    mine.append((tok[1:], True) if tok.startswith("-") else (tok, False))
+                target = None
+            else:
+                seg.append(tok)
+        if not script:
+            heredocs += mine
+
+
+def stdin_shell(seg):
+    """True when the simple command is a shell that reads its script from stdin (no -c)."""
+    words = strip_prefixes(seg, None)[0]
+    return bool(words) and os.path.basename(words[0]) in SHELLS and shell_command(words) is None
 
 
 def shell_command(words):
@@ -132,25 +310,27 @@ def find_exec(words):
 def strip_prefixes(words, here):
     """The words after leading NAME=value words, wrapper commands (WRAPPERS) and their options, `find ... -exec`,
     `{` and `!`, with the NAME=value pairs it passed, the cwd an `env -C`/`sudo -D` moved to (None under
-    `find -execdir`, where it is each found directory), and whether xargs appends words to the command."""
-    env, appended = {}, False
+    `find -execdir`, where it is each found directory), whether xargs appends words to the command, and whether
+    xargs runs it at all."""
+    env, appended, xargs = {}, False, False
     while words:
         w, name = words[0], os.path.basename(words[0])
         if ASSIGN.match(w):
             k, _, v = w.partition("=")
             env[k] = v
             words = words[1:]
-        elif w in ("{", "!"):
+        elif w in KEYWORDS:
             words = words[1:]
         elif name == "find" or w in FIND_EXEC:
             words, per_dir = find_exec(words)
             if words is None:
-                return [], env, here, appended
+                return [], env, here, appended, xargs
             if per_dir:
                 here = None
         elif name in WRAPPERS:
             opts, words = WRAPPERS[name], words[1:]
             appended = appended or name == "xargs"
+            xargs = xargs or name == "xargs"
             while words and words[0].startswith("-") and len(words[0]) > 1:
                 w = words[0]
                 if w == "--":
@@ -185,20 +365,45 @@ def strip_prefixes(words, here):
                 words = words[1:]  # the duration
         else:
             break
-    return words, env, here, appended
+    return words, env, here, appended, xargs
 
 
-def bad_pushes(command, cwd, depth=0, gd=None):
-    """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line."""
+def tempo_bases():
+    """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session."""
+    sys.path.insert(0, SCRIPTS)
+    import tempo_procs
+    owner = tempo_procs.find_owner()
+    f = tempo_procs.SESSIONS / f"{owner}.json"
+    if not owner or not f.exists():
+        return None
+    states = [s for st, s in map(tempo_procs.task_status, json.loads(f.read_text(encoding="utf-8")))
+              if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
+    return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
+
+
+def session_bases():
+    """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs."""
+    try:
+        return tempo_bases()
+    except Exception:
+        return None
+
+
+def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
+    """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line.
+    dyn: an earlier cd went to a path the guard cannot read ($VAR, a backtick).
+    bases: the base branches in a TEMPO session (tempo_bases), None outside one, or a function that returns
+    them, called only once a push or a gh pr merge is found."""
     out, here, outer, sv = [], cwd, [], None  # sv: a GIT_DIR shell variable not exported (yet)
     for words in segments(command):
         if words == "(":
-            outer.append((here, gd, sv))
+            outer.append((here, gd, sv, dyn))
             continue
         if words == ")":
-            here, gd, sv = outer.pop() if outer else (here, gd, sv)
+            here, gd, sv, dyn = outer.pop() if outer else (here, gd, sv, dyn)
             continue
-        words, env, where, appended = strip_prefixes(words, here)
+        raw = words
+        words, env, where, appended, xargs = strip_prefixes(words, here)
         if not words:
             if "GIT_DIR" in env:  # a bare assignment: git sees it only once exported
                 if gd is not None:
@@ -219,10 +424,18 @@ def bad_pushes(command, cwd, depth=0, gd=None):
         inner = shell_command(words)
         if inner is not None:
             if depth < 3:
-                out += bad_pushes(inner, where, depth + 1, env.get("GIT_DIR", gd))  # its own cd tracking, starting here
+                out += bad_pushes(inner, where, depth + 1, env.get("GIT_DIR", gd), bases, dyn)  # its own cd tracking, starting here
             continue
-        if words[0] == "cd" and len(words) > 1 and "$" not in words[1]:
-            here = rel(here, words[1])
+        if words[0] == "cd" and len(words) > 1:
+            if "$" in words[1] or "`" in words[1]:
+                dyn = True
+            else:
+                here = rel(here, words[1])
+            continue
+        if os.path.basename(words[0]) == "gh" and gh_merge(words):
+            bases = bases() if callable(bases) else bases
+            if bases is not None:
+                out.append("gh pr merge (TEMPO never merges)")
             continue
         if os.path.basename(words[0]) != "git":
             continue
@@ -247,9 +460,15 @@ def bad_pushes(command, cwd, depth=0, gd=None):
         unknown = where is None and not base  # under find -execdir: the repo is each found directory
         if i >= len(words) or words[i] != "push":
             continue
+        bases = bases() if callable(bases) else bases
+        tempo = bases is not None
+        if tempo and (xargs or dyn or any("$" in w or "`" in w for w in unread_words(raw) + [gd or ""])):
+            out.append("a push the guard cannot fully read ($VAR or a backtick in a word or the directory it runs "
+                       "in, or xargs); write the remote, branch and directory out")
+            continue
         args, flags, j = [], set(), i + 1
         while j < len(words):
-            w = words[j]
+            w = long_opt(words[j]) if words[j].startswith("--") else words[j]
             if w in VALUE_OPTS:
                 j += 2
                 continue
@@ -258,31 +477,59 @@ def bad_pushes(command, cwd, depth=0, gd=None):
             else:
                 args.append(w)
             j += 1
-        if "--delete" in flags or "-d" in flags:
-            continue  # removing a pushed tempo/ branch is the cleanup, not the problem
+        shorts = set()  # the letters of short flag groups (-uf), up to -o, which takes the rest
+        for f in flags:
+            if not f.startswith("--"):
+                shorts |= set(f[1:].partition("o")[0])
+        if tempo and (flags & {"--force", "--mirror"} or "f" in shorts):
+            out.append("a force push (--force, -f or --mirror; only --force-with-lease)")
+        deleting = "--delete" in flags or "d" in shorts
+        if tempo and "--prune" in flags:
+            out.append("a delete of remote branches (--prune)")
+        if tempo:
+            bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
         if flags & {"--all", "--mirror", "--branches"}:
             if unknown:
                 out.append("--all under find -execdir (each found directory's tempo/ branches)")
                 continue
-            local = [b for b in git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if b.startswith(PREFIX)]
+            heads = git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+            local = [b for b in heads if b.startswith(PREFIX)]
             if local:
                 out.append(f"--all would push {', '.join(local[:3])}")
+            if tempo and bases_here & set(heads):
+                out.append(f"--all would push {', '.join(sorted(bases_here & set(heads)))}, the base branch")
             continue
         refspecs = args[1:]
         if not refspecs and not (appended and args):  # remote written, xargs appends the refspecs: unknown
             refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
+            if tempo and git(where, *base, "config", "push.default") == "matching":
+                out.append("a bare push with push.default=matching (it pushes the base branch too)")
+        def cur(name):
+            return git(where, *base, "rev-parse", "--abbrev-ref", "HEAD") if name in ("HEAD", "@") else name
         for spec in refspecs:
             if "$" in spec or "`" in spec:
                 continue
+            if tempo and spec.startswith("+"):
+                out.append(f"a force push ({spec}; only --force-with-lease)")
             src, _, dst = spec.partition(":")
-            dst = short(dst or src)
-            if dst in ("HEAD", "@"):
-                if unknown:
-                    out.append("HEAD under find -execdir (the branch of each found directory)")
-                    continue
-                dst = git(where, *base, "rev-parse", "--abbrev-ref", "HEAD")
+            if tempo and ("*" in spec or not src.lstrip("+") and not dst):
+                out.append(f"{spec} (a glob or matching refspec; it can push the base branch)")
+                continue
+            if deleting or (dst and not src.lstrip("+")):  # --delete x, or :x
+                if tempo:
+                    out.append(f"a delete of {short(dst or src)} (a remote delete is Jorge's call)")
+                continue  # outside a session: removing a pushed tempo/ branch is the cleanup, not the problem
+            src, dst = short(src), short(dst or src)
+            if unknown and (dst in ("HEAD", "@") or tempo and src in ("HEAD", "@")):
+                out.append("HEAD under find -execdir (the branch of each found directory)")
+                continue
+            dst = cur(dst)
             if dst.startswith(PREFIX):
                 out.append(dst)
+            elif tempo and cur(src).startswith(PREFIX):
+                out.append(f"{cur(src)} pushed as {dst}")
+            elif tempo and dst in bases_here:
+                out.append(f"{dst}, the base branch")
     return out
 
 
@@ -290,10 +537,10 @@ def main():
     try:
         data = json.load(sys.stdin)
         command = (data.get("tool_input") or {}).get("command") or ""
-        if not re.search(r"\bpush\b", command):
+        if not re.search(r"\b(push|merge)\b", command):
             return 0
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
-        bad = bad_pushes(command, cwd)
+        bad = bad_pushes(command, cwd, bases=functools.cache(session_bases))
     except Exception:
         return 0
     if bad:
@@ -301,10 +548,14 @@ def main():
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
-                "TEMPO guard: not pushing " + ", ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
-                "and never go to a remote. Push only the task branch, named by `tempo_config.py names` after the "
-                "repo's convention (feat/..., fix/...). If the task branch itself is under tempo/, rename it first "
-                "(orchestrator 3.12) and push the new name."
+                "TEMPO guard: refused " + "; ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
+                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR, never pushes to the base branch, "
+                "force-pushes only the task branch, with --force-with-lease, never deletes a remote branch, and writes the "
+                "remote, branch and directory of a push out (no $VAR, backtick or xargs) "
+                "(orchestrator 5.6). Push only the task "
+                "branch, named by `tempo_config.py names` after the repo's convention (feat/..., fix/...). If the task "
+                "branch itself is under tempo/, rename it first (orchestrator 3.12) and push the new name. For anything "
+                "else here, raise HARD-TO-UNDO with the exact command for Jorge to run. Never work around this hook."
             ),
         }}))
     return 0

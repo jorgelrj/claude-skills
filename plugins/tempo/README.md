@@ -116,13 +116,15 @@ TEMPO has one approver by design: Jorge answers every gate and escalation, merge
 Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
 Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
+The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch, force-pushes only with a lease and never deletes a remote branch" inside a TEMPO session. In a TEMPO session it also denies a `tempo/` source pushed under another name and fails closed on a push it cannot fully read (`$VAR` or a backtick in a word or the directory it runs in, or `xargs`); TEMPO writes its pushes out literally and passes PR, issue and comment bodies with `--body-file`. It reads the Bash command line, so it is a guard against mistakes, not a security boundary, and it fails open by choice: an error inside the hook lets the command through, so a broken hook never blocks every Bash command. Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required).
+
 ### Autopilot (`--auto`, 0.9.0)
 
 With `--auto` on a command (or `task.autopilot: true` in config), TEMPO says "yes" for Jorge wherever its recommendation is grounded, and keeps going. It still stops for:
 
 - a clarify question triage marks NEEDS-JORGE (the outcome is missing, or nothing in the code gives an option to recommend);
 - a bug that won't reproduce, a fix that changes intended behaviour, a builder decision that changes the goal;
-- anything hard to undo (new dependency, data migration, secrets, deploys, force-push, deleting branches);
+- anything hard to undo (new dependency, data migration, secrets, deploys, force-push, deleting a remote branch, `tempo/` ones included);
 - a missing source (0.13.0): the request or ticket says to follow something TEMPO cannot open (a linked ticket, its attachments, a design or prototype version, a doc, an asset). A stand-in it could pick (an older version, another brand's file, a drawing of its own) is not a recommendation;
 - a second fix chain in the same task, and any open decision with no recommended option;
 - the PR, which Jorge reviews and merges as always.
@@ -148,7 +150,7 @@ agents/
   verifier.md      drop, dedupe, rank, assign → findings-rN.md
   qa.md            per acceptance criterion, shown in the running API, web or mobile app, evidence in qa/ → qa-rN.md
 hooks/
-  guard_push.py    refuses pushes of local tempo/ branches
+  guard_push.py    refuses pushes of local tempo/ branches; in a TEMPO session also pushes to the base branch, force pushes other than --force-with-lease, remote branch deletes, gh pr merge, and pushes it cannot fully read
   guard_spawn.py   in a TEMPO session, refuses detached starts (nohup, &, setsid, run_in_background) and kills by name (pkill, killall)
   guard_write.py   in a TEMPO session, refuses Write and Edit by the reviewer, verifier, QA and scout outside their own documents
   check_update.py  at session start, says when a newer TEMPO is on GitHub main and gives the update commands
