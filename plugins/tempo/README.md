@@ -116,7 +116,7 @@ TEMPO has one approver by design: Jorge answers every gate and escalation, merge
 Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
 Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
-The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch, force-pushes only with a lease and never deletes a remote branch" inside a TEMPO session. In a TEMPO session it also denies a `tempo/` source pushed under another name and fails closed on a push it cannot fully read (`$VAR` or a backtick in a word or the directory it runs in, or `xargs`); TEMPO writes its pushes out literally and passes PR, issue and comment bodies with `--body-file`. It reads the Bash command line, so it is a guard against mistakes, not a security boundary, and it fails open by choice: an error inside the hook lets the command through, so a broken hook never blocks every Bash command. Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required).
+The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch, force-pushes only with a lease and never deletes a remote branch" inside a TEMPO session. The one remote delete TEMPO runs is inside `tempo_branches.py finish`, which checks first: the task's own task and slice branches, once their PR merged or closed with the content in the base. A raw delete in Bash is still denied. In a TEMPO session it also denies a `tempo/` source pushed under another name and fails closed on a push it cannot fully read (`$VAR` or a backtick in a word or the directory it runs in, or `xargs`); TEMPO writes its pushes out literally and passes PR, issue and comment bodies with `--body-file`. It reads the Bash command line, so it is a guard against mistakes, not a security boundary, and it fails open by choice: an error inside the hook lets the command through, so a broken hook never blocks every Bash command. Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required).
 
 ### Autopilot (`--auto`, 0.9.0)
 
@@ -124,7 +124,7 @@ With `--auto` on a command (or `task.autopilot: true` in config), TEMPO says "ye
 
 - a clarify question triage marks NEEDS-JORGE (the outcome is missing, or nothing in the code gives an option to recommend);
 - a bug that won't reproduce, a fix that changes intended behaviour, a builder decision that changes the goal;
-- anything hard to undo (new dependency, data migration, secrets, deploys, force-push, deleting a remote branch, `tempo/` ones included);
+- anything hard to undo (new dependency, data migration, secrets, deploys, force-push, deleting a remote branch, `tempo/` ones included, other than the task's own branches `finish` deletes at the end);
 - a missing source (0.13.0): the request or ticket says to follow something TEMPO cannot open (a linked ticket, its attachments, a design or prototype version, a doc, an asset). A stand-in it could pick (an older version, another brand's file, a drawing of its own) is not a recommendation;
 - a second fix chain in the same task, and any open decision with no recommended option;
 - the PR, which Jorge reviews and merges as always.
@@ -158,7 +158,7 @@ hooks/
 skills/
   orchestrator/              the stage machine the commands run (gates, loops, worktrees, PR, workspaces)
     scripts/tempo_state.py   the only writer of state.json / state.md; tracker for workspace tasks
-    scripts/tempo_branches.py  deletes local work-order and repro branches the task branch already holds, and merged task branches
+    scripts/tempo_branches.py  deletes local work-order and repro branches the task branch already holds, and merged task branches; finish ends a task's worktrees and branches, remote ones too
     scripts/tempo_run.py       runs one test, build or lint command; prints a summary, waits for a heavy slot, stops what it left
     scripts/tempo_procs.py     starts and tracks long-lived processes, tears a task down, sweeps for leftovers
     scripts/tempo_report.py    collects a run's context and files a TEMPO issue (gh, or a prefilled link)
@@ -607,3 +607,16 @@ Heavy runs were capped only by a fixed number of slots, so a heavy run took a fr
 - **One area.** `/tempo:init ci`, `/tempo:init machine`, `/tempo:init pr` ... redo that area's keys only.
 - **Not covered.** TEMPO has no key for PR reviewers or labels; init says so when you name some.
 - **Upgrade order.** A config that sets `limits.heavy_slots` fails `check` on 0.35 and older, so update every machine first.
+
+### A task removes its own worktrees and branches, remote ones too (0.36.20, #134)
+
+A split task (XIPP-24847: four slices, slice PRs #15 to #19 closed, everything shipped as one squash PR #20) ended with 20 clean worktrees, 15 local branches and 5 remote branches left behind. The agent tried a bulk `git worktree list | ... | xargs git worktree remove --force`, Claude Code stopped it, and Jorge got three `!` commands to run. `prune` keeps a pushed branch, and `shipped` needs the branch's own PR merged, so slice branches whose content shipped through another PR never qualified. Remote deletes were Jorge's by design.
+
+- **`tempo_branches.py finish --repo R --task <dir>`.** One call at the end of a task, for the task and its slices and nothing else. It fetches first and prints a `REMOVED`, `DELETED`, `WOULD-REMOVE`, `WOULD-DELETE` (`--dry-run`) or `KEPT <reason>` line per item.
+- **Worktrees.** A worktree is the task's only when it sits in `git.worktree_root` (`--worktree-root`) and its folder is named for the task or a slice, and it holds one of the task's branches or a detached HEAD in the base or in those branches (two checkouts can share an absolute root and a task id). The longest task id wins, so `T-001-2-wo-01` stays with task `T-001-2`. The main checkout, other tasks' worktrees and other checkouts' `.tempo/` are never touched. A worktree anywhere else that holds one of the task's branches is kept and named. One is removed only when it is not locked, `git status` lists nothing, and a detached HEAD has no commits found nowhere else. `--cfg "<cfg>"` runs its `worktree.teardown` lines first. Then `git worktree remove` without `--force`, so git still refuses a file written after the check. A task worktree whose folder is gone is removed by its path; there is no repo-wide `git worktree prune`.
+- **Landed.** A branch's content is in the base when `git merge-tree --write-tree origin/<base> <branch>` gives the tree of `origin/<base>`: merging it would change nothing. A slice tip inside a task branch that landed counts too. On git older than 2.38 the branch is kept, and the line says why.
+- **Local branches.** Work-order and repro branches go when their task branch holds their work (prune's rules) or their content landed. Task branches go when their content landed, or when their PR merged into the task's base at their tip (the PR keeps the commits).
+- **Remote branches.** The task's and the slices' task branches go from origin when their PR is MERGED or CLOSED, none is open, the remote tip is the PR's `headRefOid`, the branch is not the base or the default branch, and the content is in the base. A PR merged into another branch, or merged and then reverted, does not count. The delete runs inside the script, with a lease on that tip; a rejected lease keeps the branch and prints git's reason. Each line names the PR, so the branch can be restored from the PR page. `tempo/` branches on a remote are still only reported (`pushed`).
+- **Orchestrator.** SHIP (3.12) and CI-WAIT's `MERGED:` call `finish` in place of the hand-written worktree removal, `prune` and `shipped`. At GATE-PR the PR is still open, so the task branch stays until the merge. `git.delete_merged_local_branches: false` passes `--worktrees-only`.
+- **`/tempo:cleanup`** runs `finish` for every DONE task, remote branches included.
+- **HARD-TO-UNDO** still covers every other remote delete, and the push hook still denies a raw `git push --delete` in a TEMPO session.

@@ -130,6 +130,360 @@ class Shipped(unittest.TestCase):
         self.assertTrue(self.exists())
 
 
+GH_PRS = """#!/usr/bin/env python3
+import json, os, sys, pathlib
+stub = pathlib.Path(os.environ["STUB"])
+if (stub / "gh_fail").exists():
+    sys.stderr.write("HTTP 502: Bad Gateway\\n"); sys.exit(1)
+prs = json.loads((stub / "prs.json").read_text())
+a = sys.argv[1:]
+if a[:2] == ["pr", "list"]:
+    head = a[a.index("--head") + 1]
+    print(json.dumps([p for p in prs if p["headRefName"] == head])); sys.exit(0)
+if a[:2] == ["pr", "view"]:
+    for p in prs:
+        if a[2] in (p["url"], p["url"].rsplit("/", 1)[-1]):
+            print(json.dumps(p)); sys.exit(0)
+sys.stderr.write("no pull requests found\\n"); sys.exit(1)
+"""
+
+
+class Finish(unittest.TestCase):
+    """A split task (T-001, slices T-001-s1 and T-001-s2) whose slice PRs closed and whose parent shipped as one
+    squash merge into main, the slice branches still on origin (#134)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()  # git prints /private/var on macOS
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin" / "gh").write_text(GH_PRS)
+        (self.tmp / "bin" / "gh").chmod(0o755)
+        self.env = {**os.environ, "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        self.repo, self.origin = self.tmp / "repo", self.tmp / "origin.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        self.git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
+        self.commit("base.txt", "base")
+        self.git(self.repo, "remote", "add", "origin", str(self.origin))
+        self.git(self.repo, "push", "-q", "origin", "main")
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\nnode_modules\n")
+        # slice 1: one work order, fast-forwarded into its task branch
+        self.git(self.repo, "switch", "-q", "-c", "feat/PD-1-s1")
+        self.git(self.repo, "switch", "-q", "-c", "tempo/PD-1-s1-wo-01")
+        self.commit("a.txt", "a1")
+        self.git(self.repo, "switch", "-q", "feat/PD-1-s1")
+        self.git(self.repo, "merge", "-q", "--ff-only", "tempo/PD-1-s1-wo-01")
+        # slice 2 from slice 1, rewriting what slice 1 added, so slice 1 alone does not merge cleanly into main
+        self.git(self.repo, "switch", "-q", "-c", "feat/PD-1-s2")
+        self.commit("a.txt", "a2")
+        self.commit("b.txt", "b")
+        self.git(self.repo, "branch", "feat/PD-1")  # the parent fast-forwarded to the last slice (9.6)
+        self.git(self.repo, "push", "-q", "origin", "feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")
+        heads = {b: self.git(self.repo, "rev-parse", b) for b in ("feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")}
+        # the parent's PR squash-merged on the server, which then deleted the parent branch
+        self.git(self.repo, "switch", "-q", "main")
+        self.git(self.repo, "merge", "-q", "--squash", "feat/PD-1")
+        self.git(self.repo, "commit", "-q", "-m", "PD-1 (#20)")
+        self.git(self.repo, "push", "-q", "origin", "main", ":refs/heads/feat/PD-1")
+        self.git(self.repo, "reset", "-q", "--hard", "HEAD~1")  # the main checkout is behind: finish reads origin/main
+        self.heads = heads
+        self.prs = [{"url": "https://x/pull/15", "state": "CLOSED", "headRefName": "feat/PD-1-s1", "headRefOid": heads["feat/PD-1-s1"]},
+                    {"url": "https://x/pull/16", "state": "CLOSED", "headRefName": "feat/PD-1-s2", "headRefOid": heads["feat/PD-1-s2"]},
+                    {"url": "https://x/pull/20", "state": "MERGED", "headRefName": "feat/PD-1", "headRefOid": heads["feat/PD-1"]}]
+        for p in self.prs:
+            p["baseRefName"] = "main"
+        self.write_prs()
+        tempo = self.repo / ".tempo"
+        for name, st in (("T-001", {"stage": "DONE", "task_branch": "feat/PD-1", "base_branch": "main", "pr": "https://x/pull/20",
+                                    "children": {"S-1": {"folder": str(tempo / "T-001-s1")}, "S-2": {"folder": str(tempo / "T-001-s2")}}}),
+                         ("T-001-s1", {"stage": "DONE", "task_branch": "feat/PD-1-s1", "base_branch": "main",
+                                       "work_orders": {"WO-01": {"branch": "tempo/PD-1-s1-wo-01"}}}),
+                         ("T-001-s2", {"stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}),
+                         ("T-001-2", {"stage": "BUILD", "task_branch": "feat/PD-2", "base_branch": "main"})):
+            (tempo / name).mkdir(parents=True)
+            (tempo / name / "state.json").write_text(json.dumps(st))
+        wt = tempo / "worktrees"
+        # another task (T-001-2) shares T-001's prefix: its worktree is never touched
+        self.wt = {"wo": wt / "T-001-s1-wo-01", "int": wt / "T-001-int", "other": wt / "T-001-2-wo-01"}
+        self.git(self.repo, "worktree", "add", "-q", str(self.wt["wo"]), "tempo/PD-1-s1-wo-01")
+        self.git(self.repo, "worktree", "add", "-q", str(self.wt["int"]), "feat/PD-1")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/PD-2-wo-01", str(self.wt["other"]), "main")
+        (self.wt["int"] / "node_modules").mkdir()  # an ignored link or copy setup made
+        (self.wt["int"] / "node_modules" / "x.js").write_text("x")
+
+    def git(self, cwd, *a):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name, text, cwd=None):
+        cwd = Path(cwd or self.repo)
+        (cwd / name).write_text(text)
+        self.git(cwd, "add", name)
+        self.git(cwd, "commit", "-q", "-m", text)
+        return self.git(cwd, "rev-parse", "HEAD")
+
+    def write_prs(self):
+        (self.tmp / "prs.json").write_text(json.dumps(self.prs))
+
+    def finish(self, *extra, repo=None, task=None, code=0):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "finish", "--repo", str(repo or self.repo),
+                            "--task", str(task or self.repo / ".tempo" / "T-001"), *extra], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, code, r.stderr)
+        return r.stdout + r.stderr
+
+    def wrap_git(self, body):
+        """A git on PATH that runs `body` (sh) first, then the real git."""
+        real = shutil.which("git")
+        (self.tmp / "bin" / "git").write_text(f"#!/bin/sh\n{body}\nexec \"{real}\" \"$@\"\n")
+        (self.tmp / "bin" / "git").chmod(0o755)
+        return real
+
+    def local(self):
+        return sorted(self.git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
+
+    def remote(self):
+        return sorted(self.git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
+
+    def test_squash_merged_split_is_cleaned_up(self):
+        log = self.tmp / "teardown.log"
+        cfg = self.tmp / "cfg.py"  # a stand-in for <cfg>: prints one teardown line per worktree
+        cfg.write_text("import sys\nprint('echo ' + sys.argv[sys.argv.index('--worktree') + 1] + ' >> %s')\n" % log)
+        dry = self.finish("--dry-run")
+        self.assertIn(f"WOULD-REMOVE {self.wt['int']} (feat/PD-1)", dry)
+        self.assertRegex(dry, r"WOULD-DELETE feat/PD-1 \w+ \(landed\)")
+        self.assertIn("WOULD-DELETE origin/feat/PD-1-s1 ", dry)
+        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+        self.assertTrue(self.wt["int"].is_dir())
+        o = self.finish("--cfg", f"{sys.executable} {cfg}")
+        self.assertIn(f"REMOVED {self.wt['wo']} (tempo/PD-1-s1-wo-01)", o)
+        self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
+        self.assertNotIn("T-001-2", o)
+        self.assertIn("DELETED tempo/PD-1-s1-wo-01 ", o)
+        self.assertRegex(o, r"DELETED feat/PD-1-s1 \w+ \(in feat/PD-1(-s2)?, which is in origin/main\)")
+        self.assertRegex(o, r"DELETED feat/PD-1-s2 \w+ \(landed\)")
+        self.assertRegex(o, r"DELETED feat/PD-1 \w+ \(landed\)")
+        self.assertRegex(o, r"DELETED origin/feat/PD-1-s1 \w+ \(PR https://x/pull/15 closed, in feat/PD-1(-s2)?, which is in origin/main; restore it from the PR page\)")
+        self.assertRegex(o, r"DELETED origin/feat/PD-1-s2 \w+ \(PR https://x/pull/16 closed, landed; restore it from the PR page\)")
+        self.assertNotIn("KEPT", o)
+        self.assertFalse(self.wt["wo"].exists() or self.wt["int"].exists())
+        self.assertTrue(self.wt["other"].is_dir())
+        self.assertEqual(self.local(), ["main", "tempo/PD-2-wo-01"])
+        self.assertEqual(self.remote(), ["main"])
+        self.assertEqual(sorted(log.read_text().split()), sorted([str(self.wt["wo"]), str(self.wt["int"])]))
+
+    def test_work_not_in_base_is_kept(self):
+        self.commit("c.txt", "never shipped", cwd=self.wt["wo"])
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['wo']}", o)  # committed: the branch still holds it
+        self.assertRegex(o, r"KEPT tempo/PD-1-s1-wo-01 \(1 commits not in feat/PD-1-s1; \d+ commits not in origin/main, "
+                            r"and their content is not there\)")
+        self.assertIn("tempo/PD-1-s1-wo-01", self.local())
+
+    def test_dirty_worktree_is_kept(self):
+        (self.wt["int"] / "new.txt").write_text("draft")
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt['int']} (1 uncommitted or untracked paths)", o)
+        self.assertIn("KEPT feat/PD-1 (checked out in a worktree)", o)
+        self.assertTrue((self.wt["int"] / "new.txt").is_file())
+        self.assertIn("feat/PD-1", self.local())
+
+    def test_remote_tip_ahead_of_the_pr_head_is_kept(self):
+        tree = self.git(self.repo, "rev-parse", "feat/PD-1-s2^{tree}")
+        later = self.git(self.repo, "commit-tree", tree, "-p", "feat/PD-1-s2", "-m", "pushed after the PR closed")
+        self.git(self.repo, "push", "-q", "origin", f"{later}:refs/heads/feat/PD-1-s2")
+        o = self.finish()
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(remote tip \w+ is not the head of PR https://x/pull/16: pushed after it\)")
+        self.assertIn("feat/PD-1-s2", self.remote())
+        self.assertNotIn("feat/PD-1-s1", self.remote())
+
+    def test_at_gate_pr_unpushed_slices_go_and_the_task_branch_stays(self):
+        self.git(self.repo, "push", "-q", "origin", "--delete", "feat/PD-1-s1", "feat/PD-1-s2")
+        self.git(self.repo, "push", "-q", "-f", "origin", "main")  # the squash never happened: the PR is open
+        self.prs = [dict(self.prs[2], state="OPEN")]
+        self.write_prs()
+        o = self.finish()
+        self.assertRegex(o, r"DELETED feat/PD-1-s1 \w+ \(in feat/PD-1\)")
+        self.assertRegex(o, r"DELETED feat/PD-1-s2 \w+ \(in feat/PD-1\)")
+        self.assertRegex(o, r"KEPT feat/PD-1 \(3 commits not in origin/main, and their content is not there\)")
+        self.assertEqual(self.local(), ["feat/PD-1", "main", "tempo/PD-2-wo-01"])
+
+    def test_open_pr_keeps_the_remote_branch(self):
+        self.prs[0]["state"] = "OPEN"
+        self.write_prs()
+        o = self.finish()
+        self.assertIn("KEPT origin/feat/PD-1-s1 (PR https://x/pull/15 is open)", o)
+        self.assertIn("feat/PD-1-s1", self.remote())
+
+    # review of PR #135
+
+    def test_worktree_outside_the_worktree_root_is_kept(self):
+        self.git(self.repo, "worktree", "remove", str(self.wt["int"]))
+        mine = self.tmp / "jorge-review-pd1"  # Jorge's own checkout of the task branch
+        self.git(self.repo, "worktree", "add", "-q", str(mine), "feat/PD-1")
+        (mine / "node_modules").mkdir()
+        (mine / "node_modules" / "only-copy").write_text("x")
+        o = self.finish()
+        self.assertIn(f"KEPT {mine} (holds feat/PD-1, but is not one of the task's worktrees under {self.repo / '.tempo' / 'worktrees'})", o)
+        self.assertIn("KEPT feat/PD-1 (checked out in a worktree)", o)
+        self.assertTrue((mine / "node_modules" / "only-copy").is_file())
+
+    def test_worktree_root_option_is_followed(self):
+        o = self.finish("--dry-run", "--worktree-root", str(self.tmp / "elsewhere"))
+        self.assertNotIn("WOULD-REMOVE", o)
+        self.assertIn(f"KEPT {self.wt['int']} (holds feat/PD-1", o)
+
+    def test_same_task_id_in_another_checkout_is_untouched(self):
+        side = self.tmp / "side"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
+        (side / ".tempo" / "T-001").mkdir(parents=True)
+        (side / ".tempo" / "T-001" / "state.json").write_text(json.dumps(
+            {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"}))
+        theirs = side / ".tempo" / "worktrees" / "T-001-wo-01"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
+        o = self.finish()
+        self.assertNotIn(str(theirs), o)
+        self.assertTrue(theirs.is_dir())
+        self.assertIn(f"REMOVED {self.wt['int']}", o)
+
+    def test_shared_absolute_root_keeps_another_checkouts_worktree(self):
+        shared = self.tmp / "shared-root"  # an absolute git.worktree_root two checkouts both use
+        side = self.tmp / "side"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
+        (side / ".tempo" / "T-001").mkdir(parents=True)
+        (side / ".tempo" / "T-001" / "state.json").write_text(json.dumps(
+            {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"}))
+        theirs = shared / "T-001-wo-01"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
+        self.commit("o.txt", "other work", cwd=theirs)
+        detached = shared / "T-001-int"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(detached), "tempo/OTHER-wo-01")
+        mine = shared / "T-001-repro"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(mine), "feat/PD-1-s1")
+        o = self.finish("--worktree-root", str(shared))
+        self.assertIn(f"KEPT {theirs} (named for T-001, but holds tempo/OTHER-wo-01, not one of the task's branches)", o)
+        self.assertRegex(o, rf"KEPT {detached} \(named for T-001, but detached \w+ is neither in the base nor in the task's branches\)")
+        self.assertIn(f"REMOVED {mine} (detached ", o)
+        self.assertTrue(theirs.is_dir() and detached.is_dir())
+        self.assertFalse(mine.exists())
+
+    def test_worktree_root_with_a_tilde_is_expanded(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        self.env["HOME"] = str(home)
+        wt = home / "wts" / "T-001-int"
+        self.git(self.repo, "worktree", "remove", str(self.wt["int"]))
+        self.git(self.repo, "worktree", "add", "-q", str(wt), "feat/PD-1")
+        o = self.finish("--dry-run", "--worktree-root", "~/wts")
+        self.assertIn(f"WOULD-REMOVE {wt} (feat/PD-1)", o)
+
+    def test_repo_given_as_a_linked_worktree_reads_the_tasks_checkout(self):
+        side = self.tmp / "side"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(side), "main")
+        o = self.finish(repo=side)
+        self.assertIn("# T-001 T-001-s1 T-001-s2", o)
+        self.assertNotIn("T-001-2", o)
+        self.assertTrue(self.wt["other"].is_dir() and side.is_dir())
+        self.assertEqual(self.local(), ["main", "tempo/PD-2-wo-01"])
+
+    def test_a_task_folder_outside_dot_tempo_is_refused(self):
+        stray = self.tmp / "stray" / "T-001"
+        stray.mkdir(parents=True)
+        shutil.copy(self.repo / ".tempo" / "T-001" / "state.json", stray / "state.json")
+        o = self.finish(task=stray, code=1)
+        self.assertIn("is not a task folder <checkout>/.tempo/<task-id>", o)
+        self.assertTrue(self.wt["int"].is_dir())
+
+    def test_a_file_written_during_teardown_keeps_the_worktree(self):
+        cfg = self.tmp / "cfg.py"
+        cfg.write_text("import sys\nw = sys.argv[sys.argv.index('--worktree') + 1]\nprint(f'echo precious > {w}/new.txt')\n")
+        o = self.finish("--cfg", f"{sys.executable} {cfg}")
+        self.assertRegex(o, rf"KEPT {self.wt['int']} \(git worktree remove refused: .*modified or untracked files")
+        self.assertEqual((self.wt["int"] / "new.txt").read_text().strip(), "precious")
+
+    def test_a_failing_teardown_line_keeps_the_worktree(self):
+        cfg = self.tmp / "cfg.py"
+        cfg.write_text("print('exit 3')\n")
+        o = self.finish("--cfg", f"{sys.executable} {cfg}")
+        self.assertIn(f"KEPT {self.wt['int']} (teardown failed: exit 3 from exit 3)", o)
+        self.assertTrue(self.wt["int"].is_dir())
+
+    def test_locked_worktree_is_kept(self):
+        self.git(self.repo, "worktree", "lock", str(self.wt["int"]))
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt['int']} (locked)", o)
+        self.assertTrue(self.wt["int"].is_dir())
+
+    def test_detached_head_with_unique_commits_is_kept(self):
+        self.git(self.wt["int"], "switch", "-q", "--detach")
+        self.commit("d.txt", "only here", cwd=self.wt["int"])
+        o = self.finish()
+        self.assertRegex(o, rf"KEPT {self.wt['int']} \(named for T-001, but detached \w+ is neither in the base "
+                            r"nor in the task's branches\)")
+        self.assertTrue(self.wt["int"].is_dir())
+
+    def test_only_the_tasks_missing_worktree_is_forgotten(self):
+        ext = self.tmp / "ext" / "jorge-wip"  # not the task's, its volume unmounted for now
+        self.git(self.repo, "worktree", "add", "-q", "-b", "jorge/wip", str(ext), "main")
+        (self.tmp / "ext").rename(self.tmp / "ext-off")
+        shutil.rmtree(self.wt["wo"])
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt['wo']} (tempo/PD-1-s1-wo-01; folder already gone)", o)
+        (self.tmp / "ext-off").rename(self.tmp / "ext")
+        listed = self.git(self.repo, "worktree", "list", "--porcelain")
+        self.assertIn(f"worktree {ext}", listed)
+        self.assertNotIn(f"worktree {self.wt['wo']}", listed)
+
+    def test_gh_failing_keeps_the_remote_branches(self):
+        (self.tmp / "gh_fail").write_text("")
+        o = self.finish()
+        self.assertIn("KEPT origin/feat/PD-1-s1 (gh failed: HTTP 502: Bad Gateway)", o)
+        self.assertIn("KEPT origin/feat/PD-1-s2 (gh failed: HTTP 502: Bad Gateway)", o)
+        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+
+    def test_merged_pr_deletes_its_remote_branch(self):
+        self.git(self.repo, "push", "-q", "origin", f"{self.heads['feat/PD-1']}:refs/heads/feat/PD-1")  # no auto-delete
+        o = self.finish()
+        self.assertRegex(o, r"DELETED origin/feat/PD-1 \w+ \(PR https://x/pull/20 merged, landed; restore it from the PR page\)")
+        self.assertEqual(self.remote(), ["main"])
+
+    def test_merged_into_another_base_is_kept(self):
+        self.git(self.repo, "push", "-q", "-f", "origin", "main", f"{self.heads['feat/PD-1']}:refs/heads/feat/PD-1")
+        self.git(self.repo, "push", "-q", "origin", f"{self.heads['feat/PD-1']}:refs/heads/release/x")
+        self.prs[2]["baseRefName"] = "release/x"
+        self.write_prs()
+        o = self.finish()
+        self.assertRegex(o, r"KEPT feat/PD-1 \(3 commits not in origin/main")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1 \(PR https://x/pull/20 merged into release/x; 3 commits not in origin/main")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
+        self.assertEqual(self.remote(), ["feat/PD-1", "feat/PD-1-s1", "feat/PD-1-s2", "main", "release/x"])
+
+    def test_reverted_merge_keeps_the_remote_branches(self):
+        self.git(self.repo, "pull", "-q", "--ff-only", "origin", "main")
+        self.git(self.repo, "revert", "--no-edit", "HEAD")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        o = self.finish()
+        self.assertRegex(o, r"DELETED feat/PD-1 \w+ \(shipped\)")  # the local branch: its PR keeps the commits
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s1 \(PR https://x/pull/15 closed into main;")
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(PR https://x/pull/16 closed into main;")
+        self.assertEqual(self.remote(), ["feat/PD-1-s1", "feat/PD-1-s2", "main"])
+
+    def test_push_between_check_and_delete_is_kept(self):
+        real = self.wrap_git(f'case "$*" in *--delete*feat/PD-1-s2*)\n'
+                             f'  c=$("{shutil.which("git")}" -C "{self.origin}" -c user.name=t -c user.email=t@t commit-tree '
+                             f'feat/PD-1-s2^{{tree}} -p feat/PD-1-s2 -m race)\n'
+                             f'  "{shutil.which("git")}" -C "{self.origin}" update-ref refs/heads/feat/PD-1-s2 $c ;;\nesac')
+        self.assertTrue(real)
+        o = self.finish()
+        self.assertRegex(o, r"KEPT origin/feat/PD-1-s2 \(push --delete failed: ! \[rejected\].*\(stale info\)\)")
+        self.assertIn("feat/PD-1-s2", self.remote())
+
+    def test_git_without_merge_tree_write_tree_keeps_and_says_why(self):
+        self.wrap_git('case "$*" in *" version") echo "git version 2.37.1"; exit 0;; esac')
+        o = self.finish("--dry-run")
+        self.assertIn("git is older than 2.38, so the landed check cannot run", o)
+        self.assertNotIn("WOULD-DELETE origin/", o)
+
+
 
 class Prune(unittest.TestCase):
     """A work-order branch merged into the task branch, then FOLD, then an UPDATE onto a newer base."""
