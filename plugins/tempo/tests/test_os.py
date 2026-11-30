@@ -94,6 +94,27 @@ class WindowsTable(unittest.TestCase):
         self.assertEqual([tempo_procs.is_claude(i, table) for i in table], [True, True, True, True, False, False])
 
 
+class WindowsJobName(unittest.TestCase):
+    """#108: the job was named by PID alone, so a later process with a reused PID reached the old job's leftovers."""
+
+    def test_the_name_carries_the_start_time_and_kill_opens_only_that_one(self):
+        self.assertNotEqual(tempo_os._job_name(42, 1), tempo_os._job_name(42, 2))
+        self.assertTrue(tempo_os._job_name(42, 1).startswith("Local\\tempo-42-"))
+        opened = []
+        k32 = mock.Mock()
+        k32.OpenJobObjectW.side_effect = lambda access, inherit, name: opened.append(name) or 0
+        with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "_k32", return_value=k32), \
+                mock.patch.object(tempo_os, "_created", return_value=777), mock.patch.object(tempo_os.subprocess, "run") as run:
+            tempo_os.kill(42)
+            self.assertEqual(opened, [tempo_os._job_name(42, 777)])
+            self.assertEqual(run.call_args[0][0], ["taskkill", "/PID", "42", "/T", "/F"])
+            opened.clear()
+            with mock.patch.object(tempo_os, "_created", return_value=None):  # gone, or not ours to read: no job by PID alone
+                tempo_os.kill(42)
+            self.assertEqual(opened, [])
+        self.assertEqual(tempo_os.job_pids(None), [])
+
+
 @unittest.skipUnless(tempo_os.WINDOWS, "job objects are Windows only")
 class WindowsJob(unittest.TestCase):
     def test_kill_reaches_a_grandchild_whose_parent_has_exited(self):

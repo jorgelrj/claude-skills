@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -218,7 +219,7 @@ class Killed(Base):
         with mock.patch.object(tempo_run, "reap_leftovers", return_value=(["orphan (1 MB)"], [])) as reap, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual([tempo_run.wait(run, 1), tempo_run.wait(run, 1)], [1, 1])
-        reap.assert_called_once_with(run.name, None)
+        reap.assert_called_once_with(run.name, None, worker=gone.pid, started=0)
         first, second = out.getvalue().splitlines()[:2]
         self.assertEqual(first, "KILLED: signal unknown. Stopped from outside, not a test failure. Run it again once.")
         self.assertTrue(second.startswith("RUN: made  EXIT: 1  WORKER DIED  LOG: "), second)
@@ -400,6 +401,62 @@ class Summary(Base):
         self.assertEqual(bad.returncode, 1, bad.stderr)
         self.assertIn("FAILURES: 2\nException in a log line\na test named failed works\n", bad.stdout)
         self.assertIn("FAILURES: NIL", self.run_in(self.tmp, "exit 1").stdout)
+
+
+def wproc(pid, ppid, command, age, start=None):
+    """A row as tempo_procs._parse_win gives it: no marks, pgid is the pid."""
+    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or f"t{pid}",
+            "command": command, "exe": "", "env": "", "cwd": None}
+
+
+class WindowsReap(Base):
+    """#108: on Windows the run's cleanup took only the command's direct children; a grandchild whose parent had
+    exited lived on, though the command's job still held it."""
+
+    def table(self, run):
+        return {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            wproc(400, 1, f"python tempo_run.py --worker {run}", 60),
+            wproc(301, 300, "node vitest.mjs", 50), wproc(310, 301, "node worker.js", 40),  # 300, the command, has exited
+            wproc(302, 399, "esbuild --service", 45),  # its parent exited too: only the job knows it
+            wproc(303, 399, "java GradleDaemon", 45),  # in the job, but a daemon kept until teardown
+            wproc(304, 300, "svchost.exe", 5000),  # names PID 300 as parent but is older than the run: an earlier holder's
+            wproc(305, 1, "node other.js", 30))}
+
+    def test_the_reap_takes_the_command_s_orphans_and_its_job(self):
+        run = self.tmp / "tempo-run-made"
+        killed = []
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), \
+                mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=self.table(run)), \
+                mock.patch.object(tempo_run.tempo_os, "job_pids", return_value=[302, 303, 310, 999]) as members, \
+                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
+            stopped, kept = tempo_run.reap_leftovers(run.name, mock.Mock(pid=300), started=time.time() - 55, job="J")
+        members.assert_called_once_with("J")
+        self.assertEqual(sorted(killed), [301, 302, 310])
+        self.assertEqual(([p["pid"] for p in kept], len(stopped)), ([303], 3))
+
+    def test_a_dead_worker_s_command_and_its_children_are_found(self):
+        run = self.tmp / "tempo-run-made"
+        t = self.table(run)
+        del t[400]
+        t[300] = wproc(300, 400, "bash -c 'pnpm test'", 52)  # the worker died; its command lives on
+        killed = []
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
+                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
+            tempo_run.reap_leftovers(run.name, None, worker=400, started=time.time() - 55)
+        self.assertEqual(sorted(killed), [300, 301, 310])
+
+    def test_stop_takes_the_whole_tree_under_the_worker(self):
+        d = self.task()
+        run = Killed.run_dir(self, d, "pnpm test")
+        t = self.table(run)
+        t[300] = wproc(300, 400, "bash -c 'pnpm test'", 52)
+        killed = []
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
+                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []), \
+                contextlib.redirect_stdout(io.StringIO()):
+            tempo_run.stop(run)
+        self.assertEqual(sorted(killed), [300, 301, 310, 400])  # 310 is a grandchild: no process group holds it there
 
 
 class Stop(Base):

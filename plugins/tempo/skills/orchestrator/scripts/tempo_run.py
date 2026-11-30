@@ -354,11 +354,12 @@ def worker(run, opts, cmd):
     waited += named_wait
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
-    log, code = Path(opts["log"]), 0
+    log, code, job, began = Path(opts["log"]), 0, None, time.time()
     try:
         with open(log, "w", encoding="utf-8") as out:
             args = (tempo_os.shell(cmd[0]) if len(cmd) == 1 else cmd)
             proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=opts["cwd"])
+            job = tempo_os.hold_job(proc.pid)  # Windows: keeps the command's job reachable after the command exits
             try:
                 code = proc.wait(timeout=opts["timeout"])
             except subprocess.TimeoutExpired:
@@ -380,7 +381,8 @@ def worker(run, opts, cmd):
     if code < 0:
         code = 128 - code  # died from a signal: the code a shell reports
     killed = code in (137, 143) and not (run / "stopped").exists()
-    stopped, kept = reap_leftovers(run.name, locals().get("proc"))
+    stopped, kept = reap_leftovers(run.name, locals().get("proc"), started=began, job=job)
+    tempo_os.close_job(job)
 
     fails, total, tail = summary(log, opts["tail"])
     rows = [f"RUN: {opts['label']}  EXIT: {code}  TIME: {clock(took)}  WAITED: {clock(waited + load_wait)}  LOG: {log.as_posix()}",
@@ -413,14 +415,23 @@ def worker(run, opts, cmd):
     tempo_os.replace(tmp, run / "result.txt")  # last: its presence means the run is over
 
 
-def reap_leftovers(run_id, proc):
-    """Stop what the command left running: processes marked with this run, or in its process group."""
+def reap_leftovers(run_id, proc, worker=None, started=None, job=None):
+    """Stop what the command left running: processes marked with this run, or in its process group.
+    Windows has neither: there it is what descends from the command `proc` (or, when the worker died, from the
+    `worker` PID), its orphans included (tempo_procs.win_targets), and whatever is still in the command's `job`."""
     try:
         table = tempo_procs.snapshot()
         mine = tempo_procs.protected(table)
-        group = proc.pid if proc is not None else None
-        hits = [p for p in table.values() if p["pid"] not in mine and
-                (tempo_procs.marks(p)["run"] == run_id or (group and group in (p["pgid"], p["ppid"] if tempo_os.WINDOWS else None)))]
+        if tempo_os.WINDOWS:
+            # both have exited (the command ended; the worker died): a process holding the PID now is a later one
+            rows = [{"label": "run", "pid": pid, "start": "exited", "started_at": started}
+                    for pid in (proc.pid if proc is not None else None, worker) if pid and started]
+            found = set(tempo_procs.win_targets(table, rows, mine)) | set(tempo_os.job_pids(job))
+            hits = [p for p in table.values() if p["pid"] in found and p["pid"] not in mine]
+        else:
+            group = proc.pid if proc is not None else None
+            hits = [p for p in table.values() if p["pid"] not in mine and
+                    (tempo_procs.marks(p)["run"] == run_id or (group and group == p["pgid"]))]
         kept = [p for p in hits if KEEP_DAEMONS.search(p["command"])]
         gone = [p for p in hits if p not in kept]
         tempo_procs.kill_all([p["pid"] for p in gone], grace=5)
@@ -441,7 +452,8 @@ def wait(run, max_seconds):
             # not while `stop` is at work: it writes its own STOPPED summary
             if not alive(opts.get("pid")) and not (run / "result.txt").exists() and not (run / "stopped").exists():
                 print(f"tempo_run: the worker for {opts['label']} died; see {opts['log']}", file=sys.stderr)
-                stopped, _ = reap_leftovers(run.name, None)  # the command may outlive its worker, and the caller runs it again
+                # the command may outlive its worker, and the caller runs it again
+                stopped, _ = reap_leftovers(run.name, None, worker=opts.get("pid"), started=opts["started"])
                 (run / "code").write_text("1", encoding="utf-8")
                 run_end(run, opts, 1, time.time() - opts["started"], killed=True, leftovers=len(stopped))
                 # written down, so the next wait prints the same and the event is logged once
@@ -473,6 +485,9 @@ def stop(run):
     groups = {p["pgid"] for p in table.values() if p["ppid"] in worker}
     pids = [p["pid"] for p in table.values() if p["pid"] not in mine and
             (p["pid"] in worker or p["pgid"] in groups or tempo_procs.marks(p)["run"] == run.name)]
+    if tempo_os.WINDOWS:  # no process groups: the worker's whole tree, and the orphans of what in it exited
+        rows = [{"label": "run", "pid": w, "start": table[w]["start"], "started_at": opts["started"]} for w in worker]
+        pids += [p for p in tempo_procs.win_targets(table, rows, mine) if p not in pids]
     left = tempo_procs.kill_all(pids, grace=5)
     if not (run / "result.txt").exists():  # the worker died before it wrote a summary
         (run / "code").write_text("130", encoding="utf-8")

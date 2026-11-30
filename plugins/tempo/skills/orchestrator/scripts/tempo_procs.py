@@ -98,8 +98,9 @@ SUSPECT_RE = re.compile(
     r"build_runner\s+watch|melos\s+run|npm\s+(run\s+)?(dev|start|serve)|pnpm\s+(run\s+)?(dev|start)|yarn\s+(dev|start)")
 # Parents an orphan is handed to: init, launchd, or a container's subreaper.
 REAPER_RE = re.compile(r"^(/\S*/)?(init|launchd|tini|dumb-init|systemd)(\s|$)")
-# Never suspects: shells, Claude itself, system and editor processes.
-NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|claude|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
+# Never suspects: shells, system and editor processes. Claude Code itself is told by is_claude, not by the word:
+# a dev server under a repo's .claude/ folder is as much a suspect as any other.
+NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
                       r"watchman|ssh-agent|gpg-agent|launchd|Code Helper|Cursor")
 
 
@@ -552,12 +553,14 @@ def win_targets(table, rows, keep, paths=(), runs=()):
 
     now = time.time()
     for r in rows:
-        pid = r.get("pid")
+        pid, holder = r.get("pid"), table.get(r.get("pid"))
+        if holder and r.get("start") and holder["start"] == r["start"]:
+            tree(pid, r["label"])
+            continue
         if not pid or not r.get("started_at"):
             continue
         since = now - r["started_at"] + 5  # seconds: anything of the row's is younger than this
-        holder = table.get(pid)
-        if holder and (holder["start"] == r["start"] if r.get("start") else holder["age_s"] <= since):
+        if holder and not r.get("start") and holder["age_s"] <= since:
             tree(pid, r["label"])
             continue
         for c in kids.get(pid, ()):  # it exited (or a later process holds its PID: then only children older than that)
@@ -728,13 +731,16 @@ def sweep(a):
             continue
         parent = table.get(p["ppid"]) or {}
         orphan = p["ppid"] == 1 or bool(REAPER_RE.search(parent.get("command", ""))) or (tempo_os.WINDOWS and not parent)
-        if not orphan or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]):
+        if not orphan or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]) or is_claude(p["pid"], table):
             continue
         cwd = p.get("cwd") or ""
         hit = SUSPECT_RE.search(p["command"])
         gone = bool(cwd) and os.path.isabs(cwd) and not os.path.isdir(cwd)
-        if hit or "/.tempo/" in cwd or gone:
-            suspects.append((p, cwd, "folder deleted" if gone else ".tempo worktree" if "/.tempo/" in cwd else hit.group(0)))
+        # Windows has no working directory to read: a worktree path in the command line or executable stands in
+        in_tempo = "/.tempo/" in cwd or (tempo_os.WINDOWS and not cwd and
+                                         "/.tempo/worktrees/" in _norm(p["command"] + "\t" + (p.get("exe") or "")))
+        if hit or in_tempo or gone:
+            suspects.append((p, cwd, "folder deleted" if gone else ".tempo worktree" if in_tempo else hit.group(0)))
     tot = lambda xs: mb(sum(x[0]["rss_kb"] for x in xs))
     print(f"LEFTOVER: {len(leftover)} ({tot(leftover)})  IN USE: {len(inuse)} ({tot(inuse)})  "
           f"SUSPECT: {len(suspects)} ({tot(suspects)})")

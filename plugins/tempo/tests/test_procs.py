@@ -349,6 +349,40 @@ class PosixTargets(unittest.TestCase):
         self.assertIn("FAILED: T-001 api  pid 51 still running after SIGKILL", lines)
 
 
+class Sweep(unittest.TestCase):
+    """#108: a bare `claude` in NEVER_RE hid every orphan with `.claude` in a path, and on Windows (no working
+    directory) nothing running in a .tempo worktree was ever SUSPECT."""
+
+    def sweep(self, table, windows=False):
+        out = io.StringIO()
+        a = mock.Mock(kill=False, kill_pid=None, min_age=30, all_users=False)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", windows), mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "registry", return_value={}), mock.patch.object(tempo_procs.tempo_os, "uid", return_value=0), \
+                mock.patch.object(sys, "stdout", out):
+            tempo_procs.sweep(a)
+        return {int(l.split("pid ")[1].split()[0]) for l in out.getvalue().splitlines() if l.startswith("SUSPECT: ") and "pid " in l}
+
+    def test_claude_itself_is_never_suspect_but_a_dot_claude_path_can_be(self):
+        old = 3 * 3600
+        table = {p["pid"]: dict(p, age_s=old) for p in (
+            proc(1, 0, "/sbin/launchd"),
+            proc(10, 1, "node /Users/j/repo/.claude/skills/env/server.js --watch"),
+            proc(11, 1, "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --watch"),
+            proc(12, 1, "/Users/j/.local/bin/claude --resume --remote-debugging-port=9"),
+            proc(13, 1, "vim claude.md --watch"))}
+        self.assertEqual(self.sweep(table), {10, 13})
+
+    def test_on_windows_a_worktree_in_the_command_line_marks_a_suspect(self):
+        table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            wproc(20, 777, "node C:\\r\\.tempo\\worktrees\\T-1-int\\node_modules\\x\\cli.js", 3600),
+            wproc(21, 777, "node C:\\r\\.tempo\\T-1\\notes.js", 3600),  # a task folder, not a worktree
+            wproc(22, 777, "node C:\\r\\.tempo\\worktrees\\T-1-int\\x.js", 60))}  # too young
+        for p in table.values():
+            p["uid"] = 0
+        self.assertEqual(self.sweep(table, windows=True), {20})
+
+
 @contextlib.contextmanager
 def patched(cms):
     """Enter a list of patches as one with-block."""
