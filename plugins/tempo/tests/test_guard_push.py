@@ -77,6 +77,8 @@ class BadPushes(unittest.TestCase):
             "env -vS'git push origin HEAD'",
             "echo x | xargs -rn 1 git push origin HEAD",
             "echo x | xargs -0rI{} git push origin HEAD",
+            "echo x | xargs -0ri git push origin",
+            "echo x | xargs --replace git push origin",
             "sudo -Eu bob git push origin HEAD",
         ):
             with self.subTest(command=command):
@@ -98,6 +100,8 @@ class BadPushes(unittest.TestCase):
             "find . -exec git push origin HEAD:feat/x \\;",
             "find . -name push -print",
             "env -iS 'git push origin HEAD:feat/x'",
+            "echo feat/x | xargs git push origin",
+            "echo origin feat/x | xargs -r git push",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bad(command), [])
@@ -142,7 +146,9 @@ class BadPushes(unittest.TestCase):
             (f"env -C {self.repo} true; git push origin HEAD", False),
             (f"export GIT_DIR={gd}; git push origin HEAD", True),
             (f"export GIT_DIR={gd} && git status && git push origin HEAD", True),
-            (f"GIT_DIR={gd}; git push origin HEAD", True),
+            (f"GIT_DIR={gd}; git push origin HEAD", False),  # a shell variable git never sees
+            (f"GIT_DIR={gd}; export GIT_DIR; git push origin HEAD", True),
+            (f"GIT_DIR={gd} && export FOO GIT_DIR && git push origin HEAD", True),
             (f"export GIT_DIR={gd}; unset GIT_DIR; git push origin HEAD", False),
             (f"(export GIT_DIR={gd}); git push origin HEAD", False),
             (f"cd {self.repo} && export GIT_DIR=.git && cd {wt} && git -C {self.repo} push origin HEAD", True),
@@ -156,11 +162,36 @@ class BadPushes(unittest.TestCase):
             # -execdir/-okdir run in each found directory, which may be another repo: a push there is denied
             (f"find {self.repo} -name .git -execdir git push origin HEAD \\;", True),
             ("find . -okdir sh -c 'git push origin HEAD' \\;", True),
-            ("find . -name x -execdir git push origin HEAD:feat/x +", True),
+            ("find . -name x -execdir git push origin HEAD:feat/x +", False),
+            ("find . -execdir git push origin HEAD:tempo/y \\;", True),
+            ("find . -execdir git push \\;", True),
+            ("find . -execdir git push origin @ \\;", True),
+            ("find . -execdir git push --all origin \\;", True),
+            (f"find . -execdir git -C {self.repo} push origin HEAD \\;", True),
+            (f"find . -execdir git -C {wt} push origin HEAD \\;", False),
+            ("find . -execdir sh -c 'git push origin HEAD:feat/x' \\;", False),
             ("find . -execdir git status \\;", False),
+            ("find . -execdir grep -l push {} +", False),
+            ("find . -execdir sed -i 's/git push/git pull/' {} \\;", False),
+            ("find . -execdir git log --grep push \\;", False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(guard.bad_pushes(command, str(wt))), denied)
+
+    def test_shell_var_git_dir(self):
+        # cwd is self.repo on tempo/; a bare GIT_DIR= names a repo on feat/x but git never sees it
+        wt = Path(tempfile.mkdtemp()) / "wt"
+        self.addCleanup(shutil.rmtree, wt.parent, True)
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/x", str(wt)], cwd=self.repo, check=True)
+        other = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=wt, capture_output=True, text=True).stdout.strip()
+        for command, denied in (
+            (f"GIT_DIR={other}; git push origin HEAD", True),
+            (f"GIT_DIR={other}; export GIT_DIR; git push origin HEAD", False),
+            (f"export GIT_DIR={other}; git push origin HEAD", False),
+            (f"export GIT_DIR={other}; GIT_DIR=.git; git push origin HEAD", True),  # exported, so the new value is seen
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
 
 
 if __name__ == "__main__":

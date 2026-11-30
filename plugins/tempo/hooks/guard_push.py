@@ -13,9 +13,11 @@ NAME=value words, wrapper commands with their options (`env -i`, `env -S '...'`,
 `{ ... }` groups, `!`, `@` for HEAD and `sh -c '...'` (`bash -lc` too) are read through; the
 line is split on ;, &&, ||, | and & outside quotes. The branch is read from the repo the push
 runs in: earlier `cd`s, `env -C`/`sudo -D`, `-C`, `--git-dir`, and a `GIT_DIR=` set before the
-git word or earlier in the line (`export GIT_DIR=`, `unset GIT_DIR`). A push under
-`find -execdir`/`-okdir` runs in directories it cannot know, so it is denied. Anything else it
-cannot read ($VAR refspecs) passes. Any error in the hook lets the command through.
+git word or exported earlier in the line (`export GIT_DIR=`, `GIT_DIR=x; export GIT_DIR`,
+`unset GIT_DIR`). Under `find -execdir`/`-okdir` the directory is each found one, so a push whose
+destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` appends words to
+(no -I/-i) has unknown refspecs and is not read as a bare push. Anything else it cannot read
+($VAR refspecs) passes. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -49,6 +51,14 @@ WRAPPERS = {
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 PUSH = re.compile(r"\bpush\b")
+
+
+def rel(where, path):
+    """path resolved against where; None when where is unknown (None) and path is relative."""
+    path = os.path.expanduser(path)
+    if os.path.isabs(path):
+        return os.path.realpath(path)
+    return os.path.realpath(os.path.join(where, path)) if where is not None else None
 
 
 def git(cwd, *args):
@@ -121,9 +131,9 @@ def find_exec(words):
 
 def strip_prefixes(words, here):
     """The words after leading NAME=value words, wrapper commands (WRAPPERS) and their options, `find ... -exec`,
-    `{` and `!`, with the NAME=value pairs it passed and the cwd an `env -C`/`sudo -D` moved to (None under
-    `find -execdir`, where it is each found directory)."""
-    env = {}
+    `{` and `!`, with the NAME=value pairs it passed, the cwd an `env -C`/`sudo -D` moved to (None under
+    `find -execdir`, where it is each found directory), and whether xargs appends words to the command."""
+    env, appended = {}, False
     while words:
         w, name = words[0], os.path.basename(words[0])
         if ASSIGN.match(w):
@@ -135,11 +145,12 @@ def strip_prefixes(words, here):
         elif name == "find" or w in FIND_EXEC:
             words, per_dir = find_exec(words)
             if words is None:
-                return [], env, here
+                return [], env, here, appended
             if per_dir:
                 here = None
         elif name in WRAPPERS:
             opts, words = WRAPPERS[name], words[1:]
+            appended = appended or name == "xargs"
             while words and words[0].startswith("-") and len(words[0]) > 1:
                 w = words[0]
                 if w == "--":
@@ -150,16 +161,20 @@ def strip_prefixes(words, here):
                     opt, eq, val = w.partition("=")
                     if not eq:
                         val = words.pop(0) if opt in opts and words else None
+                    if name == "xargs" and opt == "--replace":
+                        appended = False
                 else:  # a group of short flags (-iC dir, -n1, -Eu bob): a value option takes the rest or the next word
                     k = next((k for k in range(1, len(w)) if "-" + w[k] in opts), None)
+                    if name == "xargs" and set(w[1:(k or len(w) - 1) + 1]) & {"I", "i"}:
+                        appended = False  # -I/-i: input replaces {}, nothing is appended
                     if k is not None:
                         opt, val = "-" + w[k], w[k + 1:]
                         if not val:
                             val = words.pop(0) if words else None
                 if val is None:
                     continue
-                if (name, opt) in CHDIR and "$" not in val and here is not None:
-                    here = os.path.realpath(os.path.join(here, os.path.expanduser(val)))
+                if (name, opt) in CHDIR and "$" not in val:
+                    here = rel(here, val)
                 elif name == "env" and opt in ("-S", "--split-string"):
                     try:
                         words = shlex.split(val) + words
@@ -170,31 +185,36 @@ def strip_prefixes(words, here):
                 words = words[1:]  # the duration
         else:
             break
-    return words, env, here
+    return words, env, here, appended
 
 
 def bad_pushes(command, cwd, depth=0, gd=None):
-    out, here, outer = [], cwd, []  # gd: the GIT_DIR an earlier `export GIT_DIR=` or `GIT_DIR=` set
+    """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line."""
+    out, here, outer, sv = [], cwd, [], None  # sv: a GIT_DIR shell variable not exported (yet)
     for words in segments(command):
         if words == "(":
-            outer.append((here, gd))
+            outer.append((here, gd, sv))
             continue
         if words == ")":
-            here, gd = outer.pop() if outer else (here, gd)
+            here, gd, sv = outer.pop() if outer else (here, gd, sv)
             continue
-        words, env, where = strip_prefixes(words, here)
-        if where is None:  # find -execdir/-okdir: each found directory, maybe another repo on a tempo/ branch
-            if words and PUSH.search(" ".join(words)):
-                out.append("a push under find -execdir/-okdir (it runs in each found directory, so its branch cannot be read)")
-            continue
+        words, env, where, appended = strip_prefixes(words, here)
         if not words:
-            gd = env.get("GIT_DIR", gd)  # a bare assignment
+            if "GIT_DIR" in env:  # a bare assignment: git sees it only once exported
+                if gd is not None:
+                    gd = env["GIT_DIR"]
+                else:
+                    sv = env["GIT_DIR"]
             continue
         if words[0] == "export":
-            gd = next((w.split("=", 1)[1] for w in reversed(words) if w.startswith("GIT_DIR=")), gd)
+            for w in words[1:]:
+                if w.startswith("GIT_DIR="):
+                    gd = w.split("=", 1)[1]
+                elif w == "GIT_DIR" and sv is not None:
+                    gd = sv
             continue
         if words[0] == "unset" and "GIT_DIR" in words:
-            gd = None
+            gd = sv = None
             continue
         inner = shell_command(words)
         if inner is not None:
@@ -202,7 +222,7 @@ def bad_pushes(command, cwd, depth=0, gd=None):
                 out += bad_pushes(inner, where, depth + 1, env.get("GIT_DIR", gd))  # its own cd tracking, starting here
             continue
         if words[0] == "cd" and len(words) > 1 and "$" not in words[1]:
-            here = os.path.realpath(os.path.join(here, os.path.expanduser(words[1])))
+            here = rel(here, words[1])
             continue
         if os.path.basename(words[0]) != "git":
             continue
@@ -212,18 +232,19 @@ def bad_pushes(command, cwd, depth=0, gd=None):
             if words[i].startswith("--git-dir="):
                 git_dir = words[i].split("=", 1)[1]
             elif words[i].startswith("-C") and len(words[i]) > 2:
-                where = os.path.realpath(os.path.join(where, os.path.expanduser(words[i][2:])))
+                where = rel(where, words[i][2:])
             if words[i] in GIT_VALUE_OPTS and i + 1 < len(words):
                 if words[i] == "-C":
-                    where = os.path.realpath(os.path.join(where, os.path.expanduser(words[i + 1])))
+                    where = rel(where, words[i + 1])
                 elif words[i] == "--git-dir":
                     git_dir = words[i + 1]
                 i += 2
             else:
                 i += 1
         base = []  # git resolves a relative --git-dir/GIT_DIR after every -C
-        if git_dir and "$" not in git_dir and "`" not in git_dir:
-            base = ["--git-dir", os.path.join(where, os.path.expanduser(git_dir))]
+        if git_dir and "$" not in git_dir and "`" not in git_dir and rel(where, git_dir):
+            base = ["--git-dir", rel(where, git_dir)]
+        unknown = where is None and not base  # under find -execdir: the repo is each found directory
         if i >= len(words) or words[i] != "push":
             continue
         args, flags, j = [], set(), i + 1
@@ -240,12 +261,15 @@ def bad_pushes(command, cwd, depth=0, gd=None):
         if "--delete" in flags or "-d" in flags:
             continue  # removing a pushed tempo/ branch is the cleanup, not the problem
         if flags & {"--all", "--mirror", "--branches"}:
+            if unknown:
+                out.append("--all under find -execdir (each found directory's tempo/ branches)")
+                continue
             local = [b for b in git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if b.startswith(PREFIX)]
             if local:
                 out.append(f"--all would push {', '.join(local[:3])}")
             continue
         refspecs = args[1:]
-        if not refspecs:
+        if not refspecs and not appended:  # xargs appends the remote/refspecs: unknown
             refspecs = ["HEAD"]
         for spec in refspecs:
             if "$" in spec or "`" in spec:
@@ -253,6 +277,9 @@ def bad_pushes(command, cwd, depth=0, gd=None):
             src, _, dst = spec.partition(":")
             dst = short(dst or src)
             if dst in ("HEAD", "@"):
+                if unknown:
+                    out.append("HEAD under find -execdir (the branch of each found directory)")
+                    continue
                 dst = git(where, *base, "rev-parse", "--abbrev-ref", "HEAD")
             if dst.startswith(PREFIX):
                 out.append(dst)
