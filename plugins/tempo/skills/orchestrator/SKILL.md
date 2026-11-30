@@ -171,12 +171,12 @@ For each wave:
 - Never run a whole platform suite to prove one change. `<cfg> targets --full` belongs to `/tempo:verify`, or to a change to the target's own setup (its config, a test helper every test loads, the toolchain pin), and then once on the base too.
 - Pass the task branch and the work-order branch names from §1.7.
 - It merges every WO branch into the task branch and writes `integration.md`.
-- IF FAIL, THEN return the failing orders to BUILD with the evidence (amend the order). This counts as a review round: run `<state> bump <dir> review` and follow 3.10.2. The REVIEW that follows the repaired integration does not bump again. IF `bump` exits 2, THEN the orders still go back to BUILD and integrate again: only a PASS integration goes on to QA (3.10.6.4).
+- IF FAIL, THEN return the failing orders to BUILD with the evidence (amend the order). This counts as a review round: run `<state> bump <dir> review --hold`. The state holds the count, so the 3.10.1 bump of the REVIEW that follows the repaired integration takes it and counts nothing. IF `bump` exits 1 or 2, THEN do not go to QA, which only a PASS integration reaches: raise LOOP-LIMIT with the options of 4.2 step 1.1.3, on autopilot too, instead of 3.10.2 and 3.10.6.
 - After the last wave integrates, continue.
 
 ### 3.10 REVIEW (all)
-1. Round number. Run `<state> bump <dir> review` before the reviewers start. The new count is N. Every review round counts, extensions and fixes after GATE-PR included.
-2. Limits. IF `bump` exits 1, THEN raise LOOP-LIMIT before reviewing, with Next action `REVIEW round <N>, count taken`. On answer (a) or (c), round N runs with the count `bump` already took: skip 3.10.1 and 3.10.2 for it, never bump again. IF it exits 2, THEN follow 3.10.6. Do not review.
+1. Round number. Run `<state> bump <dir> review` before the reviewers start. The new count is N. `HELD:` means an earlier bump took this round's count (3.9, 3.10.2, 3.10.7.2): N is the count it names, and it exits 0. Every review round counts, extensions and fixes after GATE-PR included.
+2. Limits. IF `bump` exits 1, THEN raise LOOP-LIMIT before reviewing. Its Next action is the caller's real next step: REVIEW round N (3.10), BUILD of the failing orders (3.9), routing the findings (3.10.7.2), or on (c) the re-spec. `bump` holds round N's count in the state, so the round's own 3.10.1 bump takes it (`HELD:`, exit 0) and counts nothing. On answer (b), run `<state> set <dir> --review-hold off` first. IF it exits 2, THEN follow 3.10.6. Do not review.
 3. Round kind. Round 1 is FULL, and so is a round with no `findings-r<N-1>.md` (integrate FAILs took the earlier counts, 3.9). A later round is NARROW when all hold:
    - 3.1 The fix diff, `git diff --shortstat <previous round head>..<head>`, changes `limits.narrow_fix_lines` lines or fewer.
    - 3.2 The amendment changed no criterion Jorge approved.
@@ -203,14 +203,14 @@ For each wave:
    - 6.1.1 A HIGH known risk ships only on Jorge's word. IF one is recorded, THEN SHIP opens the PR as draft whatever `pr.draft` says, skips CI-WAIT, and GATE-PR waits on Jorge (`<state> wait <dir> pr.md`), on autopilot too (4.5.1): he marks the PR ready, or raises the limit (6.3).
    - 6.2 Continue to QA. No escalation and no gate offers another fix round, GATE-PR included.
    - 6.3 Only Jorge's own words naming a higher limit (`/tempo:resume <task-id> review-limit <N>`) reopen review.
-   - 6.4 The hard stop ends only the finding-fix loop. An integrate FAIL still goes back to BUILD and integrates again (3.9); red never goes to QA. Code a QA FAIL changes (3.11) gets one NARROW round outside the counter: skip 3.10.1 and 3.10.2, review its fix diff, and record its confirmed findings as 6.1 says.
+   - 6.4 The hard stop ends only the finding-fix loop; red never goes to QA. An integrate FAIL past it raises LOOP-LIMIT (3.9). Code a QA FAIL changes (3.11) gets one NARROW round outside the counter: skip 3.10.1 and 3.10.2, and review the fix diff from the head `qa-r<M>.md` checked, with `qa-r<M>.md` as the file it fixes. Reviewers write `review/<lens>-qa<M>.md`, the verifier `findings-qa-<M>.md`; record its confirmed findings as 6.1 says.
 
 ### 3.10.7 Findings after the PR is open
 A review that arrives after GATE-PR (an automated reviewer on the PR or the issue, Jorge's PR comments) is a review round, not a side task. In CI-WAIT (3.12.1), red checks and the CI review's blocking findings follow 3.12.1 instead and count as CI rounds; Jorge's own PR comments still follow this section.
 0. Reopen. IF the status is DONE (SHIP ended the task: `limits.ci_rounds` 0, or a workspace child), THEN run `<state> set <dir> --status RUNNING --stage BUILD --next "<the fixes>"` before anything else: every `set` on an ended task tears it down and clears the agents in flight, and the script refuses a stage change without `--status`. The worktrees are gone; 3.8 step 9 makes them again from the task branch.
 1. Copy its findings into `findings-ext-N.md` from the findings template, Issued by: orchestrator, with each finding's owner, Area and Fix kind filled as the verifier would (read the code for each one). Keep the external ids.
-2. Run `<state> bump <dir> review` and follow 3.10.2 for the limits. Then route the findings by 3.10.5, Fix kind and fix-of-fix rules included. Fixes are plain commits (3.10.6.0).
-3. Review the fix with a round as 3.10.3 says (NARROW only when it qualifies), then QA again at each criterion's depth (triage-rubric 3.11): the criteria the fixes touch in full, plus a smoke pass (one call or one screen) of every other LIVE criterion's main path and the test of every `Live: NONE` criterion. IF that QA is FAIL, THEN do not push: its failing criteria join this round's findings (3.10.5) and the round continues. Then push with the lease push (3.12.1.3), and give Jorge the PR link again. IF step 0 reopened the task, THEN end it again with the 3.12 steps from "Teardown first" to DONE.
+2. Run `<state> bump <dir> review --hold` and follow 3.10.2 for the limits; the review round of step 3 takes the held count at its 3.10.1. Then route the findings by 3.10.5, Fix kind and fix-of-fix rules included. Fixes are plain commits (3.10.6.0).
+3. Review the fix with a round (3.10.1, whose bump takes the count step 2 held) as 3.10.3 says (NARROW only when it qualifies), then QA again at each criterion's depth (triage-rubric 3.11): the criteria the fixes touch in full, plus a smoke pass (one call or one screen) of every other LIVE criterion's main path and the test of every `Live: NONE` criterion. IF that QA is FAIL, THEN do not push: its failing criteria join this round's findings (3.10.5) and the round continues. Then push with the lease push (3.12.1.3), and give Jorge the PR link again. IF step 0 reopened the task, THEN end it again with the 3.12 steps from "Teardown first" to DONE.
 4. A reply on the PR or the issue names the fix by commit hash and in words, never by task id, finding file or `.tempo/` path (1.6.1).
 
 ### 3.11 QA (every flow and lane)
@@ -289,7 +289,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 | NO-REPRO | bug not reproduced within budget | what was tried, and the user details that would help |
 | BEHAVIOUR-CHANGE | the fix changes intended behaviour | old vs new behaviour, and who it affects |
 | OUT-OF-ORDER-DECISION | the architect cannot answer a builder's question without changing the goal | the decision and options |
-| LOOP-LIMIT | review or QA passes the round limit | the open findings, how many were introduced by fixes, and the options: (a) one extension round, only while `limits.review_extensions` allows; (b) ship them as known risks (3.10.6); (c) when findings were introduced by fixes, re-spec that area as FIX-CHAIN (a), its FULL round being the extension round (3.10.2) |
+| LOOP-LIMIT | review or QA passes the round limit | the open findings, how many were introduced by fixes, and the options: (a) one extension round, only while `limits.review_extensions` allows; (b) ship them as known risks (3.10.6); (c) when findings were introduced by fixes, re-spec that area as FIX-CHAIN (a), its FULL round being the extension round (3.10.2). After an integrate FAIL, 4.2 step 1.1.3 sets the options |
 | FIX-CHAIN | two rounds in a row each have a finding introduced by the last fix, in the same area; or one round has 2 or more findings introduced by the last fix (3.10.5.1.1) | the chain of findings, and the options: (a) re-spec that area: architect AMEND on Spec §8 for it, HANDOFF, BUILD, then a FULL round; (b) ship as known risks (3.10.6); (c) revert the last fix and ship its finding as a known risk |
 | HARD-TO-UNDO | new dependency, migration on real data, secrets, deploys, force-push (other than the task branch's lease push, 3.12.1.3), deleting branches | the action and its effect |
 | CI-STUCK | CI-WAIT cannot go on: CI rounds past `limits.ci_rounds`, a conflict with the base that is not mechanical, a red check with no evidence after one re-run, `gh` failing on every poll, or the PR closed without a merge (3.12.1) | the PR link, the red checks and their evidence, and the options: (a) Jorge fixes or merges, then `/tempo:resume <task-id>` watches again; (b) one more CI round limit (`/tempo:resume <task-id> ci-limit <N>`); (c) end the task with the PR as it is (`--stage DONE`) |
@@ -299,6 +299,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 1. Write `esc-N.md` from the template. It SHALL include a recommended option.
 1.1 LOOP-LIMIT and FIX-CHAIN: "the fix is small" is not a reason to recommend another round. Each of the last fix rounds was small too. Recommend re-spec when findings were introduced by fixes; otherwise recommend shipping known risks unless a HIGH finding is open.
 1.1.2 LOOP-LIMIT from QA (3.11, 6.7): the options are (a) one more QA round, or (c) drop the failing criteria from scope with Jorge's yes. Shipping a FAIL or BLOCKED criterion as a known risk is never an option.
+1.1.3 LOOP-LIMIT from an integrate FAIL (3.9, `bump` exit 1 or 2): the integration is red, and red never ships, so shipping known risks is not an option. The options are (a) one more round: the failing orders rebuild, integrate, and the REVIEW after it takes the held count, so the rebuild is reviewed; on exit 1 that is the extension round, on exit 2 it needs Jorge to raise the limit first (`/tempo:resume <task-id> review-limit <N>`); or (c) drop the failing orders' criteria from scope with Jorge's yes. Recommend (a).
 1.1.1 MISSING-SOURCE: recommend (a). A stand-in TEMPO picked (an older version, another brand's asset, a drawing of its own) is never the recommendation.
 1.2 GATE-PR: IF review has reached the hard stop, THEN the options do not include a fix round. A fix after the PR is open is a review round (3.10.1).
 1.3 GATE-PR is not raised while any criterion is FAIL, BLOCKED or proven only by a test (other than a `Live: NONE` criterion).
@@ -326,6 +327,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 | FIX-CHAIN, the second one in a task | the first re-spec did not hold; another automatic loop would hide that |
 | CI-STUCK | the CI rounds ran out, or the PR cannot move without a person |
 | LOOP-LIMIT from QA | a criterion still fails or is blocked in the running product; only Jorge can drop it |
+| LOOP-LIMIT from an integrate FAIL (4.2 step 1.1.3) | the branch is red at the round limit; only Jorge can grant the round, reopen review or drop the failing criteria |
 | Any option without a recommendation | an escalation, Spec §1 or `plan.md` open decision that names no recommended option |
 | GATE-PR | the end of the run, not a question: Jorge reviews the decisions and merges |
 | GATE-PR with a HIGH known risk (3.10.6.1.1) | a confirmed HIGH ships only on Jorge's word; under CI-WAIT a green CI could merge it unseen |
@@ -339,7 +341,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 | GATE-CLARIFY, questions not marked NEEDS-JORGE | take each question's recommended option; call `triage` to amend `task.md` with it as an assumption |
 | GATE-SPEC | approve the Spec; each open decision in §1 takes its recommended option. Call `architect` in AMEND mode only when a decision's recommendation is not already what the Spec says |
 | GATE-PLAN, FULL mode (workspace tasks) | approve the plan; each open decision takes its recommendation, as GATE-SPEC |
-| LOOP-LIMIT from review | take the option 4.2 step 1.1 recommends |
+| LOOP-LIMIT from review, other than 4.2 step 1.1.3 | take the option 4.2 step 1.1 recommends |
 | FIX-CHAIN, the first one in a task | take the option 4.2 step 1.1 recommends |
 | The small asks in 1.4 and 3.8 step 2 | do the recommended thing and record it |
 
