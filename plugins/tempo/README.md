@@ -85,7 +85,7 @@ A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py
 | M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review only; QA still checks every criterion at its inferred depth | ~25 min |
 | L | more than 8, new design, schema or dependency | 3 scouts → spec → pre-check → spec gate → parallel Build → 3-lens review → QA → PR | 60+ min |
 
-Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do reviewers on diffs of 150 lines or fewer and the verifier on 3 candidates or fewer; L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.
+Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do the correctness and spec reviewers on diffs of 150 lines or fewer. The order check reviewer (M and L) runs on Sonnet, and so does the verifier on 3 candidates or fewer with none HIGH, in any lane; otherwise L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.
 
 ## Project docs
 
@@ -488,7 +488,7 @@ For a repo whose PR checks run the suites and an AI review, so a weak laptop run
 
 - The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including the parallel scouts, builders and reviewers.
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on the work-order branch (default `tempo/{name}-wo-{nn}`, `tempo/AV-1-wo-01` for `feat/AV-1`, local only), prepared by the config's `worktree:` steps. The integrator merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
-- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). That is the L-lane default; in S and M the orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect, reviewers on diffs of 150 lines or fewer, and the verifier on 3 candidates or fewer. The investigator, reproducer and QA keep Opus.
+- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M (SPEC in M, HANDOFF in S and M), the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the ORDER reviewer (M and L), and the verifier in any lane on 3 candidates or fewer with none HIGH. Everything else keeps its frontmatter model: the investigator, reproducer, security reviewer and QA stay on Opus.
 
 ## How review converges
 
