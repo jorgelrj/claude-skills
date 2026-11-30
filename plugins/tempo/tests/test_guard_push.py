@@ -63,6 +63,16 @@ class BadPushes(unittest.TestCase):
             "{ git push origin HEAD; }",
             "{ git push origin HEAD; } && echo ok",
             "! git push origin HEAD",
+            "env -S 'git push origin HEAD'",
+            "env --split-string='git push origin HEAD'",
+            "echo x | xargs git push origin HEAD",
+            "echo x | xargs -n 1 -P 2 git push origin HEAD",
+            "echo x | xargs -I {} git push origin HEAD",
+            "find . -maxdepth 0 -exec git push origin HEAD \\;",
+            "find . -maxdepth 0 -exec git push origin HEAD ';' -print",
+            "find . -maxdepth 0 -execdir git push origin HEAD +",
+            "find . -name x -print -exec timeout 9 git push origin HEAD \\;",
+            "find . -maxdepth 0 -exec true \\; -exec git push origin HEAD \\;",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -78,6 +88,10 @@ class BadPushes(unittest.TestCase):
             "bash -lc 'git push origin HEAD:feat/x && echo ok'",
             "timeout 60 git push origin HEAD:feat/x",
             "{ git push origin HEAD:feat/x; }",
+            "env -S 'git push origin HEAD:feat/x'",
+            "echo x | xargs git push origin HEAD:feat/x",
+            "find . -exec git push origin HEAD:feat/x \\;",
+            "find . -name push -print",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bad(command), [])
@@ -114,6 +128,21 @@ class BadPushes(unittest.TestCase):
             (f"GIT_DIR={gd} git push origin HEAD:feat/x", False),
             (f"FOO={gd} git push origin HEAD", False),
             (f"git --git-dir {wt}/.git push origin HEAD", False),
+            (f"git -C{self.repo} push origin HEAD", True),
+            (f"git -C{self.repo} push origin HEAD:feat/x", False),
+            (f"env -C {self.repo} git push origin HEAD", True),
+            (f"env --chdir={self.repo} git push origin HEAD", True),
+            (f"sudo -D {self.repo} git push origin HEAD", True),
+            (f"env -C {self.repo} true; git push origin HEAD", False),
+            (f"export GIT_DIR={gd}; git push origin HEAD", True),
+            (f"export GIT_DIR={gd} && git status && git push origin HEAD", True),
+            (f"GIT_DIR={gd}; git push origin HEAD", True),
+            (f"export GIT_DIR={gd}; unset GIT_DIR; git push origin HEAD", False),
+            (f"(export GIT_DIR={gd}); git push origin HEAD", False),
+            (f"cd {self.repo} && export GIT_DIR=.git && cd {wt} && git -C {self.repo} push origin HEAD", True),
+            (f"cd {self.repo}; git push origin HEAD", True),
+            (f"echo x | xargs git -C {self.repo} push origin HEAD", True),
+            (f"find . -exec git --git-dir {gd} push origin HEAD \\;", True),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(guard.bad_pushes(command, str(wt))), denied)
