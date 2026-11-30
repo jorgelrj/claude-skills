@@ -161,6 +161,12 @@ class Eligibility(Base):
         self.prs["https://x/pull/8"] = "MERGED"
         self.write_prs()
         self.assertEqual(self.verdicts()["W-1"], (True, "done, every child shipped"))
+        self.task("AV-1", stage="BUILD", status="ABORTED", root=self.tmp / "db" / ".tempo", parent=self.root / "W-1")
+        s = json.loads((self.root / "W-1" / "state.json").read_text())
+        s["children"]["db"] = {"folder": str(self.tmp / "db" / ".tempo" / "AV-1"), "dropped": True}
+        s["children"]["ui"] = {"folder": None, "dropped": True}  # a dependent dropped before it was registered
+        (self.root / "W-1" / "state.json").write_text(json.dumps(s))
+        self.assertEqual(self.verdicts()["W-1"], (True, "done, every child shipped"))
 
     def test_list_prints_sources_for_eligible_sessions(self):
         self.task("T-001", pr="https://x/pull/1", pr_state="MERGED", files=("decisions.md", "esc-1.md", "spec.md"))

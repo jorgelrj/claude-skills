@@ -174,6 +174,26 @@ class Counters(Base):
 
 
 class Critical(Base):
+    def test_a_dropped_child_stays_listed_as_dropped(self):
+        self.init()
+        self.state("child", "api", "--folder", self.tmp / "api")
+        self.state("child", "web", "--folder", self.tmp / "web")
+        self.state("child", "api", "--drop")
+        self.assertEqual({k: v.get("dropped", False) for k, v in self.json()["children"].items()}, {"api": True, "web": False})
+        self.assertIn("| api | DROPPED |", (self.d / "tracker.md").read_text())
+        self.assertRegex((self.d / "state.md").read_text(), r"- api \| \S+ \| DROPPED \|")
+        self.state("child", "api", "--folder", self.tmp / "api")  # registering it again keeps it dropped
+        self.assertTrue(self.json()["children"]["api"]["dropped"])
+        self.state("child", "db", "--drop")  # a dependent never registered
+        self.assertIn("| db | DROPPED |", (self.d / "tracker.md").read_text())
+
+    def test_decide_refuses_a_stopped_workspace_child(self):
+        self.init()
+        r = subprocess.run(self.cmd("decide", "CHILD-STOPPED", "--question", "q", "--choice", "c", "--why", "w"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("does not accept CHILD-STOPPED", r.stderr)
+
     def test_critical_on_past_triage_needs_the_gate(self):
         self.init()
         self.state("set", "--critical", "on")  # during TRIAGE: from the Task Card, no gate

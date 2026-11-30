@@ -55,6 +55,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
   child     <dir> NAME --folder DIR            (register a child task: a repo of a workspace task, or a slice S-n)
+  child     <dir> NAME --drop                  (mark a child dropped from the plan: CHILD-STOPPED (b), orchestrator
+                                                6.6.9. It stays listed as DROPPED; the parent's later steps skip it)
   tracker   <dir>                              (refresh children from their state.json, write tracker.md)
   show      <dir> [--json]
   adopt     <dir>                              (build state.json from a hand-written state.md)
@@ -95,7 +97,7 @@ WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
 UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$")
 # Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, and refuses a question
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK"}
+STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
@@ -184,7 +186,7 @@ def render(s):
     section(7, "Next action", [s["next"]] if s.get("next") else [])
     section(8, "Agents in flight", [f"{k} | {v['label']} | {v['output']} | {v.get('prompt') or 'NIL'} | started {v['started']}"
                                     for k, v in s["agents"].items()])
-    section(9, "Child tasks", [f"{k} | {v['folder']} | {v.get('stage') or 'TBD'} | {v.get('status') or 'TBD'} | {v.get('pr') or 'NIL'}"
+    section(9, "Child tasks", [f"{k} | {v['folder']} | {'DROPPED' if v.get('dropped') else v.get('stage') or 'TBD'} | {v.get('status') or 'TBD'} | {v.get('pr') or 'NIL'}"
                                + child_time(v) for k, v in s["children"].items()])
     return "\n".join(L).rstrip() + "\n"
 
@@ -214,8 +216,10 @@ def tracker(d, s):
     rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state.json. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
-        f = Path(ch["folder"]) / "state.json"
-        if f.is_file():
+        f = Path(ch["folder"] or "") / "state.json"
+        if not ch["folder"]:
+            cs = None  # dropped before it was registered
+        elif f.is_file():
             cs = json.loads(f.read_text(encoding="utf-8"))
         elif (Path(ch["folder"]) / "state.md").is_file():
             cs = adopt(ch["folder"])  # task from before 0.3.0: read its state.md, write nothing
@@ -225,7 +229,7 @@ def tracker(d, s):
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
                       started=cs.get("started"), ended=(ends[-1] if ends and cs["status"] == "DONE" else None))
-        rows.append(f"| {repo} | {ch.get('stage') or 'NOT STARTED'} | {ch.get('status') or '-'} | {ch.get('pr') or '-'} | {ch.get('next') or '-'} |")
+        rows.append(f"| {repo} | {'DROPPED' if ch.get('dropped') else ch.get('stage') or 'NOT STARTED'} | {ch.get('status') or '-'} | {ch.get('pr') or '-'} | {ch.get('next') or '-'} |")
     (Path(d) / "tracker.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
@@ -403,7 +407,8 @@ def main(argv=None):
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
-    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder", required=True)
+    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
+    ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
     ad = sp.add_parser("adopt"); ad.add_argument("dir")
@@ -586,7 +591,14 @@ def main(argv=None):
         else:
             st["agents"].pop(a.id, None)
     elif a.cmd == "child":
-        st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None}
+        if a.drop:
+            # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
+            st["children"].setdefault(a.repo, {"folder": None, "stage": None, "status": None, "pr": None})["dropped"] = True
+        elif not a.folder:
+            sys.exit("tempo_state: child needs --folder, or --drop")
+        else:
+            st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None,
+                                      **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
         tracker(d, st)
     elif a.cmd == "tracker":
         tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
