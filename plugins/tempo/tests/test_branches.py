@@ -345,6 +345,37 @@ class Finish(unittest.TestCase):
         self.assertTrue(theirs.is_dir())
         self.assertIn(f"REMOVED {self.wt['int']}", o)
 
+    def test_shared_absolute_root_keeps_another_checkouts_worktree(self):
+        shared = self.tmp / "shared-root"  # an absolute git.worktree_root two checkouts both use
+        side = self.tmp / "side"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
+        (side / ".tempo" / "T-001").mkdir(parents=True)
+        (side / ".tempo" / "T-001" / "state.json").write_text(json.dumps(
+            {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"}))
+        theirs = shared / "T-001-wo-01"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
+        self.commit("o.txt", "other work", cwd=theirs)
+        detached = shared / "T-001-int"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(detached), "tempo/OTHER-wo-01")
+        mine = shared / "T-001-repro"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(mine), "feat/PD-1-s1")
+        o = self.finish("--worktree-root", str(shared))
+        self.assertIn(f"KEPT {theirs} (named for T-001, but holds tempo/OTHER-wo-01, not one of the task's branches)", o)
+        self.assertRegex(o, rf"KEPT {detached} \(named for T-001, but detached \w+ is neither in the base nor in the task's branches\)")
+        self.assertIn(f"REMOVED {mine} (detached ", o)
+        self.assertTrue(theirs.is_dir() and detached.is_dir())
+        self.assertFalse(mine.exists())
+
+    def test_worktree_root_with_a_tilde_is_expanded(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        self.env["HOME"] = str(home)
+        wt = home / "wts" / "T-001-int"
+        self.git(self.repo, "worktree", "remove", str(self.wt["int"]))
+        self.git(self.repo, "worktree", "add", "-q", str(wt), "feat/PD-1")
+        o = self.finish("--dry-run", "--worktree-root", "~/wts")
+        self.assertIn(f"WOULD-REMOVE {wt} (feat/PD-1)", o)
+
     def test_repo_given_as_a_linked_worktree_reads_the_tasks_checkout(self):
         side = self.tmp / "side"
         self.git(self.repo, "worktree", "add", "-q", "--detach", str(side), "main")
@@ -386,7 +417,8 @@ class Finish(unittest.TestCase):
         self.git(self.wt["int"], "switch", "-q", "--detach")
         self.commit("d.txt", "only here", cwd=self.wt["int"])
         o = self.finish()
-        self.assertRegex(o, rf"KEPT {self.wt['int']} \(detached \w+ holds 1 commits found nowhere else\)")
+        self.assertRegex(o, rf"KEPT {self.wt['int']} \(named for T-001, but detached \w+ is neither in the base "
+                            r"nor in the task's branches\)")
         self.assertTrue(self.wt["int"].is_dir())
 
     def test_only_the_tasks_missing_worktree_is_forgotten(self):

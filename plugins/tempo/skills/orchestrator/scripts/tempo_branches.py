@@ -32,10 +32,11 @@ it works in that checkout, which must share --repo's git directory. It fetches f
   worktrees  one is the task's only when it sits directly in --worktree-root (git.worktree_root, default
              .tempo/worktrees, relative to that checkout) and its folder name is a task id, or a task id and `-`,
              for the task or a slice (the longest id in .tempo/ wins, so another task's `T-1-2-wo-01` is not
-             `T-1`'s). Never the main checkout, never another task's. A worktree anywhere else that holds one of
-             the task's branches is KEPT and named. One is removed only when it is not locked, `git status` lists
-             nothing (ignored files, such as setup's links, do not count), and a detached HEAD has no commits
-             found nowhere else. With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
+             `T-1`'s), and it holds one of the task's branches, or a detached HEAD in the base or in the task's
+             branches: two checkouts can share an absolute root and a task id. Never the main checkout, never
+             another task's. A worktree that fails any of this but holds a task branch or bears a task id is
+             KEPT and named. One is removed only when it is not locked and `git status` lists nothing (ignored
+             files, such as setup's links, do not count). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
              file written after the check; its reason is printed. A task worktree whose folder is gone is removed
              by its path alone: never a repo-wide `git worktree prune`.
@@ -411,7 +412,7 @@ def run_teardown(repo, cfg, path):
     return None
 
 
-def finish_worktrees(repo, ids, others, branches, wroot, base, merge_tree, cfg, dry):
+def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry):
     """Remove the task's own clean worktrees: directly under wroot (git.worktree_root) and named for one of ids.
     Returns the branches they held. A worktree anywhere else that holds one of the task's branches is kept."""
     freed = set()
@@ -424,6 +425,15 @@ def finish_worktrees(repo, ids, others, branches, wroot, base, merge_tree, cfg, 
             continue  # another task's worktree, or not TEMPO's: never touched
         path = str(p)
         what = w["branch"] or f"detached {str(w['head'])[:10]}"
+        # the name alone is not proof: two checkouts can share an absolute worktree root and a task id
+        if w["branch"] and w["branch"] not in branches:
+            print(f"KEPT {path} (named for {own}, but holds {w['branch']}, not one of the task's branches)")
+            continue
+        if not w["branch"] and not (w["head"] and (
+                in_base(repo, w["head"], base, merge_tree)[0]
+                or any(ok(repo, "merge-base", "--is-ancestor", w["head"], t) for t in tips))):
+            print(f"KEPT {path} (named for {own}, but {what} is neither in the base nor in the task's branches)")
+            continue
         if w["locked"]:
             print(f"KEPT {path} (locked)")
             continue
@@ -446,12 +456,6 @@ def finish_worktrees(repo, ids, others, branches, wroot, base, merge_tree, cfg, 
         if st.stdout.strip():
             print(f"KEPT {path} ({len(st.stdout.splitlines())} uncommitted or untracked paths)")
             continue
-        if not w["branch"] and w["head"]:
-            # a detached HEAD: its commits must be on a branch, a remote or a tag, or their content in the base
-            n = out(repo, "rev-list", "--count", w["head"], "--not", "--branches", "--remotes", "--tags")
-            if n != "0" and in_base(repo, w["head"], base, merge_tree)[0] is None:
-                print(f"KEPT {path} ({what} holds {n} commits found nowhere else)")
-                continue
         if dry:
             print(f"WOULD-REMOVE {path} ({what})")
             freed.add(w["branch"])
@@ -636,7 +640,7 @@ def task_root(repo, task_dir):
 def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, extra=(), worktree_root=None):
     root = task_root(repo, task_dir)
     repo = root  # .tempo, the worktree root and the teardown lines are this checkout's
-    wroot = Path(worktree_root or ".tempo/worktrees")
+    wroot = Path(worktree_root or ".tempo/worktrees").expanduser()
     wroot = (wroot if wroot.is_absolute() else root / wroot).resolve()
     tasks = task_set(root, Path(task_dir))
     ids = {i for i, _ in tasks}
@@ -663,7 +667,8 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
         work[t] = [n for n in dict.fromkeys(names) if n not in task_branches]
     branches = set(task_branches) | {n for ns in work.values() for n in ns}
     print(f"# {' '.join(i for i, _ in tasks)}")
-    freed = finish_worktrees(repo, ids, others, branches, wroot, base, merge_tree, cfg, dry)
+    tips = [t for b in task_branches for t in task_tips(repo, b)]
+    freed = finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry)
     if worktrees_only:
         return
     busy = checked_out(repo) - (freed if dry else set())
