@@ -463,6 +463,21 @@ class WindowsReap(Base):
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
             tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900)
         self.assertEqual(killed, [])
+        # GetProcessTimes counts 100 ns, the table's CreationDate only microseconds: a note 1-9 ticks above still matches
+        for extra in (1, 9):
+            killed.clear()
+            note = str(int(t[300]["start"]) + extra)
+            with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
+                    mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
+                tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, note))
+            self.assertEqual(sorted(killed), [300, 301, 306, 310], extra)
+
+    def test_start_ticks_keeps_the_table_s_microsecond_precision(self):
+        table_start = 638000000000000120  # CreationDate ticks: a whole number of microseconds
+        filetime = table_start + 7 - 504911232000000000  # GetProcessTimes: 100 ns, 7 past it
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_os, "_created", return_value=filetime), \
+                mock.patch.object(tempo_run.tempo_os, "ctypes", mock.Mock(), create=True):
+            self.assertEqual(tempo_run.tempo_os.start_ticks(mock.Mock(_handle=5)), table_start)
 
     def test_the_command_note_carries_its_real_creation_time(self):
         """Review: the note held the worker's clock before the spawn; now the command's own creation ticks."""

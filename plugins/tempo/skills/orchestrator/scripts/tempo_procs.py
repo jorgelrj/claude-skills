@@ -491,7 +491,8 @@ WT_NAME = r"-(wo-\d+|int|repro|base|base-read|joint)"
 # A second guard: what Explorer launched is left alone first (_from_desktop), since no list names every app.
 WIN_KEEP_RE = re.compile(r"(?i)(^|[\\/\"\s])(code|code - insiders|cursor|windsurf|zed|explorer|devenv|notepad|notepad\+\+|"
                          r"sublime_text|studio64|idea64|idea|pycharm64|webstorm64|rider64|goland64|clion64|phpstorm64|"
-                         r"rubymine64|datagrip64|fleet|windowsterminal|wt|mintty|git-bash|conemu64|alacritty|wezterm-gui)\.exe\b")
+                         r"rubymine64|datagrip64|fleet|windowsterminal|wt|mintty|git-bash|conemu64|alacritty|wezterm-gui|"
+                         r"chrome|msedge|firefox|brave|opera)\.exe\b")  # a browser `vite --open` brought up is Jorge's
 
 
 def _worktrees(repo):
@@ -556,9 +557,10 @@ def _ticks(s):
 
 
 def _spawned_by(child_start, start):
-    """True when `child_start` (creation ticks) falls in ORPHAN_WINDOW_S after `start`."""
+    """True when `child_start` (creation ticks) falls in ORPHAN_WINDOW_S after `start`. One microsecond of slack
+    below: the table's CreationDate holds whole microseconds, a GetProcessTimes value 100 ns."""
     c, s = _ticks(child_start), _ticks(start)
-    return c is not None and bool(s) and 0 <= c - s <= ORPHAN_WINDOW_S * 10**7
+    return c is not None and bool(s) and -10 <= c - s <= ORPHAN_WINDOW_S * 10**7
 
 
 def _users_app(p, table):
@@ -643,11 +645,13 @@ def note_trees(rows, table):
         h = table.get(r.get("pid"))
         if r.get("stopped") or not h or not r.get("start") or h["start"] != r["start"]:
             continue
-        have = {(p, s) for p, s in r.get("tree") or []}
-        new = [[p, table[p]["start"]] for p in sorted(win_targets(table, [dict(r, tree=None)], set()))
-               if p != r["pid"] and (p, table[p]["start"]) not in have]
-        if new:
-            r["tree"] = ((r.get("tree") or []) + new)[-200:]
+        old = r.get("tree") or []
+        keep = [[p, s] for p, s in old if p in table and table[p]["start"] == s]  # drop what has exited since
+        have = {(p, s) for p, s in keep}
+        tree = keep + [[p, table[p]["start"]] for p in sorted(win_targets(table, [dict(r, tree=None)], set()))
+                       if p != r["pid"] and (p, table[p]["start"]) not in have]
+        if tree != old:
+            r["tree"] = tree
             changed = True
     return changed
 

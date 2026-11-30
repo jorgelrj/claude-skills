@@ -388,11 +388,14 @@ class WindowsLateChild(unittest.TestCase):
         t = dict(self.table)
         t[520] = wproc(520, 1, "bash -c 'pnpm install && pnpm start'", 600)
         t[523] = wproc(523, 520, "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" .", 400)  # never the task's
-        rows = [{"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600, "tree": [[499, "1"]]},
+        for n, exe in enumerate(("chrome", "msedge", "firefox", "brave", "opera")):  # `vite --open`: Jorge's browser
+            t[524 + n] = wproc(524 + n, 521, f"\"C:\\Program Files\\B\\{exe}.exe\" http://localhost:5173", 300)
+        rows = [{"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600,
+                 "tree": [[499, "1"], [521, ticks(510)]]},  # 499 has exited since: dropped, not kept forever
                 {"label": "gone", "pid": 530, "start": ticks(600), "started_at": NOW - 600},
                 {"label": "done", "pid": 520, "start": ticks(600), "stopped": 1}]
         self.assertTrue(tempo_procs.note_trees(rows, t))
-        self.assertEqual(rows[0]["tree"], [[499, "1"], [521, ticks(510)], [522, ticks(505)]])
+        self.assertEqual(rows[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])
         self.assertEqual(("tree" in rows[1], "tree" in rows[2]), (False, False))
         self.assertFalse(tempo_procs.note_trees(rows, t))  # nothing new
 

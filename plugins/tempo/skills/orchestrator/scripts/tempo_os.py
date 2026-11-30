@@ -149,7 +149,8 @@ def start_ticks(proc):
         t = _created(handle=ctypes.c_void_p(int(proc._handle)))
     except (OSError, ValueError, AttributeError, TypeError):
         return None
-    return t + 504911232000000000 if t else None  # FILETIME counts from 1601
+    # FILETIME counts 100 ns from 1601; the table's CreationDate holds whole microseconds: floor to match it
+    return (t + 504911232000000000) // 10 * 10 if t else None
 
 
 def _job(pid, access=0x0008):  # JOB_OBJECT_TERMINATE
