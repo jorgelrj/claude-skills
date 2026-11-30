@@ -271,7 +271,7 @@ Up to 0.13.0 the task branch defaulted to `tempo/{ticket}`, and it is the branch
 - With no branch setting in any config file, `names` reads the type words from the remote branches (`story/`, `bugfix/` ...; `tempo/` ignored) and prints `branch_convention`. A CONTRIBUTING or docs branch rule wins and is written into the repo config (orchestrator 1.7.1).
 - `tempo/` now marks local work branches only: work orders are `tempo/{branch}-wo-{nn}`, repro `tempo/{branch}-repro`. `check` fails a `git.branch` under `tempo/`, `names` refuses to make one, and a `feat/{ticket}`-style fixed prefix warns.
 - New hook `hooks/guard_push.py` denies any `git push` whose destination is under `tempo/` (named, `HEAD`, a bare push from a `tempo/` branch, `--all`). Deleting a remote branch is allowed.
-- A task started before 0.14.0 with a `tempo/` task branch is renamed before its first push (orchestrator 3.12); if already pushed it keeps the name and Jorge is told.
+- A task started before 0.14.0 with a `tempo/` task branch is renamed before its first push (orchestrator 3.12). If already pushed, the push hook denies its next push, so TEMPO raises HARD-TO-UNDO: rename, push the new name, open a new PR and close the old one.
 - `tempo_branches.py prune` and `sweep` match the new `tempo/...` names and the pre-0.14 ones; new `pushed` lists `tempo/` branches already on a remote (report only). `/tempo:cleanup` shows them.
 
 ### Less waiting on tests (0.15.0)
