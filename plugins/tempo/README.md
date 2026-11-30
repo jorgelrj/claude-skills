@@ -488,7 +488,7 @@ For a repo whose PR checks run the suites and an AI review, so a weak laptop run
 
 - The main session is the orchestrator. Subagents cannot start other subagents, so the orchestrator starts every agent, including the parallel scouts, builders and reviewers.
 - Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on the work-order branch (default `tempo/{name}-wo-{nn}`, `tempo/AV-1-wo-01` for `feat/AV-1`, local only), prepared by the config's `worktree:` steps. The integrator merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
-- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). That is the L-lane default; the orchestrator passes `sonnet` for S and M stages except QA (orchestrator §5.8).
+- Models are set per agent in the frontmatter (`opus` for architect, investigator, reproducer, reviewer, verifier; `opus` for qa in every lane; `sonnet` for the rest). That is the L-lane default; in S and M the orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect, reviewers on diffs of 150 lines or fewer, and the verifier on 3 candidates or fewer. The investigator, reproducer and QA keep Opus.
 
 ## How review converges
 
