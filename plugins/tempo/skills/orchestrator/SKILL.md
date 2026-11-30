@@ -126,7 +126,7 @@ Run the stages the Task Card's ROUTE lists, in this order.
   - IF the pre-check has a HIGH or MEDIUM candidate, THEN call `architect` to amend `spec.md` and fill §6 RULES CHECK.
   - LOW candidates do not amend the Spec. Pass `review/spec-precheck.md` to the architect at HANDOFF; it folds each LOW note into the order it applies to.
 - Gate: L lane always raises GATE-SPEC. M lane raises GATE-SPEC only IF §1 lists an open decision.
-- M lane: combine SPEC and HANDOFF in one architect call (mode SPEC+HANDOFF) when no pre-check runs and §1 lists no open decision.
+- M lane: call the architect in mode SPEC+HANDOFF, with the HANDOFF inputs (3.7) too. It stops after the Spec when §1 lists an open decision or §8 is not NIL; then run the pre-check and the gate above, and HANDOFF (3.7) on its own. Otherwise it writes the orders in the same call.
 
 ### 3.7 HANDOFF (all)
 - Call `architect` in mode HANDOFF with `spec.md` (feature) or `repro.md` (bug), or `task.md` and `context.md` when present (feature S lane). Child task of a workspace (section 6): the parent `plan.md` slice and the parent `context.md` block for this repo. S and M lanes: pass `model: sonnet` on the Agent call.
