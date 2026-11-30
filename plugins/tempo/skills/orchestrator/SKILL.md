@@ -108,6 +108,8 @@ Run the stages the Task Card's ROUTE lists, in this order.
 
 ### 3.3 INVESTIGATE (bug, BUG-FEEDBACK only)
 - Call `investigator` with `task.md`. Output: `hypotheses.md`.
+- Reporter questions. TEMPO has no channel to the reporter: Jorge relays `hypotheses.md` §6. IF §6 is not NIL, THEN NO-REPRO's `esc-N.md` §3 lists each question, the PR body carries them under "Questions for the reporter" (`pr.md` §9, in `pr.language`), and the GATE-PR or end-of-run message (3.12) adds one line: "<n> questions for the reporter, in the PR body." Otherwise `pr.md` §9 is NIL and the PR body has no such heading.
+- Reporter answer. `/tempo:resume <task-id> reporter: <the reporter's words>` (resume 2.2): add the words verbatim to `hypotheses.md` §2 Facts with `Source: reporter, via Jorge, <date>`, and the matching §6 question's line ends `Answered <date>`. IF the task waits on NO-REPRO, THEN that is its answer (4.3): call `investigator` again with the updated `hypotheses.md`, then REPRODUCE (3.4). IF the task is past REPRODUCE, THEN tell Jorge in one line whether the answer matches the case `repro.md` §1–2 reproduces; when it does not, recommend a new `/tempo:bug` with the answer, and change nothing in this task.
 
 ### 3.4 REPRODUCE (bug, always)
 - Call `reproducer` in mode REPRODUCE with `task.md` and `hypotheses.md` (if present) and the budget from config.
@@ -293,7 +295,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 | GATE-SPEC | L lane; M lane with open decisions | the Spec, with assumptions and open decisions on top |
 | GATE-PLAN | plan-only mode reached PLANNED; every workspace task after PLAN | `plan.md`: slices, typed dependencies, external blockers, open decisions; how to build later (`/tempo:resume <task-id> build`) |
 | GATE-PR | PR open, QA PASS on the pushed head | PR link, and per criterion its evidence: screenshot names and API response excerpts for LIVE criteria, the test and run for `Live: NONE` ones |
-| NO-REPRO | bug not reproduced within budget | what was tried, and the user details that would help |
+| NO-REPRO | bug not reproduced within budget | what was tried, and the questions for the reporter (3.3), for Jorge to relay |
 | BEHAVIOUR-CHANGE | the fix changes intended behaviour | old vs new behaviour, and who it affects |
 | OUT-OF-ORDER-DECISION | the architect cannot answer a builder's question without changing the goal | the decision and options |
 | LOOP-LIMIT | review or QA passes the round limit | the open findings, how many were introduced by fixes, and the options: (a) one extension round, only while `limits.review_extensions` allows; (b) ship them as known risks (3.10.6); (c) when findings were introduced by fixes, re-spec that area as FIX-CHAIN (a), its FULL round being the extension round (3.10.2). After an integrate FAIL, 4.2 step 1.1.3 sets the options |
@@ -305,6 +307,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 | MISSING-SOURCE | a source of truth the request or ticket names (1.3.3, 2.4) cannot be opened, and the work depends on it | what is missing, where it is named, which items depend on it, what was tried; options: (a) Jorge shares it, (b) Jorge names the stand-in per item, (c) drop those items from scope |
 
 4.1.1 Single approver. Jorge is the only approver, by design: every kind in 4.1 goes to him, and no config names a deputy. Autopilot (4.5) narrows which kinds stop; it never sends one to someone else.
+4.1.2 Out of scope by design. Deploys and operations after merge (a deploy TEMPO is asked to run is HARD-TO-UNDO), design (frames are a source; a missing one is MISSING-SOURCE) and user-facing copy (it comes from the request or a named source; the architect writes it into the orders, architect HANDOFF 4.3) have no TEMPO agent: Jorge or the named sources own them.
 
 4.2 To raise one:
 1. Write `esc-N.md` from the template. It SHALL include a recommended option.

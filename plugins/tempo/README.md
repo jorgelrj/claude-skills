@@ -113,6 +113,8 @@ Three gates: clarify a vague task, approve the spec (L lane, or M with open deci
 Seven escalations: bug won't reproduce, fix changes intended behaviour, a builder decision that changes the goal, a review or QA loop past 3 rounds, a fix chain (two review rounds in a row whose findings were caused by the last fix), anything hard to undo, a missing source (the ticket says to follow a linked ticket, attachment, design or asset TEMPO cannot open).
 Every stop comes with a recommended answer, so "yes" is always enough.
 TEMPO has one approver by design: Jorge answers every gate and escalation, merges, and runs distill, sweep and config. There is no deputy and no approvers setting; autopilot (below) is the only way to answer fewer stops.
+Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
+Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
 ### Autopilot (`--auto`, 0.9.0)
 

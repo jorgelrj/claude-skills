@@ -26,4 +26,4 @@ Inputs: task.md · Issued by: investigator
 - Time limit: {{30 min}}
 
 ## 6 Details that would help
-- {{The specific detail from the user that would unblock reproduction}}
+- {{One question for the reporter, answerable in a line, that would unblock reproduction; Jorge relays it}}, or NIL
