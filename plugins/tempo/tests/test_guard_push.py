@@ -237,11 +237,28 @@ class TempoSession(unittest.TestCase):
             ("git push origin --delete feat/old", True),
             ("git push origin :feat/old", True),
             ("git push --prune origin 'refs/heads/*:refs/heads/*'", True),
+            ("git push origin $BRANCH", True),  # unreadable: fails closed
+            ("git push origin \"$(git branch --show-current)\"", True),
+            ("git push origin HEAD:`cat b`", True),
+            ("git push --delete origin $OLD", True),
+            ("echo feat/x | xargs git push origin", True),
+            ("git push origin tempo/x-wo-01:feat/x", True),  # a tempo/ source under another name
+            ("git push origin refs/heads/tempo/x-wo-01:refs/heads/feat/y", True),
+            ("find . -execdir git push origin HEAD:feat/x \\;", True),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
-                if denied and "gh" not in command and "develop" not in command:
+                if denied and "gh" not in command and "develop" not in command and "tempo/" not in command:
                     self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session: Jorge's own
+
+    def test_tempo_head_source(self):
+        # on a tempo/ branch, HEAD (or @) pushed under another name is that branch's content
+        subprocess.run(["git", "checkout", "-q", "-b", "tempo/x-wo-01"], cwd=self.repo, check=True)
+        for command, denied in (("git push origin HEAD:feat/x", True), ("git push origin @:feat/x", True),
+                                ("git push origin feat/x", False)):
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.bad(command)), denied)
+                self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session the destination counts
 
     def test_session(self):
         # tempo_bases reads the session file of this Claude Code process: open tasks only

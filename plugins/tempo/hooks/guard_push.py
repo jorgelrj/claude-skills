@@ -7,7 +7,7 @@ pushed, so remotes filled with tempo/... branches. The task branch now follows t
 repo's convention (feat/..., fix/...), and this hook denies any `git push` whose
 destination is under tempo/: a named refspec, `HEAD` or a bare push while a tempo/
 branch is checked out, and `--all` or `--mirror` while a local tempo/ branch exists.
-`git push origin tempo/x:feat/x` passes: the remote name is what counts. Leading
+Outside a TEMPO session `git push origin tempo/x:feat/x` passes: the remote name is what counts. Leading
 NAME=value words, wrapper commands with their options (`env -i`, `env -S '...'`, `timeout 60`,
 `sudo -u x`, `time`, `nice -n 5`, `nohup`, `command`, `exec`, `xargs -n 1`), `find ... -exec`,
 `{ ... }` groups, `!`, `@` for HEAD and `sh -c '...'` (`bash -lc` too) are read through; the
@@ -16,8 +16,8 @@ runs in: earlier `cd`s, `env -C`/`sudo -D`, `-C`, `--git-dir`, and a `GIT_DIR=` 
 git word or exported earlier in the line (`export GIT_DIR=`, `GIT_DIR=x; export GIT_DIR`,
 `unset GIT_DIR`). Under `find -execdir`/`-okdir` the directory is each found one, so a push whose
 destination rests on it (HEAD, @, a bare push, --all) is denied. A push `xargs` appends words to
-(no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Anything else it cannot read
-($VAR refspecs) passes.
+(no -I/-i) that names a remote has unknown refspecs and is not read as a bare push. Outside a TEMPO session
+anything else it cannot read ($VAR refspecs, refspecs xargs appends) passes.
 
 In a TEMPO session (the session's Claude Code process has registered a task that is still open, see
 tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a base branch (the open tasks'
@@ -25,7 +25,12 @@ tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a b
 `--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), a delete of a remote branch outside tempo/
 (`--delete`, `-d`, `:x`, `--prune`; deleting a pushed tempo/ branch is the cleanup), and `gh pr merge` (`--auto`
 too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging, force-pushing and deleting
-branches stay Jorge's own. `gh api` calls are not read. Any error in the hook lets the command through.
+branches stay Jorge's own. In a TEMPO session it also fails closed on a refspec it cannot read (`$VAR`, a
+backtick, refspecs xargs appends) and denies a tempo/ source pushed under another name (`tempo/x:feat/x`,
+`HEAD:feat/x` on a tempo/ branch). `gh api` calls are not read.
+
+Fail-open, by choice: any error inside the hook (a crash, an unreadable session file) lets the command through,
+so a broken hook never blocks every Bash command. Forge branch protection is the backstop (README).
 """
 import json
 import os
@@ -309,8 +314,14 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
             refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
         if tempo:
             bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
+            if not refspecs:
+                out.append("refspecs xargs appends (the guard cannot read them)")
+        def cur(name):
+            return git(where, *base, "rev-parse", "--abbrev-ref", "HEAD") if name in ("HEAD", "@") else name
         for spec in refspecs:
             if "$" in spec or "`" in spec:
+                if tempo:
+                    out.append(f"{spec} (the guard cannot read it; write the branch out)")
                 continue
             if tempo and spec.startswith("+"):
                 out.append(f"a force push ({spec}; only --force-with-lease)")
@@ -319,14 +330,15 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
                 if tempo and not short(dst or src).startswith(PREFIX):
                     out.append(f"a delete of {short(dst or src)} (only tempo/ branches)")
                 continue  # removing a pushed tempo/ branch is the cleanup, not the problem
-            dst = short(dst or src)
-            if dst in ("HEAD", "@"):
-                if unknown:
-                    out.append("HEAD under find -execdir (the branch of each found directory)")
-                    continue
-                dst = git(where, *base, "rev-parse", "--abbrev-ref", "HEAD")
+            src, dst = short(src), short(dst or src)
+            if unknown and (dst in ("HEAD", "@") or tempo and src in ("HEAD", "@")):
+                out.append("HEAD under find -execdir (the branch of each found directory)")
+                continue
+            dst = cur(dst)
             if dst.startswith(PREFIX):
                 out.append(dst)
+            elif tempo and cur(src).startswith(PREFIX):
+                out.append(f"{cur(src)} pushed as {dst}")
             elif tempo and dst in bases_here:
                 out.append(f"{dst}, the base branch")
     return out

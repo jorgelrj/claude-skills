@@ -116,7 +116,7 @@ TEMPO has one approver by design: Jorge answers every gate and escalation, merge
 Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
 Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
-The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch, force-pushes only with a lease and deletes only `tempo/` branches" inside a TEMPO session. It reads the Bash command line, so it is a guard against mistakes, not a security boundary: also protect the base branch on the forge (no direct pushes, no force pushes, PRs required).
+The push hook (`hooks/guard_push.py`) enforces "TEMPO never merges, never pushes to the base branch, force-pushes only with a lease and deletes only `tempo/` branches" inside a TEMPO session. In a TEMPO session it also denies a `tempo/` source pushed under another name and fails closed on a refspec it cannot read (`$VAR`, a backtick, refspecs `xargs` appends). It reads the Bash command line, so it is a guard against mistakes, not a security boundary, and it fails open by choice: an error inside the hook lets the command through, so a broken hook never blocks every Bash command. Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required).
 
 ### Autopilot (`--auto`, 0.9.0)
 
