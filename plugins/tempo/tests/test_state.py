@@ -140,6 +140,9 @@ class Counters(Base):
         self.state("log", "QA", "qa-joint-r9.md", "PASS")
         self.state("log", "REVIEW", "qa-r9.md", "PASS")
         self.assertEqual(self.json()["counters"]["qa"], 3)
+        self.state("set", "--stage", "CI-WAIT")
+        self.assertEqual(self.state("log", "CI-WAIT", "qa-r4.md", "FAIL").count("\n"), 1)  # a CI round: ci_rounds bounds it
+        self.assertEqual(self.json()["counters"]["qa"], 4)
 
         self.d = self.tmp / "repo" / ".tempo" / "T-002"  # `bump` keeps its own lines
         self.init("--qa-limit", "2")

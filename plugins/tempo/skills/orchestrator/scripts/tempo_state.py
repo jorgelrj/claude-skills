@@ -35,8 +35,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   Refuses the stop kinds of orchestrator 4.5.1, and a question
                                                   that reads like a missing source unless --not-a-source)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED   (logging findings-rN.md raises the review count to N, and
-                                                   qa-rN.md the QA count, with the line `bump` prints past the
-                                                   limit and exit 0;
+                                                   qa-rN.md under QA or CI-WAIT the QA count; a QA FAIL past
+                                                   the limit prints the line `bump` prints, and exit 0;
                                                    records start and end, closes the agent that wrote ARTIFACT
                                                    (EXPLORE also closes the scouts, REVIEW the round's reviewers);
                                                    the same stage and artifact again right after extends that entry;
@@ -513,10 +513,10 @@ def main(argv=None):
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
         m = re.search(r"(^|/)qa-r(\d+)\.md$", a.artifact)
-        if a.stage == "QA" and m:  # nothing bumps qa (3.11): the report counts
+        if a.stage in ("QA", "CI-WAIT") and m:  # nothing bumps qa (3.11): the report counts, a CI round's too (3.12.1)
             c = st["counters"]
             c["qa"] = max(c["qa"], int(m.group(2)))
-            if a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]:  # 3.11: QA stops at the limit
+            if a.stage == "QA" and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]:  # 3.11: QA stops at the limit
                 note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
     elif a.cmd == "bump":
         st["counters"][a.counter] = st["counters"].get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
