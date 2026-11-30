@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -204,7 +205,7 @@ class TempoSession(unittest.TestCase):
         self.repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.repo, True)
         for args in (["init", "-q", "-b", "feat/x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
-                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], ["branch", "main"]):
             subprocess.run(["git", *args], cwd=self.repo, check=True)
 
     def bad(self, command, bases=frozenset({"develop"})):
@@ -245,10 +246,25 @@ class TempoSession(unittest.TestCase):
             ("git push origin tempo/x-wo-01:feat/x", True),  # a tempo/ source under another name
             ("git push origin refs/heads/tempo/x-wo-01:refs/heads/feat/y", True),
             ("find . -execdir git push origin HEAD:feat/x \\;", True),
+            ("echo origin main | xargs git push", True),  # review 1: xargs supplies remote and refspecs
+            ("echo x | xargs -n 1 git push origin HEAD:feat/x", True),
+            ("echo x | xargs -I {} git push origin feat/x", False),
+            ("git push --all origin", True),  # review 2: a local base branch exists (main)
+            ("git push --branches origin", True),
+            ("git push origin 'refs/heads/*:refs/heads/*'", True),  # review 5: glob, matching, DWIM
+            ("git push origin :", True),
+            ("git push origin feat/x:heads/main", True),
+            ("git push --dele origin feat/old", True),  # review 6: unique long-option prefixes
+            ("git push --mirr origin", True),
+            ("git push --prun origin feat/x", True),
+            ("git push --set-up origin feat/x", False),
+            ("gh pr -R o/r merge 12", True),  # review 7
+            ("gh pr --repo o/r merge 12", True),
+            ("gh pr -R o/r view 12", False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
-                if denied and "gh" not in command and "develop" not in command and "tempo/" not in command:
+                if denied and not command.startswith("gh") and "develop" not in command and "tempo/" not in command:
                     self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session: Jorge's own
 
     def test_tempo_head_source(self):
@@ -259,6 +275,27 @@ class TempoSession(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)
                 self.assertEqual(guard.bad_pushes(command, self.repo), [])  # outside a session the destination counts
+
+    def test_matching_default(self):
+        subprocess.run(["git", "config", "push.default", "matching"], cwd=self.repo, check=True)
+        self.assertTrue(self.bad("git push"))
+        self.assertTrue(self.bad("git push origin"))
+        self.assertEqual(self.bad("git push origin feat/x"), [])
+
+    def test_lookup_lazy_and_failsafe(self):
+        # review 3/4: the session lookup runs only for a push or gh pr merge, and its failure keeps the tempo/ rule
+        lookup = mock.Mock(return_value={"develop"})
+        self.assertEqual(guard.bad_pushes("git merge origin/develop && git status", self.repo, bases=lookup), [])
+        lookup.assert_not_called()
+        self.assertTrue(guard.bad_pushes("git push origin develop", self.repo, bases=lookup))
+        lookup.assert_called()
+        out = []
+        cmd = json.dumps({"tool_input": {"command": "git push origin HEAD:tempo/y"}, "cwd": self.repo})
+        with mock.patch.object(guard, "tempo_bases", side_effect=RuntimeError("no snapshot")), \
+                mock.patch.object(guard.sys, "stdin", io.StringIO(cmd)), \
+                mock.patch("builtins.print", side_effect=out.append):
+            guard.main()
+        self.assertIn('"deny"', out[0])
 
     def test_session(self):
         # tempo_bases reads the session file of this Claude Code process: open tasks only

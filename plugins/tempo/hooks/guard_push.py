@@ -21,17 +21,21 @@ anything else it cannot read ($VAR refspecs, refspecs xargs appends) passes.
 
 In a TEMPO session (the session's Claude Code process has registered a task that is still open, see
 tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a base branch (the open tasks'
-`base_branch`, which is `git.base_branch` at init, and origin's default branch), a force push other than
-`--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), a delete of a remote branch outside tempo/
+`base_branch`, which is `git.base_branch` at init, and origin's default branch; `heads/main` too, and `--all`
+or `--branches` while a local base branch exists, a `*` or bare `:` refspec, a bare push with
+push.default=matching), a force push other than `--force-with-lease` (`--force`, `-f`, `--mirror`, a `+` refspec), a delete of a remote branch outside tempo/
 (`--delete`, `-d`, `:x`, `--prune`; deleting a pushed tempo/ branch is the cleanup), and `gh pr merge` (`--auto`
 too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging, force-pushing and deleting
 branches stay Jorge's own. In a TEMPO session it also fails closed on a refspec it cannot read (`$VAR`, a
-backtick, refspecs xargs appends) and denies a tempo/ source pushed under another name (`tempo/x:feat/x`,
-`HEAD:feat/x` on a tempo/ branch). `gh api` calls are not read.
+backtick, any words xargs appends) and denies a tempo/ source pushed under another name (`tempo/x:feat/x`,
+`HEAD:feat/x` on a tempo/ branch). Long options are read as git reads them: a unique prefix (`--dele`) is the
+option. The session lookup runs only once a push or `gh pr merge` is found, and a failed lookup reads as no
+session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
-Fail-open, by choice: any error inside the hook (a crash, an unreadable session file) lets the command through,
+Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
 so a broken hook never blocks every Bash command. Forge branch protection is the backstop (README).
 """
+import functools
 import json
 import os
 import re
@@ -63,6 +67,13 @@ WRAPPERS = {
 }
 CHDIR = {("env", "-C"), ("env", "--chdir"), ("sudo", "-D"), ("sudo", "--chdir")}  # wrapper options that move the cwd
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+# git push's long options: git takes any unique prefix of one (--dele is --delete)
+PUSH_LONG = ["--all", "--branches", "--mirror", "--delete", "--tags", "--follow-tags", "--no-follow-tags", "--dry-run",
+             "--porcelain", "--force", "--force-with-lease", "--no-force-with-lease", "--force-if-includes",
+             "--no-force-if-includes", "--prune", "--no-prune", "--verbose", "--quiet", "--progress", "--no-progress",
+             "--set-upstream", "--thin", "--no-thin", "--atomic", "--no-atomic", "--signed", "--no-signed", "--verify",
+             "--no-verify", "--recurse-submodules", "--no-recurse-submodules", "--push-option", "--repo",
+             "--receive-pack", "--exec", "--ipv4", "--ipv6"]
 PUSH = re.compile(r"\bpush\b")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "orchestrator", "scripts")
@@ -84,9 +95,27 @@ def git(cwd, *args):
         return ""
 
 
+def long_opt(w):
+    """A push option as git reads it: an unambiguous prefix of a long option is that option."""
+    name, eq, val = w.partition("=")
+    hits = [o for o in PUSH_LONG if o.startswith(name)]
+    return (hits[0] if name not in PUSH_LONG and len(hits) == 1 else name) + eq + val
+
+
+def gh_merge(words):
+    """True for `gh [-R r] pr [-R r] merge ...`."""
+    nd, skip = [], False
+    for w in words[1:]:
+        if skip or w.startswith("-"):
+            skip = not skip and w in ("-R", "--repo")
+            continue
+        nd.append(w)
+    return nd[:2] == ["pr", "merge"]
+
+
 def short(ref):
     ref = ref.lstrip("+")
-    for p in ("refs/heads/", "refs/remotes/"):
+    for p in ("refs/heads/", "refs/remotes/", "heads/"):  # git reads a bare heads/x as refs/heads/x
         if ref.startswith(p):
             return ref[len(p):]
     return ref
@@ -216,9 +245,18 @@ def tempo_bases():
     return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
 
 
+def session_bases():
+    """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs."""
+    try:
+        return tempo_bases()
+    except Exception:
+        return None
+
+
 def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
     """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line.
-    bases: the base branches in a TEMPO session (tempo_bases), None outside one."""
+    bases: the base branches in a TEMPO session (tempo_bases), None outside one, or a function that returns
+    them, called only once a push or a gh pr merge is found."""
     out, here, outer, sv = [], cwd, [], None  # sv: a GIT_DIR shell variable not exported (yet)
     for words in segments(command):
         if words == "(":
@@ -253,10 +291,10 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
         if words[0] == "cd" and len(words) > 1 and "$" not in words[1]:
             here = rel(here, words[1])
             continue
-        tempo = bases is not None
-        nd = [w for w in words[1:] if not w.startswith("-")]
-        if tempo and os.path.basename(words[0]) == "gh" and ["pr", "merge"] in (nd[:2], nd[1:3]):
-            out.append("gh pr merge (TEMPO never merges)")
+        if os.path.basename(words[0]) == "gh" and gh_merge(words):
+            bases = bases() if callable(bases) else bases
+            if bases is not None:
+                out.append("gh pr merge (TEMPO never merges)")
             continue
         if os.path.basename(words[0]) != "git":
             continue
@@ -281,9 +319,11 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
         unknown = where is None and not base  # under find -execdir: the repo is each found directory
         if i >= len(words) or words[i] != "push":
             continue
+        bases = bases() if callable(bases) else bases
+        tempo = bases is not None
         args, flags, j = [], set(), i + 1
         while j < len(words):
-            w = words[j]
+            w = long_opt(words[j]) if words[j].startswith("--") else words[j]
             if w in VALUE_OPTS:
                 j += 2
                 continue
@@ -301,21 +341,26 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
         deleting = "--delete" in flags or "d" in shorts
         if tempo and "--prune" in flags:
             out.append("a delete of remote branches (--prune)")
+        if tempo:
+            bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
+            if appended:
+                out.append("words xargs appends (the guard cannot read them)")
         if flags & {"--all", "--mirror", "--branches"}:
             if unknown:
                 out.append("--all under find -execdir (each found directory's tempo/ branches)")
                 continue
-            local = [b for b in git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if b.startswith(PREFIX)]
+            heads = git(where, *base, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+            local = [b for b in heads if b.startswith(PREFIX)]
             if local:
                 out.append(f"--all would push {', '.join(local[:3])}")
+            if tempo and bases_here & set(heads):
+                out.append(f"--all would push {', '.join(sorted(bases_here & set(heads)))}, the base branch")
             continue
         refspecs = args[1:]
         if not refspecs and not (appended and args):  # remote written, xargs appends the refspecs: unknown
             refspecs = ["HEAD"]  # (no remote written either: stdin may hold only the remote, so fail closed)
-        if tempo:
-            bases_here = bases | {git(where, *base, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").partition("/")[2]} - {""}
-            if not refspecs:
-                out.append("refspecs xargs appends (the guard cannot read them)")
+            if tempo and git(where, *base, "config", "push.default") == "matching":
+                out.append("a bare push with push.default=matching (it pushes the base branch too)")
         def cur(name):
             return git(where, *base, "rev-parse", "--abbrev-ref", "HEAD") if name in ("HEAD", "@") else name
         for spec in refspecs:
@@ -326,6 +371,9 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None):
             if tempo and spec.startswith("+"):
                 out.append(f"a force push ({spec}; only --force-with-lease)")
             src, _, dst = spec.partition(":")
+            if tempo and ("*" in spec or not src.lstrip("+") and not dst):
+                out.append(f"{spec} (a glob or matching refspec; it can push the base branch)")
+                continue
             if deleting or (dst and not src.lstrip("+")):  # --delete x, or :x
                 if tempo and not short(dst or src).startswith(PREFIX):
                     out.append(f"a delete of {short(dst or src)} (only tempo/ branches)")
@@ -351,7 +399,7 @@ def main():
         if not re.search(r"\b(push|merge)\b", command):
             return 0
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
-        bad = bad_pushes(command, cwd, bases=tempo_bases())
+        bad = bad_pushes(command, cwd, bases=functools.cache(session_bases))
     except Exception:
         return 0
     if bad:
