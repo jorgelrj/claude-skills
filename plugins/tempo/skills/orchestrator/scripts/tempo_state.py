@@ -11,7 +11,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
   claim     <tempo-root> [--id KEY]          (reserve a task folder atomically and print its ID. Without --id: the
                                               next T-NNN after the highest one in <tempo-root>, safe when tasks
                                               start in parallel. With --id: that folder; exit 3 and EXISTS when it
-                                              is already there, so the caller resumes it)
+                                              is already there, so the caller resumes it. A folder with no state
+                                              whose claiming Claude session no longer runs is taken over)
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N]
@@ -94,6 +95,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -379,6 +381,18 @@ def past_limit(c, counter):
 LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
+def orphaned(folder):
+    """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
+    Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
+    if (folder / "state.json").exists() or (folder / "state.md").exists():
+        return False
+    try:
+        owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return owner > 0 and not tempo_procs.alive(owner)
+
+
 def claim(root, key=None, owner=0):
     """Reserve <root>/<id>/ with an atomic mkdir. Returns (id, created).
 
@@ -393,7 +407,17 @@ def claim(root, key=None, owner=0):
         try:
             (root / key).mkdir()
         except FileExistsError:
-            return key, False
+            # An earlier start stopped before `init` and its session is gone (#131): move the folder aside and claim
+            # again. The rename is atomic, so of two starts that both see the orphan only one takes it.
+            aside = root / f".{key}.orphan-{os.getpid()}"
+            try:
+                if not orphaned(root / key):
+                    return key, False
+                (root / key).rename(aside)
+                (root / key).mkdir()
+            except OSError:
+                return key, False
+            shutil.rmtree(aside, ignore_errors=True)
         (root / key / ".claim").write_text(note, encoding="utf-8")
         return key, True
     used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]

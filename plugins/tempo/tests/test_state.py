@@ -551,5 +551,45 @@ class Waiting(Base):
         self.assertIn("does not accept ASK", r.stderr)
 
 
+class Claim(Base):
+    """#131: a folder a stopped start claimed, with no state and no live session, does not block the ticket."""
+
+    def claim(self, owner=None):
+        env = {**self.env, **({"TEMPO_OWNER": str(owner)} if owner is not None else {})}
+        return subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(self.d.parent), "--id", "AV-1"],
+                              capture_output=True, text=True, env=env)
+
+    def left_claim(self, owner):
+        f = self.d.parent / "AV-1"
+        f.mkdir(parents=True)
+        (f / ".claim").write_text(json.dumps({"claimed": "2026-11-30 09:00", "pid": 1, "owner": owner}) + "\n")
+        (f / "dupes-ok.txt").write_text("feat/AV-1-old\n")
+        return f
+
+    def dead_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
+        return p.pid
+
+    def test_a_claim_whose_session_is_gone_is_taken_over(self):
+        f = self.left_claim(self.dead_pid())
+        r = self.claim()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("TASK: AV-1", r.stdout)
+        self.assertEqual(sorted(p.name for p in f.iterdir()) , [".claim"])  # the old start's files went with it
+        self.assertEqual([p.name for p in self.d.parent.iterdir()], ["AV-1"])  # nothing left aside
+
+    def test_a_live_unknown_or_started_claim_still_says_exists(self):
+        for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):
+            with self.subTest(owner=owner, state=state):
+                f = self.left_claim(owner)
+                if state:
+                    (f / "state.json").write_text("{}")
+                r = self.claim()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("EXISTS", r.stdout)
+                self.assertTrue((f / "dupes-ok.txt").exists())
+                shutil.rmtree(f)
+
+
 if __name__ == "__main__":
     unittest.main()
