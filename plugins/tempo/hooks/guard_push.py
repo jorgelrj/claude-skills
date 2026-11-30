@@ -29,7 +29,9 @@ refspec), every remote delete, tempo/ branches included (`--delete`, `-d`, `:x`,
 `gh pr merge` (`--auto` too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging,
 force-pushing and deleting branches stay Jorge's own. In a TEMPO session it also denies a push it cannot fully
 read: a word of it (remote, refspecs, -C, --git-dir, GIT_DIR, env -C) or an earlier cd or exported GIT_DIR that
-holds `$` or a backtick, and any push under xargs (-I/-i too). TEMPO's own pushes name the remote, branch and
+holds `$` or a backtick, and any push under xargs (-I/-i too). A `--force-with-lease` value and `-o` values
+do not decide where the push goes and are not checked, so the lease push of 3.12.1.3 can take its SHA from
+`$(gh pr view ...)`. A `$(...)` is one word of its command, and the command inside it is read on its own. TEMPO's own pushes name the remote, branch and
 directory literally. It also denies a tempo/ source pushed under another name (`tempo/x:feat/x`, `HEAD:feat/x`
 on a tempo/ branch). Long options are read as git reads them: a unique prefix (`--dele`) is the
 option. The session lookup runs only once a push or `gh pr merge` is found, and a failed lookup reads as no
@@ -157,6 +159,66 @@ def uncomment(line, q=None):
     return line, q
 
 
+def substitutions(text):
+    """text with each $(...) outside single quotes replaced by the word $_, and the commands they hold, so
+    the words after one stay in the command (`--force-with-lease=b:$(gh ...) origin b`). One whose closing
+    parenthesis cannot be found is left as it is."""
+    out, inner, i, q = [], [], 0, None
+    while i < len(text):
+        c = text[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif c == "'" and q is None:
+            q = c
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c == "$" and text[i + 1:i + 2] == "(":
+            depth, j, qq = 0, i + 1, None
+            while j < len(text):
+                d = text[j]
+                if qq:
+                    if d == qq:
+                        qq = None
+                    elif d == "\\" and qq == '"':
+                        j += 1
+                elif d in "'\"":
+                    qq = d
+                elif d == "(":
+                    depth += 1
+                elif d == ")":
+                    depth -= 1
+                    if not depth:
+                        break
+                j += 1
+            if j < len(text):
+                inner.append(text[i + 2:j])
+                out.append("$_")
+                i = j + 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out), inner
+
+
+def unread_words(raw):
+    """The words whose $ or backtick makes a push unreadable: all but a lease value and push options, which
+    do not decide where the push goes."""
+    keep, skip = [], False
+    for w in raw:
+        lw = long_opt(w) if w.startswith("--") else w
+        if skip or lw.startswith(("--force-with-lease=", "--push-option=")):
+            skip = False
+        elif lw in ("-o", "--push-option") or re.fullmatch(r"-[A-Za-z]*o", w):
+            skip = True  # -o takes the next word
+        elif not re.fullmatch(r"-[A-Za-z]*o.+", w):  # -o<value>
+            keep.append(w)
+    return keep
+
+
 def segments(command):
     """The simple commands of a command line: split on newlines (as bash reads lines), then on ;, &&, ||,
     |, & outside quotes. `(` and `)` come through as their own items, so a subshell's cd stays inside it.
@@ -183,11 +245,16 @@ def segments(command):
         try:
             if q not in (None, "\\"):  # a continuation on the last line ends there
                 raise ValueError("a quote that never closes")
-            toks = tokens(text.removesuffix("\n"))
+            text, inner = substitutions(text.removesuffix("\n"))
+            toks = tokens(text)
         except ValueError:
             k += 1  # skip the line, as bash fails on it
             continue
         k = e + 1
+        for cmd in inner:  # a $(...) runs before the command that holds it, in a subshell
+            yield "("
+            yield from segments(cmd)
+            yield ")"
         seg, target, mine, script = [], None, [], False  # mine: this line's heredocs
         for tok in toks + [";"]:
             if tok and set(tok) <= set("();<>|&"):
@@ -395,7 +462,7 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
             continue
         bases = bases() if callable(bases) else bases
         tempo = bases is not None
-        if tempo and (xargs or dyn or any("$" in w or "`" in w for w in raw + [gd or ""])):
+        if tempo and (xargs or dyn or any("$" in w or "`" in w for w in unread_words(raw) + [gd or ""])):
             out.append("a push the guard cannot fully read ($VAR or a backtick in a word or the directory it runs "
                        "in, or xargs); write the remote, branch and directory out")
             continue

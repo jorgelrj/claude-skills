@@ -90,6 +90,8 @@ class BadPushes(unittest.TestCase):
             "if true; then git push origin HEAD; fi",
             "bash <<'EOF'\ngit push origin tempo/x-wo-01\nEOF",
             "cat <<EOF | sh\ngit push origin HEAD\nEOF",
+            "git push --force-with-lease=x:$(git rev-parse HEAD) origin HEAD",
+            "echo \"$(git push origin HEAD)\"",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.bad(command))
@@ -304,6 +306,15 @@ class TempoSession(unittest.TestCase):
             (f"gh pr create --body-file - <<'EOF'\n{body}EOF\ngit push origin main", True),
             (f'gh pr create --body "{body}" && git push origin main', True),
             ("echo hi # it's fine\ngit push origin main", True),
+            ("git push --force-with-lease=feat/x:$(gh pr view 12 --json headRefOid -q .headRefOid) origin feat/x", False),  # 3.12.1.3
+            ("git push --force-with-lease=feat/x:$SHA origin feat/x", False),
+            ("git push --force-with-lease=feat/x:$SHA origin $B", True),
+            ("git push --force-with-lease=feat/x:$(gh pr view 12 -q .headRefOid) origin main", True),
+            ("git push --force-with-lease=feat/x:`git rev-parse HEAD` origin feat/x", True),  # backticks split words: unreadable, use $(...)
+            ("git push -o ci.skip=$X origin feat/x", False),
+            ("git push -oci.skip=$X origin feat/x", False),
+            ("git push origin $(git branch --show-current)", True),
+            ("echo $(git push origin main)", True),  # the command inside $(...) is read too
             ("for b in feat/a feat/b; do git push origin --delete $b; done", True),  # shell keywords are read through
             ("for b in feat/a; do git push origin --delete feat/a; done", True),
             ("if true; then git push origin main; fi", True),
