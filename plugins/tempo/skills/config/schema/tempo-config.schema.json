@@ -416,7 +416,7 @@
                 "additionalProperties": false,
                 "description": "Opt-in: TEMPO assigns and moves the ticket. Absent: TEMPO never writes to it.",
                 "properties": {
-                  "assign": {"type": "boolean", "description": "Assign the ticket to you when the task starts building."},
+                  "assign": {"type": "boolean", "description": "Assign the ticket to the signed-in account (atl.py me, gh @me) when the task starts building. By design: Jorge owns the work, never an agent."},
                   "start": {"type": "string", "description": "Status (Jira: transition or target status name) when the task starts building."},
                   "pr": {"type": "string", "description": "Status when the task's PR opens."},
                   "merged": {"type": "string", "description": "Status when CI-WAIT sees the PR merged (limits.ci_rounds above 0). Leave it out when the repo's CI moves the ticket on merge."},

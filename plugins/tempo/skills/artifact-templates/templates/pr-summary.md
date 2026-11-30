@@ -27,3 +27,6 @@ Issued by: orchestrator
 
 ## 8 Autopilot decisions
 - {{D-n | kind | question | choice | why, copied from decisions.md}}, or NIL
+
+## 9 Questions for the reporter
+- {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL

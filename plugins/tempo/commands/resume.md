@@ -1,6 +1,6 @@
 ---
 description: Resume a TEMPO task from its last written artifact, optionally answering the question it is waiting on.
-argument-hint: <task-id> [--auto | --no-auto] [build | review-limit N | ci-limit N | your answer]
+argument-hint: <task-id> [--auto | --no-auto] [build | review-limit N | ci-limit N | reporter: <words> | your answer]
 ---
 
 Resume TEMPO task: $ARGUMENTS
@@ -8,6 +8,7 @@ Resume TEMPO task: $ARGUMENTS
 1. Load the TEMPO `orchestrator` skill (listed as `tempo:orchestrator` when installed as a plugin) and follow it.
 2. The first word above is the task ID, for example `AV-5696` or `T-042`. IF the next word is `build`, THEN I approve a PLANNED task for building (orchestrator 3.14 or 6.6). Otherwise everything after the ID is my answer to the open escalation or gate, if any.
 2.1 IF the words after the ID include `--auto` or `--no-auto`, THEN remove it and run `<state> set <dir> --autopilot on` or `off` before anything else. Autopilot is otherwise what `state.json` says (orchestrator 4.5).
+2.2 IF the words after the ID start with `reporter:`, THEN the rest is the bug reporter's answer to the questions in `hypotheses.md` §6, which I relay. Follow orchestrator 3.3 Reporter answer.
 3. IF no task ID is given, THEN list the tasks in `.tempo/` (and the workspace's `.tempo/`, if any) with their stage and status from each `state.md`, and ask which one to resume. Stop.
 4. Read `.tempo/<task-id>/state.md`. IF there is no `state.json` next to it (a task started before TEMPO 0.3.0), THEN run `<state> adopt` on the folder first. Trust the files over the state: confirm that the artifacts named in the stage log exist and pass the document checker. A section a newer template added (Context Map §9, Spec §8 since 0.4.0) is not a failure for an artifact written before it; the architect adds it at the next amendment.
 4.0.1 Base. Run the orchestrator's base sync (1.3.0) for the task's repo, or for every repo in a workspace task (6.1.1), before you continue. On `BASE: STOP`, tell me why and stop. In a workspace task, first record my answer to the parent's open escalation (step 5's recording, not yet its continue). Then a STOP for a repo whose child is dropped, is named by an open CHILD-STOPPED, or has not started is one line in the report, not a stop. Otherwise a CHILD-STOPPED could never be answered, and a dropped repo would block every later resume. IF the task has not reached BUILD and the `HEAD:` differs from `state.md` §1 Base branch, THEN record it with `<state> set <dir> --base-commit <HEAD>` and tell me in one line how many commits landed; a PLANNED task going to build follows orchestrator 3.14 instead. A task already building keeps its base; the integrate's base-drift check (orchestrator 3.9) handles new commits.

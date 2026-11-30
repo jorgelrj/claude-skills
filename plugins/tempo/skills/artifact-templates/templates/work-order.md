@@ -13,6 +13,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 ## 3 Scope
 - IN: {{every file this order may change, test files included}}
 - OUT: {{files owned by other orders, with the owner}}
+- CONTRACTS: {{each signature, type, schema, route or event this order shares with another order: its exact shape and the order that owns it, or NIL}}
 - RULES: {{each repo rule that applies to these files, with its file and line, or NIL}}
 
 ## 4 Steps
@@ -30,6 +31,7 @@ Stop before the first edit, or as soon as one of these holds, and write the repo
 - A criterion conflicts with current behaviour.
 - A file outside §3 IN needs a change. Exception: a test file, test double or fixture in a package that already holds an IN file, when it only follows this order's change; change it and list it in the report's §5 Deviations.
 - A decision is not covered by this order or the spec.
+- The code does not match a §3 CONTRACTS line.
 
 ## 7 Known risks
 - {{Risk and mitigation, or NIL}}

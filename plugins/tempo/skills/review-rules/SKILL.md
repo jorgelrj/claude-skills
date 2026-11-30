@@ -66,7 +66,8 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 - Criteria: each criterion in the order's §2 is met as worded, in every view or path it names.
 - Rules: the order's §3 RULES lines, and the rules files for the touched directories.
 - Deviations: each line of the report's §5 that is not MECHANICAL or SCOPE is a finding.
-- Out of scope: cross-order effects. The full review covers them.
+- Contracts: the order's side of each §3 CONTRACTS line has exactly the shape the line gives.
+- Out of scope: other cross-order effects. The full review covers them.
 
 ## 4 Rules for every reviewer
 

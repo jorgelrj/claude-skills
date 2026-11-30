@@ -112,6 +112,9 @@ See `skills/config/SKILL.md` for every key and subcommand. Upgrade note: a confi
 Three gates: clarify a vague task, approve the spec (L lane, or M with open decisions), review and merge the PR.
 Seven escalations: bug won't reproduce, fix changes intended behaviour, a builder decision that changes the goal, a review or QA loop past 3 rounds, a fix chain (two review rounds in a row whose findings were caused by the last fix), anything hard to undo, a missing source (the ticket says to follow a linked ticket, attachment, design or asset TEMPO cannot open).
 Every stop comes with a recommended answer, so "yes" is always enough.
+TEMPO has one approver by design: Jorge answers every gate and escalation, merges, and runs distill, sweep and config. There is no deputy and no approvers setting; autopilot (below) is the only way to answer fewer stops.
+Bug reporters: TEMPO cannot reach them. The investigator's questions for the reporter go into the NO-REPRO stop and the PR body (under "Questions for the reporter"), and the GATE-PR message counts them; Jorge relays them and feeds the answer back with `/tempo:resume <task-id> reporter: <their words>`.
+Out of scope by design: deploys and operations after merge, design and user-facing copy have no TEMPO agent. Jorge or the named sources own them; the architect still writes copy into the orders, from those sources.
 
 ### Autopilot (`--auto`, 0.9.0)
 
@@ -209,10 +212,11 @@ Measured on pod1um PR #203 (T-007, 0.6.0): 7 feature commits, then 12 fix and 2 
 
 - **Fixes fold into their commit.** Before the PR is pushed, fixes are `fixup!` commits of the commit they correct (`git.fold_fixes`, default on). At SHIP the integrator squashes them (mode FOLD), checks the tree is unchanged and that each commit still passes the cheapest check, or ships unfolded with a note. After the PR is open, fixes are plain commits.
 - **Deviation gate.** Report deviations carry a tag: MECHANICAL, SCOPE, CRITERION, CONTENT or CUT. The last three go back to the architect before the next wave. Builders stop instead of meeting a criterion partly or inventing user-facing words.
-- **Order check.** After each order builds, a sonnet reviewer checks its diff (lens ORDER: correctness with edge inputs, the order's criteria as worded, its rules, its deviations). The same builder fixes HIGH and MEDIUM findings before the order integrates (`limits.order_check`, M and L lanes).
+- **Order check.** After each order builds, a sonnet reviewer checks its diff (lens ORDER: correctness with edge inputs, the order's criteria as worded, its rules, its contracts, its deviations). The same builder fixes HIGH and MEDIUM findings before the order integrates (`limits.order_check`, M and L lanes).
 - **Specs prove their claims.** The §8 state model covers client state (write queues, optimistic updates, drafts) and concurrent writers, with failure classes (no network, refusal, 429, 5xx, user leaves) as events. Every concurrency promise in §4 is a criterion tested in both orders; the pre-check checks lock claims against foreign keys and indexes. Copied code is checked against §8 too.
 - **Platform targets.** `targets:` in config lists extra test runs (e.g. Flutter on Chrome) with the paths they cover. Orders that touch those paths verify on them, and the integrator runs every target the diff touches.
 - **Rules reach the builder.** Each order's §3 carries `RULES:` lines from CLAUDE.md, REVIEW.md and rule-stating docs; builders check their diff against them. Spec-wide rules (labels on every control, translated strings) become a test in each order that adds such a thing.
+- **Contracts cross orders by name.** A signature, type, schema, route or event one order defines and another uses sits in both orders' §3 `CONTRACTS:` line, with its exact shape and owning order. A builder whose code does not match stops at PREFLIGHT or BUILD (BLOCKED), and the ORDER check verifies the order's side of each line.
 
 Known cost: the order check adds about 5 to 10 minutes per order. On T-007 that is about 1 to 1.5 hours against the 1h45m its two fix rounds took.
 
@@ -376,7 +380,7 @@ The state, run and process scripts imported `fcntl` and called `killpg`, `/proc`
 ### Several trackers and ticket sync (0.25.0)
 
 - `task.trackers` lists every tracker a project takes tickets from (GitHub issues and Jira in one repo, for example), each with its own `ticket_pattern`. The ticket the request names first picks the tracker and becomes the task ID. The older `task.tracker` and `task.ticket_pattern` still work as a list of one; `check` fails a file that sets both forms.
-- Opt-in `sync:` per tracker. `assign: true` and `start: <status>` assign the ticket to you and move it when the task starts building (after setup in a full run, or when a planned task is approved for build); `pr: <status>` moves it when the PR opens. Jira goes through atlassian-multi's `atl.py`; GitHub uses `gh issue edit` and the Status field of the Projects board in `project: <owner>/<number>` (gh needs the `project` scope). A tracker that refuses prints a `WARN:` and the task goes on. Child and slice tasks never sync; their parent does. Config skill 2.5.2 and 2.5.3, orchestrator 1.6 and 1.10.
+- Opt-in `sync:` per tracker. `assign: true` and `start: <status>` assign the ticket to the signed-in account (`me` / `@me`, which is Jorge's by design: he owns the work, not the agents) and move it when the task starts building (after setup in a full run, or when a planned task is approved for build); `pr: <status>` moves it when the PR opens. Jira goes through atlassian-multi's `atl.py`; GitHub uses `gh issue edit` and the Status field of the Projects board in `project: <owner>/<number>` (gh needs the `project` scope). A tracker that refuses prints a `WARN:` and the task goes on. Child and slice tasks never sync; their parent does. Config skill 2.5.2 and 2.5.3, orchestrator 1.6 and 1.10.
 - `tempo_config.py ticket` and `sync` do the work. `tests/test_config.py` covers the pick, the lint and the opt-out paths.
 
 ### Faster test step (0.26.0)
