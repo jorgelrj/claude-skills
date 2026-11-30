@@ -522,5 +522,86 @@ class OldState(Base):
         self.assertIn("| S-1 |", (self.d / "tracker.md").read_text())
 
 
+class Waiting(Base):
+    """#129: a question to Jorge starts with one fixed line, so a person or a watcher tells it from progress."""
+
+    def test_wait_prints_the_marker_last_and_a_bare_wait_repeats_it(self):
+        self.init()
+        line = f"TEMPO WAITING: T-001 TRIAGE {self.d.as_posix()}/esc-1.md"
+        out = self.state("wait", "esc-1.md").splitlines()
+        self.assertEqual(out[-1], line)
+        self.assertEqual((self.json()["status"], self.json()["waiting"]), ("WAITING-ON-JORGE", "esc-1.md"))
+        events = (self.d / "events.jsonl").read_text().splitlines()
+        self.assertEqual(self.state("wait"), line + "\n")  # the reminder changes nothing
+        self.assertEqual((self.d / "events.jsonl").read_text().splitlines(), events)
+        self.state("wait", "--clear")
+        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("waits on nothing", r.stderr)
+        self.state("wait", "esc-1.md")
+        r = subprocess.run(self.cmd("wait", ""), capture_output=True, text=True, env=self.env)  # an empty $ESC
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("needs a file", r.stderr)
+
+    def test_autopilot_never_accepts_an_ask(self):
+        self.init("--autopilot")
+        r = subprocess.run(self.cmd("decide", "ASK", "--question", "Another branch works the ticket. Go on?",
+                                    "--choice", "(a) go on", "--why", "w"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not accept ASK", r.stderr)
+
+
+class Claim(Base):
+    """#131: a folder a stopped start claimed, with no state and no live session, does not block the ticket."""
+
+    def claim(self, owner=None):
+        env = {**self.env, **({"TEMPO_OWNER": str(owner)} if owner is not None else {})}
+        return subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(self.d.parent), "--id", "AV-1"],
+                              capture_output=True, text=True, env=env)
+
+    def left_claim(self, owner):
+        f = self.d.parent / "AV-1"
+        f.mkdir(parents=True)
+        (f / ".claim").write_text(json.dumps({"claimed": "2026-11-30 09:00", "pid": 1, "owner": owner}) + "\n")
+        (f / "dupes-ok.txt").write_text("feat/AV-1-old\n")
+        return f
+
+    def dead_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
+        return p.pid
+
+    def test_a_claim_whose_session_is_gone_is_taken_over(self):
+        f = self.left_claim(self.dead_pid())
+        r = self.claim()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("TASK: AV-1", r.stdout)
+        self.assertEqual(sorted(p.name for p in f.iterdir()) , [".claim"])  # the old start's files went with it
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])  # nothing left aside
+
+    def test_two_starts_on_one_orphan_take_it_once(self):
+        self.left_claim(self.dead_pid())
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import tempo_state as t; real = t.orphaned\n"
+                "def slow(f):\n    r = real(f); time.sleep(float(sys.argv[3])); return r\n"
+                "t.orphaned = slow; print(t.claim(sys.argv[2], 'AV-1', owner=int(sys.argv[4]))[1])")
+        runs = [subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent), pause, owner],
+                                 stdout=subprocess.PIPE, text=True, env=self.env)
+                for pause, owner in (("0.5", str(os.getpid())), ("1.0", str(os.getpid())))]  # live owners, as real ones are
+        took = sorted(r.communicate()[0].strip() for r in runs)
+        self.assertEqual(took, ["False", "True"])
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])
+
+    def test_a_live_unknown_or_started_claim_still_says_exists(self):
+        for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):
+            with self.subTest(owner=owner, state=state):
+                f = self.left_claim(owner)
+                if state:
+                    (f / "state.json").write_text("{}")
+                r = self.claim()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("EXISTS", r.stdout)
+                self.assertTrue((f / "dupes-ok.txt").exists())
+                shutil.rmtree(f)
+
+
 if __name__ == "__main__":
     unittest.main()

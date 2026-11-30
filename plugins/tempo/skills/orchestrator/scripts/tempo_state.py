@@ -11,7 +11,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
   claim     <tempo-root> [--id KEY]          (reserve a task folder atomically and print its ID. Without --id: the
                                               next T-NNN after the highest one in <tempo-root>, safe when tasks
                                               start in parallel. With --id: that folder; exit 3 and EXISTS when it
-                                              is already there, so the caller resumes it)
+                                              is already there, so the caller resumes it. A folder with no state
+                                              whose claiming Claude session no longer runs is taken over)
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N]
@@ -73,7 +74,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
-  wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only)
+  wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
+                                                 and prints, last, the line the question to Jorge starts with:
+                                                 TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>)
+  wait      <dir>                              (print that line again for the open wait, changing nothing: a reminder
+                                                 repeats it. Exit 1 when the task waits on nothing)
   agent     <dir> start ID --label L --output PATH [--prompt FILE]
                                                  (refuses a label or output with an unfilled placeholder)
   agent     <dir> done ID
@@ -90,6 +95,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -123,12 +129,18 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
 SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT"}
+STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
     r"(asset|attachment|prototype|design|figma)s? (is |are )?(missing|unavailable)|only (an )?(older|newer|other) version",
     re.IGNORECASE)
+
+
+def waiting_line(d, st):
+    """The first line of every message that asks Jorge something (orchestrator 4.2 step 3): fixed, so a person or a
+    watcher reading the session tells a question from a progress line."""
+    return f"TEMPO WAITING: {st['task']} {st['stage']} {(d / st['waiting']).as_posix()}"
 
 
 def now():
@@ -369,6 +381,18 @@ def past_limit(c, counter):
 LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
+def orphaned(folder):
+    """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
+    Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
+    if (folder / "state.json").exists() or (folder / "state.md").exists():
+        return False
+    try:
+        owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return owner > 0 and not tempo_procs.alive(owner)
+
+
 def claim(root, key=None, owner=0):
     """Reserve <root>/<id>/ with an atomic mkdir. Returns (id, created).
 
@@ -380,11 +404,24 @@ def claim(root, key=None, owner=0):
     root.mkdir(parents=True, exist_ok=True)
     note = json.dumps({"claimed": now(), "pid": os.getpid(), "owner": owner}) + "\n"
     if key:
-        try:
-            (root / key).mkdir()
-        except FileExistsError:
-            return key, False
-        (root / key / ".claim").write_text(note, encoding="utf-8")
+        # One lock over check, takeover, mkdir and the .claim write: two starts that both see an orphan would
+        # otherwise each move the other's fresh folder aside and both print TASK (#131).
+        with open(root / ".claim.lock", "a+", encoding="utf-8") as held:
+            tempo_os.lock(held)
+            try:
+                (root / key).mkdir()
+            except FileExistsError:
+                # An earlier start stopped before `init` and its session is gone: move its folder aside, claim again.
+                aside = root / f".{key}.orphan-{os.getpid()}"
+                try:
+                    if not orphaned(root / key):
+                        return key, False
+                    (root / key).rename(aside)
+                    (root / key).mkdir()
+                except OSError:
+                    return key, False
+                shutil.rmtree(aside, ignore_errors=True)
+            (root / key / ".claim").write_text(note, encoding="utf-8")
         return key, True
     used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]
     n = max(used, default=0)
@@ -500,6 +537,10 @@ def main(argv=None):
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
     st = load(d)
+    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: read-only, no event
+        if not st.get("waiting"):
+            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
+        print(waiting_line(d, st)); return 0
     if a.cmd == "set":
         past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
@@ -622,7 +663,7 @@ def main(argv=None):
         elif a.file:
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
-            sys.exit("tempo_state: wait needs a file or --clear")
+            sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
     elif a.cmd == "decide" and a.accept_audit:
         if not (re.fullmatch(r"[0-9a-f]{7,64}", (a.hash or "").strip()) and (a.gate or "").strip()):
             sys.exit("tempo_state: --accept-audit needs --hash <tree or blob> and --gate '<Jorge's answer>'")
@@ -708,6 +749,7 @@ def main(argv=None):
         teardown(d, services_only=False)
     elif a.cmd == "wait" and a.file:
         teardown(d, services_only=True)
+        print(waiting_line(d, st))
     return 0
 
 
