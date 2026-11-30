@@ -33,7 +33,7 @@ After editing files here, restart Claude Code (Option A) or run `/plugin marketp
 | Command | What it does |
 |---|---|
 | `/tempo:feature <request>` | Feature flow: Triage → Explore → Spec → Work Orders → parallel Build → Integrate → Review → QA → PR. The lane (S, M, L) decides which stages run; QA runs in every lane |
-| `/tempo:feature --quick <request>` | Lane S: one Work Order from the Task Card → Build → correctness review → QA (at inferred depth) → draft PR. `--lane S\|M\|L` sets any lane; `/tempo:bug` takes the same flags |
+| `/tempo:feature --quick <request>` | Lane S: one Work Order from the Task Card → Build → correctness review (plus security for auth, input, secrets, money, a dependency, or a Critical task) → QA (at inferred depth) → draft PR. `--lane S\|M\|L` sets any lane; `/tempo:bug` takes the same flags |
 | `/tempo:bug <report>` | Bug flow: [Investigate] → Reproduce (failing test) → Root cause → Fix → Integrate → Review + sibling sweep → QA → PR |
 | `/tempo:plan <request>` | Plan only: Triage → Explore → Spec → Work Orders (or the cross-repo plan), then stop at GATE-PLAN. Also `/tempo:feature --plan-only ...` |
 | `/tempo:feature --auto <request>` | Autopilot: TEMPO takes its own recommendation at every gate and escalation and stops only where Jorge is truly needed (see below). Works on `/tempo:bug`, `/tempo:plan` and `/tempo:resume` too; `--no-auto` turns it off |
@@ -81,8 +81,8 @@ A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py
 
 | Lane | Production files | Stages | Rough time |
 |---|---|---|---|
-| S | 1–3 | Work Order from the Task Card → Build → correctness review → QA → PR | ~15 min |
-| M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review only; QA still checks every criterion at its inferred depth | ~25 min |
+| S | 1–3 | Work Order from the Task Card → Build → correctness review (+ security when review-rules 2.2 applies) → QA → PR | ~15 min |
+| M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review (+ security when review-rules 2.2 applies) → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review (+ security when 2.2 applies); QA still checks every criterion at its inferred depth | ~25 min |
 | L | more than 8, new design, schema or dependency | 3 scouts → spec → pre-check → spec gate → parallel Build → 3-lens review → QA → PR | 60+ min |
 
 Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do the correctness and spec reviewers on diffs of 150 lines or fewer. The order check reviewer (M and L) runs on Sonnet, and so does the verifier on 3 candidates or fewer with none HIGH, in any lane; otherwise L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.

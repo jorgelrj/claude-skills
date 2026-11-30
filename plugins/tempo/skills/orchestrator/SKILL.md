@@ -183,7 +183,7 @@ For each wave:
    - 3.3 The round does not follow a FIX-CHAIN re-spec.
    Otherwise it is FULL. Review-rules §2.1 says which lenses and diff a NARROW round uses.
 4. Review:
-   - Depth comes from the lane (triage-rubric §3.3): QUICK for a pattern task and SLICE for a slice of a split task. Lenses come from review-rules §2.
+   - Depth comes from the lane (triage-rubric §3.3): QUICK for a pattern task and SLICE for a slice of a split task. Lenses come from review-rules §2; 2.2 adds security when the state shows Critical (3.1).
    - The previous round head is the head hash in `findings-r<N-1>.md` §1 Diff. Round 1, and a round with no `findings-r<N-1>.md`, has none.
    - Call one `reviewer` per lens, in parallel, in one message. Pass: base and head commit, the integration worktree, the previous round head, kind (NARROW also gets the findings file the round fixes: `findings-r<N-1>.md`, `findings-ext-<n>.md` or `findings-ci-<n>.md`), lens, depth, criteria source (`spec.md` §3, `repro.md` §5, the plan slice for a child task, or `task.md` for an S lane), rules file list, `docs.txt`, and the test command and the `targets:` entries (review-rules §3.1, tests that never run). Each writes `review/<lens>-rN.md`. S and M lanes: pass `model: sonnet` to the correctness and spec reviewers when the diff has 150 changed lines or fewer (`git diff --shortstat`).
    - Bug flow: the correctness reviewer also runs the sibling sweep from `repro.md` §7.
