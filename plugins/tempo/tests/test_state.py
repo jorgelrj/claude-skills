@@ -71,6 +71,14 @@ class Base(unittest.TestCase):
     def json(self):
         return json.loads((self.d / "state.json").read_text())
 
+    def review_round(self):
+        """A review round as 3.10 runs it: the bump, then its first reviewer starts. A round that never
+        started is reused by the next plain bump (#101)."""
+        out = self.state("bump", "review")
+        n = self.json()["counters"]["review"]
+        self.state("agent", "start", f"rev-{n}", "--label", f"reviewer-correctness-r{n}", "--output", f"review/correctness-r{n}.md")
+        return out
+
 
 class Lock(Base):
     def test_two_concurrent_wo_updates_both_persist(self):
@@ -154,9 +162,9 @@ class Counters(Base):
         self.state("bump", "qa")
         self.assertEqual(self.state("bump", "qa", code=2),
                          "HARD STOP: qa rounds 3 of 2 plus 0 extensions; ship open findings as known risks\n")
-        self.state("bump", "review"), self.state("bump", "review"), self.state("bump", "review")
+        self.review_round(), self.review_round(), self.review_round()
         self.assertEqual(self.state("bump", "review", code=1), "LIMIT: review rounds 4 of 3; raise LOOP-LIMIT\n")
-        self.state("bump", "review")  # the extension round takes the held count
+        self.review_round()  # the extension round takes the held count
         self.assertIn("HARD STOP: review rounds 5 of 3 plus 1 extensions", self.state("bump", "review", code=2))
 
     def test_a_held_review_count_is_taken_once_by_the_next_round(self):
@@ -164,17 +172,65 @@ class Counters(Base):
         self.state("bump", "review", "--hold")  # an integrate FAIL counts round 1 before its fix
         self.state("bump", "review", "--hold")  # a second FAIL counts round 2
         self.assertIn("Round counted, not yet reviewed", (self.d / "state.md").read_text())
-        self.assertEqual(self.state("bump", "review"), "HELD: review round 2 was counted already; review it\n")
+        self.assertEqual(self.review_round(), "HELD: review round 2 was counted already; review it\n")
         self.assertEqual(self.json()["counters"]["review"], 2)
-        self.state("bump", "review")  # nothing held: round 3 counts
+        self.review_round()  # nothing held: round 3 counts
         self.assertIn("LIMIT: review rounds 4 of 3", self.state("bump", "review", code=1))
-        self.assertIn("HELD: review round 4", self.state("bump", "review"))  # Jorge chose the extension: no second bump
+        self.assertIn("HELD: review round 4", self.review_round())  # Jorge chose the extension: no second bump
         self.assertIn("HARD STOP: review rounds 5 of 3", self.state("bump", "review", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 4)  # no round ran: the refused count is given back (#110)
         self.state("set", "--review-limit", "5")
+        self.assertIn("STATE:", self.review_round())  # `review-limit 5` gives exactly round 5
         self.assertIn("LIMIT: review rounds 6 of 5", self.state("bump", "review", code=1))
         self.state("set", "--review-hold", "off")  # Jorge shipped at LOOP-LIMIT: the held round never runs
         self.assertIn("HARD STOP: review rounds 7 of 5", self.state("bump", "review", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 6)
+        self.assertIn("HARD STOP: review rounds 7 of 5", self.state("bump", "review", "--hold", code=2))
+        self.assertEqual(self.json()["counters"]["review"], 7)  # an integrate FAIL past it keeps its held count (3.9)
         self.state("bump", "qa", "--hold", code=1)
+
+    def test_a_round_counted_but_never_started_is_reused(self):
+        self.init()
+        self.state("bump", "review")
+        # The session died before the reviewers started: resume runs 3.10.1 again (#101).
+        self.assertEqual(self.state("bump", "review"), "REUSED: review round 1 was counted and never started; review it\n")
+        self.assertEqual(self.json()["counters"]["review"], 1)
+        self.state("agent", "start", "r1", "--label", "reviewer-correctness-r1", "--output", "review/correctness-r1.md")
+        self.assertIn("STATE:", self.state("bump", "review"))  # round 1 started: this is round 2
+        self.assertEqual(self.json()["counters"]["review"], 2)
+        self.state("log", "REVIEW", "findings-r2.md", "FAIL")  # a round logged without an agent start also started
+        self.state("bump", "review")
+        self.assertEqual(self.json()["counters"]["review"], 3)
+
+        self.d = self.tmp / "repo" / ".tempo" / "T-002"  # a held count taken, then the same crash
+        self.init()
+        self.state("bump", "review", "--hold")
+        self.assertIn("HELD: review round 1", self.state("bump", "review"))
+        self.assertIn("REUSED: review round 1", self.state("bump", "review"))
+        self.state("bump", "review", "--hold")  # an integrate FAIL counts a new round: nothing is reused
+        self.assertIn("HELD: review round 2", self.state("bump", "review"))
+        (self.d / "review").mkdir()
+        (self.d / "review" / "spec-r2.md").write_text("x")  # a reviewer wrote its file before the crash
+        self.assertIn("STATE:", self.state("bump", "review"))
+        self.assertEqual(self.json()["counters"]["review"], 3)
+        self.state("set", "--stage", "DONE")
+        self.assertEqual(set(self.json()["counters"]), set(OLD_STATE["counters"]))
+
+    def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
+        self.init()
+        self.state("set", "--stage", "REVIEW")
+        self.state("log", "REVIEW", "findings-r1.md", "FAIL", "--to", "BUILD", "--next", "Fix WO-01 from findings-r1.md")
+        st = self.json()
+        self.assertEqual((st["stage"], st["next"], st["log"][-1][2:]),
+                         ("BUILD", "Fix WO-01 from findings-r1.md", ["REVIEW", "findings-r1.md", "FAIL"]))
+        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual((events[-1]["ev"], events[-1]["state"]), ("log", "BUILD/RUNNING"))
+        self.state("log", "BUILD", "report-01.md", "PASS")
+        self.assertIsNone(self.json()["next"])  # without --next a log still clears it
+        r = subprocess.run(self.cmd("log", "BUILD", "report-01.md", "PASS", "--to", "DONE"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 2, r.stdout)  # DONE tears the task down: only `set` does that
+        self.assertEqual(self.json()["stage"], "BUILD")
 
 
 class Critical(Base):
@@ -198,12 +254,19 @@ class Critical(Base):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("does not accept CHILD-STOPPED", r.stderr)
 
+    def test_decide_refuses_an_unreviewed_repro_test(self):
+        self.init()
+        r = subprocess.run(self.cmd("decide", "REPRO-TEST", "--question", "q", "--choice", "c", "--why", "w"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("does not accept REPRO-TEST", r.stderr)
+
     def test_decide_refuses_the_stops_4_5_1_keeps_beyond_the_kinds(self):
         def decide(kind, q="q", c="c", w="w"):
             return subprocess.run(self.cmd("decide", kind, "--question", q, "--choice", c, "--why", w),
                                   capture_output=True, text=True, env=self.env)
         self.init("--qa-limit", "1")
-        self.state("bump", "review"), self.state("bump", "review"), self.state("bump", "review")
+        self.review_round(), self.review_round(), self.review_round()
         self.state("bump", "review", code=1)
         self.assertEqual(decide("LOOP-LIMIT").returncode, 0)  # review's LOOP-LIMIT: autopilot takes it
         self.state("set", "--stage", "QA")
@@ -351,8 +414,10 @@ class OldState(Base):
         self.state("set", "--ci-limit", "2", "--pr", "https://example.test/pull/1", "--stage", "CI-WAIT")
         self.assertEqual((self.json()["stage"], self.json()["status"]), ("CI-WAIT", "RUNNING"))
         self.assertIn("CI rounds: 1 of 2", self.state("show"))
-        self.state("bump", "ci")
-        self.assertEqual(self.state("bump", "ci", code=1), "LIMIT: ci rounds 3 of 2; raise CI-STUCK\n")
+        self.state("bump", "ci", "--next", "CI round {n}: collect the evidence")  # one write: no crash gap (#110)
+        self.assertEqual((self.json()["counters"]["ci"], self.json()["next"]), (2, "CI round 2: collect the evidence"))
+        self.assertEqual(self.state("bump", "ci", "--next", "CI round {n}: collect", code=1), "LIMIT: ci rounds 3 of 2; raise CI-STUCK\n")
+        self.assertEqual(self.json()["next"], "CI round 2: collect the evidence")  # a refused round sets no next step
         self.assertEqual(self.json()["counters"]["ci"], 2)  # the refused round is not counted
         self.state("set", "--ci-limit", "3")
         self.assertNotIn("LIMIT", self.state("bump", "ci"))  # `ci-limit <old + 1>` gives one more round
