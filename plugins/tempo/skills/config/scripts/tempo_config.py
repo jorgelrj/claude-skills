@@ -776,6 +776,46 @@ def keep_out(cfg):
     return [p.strip().strip("/") for p in (w.get("link") or []) + (w.get("copy") or []) if p.strip().strip("/")]
 
 
+# The shell function `setup` emits for each worktree.link entry. It links SRC at DST and then checks that DST resolves to
+# SRC: `ln -s` under Git Bash copies or leaves a broken or self-pointing link unless symlinks are allowed (Developer
+# Mode, MSYS=winsymlinks:nativestrict), and nothing noticed (#97). On Windows (uname MINGW*, MSYS*, CYGWIN*) it falls
+# back to a directory junction, then to a copy with a warning; anywhere, a result that does not resolve exits 1.
+# A link that already resolves to SRC stays; any other link at DST (broken, self-pointing, stale) is removed first.
+# A real folder or file at DST is left alone with a warning, since `ln -sfn` onto a folder puts the link inside it.
+LINK_FN = r"""tempo_link() {
+  s=$1 d=$2 win=
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) win=1 ;; esac
+  if [ ! -e "$s" ]; then echo "WARN: worktree.link: $s does not exist, so $d is not linked" >&2; return 0; fi
+  [ "$d" -ef "$s" ] && return 0
+  if [ -L "$d" ]; then
+    rm -f "$d" 2>/dev/null
+    if [ -L "$d" ] && [ -n "$win" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; fi
+    if [ -L "$d" ]; then echo "ERROR: worktree.link: cannot remove the old link $d" >&2; return 1; fi
+  fi
+  if [ -e "$d" ]; then
+    echo "WARN: worktree.link: $d exists and is not a link (an earlier copy?); left as it is" >&2; return 0
+  fi
+  if [ -n "$win" ]; then MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -sn "$s" "$d" 2>/dev/null
+  else ln -sn "$s" "$d"; fi
+  [ "$d" -ef "$s" ] && return 0
+  if [ -z "$win" ]; then echo "ERROR: worktree.link: $d does not resolve to $s after ln -s" >&2; return 1; fi
+  if [ -L "$d" ]; then rm -f "$d"; fi
+  if [ -d "$s" ] && [ ! -e "$d" ]; then
+    cmd //c mklink /J "$(cygpath -w "$d")" "$(cygpath -w "$s")" >/dev/null 2>&1
+    if [ "$d" -ef "$s" ]; then echo "NOTE: worktree.link: $d is a directory junction to $s (no symlink permission)" >&2; return 0; fi
+    if [ -L "$d" ]; then cmd //c rmdir "$(cygpath -w "$d")" >/dev/null 2>&1; rm -f "$d" 2>/dev/null; fi
+  fi
+  if [ ! -e "$d" ] && [ ! -L "$d" ] && cp -R "$s" "$d" && [ -e "$d" ]; then
+    echo "WARN: worktree.link: copied $s to $d, not linked (no symlink or junction): turn on Windows Developer Mode for symlinks" >&2
+    return 0
+  fi
+  echo "ERROR: worktree.link: $d does not resolve to $s (symlink, junction and copy all failed)" >&2; return 1
+}"""
+# On one line, so each link step stands alone: an agent may run the printed lines one at a time.
+LINK_FN = "".join(l.strip() + (" " if l.rstrip().endswith(("{", "then", "else")) else "; ")
+                  for l in LINK_FN.splitlines()).rstrip("; ")
+
+
 def link_gaps(repo, cfg):
     """Warn about worktree.link paths that .gitignore does not ignore as a symlink (`node_modules/` matches a folder only)."""
     links = [p.strip().strip("/") for p in ((cfg.get("worktree") or {}).get("link") or []) if p.strip().strip("/")]
@@ -786,6 +826,8 @@ def link_gaps(repo, cfg):
         return []
     out = []
     for rel in links:
+        if not Path(repo, rel).exists():
+            out.append(f"worktree.link {rel}: {Path(repo, rel)} does not exist, so setup has nothing to link there")
         # Ask git about the path in an empty tree that holds only the .gitignore files on its way: a missing path is
         # matched as a file, the way a link is, while the real folder in the checkout would match `node_modules/`.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1455,7 +1497,8 @@ def main(argv=None):
             for f in w.get("copy", []):
                 steps.append(f"if [ -e {shlex.quote(str(repo / f))} ]; then mkdir -p {shlex.quote(str((wt / f).parent))} && cp -R {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))}; else echo 'WARN: missing {f}' >&2; fi")
             for f in w.get("link", []):
-                steps.append(f"mkdir -p {shlex.quote(str((wt / f).parent))} && ln -sfn {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))}")
+                steps.append(f"{LINK_FN}; mkdir -p {shlex.quote(str((wt / f).parent))} && "
+                             f"tempo_link {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))} || exit 1")
             env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
             name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
             for cmd in w.get("setup", []):
