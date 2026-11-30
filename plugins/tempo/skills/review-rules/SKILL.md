@@ -22,13 +22,13 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 
 | Depth | Lane | Lenses | Reviewer budget |
 |---|---|---|---|
-| QUICK | S | correctness | read the diff and the files it touches |
-| STANDARD | M | correctness, spec; security only when 2.2 applies | diff, touched files, direct callers |
+| QUICK | S, pattern task | correctness; security when 2.2 applies | read the diff and the files it touches |
+| STANDARD | M | correctness, spec; security when 2.2 applies | diff, touched files, direct callers |
 | DEEP | L | correctness, security, spec | diff, touched files, callers, tests, data flow from input to storage |
 | SLICE | a slice of a split task | correctness | diff, touched files, direct callers |
 | ORDER | M, L (each order) | order (3.4) | the order's diff and touched files |
 
-2.2 Security lens in M. Add it when the diff touches an entry point's authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency.
+2.2 Security lens at QUICK and STANDARD (pattern tasks included). Add it when the task is Critical (Task Card §3, orchestrator 3.1), or when the diff touches an entry point's authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency. SLICE depth never adds it: the parent's review runs it (orchestrator 9.6).
 
 2.1 Round kind. Round 1 and every round after a FIX-CHAIN re-spec are FULL: the lenses above review `<base>...<head>`. A fix round is NARROW when the orchestrator says so (orchestrator 3.10). In a NARROW round:
   - 2.1.1 The lenses are CORRECTNESS plus each lens that raised a confirmed finding in the last round.

@@ -33,7 +33,7 @@ After editing files here, restart Claude Code (Option A) or run `/plugin marketp
 | Command | What it does |
 |---|---|
 | `/tempo:feature <request>` | Feature flow: Triage → Explore → Spec → Work Orders → parallel Build → Integrate → Review → QA → PR. The lane (S, M, L) decides which stages run; QA runs in every lane |
-| `/tempo:feature --quick <request>` | Lane S: one Work Order from the Task Card → Build → correctness review → QA (at inferred depth) → draft PR. `--lane S\|M\|L` sets any lane; `/tempo:bug` takes the same flags |
+| `/tempo:feature --quick <request>` | Lane S: one Work Order from the Task Card → Build → correctness review (plus security for auth, input, secrets, money, a dependency, or a Critical task) → QA (at inferred depth) → draft PR. `--lane S\|M\|L` sets any lane; `/tempo:bug` takes the same flags |
 | `/tempo:bug <report>` | Bug flow: [Investigate] → Reproduce (failing test) → Root cause → Fix → Integrate → Review + sibling sweep → QA → PR |
 | `/tempo:plan <request>` | Plan only: Triage → Explore → Spec → Work Orders (or the cross-repo plan), then stop at GATE-PLAN. Also `/tempo:feature --plan-only ...` |
 | `/tempo:feature --auto <request>` | Autopilot: TEMPO takes its own recommendation at every gate and escalation and stops only where Jorge is truly needed (see below). Works on `/tempo:bug`, `/tempo:plan` and `/tempo:resume` too; `--no-auto` turns it off |
@@ -81,8 +81,8 @@ A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py
 
 | Lane | Production files | Stages | Rough time |
 |---|---|---|---|
-| S | 1–3 | Work Order from the Task Card → Build → correctness review → QA → PR | ~15 min |
-| M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review only; QA still checks every criterion at its inferred depth | ~25 min |
+| S | 1–3 | Work Order from the Task Card → Build → correctness review (+ security when review-rules 2.2 applies) → QA → PR | ~15 min |
+| M | 4–8, one area | 2 scouts → spec (+ Work Orders in one architect call) → Build → correctness + spec review (+ security when review-rules 2.2 applies) → QA → PR. A pattern task, one that copies a sibling feature, skips the order check, gets the correctness review (+ security when 2.2 applies); QA still checks every criterion at its inferred depth | ~25 min |
 | L | more than 8, new design, schema or dependency | 3 scouts → spec → pre-check → spec gate → parallel Build → 3-lens review → QA → PR | 60+ min |
 
 Triage sizes from the request; Explore re-sizes from the files it actually found. In S and M the architect runs on Sonnet, and so do the correctness and spec reviewers on diffs of 150 lines or fewer. The order check reviewer (M and L) runs on Sonnet, and so does the verifier on 3 candidates or fewer with none HIGH, in any lane; otherwise L keeps Opus. QA runs on Opus in every lane. The spec pre-check runs in L, and in M only when the spec has a state model. The verifier is skipped when reviewers found nothing (or only LOW items). A small MEDIUM/LOW fix goes straight back to the builder (mode FIX) without re-amending the spec.
@@ -475,7 +475,7 @@ CI-WAIT on a real repo spent most of its CI minutes on reds a laptop run would h
 
 For a repo whose PR checks run the suites and an AI review, so a weak laptop runs only what proves the change. Every key is opt-in; a config without them runs as 0.26.0 did.
 
-- **Light local tier, `gates.full_bars: ci`.** `bars` prints `BARS: LOCAL` and `DEFERRED: ci`. Every integrate runs the touched tests and their mirrors, the ALWAYS files, one typecheck of the touched packages and lint (from 0.28.0 the final integrate adds each touched package's whole unit folder): no build, no platform target, no baseline compare. The architect writes tests only CI can run as `CI` lines that nobody runs locally; from 0.29.0 QA still proves those criteria live, or marks them BLOCKED.
+- **Light local tier, `gates.full_bars: ci`.** `bars` prints `BARS: LOCAL` and `DEFERRED: ci`. Every integrate runs the touched tests and their mirrors, the ALWAYS files, one typecheck of the touched packages and lint (from 0.28.0 the final integrate adds each touched package's whole unit folder): no build, no platform target, no baseline compare. The architect writes tests only CI can run as `CI` lines that builders and the integrator never run locally; from 0.29.0 QA still proves those criteria live, or marks them BLOCKED. QA runs a `CI` line's test when it proves a `Live: NONE` criterion, and checks the criterion live when this machine cannot.
 - **`commands.test_local`.** The test-one command for that tier, with the same placeholders, pointed at a runner that skips what only CI runs. Under `ci`, `cmd test_one` prints it.
 - **`targets[].run: ci`.** A target only CI runs; it never prints here, `/tempo:verify` included. Under `full_bars: ci` every other target prints `# DEFERRED to CI`, and `/tempo:verify` still runs those.
 - **The machine file, `.tempo/config.local.yaml`.** Merged last, kept out of git, and read from the main checkout by a linked worktree that has none. A slow laptop sets `limits.max_parallel_builders: 1` and a `-j 2` in its own `commands.test_one`, or in `commands.test_local` under `full_bars: ci`.
@@ -497,7 +497,7 @@ For a repo whose PR checks run the suites and an AI review, so a weak laptop run
 - Every fix starts with an interaction check in the spec: each criterion that reads the same state is re-checked and gets a regression test.
 - The verifier tags findings INTRODUCED BY the last fix. Two such rounds in a row in one area raise FIX-CHAIN, which recommends re-specifying that area, not another patch.
 - A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness plus the lenses that raised findings, on the fix diff only.
-- Past `limits.review_rounds` Jorge may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, at every gate. Only `/tempo:resume <task-id> review-limit <N>` reopens review.
+- Past `limits.review_rounds` Jorge may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, at every gate. Only `/tempo:resume <task-id> review-limit <N>` reopens review. A HIGH known risk opens the PR as draft, skips CI-WAIT and waits on Jorge, on autopilot too. The hard stop ends only the fix loop: only a PASS integration reaches QA and the PR, and an integrate that fails at or past the round limit stops for Jorge, on autopilot too, with no ship option. `bump review --hold` (an integrate FAIL, findings after the PR) and a LOOP-LIMIT keep the round's count in the state, so the round itself never counts twice.
 
 ## Things to tune after the first test runs
 

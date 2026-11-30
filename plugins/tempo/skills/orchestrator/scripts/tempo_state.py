@@ -17,7 +17,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--review-extensions N] [--autopilot] [--ci-limit N]
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
-            [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off]
+            [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
                                                  (DONE clears the agents still listed in flight, and the next
                                                   action unless --next comes with it. --pr logs SHIP when the last
                                                   log entry is not SHIP. Stage DONE and status DONE, FAILED or
@@ -41,8 +41,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    (EXPLORE also closes the scouts, REVIEW the round's reviewers);
                                                    the same stage and artifact again right after extends that entry;
                                                    warns when STAGE is not the current stage)
-  bump      <dir> review|qa|reissue|ci            (exit 1: past the limit, raise LOOP-LIMIT;
+  bump      <dir> review|qa|reissue|ci [--hold]   (exit 1: past the limit, raise LOOP-LIMIT;
                                                    exit 2: past limit + extensions, HARD STOP.
+                                                   review: --hold (a round counted before its fix: an integrate
+                                                   FAIL, findings after the PR) and exit 1 hold the count for the
+                                                   round; the next plain bump takes it, prints HELD, exits 0 and
+                                                   counts nothing. `set --review-hold off` drops it (Jorge shipped)
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
@@ -170,7 +174,8 @@ def render(s):
             [f"{g['at']} | {g['stage']} | GATE {g['gate']} | Jorge: {g['answer']}" for g in s.get("gates", [])] +
             ([f"{s['stage']} running since {s['stage_since']}"] if s.get("stage_since") and s["status"] == "RUNNING" else []))
     c = s["counters"]
-    section(4, "Loop counters", [f"Review rounds: {c['review']} of {c['review_limit']}. Extensions: {c.get('review_extensions', 1)}",
+    section(4, "Loop counters", [f"Review rounds: {c['review']} of {c['review_limit']}. Extensions: {c.get('review_extensions', 1)}"
+                                 f"{'. Round counted, not yet reviewed' if c.get('review_held') else ''}",
                                  f"QA rounds: {c['qa']} of {c['qa_limit']}",
                                  f"Document re-issues: {c['reissue']}"] +
             ([f"CI rounds: {c.get('ci', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []))
@@ -380,6 +385,7 @@ def main(argv=None):
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on after TRIAGE")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
@@ -391,6 +397,7 @@ def main(argv=None):
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
     b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
+    b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
@@ -472,6 +479,8 @@ def main(argv=None):
         if a.autopilot: st["autopilot"] = a.autopilot == "on"
         if a.critical: st["critical"] = a.critical == "on"
         if a.pattern: st["pattern"] = a.pattern == "on"
+        if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
+            st["counters"].pop("review_held", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
             if a.next is None:
@@ -519,8 +528,15 @@ def main(argv=None):
             if a.stage == "QA" and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]:  # 3.11: QA stops at the limit
                 note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
     elif a.cmd == "bump":
-        st["counters"][a.counter] = st["counters"].get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
-        code, line = past_limit(st["counters"], a.counter)
+        c = st["counters"]
+        if a.hold and a.counter != "review":
+            sys.exit("tempo_state: --hold is for the review counter only")
+        if a.counter == "review" and not a.hold and c.pop("review_held", False):  # the round's count was taken already
+            save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it"); return 0
+        c[a.counter] = c.get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
+        code, line = past_limit(c, a.counter)
+        if a.counter == "review" and (a.hold or code == 1):  # LOOP-LIMIT (a) or (c), or a fix, runs this round next
+            c["review_held"] = True
         if code:
             if a.counter == "ci":  # no round ran: `ci-limit <old + 1>` then gives exactly one more
                 st["counters"]["ci"] -= 1

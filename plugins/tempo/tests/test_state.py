@@ -152,7 +152,25 @@ class Counters(Base):
                          "HARD STOP: qa rounds 3 of 2 plus 0 extensions; ship open findings as known risks\n")
         self.state("bump", "review"), self.state("bump", "review"), self.state("bump", "review")
         self.assertEqual(self.state("bump", "review", code=1), "LIMIT: review rounds 4 of 3; raise LOOP-LIMIT\n")
+        self.state("bump", "review")  # the extension round takes the held count
         self.assertIn("HARD STOP: review rounds 5 of 3 plus 1 extensions", self.state("bump", "review", code=2))
+
+    def test_a_held_review_count_is_taken_once_by_the_next_round(self):
+        self.init()
+        self.state("bump", "review", "--hold")  # an integrate FAIL counts round 1 before its fix
+        self.state("bump", "review", "--hold")  # a second FAIL counts round 2
+        self.assertIn("Round counted, not yet reviewed", (self.d / "state.md").read_text())
+        self.assertEqual(self.state("bump", "review"), "HELD: review round 2 was counted already; review it\n")
+        self.assertEqual(self.json()["counters"]["review"], 2)
+        self.state("bump", "review")  # nothing held: round 3 counts
+        self.assertIn("LIMIT: review rounds 4 of 3", self.state("bump", "review", code=1))
+        self.assertIn("HELD: review round 4", self.state("bump", "review"))  # Jorge chose the extension: no second bump
+        self.assertIn("HARD STOP: review rounds 5 of 3", self.state("bump", "review", code=2))
+        self.state("set", "--review-limit", "5")
+        self.assertIn("LIMIT: review rounds 6 of 5", self.state("bump", "review", code=1))
+        self.state("set", "--review-hold", "off")  # Jorge shipped at LOOP-LIMIT: the held round never runs
+        self.assertIn("HARD STOP: review rounds 7 of 5", self.state("bump", "review", code=2))
+        self.state("bump", "qa", "--hold", code=1)
 
 
 class Critical(Base):

@@ -105,7 +105,7 @@ class StateEvents(Base):
         state("log", "TRIAGE", "report-01.md", "PASS")
         state("bump", "review")
         state("bump", "review", code=1)
-        state("bump", "review", code=2)
+        state("bump", "review")  # HELD: the extension round takes the count exit 1 held
         state("wait", "esc-1.md")
         self.assertIn("CLEARED: 1 agent(s)", state("set", "--status", "ABORTED").stdout)
 
@@ -129,7 +129,7 @@ class StateEvents(Base):
         self.assertEqual((ev[8]["closed"], ev[8]["state"]), (["a2"], "TRIAGE/ABORTED"))
 
         st = json.loads((d / "state.json").read_text())
-        self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 3))
+        self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 2))  # the HELD bump counts nothing
         self.assertIn("# Task State: T-001", (d / "state.md").read_text())
         self.assertEqual([p.name for p in d.iterdir() if p.name.endswith(".tmp")], [])
 

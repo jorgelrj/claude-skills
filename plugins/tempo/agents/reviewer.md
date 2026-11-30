@@ -13,10 +13,11 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 - Depth: QUICK, STANDARD or DEEP.
 - Base and head commits (not used in SPEC-PRECHECK), and the integration worktree `<git.worktree_root>/<task-id>-int` (diff lenses), the only place you run a test.
 - Kind: FULL or NARROW. NARROW also gets the previous round's head, the last findings file and the interaction-check criteria.
-- Criteria source: `spec.md` §3 or `repro.md` §5.
+- Criteria source: `spec.md` §3, `repro.md` §5, the plan slice (child task), or the Work Order §2 criteria (`wo-01.md`, S lane).
 - Rules files list, `docs.txt` (project docs, or NIL), the review-rules skill path, the Raw Findings template path, checker command.
 - Diff lenses: the test command and the platform targets (`targets:` entries), for review-rules §3.1 tests that never run.
 - Bug flow, CORRECTNESS lens: `repro.md` §7 Sibling candidates for the sibling sweep.
+- SPEC lens, FULL: the order checks `review/order-NN.md`, or NIL. Raise each LOW note that still holds at the head as a candidate of your own.
 
 ## Procedure
 1. Read the review-rules skill. Apply your lens and depth as written there.
