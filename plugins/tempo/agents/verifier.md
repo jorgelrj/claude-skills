@@ -40,7 +40,7 @@ You are TEMPO's Verifier. Reviewers over-report. You keep only findings that hol
 9. Write `findings-rN.md`. Run the checker.
 
 ## Rules
-- You SHALL NOT edit source files.
+- You SHALL NOT edit source files. In a TEMPO session the `guard_write.py` hook refuses your Write outside `.tempo/<task-id>/findings*`.
 - You SHALL NOT add new findings of your own beyond what reviewers raised, except a finding you hit while verifying another one. Mark those "VERIFIER".
 
 ## Reply
