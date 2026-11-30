@@ -816,6 +816,49 @@ LINK_FN = "".join(l.strip() + (" " if l.rstrip().endswith(("{", "then", "else"))
                   for l in LINK_FN.splitlines()).rstrip("; ")
 
 
+def _sh(path):
+    """A path quoted for the bash lines setup and teardown print. Forward slashes: on native Windows the paths are
+    WindowsPaths, and Git Bash reads C:/x as a path in every tool, while C:\\x is up to each tool."""
+    return shlex.quote(path.as_posix())
+
+
+def setup_steps(cfg, repo, wt):
+    """The shell lines that make worktree wt of repo usable: exclude, copy, link, then the setup commands."""
+    w = cfg.get("worktree") or {}
+    steps = []
+    if keep_out(cfg):
+        # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
+        # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
+        pats = " ".join(shlex.quote(exclude_line(p)) for p in keep_out(cfg))
+        steps.append(f"x=\"$(git -C {_sh(wt)} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
+                     f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
+                     f"printf '%s\\n' \"$p\" >> \"$x\"; done")
+    for f in w.get("copy", []):
+        # A rerun refreshes the copy: a folder's contents go into the folder (`cp -R src dst` onto an existing
+        # folder nests src inside it), a file is overwritten, and a link left there (say from worktree.link) goes
+        # first, so the copy never writes through it into the main checkout.
+        s, d = _sh(repo / f), _sh(wt / f)
+        steps.append(f"if [ -L {d} ]; then rm -f {d}; fi; "
+                     f"if [ -d {s} ]; then mkdir -p {d} && cp -R {s}/. {d}; "
+                     f"elif [ -e {s} ]; then mkdir -p {_sh((wt / f).parent)} && cp {s} {d}; "
+                     f"else echo 'WARN: missing {f}' >&2; fi")
+    for f in w.get("link", []):
+        steps.append(f"{LINK_FN}; mkdir -p {_sh((wt / f).parent)} && tempo_link {_sh(repo / f)} {_sh(wt / f)} || exit 1")
+    env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
+    name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
+    for cmd in w.get("setup", []):
+        steps.append(f"(cd {_sh(wt)} && {env_prefix(env)}{fill(cmd, {'worktree': name})})")
+    return steps
+
+
+def teardown_steps(cfg, wt):
+    """The shell lines worktree.teardown runs in worktree wt."""
+    w = cfg.get("worktree") or {}
+    env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
+    name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
+    return [f"(cd {_sh(wt)} && {env_prefix(env)}{fill(c, {'worktree': name})})" for c in w.get("teardown", [])]
+
+
 def link_gaps(repo, cfg):
     """Warn about worktree.link paths that .gitignore does not ignore as a symlink (`node_modules/` matches a folder only)."""
     links = [p.strip().strip("/") for p in ((cfg.get("worktree") or {}).get("link") or []) if p.strip().strip("/")]
@@ -1476,33 +1519,10 @@ def main(argv=None):
             return 3 if found else 0
 
         if a.cmd == "teardown":
-            wt = Path(a.worktree)
-            w = cfg.get("worktree") or {}
-            env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
-            name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
-            print("\n".join(f"(cd {shlex.quote(str(wt))} && {env_prefix(env)}{fill(c, {'worktree': name})})"
-                            for c in w.get("teardown", [])) or "# no worktree teardown configured"); return 0
+            print("\n".join(teardown_steps(cfg, Path(a.worktree))) or "# no worktree teardown configured"); return 0
 
         if a.cmd == "setup":
-            wt, repo = Path(a.worktree), Path(info["repo"] or ".")
-            w = cfg.get("worktree") or {}
-            steps = []
-            if keep_out(cfg):
-                # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
-                # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
-                pats = " ".join(shlex.quote(exclude_line(p)) for p in keep_out(cfg))
-                steps.append(f"x=\"$(git -C {shlex.quote(str(wt))} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
-                             f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
-                             f"printf '%s\\n' \"$p\" >> \"$x\"; done")
-            for f in w.get("copy", []):
-                steps.append(f"if [ -e {shlex.quote(str(repo / f))} ]; then mkdir -p {shlex.quote(str((wt / f).parent))} && cp -R {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))}; else echo 'WARN: missing {f}' >&2; fi")
-            for f in w.get("link", []):
-                steps.append(f"{LINK_FN}; mkdir -p {shlex.quote(str((wt / f).parent))} && "
-                             f"tempo_link {shlex.quote(str(repo / f))} {shlex.quote(str(wt / f))} || exit 1")
-            env = {**(cfg.get("env") or {}), **(w.get("env") or {})}
-            name = re.sub(r"[^a-z0-9]+", "_", wt.name.lower()).strip("_")
-            for cmd in w.get("setup", []):
-                steps.append(f"(cd {shlex.quote(str(wt))} && {env_prefix(env)}{fill(cmd, {'worktree': name})})")
+            steps = setup_steps(cfg, Path(info["repo"] or "."), Path(a.worktree))
             print("\n".join(steps) if steps else "# no worktree setup configured"); return 0
 
         if a.cmd == "docs":

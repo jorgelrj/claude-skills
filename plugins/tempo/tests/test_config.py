@@ -550,6 +550,49 @@ class Config(unittest.TestCase):
         self.assertIn("ERROR: worktree.link:", self.run_setup(steps, env, code=1))
         self.assertFalse(os.path.lexists(wt / "app" / ".fvm"))
 
+    def test_setup_copy_refreshes_on_a_rerun_and_never_nests(self):
+        self.write(OLD.replace("link: [app/.fvm]", "copy: [app/.fvm, .env.local]"))
+        (self.repo / "app" / ".fvm" / "flutter_sdk").write_text("v1")
+        (self.repo / ".env.local").write_text("a=1")
+        wt = self.tmp / "wt"
+        wt.mkdir()
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        steps = self.cfg("setup", "--worktree", wt)
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)
+        (self.repo / "app" / ".fvm" / "flutter_sdk").write_text("v2")
+        (self.repo / ".env.local").write_text("a=2")
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)  # the rerun
+        self.assertEqual(sorted(p.name for p in (wt / "app" / ".fvm").iterdir()), ["flutter_sdk"])  # no .fvm/.fvm
+        self.assertEqual((wt / "app" / ".fvm" / "flutter_sdk").read_text(), "v2")
+        self.assertEqual((wt / ".env.local").read_text(), "a=2")
+        shutil.rmtree(wt / "app" / ".fvm")
+        (wt / "app" / ".fvm").symlink_to(self.repo / "app" / ".fvm")  # was a link before the config made it a copy
+        subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)
+        self.assertFalse((wt / "app" / ".fvm").is_symlink())
+        self.assertEqual(sorted(p.name for p in (self.repo / "app" / ".fvm").iterdir()), ["flutter_sdk"])
+
+    def test_setup_and_teardown_print_forward_slash_paths_for_windows_paths(self):
+        # On native Windows the repo and worktree are WindowsPaths; Git Bash wants C:/... in the script, not C:\...
+        helper = self.tmp / "win_paths.py"
+        helper.write_text(
+            "# /// script\n# dependencies = [\"pyyaml>=6\", \"jsonschema>=4.18\"]\n# ///\n"
+            "import importlib.util, json, sys\nfrom pathlib import PureWindowsPath as W\n"
+            "spec = importlib.util.spec_from_file_location('tc', sys.argv[1])\n"
+            "tc = importlib.util.module_from_spec(spec); spec.loader.exec_module(tc)\n"
+            "cfg = {'worktree': {'link': ['app/.fvm'], 'copy': ['.env.local'], 'setup': ['make'], 'teardown': ['make clean']}}\n"
+            "print('\\n'.join(tc.setup_steps(cfg, W(r'C:\\POD1UM\\ws'), W(r'C:\\POD1UM\\ws\\.tempo\\worktrees\\T-1-wo-01'))))\n"
+            "print('\\n'.join(tc.teardown_steps(cfg, W(r'C:\\POD1UM\\ws\\.tempo\\worktrees\\T-1-wo-01'))))\n")
+        r = subprocess.run([*RUN, str(helper), str(CONFIG / "scripts" / "tempo_config.py")], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("C:\\", r.stdout)
+        self.assertNotIn("\\POD1UM", r.stdout)
+        wt = "C:/POD1UM/ws/.tempo/worktrees/T-1-wo-01"
+        for want in (f"git -C {wt} rev-parse", f"C:/POD1UM/ws/.env.local", f"{wt}/.env.local",
+                     f"tempo_link C:/POD1UM/ws/app/.fvm {wt}/app/.fvm", f"mkdir -p {wt}/app &&", f"(cd {wt} && make)",
+                     f"(cd {wt} && make clean)"):
+            self.assertIn(want, r.stdout)
+
     def test_init_covers_every_schema_key_in_its_table(self):
         keys = [r["key"] for r in json.loads(self.cfg("keys", "--format", "json"))]
         rows = {}
