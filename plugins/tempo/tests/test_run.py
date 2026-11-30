@@ -604,7 +604,7 @@ class Guard(Base):
                 "cat <<< hello\nrm -f $F/x", "echo $((1<<b))\nrm -f $F/x", 'git commit -m "see <<EOF"\nrm -f $F/x',
                 'bash -c "F=/x; rm -f \\$F/*.pdf"', 'eval "rm -f $F/x"', "eval 'rm -f $F/x'", "time -p rm -f $F/x",
                 # third review: quotes the outer shell expands through, an ANSI-C string with an escaped quote
-                'bash -c "rm -f \\'$F\\'/x"', "echo $'it\\'s'\nrm -f $F/x")
+                "bash -c \"rm -f '$F'/x\"", "echo $'it\\'s'\nrm -f $F/x")
         for cmd in deny:
             out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny", cmd)
