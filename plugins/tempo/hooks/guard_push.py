@@ -132,7 +132,8 @@ def tokens(text):
 
 def uncomment(line, q=None):
     """line without its shell comment (a # that starts a word outside quotes, to the line's end), and the
-    quote (' or ") still open at its end. q: the quote open at its start."""
+    quote (' or ") still open at its end, or "\\" when it ends in an unquoted backslash (a line
+    continuation). q: the quote open at its start."""
     i = 0
     while i < len(line):
         c = line[i]
@@ -144,6 +145,8 @@ def uncomment(line, q=None):
             elif c == '"':
                 q = None
         elif c == "\\":
+            if i == len(line) - 1:
+                return line[:-1], "\\"
             i += 1
         elif c in "'\"":
             q = c
@@ -168,16 +171,16 @@ def segments(command):
                 heredocs.pop(0)
             k += 1
             continue
-        text, q = [], None
+        text, q = "", None
         for e in range(k, len(lines)):
-            line, q = uncomment(lines[e], q)
-            text.append(line)
+            line, q = uncomment(lines[e], None if q == "\\" else q)
+            text += line if q == "\\" else line + "\n"  # bash drops a backslash-newline
             if q is None:
                 break
         try:
-            if q is not None:
+            if q not in (None, "\\"):  # a continuation on the last line ends there
                 raise ValueError("a quote that never closes")
-            toks = tokens("\n".join(text))
+            toks = tokens(text.removesuffix("\n"))
         except ValueError:
             k += 1  # skip the line, as bash fails on it
             continue

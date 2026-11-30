@@ -301,6 +301,10 @@ class TempoSession(unittest.TestCase):
             (f'gh pr create --body "{body}" && git push origin main', True),
             ("echo hi # it's fine\ngit push origin main", True),
             ("echo hi # it's fine\ngit push origin main\necho 'done'", True),  # a comment's apostrophe opens no quote
+            ("git push \\\norigin main", True),  # a backslash-newline continues the line
+            ("git push \\\n  --force-with-lease=feat/x:abc \\\n  origin feat/x", False),
+            ("echo 'a \\\ngit push origin main'", False),  # inside single quotes it is text
+            ("echo x # note \\\ngit push origin main", True),  # a comment's backslash continues nothing
             ("# don't\ngit push origin main\necho it's", True),
             ("echo 'a # b'\ngit push origin main", True),
             ("echo \"it's # x\ngit push origin main\"", False),  # inside quotes # is text
