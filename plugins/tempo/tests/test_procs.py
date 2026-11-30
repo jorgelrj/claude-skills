@@ -184,9 +184,17 @@ class StopOrder(unittest.TestCase):
         self.assertEqual([r["label"] for r in job["stops"]], ["seed", "compose", "docker"])
 
 
+NOW = time.time()
+
+
+def ticks(age):
+    """Creation ticks (0.1 us since year 1, UTC) of a process `age` seconds old, as _parse_win's "start"."""
+    return str(tempo_procs.win_ticks(NOW - age))
+
+
 def wproc(pid, ppid, command, age, start=None, exe=""):
     """A row as _parse_win gives it: no marks, pgid is the pid, start is the creation ticks."""
-    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or f"t{pid}",
+    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or ticks(age),
             "command": command, "exe": exe, "env": "", "cwd": None}
 
 
@@ -203,23 +211,41 @@ class WindowsTeardown(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         self.d = tmp / "ws" / ".tempo" / "PD-1090"
         self.d.mkdir(parents=True)
-        now = time.time()
+        now = NOW
         tempo_procs.save_ledger(self.d, [
-            {"label": "server", "pid": 500, "start": "t500", "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
-            {"label": "web", "pid": 600, "start": "t600", "started_at": now - 300},
-            {"label": "gone", "pid": 650, "start": "t650", "started_at": now - 300},
-            {"label": "reused", "pid": 660, "start": "OLD", "started_at": now - 600},
-            {"label": "old", "pid": 670, "start": "t670", "started_at": now - 900, "stopped": now - 800}])
+            {"label": "server", "pid": 500, "start": ticks(600), "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
+            {"label": "web", "pid": 600, "start": ticks(290), "started_at": now - 290},
+            {"label": "gone", "pid": 650, "start": ticks(300), "started_at": now - 300},
+            {"label": "reused", "pid": 660, "start": ticks(600), "started_at": now - 600},
+            {"label": "old", "pid": 670, "start": ticks(900), "started_at": now - 900, "stopped": now - 800}])
         (self.d / "events.jsonl").write_text(json.dumps({"ev": "run", "dir": RUN}) + "\n" + json.dumps({"ev": "stage"}) + "\n")
+        explorer, claude = "C:\\WINDOWS\\Explorer.EXE", "\"C:\\Users\\j\\.local\\bin\\claude.exe\" --resume"
+        wtw = WT.replace("/", "\\") + "\\PD-1090-int"
         self.table = {p["pid"]: p for p in (
             wproc(4, 0, "System", 9000),
-            # the server wrapper 500 exited; its children still name it as parent
-            wproc(501, 500, "node C:\\Users\\j\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs start", 590),
+            # the server wrapper 500 exited; what it spawned still names it as parent
+            wproc(501, 500, "node C:\\Users\\j\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs start", 598),
             wproc(502, 501, "node dist/main.js", 589),
             wproc(503, 500, "svchost.exe -k netsvcs", 5000),  # older than the entry: an earlier holder of PID 500's child
+            # review: 500 was reused by an updater that has exited too; its app names 500 as parent, started long after
+            wproc(504, 500, "\"C:\\Users\\j\\AppData\\Local\\slack\\app-4.41\\slack.exe\"", 300), wproc(505, 504, "slack.exe --type=renderer", 299),
             wproc(600, 1, "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"node serve.js\"", 290), wproc(601, 600, "node serve.js", 289),
             wproc(660, 1, "notepad.exe", 100),  # a later process holds the entry's PID
-            wproc(661, 660, "notepad child", 50), wproc(662, 660, "node left by the old 660", 200),
+            wproc(661, 660, "notepad child", 50), wproc(662, 660, "node left by the old 660", 597),
+            wproc(663, 660, "slack.exe", 300),  # older than the holder, but not spawned by the entry's own process
+            # review: a bash that runs in the worktree and opens an editor and Claude Code: neither is the task's
+            wproc(740, 999, "bash -c 'cd /c/POD1UM/ws/.tempo/worktrees/PD-1090-int && code . && claude'", 70),
+            wproc(741, 740, "\"C:\\Users\\j\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\" .", 69),
+            wproc(742, 741, "Code.exe --type=renderer", 68),
+            wproc(743, 740, claude, 69), wproc(744, 743, "bash -c 'git status'", 10),
+            # review: what Jorge opens from the desktop on a worktree is his, whatever the app
+            wproc(760, 1, explorer, 8000),
+            wproc(750, 760, f"\"C:\\Program Files\\Android\\Android Studio\\bin\\studio64.exe\" {wtw}", 600),
+            wproc(751, 760, f"pwsh.exe -NoExit -WorkingDirectory {wtw}", 600),
+            wproc(753, 760, "WindowsTerminal.exe", 600), wproc(752, 753, f"cmd.exe /k cd /d {wtw}", 500),
+            wproc(754, 760, f"\"C:\\Program Files\\Sublime Text\\sublime_text.exe\" {wtw}", 500),
+            # but what Claude Code runs there, launched from the desktop too, is the task's
+            wproc(770, 753, claude, 400), wproc(771, 770, f"bash -c 'cd {WT}/PD-1090-int && pnpm test'", 50),
             wproc(700, 999, f"node {WT.replace('/', chr(92))}\\PD-1090-int\\node_modules\\vitest\\vitest.mjs run", 120),
             wproc(701, 700, "node worker.js", 110),
             wproc(710, 1, f"bash -c 'cd /c/POD1UM/ws/.tempo/worktrees/PD-1090-wo-01 && make'", 60),
@@ -247,7 +273,8 @@ class WindowsTeardown(unittest.TestCase):
     def test_finds_orphans_of_an_exited_wrapper_and_what_runs_in_the_worktrees(self):
         found = {pid: p["label"] for pid, p in self._targets().items()}
         self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused",
-                                 700: "worktree", 701: "worktree", 710: "worktree", 720: "worktree", 900: "run", 901: "run"})
+                                 700: "worktree", 701: "worktree", 710: "worktree", 720: "worktree", 740: "worktree",
+                                 771: "worktree", 900: "run", 901: "run"})
         # a services stop leaves runs and worktree processes alone, but still finds the wrapper's orphans
         found = {pid: p["label"] for pid, p in self._targets(services_only=True).items()}
         self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused"})
@@ -267,7 +294,7 @@ class WindowsTeardown(unittest.TestCase):
             killed.append(sorted(pids))
             return [p for p in pids if p in survivors]
         lines, bad = self.run_with(*self.patches(self.table, after, kill=kill))
-        self.assertEqual(killed, [[501, 502, 600, 601, 662, 700, 701, 710, 720, 900, 901], [705]])
+        self.assertEqual(killed, [[501, 502, 600, 601, 662, 700, 701, 710, 720, 740, 771, 900, 901], [705]])
         self.assertEqual(bad, 1)
         text = "\n".join(lines)
         for label, pid in (("server", 501), ("server", 502), ("web", 600), ("worktree", 700), ("run", 901), ("worktree", 705)):

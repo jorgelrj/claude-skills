@@ -21,10 +21,13 @@ outside the process tree, such as a docker compose stack). The environment is re
 from /proc on Linux and `ps -E` on macOS; where it cannot be read, the ledger's
 process groups still find what `start` launched. Native Windows exposes no other
 process's environment and has no process groups: there a PowerShell process table
-gives each ledger PID and its descendants, the children of a ledger PID that already
-exited (a `bash -c` wrapper whose pnpm and node live on: Windows keeps the dead
-parent's PID in ParentProcessId), and, for a full teardown, every process whose command
-line or executable names one of the task's worktrees or a `--worker` of one of its runs.
+gives each ledger PID and its descendants, the children a ledger process spawned before
+it exited (a `bash -c` wrapper whose pnpm and node live on: Windows keeps the dead
+parent's PID in ParentProcessId; only children created within ORPHAN_WINDOW_S of it
+count, since the PID can be reused), and, for a full teardown, every process whose command
+line or executable names one of the task's worktrees or a `--worker` of one of its runs,
+unless Explorer launched it (an IDE or terminal Jorge opened there). Editors, IDEs,
+terminals and Claude Code are never stopped, nor anything below them.
 taskkill /T stops each tree. A Job Object per task would not do it alone: its name dies
 with the wrapper that holds the last handle, the moment the orphans need finding.
 
@@ -129,6 +132,11 @@ WIN_PS = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win3
           "$e = if ($_.ExecutablePath) { $_.ExecutablePath -replace '\\s', ' ' } else { '' }; "
           "$t = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; "
           "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.WorkingSetSize)`t$t`t$e`t$c\" }")
+
+
+def win_ticks(epoch):
+    """Seconds since 1970 as _parse_win's "start": 0.1 us ticks since year 1, UTC."""
+    return int((epoch + 62135596800) * 10**7)
 
 
 def _parse_win(text, now):
@@ -475,9 +483,11 @@ def task_targets(d, table, services_only=False, label=None):
 
 # A task's worktrees: <git.worktree_root>/<task-id>-<one of these> (orchestrator 1.3.0.3, 3.3, 3.8, 3.9, 6.7).
 WT_NAME = r"-(wo-\d+|int|repro|base|base-read|joint)"
-# Never a task's, whatever its command line names: an editor or file manager open on a worktree.
-WIN_KEEP_RE = re.compile(r"(?i)(^|[\\/\"])(code|code - insiders|cursor|explorer|devenv|notepad\+\+|idea64|rider64|"
-                         r"webstorm64|windowsterminal)\.exe\b")
+# Never a task's, whatever its command line names: an editor, IDE, terminal or file manager open on a worktree.
+# A second guard: what Explorer launched is left alone first (_from_desktop), since no list names every app.
+WIN_KEEP_RE = re.compile(r"(?i)(^|[\\/\"\s])(code|code - insiders|cursor|windsurf|zed|explorer|devenv|notepad|notepad\+\+|"
+                         r"sublime_text|studio64|idea64|idea|pycharm64|webstorm64|rider64|goland64|clion64|phpstorm64|"
+                         r"rubymine64|datagrip64|fleet|windowsterminal|wt|mintty|git-bash|conemu64|alacritty|wezterm-gui)\.exe\b")
 
 
 def _worktrees(repo):
@@ -528,15 +538,59 @@ def _paths_rx(paths):
     return re.compile("(?:" + "|".join(map(re.escape, alts)) + r")(?![\w.-])") if alts else None
 
 
+# A process spawns what it runs (pnpm under `bash -c`) within this many seconds of its own start. Only children
+# created that soon after a ledger process count as its orphans once it has exited: Windows can reuse the dead PID
+# for an updater whose app (Slack, 30 minutes later) then names that PID as its parent.
+ORPHAN_WINDOW_S = 10
+
+
+def _ticks(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _spawned_by(child_start, start):
+    """True when `child_start` (creation ticks) falls in ORPHAN_WINDOW_S after `start`."""
+    c, s = _ticks(child_start), _ticks(start)
+    return c is not None and bool(s) and 0 <= c - s <= ORPHAN_WINDOW_S * 10**7
+
+
+def _users_app(p, table):
+    """An editor, IDE, terminal or file manager (WIN_KEEP_RE), or Claude Code: never stopped, never walked through."""
+    return bool(WIN_KEEP_RE.search(p["command"]) or WIN_KEEP_RE.search(p.get("exe") or "") or is_claude(p["pid"], table))
+
+
+def _from_desktop(pid, table):
+    """True when Explorer (the desktop, a shortcut, the Start menu) launched `pid` through a live chain of parents
+    that holds no Claude Code: something Jorge opened on a worktree, not something the task ran there."""
+    p = table.get(pid)
+    while p:
+        parent = table.get(p["ppid"])
+        if not parent or parent["pid"] == p["pid"] or parent["age_s"] < p["age_s"]:
+            return False  # the chain ends, or the "parent" is a later process holding a dead parent's PID
+        if is_claude(parent["pid"], table):
+            return False
+        if re.search(r"(?i)(^|[\\/\"])explorer\.exe\b", parent["command"] + "\t" + (parent.get("exe") or "")):
+            return True
+        p = parent
+    return False
+
+
 def win_targets(table, rows, keep, paths=(), runs=()):
     """Windows: {pid: label} of a task's live processes, found without marks or process groups:
-    - each ledger row's process (same PID and start) and its descendants;
-    - when that process already exited, its children and theirs: Windows keeps the dead parent's PID in
-      ParentProcessId, so the pnpm and node a `bash -c` wrapper left behind still point at the ledger PID;
+    - each ledger row's process (its PID, created at the row's start) and its descendants;
+    - when that process already exited, the children it spawned (created within ORPHAN_WINDOW_S of it) and theirs:
+      Windows keeps the dead parent's PID in ParentProcessId, so the pnpm and node a `bash -c` wrapper left behind
+      still point at the ledger PID;
     - processes whose command line or executable names one of `paths` (label "worktree") or that are the
-      `tempo_run.py --worker` of one of `runs` (label "run"), with their descendants.
-    A child counts only when it is no older than its parent: a later process can reuse a dead PID.
-    Editors, file managers and Claude Code are never targets, nor `keep` (this process and its ancestors)."""
+      `tempo_run.py --worker` of one of `runs` (label "run"), with their descendants, unless Explorer launched them
+      (_from_desktop): an IDE, a terminal or Git Bash opened on a worktree is Jorge's.
+    A row is a dict with "pid", "start" (creation ticks, exact or a moment before the spawn) and "label".
+    A child counts only when it is no older than its parent: a later process can reuse a dead PID. Editors, IDEs,
+    terminals, Explorer and Claude Code are never targets and the walk never passes through them; nor `keep`
+    (this process and its ancestors)."""
     kids = {}
     for p in table.values():
         kids.setdefault(p["ppid"], []).append(p)
@@ -546,25 +600,20 @@ def win_targets(table, rows, keep, paths=(), runs=()):
         stack = [pid]
         while stack:
             q = stack.pop()
-            if q in out or q in keep or q not in table:
+            if q in out or q in keep or q not in table or _users_app(table[q], table):
                 continue
             out[q] = name
             stack += [c["pid"] for c in kids.get(q, ()) if c["pid"] != q and c["age_s"] <= table[q]["age_s"]]
 
-    now = time.time()
     for r in rows:
         pid, holder = r.get("pid"), table.get(r.get("pid"))
-        if holder and r.get("start") and holder["start"] == r["start"]:
+        if not pid or not r.get("start"):
+            continue  # no start to tell the row's process from a later one with its PID
+        if holder and (holder["start"] == r["start"] or _spawned_by(holder["start"], r["start"])):
             tree(pid, r["label"])
             continue
-        if not pid or not r.get("started_at"):
-            continue
-        since = now - r["started_at"] + 5  # seconds: anything of the row's is younger than this
-        if holder and not r.get("start") and holder["age_s"] <= since:
-            tree(pid, r["label"])
-            continue
-        for c in kids.get(pid, ()):  # it exited (or a later process holds its PID: then only children older than that)
-            if c["age_s"] <= since and (holder is None or c["age_s"] > holder["age_s"]):
+        for c in kids.get(pid, ()):  # it exited (or a later process holds its PID): what it spawned itself
+            if c["pid"] != pid and _spawned_by(c["start"], r["start"]):
                 tree(c["pid"], r["label"])
     wt, rn = _paths_rx(paths), _paths_rx(runs)
     for p in table.values():
@@ -572,8 +621,7 @@ def win_targets(table, rows, keep, paths=(), runs=()):
             continue
         text = _norm(p["command"] + "\t" + (p.get("exe") or ""))
         name = "worktree" if wt and wt.search(text) else "run" if rn and "--worker" in text and rn.search(text) else None
-        if name and not (WIN_KEEP_RE.search(p["command"]) or WIN_KEEP_RE.search(p.get("exe") or "")
-                         or is_claude(p["pid"], table)):
+        if name and not _from_desktop(p["pid"], table):
             tree(p["pid"], name)
     return out
 

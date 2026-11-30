@@ -215,11 +215,12 @@ class Killed(Base):
         gone = subprocess.Popen(["true"])
         gone.wait()
         run = self.run_dir(d, "true", gone.pid)
+        (run / "command").write_text("4321 12.5")  # what the worker wrote when it started the command
         out = io.StringIO()
         with mock.patch.object(tempo_run, "reap_leftovers", return_value=(["orphan (1 MB)"], [])) as reap, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual([tempo_run.wait(run, 1), tempo_run.wait(run, 1)], [1, 1])
-        reap.assert_called_once_with(run.name, None, worker=gone.pid, started=0)
+        reap.assert_called_once_with(run.name, None, worker=gone.pid, started=0, command=(4321, 12.5))
         first, second = out.getvalue().splitlines()[:2]
         self.assertEqual(first, "KILLED: signal unknown. Stopped from outside, not a test failure. Run it again once.")
         self.assertTrue(second.startswith("RUN: made  EXIT: 1  WORKER DIED  LOG: "), second)
@@ -403,10 +404,13 @@ class Summary(Base):
         self.assertIn("FAILURES: NIL", self.run_in(self.tmp, "exit 1").stdout)
 
 
+NOW = time.time()
+
+
 def wproc(pid, ppid, command, age, start=None):
-    """A row as tempo_procs._parse_win gives it: no marks, pgid is the pid."""
-    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or f"t{pid}",
-            "command": command, "exe": "", "env": "", "cwd": None}
+    """A row as tempo_procs._parse_win gives it: no marks, pgid is the pid, start is the creation ticks."""
+    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age,
+            "start": start or str(tempo_run.tempo_procs.win_ticks(NOW - age)), "command": command, "exe": "", "env": "", "cwd": None}
 
 
 class WindowsReap(Base):
@@ -421,7 +425,8 @@ class WindowsReap(Base):
             wproc(302, 399, "esbuild --service", 45),  # its parent exited too: only the job knows it
             wproc(303, 399, "java GradleDaemon", 45),  # in the job, but a daemon kept until teardown
             wproc(304, 300, "svchost.exe", 5000),  # names PID 300 as parent but is older than the run: an earlier holder's
-            wproc(305, 1, "node other.js", 30))}
+            wproc(305, 1, "node other.js", 30),
+            wproc(306, 300, "slack.exe", 20), wproc(307, 400, "slack.exe", 20))}  # PIDs 300, 400 reused by an exited updater
 
     def test_the_reap_takes_the_command_s_orphans_and_its_job(self):
         run = self.tmp / "tempo-run-made"
@@ -430,7 +435,7 @@ class WindowsReap(Base):
                 mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=self.table(run)), \
                 mock.patch.object(tempo_run.tempo_os, "job_pids", return_value=[302, 303, 310, 999]) as members, \
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            stopped, kept = tempo_run.reap_leftovers(run.name, mock.Mock(pid=300), started=time.time() - 55, job="J")
+            stopped, kept = tempo_run.reap_leftovers(run.name, mock.Mock(pid=300), started=NOW - 55, job="J")
         members.assert_called_once_with("J")
         self.assertEqual(sorted(killed), [301, 302, 310])
         self.assertEqual(([p["pid"] for p in kept], len(stopped)), ([303], 3))
@@ -443,8 +448,21 @@ class WindowsReap(Base):
         killed = []
         with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            tempo_run.reap_leftovers(run.name, None, worker=400, started=time.time() - 55)
-        self.assertEqual(sorted(killed), [300, 301, 310])
+            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 55)
+        # 306 is a true child here (300 lives); not 307: its parent PID 400 is dead and it started long after the worker
+        self.assertEqual(sorted(killed), [300, 301, 306, 310])
+        # a heavy run waited for its slot: the command started long after the worker, as the worker wrote down
+        killed.clear()
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
+                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
+            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, NOW - 53))
+        self.assertEqual(sorted(killed), [300, 301, 306, 310])
+        # without the note, a command started that long after its worker is not taken for the worker's
+        killed.clear()
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
+                mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
+            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900)
+        self.assertEqual(killed, [])
 
     def test_stop_takes_the_whole_tree_under_the_worker(self):
         d = self.task()
@@ -456,7 +474,8 @@ class WindowsReap(Base):
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []), \
                 contextlib.redirect_stdout(io.StringIO()):
             tempo_run.stop(run)
-        self.assertEqual(sorted(killed), [300, 301, 310, 400])  # 310 is a grandchild: no process group holds it there
+        # 310 is a grandchild: no process group holds it there. 306 and 307 are true children here: 300 and 400 live
+        self.assertEqual(sorted(killed), [300, 301, 306, 307, 310, 400])
 
 
 class Stop(Base):
