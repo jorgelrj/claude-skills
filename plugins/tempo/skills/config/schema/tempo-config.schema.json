@@ -107,7 +107,7 @@
         },
         "delete_merged_local_branches": {
           "type": "boolean",
-          "description": "After SHIP, delete local work-order and repro branches whose work the task branch holds (merged, same patches, or folded before the PR). Branches with unshipped commits, pushed or checked-out branches and the task branch are kept. Never touches remote branches."
+          "description": "After SHIP, delete local work-order and repro branches whose work the task branch holds (merged, same patches, or folded before the PR). At the end of a task, `tempo_branches.py finish` also deletes the task's and its slices' task branches whose content is in the base, and their copies on origin once their PR merged or closed. Branches with unshipped commits and checked-out branches are kept. False: finish removes the worktrees only."
         },
         "commit": {
           "type": "object",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TEMPO branches: delete local work-order and repro branches once the task branch holds their work,
-and the task branch itself once its PR merged.
+and the task branch itself once its PR merged; `finish` ends a task's worktrees and branches, remote ones too.
 
 `git branch -d` only deletes a branch merged into HEAD or its upstream. TEMPO's
 work-order branches are merged into the task branch, not into the base branch the
@@ -17,14 +17,43 @@ A branch is deleted only when one of these holds:
            tree, so the trees of an earlier tip whose commits all have an equal patch in
            the task branch count too
 A branch is always kept when it is the task or base branch, is checked out in a
-worktree, has an upstream, or exists on a remote under the same name. Remote
-branches are never touched.
+worktree, has an upstream, or exists on a remote under the same name. prune,
+sweep and shipped never touch a remote branch.
 
 `shipped` deletes the task branch after its PR merged. A squash or rebase merge leaves
 its commits outside the base branch, so no ancestry check can prove it; the PR can.
 It deletes with `-D` only when the PR (read with `gh pr view`) is MERGED, its head
 branch is this branch, the local tip equals the PR's headRefOid, every remote copy of
 the branch is gone or at that same commit, and no worktree has it checked out.
+
+`finish` is the end of a task: its own worktrees, local branches and remote branches, and nothing else. The task is
+a task folder and the slices it lists in this repo's .tempo/. It fetches first. Then:
+  worktrees  one is the task's when its folder name is a task id, or a task id and `-`, for the task or a slice
+             (the longest id wins, so another task's `T-1-2-wo-01` is not `T-1`'s), or when it has one of the
+             task's branches checked out. Never the main checkout, never another task's. It is removed only when
+             it is not locked, `git status` lists nothing (ignored files, such as setup's links, do not count),
+             and a detached HEAD has no commits found nowhere else. With --cfg, the worktree's teardown lines
+             (`<cfg> teardown --worktree`) run first; a failed one keeps the worktree. Then `git worktree remove
+             --force` (after that check) and `git worktree prune`.
+  work-order and repro branches (the state's and the patterns'): prune's rules against their task branch, or
+             their content is in the base (below). A pushed one is kept.
+  task branches, the slices' and the task's: kept when a worktree has one checked out, or it is the base or the
+             remote's default branch. Otherwise deleted when its content is in the base:
+               merged   the tip is an ancestor of <remote>/<base>
+               landed   `git merge-tree --write-tree <remote>/<base> <tip>` gives the tree of <remote>/<base>:
+                        merging it would change nothing (a squash merge brought it in). Needs git 2.38; on an
+                        older git the branch is kept and the line says why
+               shipped  one of its PRs MERGED with this tip as head
+               in X     the tip is an ancestor of task branch X, whose tip is in the base (a slice inside the
+                        parent that shipped as one squash)
+             A slice's task branch that was never pushed also goes when the parent task branch holds its work
+             (prune's rules), so the slices go at SHIP while the PR is still open.
+  remote task branches: `git push <remote> --force-with-lease=<branch>:<tip> --delete <branch>`, only when its
+             PR (the state's, or `gh pr list --head <branch> --state all`) is MERGED or CLOSED, none is open, the
+             remote tip is that PR's headRefOid (nothing pushed after), it is not the base or default branch, and
+             the PR merged or the tip's content is in the base as above. The line names the PR: the branch can be
+             restored from the PR page. Work-order and repro branches on a remote are never touched (`pushed`).
+The push hook denies a raw remote delete in a TEMPO session; this script is the one path, because it checks first.
 
 Usage: tempo_branches.py <command> [args]
   prune  --repo R --task-branch B [--base-branch X] [--branch NAME ...] [--glob PATTERN ...]
@@ -41,13 +70,22 @@ Usage: tempo_branches.py <command> [args]
   pushed --repo R
          list remote branches under tempo/. Those names are TEMPO's local work branches and
          should never have been pushed; the script only reports them, it never touches a remote
+  finish --repo R --task DIR [--wo-pattern P ...] [--repro-pattern P ...] [--remote origin] [--cfg CMD]
+         [--from SHA ...] [--worktrees-only] [--dry-run]
+         the end of task DIR (.tempo/<task-id>) and its slices: worktrees, local and remote branches, as above;
+         --cfg is the config script command (`<cfg>`), to run each worktree's teardown lines first; --from as prune;
+         --worktrees-only leaves every branch alone (git.delete_merged_local_branches: false)
 Prints one line per branch: DELETED <branch> <sha> (<why>), WOULD-DELETE (--dry-run) or
 KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <remote>/<branch>.
+finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
+lines as <remote>/<branch>.
 Exit 0 ok, 1 error.
 """
 import argparse
 import fnmatch
 import json
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -253,6 +291,391 @@ def slice_branches(root, s):
     return names
 
 
+MERGE_TREE_MIN = (2, 38)  # git merge-tree --write-tree
+
+
+def git_version(repo):
+    m = re.search(r"(\d+)\.(\d+)", out(repo, "version"))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def short(ref):
+    return ref.split("/", 2)[-1] if ref.startswith("refs/") else ref
+
+
+def base_ref(repo, remote, base):
+    """<remote>/<base> after the fetch; the local base when the remote has no such branch."""
+    for r in (f"refs/remotes/{remote}/{base}", f"refs/heads/{base}"):
+        if base and sha(repo, r):
+            return r
+    return None
+
+
+def in_base(repo, tip, ref, merge_tree):
+    """(why, None) when tip's content is in ref, else (None, reason). merged: tip is an ancestor of ref. landed:
+    merging tip into ref would change nothing, so a squash merge (of this branch or a later one) brought it in."""
+    if ref is None:
+        return None, "no base branch to check against"
+    if ok(repo, "merge-base", "--is-ancestor", tip, ref):
+        return "merged", None
+    n = out(repo, "rev-list", "--count", tip, f"^{ref}")
+    if not merge_tree:
+        return None, f"{n} commits not in {short(ref)}; git is older than 2.38, so the landed check cannot run"
+    r = git(repo, "merge-tree", "--write-tree", ref, tip, check=False)
+    words = r.stdout.split()
+    if r.returncode == 0 and words and words[0] == out(repo, "rev-parse", ref + "^{tree}"):
+        return "landed", None
+    return None, f"{n} commits not in {short(ref)}, and their content is not there"
+
+
+def worktrees(repo):
+    """Linked worktrees, the main checkout left out: dicts with path, head, branch, locked, prunable."""
+    wts = []
+    for line in out(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            wts.append({"path": line[9:], "head": None, "branch": None, "locked": False, "prunable": False})
+        elif not wts:
+            continue
+        elif line.startswith("HEAD "):
+            wts[-1]["head"] = line[5:]
+        elif line.startswith("branch refs/heads/"):
+            wts[-1]["branch"] = line[len("branch refs/heads/"):]
+        elif line.split(" ", 1)[0] in ("locked", "prunable"):
+            wts[-1][line.split(" ", 1)[0]] = True
+    return wts[1:]
+
+
+def owner(name, ids):
+    """The task id a worktree folder is named for: the longest id it equals or starts with followed by `-`."""
+    best = None
+    for i in ids:
+        if (name == i or name.startswith(i + "-")) and (best is None or len(i) > len(best)):
+            best = i
+    return best
+
+
+def load_state(folder):
+    try:
+        return json.loads((Path(folder) / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def task_set(root, d):
+    """[(task id, state)]: task folder d, then the slices it lists in this repo's .tempo/. A workspace child lives in
+    its own repo and runs finish there."""
+    tempo = (root / ".tempo").resolve()
+    s = load_state(d)
+    if s is None:
+        raise RuntimeError(f"no readable state.json in {d}")
+    tasks = [(Path(d).resolve().name, s)]
+    for c in (s.get("children") or {}).values():
+        if not c.get("folder"):
+            continue
+        f = Path(c["folder"])
+        f = (f if f.is_absolute() else root / f).resolve()
+        cs = load_state(f) if f.parent == tempo else None
+        if cs:
+            tasks.append((f.name, cs))
+    return tasks
+
+
+def run_teardown(repo, cfg, path):
+    """Run the lines `<cfg> teardown --worktree <path>` prints. None when all pass, else the reason."""
+    if not cfg:
+        return None
+    try:
+        r = subprocess.run([*shlex.split(cfg), "teardown", "--repo", str(repo), "--worktree", path], cwd=repo,
+                           capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"teardown lines not read: {e}"
+    if r.returncode != 0:
+        return f"teardown lines not read: {(r.stderr.strip().splitlines() or ['exit %d' % r.returncode])[-1]}"
+    for line in r.stdout.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        try:
+            t = subprocess.run(["bash", "-c", line], cwd=repo, capture_output=True, text=True, timeout=600,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"teardown failed: {e}"
+        if t.returncode != 0:
+            return f"teardown failed: exit {t.returncode} from {line[:80]}"
+    return None
+
+
+def finish_worktrees(repo, ids, others, branches, base, merge_tree, cfg, dry):
+    """Remove the task's own clean worktrees. Returns the branches they held."""
+    freed, removed = set(), False
+    for w in worktrees(repo):
+        path = w["path"]
+        own = owner(Path(path).name, ids | others)
+        if own in others or not (own in ids or w["branch"] in branches):
+            continue  # another task's worktree, or nobody's we know: never touched
+        what = w["branch"] or f"detached {str(w['head'])[:10]}"
+        if w["locked"]:
+            print(f"KEPT {path} (locked)")
+            continue
+        if w["prunable"] or not Path(path).is_dir():
+            print(f"{'WOULD-REMOVE' if dry else 'REMOVED'} {path} ({what}; folder already gone, pruned)")
+            removed = True
+            freed.add(w["branch"])
+            continue
+        st = git(path, "status", "--porcelain", "--untracked-files=all", check=False)  # ignored files not listed
+        if st.returncode != 0:
+            print(f"KEPT {path} (git status failed: {st.stderr.strip()[:120]})")
+            continue
+        if st.stdout.strip():
+            print(f"KEPT {path} ({len(st.stdout.splitlines())} uncommitted or untracked paths)")
+            continue
+        if not w["branch"] and w["head"]:
+            # a detached HEAD: its commits must be on a branch, a remote or a tag, or their content in the base
+            n = out(repo, "rev-list", "--count", w["head"], "--not", "--branches", "--remotes", "--tags")
+            if n != "0" and in_base(repo, w["head"], base, merge_tree)[0] is None:
+                print(f"KEPT {path} ({what} holds {n} commits found nowhere else)")
+                continue
+        if dry:
+            print(f"WOULD-REMOVE {path} ({what})")
+            freed.add(w["branch"])
+            continue
+        why = run_teardown(repo, cfg, path)
+        if why:
+            print(f"KEPT {path} ({why})")
+            continue
+        r = git(repo, "worktree", "remove", "--force", path, check=False)  # setup's links are ignored files
+        if r.returncode != 0:
+            print(f"KEPT {path} (git worktree remove failed: {r.stderr.strip()[:160]})")
+            continue
+        print(f"REMOVED {path} ({what})")
+        removed = True
+        freed.add(w["branch"])
+    if removed and not dry:
+        git(repo, "worktree", "prune", check=False)
+    freed.discard(None)
+    return freed
+
+
+def gh_prs(repo, branch, pr):
+    """(every PR whose head is `branch`, the state's own PR included, None), or (None, error)."""
+    fields = "url,state,headRefOid,headRefName"
+    calls = [["pr", "list", "--head", branch, "--state", "all", "--json", fields]]
+    if pr:
+        calls.insert(0, ["pr", "view", str(pr), "--json", fields])
+    found = []
+    for args in calls:
+        try:
+            r = subprocess.run(["gh", *args], cwd=repo, capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, str(e)
+        if r.returncode != 0:
+            return None, (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+        try:
+            data = json.loads(r.stdout or "[]")
+        except ValueError:
+            return None, "gh printed no JSON"
+        for p in data if isinstance(data, list) else [data]:
+            if p.get("headRefName") == branch and p.get("url") not in [f.get("url") for f in found]:
+                found.append(p)
+    return found, None
+
+
+def remote_tip(repo, remote, branch):
+    """(sha, None); ("", None) when the remote has no such branch; (None, error) when it cannot be read."""
+    r = git(repo, "ls-remote", "--heads", remote, f"refs/heads/{branch}", check=False)
+    if r.returncode != 0:
+        return None, (r.stderr.strip().splitlines() or ["ls-remote failed"])[-1]
+    for line in r.stdout.splitlines():
+        h, _, ref = line.partition("\t")
+        if ref == f"refs/heads/{branch}":
+            return h, None
+    return "", None
+
+
+def remote_default(repo, remote):
+    r = git(repo, "ls-remote", "--symref", remote, "HEAD", check=False)
+    m = re.search(r"^ref: refs/heads/(\S+)\tHEAD", r.stdout, re.M)
+    return m.group(1) if m else None
+
+
+class Content:
+    """Whether a task branch tip's content is in the base: in_base, a PR of that branch MERGED at that tip
+    (shipped), or an ancestor of another task branch tip that is itself in the base (a slice inside the parent
+    that shipped as one squash)."""
+
+    def __init__(self, repo, remote, base, merge_tree, task_branches, prs):
+        self.repo, self.base, self.merge_tree, self.prs = repo, base, merge_tree, prs
+        self.settled = []  # (branch, tip) whose content is in the base
+        for b in task_branches:
+            for t in {sha(repo, f"refs/heads/{b}"), sha(repo, f"refs/remotes/{remote}/{b}")} - {None}:
+                if self.own(b, t)[0]:
+                    self.settled.append((b, t))
+
+    def own(self, branch, tip):
+        why, reason = in_base(self.repo, tip, self.base, self.merge_tree)
+        if why is None and any(p.get("state") == "MERGED" and p.get("headRefOid") == tip
+                               for p in self.prs.get(branch, (None,))[0] or []):
+            why = "shipped"
+        return why, reason
+
+    def why(self, branch, tip):
+        why, reason = self.own(branch, tip)
+        if why is None:
+            for b, t in self.settled:
+                if b != branch and ok(self.repo, "merge-base", "--is-ancestor", tip, t):
+                    return f"in {b}, which is in {short(self.base or '')}", None
+        return why, reason
+
+
+def finish_task_branch(repo, branch, keep, busy, content, dry, parent=None, extra=()):
+    """parent: the task branch a slice's task branch went into (9.6); an unpushed slice branch it holds goes too."""
+    tip = sha(repo, f"refs/heads/{branch}")
+    if tip is None:
+        return
+    if branch in keep:
+        print(f"KEPT {branch} (base or default branch)")
+        return
+    if branch in busy:
+        print(f"KEPT {branch} (checked out in a worktree)")
+        return
+    why, reason = content.why(branch, tip)
+    if why is None and parent and not (has_upstream(repo, branch) or on_remote(repo, branch)):
+        ptips = task_tips(repo, parent)
+        why = (contained(repo, tip, parent, ptips, list(extra)) if ptips else None) and f"in {parent}"
+    if why is None:
+        print(f"KEPT {branch} ({reason})")
+    elif dry:
+        print(f"WOULD-DELETE {branch} {tip[:10]} ({why})")
+    elif sha(repo, f"refs/heads/{branch}") != tip:
+        print(f"KEPT {branch} (moved while checking)")
+    else:
+        git(repo, "branch", "-D", branch)
+        print(f"DELETED {branch} {tip[:10]} ({why})")
+
+
+def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
+    label = f"{remote}/{branch}"
+    tip, terr = remote_tip(repo, remote, branch)
+    if terr:
+        print(f"KEPT {label} (could not read the remote: {terr})")
+        return
+    if not tip:
+        return  # not on the remote
+    if branch in keep:
+        print(f"KEPT {label} (base or default branch)")
+        return
+    if err:
+        print(f"KEPT {label} (gh failed: {err})")
+        return
+    open_pr = next((p for p in prs if p.get("state") == "OPEN"), None)
+    if open_pr:
+        print(f"KEPT {label} (PR {open_pr.get('url')} is open)")
+        return
+    done = [p for p in prs if p.get("state") in ("MERGED", "CLOSED")]
+    if not done:
+        print(f"KEPT {label} (no merged or closed PR has it as head)")
+        return
+    pr = next((p for p in done if p.get("headRefOid") == tip), None)
+    if pr is None:
+        print(f"KEPT {label} (remote tip {tip[:10]} is not the head of PR {done[0].get('url')}: pushed after it)")
+        return
+    if pr.get("state") == "MERGED":
+        why = "merged"
+    elif sha(repo, tip) is None:
+        print(f"KEPT {label} (remote tip {tip[:10]} not fetched, so its content cannot be checked)")
+        return
+    else:
+        why, reason = content.why(branch, tip)
+        if why is None:
+            print(f"KEPT {label} (PR {pr.get('url')} closed; {reason})")
+            return
+        why = f"closed, {why}"
+    note = f"PR {pr.get('url')} {why}; restore it from the PR page"
+    if dry:
+        print(f"WOULD-DELETE {label} {tip[:10]} ({note})")
+        return
+    # the lease fails the delete when someone pushed after the check
+    r = git(repo, "push", f"--force-with-lease=refs/heads/{branch}:{tip}", remote, "--delete", branch, check=False)
+    if r.returncode != 0:
+        print(f"KEPT {label} (push --delete failed: {(r.stderr.strip().splitlines() or ['?'])[-1]})")
+    else:
+        print(f"DELETED {label} {tip[:10]} ({note})")
+
+
+def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, extra=()):
+    root = Path(out(repo, "rev-parse", "--show-toplevel"))
+    tasks = task_set(root, Path(task_dir))
+    ids = {i for i, _ in tasks}
+    others = {f.parent.name for f in (root / ".tempo").glob("*/state.json")} - ids
+    base_name = tasks[0][1].get("base_branch")
+    has_remote = ok(repo, "remote", "get-url", remote)
+    if has_remote:
+        f = git(repo, "fetch", "--prune", remote, check=False)
+        if f.returncode != 0:
+            print(f"WARN fetch {remote} failed ({(f.stderr.strip().splitlines() or ['?'])[-1]}); checking against the last fetch")
+    base = base_ref(repo, remote, base_name)
+    merge_tree = git_version(repo) >= MERGE_TREE_MIN
+    keep = {base_name, remote_default(repo, remote) if has_remote else None} - {None}
+    task_branches = list(dict.fromkeys(s["task_branch"] for _, s in tasks if s.get("task_branch")))
+    have = local_branches(repo)
+    work = {}  # task branch -> its work-order and repro branches
+    for _, s in tasks:
+        t = s.get("task_branch")
+        if not t:
+            continue
+        names = [w.get("branch") for w in (s.get("work_orders") or {}).values() if isinstance(w, dict) and w.get("branch")]
+        globs = list(dict.fromkeys(fill(g, t) for g in patterns))
+        names += [n for n in have if any(fnmatch.fnmatchcase(n, g) for g in globs)]
+        work[t] = [n for n in dict.fromkeys(names) if n not in task_branches]
+    branches = set(task_branches) | {n for ns in work.values() for n in ns}
+    print(f"# {' '.join(i for i, _ in tasks)}")
+    freed = finish_worktrees(repo, ids, others, branches, base, merge_tree, cfg, dry)
+    if worktrees_only:
+        return
+    busy = checked_out(repo) - (freed if dry else set())
+    # work-order and repro branches: in their task branch (merged, patches, folded) or in the base (merged, landed)
+    for t, names in work.items():
+        tips = task_tips(repo, t)
+        for n in names:
+            tip = sha(repo, f"refs/heads/{n}")
+            if tip is None:
+                continue
+            if n in busy:
+                print(f"KEPT {n} (checked out in a worktree)")
+                continue
+            if has_upstream(repo, n) or on_remote(repo, n):
+                print(f"KEPT {n} (pushed or tracking a remote branch)")
+                continue
+            why = contained(repo, tip, t, tips, list(extra)) if tips else None
+            if why is None:
+                why, reason = in_base(repo, tip, base, merge_tree)
+                if tips and why is None:
+                    reason = f"{unshipped(repo, tip, tips)} commits not in {t}; {reason}"
+            if why is None:
+                print(f"KEPT {n} ({reason})")
+            elif dry:
+                print(f"WOULD-DELETE {n} {tip[:10]} ({why})")
+            elif sha(repo, f"refs/heads/{n}") != tip:
+                print(f"KEPT {n} (moved while checking)")
+            else:
+                git(repo, "branch", "-D", n)
+                print(f"DELETED {n} {tip[:10]} ({why})")
+    prs = {}
+    for _, s in tasks:
+        b = s.get("task_branch")
+        if b and b not in prs:
+            pr = s.get("pr") if isinstance(s.get("pr"), (str, int)) else None
+            prs[b] = gh_prs(repo, b, pr) if has_remote else ([], None)
+    content = Content(repo, remote, base, merge_tree, task_branches, prs)
+    parent = tasks[0][1].get("task_branch")
+    # task branches, slices first and the parent last: the local branch, then its copy on the remote
+    for b in reversed(task_branches):
+        found, err = prs[b]
+        finish_task_branch(repo, b, keep, busy, content, dry, None if b == parent else parent, extra)
+        if has_remote:
+            finish_remote(repo, remote, b, keep, found or [], err, content, dry)
+
+
 def pushed_local(repo):
     for r in out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines():
         parts = r.split("/", 3)
@@ -283,6 +706,16 @@ def main():
     sh.add_argument("--dry-run", action="store_true")
     pu = sp.add_parser("pushed")
     pu.add_argument("--repo", default=".")
+    fi = sp.add_parser("finish")
+    fi.add_argument("--repo", default=".")
+    fi.add_argument("--task", required=True)
+    fi.add_argument("--wo-pattern", action="append")
+    fi.add_argument("--repro-pattern", action="append")
+    fi.add_argument("--remote", default="origin")
+    fi.add_argument("--cfg")
+    fi.add_argument("--worktrees-only", action="store_true")
+    fi.add_argument("--from", dest="extra", action="append", default=[])
+    fi.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     repo = Path(a.repo)
     try:
@@ -293,6 +726,9 @@ def main():
             shipped(repo, a.branch, a.pr, a.dry_run)
         elif a.cmd == "pushed":
             pushed_local(repo)
+        elif a.cmd == "finish":
+            patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
+            finish(repo, a.task, patterns, a.remote, a.cfg, a.dry_run, a.worktrees_only, a.extra)
         else:
             patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
             root = Path(out(repo, "rev-parse", "--show-toplevel"))
