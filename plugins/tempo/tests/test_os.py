@@ -73,14 +73,16 @@ class GitBash(unittest.TestCase):
 class WindowsTable(unittest.TestCase):
     def test_parses_the_powershell_lines(self):
         now = 63_900_000_000.0  # seconds since year 1
-        text = ("4\t0\t155648\t0\tSystem\r\n"
-                f"812\t4\t52428800\t{int((now - 90) * 1e7)}\t\"C:\\Users\\a b\\.local\\bin\\claude.exe\" --resume\r\n"
-                f"900\t812\t2048\t{int((now - 5) * 1e7)}\tpython  tempo_run.py\twith a tab\r\n"
+        text = ("4\t0\t155648\t0\t\tSystem\r\n"
+                f"812\t4\t52428800\t{int((now - 90) * 1e7)}\tC:\\Users\\a b\\.local\\bin\\claude.exe\t\"C:\\Users\\a b\\.local\\bin\\claude.exe\" --resume\r\n"
+                f"900\t812\t2048\t{int((now - 5) * 1e7)}\t\tpython  tempo_run.py\twith a tab\r\n"
                 "garbage line\r\n")
         t = tempo_procs._parse_win(text, now)
         self.assertEqual(sorted(t), [4, 812, 900])
         self.assertEqual((t[812]["ppid"], t[812]["pgid"], t[812]["rss_kb"], t[812]["age_s"]), (4, 812, 51200, 90))
+        self.assertEqual((t[812]["exe"], t[4]["exe"]), ("C:\\Users\\a b\\.local\\bin\\claude.exe", ""))
         self.assertEqual(t[900]["command"], "python  tempo_run.py\twith a tab")
+        self.assertIn("ExecutablePath", tempo_procs.WIN_PS)
         self.assertEqual(t[4]["age_s"], 0)
         self.assertTrue(tempo_procs.is_claude(812, t))
         self.assertEqual(tempo_procs.find_owner(t, 900), 812)

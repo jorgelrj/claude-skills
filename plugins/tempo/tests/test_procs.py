@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 The process table is a fake one and the cache a temp folder: no real session or process is touched.
 """
+import contextlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -148,6 +150,212 @@ class Ledger(unittest.TestCase):
             self.assertEqual(tempo_procs.main(["adopt", "--task", str(d), "--label", "db", "--stop", "docker compose down"]), 2)
             self.assertEqual(tempo_procs.main(["start", "--task", str(d), "--label", "db", "--stop", "adb emu kill", "--", "true"]), 2)
         self.assertEqual(tempo_procs.load_ledger(d), [])
+
+
+class StopOrder(unittest.TestCase):
+    def test_stop_commands_run_last_started_first(self):
+        """Issue #96: `docker desktop stop` ran before `docker compose stop`, which then failed."""
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "T-001"
+        d.mkdir()
+        tempo_procs.save_ledger(d, [{"label": "docker", "started_at": 10, "stop": "docker desktop stop", "owner": 4242},
+                                    {"label": "server", "started_at": 30, "owner": 4242},
+                                    {"label": "compose", "started_at": 20, "stop": "docker compose -p t stop", "owner": 4242},
+                                    {"label": "seed", "started_at": 20, "stop": "true", "owner": 4242}])
+        ran = []
+        with mock.patch.object(tempo_procs, "run_stop_cmd", side_effect=lambda r: ran.append(r["label"]) or "exit 0"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={}):
+            lines, bad = tempo_procs.teardown(d)
+        self.assertEqual((ran, bad), (["seed", "compose", "docker"], 0))  # equal start times: the later row first
+        self.assertEqual([l.split(" stop:")[0] for l in lines], ["RAN: seed", "RAN: compose", "RAN: docker"])
+        # the SessionEnd hook hands its reaper the same order
+        for r in (rows := tempo_procs.load_ledger(d)):
+            r.pop("stopped")
+        tempo_procs.save_ledger(d, rows)
+        (tmp / "sessions").mkdir()
+        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
+                mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
+            tempo_procs.session_end()
+        job = json.loads(Path(popen.call_args[0][0][-1]).read_text())
+        self.assertEqual([r["label"] for r in job["stops"]], ["seed", "compose", "docker"])
+
+
+def wproc(pid, ppid, command, age, start=None, exe=""):
+    """A row as _parse_win gives it: no marks, pgid is the pid, start is the creation ticks."""
+    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or f"t{pid}",
+            "command": command, "exe": exe, "env": "", "cwd": None}
+
+
+WT = "C:/POD1UM/ws/.tempo/worktrees"
+RUN = "C:\\Users\\j\\AppData\\Local\\Temp\\tempo-run-abc"
+
+
+class WindowsTeardown(unittest.TestCase):
+    """Issue #96: on Windows a `bash -c "cd <wt> && pnpm start"` wrapper that exited left pnpm and node running,
+    teardown printed nothing for it, and the worktree could not be removed."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.d = tmp / "ws" / ".tempo" / "PD-1090"
+        self.d.mkdir(parents=True)
+        now = time.time()
+        tempo_procs.save_ledger(self.d, [
+            {"label": "server", "pid": 500, "start": "t500", "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
+            {"label": "web", "pid": 600, "start": "t600", "started_at": now - 300},
+            {"label": "gone", "pid": 650, "start": "t650", "started_at": now - 300},
+            {"label": "reused", "pid": 660, "start": "OLD", "started_at": now - 600},
+            {"label": "old", "pid": 670, "start": "t670", "started_at": now - 900, "stopped": now - 800}])
+        (self.d / "events.jsonl").write_text(json.dumps({"ev": "run", "dir": RUN}) + "\n" + json.dumps({"ev": "stage"}) + "\n")
+        self.table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            # the server wrapper 500 exited; its children still name it as parent
+            wproc(501, 500, "node C:\\Users\\j\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs start", 590),
+            wproc(502, 501, "node dist/main.js", 589),
+            wproc(503, 500, "svchost.exe -k netsvcs", 5000),  # older than the entry: an earlier holder of PID 500's child
+            wproc(600, 1, "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"node serve.js\"", 290), wproc(601, 600, "node serve.js", 289),
+            wproc(660, 1, "notepad.exe", 100),  # a later process holds the entry's PID
+            wproc(661, 660, "notepad child", 50), wproc(662, 660, "node left by the old 660", 200),
+            wproc(700, 999, f"node {WT.replace('/', chr(92))}\\PD-1090-int\\node_modules\\vitest\\vitest.mjs run", 120),
+            wproc(701, 700, "node worker.js", 110),
+            wproc(710, 1, f"bash -c 'cd /c/POD1UM/ws/.tempo/worktrees/PD-1090-wo-01 && make'", 60),
+            wproc(720, 1, "esbuild --service", 60, exe=f"{WT}/PD-1090-int/node_modules/@esbuild/win32-x64/esbuild.exe"),
+            wproc(800, 1, f"node {WT}/PD-10900-int/x.js", 60),  # another task whose id starts the same
+            wproc(801, 1, f"\"C:\\Users\\j\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\" {WT}/PD-1090-int", 60),
+            wproc(802, 1, f"node C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js --add-dir {WT}/PD-1090-int", 60),
+            wproc(900, 1, f"python tempo_run.py --worker {RUN}", 30), wproc(901, 900, "pnpm test", 29),
+            wproc(902, 1, f"python tempo_run.py --worker {RUN}d", 30),  # another run whose folder starts the same
+            wproc(903, 1, f"python tempo_run.py wait {RUN}", 30))}  # names the run but is no worker
+        self.wts = [f"{WT}/PD-1090-int", f"{WT}/PD-10900-int", f"{WT}/PD-1090-wo-01", f"{WT}/PD-1090-repro-x"]
+
+    def patches(self, *snaps, kill=None):
+        return [mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True),
+                mock.patch.object(tempo_procs, "_worktrees", return_value=self.wts),
+                mock.patch.object(tempo_procs, "snapshot", side_effect=list(snaps)),
+                mock.patch.object(tempo_procs, "kill_all", side_effect=kill or (lambda pids, grace=10: [])),
+                mock.patch.object(tempo_procs, "run_stop_cmd", return_value="exit 0"),
+                mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None)]  # no msvcrt here
+
+    def run_with(self, *patches, **kw):
+        with patched(patches):
+            return tempo_procs.teardown(self.d, **kw)
+
+    def test_finds_orphans_of_an_exited_wrapper_and_what_runs_in_the_worktrees(self):
+        found = {pid: p["label"] for pid, p in self._targets().items()}
+        self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused",
+                                 700: "worktree", 701: "worktree", 710: "worktree", 720: "worktree", 900: "run", 901: "run"})
+        # a services stop leaves runs and worktree processes alone, but still finds the wrapper's orphans
+        found = {pid: p["label"] for pid, p in self._targets(services_only=True).items()}
+        self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused"})
+
+    def _targets(self, **kw):
+        with patched([mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True),
+                              mock.patch.object(tempo_procs, "_worktrees", return_value=self.wts)]):
+            return tempo_procs.task_targets(self.d, self.table, **kw)
+
+    def test_teardown_reports_each_entry_and_fails_on_a_survivor(self):
+        survivors = {502}
+        respawn = wproc(705, 1, f"node {WT}/PD-1090-int/node_modules/.bin/nodemon", 1)
+        after = {4: self.table[4], 502: self.table[502], 705: respawn, 800: self.table[800]}
+        killed = []
+
+        def kill(pids, grace=10):
+            killed.append(sorted(pids))
+            return [p for p in pids if p in survivors]
+        lines, bad = self.run_with(*self.patches(self.table, after, kill=kill))
+        self.assertEqual(killed, [[501, 502, 600, 601, 662, 700, 701, 710, 720, 900, 901], [705]])
+        self.assertEqual(bad, 1)
+        text = "\n".join(lines)
+        for label, pid in (("server", 501), ("server", 502), ("web", 600), ("worktree", 700), ("run", 901), ("worktree", 705)):
+            self.assertIn(f"STOPPED: PD-1090 {label}  pid {pid} ", text)
+        self.assertIn("EXITED: PD-1090 gone  pid 650 had already exited", text)
+        self.assertNotIn("EXITED: PD-1090 server", text)  # its orphans were found
+        self.assertNotIn("PD-1090 old", text)  # stopped earlier
+        self.assertEqual([l for l in lines if l.startswith("FAILED")], ["FAILED: PD-1090 server  pid 502 still running after taskkill"])
+        self.assertIn("FAILED: PD-1090 server", (self.d / "procs.log").read_text())
+        self.assertTrue(all("stopped" in r for r in tempo_procs.load_ledger(self.d)))
+
+    def test_session_end_takes_the_orphans_of_its_own_entries(self):
+        tmp = self.d.parent.parent.parent
+        (tmp / "sessions").mkdir()
+        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(self.d)]))
+        rows = tempo_procs.load_ledger(self.d)
+        for r in rows:
+            r["owner"] = 4242 if r["label"] == "server" else 77
+        tempo_procs.save_ledger(self.d, rows)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "HOME_CACHE", tmp), \
+                mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
+                mock.patch.object(tempo_procs.tempo_os, "spawn") as popen:
+            tempo_procs.session_end()
+        self.assertEqual(sorted(json.loads(Path(popen.call_args[0][0][-1]).read_text())["pids"]), [501, 502])
+
+    def test_task_paths_reads_git_state_and_events(self):
+        tmp = self.d.parent.parent.parent
+        repo = tmp / "ws"
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True)
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        for n in ("PD-1090-int", "PD-1090-wo-02", "PD-10900-int", "PD-1090-int-old"):
+            git("worktree", "add", "-q", "--detach", str(repo / ".tempo" / "worktrees" / n))
+        (self.d / "state.json").write_text(json.dumps({"status": "RUNNING", "work_orders": {
+            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}}))
+        wts, runs = tempo_procs.task_paths(self.d)
+        root = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip())
+        self.assertEqual(sorted(wts), sorted([f"{WT}/PD-1090-wo-01", str(root / ".tempo" / "worktrees" / "PD-1090-int"),
+                                              str(root / ".tempo" / "worktrees" / "PD-1090-wo-02")]))
+        self.assertEqual(runs, [RUN])
+
+    def test_paths_match_whole_folders_in_any_spelling(self):
+        rx = tempo_procs._paths_rx(["C:\\A\\wt\\T-1-int", "/", "C:/"])
+        for cmd in ("node C:/A/wt/T-1-int/x.js", "\"C:\\a\\WT\\t-1-int\" run", "bash -c 'cd /c/A/wt/T-1-int && x'", "x C:/A/wt/T-1-int"):
+            self.assertTrue(rx.search(tempo_procs._norm(cmd)), cmd)
+        for cmd in ("node C:/A/wt/T-1-int2/x.js", "node C:/A/wt/T-1-int.bak", "node C:/B/wt/T-1-int", "node C:/x.js"):
+            self.assertIsNone(rx.search(tempo_procs._norm(cmd)), cmd)
+        self.assertIsNone(tempo_procs._paths_rx(["/", "C:\\", ""]))
+
+
+class PosixTargets(unittest.TestCase):
+    def test_marks_groups_and_an_adopted_pid_each_carry_their_label(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "T-001"
+        d.mkdir()
+        t = tempo_procs.tag(d)
+        now = time.time()
+        tempo_procs.save_ledger(d, [{"label": "api", "pid": 50, "pgid": 50, "start": "x", "started_at": now - 60},
+                                    {"label": "db", "pid": 70, "pgid": None, "start": "s70", "started_at": now - 60},
+                                    {"label": "gone", "pid": 80, "pgid": 80, "start": "s80", "started_at": now - 60}])
+        table = {p["pid"]: p for p in (
+            proc(50, 1, "node api", f"TEMPO_TAG={t} TEMPO_SVC=api"), dict(proc(51, 50, "node child"), pgid=50),
+            proc(60, 1, "jest", f"TEMPO_TAG={t} TEMPO_RUN=r1"), dict(proc(70, 1, "postgres"), start="s70"),
+            proc(90, 1, "node other", "TEMPO_TAG=0123456789ab TEMPO_SVC=api"))}
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", False), mock.patch.object(tempo_procs, "_worktrees") as wt:
+            got = {pid: p["label"] for pid, p in tempo_procs.task_targets(d, table).items()}
+            self.assertEqual(got, {50: "api", 51: "api", 60: "run", 70: "db"})
+            got = {pid: p["label"] for pid, p in tempo_procs.task_targets(d, table, services_only=True).items()}
+            self.assertEqual(got, {50: "api", 51: "api", 70: "db"})
+        wt.assert_not_called()  # no worktree lookup off Windows
+        with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "kill_all", return_value=[51]) as kill:
+            lines, bad = tempo_procs.teardown(d)
+        self.assertEqual((sorted(kill.call_args[0][0]), bad), ([50, 51, 60, 70], 1))
+        self.assertIn("EXITED: T-001 gone  pid 80 had already exited; nothing of it left", lines)
+        self.assertIn("FAILED: T-001 api  pid 51 still running after SIGKILL", lines)
+
+
+@contextlib.contextmanager
+def patched(cms):
+    """Enter a list of patches as one with-block."""
+    with contextlib.ExitStack() as stack:
+        for c in cms:
+            stack.enter_context(c)
+        yield
 
 
 if __name__ == "__main__":
