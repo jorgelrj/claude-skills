@@ -23,7 +23,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `state.md` + `state.json` | `state.md` | `tempo_state.py` only | orchestrator, `/tempo:resume` |
 | `plan.md` | `plan.md` | orchestrator (single repo), architect (workspace) | Jorge (gate), child tasks |
 | `tracker.md` | none, generated | `tempo_state.py tracker` | Jorge (workspace tasks) |
-| `prompts/<label>.md` | none | orchestrator | orchestrator after a restart |
+| `prompts/<label>.md`, `prompts/<label>-<mode>.md` (a continuation) | none | orchestrator | orchestrator after a restart |
 | `decisions.md` | none, generated | `tempo_state.py decide` | Jorge, copied into the PR body (autopilot only) |
 | `task.md` | `task.md` | triage | everyone downstream |
 | `context.md` | `context.md` | orchestrator, merged from scout reports | architect |

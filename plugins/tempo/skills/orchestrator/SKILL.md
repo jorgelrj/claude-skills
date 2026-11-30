@@ -83,6 +83,7 @@ Nothing travels between agents except files in `.tempo/<task-id>/`.
 2.6.2 Status asks. IF Jorge asks how it is going while agents run, THEN answer from `state.md` §8 and the newest progress lines (QA writes `qa/progress.md`), in one or two lines. Do not interrupt the agents.
 2.7 Agents in flight. Before you start an agent, write its full prompt to `.tempo/<task-id>/prompts/<label>.md`. Right after it starts, run `<state> agent <dir> start <agent id> --label "<label>" --output <its output path> --prompt <prompt file>`. When it replies, run `<state> agent <dir> done <agent id>`. Section 7 uses this list after a restart.
 2.7.0 Stall watcher. Next to each background agent, start `<state> watch <dir> --file <the agent's live output file, as the Agent tool names it> --agent <its agent id>` as a background Bash command (the spawn guard allows it); it wakes you and stops nothing. `STALL:` means no run of the task was active either, so it is not a long test: look at the agent, then message it to go on (7.2), restart it from its prompt file (7.3), or tell Jorge. Start a new watcher when the agent goes on. `DONE:` (after `agent done`, 2.7) and `GONE:` need nothing: the watcher has exited.
+2.7.0.1 Continuations. A message that sets an agent going again (PREFLIGHT to BUILD, a FIX, an amended order, a keep-out drop) is a start too: write it to `prompts/<label>-<mode>.md` (the newest one replaces an older one of the same mode), and run `agent start` with the same label and `--prompt <that file>` before you send it. Otherwise §8 is NIL while the agent works, and a restart cannot resume it.
 2.7.1 Write every prompt file with the Write tool. Never write one through a shell heredoc, `echo` or `cat >`: backticks and `$(...)` in the text run as commands.
 
 ## 3 Stages
@@ -384,7 +385,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 
 7.1 A restart ends background agents. On resume, and whenever a notification says agents did not finish before the previous session ended, read `state.md` §8 Agents in flight.
 7.2 For each agent listed: send it a message by its agent ID: "The session restarted. Continue from where you stopped and finish with the reply your prompt asks for. Write <output path>."
-7.3 IF the agent cannot be reached, THEN start a new agent with the saved prompt file, and replace the entry with `<state> agent ... start`.
+7.3 IF the agent cannot be reached, THEN start a new agent with the saved prompt file, and replace the entry with `<state> agent ... start`. IF the entry's prompt is a continuation (2.7.0.1), THEN give the new agent `prompts/<label>.md` and then that file, plus one line: "An earlier agent began this. Read `git log <start>..HEAD` and `git status` in your worktree and go on from what is there."
 7.4 Do this without asking Jorge. Tell Jorge in one line which agents you restarted.
 
 ## 8 Project docs
