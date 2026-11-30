@@ -215,12 +215,12 @@ class Killed(Base):
         gone = subprocess.Popen(["true"])
         gone.wait()
         run = self.run_dir(d, "true", gone.pid)
-        (run / "command").write_text("4321 12.5")  # what the worker wrote when it started the command
+        (run / "command").write_text("4321 12.5 777")  # what the worker wrote when it started the command: PID, time, creation ticks
         out = io.StringIO()
         with mock.patch.object(tempo_run, "reap_leftovers", return_value=(["orphan (1 MB)"], [])) as reap, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual([tempo_run.wait(run, 1), tempo_run.wait(run, 1)], [1, 1])
-        reap.assert_called_once_with(run.name, None, worker=gone.pid, started=0, command=(4321, 12.5))
+        reap.assert_called_once_with(run.name, None, worker=gone.pid, started=0, command=(4321, "777"))
         first, second = out.getvalue().splitlines()[:2]
         self.assertEqual(first, "KILLED: signal unknown. Stopped from outside, not a test failure. Run it again once.")
         self.assertTrue(second.startswith("RUN: made  EXIT: 1  WORKER DIED  LOG: "), second)
@@ -455,7 +455,7 @@ class WindowsReap(Base):
         killed.clear()
         with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.tempo_procs, "snapshot", return_value=t), \
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
-            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, NOW - 53))
+            tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900, command=(300, wproc(0, 0, "", 52)["start"]))
         self.assertEqual(sorted(killed), [300, 301, 306, 310])
         # without the note, a command started that long after its worker is not taken for the worker's
         killed.clear()
@@ -463,6 +463,23 @@ class WindowsReap(Base):
                 mock.patch.object(tempo_run.tempo_procs, "kill_all", side_effect=lambda pids, grace=10: killed.extend(pids) or []):
             tempo_run.reap_leftovers(run.name, None, worker=400, started=NOW - 900)
         self.assertEqual(killed, [])
+
+    def test_the_command_note_carries_its_real_creation_time(self):
+        """Review: the note held the worker's clock before the spawn; now the command's own creation ticks."""
+        run = self.tmp / "tempo-run-note"
+        run.mkdir()
+        self.assertIsNone(tempo_run.command_of(run))
+        (run / "command").write_text("300 12.5 777")
+        self.assertEqual(tempo_run.command_of(run), (300, "777"))
+        (run / "command").write_text("300 12.5")  # POSIX, or the creation time could not be read
+        self.assertEqual(tempo_run.command_of(run), (300, str(tempo_run.tempo_procs.win_ticks(12.5))))
+        d = self.task()
+        run = Killed.run_dir(self, d, "true")
+        with mock.patch.object(tempo_run.tempo_os, "start_ticks", return_value=4242), mock.patch.object(tempo_run, "reap_leftovers", return_value=([], [])), \
+                mock.patch.object(tempo_run, "run_end"):
+            tempo_run.worker(run, json.loads((run / "opts.json").read_text()), ["true"])
+        pid, _, created = (run / "command").read_text().split()
+        self.assertEqual(created, "4242")
 
     def test_stop_takes_the_whole_tree_under_the_worker(self):
         d = self.task()

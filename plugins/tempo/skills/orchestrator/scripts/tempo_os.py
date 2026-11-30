@@ -140,6 +140,18 @@ def _created(pid=None, handle=None):
             k32.CloseHandle(ctypes.c_void_p(h))
 
 
+def start_ticks(proc):
+    """Windows: creation time of Popen `proc` as tempo_procs' process table gives it (0.1 us ticks since year 1,
+    UTC); None elsewhere or when it cannot be read."""
+    if not WINDOWS:
+        return None
+    try:
+        t = _created(handle=ctypes.c_void_p(int(proc._handle)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    return t + 504911232000000000 if t else None  # FILETIME counts from 1601
+
+
 def _job(pid, access=0x0008):  # JOB_OBJECT_TERMINATE
     created = _created(int(pid))
     h = _k32().OpenJobObjectW(access, False, _job_name(int(pid), created)) if created else None

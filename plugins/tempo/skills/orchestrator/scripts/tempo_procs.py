@@ -24,7 +24,8 @@ process's environment and has no process groups: there a PowerShell process tabl
 gives each ledger PID and its descendants, the children a ledger process spawned before
 it exited (a `bash -c` wrapper whose pnpm and node live on: Windows keeps the dead
 parent's PID in ParentProcessId; only children created within ORPHAN_WINDOW_S of it
-count, since the PID can be reused), and, for a full teardown, every process whose command
+count, since the PID can be reused; a later child is found by the tree `start`, `adopt`,
+`list` and teardown write into the ledger row while the wrapper lives), and, for a full teardown, every process whose command
 line or executable names one of the task's worktrees or a `--worker` of one of its runs,
 unless Explorer launched it (an IDE or terminal Jorge opened there). Editors, IDEs,
 terminals and Claude Code are never stopped, nor anything below them.
@@ -49,7 +50,8 @@ Usage: tempo_procs.py <command> [args]
            Run the ledger's stop commands (last started first), then stop every live process of
            the task (--services-only: only those `start` launched, so finite runs in flight finish).
            Prints STOPPED per process, RAN per stop command, EXITED for a ledger entry with nothing
-           left, FAILED for a process that would not stop.
+           left, FAILED for a process that would not stop, and (Windows) UNSURE for a live process that
+           still names an exited entry's PID as parent but that no rule could tie to it (not stopped).
            Children of a workspace task or split task (state.json children) are torn down too.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
@@ -587,7 +589,9 @@ def win_targets(table, rows, keep, paths=(), runs=()):
     - processes whose command line or executable names one of `paths` (label "worktree") or that are the
       `tempo_run.py --worker` of one of `runs` (label "run"), with their descendants, unless Explorer launched them
       (_from_desktop): an IDE, a terminal or Git Bash opened on a worktree is Jorge's.
-    A row is a dict with "pid", "start" (creation ticks, exact or a moment before the spawn) and "label".
+    - each (pid, creation ticks) in the row's "tree" (note_trees) that still matches, with its descendants: a
+      child spawned later than ORPHAN_WINDOW_S (`pnpm install && pnpm start`) is found this way;
+    A row is a dict with "pid", "start" (creation ticks, exact or a moment before the spawn), "label", optional "tree".
     A child counts only when it is no older than its parent: a later process can reuse a dead PID. Editors, IDEs,
     terminals, Explorer and Claude Code are never targets and the walk never passes through them; nor `keep`
     (this process and its ancestors)."""
@@ -606,6 +610,9 @@ def win_targets(table, rows, keep, paths=(), runs=()):
             stack += [c["pid"] for c in kids.get(q, ()) if c["pid"] != q and c["age_s"] <= table[q]["age_s"]]
 
     for r in rows:
+        for pid, start in r.get("tree") or []:  # what note_trees wrote down while the row's process lived: exact
+            if pid in table and table[pid]["start"] == start:
+                tree(pid, r["label"])
         pid, holder = r.get("pid"), table.get(r.get("pid"))
         if not pid or not r.get("start"):
             continue  # no start to tell the row's process from a later one with its PID
@@ -626,6 +633,56 @@ def win_targets(table, rows, keep, paths=(), runs=()):
     return out
 
 
+def note_trees(rows, table):
+    """Windows: write into each live ledger row ("tree") the (pid, creation ticks) of its process's descendants,
+    while that process still runs, so teardown finds them exactly after it exits. True when a row changed."""
+    changed = False
+    for r in rows:
+        h = table.get(r.get("pid"))
+        if r.get("stopped") or not h or not r.get("start") or h["start"] != r["start"]:
+            continue
+        have = {(p, s) for p, s in r.get("tree") or []}
+        new = [[p, table[p]["start"]] for p in sorted(win_targets(table, [dict(r, tree=None)], set()))
+               if p != r["pid"] and (p, table[p]["start"]) not in have]
+        if new:
+            r["tree"] = ((r.get("tree") or []) + new)[-200:]
+            changed = True
+    return changed
+
+
+def refresh_trees(d):
+    """note_trees on task folder `d`'s ledger, saved. Windows only; never raises."""
+    if not tempo_os.WINDOWS:
+        return
+    try:
+        table = snapshot()
+        with ledger_lock(d):
+            rows = load_ledger(d)
+            if note_trees(rows, table):
+                save_ledger(d, rows)
+    except Exception:  # a note for later: never fails the command that took it
+        pass
+
+
+def unsure(d, rows, table, targets):
+    """Windows: lines for live children of an exited ledger process that no rule took for its own (spawned later
+    than ORPHAN_WINDOW_S with no tree written down, or a later holder's of a reused PID). Named, not stopped."""
+    out = {}
+    for r in rows:
+        pid, rs = r.get("pid"), _ticks(r.get("start"))
+        h = table.get(pid)
+        if not pid or not rs or (h and h["start"] == r["start"]):
+            continue
+        for c in table.values():
+            cs = _ticks(c["start"])
+            if c["ppid"] == pid and c["pid"] != pid and c["pid"] not in targets and cs and cs > rs \
+                    and not (h and c["age_s"] <= h["age_s"]) and not _users_app(c, table):
+                out.setdefault(r["label"], []).append(
+                    f"UNSURE: {d.name} {r['label']}  pid {pid} exited, but pid {c['pid']} ({c['command'][:60]}) still names "
+                    f"it as parent, started {(cs - rs) // 10**7} s after it: not stopped, check it by hand")
+    return out
+
+
 def children_of(d, skip_running=False):
     """Child task folders; skip_running leaves out children whose own state says RUNNING."""
     _, s = task_status(d)
@@ -639,8 +696,10 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     for c in ([] if label else children_of(d, skip_running=services_only)):  # a parent's wait: running children keep theirs
         cl, cb = teardown(c, services_only, dry_run, quiet=True)
         lines += cl; bad += cb
+    if not dry_run:
+        refresh_trees(d)  # Windows: before a stop command ends a wrapper and leaves its children orphans
     rows = load_ledger(d)
-    live = [r for r in rows if not r.get("stopped") and (label is None or r["label"] == label)]
+    live =[r for r in rows if not r.get("stopped") and (label is None or r["label"] == label)]
     for r in stop_order(live):  # last started first: `docker compose stop` before `docker desktop stop`
         if r.get("stop"):
             lines.append(f"{'WOULD RUN' if dry_run else 'RAN'}: {r['label']} stop: {r['stop']}"
@@ -650,8 +709,11 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     for p in sorted(targets.values(), key=lambda x: -x["rss_kb"]):
         lines.append(f"{'WOULD STOP' if dry_run else 'STOPPED'}: {d.name} {p['label']}  {describe(p)}")
     found = {p["label"] for p in targets.values()}
+    doubt = unsure(d, live, table, targets) if tempo_os.WINDOWS else {}
     for r in live:  # its process is gone and nothing of it is left: say so, so no entry goes unaccounted for
-        if r.get("pid") and r["label"] not in found and not alive(r["pid"], r.get("start"), table):
+        if r["label"] in doubt:
+            lines += doubt.pop(r["label"])  # not EXITED: something may be left that no rule could tie to it
+        elif r.get("pid") and r["label"] not in found and not alive(r["pid"], r.get("start"), table):
             lines.append(f"EXITED: {d.name} {r['label']}  pid {r['pid']} had already exited; nothing of it left")
     if not dry_run:
         left = set(kill_all(list(targets)))
@@ -676,7 +738,7 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
                     if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
                         r["stopped"] = now
                 save_ledger(d, rows)
-        if targets or any(l.startswith("RAN") for l in lines):
+        if targets or any(l.startswith(("RAN", "EXITED", "UNSURE")) for l in lines):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
                         + "".join(f"  {l}\n" for l in lines))
@@ -718,15 +780,18 @@ def start(a):
         rx, end = re.compile(a.ready), time.monotonic() + a.max
         while time.monotonic() < end:
             if rx.search(log.read_bytes()[since:].decode("utf-8", "replace")):
+                refresh_trees(d)  # Windows: the tree it runs now, kept for after its wrapper exits
                 print(f"READY: {slug}  PID: {proc.pid}  LOG: {log.as_posix()}"); return 0
             if proc.poll() is not None:
                 break
             time.sleep(0.5)
         if proc.poll() is not None:
             print(f"EXITED: {slug}  CODE: {proc.returncode}  LOG: {log.as_posix()}"); return 1
+        refresh_trees(d)
         print(f"NOT READY: {slug}  PID: {proc.pid}  after {a.max} s, still running  LOG: {log.as_posix()}"); return 1
     if proc.poll() is not None:
         print(f"EXITED: {slug}  CODE: {proc.returncode}  LOG: {log.as_posix()}"); return 1
+    refresh_trees(d)
     print(f"STARTED: {slug}  PID: {proc.pid}  LOG: {log.as_posix()}\nSTOP: tempo_procs.py stop --task {d.as_posix()} --label {slug}")
     return 0
 
@@ -750,6 +815,7 @@ def adopt(a):
         row.update(pgid=p["pgid"] if p["pgid"] == p["pid"] else None, start=p["start"], command=p["command"][:300])
     with ledger_lock(d):
         save_ledger(d, load_ledger(d) + [row])
+    refresh_trees(d)
     print(f"ADOPTED: {row['label']}" + (f"  PID: {a.pid}" if a.pid else "") + (f"  STOP: {a.stop}" if a.stop else ""))
     return 0
 
@@ -911,6 +977,7 @@ def main(argv=None):
         return adopt(a)
     if a.cmd == "list":
         d = Path(a.task).resolve()
+        refresh_trees(d)
         for r in load_ledger(d):
             print(f"{'STOPPED' if r.get('stopped') else 'LEDGER'}: {r['label']}  pid {r.get('pid')}  "
                   f"{r.get('command', '')[:100]}" + (f"  stop: {r['stop']}" if r.get("stop") else ""))

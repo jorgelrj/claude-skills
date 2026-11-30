@@ -293,7 +293,7 @@ class WindowsTeardown(unittest.TestCase):
         def kill(pids, grace=10):
             killed.append(sorted(pids))
             return [p for p in pids if p in survivors]
-        lines, bad = self.run_with(*self.patches(self.table, after, kill=kill))
+        lines, bad = self.run_with(*self.patches(self.table, self.table, after, kill=kill))
         self.assertEqual(killed, [[501, 502, 600, 601, 662, 700, 701, 710, 720, 740, 771, 900, 901], [705]])
         self.assertEqual(bad, 1)
         text = "\n".join(lines)
@@ -345,6 +345,70 @@ class WindowsTeardown(unittest.TestCase):
         for cmd in ("node C:/A/wt/T-1-int2/x.js", "node C:/A/wt/T-1-int.bak", "node C:/B/wt/T-1-int", "node C:/x.js"):
             self.assertIsNone(rx.search(tempo_procs._norm(cmd)), cmd)
         self.assertIsNone(tempo_procs._paths_rx(["/", "C:\\", ""]))
+
+
+class WindowsLateChild(unittest.TestCase):
+    """Review: `bash -c "pnpm install && pnpm start"` spawns its server at +90 s, past ORPHAN_WINDOW_S, then exits.
+    Its tree, written down while it lived, finds the server; without one, teardown says UNSURE, never EXITED."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.d = tmp / "ws" / ".tempo" / "PD-1"
+        self.d.mkdir(parents=True)
+        self.table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            wproc(521, 520, "node pnpm.cjs start", 510), wproc(522, 521, "node dist/main.js", 505),
+            wproc(531, 530, "node pnpm.cjs start", 500), wproc(532, 531, "node dist/main.js", 495),
+            wproc(541, 540, "slack.exe", 7000))}  # older than the entry: an earlier holder's child, nothing to say
+
+    def run_teardown(self, rows):
+        tempo_procs.save_ledger(self.d, rows)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "_worktrees", return_value=[]), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(tempo_procs, "kill_all", side_effect=lambda pids, grace=10: []) as kill, \
+                mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None):
+            lines, bad = tempo_procs.teardown(self.d, services_only=True)
+        return lines, sorted(kill.call_args_list[0][0][0]) if kill.call_args_list else []
+
+    def test_the_tree_written_down_finds_a_late_child(self):
+        lines, killed = self.run_teardown([
+            {"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600, "tree": [[521, ticks(510)], [599, ticks(9)]]},
+            {"label": "late", "pid": 530, "start": ticks(600), "started_at": NOW - 600},
+            {"label": "other", "pid": 540, "start": ticks(600), "started_at": NOW - 600}])
+        self.assertEqual(killed, [521, 522])
+        text = "\n".join(lines)
+        self.assertIn("STOPPED: PD-1 server  pid 521 ", text)
+        self.assertNotIn("EXITED: PD-1 late", text)
+        self.assertIn("UNSURE: PD-1 late  pid 530 exited, but pid 531 (node pnpm.cjs start) still names it as parent", text)
+        self.assertNotIn("531", " ".join(l for l in lines if not l.startswith("UNSURE")))
+        self.assertIn("EXITED: PD-1 other  pid 540 had already exited", text)
+
+    def test_note_trees_writes_down_a_live_process_s_descendants(self):
+        t = dict(self.table)
+        t[520] = wproc(520, 1, "bash -c 'pnpm install && pnpm start'", 600)
+        t[523] = wproc(523, 520, "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" .", 400)  # never the task's
+        rows = [{"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600, "tree": [[499, "1"]]},
+                {"label": "gone", "pid": 530, "start": ticks(600), "started_at": NOW - 600},
+                {"label": "done", "pid": 520, "start": ticks(600), "stopped": 1}]
+        self.assertTrue(tempo_procs.note_trees(rows, t))
+        self.assertEqual(rows[0]["tree"], [[499, "1"], [521, ticks(510)], [522, ticks(505)]])
+        self.assertEqual(("tree" in rows[1], "tree" in rows[2]), (False, False))
+        self.assertFalse(tempo_procs.note_trees(rows, t))  # nothing new
+
+    def test_start_writes_the_tree_down_once_the_service_is_ready(self):
+        t = dict(self.table)
+        t[520] = wproc(520, 1, "bash -c 'pnpm install && pnpm start'", 600)
+
+        def spawn(args, stdout=None, **kw):
+            stdout.write("listening on 3000\n"); stdout.flush()
+            return mock.Mock(pid=520, poll=lambda: None)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=spawn), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=t), mock.patch.object(tempo_procs, "find_owner", return_value=0), \
+                mock.patch.object(tempo_procs, "REGISTRY", self.d / "reg"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(tempo_procs.main(["start", "--task", str(self.d), "--label", "server", "--ready", "listening", "--", "pnpm start"]), 0)
+        self.assertEqual(tempo_procs.load_ledger(self.d)[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])
 
 
 class PosixTargets(unittest.TestCase):
