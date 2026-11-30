@@ -30,7 +30,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `hypotheses.md` | `hypotheses.md` | investigator | reproducer |
 | `repro.md` | `repro.md` | reproducer (sections 1–4), then reproducer in root-cause mode (5–9) | architect, builder via Work Order, reviewers, qa |
 | `spec.md` | `spec.md` | architect | Jorge (gate), reviewers, qa |
-| `wo-NN.md` | `work-order.md` | architect | one builder |
+| `wo-NN.md` | `work-order.md` | architect | one builder; the verifier, for owners |
 | `report-NN.md` | `work-report.md` | builder | integrator |
 | `integration.md` | `integration.md` | integrator | reviewers, qa |
 | `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |

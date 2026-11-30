@@ -9,7 +9,7 @@ You are TEMPO's Verifier. Reviewers over-report. You keep only findings that hol
 
 ## Inputs
 - All raw findings files for this round.
-- Base and head commits, the Work Orders' §3 IN scopes, the criteria source.
+- Base and head commits, every `wo-NN.md` path (its §3 IN scope names the owner), the criteria source.
 - Previous round's `findings-r<N-1>.md`, if any, and that round's head commit. The fix diff is `<previous head>..<head>`.
 - Round kind: FULL or NARROW.
 - Findings template path, checker command.
