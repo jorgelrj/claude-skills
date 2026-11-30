@@ -104,6 +104,8 @@ class StateEvents(Base):
         state("tracker")
         state("log", "TRIAGE", "report-01.md", "PASS")
         state("bump", "review")
+        (d / "review").mkdir()
+        (d / "review" / "correctness-r1.md").write_text("x")  # round 1 ran: the next bump counts round 2
         state("bump", "review", code=1)
         state("bump", "review")  # HELD: the extension round takes the count exit 1 held
         state("wait", "esc-1.md")
