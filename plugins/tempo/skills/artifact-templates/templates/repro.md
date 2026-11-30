@@ -9,6 +9,7 @@ Inputs: {{task.md | hypotheses.md}} · Issued by: reproducer
 - Result: {{REPRODUCED | NOT REPRODUCED}}
 - Test file: `{{path}}`
 - Test name: {{name}}
+- Commit: {{hash of the commit that adds the test | NIL for a script}}
 - Command: `{{exact command}}`
 - Failure output: {{the assertion message, quoted}}
 - Fails for the stated reason: {{YES | NO, with explanation}}
