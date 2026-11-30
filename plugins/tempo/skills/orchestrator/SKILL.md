@@ -304,6 +304,8 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 | REPRO-TEST | bug flow: the repro guard cannot tell which content of an old `repro.md`'s test was reviewed (3.4 Old repro tests) | the test file, its current blob and its diff against the base, and the options: (a) accept the current content as the reviewed test; (b) treat the difference as a finding against AC-2 |
 | MISSING-SOURCE | a source of truth the request or ticket names (1.3.3, 2.4) cannot be opened, and the work depends on it | what is missing, where it is named, which items depend on it, what was tried; options: (a) Jorge shares it, (b) Jorge names the stand-in per item, (c) drop those items from scope |
 
+4.1.1 Single approver. Jorge is the only approver, by design: every kind in 4.1 goes to him, and no config names a deputy. Autopilot (4.5) narrows which kinds stop; it never sends one to someone else.
+
 4.2 To raise one:
 1. Write `esc-N.md` from the template. It SHALL include a recommended option.
 1.1 LOOP-LIMIT and FIX-CHAIN: "the fix is small" is not a reason to recommend another round. Each of the last fix rounds was small too. Recommend re-spec when findings were introduced by fixes; otherwise recommend shipping known risks unless a HIGH finding is open.

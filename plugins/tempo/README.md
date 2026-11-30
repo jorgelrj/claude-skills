@@ -112,6 +112,7 @@ See `skills/config/SKILL.md` for every key and subcommand. Upgrade note: a confi
 Three gates: clarify a vague task, approve the spec (L lane, or M with open decisions), review and merge the PR.
 Seven escalations: bug won't reproduce, fix changes intended behaviour, a builder decision that changes the goal, a review or QA loop past 3 rounds, a fix chain (two review rounds in a row whose findings were caused by the last fix), anything hard to undo, a missing source (the ticket says to follow a linked ticket, attachment, design or asset TEMPO cannot open).
 Every stop comes with a recommended answer, so "yes" is always enough.
+TEMPO has one approver by design: Jorge answers every gate and escalation, merges, and runs distill, sweep and config. There is no deputy and no approvers setting; autopilot (below) is the only way to answer fewer stops.
 
 ### Autopilot (`--auto`, 0.9.0)
 
