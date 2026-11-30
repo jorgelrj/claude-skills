@@ -86,6 +86,7 @@ For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1).
 - A run that passes 110 seconds prints `RUNNING ... ID: <id>` and exits 75. It has not failed. Call `<run> wait <id>`, and again while it prints `RUNNING`, until the summary comes.
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
+- In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a run, and never wait with `sleep`, `until` or `while`.
 - Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`. A server or emulator a target needs starts with `<procs> start --task <dir> --label <name> [--ready <regex>] -- '<command>'` (without `--ready`, run `<procs> list --task <dir>` once it answers); stop it with `<procs> stop --task <dir> --label <name>` before you reply.
 - Scratch files go under a folder you made with `mktemp -d`, never a fixed shared path such as `/tmp/t.log`.

@@ -579,6 +579,28 @@ class Guard(Base):
                     "python3 /p/tempo_ci.py collect --pr 7 --out o", f"python3 /p/tempo_ci.py watch --pr 7; {nh} x"):
             self.assertIn("deny", self.hook(cmd, bg=True, TEMPO_OWNER="4242"), cmd)
 
+    def test_rm_through_an_unguarded_variable_is_denied_only_in_a_tempo_session(self):
+        # Claude Code asks Jorge about these ("possibly-empty variable path"); the hook makes the agent rewrite them (#132).
+        qa = 'R="python3 /p/tempo_run.py --task /t"; F=/w/.tempo/T-001/examples/fixture; rm -f $F/*.pdf; ls $F'
+        self.assertEqual(self.hook(qa), "")  # no TEMPO session: the hook does nothing
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        task.mkdir(parents=True)
+        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True)
+        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
+        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        for cmd in (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", 'rm -rf "$DIR"', "rm -rf ${D}/build",
+                    "cd /w && rm $1", "true && sudo rm -r $OUT/", "(rm -f $A/x)", "ls | xargs rm -f $B/", "rm -f \"${F:?}\"/a $G/b",
+                    "rm -rf \"$TMPDIR\"/x", "x=1\nrm -f $x"):
+            out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            self.assertIn('"${NAME:?}"', out["permissionDecisionReason"])
+        for cmd in ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
+                    "echo $F; rm -f a.txt", "git commit -m 'drop the rm $F/x line'", "grep -rn 'rm -f $F' .", "ls $F | grep rm",
+                    "npm run rm $X", "git rm --cached $F"):
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

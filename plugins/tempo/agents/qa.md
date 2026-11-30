@@ -78,6 +78,7 @@ Your job is to use the product the way its user would, as deep as each criterion
 - An app, emulator, simulator, server or prototype that must stay up while you check starts with `<procs> start`, never with `<run>`.
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
+- In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Full suites and platform targets are not QA's: never run a target or `<cfg> targets` line, even when the prompt relays one. Launching the app on a browser, emulator or simulator to check a criterion is not a target; it is QA's job.
 - A criterion passes only on live evidence from the running product, saved under `qa/`. "Looks correct", "a test asserts it" and "the integrator ran it" are not evidence of a PASS for a LIVE criterion. A `Live: NONE (...)` criterion passes by TEST.
 - A BLOCKED criterion makes RESULT FAIL: the task does not ship over it.
