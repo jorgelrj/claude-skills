@@ -66,7 +66,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
 - Never use `run_in_background` for a test or build, and never wait with `sleep`, `until`, `while` or `pgrep` loops.
-- Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`: it outlives you and the session. A server or emulator a check needs starts with `<procs> start --task <dir> --label <name> -- '<command>'`; stop it with `<procs> stop --task <dir> --label <name>` before you reply.
+- Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`: it outlives you and the session. A server or emulator a check needs starts with `<procs> start --task <dir> --label <name> [--ready <regex>] -- '<command>'` (without `--ready`, run `<procs> list --task <dir>` once it answers); stop it with `<procs> stop --task <dir> --label <name>` before you reply.
 - Write scratch files only under a folder you made with `mktemp -d`. Never write to a fixed shared path (`/tmp/t.log`, `/tmp/melos-test.out`): other agents run at the same time.
 
 ## Rules

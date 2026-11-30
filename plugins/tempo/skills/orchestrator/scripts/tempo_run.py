@@ -354,11 +354,14 @@ def worker(run, opts, cmd):
     waited += named_wait
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
-    log, code = Path(opts["log"]), 0
+    log, code, job, began = Path(opts["log"]), 0, None, time.time()
     try:
         with open(log, "w", encoding="utf-8") as out:
             args = (tempo_os.shell(cmd[0]) if len(cmd) == 1 else cmd)
             proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=opts["cwd"])
+            job = tempo_os.hold_job(proc.pid)  # Windows: keeps the command's job reachable after the command exits
+            # for the reaps: PID, the clock before the spawn, and (Windows) its exact creation ticks
+            (run / "command").write_text(f"{proc.pid} {began} {tempo_os.start_ticks(proc) or ''}".rstrip(), encoding="utf-8")
             try:
                 code = proc.wait(timeout=opts["timeout"])
             except subprocess.TimeoutExpired:
@@ -380,7 +383,8 @@ def worker(run, opts, cmd):
     if code < 0:
         code = 128 - code  # died from a signal: the code a shell reports
     killed = code in (137, 143) and not (run / "stopped").exists()
-    stopped, kept = reap_leftovers(run.name, locals().get("proc"))
+    stopped, kept = reap_leftovers(run.name, locals().get("proc"), started=began, job=job, command=command_of(run))
+    tempo_os.close_job(job)
 
     fails, total, tail = summary(log, opts["tail"])
     rows = [f"RUN: {opts['label']}  EXIT: {code}  TIME: {clock(took)}  WAITED: {clock(waited + load_wait)}  LOG: {log.as_posix()}",
@@ -413,14 +417,35 @@ def worker(run, opts, cmd):
     tempo_os.replace(tmp, run / "result.txt")  # last: its presence means the run is over
 
 
-def reap_leftovers(run_id, proc):
-    """Stop what the command left running: processes marked with this run, or in its process group."""
+def command_of(run):
+    """(pid, creation ticks as the process table gives them) of the command the worker started, as it wrote them
+    down; the clock before the spawn stands in when the creation time could not be read. None before that."""
+    try:
+        f = (Path(run) / "command").read_text(encoding="utf-8").split()
+        return int(f[0]), f[2] if len(f) > 2 else str(tempo_procs.win_ticks(float(f[1])))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def reap_leftovers(run_id, proc, worker=None, started=None, job=None, command=None):
+    """Stop what the command left running: processes marked with this run, or in its process group.
+    Windows has neither: there it is what descends from the command `proc` or, when the worker died, from the
+    `worker` PID (each started at `started`, epoch seconds) and from the `command` the worker wrote down
+    (command_of: pid, creation ticks), their orphans included (tempo_procs.win_targets), and whatever is still in the command's `job`."""
     try:
         table = tempo_procs.snapshot()
         mine = tempo_procs.protected(table)
-        group = proc.pid if proc is not None else None
-        hits = [p for p in table.values() if p["pid"] not in mine and
-                (tempo_procs.marks(p)["run"] == run_id or (group and group in (p["pgid"], p["ppid"] if tempo_os.WINDOWS else None)))]
+        if tempo_os.WINDOWS:
+            cmd_pid, cmd_start = command or (None, None)
+            starts = [(pid, str(tempo_procs.win_ticks(started)) if started else None)
+                      for pid in (proc.pid if proc is not None else None, worker) if pid and pid != cmd_pid]
+            rows = [{"label": "run", "pid": pid, "start": at} for pid, at in starts + [(cmd_pid, cmd_start)] if pid and at]
+            found = set(tempo_procs.win_targets(table, rows, mine)) | set(tempo_os.job_pids(job))
+            hits = [p for p in table.values() if p["pid"] in found and p["pid"] not in mine]
+        else:
+            group = proc.pid if proc is not None else None
+            hits = [p for p in table.values() if p["pid"] not in mine and
+                    (tempo_procs.marks(p)["run"] == run_id or (group and group == p["pgid"]))]
         kept = [p for p in hits if KEEP_DAEMONS.search(p["command"])]
         gone = [p for p in hits if p not in kept]
         tempo_procs.kill_all([p["pid"] for p in gone], grace=5)
@@ -441,7 +466,8 @@ def wait(run, max_seconds):
             # not while `stop` is at work: it writes its own STOPPED summary
             if not alive(opts.get("pid")) and not (run / "result.txt").exists() and not (run / "stopped").exists():
                 print(f"tempo_run: the worker for {opts['label']} died; see {opts['log']}", file=sys.stderr)
-                stopped, _ = reap_leftovers(run.name, None)  # the command may outlive its worker, and the caller runs it again
+                # the command may outlive its worker, and the caller runs it again
+                stopped, _ = reap_leftovers(run.name, None, worker=opts.get("pid"), started=opts["started"], command=command_of(run))
                 (run / "code").write_text("1", encoding="utf-8")
                 run_end(run, opts, 1, time.time() - opts["started"], killed=True, leftovers=len(stopped))
                 # written down, so the next wait prints the same and the event is logged once
@@ -473,6 +499,11 @@ def stop(run):
     groups = {p["pgid"] for p in table.values() if p["ppid"] in worker}
     pids = [p["pid"] for p in table.values() if p["pid"] not in mine and
             (p["pid"] in worker or p["pgid"] in groups or tempo_procs.marks(p)["run"] == run.name)]
+    if tempo_os.WINDOWS:  # no process groups: the worker's whole tree, and the orphans of what in it exited
+        rows = [{"label": "run", "pid": w, "start": table[w]["start"]} for w in worker]
+        pid, at = command_of(run) or (None, None)  # the command, when it exited before its children
+        rows += [{"label": "run", "pid": pid, "start": at}] if pid else []
+        pids += [p for p in tempo_procs.win_targets(table, rows, mine) if p not in pids]
     left = tempo_procs.kill_all(pids, grace=5)
     if not (run / "result.txt").exists():  # the worker died before it wrote a summary
         (run / "code").write_text("130", encoding="utf-8")

@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 The process table is a fake one and the cache a temp folder: no real session or process is touched.
 """
+import contextlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -148,6 +150,340 @@ class Ledger(unittest.TestCase):
             self.assertEqual(tempo_procs.main(["adopt", "--task", str(d), "--label", "db", "--stop", "docker compose down"]), 2)
             self.assertEqual(tempo_procs.main(["start", "--task", str(d), "--label", "db", "--stop", "adb emu kill", "--", "true"]), 2)
         self.assertEqual(tempo_procs.load_ledger(d), [])
+
+
+class StopOrder(unittest.TestCase):
+    def test_stop_commands_run_last_started_first(self):
+        """Issue #96: `docker desktop stop` ran before `docker compose stop`, which then failed."""
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "T-001"
+        d.mkdir()
+        tempo_procs.save_ledger(d, [{"label": "docker", "started_at": 10, "stop": "docker desktop stop", "owner": 4242},
+                                    {"label": "server", "started_at": 30, "owner": 4242},
+                                    {"label": "compose", "started_at": 20, "stop": "docker compose -p t stop", "owner": 4242},
+                                    {"label": "seed", "started_at": 20, "stop": "true", "owner": 4242}])
+        ran = []
+        with mock.patch.object(tempo_procs, "run_stop_cmd", side_effect=lambda r: ran.append(r["label"]) or "exit 0"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={}):
+            lines, bad = tempo_procs.teardown(d)
+        self.assertEqual((ran, bad), (["seed", "compose", "docker"], 0))  # equal start times: the later row first
+        self.assertEqual([l.split(" stop:")[0] for l in lines], ["RAN: seed", "RAN: compose", "RAN: docker"])
+        # the SessionEnd hook hands its reaper the same order
+        for r in (rows := tempo_procs.load_ledger(d)):
+            r.pop("stopped")
+        tempo_procs.save_ledger(d, rows)
+        (tmp / "sessions").mkdir()
+        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
+                mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
+            tempo_procs.session_end()
+        job = json.loads(Path(popen.call_args[0][0][-1]).read_text())
+        self.assertEqual([r["label"] for r in job["stops"]], ["seed", "compose", "docker"])
+
+
+NOW = time.time()
+
+
+def ticks(age):
+    """Creation ticks (0.1 us since year 1, UTC) of a process `age` seconds old, as _parse_win's "start"."""
+    return str(tempo_procs.win_ticks(NOW - age))
+
+
+def wproc(pid, ppid, command, age, start=None, exe=""):
+    """A row as _parse_win gives it: no marks, pgid is the pid, start is the creation ticks."""
+    return {"pid": pid, "ppid": ppid, "pgid": pid, "rss_kb": 1024, "uid": -1, "age_s": age, "start": start or ticks(age),
+            "command": command, "exe": exe, "env": "", "cwd": None}
+
+
+WT = "C:/POD1UM/ws/.tempo/worktrees"
+RUN = "C:\\Users\\j\\AppData\\Local\\Temp\\tempo-run-abc"
+
+
+class WindowsTeardown(unittest.TestCase):
+    """Issue #96: on Windows a `bash -c "cd <wt> && pnpm start"` wrapper that exited left pnpm and node running,
+    teardown printed nothing for it, and the worktree could not be removed."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.d = tmp / "ws" / ".tempo" / "PD-1090"
+        self.d.mkdir(parents=True)
+        now = NOW
+        tempo_procs.save_ledger(self.d, [
+            {"label": "server", "pid": 500, "start": ticks(600), "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
+            {"label": "web", "pid": 600, "start": ticks(290), "started_at": now - 290},
+            {"label": "gone", "pid": 650, "start": ticks(300), "started_at": now - 300},
+            {"label": "reused", "pid": 660, "start": ticks(600), "started_at": now - 600},
+            {"label": "old", "pid": 670, "start": ticks(900), "started_at": now - 900, "stopped": now - 800}])
+        (self.d / "events.jsonl").write_text(json.dumps({"ev": "run", "dir": RUN}) + "\n" + json.dumps({"ev": "stage"}) + "\n")
+        explorer, claude = "C:\\WINDOWS\\Explorer.EXE", "\"C:\\Users\\j\\.local\\bin\\claude.exe\" --resume"
+        wtw = WT.replace("/", "\\") + "\\PD-1090-int"
+        self.table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            # the server wrapper 500 exited; what it spawned still names it as parent
+            wproc(501, 500, "node C:\\Users\\j\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs start", 598),
+            wproc(502, 501, "node dist/main.js", 589),
+            wproc(503, 500, "svchost.exe -k netsvcs", 5000),  # older than the entry: an earlier holder of PID 500's child
+            # review: 500 was reused by an updater that has exited too; its app names 500 as parent, started long after
+            wproc(504, 500, "\"C:\\Users\\j\\AppData\\Local\\slack\\app-4.41\\slack.exe\"", 300), wproc(505, 504, "slack.exe --type=renderer", 299),
+            wproc(600, 1, "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"node serve.js\"", 290), wproc(601, 600, "node serve.js", 289),
+            wproc(660, 1, "notepad.exe", 100),  # a later process holds the entry's PID
+            wproc(661, 660, "notepad child", 50), wproc(662, 660, "node left by the old 660", 597),
+            wproc(663, 660, "slack.exe", 300),  # older than the holder, but not spawned by the entry's own process
+            # review: a bash that runs in the worktree and opens an editor and Claude Code: neither is the task's
+            wproc(740, 999, "bash -c 'cd /c/POD1UM/ws/.tempo/worktrees/PD-1090-int && code . && claude'", 70),
+            wproc(741, 740, "\"C:\\Users\\j\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\" .", 69),
+            wproc(742, 741, "Code.exe --type=renderer", 68),
+            wproc(743, 740, claude, 69), wproc(744, 743, "bash -c 'git status'", 10),
+            # review: what Jorge opens from the desktop on a worktree is his, whatever the app
+            wproc(760, 1, explorer, 8000),
+            wproc(750, 760, f"\"C:\\Program Files\\Android\\Android Studio\\bin\\studio64.exe\" {wtw}", 600),
+            wproc(751, 760, f"pwsh.exe -NoExit -WorkingDirectory {wtw}", 600),
+            wproc(753, 760, "WindowsTerminal.exe", 600), wproc(752, 753, f"cmd.exe /k cd /d {wtw}", 500),
+            wproc(754, 760, f"\"C:\\Program Files\\Sublime Text\\sublime_text.exe\" {wtw}", 500),
+            # but what Claude Code runs there, launched from the desktop too, is the task's
+            wproc(770, 753, claude, 400), wproc(771, 770, f"bash -c 'cd {WT}/PD-1090-int && pnpm test'", 50),
+            wproc(700, 999, f"node {WT.replace('/', chr(92))}\\PD-1090-int\\node_modules\\vitest\\vitest.mjs run", 120),
+            wproc(701, 700, "node worker.js", 110),
+            wproc(710, 1, f"bash -c 'cd /c/POD1UM/ws/.tempo/worktrees/PD-1090-wo-01 && make'", 60),
+            wproc(720, 1, "esbuild --service", 60, exe=f"{WT}/PD-1090-int/node_modules/@esbuild/win32-x64/esbuild.exe"),
+            wproc(800, 1, f"node {WT}/PD-10900-int/x.js", 60),  # another task whose id starts the same
+            wproc(801, 1, f"\"C:\\Users\\j\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\" {WT}/PD-1090-int", 60),
+            wproc(802, 1, f"node C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js --add-dir {WT}/PD-1090-int", 60),
+            wproc(900, 1, f"python tempo_run.py --worker {RUN}", 30), wproc(901, 900, "pnpm test", 29),
+            wproc(902, 1, f"python tempo_run.py --worker {RUN}d", 30),  # another run whose folder starts the same
+            wproc(903, 1, f"python tempo_run.py wait {RUN}", 30))}  # names the run but is no worker
+        self.wts = [f"{WT}/PD-1090-int", f"{WT}/PD-10900-int", f"{WT}/PD-1090-wo-01", f"{WT}/PD-1090-repro-x"]
+
+    def patches(self, *snaps, kill=None):
+        return [mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True),
+                mock.patch.object(tempo_procs, "_worktrees", return_value=self.wts),
+                mock.patch.object(tempo_procs, "snapshot", side_effect=list(snaps)),
+                mock.patch.object(tempo_procs, "kill_all", side_effect=kill or (lambda pids, grace=10: [])),
+                mock.patch.object(tempo_procs, "run_stop_cmd", return_value="exit 0"),
+                mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None)]  # no msvcrt here
+
+    def run_with(self, *patches, **kw):
+        with patched(patches):
+            return tempo_procs.teardown(self.d, **kw)
+
+    def test_finds_orphans_of_an_exited_wrapper_and_what_runs_in_the_worktrees(self):
+        found = {pid: p["label"] for pid, p in self._targets().items()}
+        self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused",
+                                 700: "worktree", 701: "worktree", 710: "worktree", 720: "worktree", 740: "worktree",
+                                 771: "worktree", 900: "run", 901: "run"})
+        # a services stop leaves runs and worktree processes alone, but still finds the wrapper's orphans
+        found = {pid: p["label"] for pid, p in self._targets(services_only=True).items()}
+        self.assertEqual(found, {501: "server", 502: "server", 600: "web", 601: "web", 662: "reused"})
+
+    def _targets(self, **kw):
+        with patched([mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True),
+                              mock.patch.object(tempo_procs, "_worktrees", return_value=self.wts)]):
+            return tempo_procs.task_targets(self.d, self.table, **kw)
+
+    def test_teardown_reports_each_entry_and_fails_on_a_survivor(self):
+        survivors = {502}
+        respawn = wproc(705, 1, f"node {WT}/PD-1090-int/node_modules/.bin/nodemon", 1)
+        after = {4: self.table[4], 502: self.table[502], 705: respawn, 800: self.table[800]}
+        killed = []
+
+        def kill(pids, grace=10):
+            killed.append(sorted(pids))
+            return [p for p in pids if p in survivors]
+        lines, bad = self.run_with(*self.patches(self.table, self.table, after, kill=kill))
+        self.assertEqual(killed, [[501, 502, 600, 601, 662, 700, 701, 710, 720, 740, 771, 900, 901], [705]])
+        self.assertEqual(bad, 1)
+        text = "\n".join(lines)
+        for label, pid in (("server", 501), ("server", 502), ("web", 600), ("worktree", 700), ("run", 901), ("worktree", 705)):
+            self.assertIn(f"STOPPED: PD-1090 {label}  pid {pid} ", text)
+        self.assertIn("EXITED: PD-1090 gone  pid 650 had already exited", text)
+        self.assertNotIn("EXITED: PD-1090 server", text)  # its orphans were found
+        self.assertNotIn("PD-1090 old", text)  # stopped earlier
+        self.assertEqual([l for l in lines if l.startswith("FAILED")], ["FAILED: PD-1090 server  pid 502 still running after taskkill"])
+        self.assertIn("FAILED: PD-1090 server", (self.d / "procs.log").read_text())
+        self.assertTrue(all("stopped" in r for r in tempo_procs.load_ledger(self.d)))
+
+    def test_session_end_takes_the_orphans_of_its_own_entries(self):
+        tmp = self.d.parent.parent.parent
+        (tmp / "sessions").mkdir()
+        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(self.d)]))
+        rows = tempo_procs.load_ledger(self.d)
+        for r in rows:
+            r["owner"] = 4242 if r["label"] == "server" else 77
+        tempo_procs.save_ledger(self.d, rows)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "HOME_CACHE", tmp), \
+                mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
+                mock.patch.object(tempo_procs.tempo_os, "spawn") as popen:
+            tempo_procs.session_end()
+        self.assertEqual(sorted(json.loads(Path(popen.call_args[0][0][-1]).read_text())["pids"]), [501, 502])
+
+    def test_task_paths_reads_git_state_and_events(self):
+        tmp = self.d.parent.parent.parent
+        repo = tmp / "ws"
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True)
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        for n in ("PD-1090-int", "PD-1090-wo-02", "PD-10900-int", "PD-1090-int-old"):
+            git("worktree", "add", "-q", "--detach", str(repo / ".tempo" / "worktrees" / n))
+        (self.d / "state.json").write_text(json.dumps({"status": "RUNNING", "work_orders": {
+            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}}))
+        wts, runs = tempo_procs.task_paths(self.d)
+        root = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip())
+        self.assertEqual(sorted(wts), sorted([f"{WT}/PD-1090-wo-01", str(root / ".tempo" / "worktrees" / "PD-1090-int"),
+                                              str(root / ".tempo" / "worktrees" / "PD-1090-wo-02")]))
+        self.assertEqual(runs, [RUN])
+
+    def test_paths_match_whole_folders_in_any_spelling(self):
+        rx = tempo_procs._paths_rx(["C:\\A\\wt\\T-1-int", "/", "C:/"])
+        for cmd in ("node C:/A/wt/T-1-int/x.js", "\"C:\\a\\WT\\t-1-int\" run", "bash -c 'cd /c/A/wt/T-1-int && x'", "x C:/A/wt/T-1-int"):
+            self.assertTrue(rx.search(tempo_procs._norm(cmd)), cmd)
+        for cmd in ("node C:/A/wt/T-1-int2/x.js", "node C:/A/wt/T-1-int.bak", "node C:/B/wt/T-1-int", "node C:/x.js"):
+            self.assertIsNone(rx.search(tempo_procs._norm(cmd)), cmd)
+        self.assertIsNone(tempo_procs._paths_rx(["/", "C:\\", ""]))
+
+
+class WindowsLateChild(unittest.TestCase):
+    """Review: `bash -c "pnpm install && pnpm start"` spawns its server at +90 s, past ORPHAN_WINDOW_S, then exits.
+    Its tree, written down while it lived, finds the server; without one, teardown says UNSURE, never EXITED."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.d = tmp / "ws" / ".tempo" / "PD-1"
+        self.d.mkdir(parents=True)
+        self.table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            wproc(521, 520, "node pnpm.cjs start", 510), wproc(522, 521, "node dist/main.js", 505),
+            wproc(531, 530, "node pnpm.cjs start", 500), wproc(532, 531, "node dist/main.js", 495),
+            wproc(541, 540, "slack.exe", 7000))}  # older than the entry: an earlier holder's child, nothing to say
+
+    def run_teardown(self, rows):
+        tempo_procs.save_ledger(self.d, rows)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "_worktrees", return_value=[]), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(tempo_procs, "kill_all", side_effect=lambda pids, grace=10: []) as kill, \
+                mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None):
+            lines, bad = tempo_procs.teardown(self.d, services_only=True)
+        return lines, sorted(kill.call_args_list[0][0][0]) if kill.call_args_list else []
+
+    def test_the_tree_written_down_finds_a_late_child(self):
+        lines, killed = self.run_teardown([
+            {"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600, "tree": [[521, ticks(510)], [599, ticks(9)]]},
+            {"label": "late", "pid": 530, "start": ticks(600), "started_at": NOW - 600},
+            {"label": "other", "pid": 540, "start": ticks(600), "started_at": NOW - 600}])
+        self.assertEqual(killed, [521, 522])
+        text = "\n".join(lines)
+        self.assertIn("STOPPED: PD-1 server  pid 521 ", text)
+        self.assertNotIn("EXITED: PD-1 late", text)
+        self.assertIn("UNSURE: PD-1 late  pid 530 exited, but pid 531 (node pnpm.cjs start) still names it as parent", text)
+        self.assertNotIn("531", " ".join(l for l in lines if not l.startswith("UNSURE")))
+        self.assertIn("EXITED: PD-1 other  pid 540 had already exited", text)
+
+    def test_note_trees_writes_down_a_live_process_s_descendants(self):
+        t = dict(self.table)
+        t[520] = wproc(520, 1, "bash -c 'pnpm install && pnpm start'", 600)
+        t[523] = wproc(523, 520, "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" .", 400)  # never the task's
+        for n, exe in enumerate(("chrome", "msedge", "firefox", "brave", "opera")):  # `vite --open`: Jorge's browser
+            t[524 + n] = wproc(524 + n, 521, f"\"C:\\Program Files\\B\\{exe}.exe\" http://localhost:5173", 300)
+        rows = [{"label": "server", "pid": 520, "start": ticks(600), "started_at": NOW - 600,
+                 "tree": [[499, "1"], [521, ticks(510)]]},  # 499 has exited since: dropped, not kept forever
+                {"label": "gone", "pid": 530, "start": ticks(600), "started_at": NOW - 600},
+                {"label": "done", "pid": 520, "start": ticks(600), "stopped": 1}]
+        self.assertTrue(tempo_procs.note_trees(rows, t))
+        self.assertEqual(rows[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])
+        self.assertEqual(("tree" in rows[1], "tree" in rows[2]), (False, False))
+        self.assertFalse(tempo_procs.note_trees(rows, t))  # nothing new
+
+    def test_start_writes_the_tree_down_once_the_service_is_ready(self):
+        t = dict(self.table)
+        t[520] = wproc(520, 1, "bash -c 'pnpm install && pnpm start'", 600)
+
+        def spawn(args, stdout=None, **kw):
+            stdout.write("listening on 3000\n"); stdout.flush()
+            return mock.Mock(pid=520, poll=lambda: None)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=spawn), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=t), mock.patch.object(tempo_procs, "find_owner", return_value=0), \
+                mock.patch.object(tempo_procs, "REGISTRY", self.d / "reg"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(tempo_procs.main(["start", "--task", str(self.d), "--label", "server", "--ready", "listening", "--", "pnpm start"]), 0)
+        self.assertEqual(tempo_procs.load_ledger(self.d)[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])
+
+
+class PosixTargets(unittest.TestCase):
+    def test_marks_groups_and_an_adopted_pid_each_carry_their_label(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "T-001"
+        d.mkdir()
+        t = tempo_procs.tag(d)
+        now = time.time()
+        tempo_procs.save_ledger(d, [{"label": "api", "pid": 50, "pgid": 50, "start": "x", "started_at": now - 60},
+                                    {"label": "db", "pid": 70, "pgid": None, "start": "s70", "started_at": now - 60},
+                                    {"label": "gone", "pid": 80, "pgid": 80, "start": "s80", "started_at": now - 60}])
+        table = {p["pid"]: p for p in (
+            proc(50, 1, "node api", f"TEMPO_TAG={t} TEMPO_SVC=api"), dict(proc(51, 50, "node child"), pgid=50),
+            proc(60, 1, "jest", f"TEMPO_TAG={t} TEMPO_RUN=r1"), dict(proc(70, 1, "postgres"), start="s70"),
+            proc(90, 1, "node other", "TEMPO_TAG=0123456789ab TEMPO_SVC=api"))}
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", False), mock.patch.object(tempo_procs, "_worktrees") as wt:
+            got = {pid: p["label"] for pid, p in tempo_procs.task_targets(d, table).items()}
+            self.assertEqual(got, {50: "api", 51: "api", 60: "run", 70: "db"})
+            got = {pid: p["label"] for pid, p in tempo_procs.task_targets(d, table, services_only=True).items()}
+            self.assertEqual(got, {50: "api", 51: "api", 70: "db"})
+        wt.assert_not_called()  # no worktree lookup off Windows
+        with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "kill_all", return_value=[51]) as kill:
+            lines, bad = tempo_procs.teardown(d)
+        self.assertEqual((sorted(kill.call_args[0][0]), bad), ([50, 51, 60, 70], 1))
+        self.assertIn("EXITED: T-001 gone  pid 80 had already exited; nothing of it left", lines)
+        self.assertIn("FAILED: T-001 api  pid 51 still running after SIGKILL", lines)
+
+
+class Sweep(unittest.TestCase):
+    """#108: a bare `claude` in NEVER_RE hid every orphan with `.claude` in a path, and on Windows (no working
+    directory) nothing running in a .tempo worktree was ever SUSPECT."""
+
+    def sweep(self, table, windows=False):
+        out = io.StringIO()
+        a = mock.Mock(kill=False, kill_pid=None, min_age=30, all_users=False)
+        with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", windows), mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "registry", return_value={}), mock.patch.object(tempo_procs.tempo_os, "uid", return_value=0), \
+                mock.patch.object(sys, "stdout", out):
+            tempo_procs.sweep(a)
+        return {int(l.split("pid ")[1].split()[0]) for l in out.getvalue().splitlines() if l.startswith("SUSPECT: ") and "pid " in l}
+
+    def test_claude_itself_is_never_suspect_but_a_dot_claude_path_can_be(self):
+        old = 3 * 3600
+        table = {p["pid"]: dict(p, age_s=old) for p in (
+            proc(1, 0, "/sbin/launchd"),
+            proc(10, 1, "node /Users/j/repo/.claude/skills/env/server.js --watch"),
+            proc(11, 1, "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --watch"),
+            proc(12, 1, "/Users/j/.local/bin/claude --resume --remote-debugging-port=9"),
+            proc(13, 1, "vim claude.md --watch"))}
+        self.assertEqual(self.sweep(table), {10, 13})
+
+    def test_on_windows_a_worktree_in_the_command_line_marks_a_suspect(self):
+        table = {p["pid"]: p for p in (
+            wproc(4, 0, "System", 9000),
+            wproc(20, 777, "node C:\\r\\.tempo\\worktrees\\T-1-int\\node_modules\\x\\cli.js", 3600),
+            wproc(21, 777, "node C:\\r\\.tempo\\T-1\\notes.js", 3600),  # a task folder, not a worktree
+            wproc(22, 777, "node C:\\r\\.tempo\\worktrees\\T-1-int\\x.js", 60))}  # too young
+        for p in table.values():
+            p["uid"] = 0
+        self.assertEqual(self.sweep(table, windows=True), {20})
+
+
+@contextlib.contextmanager
+def patched(cms):
+    """Enter a list of patches as one with-block."""
+    with contextlib.ExitStack() as stack:
+        for c in cms:
+            stack.enter_context(c)
+        yield
 
 
 if __name__ == "__main__":

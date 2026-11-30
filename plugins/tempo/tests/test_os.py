@@ -73,14 +73,16 @@ class GitBash(unittest.TestCase):
 class WindowsTable(unittest.TestCase):
     def test_parses_the_powershell_lines(self):
         now = 63_900_000_000.0  # seconds since year 1
-        text = ("4\t0\t155648\t0\tSystem\r\n"
-                f"812\t4\t52428800\t{int((now - 90) * 1e7)}\t\"C:\\Users\\a b\\.local\\bin\\claude.exe\" --resume\r\n"
-                f"900\t812\t2048\t{int((now - 5) * 1e7)}\tpython  tempo_run.py\twith a tab\r\n"
+        text = ("4\t0\t155648\t0\t\tSystem\r\n"
+                f"812\t4\t52428800\t{int((now - 90) * 1e7)}\tC:\\Users\\a b\\.local\\bin\\claude.exe\t\"C:\\Users\\a b\\.local\\bin\\claude.exe\" --resume\r\n"
+                f"900\t812\t2048\t{int((now - 5) * 1e7)}\t\tpython  tempo_run.py\twith a tab\r\n"
                 "garbage line\r\n")
         t = tempo_procs._parse_win(text, now)
         self.assertEqual(sorted(t), [4, 812, 900])
         self.assertEqual((t[812]["ppid"], t[812]["pgid"], t[812]["rss_kb"], t[812]["age_s"]), (4, 812, 51200, 90))
+        self.assertEqual((t[812]["exe"], t[4]["exe"]), ("C:\\Users\\a b\\.local\\bin\\claude.exe", ""))
         self.assertEqual(t[900]["command"], "python  tempo_run.py\twith a tab")
+        self.assertIn("ExecutablePath", tempo_procs.WIN_PS)
         self.assertEqual(t[4]["age_s"], 0)
         self.assertTrue(tempo_procs.is_claude(812, t))
         self.assertEqual(tempo_procs.find_owner(t, 900), 812)
@@ -90,6 +92,27 @@ class WindowsTable(unittest.TestCase):
             "C:\\Users\\x\\.local\\bin\\claude.exe", "\"C:\\Program Files\\nodejs\\node.exe\" C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js",
             "/usr/local/bin/claude --resume", "claude", "vim claude.md", "C:\\tools\\claudette.exe"])}
         self.assertEqual([tempo_procs.is_claude(i, table) for i in table], [True, True, True, True, False, False])
+
+
+class WindowsJobName(unittest.TestCase):
+    """#108: the job was named by PID alone, so a later process with a reused PID reached the old job's leftovers."""
+
+    def test_the_name_carries_the_start_time_and_kill_opens_only_that_one(self):
+        self.assertNotEqual(tempo_os._job_name(42, 1), tempo_os._job_name(42, 2))
+        self.assertTrue(tempo_os._job_name(42, 1).startswith("Local\\tempo-42-"))
+        opened = []
+        k32 = mock.Mock()
+        k32.OpenJobObjectW.side_effect = lambda access, inherit, name: opened.append(name) or 0
+        with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "_k32", return_value=k32), \
+                mock.patch.object(tempo_os, "_created", return_value=777), mock.patch.object(tempo_os.subprocess, "run") as run:
+            tempo_os.kill(42)
+            self.assertEqual(opened, [tempo_os._job_name(42, 777)])
+            self.assertEqual(run.call_args[0][0], ["taskkill", "/PID", "42", "/T", "/F"])
+            opened.clear()
+            with mock.patch.object(tempo_os, "_created", return_value=None):  # gone, or not ours to read: no job by PID alone
+                tempo_os.kill(42)
+            self.assertEqual(opened, [])
+        self.assertEqual(tempo_os.job_pids(None), [])
 
 
 @unittest.skipUnless(tempo_os.WINDOWS, "job objects are Windows only")

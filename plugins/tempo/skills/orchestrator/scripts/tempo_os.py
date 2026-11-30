@@ -78,7 +78,7 @@ def kill(pid, force=False, group=False):
             # Open the job first: its name dies with the process that holds it. Kill the tree before the job, while
             # its parent links hold: an app-execution-alias program (a Store or install-manager python.exe) starts
             # outside the job.
-            job = _job(int(pid))
+            job = _job(pid)
             subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True, timeout=30)
             if job:
                 _k32().TerminateJobObject(job, 1)
@@ -103,7 +103,7 @@ def spawn(args, **kw):
     child = ctypes.c_void_p(int(proc._handle))
     try:
         k32 = _k32()
-        job = ctypes.c_void_p(k32.CreateJobObjectW(None, _job_name(proc.pid)))
+        job = ctypes.c_void_p(k32.CreateJobObjectW(None, _job_name(proc.pid, _created(handle=child))))
         if job.value:
             k32.AssignProcessToJobObject(job, child)
             k32.DuplicateHandle(ctypes.c_void_p(k32.GetCurrentProcess()), job, child,
@@ -117,17 +117,79 @@ def spawn(args, **kw):
 def _k32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateJobObjectW.restype = k32.OpenJobObjectW.restype = k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.restype = ctypes.c_void_p
     return k32
 
 
-def _job_name(pid):
-    # shortcut: named by PID, so a reused PID reaches leftovers of the old job; key by start time if that bites
-    return f"Local\\tempo-{pid}"
+def _job_name(pid, created):
+    """Named by PID and creation time: a later process that reuses the PID never reaches the old job."""
+    return f"Local\\tempo-{pid}-{created}"
 
 
-def _job(pid):
-    h = _k32().OpenJobObjectW(0x0008, False, _job_name(pid))  # JOB_OBJECT_TERMINATE
+def _created(pid=None, handle=None):
+    """Creation time (FILETIME ticks) of a live process, from its handle or its PID; None when gone or unreadable."""
+    k32 = _k32()
+    h = handle if handle is not None else k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        t = [ctypes.c_ulonglong() for _ in range(4)]  # creation, exit, kernel, user
+        return t[0].value if k32.GetProcessTimes(ctypes.c_void_p(getattr(h, "value", h)), *map(ctypes.byref, t)) else None
+    finally:
+        if handle is None:
+            k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def start_ticks(proc):
+    """Windows: creation time of Popen `proc` as tempo_procs' process table gives it (0.1 us ticks since year 1,
+    UTC); None elsewhere or when it cannot be read."""
+    if not WINDOWS:
+        return None
+    try:
+        t = _created(handle=ctypes.c_void_p(int(proc._handle)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    # FILETIME counts 100 ns from 1601; the table's CreationDate holds whole microseconds: floor to match it
+    return (t + 504911232000000000) // 10 * 10 if t else None
+
+
+def _job(pid, access=0x0008):  # JOB_OBJECT_TERMINATE
+    created = _created(int(pid))
+    h = _k32().OpenJobObjectW(access, False, _job_name(int(pid), created)) if created else None
     return ctypes.c_void_p(h) if h else None
+
+
+def hold_job(pid):
+    """Windows: a handle on the job of a process `spawn` started, which keeps the job's name and members reachable
+    after that process exits (job_pids, close_job). None elsewhere, or when the process is already gone."""
+    if not WINDOWS:
+        return None
+    try:
+        return _job(pid, 0x000C)  # JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE
+    except (OSError, ValueError):
+        return None
+
+
+def job_pids(job):
+    """PIDs of the processes still in `job` (from hold_job); [] when there is none or it cannot be read."""
+    if not (WINDOWS and job):
+        return []
+
+    class Ids(ctypes.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+        _fields_ = [("assigned", ctypes.c_ulong), ("listed", ctypes.c_ulong), ("ids", ctypes.c_size_t * 4096)]
+    ids = Ids()
+    if not _k32().QueryInformationJobObject(job, 3, ctypes.byref(ids), ctypes.sizeof(ids), None):
+        return []
+    return [int(ids.ids[i]) for i in range(min(ids.listed, 4096))]
+
+
+def close_job(job):
+    """Let go of a hold_job handle. The processes in the job keep running."""
+    if WINDOWS and job:
+        try:
+            _k32().CloseHandle(job)
+        except OSError:
+            pass
 
 
 def shell(cmd):

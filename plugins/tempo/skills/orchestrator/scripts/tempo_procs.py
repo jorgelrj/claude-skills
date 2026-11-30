@@ -20,14 +20,28 @@ group, start time, command, log and an optional --stop command (for things that 
 outside the process tree, such as a docker compose stack). The environment is read
 from /proc on Linux and `ps -E` on macOS; where it cannot be read, the ledger's
 process groups still find what `start` launched. Native Windows exposes no other
-process's environment and has no process groups: there the ledger PID or the run's
-worker PID is found in a PowerShell process table and taskkill /T stops its tree.
+process's environment and has no process groups: there a PowerShell process table
+gives each ledger PID and its descendants, the children a ledger process spawned before
+it exited (a `bash -c` wrapper whose pnpm and node live on: Windows keeps the dead
+parent's PID in ParentProcessId; only children created within ORPHAN_WINDOW_S of it
+count, since the PID can be reused; a later child is found by the tree `start`, `adopt`,
+`list` and teardown write into the ledger row while the wrapper lives), and, for a full teardown, every process whose command
+line or executable names one of the task's worktrees or a `--worker` of one of its runs,
+unless Explorer launched it (an IDE or terminal Jorge opened there). Editors, IDEs,
+terminals and Claude Code are never stopped, nor anything below them.
+taskkill /T stops each tree. A Job Object per task would not do it alone: its name dies
+with the wrapper that holds the last handle, the moment the orphans need finding.
+
+Teardown runs the ledger's stop commands in reverse start order, so a compose stack
+stops before the Docker engine it runs on.
 
 Usage: tempo_procs.py <command> [args]
   start    --task DIR --label L [--stop CMD] [--ready REGEX] [--max S] [--cwd D] -- COMMAND [ARG ...]
            Launch a long-lived process in its own session, record it, return at once. One COMMAND
            argument runs through bash -c. --ready waits up to --max seconds (default 100) for
-           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. A --stop that would stop a
+           REGEX in its log. Prints STARTED|READY|EXITED with PID and LOG. On Windows it writes the
+           service's process tree into the ledger once ready (or at once); without --ready only a later
+           list, adopt, start or teardown refreshes it, so run `list` once the service is up. A --stop that would stop a
            stack or device machine-wide (`docker compose down` without -p, `adb emu kill` without -s) is
            refused (start and adopt): another task or Jorge may be using it.
   adopt    --task DIR --label L [--pid PID] [--stop CMD]
@@ -35,8 +49,11 @@ Usage: tempo_procs.py <command> [args]
   list     --task DIR                      the ledger and every live process marked with the task
   stop     --task DIR [--label L]          stop the task's services (all, or one label)
   teardown --task DIR [--services-only] [--dry-run]
-           Run the ledger's stop commands, then stop every live process marked with the task
-           (--services-only: only those `start` launched, so finite runs in flight finish).
+           Run the ledger's stop commands (last started first), then stop every live process of
+           the task (--services-only: only those `start` launched, so finite runs in flight finish).
+           Prints STOPPED per process, RAN per stop command, EXITED for a ledger entry with nothing
+           left, FAILED for a process that would not stop, and (Windows) UNSURE for a live process that
+           still names an exited entry's PID as parent but that no rule could tie to it (not stopped).
            Children of a workspace task or split task (state.json children) are torn down too.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
@@ -88,8 +105,9 @@ SUSPECT_RE = re.compile(
     r"build_runner\s+watch|melos\s+run|npm\s+(run\s+)?(dev|start|serve)|pnpm\s+(run\s+)?(dev|start)|yarn\s+(dev|start)")
 # Parents an orphan is handed to: init, launchd, or a container's subreaper.
 REAPER_RE = re.compile(r"^(/\S*/)?(init|launchd|tini|dumb-init|systemd)(\s|$)")
-# Never suspects: shells, Claude itself, system and editor processes.
-NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|claude|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
+# Never suspects: shells, system and editor processes. Claude Code itself is told by is_claude, not by the word:
+# a dev server under a repo's .claude/ folder is as much a suspect as any other.
+NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/libexec/|/Applications/(?!.*Simulator)|"
                       r"watchman|ssh-agent|gpg-agent|launchd|Code Helper|Cursor")
 
 
@@ -111,28 +129,33 @@ def _etime(s):
     return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-# One tab-separated line per process: pid, ppid, working set bytes, creation time in UTC ticks (0.1 us), command line.
+# One tab-separated line per process: pid, ppid, working set bytes, creation time in UTC ticks (0.1 us), executable
+# path (empty when access is denied), command line. Win32_Process has no working directory.
 WIN_PS = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { "
           "$c = if ($_.CommandLine) { $_.CommandLine -replace '\\s', ' ' } else { $_.Name }; "
+          "$e = if ($_.ExecutablePath) { $_.ExecutablePath -replace '\\s', ' ' } else { '' }; "
           "$t = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; "
-          "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.WorkingSetSize)`t$t`t$c\" }")
+          "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.WorkingSetSize)`t$t`t$e`t$c\" }")
+
+
+def win_ticks(epoch):
+    """Seconds since 1970 as _parse_win's "start": 0.1 us ticks since year 1, UTC."""
+    return int((epoch + 62135596800) * 10**7)
 
 
 def _parse_win(text, now):
     """WIN_PS output to snapshot rows. `now` is UTC seconds since year 1.
-    shortcut: Windows cannot read another process's environment, so no row carries TEMPO_* marks, and it has
-    no process groups, so pgid is the pid itself. Teardown finds what `start` and tempo_run launched by the
-    ledger or worker PID and taskkill /T takes the tree; orphans whose parent already exited are missed.
-    Upgrade with a named Job Object per task if that bites."""
+    Windows cannot read another process's environment, so no row carries TEMPO_* marks, and it has no process
+    groups, so pgid is the pid itself. Teardown finds a task's processes without them: see win_targets."""
     out = {}
     for line in text.splitlines():
-        f = line.rstrip("\r").split("\t", 4)
-        if len(f) < 5 or not f[0].isdigit():
+        f = line.rstrip("\r").split("\t", 5)
+        if len(f) < 6 or not f[0].isdigit():
             continue
         pid, ticks = int(f[0]), int(f[3] or 0)
         out[pid] = {"pid": pid, "ppid": int(f[1] or 0), "pgid": pid, "rss_kb": int(f[2] or 0) // 1024,
                     "age_s": max(0, int(now - ticks / 1e7)) if ticks else 0, "start": f[3], "uid": -1,
-                    "command": f[4], "env": "", "cwd": None}
+                    "command": f[5], "exe": f[4], "env": "", "cwd": None}
     return out
 
 
@@ -414,6 +437,11 @@ def protected(table):
     return set(ancestors(os.getpid(), table))
 
 
+def stop_order(rows):
+    """Ledger rows last started first: a stack's stop must run before the stop of the engine it runs on."""
+    return [r for _, r in sorted(enumerate(rows), key=lambda x: (x[1].get("started_at") or 0, x[0]), reverse=True)]
+
+
 def run_stop_cmd(row):
     if not row.get("stop"):
         return None
@@ -426,12 +454,16 @@ def run_stop_cmd(row):
 
 
 def task_targets(d, table, services_only=False, label=None):
-    """Live processes that belong to task folder `d`: marked with its tag, or in a ledger process group."""
+    """Live processes that belong to task folder `d`, each with "label": its ledger label, or "run" or "worktree".
+    POSIX: marked with its tag, or in a ledger process group. Windows: what win_targets finds; the worktree and
+    run match only in a full teardown, so a services stop leaves runs in flight alone."""
     t = tag(d)
-    rows = load_ledger(d)
-    groups = {r["pgid"]: r for r in rows if r.get("pgid") and not r.get("stopped")
-              and (label is None or r["label"] == label)}
+    rows = [r for r in load_ledger(d) if not r.get("stopped") and (label is None or r["label"] == label)]
     keep = protected(table)
+    if tempo_os.WINDOWS:
+        paths, runs = task_paths(d) if not services_only and label is None else ((), ())
+        return {pid: dict(table[pid], label=name) for pid, name in win_targets(table, rows, keep, paths, runs).items()}
+    groups = {r["pgid"]: r for r in rows if r.get("pgid")}
     out = {}
     for p in table.values():
         if p["pid"] in keep:
@@ -442,11 +474,218 @@ def task_targets(d, table, services_only=False, label=None):
                 continue
             if label is not None and m["svc"] != label:
                 continue
-            out[p["pid"]] = p
+            out[p["pid"]] = dict(p, label=m["svc"] or "run")
         elif p["pgid"] in groups:
             r = groups[p["pgid"]]
             if p["age_s"] <= time.time() - r.get("started_at", 0) + 5:
-                out[p["pid"]] = p  # started after the entry: not an older process that reused the group id
+                out[p["pid"]] = dict(p, label=r["label"])  # started after the entry: not an older process that reused the group id
+    for r in rows:  # an adopted PID that leads no group of its own
+        if r.get("pid") and r.get("start") and r["pid"] not in out and r["pid"] not in keep and alive(r["pid"], r["start"], table):
+            out[r["pid"]] = dict(table[r["pid"]], label=r["label"])
+    return out
+
+
+# A task's worktrees: <git.worktree_root>/<task-id>-<one of these> (orchestrator 1.3.0.3, 3.3, 3.8, 3.9, 6.7).
+WT_NAME = r"-(wo-\d+|int|repro|base|base-read|joint)"
+# Never a task's, whatever its command line names: an editor, IDE, terminal or file manager open on a worktree.
+# A second guard: what Explorer launched is left alone first (_from_desktop), since no list names every app.
+WIN_KEEP_RE = re.compile(r"(?i)(^|[\\/\"\s])(code|code - insiders|cursor|windsurf|zed|explorer|devenv|notepad|notepad\+\+|"
+                         r"sublime_text|studio64|idea64|idea|pycharm64|webstorm64|rider64|goland64|clion64|phpstorm64|"
+                         r"rubymine64|datagrip64|fleet|windowsterminal|wt|mintty|git-bash|conemu64|alacritty|wezterm-gui|"
+                         r"chrome|msedge|firefox|brave|opera)\.exe\b")  # a browser `vite --open` brought up is Jorge's
+
+
+def _worktrees(repo):
+    """Paths of the repo's linked worktrees; [] when it is no git repo."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line[9:] for line in r.stdout.splitlines() if line.startswith("worktree ")][1:]  # the first is the main checkout
+
+
+def task_paths(d):
+    """(worktrees, run folders) of task folder `d`. Worktrees: the linked worktrees of its repo (and of each workspace
+    child's repo) named for the task (WT_NAME), and the absolute paths its work orders record. Runs: the run folders
+    events.jsonl lists."""
+    d = Path(d).resolve()
+    _, s = task_status(d)
+    name = re.compile(re.escape(d.name) + WT_NAME, re.I)
+    repos = {d.parent.parent} | {Path(c).resolve().parent.parent for c in children_of(d)}
+    wts = {w for repo in repos for w in _worktrees(repo) if name.fullmatch(re.split(r"[\\/]", w.rstrip("\\/"))[-1])}
+    wts |= {w["worktree"] for w in (s.get("work_orders") or {}).values()
+            if isinstance(w, dict) and re.match(r"^([A-Za-z]:)?[\\/]", w.get("worktree") or "")}
+    runs = set()
+    try:
+        for line in (d / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("ev") == "run" and e.get("dir"):
+                runs.add(e["dir"])
+    except OSError:
+        pass
+    return sorted(wts), sorted(runs)
+
+
+def _norm(s):
+    """A path or command line in one spelling: lower case, forward slashes, Git Bash's /c/ as c:/."""
+    s = (s or "").replace("\\", "/").lower()
+    return re.sub(r"(^|[\s\"'=;&|(])/([a-z])/", r"\1\2:/", s)
+
+
+def _paths_rx(paths):
+    """A regex for any of `paths` as a whole path (or a path's prefix folder) in a normalized command line."""
+    alts = sorted({a for a in (_norm(str(p)).rstrip("/") for p in paths) if len(a.strip("/").split("/")) >= 2},
+                  key=len, reverse=True)  # never a drive or root alone: that would match everything
+    return re.compile("(?:" + "|".join(map(re.escape, alts)) + r")(?![\w.-])") if alts else None
+
+
+# A process spawns what it runs (pnpm under `bash -c`) within this many seconds of its own start. Only children
+# created that soon after a ledger process count as its orphans once it has exited: Windows can reuse the dead PID
+# for an updater whose app (Slack, 30 minutes later) then names that PID as its parent.
+ORPHAN_WINDOW_S = 10
+
+
+def _ticks(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _spawned_by(child_start, start):
+    """True when `child_start` (creation ticks) falls in ORPHAN_WINDOW_S after `start`. One microsecond of slack
+    below: the table's CreationDate holds whole microseconds, a GetProcessTimes value 100 ns."""
+    c, s = _ticks(child_start), _ticks(start)
+    return c is not None and bool(s) and -10 <= c - s <= ORPHAN_WINDOW_S * 10**7
+
+
+def _users_app(p, table):
+    """An editor, IDE, terminal or file manager (WIN_KEEP_RE), or Claude Code: never stopped, never walked through."""
+    return bool(WIN_KEEP_RE.search(p["command"]) or WIN_KEEP_RE.search(p.get("exe") or "") or is_claude(p["pid"], table))
+
+
+def _from_desktop(pid, table):
+    """True when Explorer (the desktop, a shortcut, the Start menu) launched `pid` through a live chain of parents
+    that holds no Claude Code: something Jorge opened on a worktree, not something the task ran there."""
+    p = table.get(pid)
+    while p:
+        parent = table.get(p["ppid"])
+        if not parent or parent["pid"] == p["pid"] or parent["age_s"] < p["age_s"]:
+            return False  # the chain ends, or the "parent" is a later process holding a dead parent's PID
+        if is_claude(parent["pid"], table):
+            return False
+        if re.search(r"(?i)(^|[\\/\"])explorer\.exe\b", parent["command"] + "\t" + (parent.get("exe") or "")):
+            return True
+        p = parent
+    return False
+
+
+def win_targets(table, rows, keep, paths=(), runs=()):
+    """Windows: {pid: label} of a task's live processes, found without marks or process groups:
+    - each ledger row's process (its PID, created at the row's start) and its descendants;
+    - when that process already exited, the children it spawned (created within ORPHAN_WINDOW_S of it) and theirs:
+      Windows keeps the dead parent's PID in ParentProcessId, so the pnpm and node a `bash -c` wrapper left behind
+      still point at the ledger PID;
+    - processes whose command line or executable names one of `paths` (label "worktree") or that are the
+      `tempo_run.py --worker` of one of `runs` (label "run"), with their descendants, unless Explorer launched them
+      (_from_desktop): an IDE, a terminal or Git Bash opened on a worktree is Jorge's.
+    - each (pid, creation ticks) in the row's "tree" (note_trees) that still matches, with its descendants: a
+      child spawned later than ORPHAN_WINDOW_S (`pnpm install && pnpm start`) is found this way;
+    A row is a dict with "pid", "start" (creation ticks, exact or a moment before the spawn), "label", optional "tree".
+    A child counts only when it is no older than its parent: a later process can reuse a dead PID. Editors, IDEs,
+    terminals, Explorer and Claude Code are never targets and the walk never passes through them; nor `keep`
+    (this process and its ancestors)."""
+    kids = {}
+    for p in table.values():
+        kids.setdefault(p["ppid"], []).append(p)
+    out = {}
+
+    def tree(pid, name):
+        stack = [pid]
+        while stack:
+            q = stack.pop()
+            if q in out or q in keep or q not in table or _users_app(table[q], table):
+                continue
+            out[q] = name
+            stack += [c["pid"] for c in kids.get(q, ()) if c["pid"] != q and c["age_s"] <= table[q]["age_s"]]
+
+    for r in rows:
+        for pid, start in r.get("tree") or []:  # what note_trees wrote down while the row's process lived: exact
+            if pid in table and table[pid]["start"] == start:
+                tree(pid, r["label"])
+        pid, holder = r.get("pid"), table.get(r.get("pid"))
+        if not pid or not r.get("start"):
+            continue  # no start to tell the row's process from a later one with its PID
+        if holder and (holder["start"] == r["start"] or _spawned_by(holder["start"], r["start"])):
+            tree(pid, r["label"])
+            continue
+        for c in kids.get(pid, ()):  # it exited (or a later process holds its PID): what it spawned itself
+            if c["pid"] != pid and _spawned_by(c["start"], r["start"]):
+                tree(c["pid"], r["label"])
+    wt, rn = _paths_rx(paths), _paths_rx(runs)
+    for p in table.values():
+        if p["pid"] in out or p["pid"] in keep:
+            continue
+        text = _norm(p["command"] + "\t" + (p.get("exe") or ""))
+        name = "worktree" if wt and wt.search(text) else "run" if rn and "--worker" in text and rn.search(text) else None
+        if name and not _from_desktop(p["pid"], table):
+            tree(p["pid"], name)
+    return out
+
+
+def note_trees(rows, table):
+    """Windows: write into each live ledger row ("tree") the (pid, creation ticks) of its process's descendants,
+    while that process still runs, so teardown finds them exactly after it exits. True when a row changed."""
+    changed = False
+    for r in rows:
+        h = table.get(r.get("pid"))
+        if r.get("stopped") or not h or not r.get("start") or h["start"] != r["start"]:
+            continue
+        old = r.get("tree") or []
+        keep = [[p, s] for p, s in old if p in table and table[p]["start"] == s]  # drop what has exited since
+        have = {(p, s) for p, s in keep}
+        tree = keep + [[p, table[p]["start"]] for p in sorted(win_targets(table, [dict(r, tree=None)], set()))
+                       if p != r["pid"] and (p, table[p]["start"]) not in have]
+        if tree != old:
+            r["tree"] = tree
+            changed = True
+    return changed
+
+
+def refresh_trees(d):
+    """note_trees on task folder `d`'s ledger, saved. Windows only; never raises."""
+    if not tempo_os.WINDOWS:
+        return
+    try:
+        table = snapshot()
+        with ledger_lock(d):
+            rows = load_ledger(d)
+            if note_trees(rows, table):
+                save_ledger(d, rows)
+    except Exception:  # a note for later: never fails the command that took it
+        pass
+
+
+def unsure(d, rows, table, targets):
+    """Windows: lines for live children of an exited ledger process that no rule took for its own (spawned later
+    than ORPHAN_WINDOW_S with no tree written down, or a later holder's of a reused PID). Named, not stopped."""
+    out = {}
+    for r in rows:
+        pid, rs = r.get("pid"), _ticks(r.get("start"))
+        h = table.get(pid)
+        if not pid or not rs or (h and h["start"] == r["start"]):
+            continue
+        for c in table.values():
+            cs = _ticks(c["start"])
+            if c["ppid"] == pid and c["pid"] != pid and c["pid"] not in targets and cs and cs > rs \
+                    and not (h and c["age_s"] <= h["age_s"]) and not _users_app(c, table):
+                out.setdefault(r["label"], []).append(
+                    f"UNSURE: {d.name} {r['label']}  pid {pid} exited, but pid {c['pid']} ({c['command'][:60]}) still names "
+                    f"it as parent, started {(cs - rs) // 10**7} s after it: not stopped, check it by hand")
     return out
 
 
@@ -463,21 +702,39 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
     for c in ([] if label else children_of(d, skip_running=services_only)):  # a parent's wait: running children keep theirs
         cl, cb = teardown(c, services_only, dry_run, quiet=True)
         lines += cl; bad += cb
+    if not dry_run:
+        refresh_trees(d)  # Windows: before a stop command ends a wrapper and leaves its children orphans
     rows = load_ledger(d)
-    for r in rows:
-        if r.get("stopped") or (label is not None and r["label"] != label):
-            continue
+    live =[r for r in rows if not r.get("stopped") and (label is None or r["label"] == label)]
+    for r in stop_order(live):  # last started first: `docker compose stop` before `docker desktop stop`
         if r.get("stop"):
             lines.append(f"{'WOULD RUN' if dry_run else 'RAN'}: {r['label']} stop: {r['stop']}"
                          + ("" if dry_run else f" ({run_stop_cmd(r)})"))
     table = snapshot()
     targets = task_targets(d, table, services_only, label)
     for p in sorted(targets.values(), key=lambda x: -x["rss_kb"]):
-        lines.append(f"{'WOULD STOP' if dry_run else 'STOPPED'}: {d.name} {marks(p)['svc'] or 'run'}  {describe(p)}")
+        lines.append(f"{'WOULD STOP' if dry_run else 'STOPPED'}: {d.name} {p['label']}  {describe(p)}")
+    found = {p["label"] for p in targets.values()}
+    doubt = unsure(d, live, table, targets) if tempo_os.WINDOWS else {}
+    for r in live:  # its process is gone and nothing of it is left: say so, so no entry goes unaccounted for
+        if r["label"] in doubt:
+            lines += doubt.pop(r["label"])  # not EXITED: something may be left that no rule could tie to it
+        elif r.get("pid") and r["label"] not in found and not alive(r["pid"], r.get("start"), table):
+            lines.append(f"EXITED: {d.name} {r['label']}  pid {r['pid']} had already exited; nothing of it left")
     if not dry_run:
-        left = kill_all(list(targets))
-        for pid in left:
-            lines.append(f"FAILED: pid {pid} still running after SIGKILL")
+        left = set(kill_all(list(targets)))
+        if tempo_os.WINDOWS and targets:  # taskkill /T misses a child whose parent died first: look again
+            try:
+                again = {pid: p for pid, p in task_targets(d, snapshot(), services_only, label).items() if pid not in left}
+            except RuntimeError:
+                again = {}
+            for p in again.values():
+                lines.append(f"STOPPED: {d.name} {p['label']}  {describe(p)}")
+            targets.update(again)
+            left |= set(kill_all(list(again))) if again else set()
+        how = "taskkill" if tempo_os.WINDOWS else "SIGKILL"
+        for pid in sorted(left):
+            lines.append(f"FAILED: {d.name} {targets[pid]['label']}  pid {pid} still running after {how}")
         bad += len(left)
         now = time.time()
         if rows:
@@ -487,7 +744,7 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
                     if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
                         r["stopped"] = now
                 save_ledger(d, rows)
-        if targets or any(l.startswith("RAN") for l in lines):
+        if targets or any(l.startswith(("RAN", "EXITED", "UNSURE")) for l in lines):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
                         + "".join(f"  {l}\n" for l in lines))
@@ -529,15 +786,18 @@ def start(a):
         rx, end = re.compile(a.ready), time.monotonic() + a.max
         while time.monotonic() < end:
             if rx.search(log.read_bytes()[since:].decode("utf-8", "replace")):
+                refresh_trees(d)  # Windows: the tree it runs now, kept for after its wrapper exits
                 print(f"READY: {slug}  PID: {proc.pid}  LOG: {log.as_posix()}"); return 0
             if proc.poll() is not None:
                 break
             time.sleep(0.5)
         if proc.poll() is not None:
             print(f"EXITED: {slug}  CODE: {proc.returncode}  LOG: {log.as_posix()}"); return 1
+        refresh_trees(d)
         print(f"NOT READY: {slug}  PID: {proc.pid}  after {a.max} s, still running  LOG: {log.as_posix()}"); return 1
     if proc.poll() is not None:
         print(f"EXITED: {slug}  CODE: {proc.returncode}  LOG: {log.as_posix()}"); return 1
+    refresh_trees(d)
     print(f"STARTED: {slug}  PID: {proc.pid}  LOG: {log.as_posix()}\nSTOP: tempo_procs.py stop --task {d.as_posix()} --label {slug}")
     return 0
 
@@ -561,6 +821,7 @@ def adopt(a):
         row.update(pgid=p["pgid"] if p["pgid"] == p["pid"] else None, start=p["start"], command=p["command"][:300])
     with ledger_lock(d):
         save_ledger(d, load_ledger(d) + [row])
+    refresh_trees(d)
     print(f"ADOPTED: {row['label']}" + (f"  PID: {a.pid}" if a.pid else "") + (f"  STOP: {a.stop}" if a.stop else ""))
     return 0
 
@@ -590,13 +851,16 @@ def sweep(a):
             continue
         parent = table.get(p["ppid"]) or {}
         orphan = p["ppid"] == 1 or bool(REAPER_RE.search(parent.get("command", ""))) or (tempo_os.WINDOWS and not parent)
-        if not orphan or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]):
+        if not orphan or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]) or is_claude(p["pid"], table):
             continue
         cwd = p.get("cwd") or ""
         hit = SUSPECT_RE.search(p["command"])
         gone = bool(cwd) and os.path.isabs(cwd) and not os.path.isdir(cwd)
-        if hit or "/.tempo/" in cwd or gone:
-            suspects.append((p, cwd, "folder deleted" if gone else ".tempo worktree" if "/.tempo/" in cwd else hit.group(0)))
+        # Windows has no working directory to read: a worktree path in the command line or executable stands in
+        in_tempo = "/.tempo/" in cwd or (tempo_os.WINDOWS and not cwd and
+                                         "/.tempo/worktrees/" in _norm(p["command"] + "\t" + (p.get("exe") or "")))
+        if hit or in_tempo or gone:
+            suspects.append((p, cwd, "folder deleted" if gone else ".tempo worktree" if in_tempo else hit.group(0)))
     tot = lambda xs: mb(sum(x[0]["rss_kb"] for x in xs))
     print(f"LEFTOVER: {len(leftover)} ({tot(leftover)})  IN USE: {len(inuse)} ({tot(inuse)})  "
           f"SUSPECT: {len(suspects)} ({tot(suspects)})")
@@ -644,13 +908,11 @@ def session_end():
     except (OSError, ValueError):
         dirs = []
     for d in dirs:
-        for r in load_ledger(d):
-            if r.get("stop") and not r.get("stopped") and r.get("owner") == owner:
-                stops.append(r)
-            # the ledger PID too: on Windows no process carries the owner mark
-            if tempo_os.WINDOWS and r.get("pid") and not r.get("stopped") and r.get("owner") == owner and alive(r["pid"], r.get("start"), table) \
-                    and r["pid"] not in pids and r["pid"] not in protected(table):
-                pids.append(r["pid"])
+        mine = [r for r in load_ledger(d) if not r.get("stopped") and r.get("owner") == owner]
+        stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
+        # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
+        if tempo_os.WINDOWS:
+            pids += [p for p in win_targets(table, mine, protected(table)) if p not in pids]
     if pids or stops:
         # Hand the work to a detached reaper: the hook returns at once, the reaper outlives the session.
         job = HOME_CACHE / f"reap-{owner}.json"
@@ -721,11 +983,12 @@ def main(argv=None):
         return adopt(a)
     if a.cmd == "list":
         d = Path(a.task).resolve()
+        refresh_trees(d)
         for r in load_ledger(d):
             print(f"{'STOPPED' if r.get('stopped') else 'LEDGER'}: {r['label']}  pid {r.get('pid')}  "
                   f"{r.get('command', '')[:100]}" + (f"  stop: {r['stop']}" if r.get("stop") else ""))
         for q in task_targets(d, snapshot()).values():
-            print(f"LIVE: {marks(q)['svc'] or 'run ' + (marks(q)['run'] or '?')}  {describe(q)}")
+            print(f"LIVE: {q['label'] if q['label'] != 'run' else 'run ' + (marks(q)['run'] or '?')}  {describe(q)}")
         return 0
     if a.cmd in ("stop", "teardown"):
         lines, bad = teardown(a.task, services_only=(a.cmd == "stop" or a.services_only),
