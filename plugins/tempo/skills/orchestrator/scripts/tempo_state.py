@@ -24,7 +24,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   ABORTED tear the task down: every process it started stops, see
                                                   tempo_procs.py. --stage other than DONE on a DONE, FAILED or
                                                   ABORTED task needs --status (RUNNING reopens it). --critical on
-                                                  past TRIAGE needs --gate with Jorge's answer, which the state keeps)
+                                                  or off past TRIAGE needs --gate with Jorge's answer, which the state
+                                                  keeps)
   watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
                                                  (wait on a background agent: prints STALL when F, events.jsonl and
                                                   every tempo_run run of the task were quiet --idle seconds (default
@@ -405,7 +406,7 @@ def main(argv=None):
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
-    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on after TRIAGE")
+    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
     wa.add_argument("--agent", help="the agent id `agent start` listed: DONE when `agent done` takes it off")
@@ -482,10 +483,10 @@ def main(argv=None):
     st = load(d)
     if a.cmd == "set":
         past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
-        if a.critical == "on" and not st.get("critical") and past:
+        if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
             if not a.gate:
                 sys.exit("critical after triage needs Jorge's gate: pass --gate '<his answer>'")
-            st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": "critical on", "answer": a.gate})
+            st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
         if a.pr and (not st["log"] or st["log"][-1][-3] != "SHIP"):  # only a FOLD logs SHIP (3.12): the PR is its record

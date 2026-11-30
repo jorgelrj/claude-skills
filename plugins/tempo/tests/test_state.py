@@ -279,10 +279,10 @@ class Critical(Base):
         self.assertIn("without a recommendation", decide("GATE-SPEC", w=" ").stderr)
         self.assertEqual(len(self.json()["decisions"]), 2)
 
-    def test_critical_on_past_triage_needs_the_gate(self):
+    def test_critical_on_or_off_past_triage_needs_the_gate(self):
         self.init()
         self.state("set", "--critical", "on")  # during TRIAGE: from the Task Card, no gate
-        self.state("set", "--critical", "off")  # off is never gated
+        self.state("set", "--critical", "off")  # during TRIAGE off needs no gate either
         self.state("set", "--stage", "BUILD")
         r = subprocess.run(self.cmd("set", "--critical", "on"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -295,7 +295,16 @@ class Critical(Base):
         ev = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
         self.assertEqual(ev[-1]["gate"], "yes, run the web suite")
         self.assertIn("| BUILD | GATE critical on | Jorge: yes, run the web suite", (self.d / "state.md").read_text())
-        self.state("set", "--critical", "off")
+        self.state("set", "--critical", "on")  # already on: no change, no gate
+        r = subprocess.run(self.cmd("set", "--critical", "off"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("critical after triage needs Jorge's gate", r.stderr)
+        self.assertTrue(self.json()["critical"])
+        self.state("set", "--critical", "off", "--gate", "no, drop it")
+        st = self.json()
+        self.assertFalse(st["critical"])
+        self.assertEqual(st["gates"][-1]["gate"], "critical off")
+        self.assertIn("| BUILD | GATE critical off | Jorge: no, drop it", (self.d / "state.md").read_text())
         self.state("set", "--stage", "TRIAGE")  # moving back does not reopen the ungated call
         r = subprocess.run(self.cmd("set", "--critical", "on"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout)
