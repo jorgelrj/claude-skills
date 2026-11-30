@@ -176,7 +176,7 @@ For each wave:
 
 ### 3.10 REVIEW (all)
 1. Round number. Run `<state> bump <dir> review` before the reviewers start. The new count is N. Every review round counts, extensions and fixes after GATE-PR included.
-2. Limits. IF `bump` exits 1, THEN raise LOOP-LIMIT before reviewing. IF it exits 2, THEN follow 3.10.6. Do not review.
+2. Limits. IF `bump` exits 1, THEN raise LOOP-LIMIT before reviewing, with Next action `REVIEW round <N>, count taken`. On answer (a) or (c), round N runs with the count `bump` already took: skip 3.10.1 and 3.10.2 for it, never bump again. IF it exits 2, THEN follow 3.10.6. Do not review.
 3. Round kind. Round 1 is FULL, and so is a round with no `findings-r<N-1>.md` (integrate FAILs took the earlier counts, 3.9). A later round is NARROW when all hold:
    - 3.1 The fix diff, `git diff --shortstat <previous round head>..<head>`, changes `limits.narrow_fix_lines` lines or fewer.
    - 3.2 The amendment changed no criterion Jorge approved.
@@ -288,7 +288,7 @@ The PR's CI runs the suites and the review, and the CI or Jorge merges. TEMPO wa
 | NO-REPRO | bug not reproduced within budget | what was tried, and the user details that would help |
 | BEHAVIOUR-CHANGE | the fix changes intended behaviour | old vs new behaviour, and who it affects |
 | OUT-OF-ORDER-DECISION | the architect cannot answer a builder's question without changing the goal | the decision and options |
-| LOOP-LIMIT | review or QA passes the round limit | the open findings, how many were introduced by fixes, and the options: (a) one extension round, only while `limits.review_extensions` allows; (b) ship them as known risks (3.10.6) |
+| LOOP-LIMIT | review or QA passes the round limit | the open findings, how many were introduced by fixes, and the options: (a) one extension round, only while `limits.review_extensions` allows; (b) ship them as known risks (3.10.6); (c) when findings were introduced by fixes, re-spec that area as FIX-CHAIN (a), its FULL round being the extension round (3.10.2) |
 | FIX-CHAIN | two rounds in a row each have a finding introduced by the last fix, in the same area; or one round has 2 or more findings introduced by the last fix (3.10.5.1.1) | the chain of findings, and the options: (a) re-spec that area: architect AMEND on Spec §8 for it, HANDOFF, BUILD, then a FULL round; (b) ship as known risks (3.10.6); (c) revert the last fix and ship its finding as a known risk |
 | HARD-TO-UNDO | new dependency, migration on real data, secrets, deploys, force-push (other than the task branch's lease push, 3.12.1.3), deleting branches | the action and its effect |
 | CI-STUCK | CI-WAIT cannot go on: CI rounds past `limits.ci_rounds`, a conflict with the base that is not mechanical, a red check with no evidence after one re-run, `gh` failing on every poll, or the PR closed without a merge (3.12.1) | the PR link, the red checks and their evidence, and the options: (a) Jorge fixes or merges, then `/tempo:resume <task-id>` watches again; (b) one more CI round limit (`/tempo:resume <task-id> ci-limit <N>`); (c) end the task with the PR as it is (`--stage DONE`) |
