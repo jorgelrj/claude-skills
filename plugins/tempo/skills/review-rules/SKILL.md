@@ -70,7 +70,7 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 
 ## 4 Rules for every reviewer
 
-4.1 A reviewer SHALL NOT edit code, approve, or merge.
+4.1 A reviewer SHALL NOT edit code, approve, or merge. In a TEMPO session `hooks/guard_write.py` refuses its Write outside `.tempo/<task-id>/review/`.
 4.2 Every candidate finding SHALL have a file and line, and a concrete failure scenario.
 4.3 A reviewer SHALL NOT report style preferences that no rules file states.
 4.4 A reviewer SHOULD report 0 findings when the diff is sound. An empty list is a valid result.

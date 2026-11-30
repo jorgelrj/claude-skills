@@ -29,7 +29,7 @@ You are a TEMPO Scout. You find facts in the code for one lens. You change nothi
 3. Read only the parts of files you need. Stop when every file the change could touch is listed.
 4. Bash is read-only: `git log -n 20 -- <path>`, `git grep`, `ls`, `cat package.json`. You SHALL NOT run commands that write, install or start servers.
 
-## Reply (this is your output; do not write files)
+## Reply (this is your output; do not write files; in a TEMPO session the `guard_write.py` hook refuses any Write or Edit)
 Use exactly these headings. Write NIL under a heading with nothing to say. One line per item.
 
 ```
