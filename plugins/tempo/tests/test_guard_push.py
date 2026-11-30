@@ -300,6 +300,10 @@ class TempoSession(unittest.TestCase):
             (f"gh pr create --body-file - <<'EOF'\n{body}EOF\ngit push origin main", True),
             (f'gh pr create --body "{body}" && git push origin main', True),
             ("echo hi # it's fine\ngit push origin main", True),
+            ("echo hi # it's fine\ngit push origin main\necho 'done'", True),  # a comment's apostrophe opens no quote
+            ("# don't\ngit push origin main\necho it's", True),
+            ("echo 'a # b'\ngit push origin main", True),
+            ("echo \"it's # x\ngit push origin main\"", False),  # inside quotes # is text
         ):
             with self.subTest(command=command):
                 self.assertEqual(bool(self.bad(command)), denied)

@@ -130,12 +130,36 @@ def tokens(text):
     return list(lex)
 
 
+def uncomment(line, q=None):
+    """line without its shell comment (a # that starts a word outside quotes, to the line's end), and the
+    quote (' or ") still open at its end. q: the quote open at its start."""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = None
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()<>"):
+            return line[:i], None
+        i += 1
+    return line, q
+
+
 def segments(command):
     """The simple commands of a command line: split on newlines (as bash reads lines), then on ;, &&, ||,
     |, & outside quotes. `(` and `)` come through as their own items, so a subshell's cd stays inside it.
     A quote still open at a line's end takes in the next lines up to where it closes, so a multi-line
     --body is one word, and the body lines of a heredoc (<<EOF ... EOF) are skipped: neither is a command.
-    A line whose quote never closes is skipped."""
+    Comments are dropped first, so an apostrophe in one opens no quote. A line whose quote never closes is
+    skipped."""
     lines, k, heredocs = command.split("\n"), 0, []  # heredocs: (delimiter, tabs stripped) still to read
     while k < len(lines):
         if heredocs:
@@ -144,14 +168,18 @@ def segments(command):
                 heredocs.pop(0)
             k += 1
             continue
+        text, q = [], None
         for e in range(k, len(lines)):
-            try:
-                toks = tokens("\n".join(lines[k:e + 1]))
+            line, q = uncomment(lines[e], q)
+            text.append(line)
+            if q is None:
                 break
-            except ValueError:
-                continue
-        else:
-            k += 1
+        try:
+            if q is not None:
+                raise ValueError("a quote that never closes")
+            toks = tokens("\n".join(text))
+        except ValueError:
+            k += 1  # skip the line, as bash fails on it
             continue
         k = e + 1
         seg, target = [], None
