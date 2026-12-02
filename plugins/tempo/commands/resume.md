@@ -18,7 +18,7 @@ Resume TEMPO task: $ARGUMENTS
 5. IF the state is WAITING-ON-JORGE:
    - IF the task waits on `explain.md` (GATE-EXPLAIN), THEN my words above, `build` included, answer it: follow orchestrator 3.6.1 On the answer. With no words, show me `explain.md` again as orchestrator 4.4.1 says and stop, on autopilot too.
    - IF the word after the ID is `build` and the stage is PLANNED (or a workspace task waits on `plan.md`), THEN go to orchestrator 3.14 (or 6.6): it clears the plan wait. `build` is not an answer to an escalation.
-   - IF an answer is given above, THEN record it in the open `esc-N.md` §6 Answer and continue.
+   - IF an answer is given above, THEN record it in the open `esc-N.md` §6 Answer and continue. IF that esc is GATE-SPEC and `state.md` shows `Explain: PENDING`, THEN it carried the explanation (orchestrator 3.6.1): copy the answer into `explain.md` §4 and run `<state> set <dir> --explain off` too, so no second stop follows.
 5.1 IF the words after the ID are `review-limit <N>`, THEN I raise the review round limit: run `<state> set <dir> --review-limit <N>` and continue. This is the only way past the review hard stop (orchestrator 3.10.6).
    - IF no answer is given and autopilot is ON and orchestrator 4.5.2 lists the open stop, THEN accept its recommendation as 4.5.3 says and continue.
    - IF no answer is given otherwise, THEN show me the open escalation's question, options and recommendation again, as orchestrator 4.2 step 3 says (its own message, first line the one `<state> wait <dir>` prints), and stop.

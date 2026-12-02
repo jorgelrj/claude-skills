@@ -577,6 +577,19 @@ class Explain(Base):
         self.state("set", "--mode", "FULL", "--stage", "BUILD", code=1)
         self.state("set", "--mode", "FULL", "--stage", "BUILD", "--explain", "off")
 
+    def test_split_plan_build_clears_it_in_the_same_call(self):
+        self.init("--explain", "--mode", "PLAN-ONLY")
+        self.state("set", "--stage", "PLANNED")
+        self.state("set", "--mode", "FULL", "--stage", "SLICES", code=1)
+        self.state("set", "--mode", "FULL", "--stage", "SLICES", "--explain", "off", "--next", "Slices S-1 to S-2")
+
+    def test_workspace_remembers_it(self):
+        self.state("init", "--task", "T-001", "--flow", "WORKSPACE", "--title", "T", "--base-branch", "main",
+                   "--base-commit", "NIL", "--autopilot", "--explain")
+        self.assertIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.state("set", "--mode", "FULL", "--stage", "REPOS", code=1)
+        self.state("set", "--mode", "FULL", "--stage", "REPOS", "--explain", "off")
+
     def test_without_the_flag_nothing_changes(self):
         self.init()
         self.assertNotIn("explain", self.json())
