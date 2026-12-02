@@ -12,6 +12,7 @@ Lane: {{S|M|L}} · Issued by: orchestrator, from the scout reports
 
 ## 4 Patterns to follow
 - {{Existing pattern}} in `{{path:line}}`. Use it for {{what}}.
+- Already in the app: {{what the app already does, by path}} | {{FULL | PART}}, or NIL
 
 ## 5 Tests
 - Test command: `{{exact command}}`

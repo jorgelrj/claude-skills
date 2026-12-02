@@ -17,6 +17,7 @@ Resume TEMPO task: $ARGUMENTS
 4.2.1 Workspace CI-WAIT (orchestrator 6.8.1). A workspace parent in CI-WAIT has no PR: start no watcher for it. Run step 4.2 on each child in CI-WAIT instead (with step 6.1); a child still waiting for 6.8 gets no watcher (4.2). Then continue the parent at orchestrator 6.8 (when it has not run) or 6.8.1: `<state> tracker <dir>`, mark ready and watch each target whose sources all merged, and end the parent as 6.8.1 says once every child not dropped is DONE.
 5. IF the state is WAITING-ON-JORGE:
    - IF the word after the ID is `build`, THEN go to orchestrator 3.14 (or 6.6): it clears the plan wait. `build` is not an answer to an escalation.
+   - IF the task waits on `explain.md` (GATE-EXPLAIN), THEN an answer above follows orchestrator 3.6.1 On the answer. With no answer, show me `explain.md` again as orchestrator 4.4.1 says and stop, on autopilot too.
    - IF an answer is given above, THEN record it in the open `esc-N.md` §6 Answer and continue.
 5.1 IF the words after the ID are `review-limit <N>`, THEN I raise the review round limit: run `<state> set <dir> --review-limit <N>` and continue. This is the only way past the review hard stop (orchestrator 3.10.6).
    - IF no answer is given and autopilot is ON and orchestrator 4.5.2 lists the open stop, THEN accept its recommendation as 4.5.3 says and continue.

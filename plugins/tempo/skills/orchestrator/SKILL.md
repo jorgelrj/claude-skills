@@ -35,6 +35,7 @@ Nothing travels between agents except files in `.tempo/<task-id>/`.
 1.0.1 Lane override. IF the request carries `--lane S`, `--lane M`, `--lane L` or `--quick` (= `--lane S`), THEN remove the flag from the request text and pass the lane to triage as the override (triage-rubric §3.6). Explore does not re-size an overridden lane.
 1.0.2 Autopilot. IF the request carries `--auto` (or `--autopilot`), THEN autopilot is ON. IF it carries `--no-auto`, THEN it is OFF. Otherwise it is `task.autopilot` from config (1.3). Remove the flag from the request text. Pass `--autopilot` to `init` (1.9) when ON, and tell Jorge in the route-chosen line: "Autopilot: ON. I stop only for <list from 4.5.1>." Section 4.5 says what changes.
 1.0.3 Offline. IF the request carries `--offline`, THEN remove it and pass `--offline` to every `<base> sync` of this run (1.3.0): the base is used as it is on disk, without a fetch. Use it only when Jorge asked for it.
+1.0.4 Explain. IF the request carries `--explain`, THEN remove it: before anything is built, the run stops once to tell Jorge in plain words what it builds, how, why this way, and where the app already does something like it (3.6.1). In FULL mode, until that stop is answered, every `--next` this run writes ends with "then EXPLAIN (3.6.1)", so a resume still stops there. It stops on autopilot too (4.5.1). `/tempo:feature` takes it; `/tempo:plan` takes it for the plan message.
 
 1.1 Find the repository.
   - 1.1.1 IF the working directory is inside a git repository, THEN that repository is the target.
@@ -103,7 +104,7 @@ Run the stages the Task Card's ROUTE lists, in this order.
 - S lane: skip.
 - IF the change calls another service or library whose behaviour decides the result (payments, webhooks, queues, external APIs), or ports existing code, THEN also call a fourth `scout` with lens `CONSUMED-BEHAVIOUR`, in M and L lanes. Pass the services and code to port, with their paths, from `task.md` and the workspace config.
 - Save each scout's reply to `explore/<LENS>.md` as soon as it arrives. IF a scout fails or ends without a reply, THEN start it once more from its saved prompt file. IF it fails again, THEN merge without it and add "Lens <LENS> missing: <error>" to `context.md` §6 Risks.
-- Merge their replies into `context.md` from the template. Remove duplicates. Keep the reason for each file. BEHAVIOUR lines go to §8 Consumed behaviour.
+- Merge their replies into `context.md` from the template. Remove duplicates. Keep the reason for each file. BEHAVIOUR lines go to §8 Consumed behaviour. EXISTING lines go to §4 as `Already in the app:` lines, so the architect reuses or extends that code instead of building it again.
 - Pattern task (triage-rubric §3.9). IF the lane stays M, a scout's reply has a `SIBLING:` line that is not NIL, and the task needs no schema, design or dependency change, THEN run `<state> set <dir> --pattern on` and tell Jorge in the route line.
 - Re-size (triage-rubric §3.5), unless Jorge set the lane. Count the production files `context.md` marks CHANGE. IF the lane changes, THEN run `<state> set <dir> --lane <new>` and tell Jorge in one line. A task that drops to S skips SPEC and goes to HANDOFF with `task.md` and `context.md`.
 
@@ -131,7 +132,17 @@ Run the stages the Task Card's ROUTE lists, in this order.
   - IF the pre-check has a HIGH or MEDIUM candidate, THEN call `architect` to amend `spec.md` and fill §6 RULES CHECK.
   - LOW candidates do not amend the Spec. Pass `review/spec-precheck.md` to the architect at HANDOFF; it folds each LOW note into the order it applies to.
 - Gate: L lane always raises GATE-SPEC. M lane raises GATE-SPEC only IF §1 lists an open decision.
-- M lane: call the architect in mode SPEC+HANDOFF, with the HANDOFF inputs (3.7) too. It stops after the Spec when §1 lists an open decision or §8 is not NIL; then run the pre-check and the gate above, and HANDOFF (3.7) on its own. Otherwise it writes the orders in the same call.
+- M lane: call the architect in mode SPEC+HANDOFF, with the HANDOFF inputs (3.7) too. With `--explain` (1.0.4), call it in mode SPEC instead, and HANDOFF (3.7) after EXPLAIN (3.6.1). It stops after the Spec when §1 lists an open decision or §8 is not NIL; then run the pre-check and the gate above, and HANDOFF (3.7) on its own. Otherwise it writes the orders in the same call.
+
+### 3.6.1 EXPLAIN (feature, only with `--explain`, 1.0.4)
+- PLAN-ONLY mode and workspace tasks: no stop here. GATE-PLAN carries the explanation (3.13, 6.5).
+- When: once, before HANDOFF. M and L lanes: after SPEC, its pre-check and any AMEND. S lane: after TRIAGE (and GATE-CLARIFY). Make no worktree and call no builder before Jorge answers.
+- S lane with no `context.md` (Explore skipped) first calls one `scout` with lens PATTERNS-AND-TESTS (`task.md`, `docs.txt`), save its reply to `explore/PATTERNS-AND-TESTS.md` and merge it into `context.md` as 3.2 says. Its `EXISTING:` line is what §1 of the explanation rests on.
+- Write `explain.md` from the template, yourself, from `task.md`, `context.md` and `spec.md`. Plain words for someone who knows the app but not the code, about 150 words in all: §1 where the app already does this or part of it (the `Already in the app:` lines), §2 one short paragraph on what is built, how and what changes in the app, §3 the one to three choices that shaped it, each with the option not taken. Run the document checker on it.
+- IF an `Already in the app:` line is FULL, or PART and the Spec builds that part again, THEN §1 says so first, and the message recommends reusing or extending it.
+- GATE-SPEC stops for Jorge too (L lane, or M with open decisions, and autopilot does not accept it): one stop, not two. The GATE-SPEC message opens with `explain.md` §1 to §3, and Jorge's answer answers both: copy it into `explain.md` §4 as well.
+- Otherwise raise GATE-EXPLAIN (4.4.1), on autopilot too.
+- On the answer: copy it into `explain.md` §4, then `<state> wait <dir> --clear`. A yes: continue at HANDOFF. A change (build it differently, reuse what exists, a smaller scope): call `architect` in AMEND mode on `spec.md` with his words (S lane: `triage` amends `task.md`), write `explain.md` again and raise the gate again. A stop: 10.4.
 
 ### 3.7 HANDOFF (all)
 - Call `architect` in mode HANDOFF with `spec.md` (feature) or `repro.md` (bug), or `task.md` and `context.md` when present (feature S lane). Child task of a workspace (section 6): the parent `plan.md` slice and the parent `context.md` block for this repo. S and M lanes: pass `model: sonnet` on the Agent call.
@@ -281,6 +292,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 - The bug route keeps REPRODUCE and ROOT-CAUSE: they commit only a test, on the repro branch.
 - Write `plan.md` from the template, SCOPE: REPO. One slice per Work Order. Each Work Order's DEPENDS ON becomes a blocks-start edge. Open decisions come from Spec §1 (or Repro §6). Check it.
 - Split. IF the architect replied `SPLIT` (9.1), THEN keep its `plan.md` (9.2) and do not write one: the orders sit in the slice folders. Register no slice and init none. The next action is "Run slices S-1 to S-<n> (resume with build)".
+- With `--explain` (1.0.4), write `explain.md` (3.6.1) before the stop and open the GATE-PLAN message with its §1 to §3; GATE-PLAN is the one stop, so there is no GATE-EXPLAIN.
 - `<state> log <dir> HANDOFF plan.md PASS --to PLANNED --next "Run BUILD wave 1 (resume with build)"` (or the split's next action), then raise GATE-PLAN.
 
 ### 3.14 Resume from PLANNED
@@ -296,6 +308,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 |---|---|---|
 | GATE-CLARIFY | Task Card §6 not NIL | 1–3 questions with options found in the code |
 | GATE-SPEC | L lane; M lane with open decisions | the Spec, with assumptions and open decisions on top |
+| GATE-EXPLAIN | `--explain` (1.0.4), before HANDOFF, when GATE-SPEC does not stop (3.6.1) | `explain.md`: where the app already does this, what is built and how, why this way |
 | GATE-PLAN | plan-only mode reached PLANNED; every workspace task after PLAN | `plan.md`: slices, typed dependencies, external blockers, open decisions; how to build later (`/tempo:resume <task-id> build`) |
 | GATE-PR | PR open, QA PASS on the pushed head, `AUDIT: PASS` (3.12; a workspace task: 6.8) | PR link, and per criterion its evidence: screenshot names and API response excerpts for LIVE criteria, the test and run for `Live: NONE` ones; whether the base requires Jorge's approval (3.12 Required approvals) |
 | NO-REPRO | bug not reproduced within budget | what was tried, and the questions for the reporter (3.3), for Jorge to relay |
@@ -332,6 +345,7 @@ The PR's CI runs the suites (and a review, where it has one), and the CI or Jorg
 4.0.1 IF Jorge answers something else, or tells you to go on with other work while the question is open, THEN the wait stays: do what he asked, and end each such turn with the `TEMPO WAITING:` message again (`<state> wait <dir>` prints the line for the open wait), never with the question as the last sentence of a progress line.
 4.3 On Jorge's answer, record it in `esc-N.md` §6 Answer, run `<state> wait <dir> --clear` and continue from `state.md` §7 Next action.
 4.4 GATE-PLAN needs no `esc-N.md`: `plan.md` is the question. Run `<state> wait <dir> plan.md`. IF Jorge answers open decisions, THEN call `architect` in AMEND mode on `plan.md` (and `spec.md`) first.
+4.4.1 GATE-EXPLAIN needs no `esc-N.md` either: `explain.md` is the question. Run `<state> wait <dir> explain.md`, then send the message as 4.2 step 3 says: the `TEMPO WAITING:` line, `explain.md` §1 to §3 as written, the recommendation when §1 found something to reuse, and "Reply yes to build it this way, tell me what to change, or /tempo:resume <task-id> <answer> later." Steps 3.1, 3.2 and 4 apply. Jorge's answer follows 3.6.1.
 
 ### 4.5 Autopilot
 
@@ -357,6 +371,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 | LOOP-LIMIT from an integrate FAIL (4.2 step 1.1.3) | the branch is red at the round limit; only Jorge can grant the round, reopen review or drop the failing criteria |
 | Any option without a recommendation | an escalation, Spec §1 or `plan.md` open decision that names no recommended option |
 | ASK | the asks that already stop on autopilot (a `DUPE:` stop, a Critical gate); never recorded with `decide` |
+| GATE-EXPLAIN | Jorge asked for it with `--explain`; it is a look before the build, not a question autopilot can answer |
 | GATE-PR | the end of the run, not a question: Jorge reviews the decisions and merges |
 | GATE-PR with a HIGH known risk (3.10.6.1.1) | a confirmed HIGH ships only on Jorge's word; under CI-WAIT a green CI could merge it unseen |
 
@@ -402,7 +417,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 6.2 `<state> init <workspace>/.tempo/<task-id> --task <task-id> --flow WORKSPACE --mode <mode> --title "<request>" --base-branch <defaults.git.base_branch> --base-commit NIL --qa-limit <limits.qa_rounds>`, plus `--autopilot` when ON.
 6.3 TRIAGE: call `triage` with `Scope: WORKSPACE` and the output of `<cfg> repos`. Raise GATE-CLARIFY as in 3.1.
 6.4 EXPLORE: run `<cfg> docs --repo <path>` for each repo the Task Card names and save the lists under `<workspace>/.tempo/<task-id>/docs/<repo>.txt`. Call one `scout` with lens CROSS-REPO per repo, with its docs list and its `bases.txt` line (the scout reads the repo at that commit, in the base worktree when the line names one), in parallel, at most `limits.max_parallel_builders` at a time. Merge their replies into `context.md`, one block of §2 lines per repo, copy every CONTRACTS line into §3 and every BEHAVIOUR line into §8. The architect copies the §8 lines each slice consumes into the slice, so the child's scouts and spec start from them.
-6.5 PLAN: call `architect` in mode PLAN, with the output of `<cfg> validation` (or NIL). Output: `plan.md`. Check it. Each slice SHALL carry its criteria text, production files, test files, pattern and test command (template §3), because the child builds from it. Then raise GATE-PLAN, always. In PLAN-ONLY mode, `<state> set <dir> --stage PLANNED` first and stop at the gate.
+6.5 PLAN: call `architect` in mode PLAN, with the output of `<cfg> validation` (or NIL). Output: `plan.md`. Check it. Each slice SHALL carry its criteria text, production files, test files, pattern and test command (template §3), because the child builds from it. Then raise GATE-PLAN, always; with `--explain` (1.0.4), write `explain.md` (3.6.1) from `task.md`, `context.md` and `plan.md` first and open the GATE-PLAN message with its §1 to §3. In PLAN-ONLY mode, `<state> set <dir> --stage PLANNED` first and stop at the gate.
 6.6 REPOS: run `<state> wait <dir> --clear` (the GATE-PLAN wait, 4.4) and `<state> set <dir> --mode FULL --stage REPOS` first, so the children's time is logged as REPOS, then the ticket sync `start` (1.10) with `--repo <workspace>`. For each slice, in §6 ORDER:
   - 6.6.1 Claim and register it: `<state> claim <repo>/.tempo --id <task-id>`. IF it prints `EXISTS` and that folder is not this task's child (its `state.json` names another parent, or a repo task started it), THEN run `<state> claim <repo>/.tempo` and use the `T-NNN` it prints as the child's folder. Then `<state> child <dir> <repo> --folder <repo>/.tempo/<child id>`.
   - 6.6.2 A slice starts only when every blocks-start source has passed INTEGRATE. Slices whose sources are all blocks-merge or blocks-validation start at once.

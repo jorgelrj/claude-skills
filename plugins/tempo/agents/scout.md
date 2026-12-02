@@ -41,6 +41,7 @@ DATA MODEL
 PATTERNS
 - <pattern> in <path:line>: use it for <what>
 - SIBLING: <the existing feature this change can copy, by path> | <what to copy>, or NIL (PATTERNS-AND-TESTS)
+- EXISTING: <a place in the app that already does what the request asks, fully or in part, by path and in product words (screen, flow, command)> | FULL or PART | <what it already does>, or NIL (CODE-PATHS and PATTERNS-AND-TESTS). Look for it before you list files: a request can rebuild something the app has under another name.
 TESTS
 - test command: <exact>
 - tests for this area: <paths>
