@@ -551,6 +551,58 @@ class Waiting(Base):
         self.assertIn("does not accept ASK", r.stderr)
 
 
+class Explain(Base):
+    """--explain (orchestrator 1.0.4, 3.6.1): the state remembers it, and a FULL task cannot build before Jorge answers."""
+
+    def test_pending_shows_and_blocks_the_build(self):
+        self.init("--explain")
+        self.assertTrue(self.json()["explain"])
+        self.assertIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.state("set", "--stage", "BUILD", code=1)
+        self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD", code=1)
+        self.state("set", "--stage", "HANDOFF")  # HANDOFF is not a build stage: PLAN-ONLY reaches it before GATE-PLAN
+
+    def test_answer_clears_it(self):
+        self.init("--explain")
+        self.state("wait", "explain.md")
+        self.assertIn("explain.md", self.state("wait"))
+        self.state("wait", "--clear")
+        self.state("set", "--explain", "off")
+        self.assertNotIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.state("set", "--stage", "BUILD")
+
+    def test_plan_build_clears_it_in_the_same_call(self):
+        self.init("--explain", "--mode", "PLAN-ONLY")
+        self.state("set", "--stage", "PLANNED")
+        self.state("set", "--mode", "FULL", "--stage", "BUILD", code=1)
+        self.state("set", "--mode", "FULL", "--stage", "BUILD", "--explain", "off")
+
+    def test_split_plan_build_clears_it_in_the_same_call(self):
+        self.init("--explain", "--mode", "PLAN-ONLY")
+        self.state("set", "--stage", "PLANNED")
+        self.state("set", "--mode", "FULL", "--stage", "SLICES", code=1)
+        self.state("set", "--mode", "FULL", "--stage", "SLICES", "--explain", "off", "--next", "Slices S-1 to S-2")
+
+    def test_workspace_remembers_it(self):
+        self.state("init", "--task", "T-001", "--flow", "WORKSPACE", "--title", "T", "--base-branch", "main",
+                   "--base-commit", "NIL", "--autopilot", "--explain")
+        self.assertIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.state("set", "--mode", "FULL", "--stage", "REPOS", code=1)
+        self.state("set", "--mode", "FULL", "--stage", "REPOS", "--explain", "off")
+
+    def test_without_the_flag_nothing_changes(self):
+        self.init()
+        self.assertNotIn("explain", self.json())
+        self.state("set", "--stage", "BUILD")
+
+    def test_autopilot_never_accepts_it(self):
+        self.init("--autopilot", "--explain")
+        r = subprocess.run(self.cmd("decide", "GATE-EXPLAIN", "--question", "Build it this way?", "--choice", "yes",
+                                    "--why", "w", "--from", "explain.md"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not accept GATE-EXPLAIN", r.stderr)
+
+
 class Claim(Base):
     """#131: a folder a stopped start claimed, with no state and no live session, does not block the ticket."""
 

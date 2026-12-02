@@ -15,10 +15,12 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                               whose claiming Claude session no longer runs is taken over)
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
-            [--review-extensions N] [--autopilot] [--ci-limit N]
+            [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
+            [--explain on|off]                   (on while --explain waits for Jorge's answer: a FULL task cannot
+                                                  enter BUILD or a later stage until it is off, orchestrator 3.6.1)
                                                  (DONE clears the agents still listed in flight, and the next
                                                   action unless --next comes with it. --pr logs SHIP when the last
                                                   log entry is not SHIP. Stage DONE and status DONE, FAILED or
@@ -118,6 +120,8 @@ def teardown(d, services_only):
 
 STAGES = ["TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC", "HANDOFF", "PLAN",
           "PLANNED", "SLICES", "BUILD", "INTEGRATE", "REVIEW", "QA", "SHIP", "CI-WAIT", "REPOS", "JOINT-QA", "DONE"]
+# Stages where code is built: --explain (orchestrator 3.6.1) must be answered before a FULL task enters one.
+BUILT_STAGES = {"BUILD", "SLICES", "REPOS", "INTEGRATE", "REVIEW", "QA", "SHIP", "CI-WAIT", "JOINT-QA"}
 STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE"]
 ENDED = ("DONE", "FAILED", "ABORTED")
 RESULTS = ["PASS", "FAIL", "BLOCKED"]
@@ -129,7 +133,7 @@ UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$
 # that reads like a source the ticket names could not be opened: a stand-in for it is not a decision.
 # The small asks autopilot answers without an esc file (orchestrator 4.5.2): kind SMALL-ASK, --from the section.
 SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
-STOP_KINDS = {"NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK"}
+STOP_KINDS = {"GATE-EXPLAIN", "NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK"}
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
     r"can(not|'t|\u2019t) (open|access|find|fetch|see)|missing (source|asset|attachment|design|prototype|file|image|icon)|"
@@ -194,7 +198,7 @@ def render(s):
     L = [f"# Task State: {s['task']}",
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
          f"{' · Autopilot: ON' if s.get('autopilot') else ''}{' · Critical' if s.get('critical') else ''}"
-         f"{' · Pattern' if s.get('pattern') else ''} · Owner: orchestrator",
+         f"{' · Pattern' if s.get('pattern') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
          "Rendered by tempo_state.py from state.json. Do not edit.", ""]
 
     def section(n, title, items):
@@ -448,6 +452,7 @@ def main(argv=None):
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
+    i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
     i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
@@ -457,6 +462,7 @@ def main(argv=None):
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
@@ -531,6 +537,7 @@ def main(argv=None):
         st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = "Run TRIAGE"
+        if a.explain: st["explain"] = True
         save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE"); return 0
 
     if a.cmd == "adopt":
@@ -566,6 +573,10 @@ def main(argv=None):
         if a.autopilot: st["autopilot"] = a.autopilot == "on"
         if a.critical: st["critical"] = a.critical == "on"
         if a.pattern: st["pattern"] = a.pattern == "on"
+        if a.explain: st["explain"] = a.explain == "on"
+        if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
+            sys.exit(f"tempo_state: --explain is pending: answer the explanation (orchestrator 3.6.1) and run "
+                     f"`set --explain off` before stage {a.stage}")
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
             st["counters"].pop("review_open", None)
@@ -608,6 +619,9 @@ def main(argv=None):
         if st["status"] in ENDED and a.to:
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
+        if a.to in BUILT_STAGES and st.get("explain") and st.get("mode", "FULL") == "FULL":
+            sys.exit(f"tempo_state: --explain is pending: answer the explanation (orchestrator 3.6.1) and run "
+                     f"`set --explain off` before stage {a.to}")
         if a.to:
             st["stage"] = a.to
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)

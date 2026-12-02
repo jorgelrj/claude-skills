@@ -21,6 +21,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | Artifact file in `.tempo/<task-id>/` | Template | Written by | Read by |
 |---|---|---|---|
 | `state.md` + `state.json` | `state.md` | `tempo_state.py` only | orchestrator, `/tempo:resume` |
+| `explain.md` | `explain.md` | orchestrator (`--explain`) | Jorge (gate) |
 | `plan.md` | `plan.md` | orchestrator (single repo), architect (workspace) | Jorge (gate), child tasks |
 | `tracker.md` | none, generated | `tempo_state.py tracker` | Jorge (workspace tasks) |
 | `prompts/<label>.md`, `prompts/<label>-<mode>.md` (a continuation) | none | orchestrator | orchestrator after a restart |
