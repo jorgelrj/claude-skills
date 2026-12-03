@@ -164,6 +164,7 @@ skills/
     scripts/tempo_procs.py     starts and tracks long-lived processes, tears a task down, sweeps for leftovers
     scripts/tempo_report.py    collects a run's context and files a TEMPO issue (gh, or a prefilled link)
     scripts/tempo_dash.py      the dashboard's local, read-only server; serves scripts/dashboard.html
+    scripts/tempo_evidence.py  posts the QA report a push rests on as a PR comment, screenshots uploaded to the evidence branch
   document-standard/         the document shape + scripts/check_doc.py (structure check)
   artifact-templates/        one template per artifact in templates/
   triage-rubric/             clarity questions, task types, S/M/L lanes, routes
@@ -177,6 +178,7 @@ tests/
   test_state.py    the state lock, the QA counter, the SHIP entry, a state.json from 0.21.0
   test_config.py   a config from 0.21.0, gates.full_bars: verify (through uv, else python3 with PyYAML and jsonschema)
   test_check_doc.py  the document checker, QA Method and evidence rules
+  test_evidence.py   the QA comment: upload to the evidence branch, redaction, local ids, posting once
 ```
 
 ## Document checker
@@ -635,3 +637,12 @@ A `--explain` run in auto mode sent the explanation, then opened a question dial
 ### Explain as a project default (0.38.0, #139)
 
 `task.explain: true` in `.tempo/config.yaml` (or `config.local.yaml`) makes every `/tempo:feature`, `/tempo:bug` and `/tempo:plan` run as if `--explain` were given, the way `task.autopilot` stands for `--auto`. With both set, `/tempo:feature <request>` is `/tempo:feature --explain --auto <request>`. `--no-explain` turns it off for one task. `/tempo:init` asks both in one Working style question.
+
+### QA evidence on the PR (0.39.0)
+
+The QA report stayed in `.tempo/`, and the screenshots with it: the PR said "QA: PASS" and nothing a reviewer could look at. Now the QA report a push rests on goes into the PR as one comment (orchestrator 3.12.2). Per criterion it carries the criterion, the steps, what was seen, the screenshots inline, the saved responses, console logs and test output as excerpts, the design side-by-sides, and the regression run; Done-when steps too. It is posted at SHIP, after every later push a QA round checked (a PR comment fixed, a CI round, a rebase), and for a workspace task the joint QA on every child PR.
+
+- **Where the images live.** `tempo_evidence.py render` uploads the cited `qa/` files to an orphan branch of the PR's repo (`pr.evidence_branch`, default `qa-evidence`), under `<task branch>/r<N>/`, through the GitHub git data API: no `git push`, nothing fetched into the checkout. It moves the branch forward only and makes the commit again when another task moved it first. Links pin the commit, so they work after later uploads and on private repos for anyone who can read the repo. `finish` never touches the branch. `pr.evidence_branch: ""` posts the comment without images.
+- **What never leaves.** Text evidence is redacted before upload and in the excerpts: Authorization, Cookie and API-key headers, bearer tokens, JWTs, passwords and tokens in JSON or `key=value`, credentials in URLs, well-known token shapes, and this machine's home path. The QA account and seed line is left out. The body is checked for local ids, `WO-`/`ESC-` and `.tempo/` paths (`LEAK:`), and `post` refuses one that still has any.
+- **Once per round.** The comment carries a marker for its round and head; `post` skips a PR that already has it, so a resume does not post twice. A FAIL round is never posted, and earlier rounds' comments stay as they were.
+- `pr.qa_comment: false` turns it off.

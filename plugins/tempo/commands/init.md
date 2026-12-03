@@ -111,6 +111,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `pr.language` | pr | ask | 5.5, 5.12, 6.3 |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
 | `pr.required_checks` | ci | infer | 5.10 |
+| `pr.qa_comment` | pr | default | |
+| `pr.evidence_branch` | pr | default | set `""` when the repo must not hold screenshots |
 | `worktree.copy` | worktree | infer | 5.7 |
 | `worktree.link` | worktree | infer | 5.7, 5.7.0 |
 | `worktree.setup` | worktree | infer | 5.7 |

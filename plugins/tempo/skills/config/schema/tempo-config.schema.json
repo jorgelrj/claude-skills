@@ -170,6 +170,15 @@
           "type": "array",
           "items": {"type": "string", "pattern": "^[^;&|`$()<>\\n\"']+$"},
           "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters or parentheses: the spawn guard allows the watcher only with plain arguments, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
+        },
+        "qa_comment": {
+          "type": "boolean",
+          "description": "Post the QA report a push rests on as a PR comment: per criterion the steps, what was seen, the screenshots inline and the saved responses and logs (orchestrator 3.12.2). Default true."
+        },
+        "evidence_branch": {
+          "type": "string",
+          "pattern": "^$|^(?!tempo/)(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+(?<!/)$",
+          "description": "Orphan branch in the PR's repo that holds the uploaded QA evidence (screenshots, redacted responses and logs), under <task branch>/r<N>/. Never under tempo/. Empty: nothing is uploaded and the comment names the files instead of showing them. Default qa-evidence."
         }
       }
     },

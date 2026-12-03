@@ -52,6 +52,8 @@ pr:
   tool: gh
   title: "{type}({ticket}): {summary}"
   language: en
+  qa_comment: true        # post the QA report the push rests on as a PR comment, screenshots inline (orchestrator 3.12.2)
+  evidence_branch: qa-evidence  # orphan branch that holds the uploaded QA evidence; "" posts the comment without images
 worktree:
   copy: []
   link: []
