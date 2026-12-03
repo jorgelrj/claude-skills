@@ -444,6 +444,10 @@
         "autopilot": {
           "type": "boolean",
           "description": "Run every task as if --auto were given: TEMPO accepts its own recommendation at each gate and escalation, logs it in decisions.md, and stops only for the questions orchestrator §4.5 keeps. --no-auto on a command turns it off for that task."
+        },
+        "explain": {
+          "type": "boolean",
+          "description": "Run every task as if --explain were given: before anything is built, TEMPO stops once with a plain-words explanation (where the app already does this, what is built and how, why this way) and waits for Jorge's own reply, on autopilot too. --no-explain on a command turns it off for that task."
         }
       }
     },

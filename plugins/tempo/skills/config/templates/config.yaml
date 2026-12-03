@@ -117,3 +117,4 @@ task:
   #     ticket_pattern: "\\b(ABC-\\d+)\\b"
   #     sync: {assign: true, start: In Progress}
   # autopilot: true             # accept TEMPO's own recommendations; stop only where orchestrator §4.5 says
+  # explain: true               # stop once before the build with a plain-words what, how and why (orchestrator 3.6.1)
