@@ -631,3 +631,7 @@ A split task (XIPP-24847: four slices, slice PRs #15 to #19 closed, everything s
 ### The explanation is read, not clicked (0.37.1, #137)
 
 A `--explain` run in auto mode sent the explanation, then opened a question dialog in the same turn. The dialog covered the message, came back "Build it (Recommended)", and the builder started before Jorge had read anything. Every stop that carries the explanation (GATE-EXPLAIN, and a GATE-SPEC or GATE-PLAN while it is pending) now opens no dialog, autopilot never answers it, and it asks nothing else in that turn: the turn ends on the explanation, and only Jorge's own reply (or `/tempo:resume <task-id> <answer>`) answers it.
+
+### Explain as a project default (0.38.0, #139)
+
+`task.explain: true` in `.tempo/config.yaml` (or `config.local.yaml`) makes every `/tempo:feature`, `/tempo:bug` and `/tempo:plan` run as if `--explain` were given, the way `task.autopilot` stands for `--auto`. With both set, `/tempo:feature <request>` is `/tempo:feature --explain --auto <request>`. `--no-explain` turns it off for one task. `/tempo:init` asks both in one Working style question.

@@ -87,3 +87,4 @@ task:
   tracker: none
   standing_decisions: []  # Jorge's standing answers; applied instead of GATE-CLARIFY
   autopilot: false        # true: every task runs as if --auto were given (orchestrator §4.5)
+  explain: false          # true: every task runs as if --explain were given (orchestrator 1.0.4, 3.6.1)
