@@ -575,8 +575,8 @@ def main(argv=None):
         if a.pattern: st["pattern"] = a.pattern == "on"
         if a.explain: st["explain"] = a.explain == "on"
         if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
-            sys.exit(f"tempo_state: --explain is pending: answer the explanation (orchestrator 3.6.1) and run "
-                     f"`set --explain off` before stage {a.stage}")
+            sys.exit(f"tempo_state: --explain is pending: raise GATE-EXPLAIN (orchestrator 4.4.1) and wait for "
+                     f"Jorge's own reply before stage {a.stage}")
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
             st["counters"].pop("review_open", None)
@@ -620,8 +620,8 @@ def main(argv=None):
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
         if a.to in BUILT_STAGES and st.get("explain") and st.get("mode", "FULL") == "FULL":
-            sys.exit(f"tempo_state: --explain is pending: answer the explanation (orchestrator 3.6.1) and run "
-                     f"`set --explain off` before stage {a.to}")
+            sys.exit(f"tempo_state: --explain is pending: raise GATE-EXPLAIN (orchestrator 4.4.1) and wait for "
+                     f"Jorge's own reply before stage {a.to}")
         if a.to:
             st["stage"] = a.to
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
