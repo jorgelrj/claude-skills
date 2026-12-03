@@ -1,5 +1,5 @@
 # Explain: {{task-id}}
-Written by: orchestrator, before anything is built (`--explain`)
+Written by: orchestrator, before anything is built (`--explain` or `task.explain`)
 
 ## 1 Already in the app
 {{Where the app already does this or part of it, in product words (a screen, a flow, a command), and whether this task reuses it, extends it or builds a second one. "Nothing similar found." when the scouts found none.}}
