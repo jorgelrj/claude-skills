@@ -386,6 +386,10 @@ class Render(Base):
         code, out = self.render("--head", moved, "--dry-run")
         self.assertEqual(code, 2, out)
         self.assertIn("with another tree: QA again first", out)
+        (self.task / "qa-r2.md").write_text(REPORT.replace("- Branch: feat/PD-9-login at 0123456789abcdef0123 (tree fedcba9876543210)", "- Branch: NIL"))
+        code, out = self.render("--head", moved, "--dry-run")
+        self.assertEqual(code, 2, out)
+        self.assertIn("the pushed head cannot be checked", out)
 
 
 class Post(Base):
@@ -443,6 +447,9 @@ class Units(unittest.TestCase):
             "\tauthorization: Basic dXNlcjpwYXNz": "\tauthorization: <redacted>",
             "key AIzaSyA1234567890abcdefghijklmnopqrstuv": "key <redacted>",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----": "<redacted private key>",
+            '{"headers":{"cookie":"session=s3cr3t","authorization":"Basic dXNlcjpwYXNz"}}':
+                '{"headers":{"cookie":"<redacted>","authorization":"<redacted>"}}',
+            "{ cookie: 'sid=abc', authorization: 'Bearer AbCdEfGhIj' }": '{ cookie: "<redacted>", authorization: "<redacted>" }',
         }
         for given, want in cases.items():
             self.assertEqual(r(given), want, given)

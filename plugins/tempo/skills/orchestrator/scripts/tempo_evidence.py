@@ -104,6 +104,8 @@ REDACTIONS = [
     (re.compile(r"""((?:^|\s)(?:-b|--cookie)\s+)(?:"[^"\n]*=[^"\n]*"|'[^'\n]*=[^'\n]*'|[^\s'"]*=[^\s'"]*)"""), r"\1<redacted>"),
     # HAR and other {"name": "Cookie", "value": "..."} header objects
     (re.compile(r'(?i)("name"\s*:\s*"' + HEADERS + r'"\s*,\s*"value"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"<redacted>"'),
+    # headers inside one-line JSON or a JS object: {"cookie": "..."}, { authorization: '...' } (request dumps)
+    (re.compile(r"""(?i)((?<![\w-])["']?""" + HEADERS + r"""["']?\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'[^'\n]*')"""), r'\1"<redacted>"'),
     # an auth scheme with a token-shaped value (a digit or a symbol in it, so "Basic settings" stays)
     (re.compile(r"(?i)\b(bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*[\d._~+/=-])[A-Za-z0-9._~+/=-]{8,}"), r"\1 <redacted>"),
     # credentials in URLs: up to the last @ before the host, so a password holding @ goes whole
@@ -394,6 +396,8 @@ def render(args):
     if args.branch.startswith("tempo/"):
         raise Fail("the evidence branch cannot be under tempo/: those are local work branches")
     pushed = ""
+    if args.head and not rep["head"]:
+        raise Fail(f"{report.name} names no `Branch: <branch> at <commit>` in §1, so the pushed head cannot be checked")
     if args.head and rep["head"] and not args.head.startswith(rep["head"]) and not rep["head"].startswith(args.head):
         qa_tree, head_tree = git_tree(args.repo, rep["head"]), git_tree(args.repo, args.head)
         if not qa_tree or qa_tree != head_tree:
