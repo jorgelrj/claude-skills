@@ -9,7 +9,7 @@ Issued by: orchestrator
 - {{Every assumption from the Task Card §5 and Spec §1, or NIL}}
 
 ## 3 Acceptance criteria and QA
-- {{AC tag}}: {{criterion}}. QA: PASS on {{API | WEB | ANDROID | IOS | CLI}}. Observed: {{response excerpt, or screenshot name (uploaded to the PR)}}
+- {{AC tag}}: {{criterion}}. QA: PASS on {{API | WEB | ANDROID | IOS | CLI}}. Observed: {{one line}}. Evidence: the QA comment on the PR (orchestrator 3.12.2: screenshots, responses, logs)
 
 ## 4 Changes
 - `{{path}}`: {{what changed}}
