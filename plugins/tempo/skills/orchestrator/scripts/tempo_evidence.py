@@ -6,42 +6,58 @@ and by a workspace task's joint QA (6.8). A reviewer reads, in one PR comment, e
 was seen, the screenshot inline, the saved response or log, and the regression run.
 
 Usage: tempo_evidence.py <command> --repo DIR ...
-  render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--branch NAME] [--task-branch B] [--dry-run]
+  render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--branch NAME] [--task-branch B]
+          [--head SHA] [--worktree-root DIR] [--dry-run]
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, upload them to the evidence branch NAME of the PR's repo
                     (default qa-evidence; "" uploads nothing and names the files only), and write the comment
                     body to FILE. --criteria takes the files that hold the criteria text (spec.md, repro.md,
-                    wo-01.md, plan.md, task.md for DW-n). Text evidence (responses, logs, test output) is
-                    redacted before it leaves (Authorization, Cookie, tokens, passwords, keys, credentials in
-                    URLs, this machine's home path) and shown as an excerpt. The task branch names the folder
-                    and the comment: --task-branch, else `task_branch` in <task>/state.json. Prints:
+                    wo-01.md, plan.md, task.md for DW-n). The task branch names the folder and the comment:
+                    --task-branch, else `task_branch` in <task>/state.json; in a joint report it also picks the
+                    repo's own §1 line. --head is the pushed head: when it is not the QA head, the two must
+                    have the same tree (FOLD), else ERROR.
+                    Text evidence (responses, logs, test output) is redacted before it leaves: auth and cookie
+                    headers (curl -H, -u, -b and HAR entries too), bearer tokens, JWTs, PEM private keys, known
+                    token shapes, passwords, secrets and tokens in JSON, YAML and key=value, credentials in
+                    URLs, this machine's home path; the repo path, --worktree-root and any .tempo/ path become
+                    <repo>, <worktree> and <local path>. A file that still names a local id or WO-/ESC- after
+                    that stops the upload. Files that are neither text nor an image (a trace .zip, a binary
+                    log) are never uploaded: they cannot be redacted. Prints:
                       BODY: <FILE>  UPLOADED: <n>  LEAKS: <n>
                       MISSING: <cited path>        a cited evidence file that does not exist
-                      SKIPPED: <path> (<why>)      not uploaded (too large, a link it cannot hold)
-                      LEAK: <line>                 a line still naming a local id, WO-/ESC- or a .tempo/ path
-                      ERROR: <why>                 nothing written (exit 2): a FAIL report, gh failed
-                    Exit 3 when any LEAK line printed: rewrite those lines in FILE, then post.
+                      SKIPPED: <path> (<why>)      not uploaded (binary, too large)
+                      LEAK: <where>: <line>        a line still naming a local id, WO-/ESC- or a .tempo/ path;
+                                                   <where> is `body` or the qa/ file
+                      ERROR: <why>                 nothing written (exit 2): a FAIL report, a stale head,
+                                                   a refused evidence branch, gh failed
+                    Exit 3 when any LEAK line printed. A leak in a qa/ file uploads nothing and writes no body:
+                    rewrite that line in the file (name the thing instead), then render again. A leak only in
+                    the body: the files are up; rewrite those lines in FILE, then post.
                     --dry-run uploads nothing and links nothing; the body names the files.
   post    --pr N --body FILE
                     post FILE as a PR comment with `gh pr comment N --body-file FILE`, unless the PR already
                     has a comment with the same marker (the round and head the body was rendered for, so a
                     resume never posts twice). Refuses a body with a LEAK line (exit 3). Prints
-                      POSTED: <url>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why>
+                      POSTED: <url>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why> (exit 2)
 
-Upload. The files go to `<branch>/<task branch>/r<N>/` on the evidence branch, an orphan branch with no workflows,
+Upload. The files go to `<task branch>/r<N>/` on the evidence branch, an orphan branch with no workflows,
 through the GitHub git data API (`gh api .../git/blobs|trees|commits|refs`): nothing is fetched or written in the
 local checkout, and no `git push` runs. The branch is moved forward only (never forced); when another task moved
-it first, the commit is made again on the new tip, up to 5 times. Links pin the commit
-(`<repo url>/blob/<commit>/<path>?raw=true`), so they keep working after later uploads; GitHub shows them to
-whoever can read the repo, a private one included.
+it first, the commit is made again on the new tip, up to 5 times. It refuses a branch under tempo/, the repo's
+default branch, the task branch, and any existing branch whose tip is not an evidence commit of this script, so it
+never writes into a code branch. Links pin the commit (`<repo url>/blob/<commit>/<path>?raw=true`), so they keep
+working after later uploads; GitHub serves them to whoever can read the repo, a private one included.
 
-Standard library only, plus `gh`.
+Prose (criterion, steps, observed) is posted with `@name` and `#12` broken by a zero-width space, so the comment
+notifies no one and links no issue.
+
+Standard library only, plus `gh` (and `git` for --head).
 """
 import argparse
 import base64
+import codecs
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -54,35 +70,54 @@ if sys.platform == "win32":
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 IMAGE = {".png", ".jpg", ".jpeg", ".gif", ".webp"}   # GitHub serves a raw .svg as text: it is linked, not shown
-TEXT = {".txt", ".json", ".log", ".md", ".html", ".xml", ".csv", ".yaml", ".yml"}
 MAX_UPLOAD = 25 * 1024 * 1024       # GitHub refuses blobs past 100 MB and warns past 50 MB
 EXCERPT_LINES = 40
 EXCERPT_CHARS = 4000
 BODY_LIMIT = 60000                  # a GitHub comment holds 65536 characters
 RETRIES = 5
+COMMIT_PREFIX = "QA evidence: "
+ZW = "​"
 LABELS = ("Method", "By", "Steps", "Observed", "Evidence", "Supporting")
 RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE)\b\.?\s*(.*)$", re.S)
 EVIDENCE_PATH = re.compile(r"qa/[\w./@+%=-]+")
+BRANCH_LINE = re.compile(r"Branch:\s*(\S+)\s+at\s+([0-9a-f]{7,40})\b")
 LEAKS = [
     (re.compile(r"\.tempo/"), ".tempo/ path"),
     (re.compile(r"\bT-\d{3,}\b"), "local task id"),
     (re.compile(r"\bWO-\d+\b"), "work order id"),
     (re.compile(r"\bESC-\d+\b"), "escalation id"),
 ]
-SECRET_KEY = r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|secret|token|api[_-]?key|apikey|private[_-]?key|credential|session[_-]?id|signature)[A-Za-z0-9_.-]*"
+TEMPO_PATH = re.compile(r"""[^\s'"()\[\]<>`]*\.tempo/[^\s'"()\[\]<>`]*""")
+
+HEADERS = r"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token)"
+KEY = (r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|secret|token|api[_-]?key|apikey|private[_-]?key|credential|session[_-]?id"
+       r"|signature)[A-Za-z0-9_.-]*")
+QUOTED = r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*')"""
+NOT_SECRET = r"(?!<)(?!\d{1,6}\b)"   # already redacted, or a short number (max_tokens=512)
 REDACTIONS = [
-    # headers
-    (re.compile(r"(?im)^((?:>\s*|<\s*)?(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)\s*:\s*).+$"), r"\1<redacted>"),
-    (re.compile(r"(?i)(-H\s+['\"]?(?:authorization|cookie|x-api-key|x-auth-token)\s*:\s*)[^'\"\n]+"), r"\1<redacted>"),
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 <redacted>"),
-    # credentials in URLs
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1<redacted>@"),
-    # JSON "key": "value" and key=value / key: value
-    (re.compile(r'(?i)("' + SECRET_KEY + r'"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"<redacted>"'),
-    (re.compile(r"(?i)(\b" + SECRET_KEY + r"\s*[=:]\s*)(?![<\s])[^\s&,;'\"]+"), r"\1<redacted>"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), "<redacted private key>"),
+    # headers, indented or with curl's > and < too
+    (re.compile(r"(?im)^(\s*(?:[<>]\s*)?" + HEADERS + r"\s*:\s*).+$"), r"\1<redacted>"),
+    (re.compile(r"""(?i)((?:-H|--header)\s+['"]?\s*""" + HEADERS + r"""\s*:\s*)[^'"\n]+"""), r"\1<redacted>"),
+    # curl -u user:pass and -b name=value (git checkout -b feat/x stays: no = in it)
+    (re.compile(r"""((?:^|\s)(?:-u|--user)\s+)(?:"[^"\n]*:[^"\n]*"|'[^'\n]*:[^'\n]*'|[^\s'"]*:[^\s'"]*)"""), r"\1<redacted>"),
+    (re.compile(r"""((?:^|\s)(?:-b|--cookie)\s+)(?:"[^"\n]*=[^"\n]*"|'[^'\n]*=[^'\n]*'|[^\s'"]*=[^\s'"]*)"""), r"\1<redacted>"),
+    # HAR and other {"name": "Cookie", "value": "..."} header objects
+    (re.compile(r'(?i)("name"\s*:\s*"' + HEADERS + r'"\s*,\s*"value"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"<redacted>"'),
+    # an auth scheme with a token-shaped value (a digit or a symbol in it, so "Basic settings" stays)
+    (re.compile(r"(?i)\b(bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*[\d._~+/=-])[A-Za-z0-9._~+/=-]{8,}"), r"\1 <redacted>"),
+    # credentials in URLs: up to the last @ before the host, so a password holding @ goes whole
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s]*@"), r"\1<redacted>@"),
+    # "key": "value" (JSON), key=value and key: value (YAML, env, query strings); unquoted values after ":" must
+    # hold a digit or a symbol, so prose such as "Password: Required" stays
+    (re.compile(r'(?i)("' + KEY + r'"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"<redacted>"'),
+    (re.compile(r"(?i)(\b" + KEY + r"\s*=\s*)" + NOT_SECRET + r"(?:" + QUOTED + r"""|[^\s&,;'"]+)"""), r"\1<redacted>"),
+    (re.compile(r"(?i)(\b" + KEY + r"\s*:\s*)" + NOT_SECRET
+                + r"(?:" + QUOTED + r"""|(?=[^\s,;'"]*[\d_./+=$-])[^\s,;'"]{4,})"""), r"\1<redacted>"),
     # JWTs and well-known token shapes
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "<redacted-jwt>"),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "<redacted>"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
+                r"|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b"), "<redacted>"),
 ]
 
 
@@ -126,12 +161,13 @@ def fields(rest):
     return out
 
 
-def parse_report(text):
+def parse_report(text, tbranch=""):
     s = sections(text)
     title = text.splitlines()[0] if text else ""
     rnd = re.search(r"/\s*R(\d+)", title)
-    scope = " ".join(s.get(1, []))
-    head = re.search(r"\bat\s+([0-9a-f]{7,40})\b", scope)
+    heads = [m.groups() for m in (BRANCH_LINE.search(x) for x in s.get(1, [])) if m]
+    mine = [h for b, h in heads if b == tbranch]   # a joint report has one line per repo
+    head = mine[0] if mine else (heads[0][1] if heads else "")
     result = " ".join(s.get(6, []))
     results = []
     for item in s.get(3, []):
@@ -140,8 +176,7 @@ def parse_report(text):
             results.append({"tag": m.group(1), "status": m.group(2), **fields(m.group(3))})
     return {
         "round": int(rnd.group(1)) if rnd else 1,
-        "head": head.group(1) if head else "",
-        "scope": s.get(1, []),
+        "head": head,
         "environment": s.get(2, []),
         "results": results,
         "regression": s.get(4, []),
@@ -154,11 +189,11 @@ def criteria_text(files):
     out = {}
     for f in files:
         try:
-            text = Path(f).read_text(encoding="utf-8")
+            text = Path(f).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         for line in text.splitlines():
-            m = re.match(r"^\s*-\s*\[((?:AC)-\d+[a-z]?)\]\s*(.+)$", line) or re.match(r"^\s*-\s*((?:DW)-\d+):\s*(.+)$", line)
+            m = re.match(r"^\s*-\s*\[(AC-\d+[a-z]?)\]\s*(.+)$", line) or re.match(r"^\s*-\s*(DW-\d+):\s*(.+)$", line)
             if m and m.group(1) not in out:
                 words = re.split(r"\s+(?:Test|Live|Design):\s", m.group(2), maxsplit=1)[0].strip()
                 if "{{" not in words:
@@ -166,28 +201,68 @@ def criteria_text(files):
     return out
 
 
-# ---------- redaction and leaks ----------
+# ---------- redaction, paths and leaks ----------
 
-def redact(text):
+def path_pattern(path):
+    """A regex for a local path in any spelling a log uses: / or \\ or JSON's \\\\, any case, a whole segment."""
+    parts = [re.escape(p) for p in re.split(r"[\\/]+", str(path).rstrip("\\/")) if p]
+    if not parts:
+        return None
+    sep = r"(?:/|\\\\|\\)"
+    lead = sep if str(path)[:1] in "/\\" else ""
+    return re.compile(lead + sep.join(parts) + r"(?![\w.-])", re.I)
+
+
+def redact(text, paths=()):
     for pat, repl in REDACTIONS:
         text = pat.sub(repl, text)
-    home = str(Path.home())
-    if len(home) > 1:
-        text = text.replace(home, "~")
-    return text
+    for path, name in sorted(paths, key=lambda x: -len(str(x[0]))):
+        pat = path_pattern(path)
+        if pat:
+            if name == "<worktree>":   # the worktree's own folder carries the local task id
+                text = re.compile(pat.pattern + r"(?:(?:/|\\\\|\\)[^\s/\\'\"]+)?", re.I).sub(name, text)
+            else:
+                text = pat.sub(name, text)
+    text = TEMPO_PATH.sub("<local path>", text)
+    home = path_pattern(Path.home())
+    return home.sub("~", text) if home and len(str(Path.home())) > 1 else text
 
 
-def leaks(text):
+def quiet(text):
+    """No @mention and no #123 link from posted prose."""
+    text = re.sub(r"(?<![^\s(\[])@(?=[A-Za-z0-9])", "@" + ZW, text)   # only at a word's start: user@host stays
+    return re.sub(r"(?<![^\s(\[])#(?=\d)", "#" + ZW, text)
+
+
+def leaks(text, where="body"):
     out = []
     for line in text.splitlines():
         for pat, why in LEAKS:
             if pat.search(line):
-                out.append(f"{line.strip()[:200]}  ({why})")
+                out.append(f"{where}: {line.strip()[:200]}  ({why})")
                 break
     return out
 
 
-# ---------- gh ----------
+def decode(data):
+    """The text of a file, or None when it is binary. A UTF-16 file (PowerShell's >) is read by its BOM."""
+    for bom, enc in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if data.startswith(bom):
+            try:
+                return data.decode(enc)
+            except UnicodeDecodeError:
+                return None
+    head = data[:4096]
+    if b"\x00" in head:
+        return None
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(head, final=False)   # a character cut at 4096 is fine
+    except UnicodeDecodeError:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+# ---------- gh and git ----------
 
 def gh(cwd, *args, stdin=None):
     try:
@@ -200,19 +275,36 @@ def gh(cwd, *args, stdin=None):
 def gh_json(cwd, *args, payload=None):
     code, out, err = gh(cwd, *args, *(["--input", "-"] if payload is not None else []),
                         stdin=json.dumps(payload) if payload is not None else None)
-    return code, (json.loads(out) if out.strip().startswith(("{", "[")) else {}), err
+    try:
+        data = json.loads(out) if out.strip().startswith(("{", "[")) else {}
+    except ValueError:
+        raise Fail(f"gh {' '.join(args[:3])} gave output that is not JSON: {out[:120]!r}")
+    return code, data, err
+
+
+def git_tree(repo, rev):
+    r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def repo_info(cwd):
-    code, data, err = gh_json(cwd, "repo", "view", "--json", "nameWithOwner,url")
+    code, data, err = gh_json(cwd, "repo", "view", "--json", "nameWithOwner,url,defaultBranchRef")
     if code != 0 or not data.get("nameWithOwner"):
         raise Fail(f"gh repo view failed: {err.strip() or 'no repo'}")
-    return data["nameWithOwner"], data["url"].rstrip("/")
+    return data["nameWithOwner"], data["url"].rstrip("/"), (data.get("defaultBranchRef") or {}).get("name", "")
 
 
-def upload(cwd, branch, files, message):
+def raced(err):
+    e = err.lower()
+    return "fast forward" in e or "already exists" in e
+
+
+def upload(cwd, branch, tbranch, files, message):
     """files: [(path in the branch, bytes)]. Returns (commit sha, repo url). Moves the branch forward only."""
-    repo, url = repo_info(cwd)
+    repo, url, default = repo_info(cwd)
+    if branch in {default, tbranch, "main", "master"}:
+        raise Fail(f"the evidence branch cannot be {branch}: it holds code")
     api = f"repos/{repo}/git"
     blobs = []
     for path, data in files:
@@ -231,6 +323,8 @@ def upload(cwd, branch, files, message):
             code, commit, err = gh_json(cwd, "api", f"{api}/commits/{tip}")
             if code != 0:
                 raise Fail(f"cannot read {branch} tip: {err.strip()[:200]}")
+            if not str(commit.get("message", "")).startswith(COMMIT_PREFIX):
+                raise Fail(f"{branch} exists and its tip is not a QA evidence commit; name another pr.evidence_branch")
             tree_req["base_tree"] = commit["tree"]["sha"]
         code, tree, err = gh_json(cwd, "api", "-X", "POST", f"{api}/trees", payload=tree_req)
         if code != 0 or "sha" not in tree:
@@ -247,7 +341,7 @@ def upload(cwd, branch, files, message):
                                    payload={"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
         if code == 0:
             return commit["sha"], url
-        if "422" not in err and "fast forward" not in err.lower() and "already exists" not in err.lower():
+        if not raced(err):
             raise Fail(f"cannot move {branch}: {err.strip()[:200]}")
     raise Fail(f"{branch} kept moving under {RETRIES} tries")
 
@@ -270,7 +364,7 @@ def excerpt(text):
     more = len(lines) > EXCERPT_LINES
     if len(cut) > EXCERPT_CHARS:
         cut, more = cut[:EXCERPT_CHARS], True
-    return cut.replace("```", "``​`") + ("\n…" if more else "")
+    return cut.replace("```", "``" + ZW + "`") + ("\n…" if more else "")
 
 
 def collect(task, results):
@@ -293,14 +387,28 @@ def collect(task, results):
 
 def render(args):
     report = Path(args.report)
-    rep = parse_report(report.read_text(encoding="utf-8"))
+    tbranch = task_branch(args)
+    rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
     if rep["result"] != "PASS":
         raise Fail(f"{report.name} is {rep['result'] or 'without a result'}; only the PASS round a push rests on is posted")
+    if args.branch.startswith("tempo/"):
+        raise Fail("the evidence branch cannot be under tempo/: those are local work branches")
+    pushed = ""
+    if args.head and rep["head"] and not args.head.startswith(rep["head"]) and not rep["head"].startswith(args.head):
+        qa_tree, head_tree = git_tree(args.repo, rep["head"]), git_tree(args.repo, args.head)
+        if not qa_tree or qa_tree != head_tree:
+            raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")
+        pushed = args.head
     crit = criteria_text(args.criteria or [])
-    tbranch = task_branch(args)
     joint = report.name.startswith("qa-joint")
+    def spellings(path, name):   # as given and resolved: macOS logs /var/... and /private/var/...
+        return [(x, name) for x in dict.fromkeys([path.absolute(), path.resolve()])]
+    paths = spellings(Path(args.repo), "<repo>")
+    if args.worktree_root:
+        root = Path(args.worktree_root)
+        paths = spellings(root if root.is_absolute() else Path(args.repo) / root, "<worktree>") + paths
     evid = collect(args.task, rep["results"])
-    msgs, files, prepared = [], [], {}
+    msgs, file_leaks, files, prepared = [], [], [], {}
     for i, rel, p in evid:
         if p is None:
             msgs.append(f"MISSING: qa/{rel}")
@@ -309,30 +417,42 @@ def render(args):
             continue
         ext = p.suffix.lower()
         data = p.read_bytes()
-        if ext in TEXT or ext not in IMAGE and _is_text(data):
-            text = redact(data.decode("utf-8", errors="replace"))
+        text = None if ext in IMAGE else decode(data)
+        if ext in IMAGE:
+            prepared[rel] = {"kind": "image"}
+        elif text is not None:
+            text = redact(text, paths)
+            file_leaks += leaks(text, f"qa/{rel}")
             prepared[rel] = {"kind": "text", "excerpt": excerpt(text)}
             data = text.encode("utf-8")
         else:
-            prepared[rel] = {"kind": "image" if ext in IMAGE else "file"}
+            msgs.append(f"SKIPPED: qa/{rel} (binary: it cannot be redacted, so it is not uploaded)")
+            prepared[rel] = {"kind": "skipped", "note": "binary, cannot be redacted"}
+            continue
         if len(data) > MAX_UPLOAD:
             msgs.append(f"SKIPPED: qa/{rel} ({len(data) // (1024 * 1024)} MB, over {MAX_UPLOAD // (1024 * 1024)} MB)")
-            prepared[rel]["skipped"] = True
+            if prepared[rel]["kind"] == "image":   # a text file keeps its excerpt, without a link
+                prepared[rel] = {"kind": "skipped", "note": f"over {MAX_UPLOAD // (1024 * 1024)} MB"}
             continue
         files.append((rel, data))
+    if file_leaks:
+        print(f"BODY: NIL  UPLOADED: 0  LEAKS: {len(file_leaks)}")
+        for m in msgs:
+            print(m)
+        for line in file_leaks:
+            print(f"LEAK: {line}")
+        return 3
     base = f"{tbranch or 'task'}{'-joint' if joint else ''}/r{rep['round']}"
     links = {}
     if args.branch and not args.dry_run and files:
-        if args.branch.startswith("tempo/"):
-            raise Fail("the evidence branch cannot be under tempo/: those are local work branches")
-        sha, url = upload(args.repo, args.branch, [(f"{base}/{rel}", data) for rel, data in files],
-                          f"QA evidence: {tbranch or 'task'} round {rep['round']}")
+        sha, url = upload(args.repo, args.branch, tbranch, [(f"{base}/{rel}", data) for rel, data in files],
+                          f"{COMMIT_PREFIX}{tbranch or 'task'} round {rep['round']}")
         for rel, _ in files:
-            path = quote(f"{base}/{rel}")
-            links[rel] = f"{url}/blob/{sha}/{path}"
-    body = compose(rep, crit, evid, prepared, links, tbranch, joint)
+            links[rel] = f"{url}/blob/{sha}/{quote(f'{base}/{rel}')}"
+    ctx = (rep, crit, evid, prepared, links, tbranch, joint, paths, pushed)
+    body = compose(*ctx)
     if len(body) > BODY_LIMIT:
-        body = compose(rep, crit, evid, prepared, links, tbranch, joint, excerpts=False)
+        body = compose(*ctx, excerpts=False)
     if len(body) > BODY_LIMIT:
         body = body[:BODY_LIMIT] + "\n\n… (cut at GitHub's comment size; every file is on the evidence branch)\n"
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -346,31 +466,27 @@ def render(args):
     return 3 if found else 0
 
 
-def _is_text(data):
-    try:
-        data[:4096].decode("utf-8")
-        return b"\x00" not in data[:4096]
-    except UnicodeDecodeError:
-        return False
-
-
 def marker(rep, tbranch, joint):
     key = f"{tbranch}|{'joint' if joint else 'task'}|r{rep['round']}|{rep['head']}"
     return f"<!-- qa-evidence {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
 
 
-def compose(rep, crit, evid, prepared, links, tbranch, joint, excerpts=True):
+def compose(rep, crit, evid, prepared, links, tbranch, joint, paths, pushed, excerpts=True):
+    def prose(t):
+        return quiet(redact(t, paths))
     total = len([r for r in rep["results"] if r["tag"].startswith("AC-")])
     passed = len([r for r in rep["results"] if r["tag"].startswith("AC-") and r["status"] == "PASS"])
-    head = rep["head"][:10] or "the pushed head"
+    head = f"`{rep['head'][:10]}`" if rep["head"] else "the pushed head"
+    if pushed:
+        head += f" (the pushed `{pushed[:10]}` has the same tree)"
     title = "Joint QA" if joint else "QA"
     out = [marker(rep, tbranch, joint),
            f"## {title}: PASS, {passed} of {total} criteria (round {rep['round']})",
            "",
-           f"Checked on `{head}`{f' of `{tbranch}`' if tbranch else ''}, in the running product where a criterion "
+           f"Checked on {head}{f' of `{tbranch}`' if tbranch else ''}, in the running product where a criterion "
            "changes behaviour, and by the test that asserts it where it does not.",
            ""]
-    env = [redact(e) for e in rep["environment"] if not re.match(r"(?i)data:", e)]
+    env = [prose(e) for e in rep["environment"] if not re.match(r"(?i)data:", e)]
     if env:
         out += ["<details><summary>Environment</summary>", ""] + [f"- {e}" for e in env] + ["", "</details>", ""]
     by_result = {}
@@ -381,40 +497,35 @@ def compose(rep, crit, evid, prepared, links, tbranch, joint, excerpts=True):
         method = r.get("Method") or ("by " + r["By"] if r.get("By") else "")
         out.append(f"### {r['tag']}: {r['status']}{f' · {method}' if method else ''}")
         if words:
-            out.append(f"> {redact(words)}")
+            out.append(f"> {prose(words)}")
         out.append("")
         if r.get("Steps"):
-            out.append(f"**Steps:** {redact(r['Steps'])}")
-            out.append("")
+            out += [f"**Steps:** {prose(r['Steps'])}", ""]
         if r.get("Observed"):
-            out.append(f"**Observed:** {redact(r['Observed'])}")
-            out.append("")
+            out += [f"**Observed:** {prose(r['Observed'])}", ""]
         ev_text = EVIDENCE_PATH.sub("", r.get("Evidence", "")).strip(" ,;.")
         if ev_text and ev_text.upper() != "NIL":
-            out.append(f"**Evidence:** {redact(ev_text)}")
-            out.append("")
+            out += [f"**Evidence:** {prose(ev_text)}", ""]
         for rel, p in by_result.get(i, []):
-            name = rel
             info = prepared.get(rel, {})
             link = links.get(rel)
             if p is None:
-                out.append(f"- `{name}` (missing)")
+                out.append(f"- `{rel}` (missing)")
             elif info.get("kind") == "image":
-                out.append(f"![{r['tag']} {name}]({link}?raw=true)" if link else f"- Screenshot `{name}` (not uploaded)")
+                out.append(f"![{r['tag']} {rel}]({link}?raw=true)" if link else f"- Screenshot `{rel}` (not uploaded)")
             elif info.get("kind") == "text":
                 if excerpts:
-                    label = f'<a href="{link}">{name}</a>' if link else f"<code>{name}</code>"
+                    label = f'<a href="{link}">{rel}</a>' if link else f"<code>{rel}</code>"
                     out += [f"<details><summary>{label}</summary>", "", "```", info["excerpt"], "```", "", "</details>"]
                 else:
-                    out.append(f"- [{name}]({link})" if link else f"- `{name}`")
+                    out.append(f"- [{rel}]({link})" if link else f"- `{rel}`")
             else:
-                out.append(f"- [{name}]({link}?raw=true)" if link else f"- `{name}`")
+                out.append(f"- `{rel}` (kept local: {info.get('note', 'not uploaded')})")
             out.append("")
         if r.get("Supporting") and r["Supporting"].upper() != "NIL":
-            out.append(f"Supporting test: {redact(r['Supporting'])}")
-            out.append("")
+            out += [f"Supporting test: {prose(r['Supporting'])}", ""]
     if rep["regression"]:
-        out += ["### Regression", ""] + [f"- {redact(x)}" for x in rep["regression"]] + [""]
+        out += ["### Regression", ""] + [f"- {prose(x)}" for x in rep["regression"]] + [""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -429,13 +540,13 @@ def post(args):
         return 3
     m = re.match(r"<!-- qa-evidence [0-9a-f]+ -->", body)
     if m:
-        code, data, err = gh_json(args.repo, "pr", "view", str(args.pr), "--json", "comments")
+        code, out, err = gh(args.repo, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{args.pr}/comments",
+                            "--jq", f'.[] | select(.body | contains("{m.group(0)}")) | .html_url')
         if code != 0:
-            raise Fail(f"gh pr view failed: {err.strip()[:200]}")
-        for c in data.get("comments", []):
-            if m.group(0) in c.get("body", ""):
-                print(f"POSTED: already {c.get('url', '')}")
-                return 0
+            raise Fail(f"cannot read the PR's comments: {err.strip()[:200]}")
+        if out.strip():
+            print(f"POSTED: already {out.strip().splitlines()[0]}")
+            return 0
     code, out, err = gh(args.repo, "pr", "comment", str(args.pr), "--body-file", args.body)
     if code != 0:
         raise Fail(f"gh pr comment failed: {err.strip()[:200]}")
@@ -454,6 +565,8 @@ def main(argv=None):
     r.add_argument("--out", required=True)
     r.add_argument("--branch", default="qa-evidence")
     r.add_argument("--task-branch", default="")
+    r.add_argument("--head", default="")
+    r.add_argument("--worktree-root", default="")
     r.add_argument("--dry-run", action="store_true")
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")
@@ -462,10 +575,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         return render(a) if a.cmd == "render" else post(a)
-    except Fail as e:
-        print(f"ERROR: {e}")
-        return 2
-    except OSError as e:
+    except (Fail, OSError, ValueError, KeyError) as e:
         print(f"ERROR: {e}")
         return 2
 
