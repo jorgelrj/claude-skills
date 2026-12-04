@@ -144,8 +144,40 @@ class Stub(unittest.TestCase):
 
     def test_watch_waits_for_a_required_check_that_has_not_reported(self):
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}]); self.put("checks.exit", "1")
-        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review"),
-                         "TIMEOUT: pending ai-review; red so far: ci-gate\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review").splitlines()[-1],
+                         "TIMEOUT: pending ai-review; red so far: ci-gate")
+
+    def test_watch_splits_a_require_list_on_commas_and_spaces(self):
+        # PD-1752: `--require ci-gate,ai-review` was one name that never reported, so a red waited out --max
+        self.assertEqual(tempo_ci.required_names(["ci-gate,ai-review", "lint  ci-gate", ""]), ["ci-gate", "ai-review", "lint"])
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}, {"name": "ai-review", "bucket": "pass"}])
+        self.put("checks.exit", "1")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ci-gate,ai-review"), "RED: ci-gate\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ci-gate, ai-review"), "RED: ci-gate\n")
+
+    def test_watch_warns_once_about_a_required_check_that_never_reported(self):
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        out = self.ci("watch", "--poll", "0.05", "--max", "0.3", "--require", "ai-reveiw")
+        self.assertEqual(out.count("WARN: every other check has finished but ai-reveiw never reported"), 1, out)
+        self.assertIn("reported: ci-gate", out)
+        self.assertTrue(out.endswith("TIMEOUT: pending ai-reveiw\n"), out)  # the verdict is unchanged
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pending"}])  # still running: no hint yet
+        self.assertNotIn("WARN", self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review"))
+        self.put("checks.json", [])  # nothing reported: no hint either
+        self.assertNotIn("WARN", self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review"))
+
+    def test_gh_decodes_utf8_and_reads_a_missing_stream_as_empty(self):
+        from unittest import mock
+        done = subprocess.CompletedProcess(["gh"], 0, stdout=None, stderr=None)
+        with mock.patch.object(tempo_ci.subprocess, "run", return_value=done) as run:
+            self.assertEqual(tempo_ci.gh(".", "pr", "view"), "")
+        self.assertEqual((run.call_args.kwargs["encoding"], run.call_args.kwargs["errors"]), ("utf-8", "replace"))
+        with mock.patch.object(tempo_ci.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, None, None)):
+            with self.assertRaisesRegex(RuntimeError, "gh pr view: exit 1"):
+                tempo_ci.gh(".", "pr", "view")
+        (self.tmp / "bin" / "gh").write_bytes(b"#!/bin/sh\nprintf '{\"title\": \"caf\\303\\251 \\377\"}'\n")
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(json.loads(tempo_ci.gh(str(self.tmp), "pr", "view"))["title"], "caf\u00e9 \ufffd")
 
     def test_collect_writes_log_tails_and_blocking_findings(self):
         self.put("checks.json", [

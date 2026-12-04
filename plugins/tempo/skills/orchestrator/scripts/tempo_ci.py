@@ -7,7 +7,7 @@ TEMPO never merges: the repo's CI (or Jorge) does. This script only reads the PR
 Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base instead of --pr)
   watch   --pr N [--poll S] [--max S] [--require NAME]...
                                         poll `gh pr view` and `gh pr checks` every --poll seconds (default 60)
-                                        for at most --max seconds (default 3600), then print one line and exit 0:
+                                        for at most --max seconds (default 3600), then print one verdict line and exit 0:
                                           MERGED: <url>            the PR merged; the task may end
                                           CLOSED: <url>            closed without a merge
                                           CONFLICT: <url>          the PR conflicts with its base (CI does not run)
@@ -18,7 +18,11 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base inste
                                                                    (auth, repo, network); one failed poll is a blip
                                         --require names a check that must report before a verdict: until it
                                         appears it counts as pending (a commit status such as ai-review shows
-                                        up only when its run ends).
+                                        up only when its run ends). A value may hold several names split by
+                                        commas or spaces: `--require ci-gate,ai-review` is two checks.
+                                        When the window ends with every reported check finished and a required
+                                        name never seen, a `WARN: ... never reported` line comes before the
+                                        TIMEOUT line (a misspelled name waits out --max); the verdict is the last line.
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
                                         foreground under the 110 s cap instead.
@@ -65,11 +69,14 @@ RUN_LINK = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
 
 
 def gh(cwd, *args, ok=(0,)):
-    r = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    # gh writes UTF-8 whatever the console code page says; a stream it left empty can come back as None (Windows)
+    r = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=120, stdin=subprocess.DEVNULL)
+    out, err = r.stdout or "", r.stderr or ""
     if r.returncode not in ok:
-        lines = (r.stderr or r.stdout).strip().splitlines()
+        lines = (err or out).strip().splitlines()
         raise RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {lines[-1] if lines else f'exit {r.returncode}'}")
-    return r.stdout
+    return out
 
 
 def pr_view(cwd, pr):
@@ -85,6 +92,22 @@ def pr_checks(cwd, pr):
             return []
         raise
     return json.loads(out or "[]")
+
+
+def required_names(values):
+    """Each --require value split on commas and whitespace: `--require ci-gate,ai-review` names two checks."""
+    names = []
+    for v in values or ():
+        names += [n for n in re.split(r"[,\s]+", v) if n and n not in names]
+    return names
+
+
+def missing_required(checks, require=()):
+    """Required names that never reported, once every check that did report has finished: likely misspelled."""
+    if not checks or any(c.get("bucket") == "pending" for c in checks):
+        return []
+    seen = {c.get("name") for c in checks}
+    return [n for n in require if n not in seen]
 
 
 def with_required(checks, require=()):
@@ -119,10 +142,12 @@ def waiting(checks):
 
 
 def watch(cwd, pr, poll, max_s, require=()):
-    end, answered, fails = time.time() + max_s, False, 0
+    end, answered, fails, reported = time.time() + max_s, False, 0, None
+    require = required_names(require)
     while True:
         try:
-            checks = with_required(pr_checks(cwd, pr), require)
+            reported = pr_checks(cwd, pr)
+            checks = with_required(reported, require)
             v = verdict(pr_view(cwd, pr), checks)
             state, answered = waiting(checks), True
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
@@ -131,6 +156,10 @@ def watch(cwd, pr, poll, max_s, require=()):
         if v:
             print(f"{v[0]}: {v[1]}"); return 0
         if time.time() + poll > end:
+            missing = missing_required(reported or [], require)
+            if missing:  # a hint only: the verdict still counts the name as pending
+                print(f"WARN: every other check has finished but {', '.join(missing)} never reported; is the name right? "
+                      f"reported: {', '.join(c.get('name') or '?' for c in reported)}")
             print(f"ERROR: gh did not answer in the window: {err}" if not answered and fails > 1 else f"TIMEOUT: {state}")
             return 0
         time.sleep(poll)
