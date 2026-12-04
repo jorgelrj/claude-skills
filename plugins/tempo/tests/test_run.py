@@ -647,6 +647,14 @@ class Quiet(Base):
             tempo_run.wait(run, 0.001)
         self.assertNotIn("LOG QUIET", out.getvalue())
 
+    def test_every_agent_that_waits_is_told_what_log_quiet_means(self):
+        waiting = [p for p in sorted((PLUGIN / "agents").glob("*.md")) if "<run> wait" in p.read_text()]
+        self.assertEqual([p.stem for p in waiting], ["builder", "integrator", "qa", "reproducer"])
+        for p in waiting:  # without the rule an agent keeps polling a hung run (#145)
+            text = p.read_text()
+            self.assertIn("`LOG QUIET: <m:ss>`", text, p.name)
+            self.assertIn("`<run> stop <id>`", text, p.name)
+
 
 class Guard(Base):
     def hook(self, command, bg=False, **env):
