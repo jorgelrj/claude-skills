@@ -651,7 +651,7 @@ The QA report stayed in `.tempo/`, and the screenshots with it: the PR said "QA:
 
 0.39.0 committed the QA screenshots and evidence files to an orphan `qa-evidence` branch through the git data API. Evidence does not belong in git: it grew every clone, stayed in history for good and needed its own branch rules. Now `tempo_evidence.py post` attaches the screenshots to the comment with `gh pr comment --attach` (the GitHub CLI's upload; gh rewrites each `![alt](AC-2.png)` reference in the body to the uploaded file, up to 50 per comment). Images (png, gif, jpg, svg) and videos (mp4, mov, webm) up to 10 MB are attached; a video shows as a player. Text evidence goes in only as redacted excerpts, and the whole file stays local, as does any other type (`.webp`, a trace `.zip`). On a private repo, GitHub shows attachments only to people with access. A gh without `--attach` posts the comment with the screenshots named. `pr.evidence_branch` is ignored (`check` warns; remove it). A `qa-evidence` branch 0.39.0 made is no longer written to; delete it when you like. The comment body must sit in the task's `qa/` folder, so its references never name a local path, and `post` passes each file spelled the way gh resolves the reference (a symlinked folder included), so gh always rewrites it.
 
-### Whole test folders take a slot, Windows starts .cmd programs, quiet logs are named (#143, #144, #145)
+### Whole test folders take a slot, Windows starts .cmd programs, quiet logs are named (0.39.3, #143, #144, #145)
 
 A Windows user's tasks ran 3 to 5 times slower than on macOS. Most of it was whole unit-test folder runs (the coach app, about 11,000 tests, 40 to 100 minutes each) running two at once, plus Windows-only failures.
 
