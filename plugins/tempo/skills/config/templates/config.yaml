@@ -56,7 +56,6 @@ pr:
   language: en
   # required_checks: [ci-gate, ai-review]   # CI-WAIT waits until these report (a late commit status is not yet pending)
   # qa_comment: true            # the QA report, screenshots and responses go to the PR as one comment
-  # evidence_branch: qa-evidence   # where the screenshots are uploaded; "" posts the comment without images
 
 # targets:                      # extra platform test runs, e.g. Flutter on Chrome
 #   - name: web

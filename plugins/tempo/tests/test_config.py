@@ -663,7 +663,7 @@ class Config(unittest.TestCase):
         self.assertEqual(rows["docs.rules"]["file"], "default")
         self.assertEqual({r["flag"] for r in rows.values()}, {"UNRECORDED"})
         self.cfg("keys", "limits.qa", code=1)  # a prefix matches whole parts: limits.qa is not limits.qa_rounds
-        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 12)
+        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 11)
         self.assertEqual(self.cfg("keys", "limits.qa_rounds"), "limits.qa_rounds\t3\tdefault\t-\tUNRECORDED\n")
         self.cfg("keys", "nothing", code=1)
 

@@ -173,12 +173,7 @@
         },
         "qa_comment": {
           "type": "boolean",
-          "description": "Post the QA report a push rests on as a PR comment: per criterion the steps, what was seen, the screenshots inline and the saved responses and logs (orchestrator 3.12.2). Default true."
-        },
-        "evidence_branch": {
-          "type": "string",
-          "pattern": "^$|^(?!tempo/)(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+(?<!/)$",
-          "description": "Orphan branch in the PR's repo that holds the uploaded QA evidence (screenshots, redacted responses and logs), under <task branch>/r<N>/. Never under tempo/. Empty: nothing is uploaded and the comment names the files instead of showing them. Default qa-evidence."
+          "description": "Post the QA report a push rests on as a PR comment: per criterion the steps, what was seen, the screenshots attached with gh pr comment --attach (nothing is committed) and the saved responses and logs as redacted excerpts (orchestrator 3.12.2). Default true."
         }
       }
     },

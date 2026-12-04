@@ -21,31 +21,24 @@ SCRIPT = SCRIPTS / "tempo_evidence.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_evidence  # noqa: E402
 
-# The stub keeps the remote in $STUB/remote.json: {"ref": tip sha or null, "commits": {sha: {tree, parents, message}},
-# "trees": {sha: request}}. Every uploaded blob's bytes go to $STUB/blobs/<sha>.
-# patch-fail.txt: how many ref moves to refuse as not fast forward (another task moved the branch first).
-# create-race.txt: the first branch create finds it already made by another task.
-# patch-err.txt: an error every ref move gets (a ruleset refusing the branch).
-# comments.json: the PR's comments; comments.err: reading them fails. post.txt receives a posted body.
+# The stub plays gh: `pr comment --help` (without --attach when $STUB/noattach exists), `pr comment` (saves the body
+# and the attached files to post.json, and fails when an attached file does not exist), and the PR's comments
+# (comments.json; comments.err makes reading them fail).
 GH = r"""#!/usr/bin/env python3
-import base64, json, os, sys, pathlib, hashlib
+import json, os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
 with open(d / "calls.txt", "a") as f:
     f.write(" ".join(a) + "\n")
-rp = d / "remote.json"
-remote = json.loads(rp.read_text()) if rp.exists() else {"ref": None, "commits": {}, "trees": {}}
-def save(): rp.write_text(json.dumps(remote))
-def body(): return json.loads(sys.stdin.read()) if "--input" in a else {}
-def sha(x): return hashlib.sha1(json.dumps(x, sort_keys=True).encode()).hexdigest()
-def other(msg):
-    c = sha({"other": msg, "n": len(remote["commits"])})
-    remote["commits"][c] = {"tree": "t0", "parents": [remote["ref"]] if remote["ref"] else [], "message": msg}
-    remote["ref"] = c
-if a[:2] == ["repo", "view"]:
-    print(json.dumps({"nameWithOwner": "o/r", "url": "https://github.com/o/r", "defaultBranchRef": {"name": "develop"}}))
-    sys.exit(0)
+if a[:2] == ["pr", "comment"] and "--help" in a:
+    print("FLAGS\n" + ("" if (d / "noattach").exists() else "      --attach file   Attach an image or video file\n")
+          + "  -F, --body-file file"); sys.exit(0)
 if a[:2] == ["pr", "comment"]:
-    (d / "post.txt").write_text(pathlib.Path(a[a.index("--body-file") + 1]).read_text())
+    files = [a[k + 1] for k, x in enumerate(a) if x == "--attach"]
+    for f in files:
+        if not pathlib.Path(f).is_file():
+            sys.stderr.write(f"no such file {f}\n"); sys.exit(1)
+    body = pathlib.Path(a[a.index("--body-file") + 1]).read_text()
+    (d / "post.json").write_text(json.dumps({"pr": a[2], "body": body, "attach": files}))
     print("https://github.com/o/r/pull/7#issuecomment-1"); sys.exit(0)
 if a[0] == "api" and "/issues/" in " ".join(a):
     if (d / "comments.err").exists():
@@ -55,40 +48,7 @@ if a[0] == "api" and "/issues/" in " ".join(a):
     for c in json.loads(p.read_text()) if p.exists() else []:
         if marker in c["body"]: print(c["html_url"])
     sys.exit(0)
-if a[0] == "api":
-    method = a[a.index("-X") + 1] if "-X" in a else "GET"
-    path = [x for x in a[1:] if x.startswith("repos/")][0]
-    b = body()
-    if path.endswith("/git/blobs"):
-        s = sha(b); (d / "blobs").mkdir(exist_ok=True); (d / "blobs" / s).write_bytes(base64.b64decode(b["content"]))
-        print(json.dumps({"sha": s})); sys.exit(0)
-    if "/git/ref/heads/" in path:
-        if not remote["ref"]:
-            sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
-        print(json.dumps({"object": {"sha": remote["ref"]}})); sys.exit(0)
-    if "/git/commits/" in path:
-        c = remote["commits"][path.rsplit("/", 1)[1]]
-        print(json.dumps({"tree": {"sha": c["tree"]}, "message": c["message"]})); sys.exit(0)
-    if path.endswith("/git/trees"):
-        t = sha(b); remote["trees"][t] = b; save(); print(json.dumps({"sha": t})); sys.exit(0)
-    if path.endswith("/git/commits"):
-        c = sha(b); remote["commits"][c] = {"tree": b["tree"], "parents": b["parents"], "message": b["message"]}; save()
-        print(json.dumps({"sha": c})); sys.exit(0)
-    if "/git/refs" in path:
-        if (d / "patch-err.txt").exists():
-            sys.stderr.write((d / "patch-err.txt").read_text()); sys.exit(1)
-        cr = d / "create-race.txt"
-        if method == "POST" and cr.exists():
-            cr.unlink(); other("QA evidence: another task round 1"); save()
-            sys.stderr.write("gh: Reference already exists (HTTP 422)\n"); sys.exit(1)
-        pf = d / "patch-fail.txt"
-        if method == "PATCH" and pf.exists() and int(pf.read_text()) > 0:
-            pf.write_text(str(int(pf.read_text()) - 1)); other("QA evidence: another task round 1"); save()
-            sys.stderr.write("gh: Update is not a fast forward (HTTP 422)\n"); sys.exit(1)
-        if method == "PATCH":
-            assert b["force"] is False
-            assert remote["ref"] in remote["commits"][b["sha"]]["parents"], "not a fast forward"
-        remote["ref"] = b["sha"]; save(); print("{}"); sys.exit(0)
+sys.stderr.write("unexpected gh call: " + " ".join(a) + "\n")
 sys.exit(2)
 """
 
@@ -176,46 +136,35 @@ class Base(unittest.TestCase):
                                "--report", str(self.task / report), "--criteria", str(self.task / "spec.md"),
                                "--criteria", str(self.task / "task.md"), "--out", str(self.out), *extra)
 
-    def remote(self):
-        return json.loads((self.stub / "remote.json").read_text())
-
-    def uploaded(self):
-        d = self.stub / "blobs"
-        return b"\n".join(p.read_bytes() for p in d.iterdir()) if d.exists() else b""
+    def posted(self):
+        return json.loads((self.stub / "post.json").read_text())
 
 
 class Render(Base):
-    def test_uploads_evidence_and_writes_the_comment(self):
+    def test_writes_the_comment_with_local_references(self):
         code, out = self.render()
         self.assertEqual(code, 0, out)
-        self.assertIn("UPLOADED: 4  LEAKS: 0", out)
+        self.assertIn("ATTACH: 2  LEAKS: 0", out)
         body = self.out.read_text()
         self.assertTrue(body.startswith("<!-- qa-evidence "))
         self.assertIn("## QA: PASS, 3 of 3 criteria (round 2)", body)
         self.assertIn("> WHEN a user signs in, the system shall show the dashboard with their name.", body)
         self.assertIn("> WHEN a user posts valid credentials, the system shall return a token generated for the user.", body)
         self.assertIn("> users can sign in", body)
-        tip = self.remote()["ref"]
-        self.assertIn(f"![AC-2 AC-2.png](https://github.com/o/r/blob/{tip}/feat/PD-9-login/r2/AC-2.png?raw=true)", body)
-        self.assertIn(f"design/AC-2-F-1-side.png](https://github.com/o/r/blob/{tip}/", body)  # the + DESIGN side-by-side
-        self.assertIn(f'<summary><a href="https://github.com/o/r/blob/{tip}/feat/PD-9-login/r2/AC-1.http.txt">AC-1.http.txt</a>', body)
+        self.assertIn("![AC-2 AC-2.png](AC-2.png)", body)  # relative to the body file, for gh --attach to rewrite
+        self.assertIn("![AC-2 design/AC-2-F-1-side.png](design/AC-2-F-1-side.png)", body)  # the + DESIGN side-by-side
+        self.assertIn("<details><summary><code>AC-1.http.txt</code></summary>", body)
         self.assertIn("Evidence:** run R12 TREE abc123", body)
         self.assertIn("### Regression", body)
         self.assertNotIn("T-004", body)
-        commit = self.remote()["commits"][tip]
-        self.assertEqual(commit["parents"], [])  # an orphan branch
-        self.assertTrue(commit["message"].startswith("QA evidence: feat/PD-9-login round 2"))
-        paths = sorted(e["path"] for e in self.remote()["trees"][commit["tree"]]["tree"])
-        self.assertEqual(paths, ["feat/PD-9-login/r2/AC-1.http.txt", "feat/PD-9-login/r2/AC-2.console.txt",
-                                 "feat/PD-9-login/r2/AC-2.png", "feat/PD-9-login/r2/design/AC-2-F-1-side.png"])
+        self.assertNotIn("https://", body)  # no link anywhere: nothing was uploaded
+        self.assertFalse((self.stub / "calls.txt").exists())  # render calls no gh at all
 
     def test_secrets_and_home_never_leave(self):
         self.render()
         body = self.out.read_text()
-        uploaded = self.uploaded().decode("utf-8", "replace")
         for secret in SECRETS + (str(Path.home()),):
             self.assertNotIn(secret, body)
-            self.assertNotIn(secret, uploaded)  # the uploaded copies, not only the excerpts
         self.assertIn("Authorization: <redacted>", body)
         self.assertIn("  Cookie: <redacted>", body)
         self.assertIn('"token": "<redacted>"', body)
@@ -225,19 +174,17 @@ class Render(Base):
     def test_mentions_and_issue_links_are_quiet(self):
         self.render()
         body = self.out.read_text()
-        self.assertIn("as @\u200badmin", body)
-        self.assertIn("as #\u200b12 asked", body)
+        self.assertIn("as @​admin", body)
+        self.assertIn("as #​12 asked", body)
         self.assertIn("postgres://<redacted>@localhost/db", body)  # not a mention
 
-    def test_a_leak_in_a_file_uploads_nothing(self):
-        self.qa("AC-3.txt", "\n".join(f"line {n}" for n in range(60)) + "\nsee WO-02 for the fixture\n")  # past the excerpt
+    def test_leaks_in_an_excerpt_are_named_and_past_it_stay_local(self):
+        self.qa("AC-3.txt", "see WO-02 first\n" + "\n".join(f"line {n}" for n in range(60)) + "\nthen ESC-1\n")
         self.cite("AC-3.txt")
         code, out = self.render()
         self.assertEqual(code, 3, out)
-        self.assertIn("LEAK: qa/AC-3.txt: see WO-02 for the fixture", out)
-        self.assertFalse((self.stub / "remote.json").exists())
-        self.assertFalse((self.stub / "blobs").exists())
-        self.assertFalse(self.out.exists())
+        self.assertIn("LEAK: body: see WO-02 first", out)
+        self.assertNotIn("ESC-1", self.out.read_text())  # past the excerpt: it never leaves
 
     def test_local_paths_become_names(self):
         wt = self.repo / ".tempo" / "worktrees" / "T-004-int"
@@ -245,32 +192,61 @@ class Render(Base):
         self.cite("AC-3.txt")
         code, out = self.render("--worktree-root", ".tempo/worktrees")
         self.assertEqual(code, 0, out)
-        text = self.uploaded().decode("utf-8", "replace")
-        self.assertIn("rootdir: <worktree>/app", text)
-        self.assertIn("config <repo>/pytest.ini", text)
-        self.assertIn("cache <local path>", text)
-        self.assertNotIn("T-004", text)
+        body = self.out.read_text()
+        self.assertIn("rootdir: <worktree>/app", body)
+        self.assertIn("config <repo>/pytest.ini", body)
+        self.assertIn("cache <local path>", body)
+        self.assertNotIn("T-004", body)
 
     def test_text_cut_at_4096_and_utf16_are_redacted(self):
         har = "x" * 4095 + "é" + '\n{"name": "Cookie", "value": "sid=SESSIONSECRET"}\nAuthorization: Bearer SECRETTOKEN123456\n'
         (self.task / "qa" / "AC-3.har").write_text(har, encoding="utf-8")
         (self.task / "qa" / "AC-3.ps.txt").write_bytes(codecs.BOM_UTF16_LE + "Authorization: Bearer PSTOKEN1234567\n".encode("utf-16-le"))
         self.cite("AC-3.har", "AC-3.ps.txt")
-        code, out = self.render()
-        self.assertEqual(code, 0, out)
-        text = self.uploaded().decode("utf-8", "replace")
+        with mock.patch.object(tempo_evidence, "EXCERPT_CHARS", 10000):
+            argv = ["render", "--repo", str(self.repo), "--task", str(self.task), "--report", str(self.task / "qa-r2.md"),
+                    "--out", str(self.out)]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(tempo_evidence.main(argv), 0)
+        body = self.out.read_text()
         for secret in ("SESSIONSECRET", "SECRETTOKEN123456", "PSTOKEN1234567"):
-            self.assertNotIn(secret, text)
-        self.assertIn('"value": "<redacted>"', text)
+            self.assertNotIn(secret, body)
+        self.assertIn('"value": "<redacted>"', body)
+        self.assertIn("Authorization: <redacted>", body)
 
-    def test_binary_files_are_not_uploaded(self):
+    def test_other_types_stay_local(self):
         (self.task / "qa" / "AC-3.zip").write_bytes(b"PK\x03\x04\x00\x00Authorization: Bearer ZIPTOKEN12345")
-        self.cite("AC-3.zip")
+        (self.task / "qa" / "AC-3.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        self.cite("AC-3.zip", "AC-3.webp")
         code, out = self.render()
         self.assertEqual(code, 0, out)
-        self.assertIn("SKIPPED: qa/AC-3.zip (binary", out)
-        self.assertNotIn(b"ZIPTOKEN", self.uploaded())
-        self.assertIn("`AC-3.zip` (kept local: binary, cannot be redacted)", self.out.read_text())
+        self.assertIn("SKIPPED: qa/AC-3.zip (not text", out)
+        self.assertIn("SKIPPED: qa/AC-3.webp (not text", out)
+        body = self.out.read_text()
+        self.assertNotIn("ZIPTOKEN", body)
+        self.assertIn("`AC-3.zip` (kept local: not attached)", body)
+
+    def test_video_is_a_player_and_large_files_stay_local(self):
+        (self.task / "qa" / "AC-3.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        with open(self.task / "qa" / "AC-3-big.png", "wb") as f:
+            f.truncate(tempo_evidence.MAX_ATTACH + 1)
+        self.cite("AC-3.mp4", "AC-3-big.png")
+        code, out = self.render()
+        self.assertEqual(code, 0, out)
+        self.assertIn("SKIPPED: qa/AC-3-big.png (10 MB, over GitHub's 10 MB)", out)
+        self.assertIn("ATTACH: 3", out)
+        body = self.out.read_text()
+        self.assertIn("\n![](AC-3.mp4)\n", body)
+        self.assertIn("`AC-3-big.png` (kept local: 10 MB, over GitHub's 10 MB)", body)
+
+    def test_past_the_files_gh_attaches(self):
+        argv = ["render", "--repo", str(self.repo), "--task", str(self.task), "--report", str(self.task / "qa-r2.md"),
+                "--out", str(self.out)]
+        buf = io.StringIO()
+        with mock.patch.object(tempo_evidence, "MAX_FILES", 1), redirect_stdout(buf):
+            self.assertEqual(tempo_evidence.main(argv), 0)
+        self.assertIn("SKIPPED: qa/design/AC-2-F-1-side.png (past the 1 files gh attaches", buf.getvalue())
+        self.assertIn("ATTACH: 1", buf.getvalue())
 
     def test_joint_report_shows_each_repos_head(self):
         joint = REPORT.replace("# QA Report: T-004 / R2", "# QA Report: T-004 / R1").replace(
@@ -282,48 +258,6 @@ class Render(Base):
         body = self.out.read_text()
         self.assertIn("## Joint QA: PASS", body)
         self.assertIn("Checked on `bbbbbbbbbb` of `feat/PD-9-web`", body)
-        self.assertIn("/feat/PD-9-web-joint/r1/AC-2.png", body)
-
-    def test_next_upload_goes_on_top_of_the_branch(self):
-        self.render()
-        first = self.remote()["ref"]
-        (self.stub / "patch-fail.txt").write_text("1")  # another task moves the branch once
-        code, out = self.render()
-        self.assertEqual(code, 0, out)
-        tip = self.remote()["ref"]
-        self.assertNotEqual(tip, first)
-        self.assertNotEqual(self.remote()["commits"][tip]["parents"], [first])  # made again on the moved tip
-        self.assertIn(f"/blob/{tip}/", self.out.read_text())
-
-    def test_a_branch_made_by_another_task_first(self):
-        (self.stub / "create-race.txt").write_text("1")
-        code, out = self.render()
-        self.assertEqual(code, 0, out)
-        tip = self.remote()["ref"]
-        self.assertEqual(len(self.remote()["commits"][tip]["parents"]), 1)  # on top of the other task's commit
-
-    def test_code_branches_are_refused(self):
-        for name in ("develop", "main", "feat/PD-9-login"):  # the default branch, a base, the task branch
-            code, out = self.render("--branch", name)
-            self.assertEqual(code, 2, out)
-            self.assertIn("it holds code", out)
-        # an existing branch whose tip is not an evidence commit (gh-pages, a code branch)
-        (self.stub / "remote.json").write_text(json.dumps(
-            {"ref": "c1", "commits": {"c1": {"tree": "t", "parents": [], "message": "Add docs"}}, "trees": {}}))
-        code, out = self.render("--branch", "gh-pages")
-        self.assertEqual(code, 2, out)
-        self.assertIn("not a QA evidence commit", out)
-        self.assertEqual(self.remote()["ref"], "c1")
-        code, out = self.render("--branch", "tempo/evidence")
-        self.assertEqual(code, 2)
-        self.assertIn("cannot be under tempo/", out)
-
-    def test_other_ref_errors_are_not_retried(self):
-        (self.stub / "patch-err.txt").write_text("gh: Repository rule violations found (HTTP 422)\n")
-        code, out = self.render()
-        self.assertEqual(code, 2, out)
-        self.assertIn("ERROR: cannot move qa-evidence: gh: Repository rule violations", out)
-        self.assertEqual((self.stub / "calls.txt").read_text().count("/git/refs"), 1)
 
     def test_a_fail_report_is_not_posted(self):
         (self.task / "qa-r2.md").write_text(REPORT.replace("## 6 Result\nPASS.", "## 6 Result\nFAIL."))
@@ -332,39 +266,28 @@ class Render(Base):
         self.assertIn("ERROR: qa-r2.md is FAIL", out)
         self.assertFalse(self.out.exists())
 
-    def test_missing_file_and_dry_run(self):
+    def test_missing_file(self):
         (self.task / "qa" / "AC-2.console.txt").unlink()
-        code, out = self.render("--dry-run")
+        code, out = self.render()
         self.assertEqual(code, 0, out)
-        self.assertIn("UPLOADED: 0", out)
         self.assertIn("MISSING: qa/AC-2.console.txt", out)
-        self.assertFalse((self.stub / "remote.json").exists())
-        body = self.out.read_text()
-        self.assertIn("Screenshot `AC-2.png` (not uploaded)", body)
-        self.assertIn("`AC-2.console.txt` (missing)", body)
-
-    def test_no_branch_uploads_nothing(self):
-        code, out = self.render("--branch", "")
-        self.assertEqual(code, 0, out)
-        self.assertIn("UPLOADED: 0", out)
-        self.assertFalse((self.stub / "remote.json").exists())
-        self.assertIn("<code>AC-1.http.txt</code>", self.out.read_text())  # the excerpt still shows
+        self.assertIn("`AC-2.console.txt` (missing)", self.out.read_text())
 
     def test_leaks_in_the_body_are_named(self):
         (self.task / "qa-r2.md").write_text(REPORT.replace("Observed: 4 passed.", "Observed: 4 passed in WO-02."))
-        code, out = self.render("--dry-run")
+        code, out = self.render()
         self.assertEqual(code, 3)
         self.assertIn("LEAKS: 1", out)
         self.assertIn("LEAK: body: **Observed:** 4 passed in WO-02", out)
 
     def test_a_long_body_drops_the_excerpts(self):
         argv = ["render", "--repo", str(self.repo), "--task", str(self.task), "--report", str(self.task / "qa-r2.md"),
-                "--out", str(self.out), "--dry-run"]
+                "--out", str(self.out)]
         with mock.patch.object(tempo_evidence, "BODY_LIMIT", 1200), redirect_stdout(io.StringIO()):
             self.assertEqual(tempo_evidence.main(argv), 0)
         body = self.out.read_text()
         self.assertNotIn("<details><summary><code>AC-1", body)
-        self.assertIn("- `AC-1.http.txt`", body)
+        self.assertIn("- `AC-1.http.txt` (excerpt left out", body)
         self.assertLessEqual(len(body), 1200 + 200)
 
     def test_pushed_head_must_have_the_qa_tree(self):
@@ -377,51 +300,84 @@ class Render(Base):
         subprocess.run(git + ["commit", "-q", "--amend", "-m", "one, folded"], check=True)  # FOLD: same tree
         folded = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         (self.task / "qa-r2.md").write_text(REPORT.replace("0123456789abcdef0123", qa_head))
-        code, out = self.render("--head", folded, "--dry-run")
+        code, out = self.render("--head", folded)
         self.assertEqual(code, 0, out)
         self.assertIn(f"(the pushed `{folded[:10]}` has the same tree)", self.out.read_text())
         (self.repo / "a.txt").write_text("2")
         subprocess.run(git + ["commit", "-qam", "two"], check=True)
         moved = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        code, out = self.render("--head", moved, "--dry-run")
+        code, out = self.render("--head", moved)
         self.assertEqual(code, 2, out)
         self.assertIn("with another tree: QA again first", out)
         (self.task / "qa-r2.md").write_text(REPORT.replace("- Branch: feat/PD-9-login at 0123456789abcdef0123 (tree fedcba9876543210)", "- Branch: NIL"))
-        code, out = self.render("--head", moved, "--dry-run")
+        code, out = self.render("--head", moved)
         self.assertEqual(code, 2, out)
         self.assertIn("the pushed head cannot be checked", out)
 
 
 class Post(Base):
+    def post(self, body=None):
+        return self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(body or self.out))
+
+    def test_attaches_what_the_body_references(self):
+        self.render()
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("POSTED: https://github.com/o/r/pull/7#issuecomment-1  ATTACHED: 2", out)
+        sent = self.posted()
+        qa = (self.task / "qa").resolve()
+        self.assertEqual(sent["attach"], [str(qa / "AC-2.png"), str(qa / "design" / "AC-2-F-1-side.png")])
+        self.assertEqual(sent["body"], self.out.read_text())  # gh rewrites the references itself
+        self.assertNotIn("git", (self.stub / "calls.txt").read_text().replace("github", ""))
+
+    def test_a_body_file_elsewhere_still_finds_its_files(self):
+        other = self.tmp / "elsewhere" / "comment.md"
+        code, out = self.run_script("render", "--repo", str(self.repo), "--task", str(self.task),
+                                    "--report", str(self.task / "qa-r2.md"), "--out", str(other))
+        self.assertEqual(code, 0, out)
+        self.assertIn("](../repo/.tempo/T-004/qa/AC-2.png)", other.read_text())
+        code, out = self.post(other)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.posted()["attach"]), 2)
+
     def test_posts_once(self):
         self.render()
-        code, out = self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(self.out))
-        self.assertEqual(code, 0, out)
-        self.assertIn("POSTED: https://github.com/o/r/pull/7#issuecomment-1", out)
-        posted = (self.stub / "post.txt").read_text()
-        (self.stub / "post.txt").unlink()
+        self.post()
+        posted = self.posted()["body"]
+        (self.stub / "post.json").unlink()
         (self.stub / "comments.json").write_text(json.dumps([{"body": "other", "html_url": "https://x/c/0"},
                                                              {"body": posted, "html_url": "https://x/c/1"}]))
-        code, out = self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(self.out))
+        code, out = self.post()
         self.assertEqual(code, 0)
         self.assertIn("POSTED: already https://x/c/1", out)
-        self.assertFalse((self.stub / "post.txt").exists())
+        self.assertFalse((self.stub / "post.json").exists())
         self.assertIn("--paginate", (self.stub / "calls.txt").read_text())
+
+    def test_a_gh_without_attach_names_the_screenshots(self):
+        self.render()
+        (self.stub / "noattach").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("ATTACHED: 0", out)
+        sent = self.posted()
+        self.assertEqual(sent["attach"], [])
+        self.assertIn("- Screenshot `AC-2.png` (not attached: this gh cannot attach files)", sent["body"])
+        self.assertNotIn("![", sent["body"])
 
     def test_refuses_a_leak(self):
         self.out.write_text("<!-- qa-evidence 0 -->\nsee .tempo/T-004/qa-r2.md\n")
-        code, out = self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(self.out))
+        code, out = self.post()
         self.assertEqual(code, 3)
         self.assertIn("LEAK:", out)
-        self.assertFalse((self.stub / "post.txt").exists())
+        self.assertFalse((self.stub / "post.json").exists())
 
     def test_comments_unreadable_posts_nothing(self):
         self.render()
         (self.stub / "comments.err").write_text("1")
-        code, out = self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(self.out))
+        code, out = self.post()
         self.assertEqual(code, 2)
         self.assertIn("ERROR: cannot read the PR's comments", out)
-        self.assertFalse((self.stub / "post.txt").exists())
+        self.assertFalse((self.stub / "post.json").exists())
 
 
 class Units(unittest.TestCase):
