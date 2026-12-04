@@ -32,23 +32,29 @@ Commands:
                                          the earlier surfaces they need) in start order, env exported, plus
                                          accounts and seed. No surfaces: commands.run_app as one `app`
                                          surface; neither and qa.live true: NIL and exit 1
-  targets [--paths P ...] [--ref REF] [--full] [--critical] [--final] [--scoped-only] [--verify]
+  targets [--paths P ...] [--ref REF] [--full] [--critical] [--final] [--fix] [--scoped-only] [--verify]
                                          print the platform test runs for the changed paths: scoped to the
                                          tests those paths touch or mirror when a target has scoped_command.
                                          Targets with run: critical (advisory targets by default) print only
                                          with --critical or --full; run: final also with --final (the integrate
-                                         after the last wave). --scoped-only: a target that would print
-                                         its whole command prints `# DEFERRED whole suite` instead.
+                                         after the last wave). --fix (a fix round): as --final, but a run:
+                                         final target with no scoped_command prints `# DEFERRED whole suite`
+                                         (it ran whole at the final integrate) unless --critical or --full.
+                                         --scoped-only: a target that would print its whole command prints
+                                         `# DEFERRED whole suite` instead.
                                          Under gates.full_bars: ci a target prints `# DEFERRED to CI` (its
                                          command with --verify); a run: ci target never prints
-  bars    [--paths P ...] [--critical]   print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
+  bars    [--paths P ...] [--critical] [--final]
+                                         print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
                                          nothing more, when every path is docs, images or LICENSE (plus
                                          gates.no_code_paths) and none is in gates.full_paths. With
                                          gates.full_bars: verify it is NARROW, plus a DEFERRED: line when the
                                          change would have run the whole suite. With gates.full_bars: ci it is
                                          LOCAL plus a DEFERRED: ci line. Then one ALWAYS: line per
                                          tests.always file and one SLOW: line per tests.slow file the paths
-                                         touch or mirror
+                                         touch or mirror. --final: an integrate FULL may run at (the final
+                                         one, or a fix round while FULL never ran); it decides FULL only: a
+                                         NARROW or LOCAL fix round runs no whole folder
   dupes   --ticket KEY --branch B ...    list open PRs and remote branches that already carry the ticket
                                          (DUPE: pr|branch <ref> <url>), other than the task's own branches
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
@@ -1312,6 +1318,7 @@ def main(argv=None):
     t.add_argument("--full", action="store_true", help="print each target's full command, never the scoped one")
     t.add_argument("--critical", action="store_true", help="include the targets that run for critical changes only")
     t.add_argument("--final", action="store_true", help="include run: final targets (the integrate after the last wave)")
+    t.add_argument("--fix", action="store_true", help="a fix round: run: final targets print scoped runs only; whole ones ran at the final integrate")
     t.add_argument("--scoped-only", action="store_true", help="never print a whole command: a `# DEFERRED whole suite` line instead")
     t.add_argument("--verify", action="store_true", help="/tempo:verify only: print whole commands even under gates.full_bars: verify")
     bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[]); bs.add_argument("--critical", action="store_true")
@@ -1474,11 +1481,12 @@ def main(argv=None):
                 run = tg.get("run", "critical" if tg.get("advisory") else "routine")
                 if run == "ci":
                     continue  # never on this machine, /tempo:verify included: the PR's CI runs it
-                if not (a.critical or a.full) and (run == "critical" or (run == "final" and not a.final)):
+                if not (a.critical or a.full) and (run == "critical" or (run == "final" and not (a.final or a.fix))):
                     continue
                 tail = "\tadvisory" if tg.get("advisory") else ""
                 full = f"{tg['name']}\t{env_prefix(cfg.get('env'))}{tg['command']}{tail}"
-                if a.scoped_only or (full_bars(cfg) == "verify" and not a.verify):
+                fix_once = a.fix and run == "final" and not (a.critical or a.full)  # its whole run was the final integrate's
+                if a.scoped_only or fix_once or (full_bars(cfg) == "verify" and not a.verify):
                     full = f"{tg['name']}\t# DEFERRED whole suite{tail}"
                 if full_bars(cfg) == "ci" and not a.verify:
                     full = f"{tg['name']}\t# DEFERRED to CI{tail}"  # not even scoped: the PR's CI runs it
