@@ -284,6 +284,9 @@ class Config(unittest.TestCase):
         self.assertNotIn("WARN", self.cfg("check"))
         self.write(OLD.replace("  draft: false", "  draft: false\n  required_checks: ['flutter (core)']"))
         self.assertIn("pr.required_checks.0", self.cfg("check", code=1))  # the spawn guard refuses parentheses
+        for name in ("ci gate", "ci-gate,ai-review"):  # the watcher splits a --require value on spaces and commas
+            self.write(OLD.replace("  draft: false", f"  draft: false\n  required_checks: ['{name}']"))
+            self.assertIn("pr.required_checks.0", self.cfg("check", code=1))
 
     def test_a_run_ci_target_never_prints_without_verify(self):
         self.write(OLD.replace("    run: critical\n", "    run: ci\n"))
