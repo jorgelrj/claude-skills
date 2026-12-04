@@ -263,6 +263,9 @@ class Config(unittest.TestCase):
         self.assertNotIn("WARN", self.cfg("check"))
         self.assertEqual(self.cfg("bars", "--paths", "app/pubspec.lock"), "BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci\n")
         self.assertEqual(self.cfg("bars", "--critical"), "BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci (critical change)\n")
+        # a fix round passes --final while FULL never ran: under ci it stays LOCAL (whole folders run once, at LAST)
+        for fix in (("--final", "--paths", "app/lib/foo.dart"), ("--final", "--critical", "--paths", "app/pubspec.lock")):
+            self.assertTrue(self.cfg("bars", *fix).startswith("BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci"))
         paths = ("--critical", "--final", "--paths", "app/lib/foo.dart")
         self.assertEqual(self.cfg("targets", *paths), "web\t# DEFERRED to CI\tadvisory\ne2e\t# DEFERRED to CI\n")
         self.assertIn("flutter test --platform chrome", self.cfg("targets", *paths, "--verify"))

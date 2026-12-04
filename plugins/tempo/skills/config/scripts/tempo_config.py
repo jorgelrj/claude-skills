@@ -41,14 +41,17 @@ Commands:
                                          its whole command prints `# DEFERRED whole suite` instead.
                                          Under gates.full_bars: ci a target prints `# DEFERRED to CI` (its
                                          command with --verify); a run: ci target never prints
-  bars    [--paths P ...] [--critical]   print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
+  bars    [--paths P ...] [--critical] [--final]
+                                         print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
                                          nothing more, when every path is docs, images or LICENSE (plus
                                          gates.no_code_paths) and none is in gates.full_paths. With
                                          gates.full_bars: verify it is NARROW, plus a DEFERRED: line when the
                                          change would have run the whole suite. With gates.full_bars: ci it is
                                          LOCAL plus a DEFERRED: ci line. Then one ALWAYS: line per
                                          tests.always file and one SLOW: line per tests.slow file the paths
-                                         touch or mirror
+                                         touch or mirror. --final: an integrate FULL may run at (the final
+                                         one, or a fix round while FULL never ran); it decides FULL only: a
+                                         NARROW or LOCAL fix round runs no whole folder
   dupes   --ticket KEY --branch B ...    list open PRs and remote branches that already carry the ticket
                                          (DUPE: pr|branch <ref> <url>), other than the task's own branches
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
