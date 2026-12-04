@@ -716,6 +716,31 @@ class Config(unittest.TestCase):
         # 8 CPUs hold 2 builders, 24 CPUs and 64 GB hold 8 (4 x 2), 64 CPUs and 256 GB 21 (4 x 4 at most)
         self.assertEqual([json.loads(x) for x in r.stdout.splitlines()], [[2, 1], [4, 2], [4, 4], [1, 1]])
 
+    def test_machine_reads_memory_on_windows(self):
+        """#143: a simulated Windows: GlobalMemoryStatusEx gives total and free memory, and there is no load average."""
+        helper = self.tmp / "windows.py"
+        helper.write_text(
+            "# /// script\n# dependencies = [\"pyyaml>=6\", \"jsonschema>=4.18\"]\n# ///\n"
+            "import ctypes, importlib.util, json, os, sys\n"
+            "spec = importlib.util.spec_from_file_location('tc', sys.argv[1])\n"
+            "tc = importlib.util.module_from_spec(spec); spec.loader.exec_module(tc)\n"
+            "class K:\n"
+            "    def GlobalMemoryStatusEx(self, ref):\n"
+            "        ref._obj.total, ref._obj.avail = 16 * 2 ** 30, 3 * 2 ** 30\n"
+            "        return 1\n"
+            "ctypes.WinDLL = lambda name: K()\n"
+            "sys.platform = 'win32'\n"
+            "del os.getloadavg\n"
+            "f = tc.machine_facts()\n"
+            "print(json.dumps([f['memory_mb'], f['free_mb'], f['load1'], tc.machine_suggest(f)]))\n")
+        r = subprocess.run([*RUN, str(helper), str(CONFIG / "scripts" / "tempo_config.py")], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        total, free, load, sug = json.loads(r.stdout)
+        self.assertEqual((total, free, load), (16384, 3072, None))
+        self.assertEqual(sug["limits"]["heavy_min_free_mb"], 1024)
+        self.assertTrue(any("no load average" in n for n in sug["notes"]), sug["notes"])
+
 
 
 QA = """\

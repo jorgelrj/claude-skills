@@ -77,7 +77,17 @@ class Heavy(Base):
                 (POD, f"{APP} && flutter test test/a_test.dart", never),
                 (POD, f"{APP} && flutter test test/a_test.dart test/b_test.dart 2>&1 | tail -40", never),
                 (POD, f"{APP} && flutter test --platform chrome test/a_test.dart", flag),  # the scoped Chrome line
-                (POD, f"{APP} && flutter test", flag),  # a whole package: no test argument
+                (POD, f"{APP} && flutter test", always),  # a whole test folder: no test file (#143)
+                (POD, "cd pkg && fvm flutter test", always),
+                (POD, f"{APP} && flutter test test/", always),
+                (POD, f"{APP} && flutter test test/widgets ./test 2>&1 | tail -40", always),
+                (POD, f"{APP} && flutter test -j 4 test/", always),
+                (POD, f"{APP} && flutter test -j 4", always),
+                (POD, f"{APP} && flutter test --platform chrome", always),  # the scoped Chrome line, whole folder
+                (POD, f"{APP} && flutter test test/a_test.dart test/widgets/", flag),  # a file and a folder
+                (POD, f"{APP} && flutter test -j 4 test/a_test.dart", flag),  # a file behind an option
+                (POD, f"{APP} && flutter test test/a_test.dart:12", never),
+                (POD, f"{APP} && flutter testx", flag),
                 (POD, POD["commands"]["lint"], never),
                 (POD, POD["commands"]["build"], flag),
                 (POD, f"{APP} && flutter build web", flag),
@@ -89,6 +99,11 @@ class Heavy(Base):
             got = tuple(tempo_run.decide_heavy([cmd], f, cfg) for f in (False, True))
             self.assertEqual(got, want, cmd)
         self.assertIs(tempo_run.decide_heavy(["npm", "test"], False, NPM), True)  # an argument list, not a shell line
+        self.assertIs(tempo_run.decide_heavy(["flutter", "test", "-j", "4"], False, POD), True)
+        local = {"commands": {"test_one": "pytest {tests}", "test_local": "pytest -m 'not ci' {tests}"}}
+        self.assertEqual([tempo_run.decide_heavy([c], False, local) for c in (
+            "pytest", "pytest tests/", "pytest tests/test_a.py::test_b", "pytest -m 'not ci'", "pytest -m 'not ci' tests/test_a.py")],
+            [True, True, False, True, False])
 
     def test_only_a_task_with_a_readable_config_overrides_the_flag(self):
         d = self.task("version: 1\ncommands:\n  test: echo suite\n  lint: echo lint\n")
@@ -536,6 +551,101 @@ class Stop(Base):
         self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "wait", runs[1], "--max", "1").returncode, 75)
         self.assertIn("already ended", self.run_py(SCRIPTS / "tempo_run.py", "stop", runs[0]).stdout)
         self.assertEqual(self.run_py(SCRIPTS / "tempo_run.py", "stop", self.tmp / "nope").returncode, 2)
+
+
+class WindowsStart(Base):
+    """#143 and #144 on a simulated Windows: the memory check, and a command that cannot start."""
+
+    def test_windows_reads_free_memory_so_the_memory_check_holds_a_heavy_run(self):
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.sys, "platform", "win32"), \
+                mock.patch.object(tempo_run.tempo_os, "memory", return_value=(16384, 900)), \
+                mock.patch.object(tempo_run, "load1", return_value=None):  # no load average there
+            self.assertEqual(tempo_run.free_mb(), 900)
+            self.assertEqual(tempo_run.busy({"max_load": 1.5, "min_free_mb": 2048}), "memory 900 MB free, under 2048")
+            self.assertIsNone(tempo_run.busy({"max_load": 1.5, "min_free_mb": 512}))
+        with mock.patch.object(tempo_run.tempo_os, "WINDOWS", True), mock.patch.object(tempo_run.sys, "platform", "win32"), \
+                mock.patch.object(tempo_run.tempo_os, "memory", return_value=None):
+            self.assertIsNone(tempo_run.free_mb())
+
+    def worker(self, cmd, **patches):
+        d = self.task()
+        run = self.tmp / "tempo-run-made"
+        run.mkdir()
+        opts = {"label": "made", "log": str(run / "out.log"), "heavy": False, "slots": 1, "tail": 5, "timeout": None,
+                "cmd": cmd, "cwd": str(self.tmp), "started": 0, "task": str(d)}
+        with mock.patch.dict(os.environ, {"TEMPO_CACHE": self.env["TEMPO_CACHE"], "TEMPO_OWNER": "0"}), \
+                contextlib.ExitStack() as stack:
+            for target, attr, value in patches.get("patches", []):
+                stack.enter_context(mock.patch.object(target, attr, value))
+            tempo_run.worker(run, opts, cmd)
+        return run, self.events(d)
+
+    def test_a_command_that_cannot_start_ends_with_127_not_a_dead_worker(self):
+        run, ev = self.worker(["tempo-no-such-program", "test"])
+        out = (run / "result.txt").read_text()
+        self.assertTrue(out.startswith("RUN: made  EXIT: 127  "), out)
+        self.assertIn("\nCANNOT START: tempo-no-such-program: ", out)
+        self.assertNotIn("KILLED", out)
+        self.assertEqual(((run / "code").read_text(), ev[-1]["exit"], ev[-1]["killed"]), ("127", 127, False))
+        self.assertIn("tempo_run: CANNOT START: tempo-no-such-program", (run / "out.log").read_text())
+
+    def test_windows_runs_an_argument_list_through_git_bash_and_names_what_it_cannot_start(self):
+        os_ = tempo_run.tempo_os
+        seen = []
+
+        def spawn(args, **kw):
+            seen.append(args)
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        run, _ = self.worker(["flutter", "test", "C:\\a b\\x_test.dart"], patches=[
+            (os_, "WINDOWS", True), (os_, "git_bash", lambda: "C:\\Git\\bin\\bash.exe"), (os_, "spawn", spawn),
+            (os_, "hold_job", lambda pid: None), (os_, "close_job", lambda job: None)])
+        self.assertEqual(seen, [["C:\\Git\\bin\\bash.exe", "-c", "flutter test 'C:\\a b\\x_test.dart'"]])
+        out = (run / "result.txt").read_text()
+        self.assertIn("EXIT: 127", out)
+        self.assertIn("CANNOT START: C:\\Git\\bin\\bash.exe: The system cannot find the file specified", out)
+
+
+class Quiet(Base):
+    """#145: a running command whose log has not grown for QUIET_MINUTES is named on the RUNNING line; nothing is stopped."""
+
+    def running(self, state, idle, text="compiling\n00:12 +4: loading a_test.dart\n\n"):
+        run = self.tmp / f"tempo-run-{state.replace(' ', '-')}-{idle}"
+        run.mkdir()
+        log = run / "out.log"
+        log.write_text(text)
+        os.utime(log, (time.time() - idle, time.time() - idle))
+        (run / "state").write_text(state)
+        (run / "opts.json").write_text(json.dumps({"label": "suite", "log": str(log), "started": time.time() - 900,
+                                                   "pid": os.getpid()}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(tempo_run.time, "sleep"):
+            self.assertEqual(tempo_run.wait(run, 0.001), 75)
+        return out.getvalue()
+
+    def test_a_quiet_log_is_named_with_its_last_line(self):
+        out = self.running("running", 9 * 60 + 12)
+        self.assertRegex(out, r"STATE: running  LOG QUIET: 9:1[23]  LAST: 00:12 \+4: loading a_test.dart\n$")
+        self.assertTrue((self.tmp / "tempo-run-running-552" / "out.log").exists())  # nothing was stopped
+
+    def test_a_growing_log_or_a_run_still_waiting_says_nothing(self):
+        self.assertNotIn("LOG QUIET", self.running("running", 60))
+        self.assertNotIn("LOG QUIET", self.running("waiting for a slot", 3600))
+        self.assertNotIn("LOG QUIET", self.running("waiting for lock qa-tools", 3600))
+        self.assertRegex(self.running("running", 3600, text=""), r"LOG QUIET: 60:0\d\n$")  # an empty log has no LAST
+        with mock.patch.object(tempo_run, "QUIET_MINUTES", 0.5):
+            self.assertIn("LOG QUIET: 1:0", self.running("running", 61))
+
+    def test_a_log_that_grew_since_the_last_look_is_not_quiet_whatever_its_mtime(self):
+        self.assertIn("LOG QUIET", self.running("running", 3600))  # the first look trusts the mtime
+        (run,) = self.tmp.glob("tempo-run-running-3600")
+        log = run / "out.log"
+        with open(log, "a") as f:
+            f.write("00:40 +9: a_test.dart\n")
+        os.utime(log, (time.time() - 3600, time.time() - 3600))  # Windows may update the mtime late
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(tempo_run.time, "sleep"):
+            tempo_run.wait(run, 0.001)
+        self.assertNotIn("LOG QUIET", out.getvalue())
 
 
 class Guard(Base):
