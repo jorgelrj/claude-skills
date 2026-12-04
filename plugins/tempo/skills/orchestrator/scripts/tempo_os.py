@@ -5,6 +5,7 @@ and os.kill(pid, 0) there terminates the process instead of probing it, so nothi
 calls os.kill, os.killpg or fcntl.
 """
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -196,6 +197,41 @@ def shell(cmd):
     """argv that runs a command line through bash. On Windows that is Git Bash: a bare `bash` there can be the
     WSL launcher in System32, which runs the command in Linux, not in this checkout."""
     return [git_bash() or "bash", "-c", cmd]
+
+
+def command(cmd):
+    """argv for a run's COMMAND: one command line runs through bash, several arguments as a list. On Windows a list
+    runs through Git Bash too: CreateProcess finds only a program's .exe, so `flutter`, `pnpm` and `npm` (a .bat or
+    .cmd there) fail to start as a list. Without Git Bash the program is resolved on PATH with PATHEXT."""
+    if len(cmd) == 1:
+        return shell(cmd[0])
+    if not WINDOWS:
+        return list(cmd)
+    if git_bash():
+        return shell(shlex.join(cmd))
+    return [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+
+
+def memory():
+    """(total MB, free MB) on Windows, from GlobalMemoryStatusEx; None elsewhere or when it cannot be read.
+    Free is what a new process can get without paging (ullAvailPhys)."""
+    if not WINDOWS:
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):  # MEMORYSTATUSEX
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                    ("avail", ctypes.c_ulonglong), ("total_page", ctypes.c_ulonglong), ("avail_page", ctypes.c_ulonglong),
+                    ("total_virtual", ctypes.c_ulonglong), ("avail_virtual", ctypes.c_ulonglong),
+                    ("avail_extended", ctypes.c_ulonglong)]
+    st = Status()
+    st.length = ctypes.sizeof(Status)
+    try:
+        if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return st.total // 2 ** 20, st.avail // 2 ** 20
 
 
 def git_bash():
