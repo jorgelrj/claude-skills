@@ -325,20 +325,56 @@ class Post(Base):
         self.assertEqual(code, 0, out)
         self.assertIn("POSTED: https://github.com/o/r/pull/7#issuecomment-1  ATTACHED: 2", out)
         sent = self.posted()
-        qa = (self.task / "qa").resolve()
+        qa = self.task / "qa"   # spelled as gh resolves the reference: the body's folder as given, no symlinks resolved
         self.assertEqual(sent["attach"], [str(qa / "AC-2.png"), str(qa / "design" / "AC-2-F-1-side.png")])
         self.assertEqual(sent["body"], self.out.read_text())  # gh rewrites the references itself
         self.assertNotIn("git", (self.stub / "calls.txt").read_text().replace("github", ""))
 
-    def test_a_body_file_elsewhere_still_finds_its_files(self):
-        other = self.tmp / "elsewhere" / "comment.md"
+    def test_a_symlinked_folder_keeps_its_spelling(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.repo)
+        task = link / ".tempo" / "T-004"
+        out = task / "qa" / "pr-comment-r2.md"
+        code, msg = self.run_script("render", "--repo", str(link), "--task", str(task), "--report", str(task / "qa-r2.md"),
+                                    "--out", str(out))
+        self.assertEqual(code, 0, msg)
+        code, msg = self.post(out)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(self.posted()["attach"][0], str(task / "qa" / "AC-2.png"))
+
+    def test_a_relative_body_from_another_folder(self):
+        self.render()
+        rel = os.path.relpath(self.out, self.tmp)
+        r = subprocess.run([sys.executable, str(SCRIPT), "post", "--repo", str(self.repo), "--pr", "7", "--body", rel],
+                           capture_output=True, text=True, env=self.env, cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        calls = (self.stub / "calls.txt").read_text()
+        body = os.path.join(os.path.realpath(self.tmp), rel)   # the cwd as the OS names it; the attach paths match it
+        self.assertIn(f"--body-file {body} --attach {os.path.join(os.path.dirname(body), 'AC-2.png')}", calls)
+
+    def test_a_body_outside_qa_is_refused(self):
         code, out = self.run_script("render", "--repo", str(self.repo), "--task", str(self.task),
-                                    "--report", str(self.task / "qa-r2.md"), "--out", str(other))
-        self.assertEqual(code, 0, out)
-        self.assertIn("](../repo/.tempo/T-004/qa/AC-2.png)", other.read_text())
-        code, out = self.post(other)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(len(self.posted()["attach"]), 2)
+                                    "--report", str(self.task / "qa-r2.md"), "--out", str(self.tmp / "comment.md"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("--out must be in", out)
+
+    def test_alt_text_and_missing_files_are_checked(self):
+        self.render()
+        body = self.out.read_text()
+        self.out.write_text(body.replace("![AC-2 AC-2.png](AC-2.png)", "![AC-2 for T-004](AC-2.png)"))
+        code, out = self.post()
+        self.assertEqual(code, 3, out)
+        self.assertIn("for T-004", out)
+        self.out.write_text(body.replace("(AC-2.png)", "(gone/WO-02.png)"))
+        code, out = self.post()
+        self.assertEqual(code, 3, out)
+        self.assertIn("WO-02", out)
+        self.out.write_text(body)
+        (self.task / "qa" / "AC-2.png").rename(self.task / "qa" / "moved.png")   # QA moved the round
+        code, out = self.post()
+        self.assertEqual(code, 2, out)
+        self.assertIn("references AC-2.png, which is not there", out)
+        self.assertFalse((self.stub / "post.json").exists())
 
     def test_posts_once(self):
         self.render()
@@ -361,7 +397,7 @@ class Post(Base):
         self.assertIn("ATTACHED: 0", out)
         sent = self.posted()
         self.assertEqual(sent["attach"], [])
-        self.assertIn("- Screenshot `AC-2.png` (not attached: this gh cannot attach files)", sent["body"])
+        self.assertIn("- `AC-2.png` (not attached: this gh cannot attach files)", sent["body"])
         self.assertNotIn("![", sent["body"])
 
     def test_refuses_a_leak(self):

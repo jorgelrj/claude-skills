@@ -14,7 +14,7 @@ Usage: tempo_evidence.py <command> --repo DIR ...
   render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--task-branch B] [--head SHA]
           [--worktree-root DIR]
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
-                    criteria cite under <task>/qa/, and write the comment body to FILE. --criteria takes the files
+                    criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
                     branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
@@ -231,15 +231,28 @@ def quiet(text):
     return re.sub(r"(?<![^\s(\[])#(?=\d)", "#" + ZW, text)
 
 
-def leaks(text, where="body"):
+def leaks(text, where="body", base=None):
+    """Lines naming a local id, WO-/ESC- or a .tempo/ path. With base (the body file's folder), the target of a
+    reference to a file there is left out: post attaches it and gh replaces it with the upload's URL. Alt text, and
+    a reference to a file that is not there, are checked like any other text."""
     out = []
-    text = LOCAL_MEDIA.sub("", text)   # gh replaces a local image or video reference with the uploaded file's URL
+    if base is not None:
+        def target(m):
+            return m.group(0).replace(f"({m.group(1)})", "()") if attach_path(base, m.group(1)) else m.group(0)
+        text = LOCAL_MEDIA.sub(target, text)
     for line in text.splitlines():
         for pat, why in LEAKS:
             if pat.search(line):
                 out.append(f"{where}: {line.strip()[:200]}  ({why})")
                 break
     return out
+
+
+def attach_path(base, ref):
+    """The path gh resolves a body reference to: the body's folder as given (symlinks not resolved, as gh does)
+    joined with the reference. None when no file is there."""
+    path = os.path.normpath(os.path.join(str(base), ref))
+    return path if os.path.isfile(path) else None
 
 
 def decode(data):
@@ -321,6 +334,10 @@ def render(args):
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
     if rep["result"] != "PASS":
         raise Fail(f"{report.name} is {rep['result'] or 'without a result'}; only the PASS round a push rests on is posted")
+    qa_dir = os.path.normpath(str((Path(args.task) / "qa").absolute()))
+    if os.path.normpath(str(Path(args.out).absolute().parent)) != qa_dir and \
+            not os.path.normpath(str(Path(args.out).absolute())).startswith(qa_dir + os.sep):
+        raise Fail(f"--out must be in {qa_dir}: the body references its files from there")
     pushed = ""
     if args.head and not rep["head"]:
         raise Fail(f"{report.name} names no `Branch: <branch> at <commit>` in §1, so the pushed head cannot be checked")
@@ -376,7 +393,7 @@ def render(args):
         body = body[:BODY_LIMIT] + "\n\n… (cut at GitHub's comment size)\n"
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(body, encoding="utf-8")
-    found = leaks(body)
+    found = leaks(body, base=out_dir)
     print(f"BODY: {args.out}  ATTACH: {len(set(LOCAL_MEDIA.findall(body)))}  LEAKS: {len(found)}")
     for m in msgs:
         print(m)
@@ -452,25 +469,29 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=T
 # ---------- post ----------
 
 def media(body_file, body):
-    """The local images and videos the body references, as paths gh can open, in order and once each."""
-    base, out = Path(body_file).absolute().parent, []
+    """(attach paths, missing refs): the local images and videos the body references, spelled the way gh resolves
+    the reference (so it rewrites it), in order and once each."""
+    base, out, missing = Path(body_file).absolute().parent, [], []
     for ref in LOCAL_MEDIA.findall(body):
-        p = (base / ref).resolve()
-        if p.is_file() and str(p) not in out:
-            out.append(str(p))
-    return out
+        p = attach_path(base, ref)
+        if p is None:
+            missing.append(ref)
+        elif p not in out:
+            out.append(p)
+    return out, missing
 
 
 def unattached(body):
     """A body for a gh without --attach: each local image or video named instead of shown."""
     def name(m):
-        return f"- Screenshot `{Path(m.group(1)).name}` (not attached: this gh cannot attach files)"
+        return f"- `{Path(m.group(1)).name}` (not attached: this gh cannot attach files)"
     return LOCAL_MEDIA.sub(name, body)
 
 
 def post(args):
+    args.body = str(Path(args.body).absolute())   # gh runs in --repo, so a relative path would point elsewhere
     body = Path(args.body).read_text(encoding="utf-8")
-    found = leaks(body)
+    found = leaks(body, base=Path(args.body).parent)
     if found:
         for line in found:
             print(f"LEAK: {line}")
@@ -484,10 +505,14 @@ def post(args):
         if out.strip():
             print(f"POSTED: already {out.strip().splitlines()[0]}")
             return 0
-    files = media(args.body, body)
+    files, missing = media(args.body, body)
+    if missing:
+        raise Fail(f"the body references {', '.join(missing)}, which is not there (QA moved its round?): render again")
     body_file = args.body
     if files:
-        _, helptext, _ = gh(args.repo, "pr", "comment", "--help")
+        code, helptext, err = gh(args.repo, "pr", "comment", "--help")
+        if code != 0:
+            raise Fail(f"gh pr comment --help failed: {err.strip()[:200]}")
         if "--attach" not in helptext:
             body_file = str(Path(args.body).with_suffix(".named.md"))
             Path(body_file).write_text(unattached(body), encoding="utf-8")
