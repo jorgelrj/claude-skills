@@ -170,6 +170,17 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", "--full"),
                          "web\tcd app && melos run test:web:full\tadvisory\n" + e2e)
 
+    def test_a_fix_round_never_runs_a_final_target_whole_again(self):
+        # e2e (no scoped_command) and web (scoped) both become run: final; a fix round passes --fix, not --final
+        self.write(OLD.replace("    run: critical\n", "    run: final\n").replace("    advisory: true\n", "    run: final\n"))
+        foo = ("--paths", "app/lib/foo.dart")
+        self.assertEqual(self.cfg("targets", *foo, "--final"),
+                         "web\tcd app && flutter test --platform chrome test/foo_test.dart\ne2e\tcd app && melos run e2e\n")
+        self.assertEqual(self.cfg("targets", *foo, "--fix"),  # scoped to the fix diff; the whole e2e ran at LAST
+                         "web\tcd app && flutter test --platform chrome test/foo_test.dart\ne2e\t# DEFERRED whole suite\n")
+        self.assertIn("e2e\tcd app && melos run e2e\n", self.cfg("targets", *foo, "--fix", "--critical"))  # FULL never ran yet
+        self.assertEqual(self.cfg("targets", "--paths", "README.md", "--fix"), "")  # paths no target matches
+
     def test_bars_are_none_for_a_change_with_no_code(self):
         none = "BARS: NONE  WHY: no code paths (docs only)\n"
         self.write(OLD + "tests:\n  always: [app/test/guard_test.dart]\n")
