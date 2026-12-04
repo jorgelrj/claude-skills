@@ -23,11 +23,13 @@ average per CPU above limits.heavy_max_load (default 1.5; 0 turns it off), or fr
 under limits.heavy_min_free_mb (default 0, off). It starts as soon as the machine has room,
 and after limits.heavy_load_wait_minutes (default 20) it starts anyway: a busy machine delays
 a run, never blocks it. Env TEMPO_HEAVY_MAX_LOAD, TEMPO_HEAVY_MIN_FREE_MB and
-TEMPO_HEAVY_LOAD_WAIT_MINUTES override the config. Windows has no load average: slots only.
+TEMPO_HEAVY_LOAD_WAIT_MINUTES override the config. Windows has no load average: there only the memory
+check (GlobalMemoryStatusEx) holds a heavy run.
 
 With --task and a config that can be read, the script decides for the commands
-the config knows (decide_heavy): the whole test command and a target's whole command always
-take a slot; test-one with test files, typecheck and lint never do. For any other command,
+the config knows (decide_heavy): the whole test command, a target's whole command, and test-one or a
+target's scoped line with no test file (a whole test folder: `flutter test`, `flutter test test/`, `-j 4`
+alone) always take a slot; test-one with test files only, typecheck and lint never do. For any other command,
 and without --task or a config, the caller's --heavy decides.
 
 Leftovers. Every process a run starts carries TEMPO_RUN=<id> (and the task's
@@ -48,7 +50,7 @@ Usage: tempo_run.py [--task DIR] [--heavy] [--slots N] [--lock NAME] [--label L]
   cancel a run. Never pkill or killall: they match by name across the machine, and other tasks share it.
   --task names the task folder (.tempo/<task-id>), so teardown and sweep find what the run left.
   One COMMAND argument runs through bash -c (a command line from `tempo_config.py cmd`);
-  several run as an argument list. --max defaults to 110, inside the Bash tool's default 2-minute timeout; 0 blocks until the run ends.
+  several run as an argument list (on Windows through Git Bash too, so a .bat or .cmd program such as flutter starts). --max defaults to 110, inside the Bash tool's default 2-minute timeout; 0 blocks until the run ends.
 Prints:
   RUN: <label>  EXIT: <code>  TIME: <m:ss>  WAITED: <m:ss>  LOG: <path>
   TREE: <sha> clean|dirty   the git HEAD of the run's folder when it started, and whether the tree had no change
@@ -59,9 +61,12 @@ Prints:
                             the root of a linked worktree before each command, never in the main checkout
   FAILURES: <count shown>   then up to 40 failure lines, or FAILURES: NIL; only when EXIT is not 0
   TAIL:                     then the last --tail lines (default 25)
+  CANNOT START: <program>: <why>   with EXIT 127, when the command could not be started (no such program)
   KILLED: signal <n>. ...   first line when the exit is 137 or 143 (SIGKILL, SIGTERM from outside), or the worker died
 or, while it runs:
   RUNNING: <label>  ID: <id>  ELAPSED: <m:ss>  STATE: <waiting for a slot | waiting for <load ...> | running>
+                            [  LOG QUIET: <m:ss>  LAST: <last log line>]   a running command whose log has not grown for
+                            8 minutes (QUIET_MINUTES): it may have hung. Advisory: nothing is stopped
 FAILURES are hints matched by pattern; EXIT decides whether the run passed.
 QA cites an integrator's run instead of running it again only when its TREE is clean, its sha is QA's HEAD,
 it passed and QA's tree is clean too.
@@ -119,8 +124,31 @@ def last_part(line):
 DEFAULT_TIMEOUT = 10800  # 3 hours, /tempo:verify's value
 
 
+FILE = re.compile(r".\.[A-Za-z]\w*(:\S*)?$")  # a_test.dart, a.test.ts, test_a.py::test_b, a_test.dart:12
+
+
+def names_a_file(arg):
+    """Whether a test argument names one file, not a folder (test/, test/widgets), an option or an option's value."""
+    return not arg.startswith("-") and bool(FILE.search(re.split(r"[/\\]", arg)[-1]))
+
+
+def whole_folder(part, line):
+    """Whether `part` is test-one (or a target's scoped line) `line` with no test file in its {tests}: an empty one,
+    folders only (test/), or options only (-j 4). That runs a package's whole test folder."""
+    one = re.split(r"(\{[a-z_]+\})", last_part(line))
+    if "{tests}" not in one:
+        return False
+    # the space before {tests} goes with it, so `flutter test` alone matches `flutter test {tests}`
+    lit = [x.rstrip() if one[i + 1:i + 2] == ["{tests}"] else x for i, x in enumerate(one)]
+    rx = "".join((r"(?P<tests>(?:\s.*?)?)" if x == "{tests}" else r"\S+") if i % 2 else re.escape(x)
+                 for i, x in enumerate(lit))
+    m = re.fullmatch(rx, part)
+    return bool(m) and not any(names_a_file(a) for a in m.group("tests").split())
+
+
 def decide_heavy(cmd, flag, cfg):
-    """Whether the run takes a heavy slot: yes for the config's whole suites, no for its scoped or cheap commands, else `flag`."""
+    """Whether the run takes a heavy slot: yes for the config's whole suites and whole test folders, no for its
+    scoped or cheap commands, else `flag`."""
     every = parts(cmd[0] if len(cmd) == 1 else " ".join(cmd))
     part = every[-1]
     c = cfg.get("commands") or {}
@@ -128,11 +156,15 @@ def decide_heavy(cmd, flag, cfg):
     if set(every) & {last_part(x) for x in [c.get("test")] + [t.get("command") for t in cfg.get("targets") or []] if x}:
         return True
     one = re.split(r"(\{[a-z_]+\})", last_part(c.get("test_one")))  # placeholders land on the odd indexes
-    rx = "".join((TESTS if x == "{tests}" else r"\S+") if i % 2 else re.escape(x) for i, x in enumerate(one))
-    if "{tests}" in one and re.fullmatch(rx, part):
+    rx = "".join((f"(?P<tests>{TESTS})" if x == "{tests}" else r"\S+") if i % 2 else re.escape(x) for i, x in enumerate(one))
+    m = "{tests}" in one and re.fullmatch(rx, part)
+    if m and all(names_a_file(a) for a in m.group("tests").split()):  # a folder among them runs all it holds
         return False
     if part in {last_part(c[k]) for k in ("typecheck", "lint") if c.get(k)}:
         return False
+    scoped = [c.get("test_one"), c.get("test_local")] + [t.get("scoped_command") for t in cfg.get("targets") or []]
+    if any(whole_folder(part, x) for x in scoped if x):
+        return True
     return flag
 
 
@@ -293,6 +325,9 @@ def free_mb():
                 for line in f:
                     if line.startswith("MemAvailable:"):
                         return int(line.split()[1]) // 1024
+        elif tempo_os.WINDOWS:
+            mem = tempo_os.memory()
+            return mem[1] if mem else None
         elif sys.platform == "darwin":
             out = subprocess.run(["vm_stat"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=5).stdout
             page = int(re.search(r"page size of (\d+) bytes", out).group(1))
@@ -354,16 +389,22 @@ def worker(run, opts, cmd):
     waited += named_wait
     (run / "state").write_text("running", encoding="utf-8")
     start = time.monotonic()
-    log, code, job, began = Path(opts["log"]), 0, None, time.time()
+    log, code, job, began, cannot, proc = Path(opts["log"]), 0, None, time.time(), None, None
     try:
         with open(log, "w", encoding="utf-8") as out:
-            args = (tempo_os.shell(cmd[0]) if len(cmd) == 1 else cmd)
-            proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=opts["cwd"])
-            job = tempo_os.hold_job(proc.pid)  # Windows: keeps the command's job reachable after the command exits
-            # for the reaps: PID, the clock before the spawn, and (Windows) its exact creation ticks
-            (run / "command").write_text(f"{proc.pid} {began} {tempo_os.start_ticks(proc) or ''}".rstrip(), encoding="utf-8")
+            args = tempo_os.command(cmd)
             try:
-                code = proc.wait(timeout=opts["timeout"])
+                proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=opts["cwd"])
+            except OSError as e:  # no such program, or one Windows cannot start: a result, not a dead worker
+                cannot = f"CANNOT START: {args[0]}: {e.strerror or e}"[:300]
+                out.write(f"tempo_run: {cannot}\n")
+                code, proc = 127, None
+            job = proc and tempo_os.hold_job(proc.pid)  # Windows: keeps the command's job reachable after the command exits
+            # for the reaps: PID, the clock before the spawn, and (Windows) its exact creation ticks
+            if proc:
+                (run / "command").write_text(f"{proc.pid} {began} {tempo_os.start_ticks(proc) or ''}".rstrip(), encoding="utf-8")
+            try:
+                code = proc.wait(timeout=opts["timeout"]) if proc else code
             except subprocess.TimeoutExpired:
                 tempo_os.kill(proc.pid, group=True)
                 try:
@@ -383,7 +424,7 @@ def worker(run, opts, cmd):
     if code < 0:
         code = 128 - code  # died from a signal: the code a shell reports
     killed = code in (137, 143) and not (run / "stopped").exists()
-    stopped, kept = reap_leftovers(run.name, locals().get("proc"), started=began, job=job, command=command_of(run))
+    stopped, kept = ([], []) if cannot else reap_leftovers(run.name, proc, started=began, job=job, command=command_of(run))
     tempo_os.close_job(job)
 
     fails, total, tail = summary(log, opts["tail"])
@@ -391,6 +432,7 @@ def worker(run, opts, cmd):
             tree_line(opts)]
     if killed:
         rows.insert(0, killed_line(code - 128))
+    rows += [cannot] if cannot else []
     rows += opts.get("before") or []
     reasons = [holder] if waited >= 1 and holder else []
     if load_wait >= 1 and why:
@@ -474,11 +516,36 @@ def wait(run, max_seconds):
                 (run / "result.txt").write_text(f"{killed_line('unknown')}\nRUN: {opts['label']}  EXIT: 1  WORKER DIED  LOG: {opts['log']}\n{tree_line(opts)}\n", encoding="utf-8")
                 continue
             state = (run / "state").read_text(encoding="utf-8") if (run / "state").exists() else "starting"
-            print(f"RUNNING: {opts['label']}  ID: {Path(run).as_posix()}  ELAPSED: {clock(time.time() - opts['started'])}  STATE: {state}")
+            print(f"RUNNING: {opts['label']}  ID: {Path(run).as_posix()}  ELAPSED: {clock(time.time() - opts['started'])}  STATE: {state}"
+                  + (quiet(run, opts["log"]) if state == "running" else ""))
             return 75
         time.sleep(1)
     print((run / "result.txt").read_text(encoding="utf-8"), end="")
     return int((run / "code").read_text(encoding="utf-8"))
+
+
+QUIET_MINUTES = 8  # a running command whose log has not grown this long may have hung
+
+
+def quiet(run, log):
+    """`  LOG QUIET: <m:ss>  LAST: <line>` when the log has not grown for QUIET_MINUTES, else "". Advisory: nothing
+    is stopped. Its size is noted in the run folder at each look, since Windows may update a file's mtime late."""
+    try:
+        st, note = os.stat(log), Path(run) / "log-size"
+        size, seen = note.read_text(encoding="utf-8").split() if note.exists() else (None, st.st_mtime)
+        if str(st.st_size) != size:  # grew since the last look (the first look trusts the mtime)
+            seen = st.st_mtime if size is None else time.time()
+            note.write_text(f"{st.st_size} {seen}", encoding="utf-8")
+        idle = time.time() - max(st.st_mtime, float(seen))
+        if idle < QUIET_MINUTES * 60:
+            return ""
+        with open(log, "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
+            lines = [clean(x) for x in f.read().decode("utf-8", "replace").splitlines()]
+    except (OSError, ValueError):
+        return ""
+    last = next((x.strip() for x in reversed(lines) if x.strip()), "")
+    return f"  LOG QUIET: {clock(idle)}" + (f"  LAST: {last[:200]}" if last else "")
 
 
 def stop(run):

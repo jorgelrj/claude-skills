@@ -87,6 +87,7 @@ For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1).
 - Run every test, build, analyze, lint and target command through `<run>`: `<run> [--heavy] --label "<a few words>" -- '<command line>'`. `--heavy` for the full suite and platform targets. Leave `--timeout` off: the script ends a hung run itself after 3 hours. It waits for a free machine-wide slot, and for load to drop, itself, so never wait for another agent's run with `pgrep` loops.
 - A run that passes 110 seconds prints `RUNNING ... ID: <id>` and exits 75. It has not failed. Call `<run> wait <id>`, and again while it prints `RUNNING`, until the summary comes.
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
+- A `RUNNING` line with `LOG QUIET: <m:ss>` means the command has printed nothing for that long and may have hung. For a test run, call `<run> stop <id>` and run it again once. IF the rerun goes quiet too, THEN report BLOCKED with its `LAST:` line.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
 - In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a run, and never wait with `sleep`, `until` or `while`.

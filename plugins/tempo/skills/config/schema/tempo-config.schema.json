@@ -168,8 +168,8 @@
         },
         "required_checks": {
           "type": "array",
-          "items": {"type": "string", "pattern": "^[^;&|`$()<>\\n\"']+$"},
-          "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters or parentheses: the spawn guard allows the watcher only with plain arguments, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
+          "items": {"type": "string", "pattern": "^[^;&|`$()<>\\s,\"']+$"},
+          "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
         },
         "qa_comment": {
           "type": "boolean",
@@ -359,13 +359,13 @@
           "type": "number",
           "minimum": 0,
           "maximum": 64,
-          "description": "A heavy run (whole suite, platform target, app build) holding its slot waits while the 1-minute load average divided by the CPU count is above this. 0 turns the load check off. Windows has no load average and uses slots only. Env TEMPO_HEAVY_MAX_LOAD overrides it."
+          "description": "A heavy run (whole suite, platform target, app build) holding its slot waits while the 1-minute load average divided by the CPU count is above this. 0 turns the load check off. Windows has no load average, so the check never holds a run there; heavy_min_free_mb does. Env TEMPO_HEAVY_MAX_LOAD overrides it."
         },
         "heavy_min_free_mb": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1048576,
-          "description": "A heavy run also waits while free memory (Linux MemAvailable, macOS free + inactive + speculative pages) is under this many MB. 0 turns the memory check off. Env TEMPO_HEAVY_MIN_FREE_MB overrides it."
+          "description": "A heavy run also waits while free memory (Linux MemAvailable, macOS free + inactive + speculative pages, Windows GlobalMemoryStatusEx) is under this many MB. 0 turns the memory check off. Env TEMPO_HEAVY_MIN_FREE_MB overrides it."
         },
         "heavy_load_wait_minutes": {
           "type": "integer",

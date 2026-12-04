@@ -1215,7 +1215,8 @@ def record_keys(cfg, info, keys, source, note=None, today=None):
 
 
 def machine_facts():
-    """CPUs, total and free memory in MB, and the 1-minute load, or None for what cannot be read here."""
+    """CPUs, total and free memory in MB, and the 1-minute load, or None for what cannot be read here (Windows has
+    no load average)."""
     facts = {"os": sys.platform, "cpus": os.cpu_count() or 1, "memory_mb": None, "free_mb": None, "load1": None}
     try:
         facts["load1"] = round(os.getloadavg()[0], 2)
@@ -1236,9 +1237,28 @@ def machine_facts():
             page = int(re.search(r"page size of (\d+) bytes", out).group(1))
             pages = dict(re.findall(r"^Pages ([a-z ]+):\s+(\d+)\.", out, re.M))
             facts["free_mb"] = sum(int(pages.get(k, 0)) for k in ("free", "inactive", "speculative")) * page // 2 ** 20
+        elif sys.platform == "win32":
+            facts["memory_mb"], facts["free_mb"] = win_memory() or (None, None)
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         pass
     return facts
+
+
+def win_memory():
+    """(total MB, free MB) from GlobalMemoryStatusEx, or None. The same read as tempo_os.memory, which this
+    standalone script cannot import."""
+    import ctypes
+
+    class Status(ctypes.Structure):  # MEMORYSTATUSEX
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                    ("avail", ctypes.c_ulonglong), ("total_page", ctypes.c_ulonglong), ("avail_page", ctypes.c_ulonglong),
+                    ("total_virtual", ctypes.c_ulonglong), ("avail_virtual", ctypes.c_ulonglong),
+                    ("avail_extended", ctypes.c_ulonglong)]
+    st = Status()
+    st.length = ctypes.sizeof(Status)
+    if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None
+    return st.total // 2 ** 20, st.avail // 2 ** 20
 
 
 def machine_suggest(f):
@@ -1261,6 +1281,8 @@ def machine_suggest(f):
         notes.append("total memory could not be read here; the suggestion counts CPUs only")
     if f["free_mb"] is None:
         notes.append("free memory cannot be read here, so heavy_min_free_mb stays off")
+    elif f["load1"] is None:
+        notes.append("no load average here (Windows), so heavy_max_load never holds a run; heavy_min_free_mb does")
     return {"limits": limits, "test_workers": max(1, cpus // builders), "notes": notes}
 
 

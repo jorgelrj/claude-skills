@@ -64,6 +64,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 - Run every test, build, analyze, lint and app command through `<run>`: `<run> --label "<a few words>" -- '<command line>'`. It prints the exit code, the failure lines and the tail; the full output stays in the log it names. Read the log only when the summary does not say why a run failed.
 - A run that passes 110 seconds prints `RUNNING ... ID: <id>` and exits 75. It has not failed. Call `<run> wait <id>`, and again while it prints `RUNNING`, until the summary comes.
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
+- A `RUNNING` line with `LOG QUIET: <m:ss>` means the command has printed nothing for that long and may have hung. For a test run, call `<run> stop <id>` and run it again once. IF the rerun goes quiet too, THEN report BLOCKED with its `LAST:` line.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
 - In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a test or build, and never wait with `sleep`, `until`, `while` or `pgrep` loops.

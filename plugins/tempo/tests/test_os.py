@@ -136,5 +136,49 @@ class WindowsJob(unittest.TestCase):
             self.assertEqual((tempo_os.alive(a.pid), tempo_os.alive(orphan)), (False, False))
 
 
+class WindowsCommand(unittest.TestCase):
+    """#144: on Windows an argument list runs through Git Bash, so a .bat or .cmd program (flutter, pnpm) starts."""
+
+    def test_one_line_runs_through_bash_and_a_list_as_itself_off_windows(self):
+        with mock.patch.object(tempo_os, "WINDOWS", False):
+            self.assertEqual(tempo_os.command(["flutter test"]), ["bash", "-c", "flutter test"])
+            self.assertEqual(tempo_os.command(["flutter", "test"]), ["flutter", "test"])
+
+    def test_windows_quotes_a_list_for_git_bash_or_finds_the_program_with_pathext(self):
+        with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "git_bash", return_value="C:\\Git\\bin\\bash.exe"):
+            self.assertEqual(tempo_os.command(["flutter", "test", "C:\\a b\\t.dart", "--name", "it's"]),
+                             ["C:\\Git\\bin\\bash.exe", "-c", "flutter test 'C:\\a b\\t.dart' --name 'it'\"'\"'s'"])
+            self.assertEqual(tempo_os.command(["flutter test"]), ["C:\\Git\\bin\\bash.exe", "-c", "flutter test"])
+        with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "git_bash", return_value=None), \
+                mock.patch.object(tempo_os.shutil, "which", side_effect=lambda p: {"pnpm": "C:\\n\\pnpm.CMD"}.get(p)):
+            self.assertEqual(tempo_os.command(["pnpm", "test"]), ["C:\\n\\pnpm.CMD", "test"])
+            self.assertEqual(tempo_os.command(["nope", "x"]), ["nope", "x"])  # not found: spawn names it
+
+
+class WindowsMemory(unittest.TestCase):
+    """#143: total and free memory from GlobalMemoryStatusEx, on a simulated kernel32."""
+
+    def test_memory_reads_the_status_struct(self):
+        import ctypes
+
+        class Kernel32:
+            def __init__(self, ok):
+                self.ok = ok
+
+            def GlobalMemoryStatusEx(self, ref):
+                st = ref._obj
+                assert st.length == ctypes.sizeof(st)
+                st.total, st.avail = 32 * 2 ** 30, 5 * 2 ** 30 + 123
+                return self.ok
+        with mock.patch.object(tempo_os, "WINDOWS", True), \
+                mock.patch.object(ctypes, "WinDLL", lambda name: Kernel32(1), create=True):
+            self.assertEqual(tempo_os.memory(), (32768, 5120))
+        with mock.patch.object(tempo_os, "WINDOWS", True), \
+                mock.patch.object(ctypes, "WinDLL", lambda name: Kernel32(0), create=True):
+            self.assertIsNone(tempo_os.memory())
+        with mock.patch.object(tempo_os, "WINDOWS", False):
+            self.assertIsNone(tempo_os.memory())
+
+
 if __name__ == "__main__":
     unittest.main()
