@@ -945,6 +945,9 @@ def ci_gaps(cfg):
         out.append("limits.ci_rounds waits for the PR to merge, and a draft PR never merges; set pr.draft: false")
     if rounds and (cfg.get("pr") or {}).get("tool") == "none":
         out.append("limits.ci_rounds is set but pr.tool is none: there is no PR to wait on")
+    if "evidence_branch" in (cfg.get("pr") or {}):
+        out.append("pr.evidence_branch is ignored since 0.39.1: QA screenshots are attached to the PR comment, never "
+                   "committed; remove the key")
     return out
 
 

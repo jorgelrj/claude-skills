@@ -5,48 +5,43 @@ Used by SHIP (orchestrator 3.12) once the PR is open, after every later push a Q
 and by a workspace task's joint QA (6.8). A reviewer reads, in one PR comment, each criterion: what was done, what
 was seen, the screenshot inline, the saved response or log, and the regression run.
 
-Usage: tempo_evidence.py <command> --repo DIR ...
-  render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--branch NAME] [--task-branch B]
-          [--head SHA] [--worktree-root DIR] [--dry-run]
-                    read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
-                    criteria cite under <task>/qa/, upload them to the evidence branch NAME of the PR's repo
-                    (default qa-evidence; "" uploads nothing and names the files only), and write the comment
-                    body to FILE. --criteria takes the files that hold the criteria text (spec.md, repro.md,
-                    wo-01.md, plan.md, task.md for DW-n). The task branch names the folder and the comment:
-                    --task-branch, else `task_branch` in <task>/state.json; in a joint report it also picks the
-                    repo's own §1 line. --head is the pushed head: when it is not the QA head, the two must
-                    have the same tree (FOLD), else ERROR.
-                    Text evidence (responses, logs, test output) is redacted before it leaves: auth and cookie
-                    headers (curl -H, -u, -b and HAR entries too), bearer tokens, JWTs, PEM private keys, known
-                    token shapes, passwords, secrets and tokens in JSON, YAML and key=value, credentials in
-                    URLs, this machine's home path; the repo path, --worktree-root and any .tempo/ path become
-                    <repo>, <worktree> and <local path>. A file that still names a local id or WO-/ESC- after
-                    that stops the upload. Files that are neither text nor an image (a trace .zip, a binary
-                    log) are never uploaded: they cannot be redacted. Prints:
-                      BODY: <FILE>  UPLOADED: <n>  LEAKS: <n>
-                      MISSING: <cited path>        a cited evidence file that does not exist
-                      SKIPPED: <path> (<why>)      not uploaded (binary, too large)
-                      LEAK: <where>: <line>        a line still naming a local id, WO-/ESC- or a .tempo/ path;
-                                                   <where> is `body` or the qa/ file
-                      ERROR: <why>                 nothing written (exit 2): a FAIL report, a stale head,
-                                                   a refused evidence branch, gh failed
-                    Exit 3 when any LEAK line printed. A leak in a qa/ file uploads nothing and writes no body:
-                    rewrite that line in the file (name the thing instead), then render again. A leak only in
-                    the body: the files are up; rewrite those lines in FILE, then post.
-                    --dry-run uploads nothing and links nothing; the body names the files.
-  post    --pr N --body FILE
-                    post FILE as a PR comment with `gh pr comment N --body-file FILE`, unless the PR already
-                    has a comment with the same marker (the round and head the body was rendered for, so a
-                    resume never posts twice). Refuses a body with a LEAK line (exit 3). Prints
-                      POSTED: <url>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why> (exit 2)
+Nothing is committed or pushed anywhere: the screenshots and videos go up as comment attachments
+(`gh pr comment --attach`, the GitHub CLI's own upload; it needs push access to the repo, which TEMPO has). GitHub
+serves them only to people who can read the repo when it is private. Text evidence goes into the comment as
+redacted excerpts; the whole file stays local.
 
-Upload. The files go to `<task branch>/r<N>/` on the evidence branch, an orphan branch with no workflows,
-through the GitHub git data API (`gh api .../git/blobs|trees|commits|refs`): nothing is fetched or written in the
-local checkout, and no `git push` runs. The branch is moved forward only (never forced); when another task moved
-it first, the commit is made again on the new tip, up to 5 times. It refuses a branch under tempo/, the repo's
-default branch, the task branch, and any existing branch whose tip is not an evidence commit of this script, so it
-never writes into a code branch. Links pin the commit (`<repo url>/blob/<commit>/<path>?raw=true`), so they keep
-working after later uploads; GitHub serves them to whoever can read the repo, a private one included.
+Usage: tempo_evidence.py <command> --repo DIR ...
+  render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--task-branch B] [--head SHA]
+          [--worktree-root DIR]
+                    read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
+                    criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
+                    that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
+                    branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
+                    report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
+                    head, the two must have the same tree (FOLD), else ERROR.
+                    Images (png, gif, jpg, svg) and videos (mp4, mov, webm) up to 10 MB, at most 50, are
+                    referenced in the body by their path relative to FILE (`![AC-2 AC-2.png](AC-2.png)`): `post`
+                    attaches them and gh rewrites each reference to the uploaded file. Text evidence (responses,
+                    logs, test output) goes in as an excerpt, redacted: auth and cookie headers (curl -H, -u, -b,
+                    HAR entries and JSON or JS objects too), bearer tokens, JWTs, PEM private keys, known token
+                    shapes, passwords, secrets and tokens in JSON, YAML and key=value, credentials in URLs, this
+                    machine's home path; the repo path, --worktree-root and any .tempo/ path become <repo>,
+                    <worktree> and <local path>. Any other file (a trace .zip, .webp) stays local and is named.
+                    Prints:
+                      BODY: <FILE>  ATTACH: <n>  LEAKS: <n>
+                      MISSING: <cited path>        a cited evidence file that does not exist
+                      SKIPPED: <path> (<why>)      named, not attached (another type, over 10 MB, past 50)
+                      LEAK: body: <line>           a line still naming a local id, WO-/ESC- or a .tempo/ path
+                      ERROR: <why>                 nothing written (exit 2): a FAIL report, a stale head
+                    Exit 3 when any LEAK line printed: rewrite those lines in FILE (name the thing instead),
+                    then post.
+  post    --pr N --body FILE
+                    post FILE as a PR comment: `gh pr comment N --body-file FILE --attach <file> ...` with every
+                    local image or video the body references, unless the PR already has a comment with the same
+                    marker (the round and head the body was rendered for, so a resume never posts twice). A gh
+                    without --attach posts the comment with each screenshot named instead. Refuses a body with a
+                    LEAK line (exit 3). Prints
+                      POSTED: <url>  ATTACHED: <n>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why> (exit 2)
 
 Prose (criterion, steps, observed) is posted with `@name` and `#12` broken by a zero-width space, so the comment
 notifies no one and links no issue.
@@ -54,33 +49,33 @@ notifies no one and links no issue.
 Standard library only, plus `gh` (and `git` for --head).
 """
 import argparse
-import base64
 import codecs
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
 if sys.platform == "win32":
     for _s in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
             _s.reconfigure(encoding="utf-8", errors="replace")
 
-IMAGE = {".png", ".jpg", ".jpeg", ".gif", ".webp"}   # GitHub serves a raw .svg as text: it is linked, not shown
-MAX_UPLOAD = 25 * 1024 * 1024       # GitHub refuses blobs past 100 MB and warns past 50 MB
+IMAGE = {".png", ".jpg", ".jpeg", ".gif", ".svg"}   # what GitHub takes as a comment attachment
+VIDEO = {".mp4", ".mov", ".webm"}
+MAX_ATTACH = 10 * 1024 * 1024       # GitHub's limit for images, and for videos on a free plan
+MAX_FILES = 50                      # gh attaches up to 50 files per command
 EXCERPT_LINES = 40
 EXCERPT_CHARS = 4000
 BODY_LIMIT = 60000                  # a GitHub comment holds 65536 characters
-RETRIES = 5
-COMMIT_PREFIX = "QA evidence: "
-ZW = "​"
+ZW = "\u200b"
 LABELS = ("Method", "By", "Steps", "Observed", "Evidence", "Supporting")
 RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE)\b\.?\s*(.*)$", re.S)
 EVIDENCE_PATH = re.compile(r"qa/[\w./@+%=-]+")
 BRANCH_LINE = re.compile(r"Branch:\s*(\S+)\s+at\s+([0-9a-f]{7,40})\b")
+LOCAL_MEDIA = re.compile(r"!\[[^\]\n]*\]\((?!https?://)([^)\s]+)\)")
 LEAKS = [
     (re.compile(r"\.tempo/"), ".tempo/ path"),
     (re.compile(r"\bT-\d{3,}\b"), "local task id"),
@@ -236,14 +231,28 @@ def quiet(text):
     return re.sub(r"(?<![^\s(\[])#(?=\d)", "#" + ZW, text)
 
 
-def leaks(text, where="body"):
+def leaks(text, where="body", base=None):
+    """Lines naming a local id, WO-/ESC- or a .tempo/ path. With base (the body file's folder), the target of a
+    reference to a file there is left out: post attaches it and gh replaces it with the upload's URL. Alt text, and
+    a reference to a file that is not there, are checked like any other text."""
     out = []
+    if base is not None:
+        def target(m):
+            return m.group(0).replace(f"({m.group(1)})", "()") if attach_path(base, m.group(1)) else m.group(0)
+        text = LOCAL_MEDIA.sub(target, text)
     for line in text.splitlines():
         for pat, why in LEAKS:
             if pat.search(line):
                 out.append(f"{where}: {line.strip()[:200]}  ({why})")
                 break
     return out
+
+
+def attach_path(base, ref):
+    """The path gh resolves a body reference to: the body's folder as given (symlinks not resolved, as gh does)
+    joined with the reference. None when no file is there."""
+    path = os.path.normpath(os.path.join(str(base), ref))
+    return path if os.path.isfile(path) else None
 
 
 def decode(data):
@@ -266,86 +275,18 @@ def decode(data):
 
 # ---------- gh and git ----------
 
-def gh(cwd, *args, stdin=None):
+def gh(cwd, *args):
     try:
-        r = subprocess.run(["gh", *args], cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8")
+        r = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
     except FileNotFoundError:
         raise Fail("gh is not installed")
     return r.returncode, r.stdout, r.stderr
-
-
-def gh_json(cwd, *args, payload=None):
-    code, out, err = gh(cwd, *args, *(["--input", "-"] if payload is not None else []),
-                        stdin=json.dumps(payload) if payload is not None else None)
-    try:
-        data = json.loads(out) if out.strip().startswith(("{", "[")) else {}
-    except ValueError:
-        raise Fail(f"gh {' '.join(args[:3])} gave output that is not JSON: {out[:120]!r}")
-    return code, data, err
 
 
 def git_tree(repo, rev):
     r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}"],
                        capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
-
-
-def repo_info(cwd):
-    code, data, err = gh_json(cwd, "repo", "view", "--json", "nameWithOwner,url,defaultBranchRef")
-    if code != 0 or not data.get("nameWithOwner"):
-        raise Fail(f"gh repo view failed: {err.strip() or 'no repo'}")
-    return data["nameWithOwner"], data["url"].rstrip("/"), (data.get("defaultBranchRef") or {}).get("name", "")
-
-
-def raced(err):
-    e = err.lower()
-    return "fast forward" in e or "already exists" in e
-
-
-def upload(cwd, branch, tbranch, files, message):
-    """files: [(path in the branch, bytes)]. Returns (commit sha, repo url). Moves the branch forward only."""
-    repo, url, default = repo_info(cwd)
-    if branch in {default, tbranch, "main", "master"}:
-        raise Fail(f"the evidence branch cannot be {branch}: it holds code")
-    api = f"repos/{repo}/git"
-    blobs = []
-    for path, data in files:
-        code, out, err = gh_json(cwd, "api", "-X", "POST", f"{api}/blobs",
-                                 payload={"content": base64.b64encode(data).decode(), "encoding": "base64"})
-        if code != 0 or "sha" not in out:
-            raise Fail(f"blob upload failed for {path}: {err.strip()[:200]}")
-        blobs.append({"path": path, "mode": "100644", "type": "blob", "sha": out["sha"]})
-    for _ in range(RETRIES):
-        code, ref, err = gh_json(cwd, "api", f"{api}/ref/heads/{branch}")
-        tip = ref.get("object", {}).get("sha") if code == 0 else None
-        if code != 0 and "Not Found" not in err and "404" not in err:
-            raise Fail(f"cannot read branch {branch}: {err.strip()[:200]}")
-        tree_req = {"tree": blobs}
-        if tip:
-            code, commit, err = gh_json(cwd, "api", f"{api}/commits/{tip}")
-            if code != 0:
-                raise Fail(f"cannot read {branch} tip: {err.strip()[:200]}")
-            if not str(commit.get("message", "")).startswith(COMMIT_PREFIX):
-                raise Fail(f"{branch} exists and its tip is not a QA evidence commit; name another pr.evidence_branch")
-            tree_req["base_tree"] = commit["tree"]["sha"]
-        code, tree, err = gh_json(cwd, "api", "-X", "POST", f"{api}/trees", payload=tree_req)
-        if code != 0 or "sha" not in tree:
-            raise Fail(f"tree failed: {err.strip()[:200]}")
-        code, commit, err = gh_json(cwd, "api", "-X", "POST", f"{api}/commits",
-                                    payload={"message": message, "tree": tree["sha"], "parents": [tip] if tip else []})
-        if code != 0 or "sha" not in commit:
-            raise Fail(f"commit failed: {err.strip()[:200]}")
-        if tip:
-            code, _, err = gh_json(cwd, "api", "-X", "PATCH", f"{api}/refs/heads/{branch}",
-                                   payload={"sha": commit["sha"], "force": False})
-        else:
-            code, _, err = gh_json(cwd, "api", "-X", "POST", f"{api}/refs",
-                                   payload={"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
-        if code == 0:
-            return commit["sha"], url
-        if not raced(err):
-            raise Fail(f"cannot move {branch}: {err.strip()[:200]}")
-    raise Fail(f"{branch} kept moving under {RETRIES} tries")
 
 
 def task_branch(args):
@@ -393,26 +334,30 @@ def render(args):
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
     if rep["result"] != "PASS":
         raise Fail(f"{report.name} is {rep['result'] or 'without a result'}; only the PASS round a push rests on is posted")
-    if args.branch.startswith("tempo/"):
-        raise Fail("the evidence branch cannot be under tempo/: those are local work branches")
+    qa_dir = os.path.normpath(str((Path(args.task) / "qa").absolute()))
+    if os.path.normpath(str(Path(args.out).absolute().parent)) != qa_dir and \
+            not os.path.normpath(str(Path(args.out).absolute())).startswith(qa_dir + os.sep):
+        raise Fail(f"--out must be in {qa_dir}: the body references its files from there")
     pushed = ""
     if args.head and not rep["head"]:
         raise Fail(f"{report.name} names no `Branch: <branch> at <commit>` in §1, so the pushed head cannot be checked")
-    if args.head and rep["head"] and not args.head.startswith(rep["head"]) and not rep["head"].startswith(args.head):
+    if args.head and not args.head.startswith(rep["head"]) and not rep["head"].startswith(args.head):
         qa_tree, head_tree = git_tree(args.repo, rep["head"]), git_tree(args.repo, args.head)
         if not qa_tree or qa_tree != head_tree:
             raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")
         pushed = args.head
     crit = criteria_text(args.criteria or [])
     joint = report.name.startswith("qa-joint")
+
     def spellings(path, name):   # as given and resolved: macOS logs /var/... and /private/var/...
         return [(x, name) for x in dict.fromkeys([path.absolute(), path.resolve()])]
     paths = spellings(Path(args.repo), "<repo>")
     if args.worktree_root:
         root = Path(args.worktree_root)
         paths = spellings(root if root.is_absolute() else Path(args.repo) / root, "<worktree>") + paths
+    out_dir = Path(args.out).absolute().parent
     evid = collect(args.task, rep["results"])
-    msgs, file_leaks, files, prepared = [], [], [], {}
+    msgs, prepared, attached = [], {}, 0
     for i, rel, p in evid:
         if p is None:
             msgs.append(f"MISSING: qa/{rel}")
@@ -420,49 +365,36 @@ def render(args):
         if rel in prepared:
             continue
         ext = p.suffix.lower()
-        data = p.read_bytes()
-        text = None if ext in IMAGE else decode(data)
-        if ext in IMAGE:
-            prepared[rel] = {"kind": "image"}
-        elif text is not None:
-            text = redact(text, paths)
-            file_leaks += leaks(text, f"qa/{rel}")
-            prepared[rel] = {"kind": "text", "excerpt": excerpt(text)}
-            data = text.encode("utf-8")
+        if ext in IMAGE or ext in VIDEO:
+            size = p.stat().st_size
+            if size > MAX_ATTACH:
+                why = f"{size // (1024 * 1024)} MB, over GitHub's {MAX_ATTACH // (1024 * 1024)} MB"
+            elif attached >= MAX_FILES:
+                why = f"past the {MAX_FILES} files gh attaches to one comment"
+            else:
+                attached += 1
+                ref = Path(os.path.relpath(p.absolute(), out_dir)).as_posix()
+                prepared[rel] = {"kind": "video" if ext in VIDEO else "image", "ref": ref}
+                continue
+            msgs.append(f"SKIPPED: qa/{rel} ({why})")
+            prepared[rel] = {"kind": "local", "note": why}
+            continue
+        text = decode(p.read_bytes())
+        if text is None:
+            msgs.append(f"SKIPPED: qa/{rel} (not text, and GitHub takes no attachment of this type)")
+            prepared[rel] = {"kind": "local", "note": "not attached"}
         else:
-            msgs.append(f"SKIPPED: qa/{rel} (binary: it cannot be redacted, so it is not uploaded)")
-            prepared[rel] = {"kind": "skipped", "note": "binary, cannot be redacted"}
-            continue
-        if len(data) > MAX_UPLOAD:
-            msgs.append(f"SKIPPED: qa/{rel} ({len(data) // (1024 * 1024)} MB, over {MAX_UPLOAD // (1024 * 1024)} MB)")
-            if prepared[rel]["kind"] == "image":   # a text file keeps its excerpt, without a link
-                prepared[rel] = {"kind": "skipped", "note": f"over {MAX_UPLOAD // (1024 * 1024)} MB"}
-            continue
-        files.append((rel, data))
-    if file_leaks:
-        print(f"BODY: NIL  UPLOADED: 0  LEAKS: {len(file_leaks)}")
-        for m in msgs:
-            print(m)
-        for line in file_leaks:
-            print(f"LEAK: {line}")
-        return 3
-    base = f"{tbranch or 'task'}{'-joint' if joint else ''}/r{rep['round']}"
-    links = {}
-    if args.branch and not args.dry_run and files:
-        sha, url = upload(args.repo, args.branch, tbranch, [(f"{base}/{rel}", data) for rel, data in files],
-                          f"{COMMIT_PREFIX}{tbranch or 'task'} round {rep['round']}")
-        for rel, _ in files:
-            links[rel] = f"{url}/blob/{sha}/{quote(f'{base}/{rel}')}"
-    ctx = (rep, crit, evid, prepared, links, tbranch, joint, paths, pushed)
+            prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
+    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed)
     body = compose(*ctx)
     if len(body) > BODY_LIMIT:
         body = compose(*ctx, excerpts=False)
     if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + "\n\n… (cut at GitHub's comment size; every file is on the evidence branch)\n"
+        body = body[:BODY_LIMIT] + "\n\n… (cut at GitHub's comment size)\n"
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(body, encoding="utf-8")
-    found = leaks(body)
-    print(f"BODY: {args.out}  UPLOADED: {len(links)}  LEAKS: {len(found)}")
+    found = leaks(body, base=out_dir)
+    print(f"BODY: {args.out}  ATTACH: {len(set(LOCAL_MEDIA.findall(body)))}  LEAKS: {len(found)}")
     for m in msgs:
         print(m)
     for line in found:
@@ -475,7 +407,7 @@ def marker(rep, tbranch, joint):
     return f"<!-- qa-evidence {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
 
 
-def compose(rep, crit, evid, prepared, links, tbranch, joint, paths, pushed, excerpts=True):
+def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=True):
     def prose(t):
         return quiet(redact(t, paths))
     total = len([r for r in rep["results"] if r["tag"].startswith("AC-")])
@@ -512,19 +444,20 @@ def compose(rep, crit, evid, prepared, links, tbranch, joint, paths, pushed, exc
             out += [f"**Evidence:** {prose(ev_text)}", ""]
         for rel, p in by_result.get(i, []):
             info = prepared.get(rel, {})
-            link = links.get(rel)
             if p is None:
                 out.append(f"- `{rel}` (missing)")
             elif info.get("kind") == "image":
-                out.append(f"![{r['tag']} {rel}]({link}?raw=true)" if link else f"- Screenshot `{rel}` (not uploaded)")
+                out.append(f"![{r['tag']} {rel}]({info['ref']})")
+            elif info.get("kind") == "video":
+                out.append(f"![]({info['ref']})")   # alone in its paragraph: GitHub shows a player
             elif info.get("kind") == "text":
                 if excerpts:
-                    label = f'<a href="{link}">{rel}</a>' if link else f"<code>{rel}</code>"
-                    out += [f"<details><summary>{label}</summary>", "", "```", info["excerpt"], "```", "", "</details>"]
+                    out += [f"<details><summary><code>{rel}</code></summary>", "", "```", info["excerpt"], "```", "",
+                            "</details>"]
                 else:
-                    out.append(f"- [{rel}]({link})" if link else f"- `{rel}`")
+                    out.append(f"- `{rel}` (excerpt left out: the comment would pass GitHub's size)")
             else:
-                out.append(f"- `{rel}` (kept local: {info.get('note', 'not uploaded')})")
+                out.append(f"- `{rel}` (kept local: {info.get('note', 'not attached')})")
             out.append("")
         if r.get("Supporting") and r["Supporting"].upper() != "NIL":
             out += [f"Supporting test: {prose(r['Supporting'])}", ""]
@@ -535,9 +468,30 @@ def compose(rep, crit, evid, prepared, links, tbranch, joint, paths, pushed, exc
 
 # ---------- post ----------
 
+def media(body_file, body):
+    """(attach paths, missing refs): the local images and videos the body references, spelled the way gh resolves
+    the reference (so it rewrites it), in order and once each."""
+    base, out, missing = Path(body_file).absolute().parent, [], []
+    for ref in LOCAL_MEDIA.findall(body):
+        p = attach_path(base, ref)
+        if p is None:
+            missing.append(ref)
+        elif p not in out:
+            out.append(p)
+    return out, missing
+
+
+def unattached(body):
+    """A body for a gh without --attach: each local image or video named instead of shown."""
+    def name(m):
+        return f"- `{Path(m.group(1)).name}` (not attached: this gh cannot attach files)"
+    return LOCAL_MEDIA.sub(name, body)
+
+
 def post(args):
+    args.body = str(Path(args.body).absolute())   # gh runs in --repo, so a relative path would point elsewhere
     body = Path(args.body).read_text(encoding="utf-8")
-    found = leaks(body)
+    found = leaks(body, base=Path(args.body).parent)
     if found:
         for line in found:
             print(f"LEAK: {line}")
@@ -551,10 +505,24 @@ def post(args):
         if out.strip():
             print(f"POSTED: already {out.strip().splitlines()[0]}")
             return 0
-    code, out, err = gh(args.repo, "pr", "comment", str(args.pr), "--body-file", args.body)
+    files, missing = media(args.body, body)
+    if missing:
+        raise Fail(f"the body references {', '.join(missing)}, which is not there (QA moved its round?): render again")
+    body_file = args.body
+    if files:
+        code, helptext, err = gh(args.repo, "pr", "comment", "--help")
+        if code != 0:
+            raise Fail(f"gh pr comment --help failed: {err.strip()[:200]}")
+        if "--attach" not in helptext:
+            body_file = str(Path(args.body).with_suffix(".named.md"))
+            Path(body_file).write_text(unattached(body), encoding="utf-8")
+            files = []
+    attach = [x for f in files for x in ("--attach", f)]
+    code, out, err = gh(args.repo, "pr", "comment", str(args.pr), "--body-file", body_file, *attach)
     if code != 0:
         raise Fail(f"gh pr comment failed: {err.strip()[:200]}")
-    print(f"POSTED: {out.strip().splitlines()[-1] if out.strip() else ''}")
+    url = out.strip().splitlines()[-1] if out.strip() else ""
+    print(f"POSTED: {url}  ATTACHED: {len(files)}")
     return 0
 
 
@@ -567,11 +535,9 @@ def main(argv=None):
     r.add_argument("--report", required=True)
     r.add_argument("--criteria", action="append")
     r.add_argument("--out", required=True)
-    r.add_argument("--branch", default="qa-evidence")
     r.add_argument("--task-branch", default="")
     r.add_argument("--head", default="")
     r.add_argument("--worktree-root", default="")
-    r.add_argument("--dry-run", action="store_true")
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")
     o.add_argument("--pr", required=True)
