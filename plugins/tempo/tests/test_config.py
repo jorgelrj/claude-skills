@@ -438,6 +438,30 @@ class Config(unittest.TestCase):
         self.write("language: fr\n" + OLD)
         self.assertEqual(langs(), ("fr", "fr", "fr"))
 
+    def test_language_keys_follow_without_turning_changed_and_bad_values_fail_cleanly(self):
+        rows = lambda: {r["key"]: r for r in json.loads(self.cfg("keys", "git.commit.language", "pr.language",
+                                                                  "language", "--format", "json"))}
+        self.write("language: pt-BR\n" + OLD)
+        self.cfg("record", "--source", "detected", "language", "git.commit.language", "pr.language")
+        self.assertEqual(rows()["pr.language"]["value"], None)  # follows language: not pinned in the record
+        self.write("language: es\n" + OLD)
+        r = rows()
+        self.assertEqual((r["language"]["flag"], r["pr.language"]["flag"], r["git.commit.language"]["flag"]),
+                         ("CHANGED", "", ""))
+        # a record from before 0.41.0 holds the old default "en" for a key no file sets: not CHANGED either
+        (self.repo / ".tempo" / "init-answers.yaml").write_text(
+            "keys:\n  pr.language: {source: default, value: en, at: '2026-11-01'}\n")
+        self.assertEqual(rows()["pr.language"]["flag"], "")
+        self.write(OLD.replace("  draft: false\n", "  draft: false\n  language: Portuguese\n"))
+        self.assertIn("pr.language: 'Portuguese' does not match", self.cfg("check", code=1))
+        self.write("language: null\n" + OLD)  # null is the default, en
+        self.assertEqual(json.loads(self.cfg("names", "--ticket", "X-2"))["language"], "en")
+        for empty in ("git:\n  commit:\n", "pr:\n"):  # every child line commented out: a clean FAIL, no traceback
+            self.write("version: 1\n" + empty)
+            out = self.cfg("check", code=1)
+            self.assertIn("None is not of type 'object'", out)
+            self.assertNotIn("Traceback", out)
+
     def test_a_hand_set_default_branch_pattern_beats_the_remote_words(self):
         g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run([*g, "commit", "-qm", "x"], check=True)

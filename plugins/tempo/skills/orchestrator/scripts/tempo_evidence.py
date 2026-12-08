@@ -57,6 +57,7 @@ import hashlib
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -100,7 +101,18 @@ LABELS_EN = {
     "regression": "Regression",
     "cut": "cut at GitHub's comment size",
 }
-PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+def placeholders(text):
+    """The {placeholders} format() fills in text, as written ({{ escapes are not fields). ValueError on a stray brace."""
+    out = []
+    for _, name, spec, conv in string.Formatter().parse(text):
+        if name is None:
+            continue
+        if spec or conv or not re.fullmatch(r"\w+", name):
+            raise ValueError(f"{{{name}...}} is not a plain placeholder")
+        out.append(name)
+    return sorted(out)
 ZW = "\u200b"
 LABELS = ("Method", "By", "Steps", "Observed", "Evidence", "Supporting")
 RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE)\b\.?\s*(.*)$", re.S)
@@ -453,13 +465,15 @@ def load_labels(path):
             raise Fail(f"{path}: unknown label '{key}' (`labels` prints the known ones)")
         if not isinstance(value, str) or not value.strip():
             raise Fail(f"{path}: label '{key}' must be a non-empty string")
-        want, got = sorted(PLACEHOLDER.findall(LABELS_EN[key])), sorted(PLACEHOLDER.findall(value))
-        if want != got:
-            raise Fail(f"{path}: label '{key}' must keep the placeholders {want or 'none'}, it has {got or 'none'}")
+        want = placeholders(LABELS_EN[key])
         try:
-            value.format(**{w: "" for w in want})
-        except (ValueError, IndexError, KeyError):
-            raise Fail(f"{path}: label '{key}' holds a brace that is not a placeholder; write it as {{{{ or }}}}")
+            got = placeholders(value)
+        except ValueError:
+            raise Fail(f"{path}: label '{key}' holds a brace that is not a plain {{placeholder}}; "
+                       "write a literal brace as {{ or }}")
+        if want != got:
+            raise Fail(f"{path}: label '{key}' must keep the placeholders {want or 'none'}, each once and plain, "
+                       f"it has {got or 'none'}")
         labels[key] = value
     return labels
 
@@ -597,7 +611,7 @@ def main(argv=None):
     r.add_argument("--head", default="")
     r.add_argument("--worktree-root", default="")
     r.add_argument("--labels", default="")
-    sp.add_parser("labels")
+    sp.add_parser("labels").add_argument("--repo", default=".")   # taken like the others; the words are the same
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")
     o.add_argument("--pr", required=True)

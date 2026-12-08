@@ -355,7 +355,11 @@ class Labels(Base):
         cases = [({"title": "x"}, "unknown label 'title'"),
                  ({"heading": "{title}: PASS (rodada {round})"}, "must keep the placeholders"),
                  ({"steps": "Passos {x}"}, "must keep the placeholders"),
-                 ({"checked": "Em {head}{of_branch} }"}, "brace that is not a placeholder"),
+                 ({"checked": "Em {head}{of_branch} }"}, "brace that is not a plain"),
+                 ({"heading": "{title.foo} {passed} {total} {round}"}, "brace that is not a plain"),
+                 ({"by": "por {who!r}"}, "brace that is not a plain"),
+                 ({"heading": "{{title}}: PASS {passed} {total} {round}"}, "must keep the placeholders"),
+                 ({"heading": "{title} {passed} {total} {round} {round}"}, "must keep the placeholders"),
                  ({"steps": ""}, "non-empty string"),
                  (["Passos"], "one JSON object")]
         for data, want in cases:

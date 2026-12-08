@@ -10,10 +10,17 @@ Handoff documents are plain markdown with a fixed shape. The shape is what lets 
 ## 1 Shape
 
 1. Line 1 is `# <Type>: <task-id>[ / <doc id>]`, copied from the template. Line 2 is the short metadata line from the template.
-2. Every `## <n> <Title>` heading of the template is present, in template order, with the template's number. Do not add other `##` sections, except `## Changes` (rule 5).
+2. Every `## <n> <Title>` heading of the template is present, in template order, with the template's number. Do not add other `##` sections, except `## Changes` (§5).
 3. A section with nothing to say contains `NIL`. Do not delete it.
 4. Inside a section, use bullets, numbered steps or `###` items as the template shows. Do not number paragraphs.
-5. Language. Write the prose in the language the prompt names: the project's `language` from its TEMPO config, `en` by default. The fixed parts stay exactly as the template gives them, in English, whatever that language is, because the checker and the orchestrator read them: the title line, the `##` headings, tags (`AC-n`, `F-n`, `D-n`, `Q-n` ...), result words (PASS, FAIL, BLOCKED, NIL, NEEDS-JORGE), the template's labels (`Live:`, `Expect:`, `Method:`, `Steps:`, `Observed:`, `Evidence:`, `RULES:` ...) and the question line's `Options:` and `Recommended:`. Quotes keep their own language.
+5. Language. Write the prose in the language the prompt names: the project's `language` from its TEMPO config, `en` by default. The fixed parts stay exactly as the template and the agent files give them, in English, whatever that language is, because the checker and the orchestrator read them. When unsure, a word in CAPITALS, a `Label:`, or a word offered as a choice is fixed.
+   - The title line and the `##` headings.
+   - Tags: `AC-n`, `F-n`, `D-n`, `Q-n`, `DW-n`, `TASK-n` ...
+   - Result and status words: PASS, FAIL, BLOCKED, STAGE, NIL, NEEDS-JORGE, and every `ESCALATE:` or `SPLIT` reply.
+   - Every word offered as a choice: severities (HIGH, MEDIUM, LOW), `Blocking: yes|no`, `Kind: FULL|NARROW`, `Fix kind: LOCAL|STATE`, lane sizes (S, M, L), the `Method:` values (`LIVE-API`, `LIVE-WEB`, `LIVE-MOBILE`, `LIVE-CLI`, `TEST (<class>)`, `DESIGN`, `DESIGN-FLOW`), and the `Live: NONE (<class>)` classes (`cosmetic`, `additive`, `refactor`, `config`, `guard`, `docs`, `bar`, `race`, `external`, `fault`).
+   - Labels: `Live:`, `Expect:`, `Method:`, `By:`, `Steps:`, `Observed:`, `Evidence:`, `Supporting:`, `Failure scenario:`, `RULES:` ..., and the question line's `Options:` and `Recommended:`.
+   - The whole `- DW-n:` line of a QA report, prose included: the checker reads it for a step left to someone else.
+   - Quotes keep their own language.
 
 ## 2 Tags and citations
 

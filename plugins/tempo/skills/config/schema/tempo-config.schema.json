@@ -13,9 +13,9 @@
   ],
   "$defs": {
     "language": {
-      "type": "string",
-      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
-      "description": "BCP 47 tag (en, pt-BR, es) for everything TEMPO writes for the project: the prose of the handoff documents in .tempo/ (their title lines, headings, tags and result words stay as the templates give them), PR titles, bodies and comments, the QA comment, review replies, issues and tracker comments, and commits, unless git.commit.language or pr.language says otherwise. Talk with Jorge stays in the language he writes in. Default en."
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+      "description": "null means en. BCP 47 tag (en, pt-BR, es) for everything TEMPO writes for the project: the prose of the handoff documents in .tempo/ (their title lines, headings, tags and result words stay as the templates give them), PR titles, bodies and comments, the QA comment, review replies, issues and tracker comments, and commits, unless git.commit.language or pr.language says otherwise. Talk with Jorge stays in the language he writes in. Default en."
     },
     "template": {
       "type": "string",
@@ -123,7 +123,7 @@
               "description": "Example: {type}({ticket}): {summary}."
             },
             "language": {
-              "type": ["string", "null"],
+              "$ref": "#/$defs/language",
               "description": "BCP 47 tag for commit messages, for example en or pt-BR. null (the default): the top-level language."
             },
             "extra_args": {
@@ -164,8 +164,8 @@
           "description": "Example: feat({ticket}): {summary}."
         },
         "language": {
-          "type": ["string", "null"],
-          "description": "BCP 47 tag for the PR title and body. null (the default): the top-level language."
+          "$ref": "#/$defs/language",
+          "description": "BCP 47 tag for the PR title, body, QA comment and review replies. null (the default): the top-level language."
         },
         "body_template": {
           "type": "string",

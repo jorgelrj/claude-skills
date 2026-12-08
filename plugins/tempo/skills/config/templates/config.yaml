@@ -3,7 +3,7 @@
 # Values here override the workspace file and the built-in defaults.
 version: 1
 
-language: en                    # BCP 47 (en, pt-BR, es): handoffs, PR text, comments, issues and commits
+# language: pt-BR               # BCP 47, default en: handoffs, PR text, comments, issues and commits
                                 # are written in it; talk with you stays in your language
 
 # toolchain: maven21            # a toolchain from the workspace file
