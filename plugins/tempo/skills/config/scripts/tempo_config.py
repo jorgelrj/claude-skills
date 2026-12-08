@@ -21,7 +21,8 @@ Commands:
   check   [FILE ...]                     validate files (default: the ones that apply to --repo)
   resolve [--format json|yaml]           print the merged config for --repo (or the workspace)
   names   [--type T] [--ticket KEY] [--slug S] [--suffix X] [--branch B] [--wo N ...]
-                                         print branch names, commit and PR title templates. Names carry the
+                                         print branch names, commit and PR title templates, and the languages
+                                         (language; commit_language and pr_language fall back to it). Names carry the
                                          ticket key, else the slug; a local T-NNN id never leaves .tempo/.
                                          The task branch follows the repo's convention (config, else the
                                          prefixes of its remote branches, else {type}/{ticket}); tempo/ names
@@ -566,7 +567,17 @@ def resolve(repo_arg):
                 info["toolchain"] = tc_name
             except ConfigError as e:
                 errors.append(str(e))
-    merged.setdefault("pr", {}).setdefault("base", merged.get("git", {}).get("base_branch"))
+    if isinstance(merged.setdefault("pr", {}), dict) and isinstance(merged.get("git", {}), dict):  # else: the check names it
+        merged["pr"].setdefault("base", merged.get("git", {}).get("base_branch"))
+    # one language for what TEMPO writes for the project; commits and PRs follow it unless they set their own.
+    # An empty mapping (`commit:` with every line commented out) is a schema error; leave it to the check.
+    merged["language"] = merged.get("language") or "en"
+    info["_followed"] = set()
+    commit = (merged.get("git") or {}).get("commit") if isinstance(merged.get("git"), dict) else None
+    for key, block in (("git.commit.language", commit), ("pr.language", merged.get("pr"))):
+        if isinstance(block, dict) and not block.get("language"):
+            block["language"] = merged["language"]
+            info["_followed"].add(key)
     br = (merged.get("git") or {}).get("branch")
     if isinstance(br, str) and "{type}" not in br and br.split("/", 1)[0] in TYPE_OF_PREFIX and "/" in br:
         info["warnings"].append(f"git.branch '{br}' fixes the prefix: bug fixes and chores get '{br.split('/', 1)[0]}/' too. "
@@ -1115,8 +1126,11 @@ def get_path(data, key):
     return cur
 
 
-def key_value(cfg, key):
-    """The resolved value of a dotted key. docs.paths and docs.exclude add up over every docs block."""
+def key_value(cfg, key, info=None):
+    """The resolved value of a dotted key. docs.paths and docs.exclude add up over every docs block. A language
+    key no file sets is null: it follows the top-level language, so changing that never makes it CHANGED."""
+    if info and key in info.get("_followed", ()):
+        return None
     if key in ("docs.paths", "docs.exclude"):
         field = key.split(".")[1]
         return [p for src in (cfg.get("docs") or {}).get("sources", []) for p in src[field]]
@@ -1156,16 +1170,22 @@ def key_rows(cfg, info, prefixes=()):
     for key in schema_keys():
         if prefixes and not any(key == p or key.startswith(p.rstrip(".") + ".") for p in prefixes):
             continue
-        value = key_value(cfg, key)
+        value = key_value(cfg, key, info)
         file = "default" if key.startswith("docs.") else "unset"  # docs: built in; else derived (pr.base) or absent
         for kind, layer in info.get("_layers", []):
             if get_path(layer, key) is not _UNSET:
                 file = kind
         rec = answers.get(key) or {}
         source = rec.get("source", "")
+        # before 0.41.0 a language key no file set was recorded as "en": kept at its old default, it now follows
+        # language. A detected or answered "en" was a choice of the team's, so it shows CHANGED and init asks again.
+        # A followed key whose old record names the language it resolves to now has not changed either.
+        old = rec.get("value")
+        same = old == value or (key in info.get("_followed", ()) and
+                                (old == get_path(cfg, key) or (old == "en" and rec.get("source") == "default")))
         if not rec:
             flag = "UNRECORDED"
-        elif rec.get("value") != value:
+        elif not same:
             flag = "CHANGED"
         elif source == "guess":
             flag = "GUESS"
@@ -1190,7 +1210,7 @@ def record_keys(cfg, info, keys, source, note=None, today=None):
     today = today or __import__("datetime").date.today().isoformat()
     out, changed = [], False
     for key in keys:
-        value = key_value(cfg, key)
+        value = key_value(cfg, key, info)
         old = answers.get(key) or {}
         new = {"source": source, "value": value}
         if note:
@@ -1443,7 +1463,8 @@ def main(argv=None):
                    "commit_language": git["commit"].get("language"),
                    "commit_extra_args": git["commit"].get("extra_args", []),
                    "pr_title": tidy(fill(pr["title"], text)), "pr_language": pr.get("language"),
-                   "pr_base": pr.get("base"), "pr_draft": pr.get("draft"), "pr_tool": pr.get("tool")}
+                   "pr_base": pr.get("base"), "pr_draft": pr.get("draft"), "pr_tool": pr.get("tool"),
+                   "language": cfg.get("language")}
             print(json.dumps(out, indent=2, ensure_ascii=False)); return 0
 
         if a.cmd == "cmd":

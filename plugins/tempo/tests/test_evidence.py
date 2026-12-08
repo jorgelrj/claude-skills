@@ -315,6 +315,60 @@ class Render(Base):
         self.assertIn("the pushed head cannot be checked", out)
 
 
+class Labels(Base):
+    PT = {"heading": "{title}: PASS, {passed} de {total} critérios (rodada {round})",
+          "checked": "Verificado em {head}{of_branch}, no produto em execução.",
+          "of_branch": " de {branch}", "steps": "Passos", "observed": "Observado", "evidence": "Evidência",
+          "supporting": "Teste de apoio", "regression": "Regressão"}
+
+    def labels(self, data):
+        path = self.task / "qa" / "labels-pt-BR.json"
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return str(path)
+
+    def test_labels_prints_the_english_words_render_uses(self):
+        code, out = self.run_script("labels")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), tempo_evidence.LABELS_EN)
+
+    def test_translated_labels_replace_the_fixed_words(self):
+        code, out = self.render("--labels", self.labels(self.PT))
+        self.assertEqual(code, 0, out)
+        body = self.out.read_text(encoding="utf-8")
+        self.assertIn("## QA: PASS, 3 de 3 critérios (rodada 2)", body)
+        self.assertIn("Verificado em `0123456789` de `feat/PD-9-login`, no produto em execução.", body)
+        for word in ("**Passos:**", "**Observado:**", "Teste de apoio: login.test.ts", "### Regressão"):
+            self.assertIn(word, body)
+        for word in ("**Steps:**", "**Observed:**", "Supporting test:", "### Regression", "criteria (round"):
+            self.assertNotIn(word, body)
+        self.assertIn("<summary>Environment</summary>", body)   # a key the file leaves out stays English
+        self.assertIn("PASS", body)
+        self.assertIn("AC-1", body)
+
+    def test_no_labels_is_the_english_body(self):
+        self.render()
+        english = self.out.read_text()
+        self.render("--labels", self.labels({}))
+        self.assertEqual(self.out.read_text(), english)
+
+    def test_bad_labels_write_nothing(self):
+        cases = [({"title": "x"}, "unknown label 'title'"),
+                 ({"heading": "{title}: PASS (rodada {round})"}, "must keep the placeholders"),
+                 ({"steps": "Passos {x}"}, "must keep the placeholders"),
+                 ({"checked": "Em {head}{of_branch} }"}, "brace that is not a plain"),
+                 ({"heading": "{title.foo} {passed} {total} {round}"}, "brace that is not a plain"),
+                 ({"by": "por {who!r}"}, "brace that is not a plain"),
+                 ({"heading": "{{title}}: PASS {passed} {total} {round}"}, "must keep the placeholders"),
+                 ({"heading": "{title} {passed} {total} {round} {round}"}, "must keep the placeholders"),
+                 ({"steps": ""}, "non-empty string"),
+                 (["Passos"], "one JSON object")]
+        for data, want in cases:
+            code, out = self.render("--labels", self.labels(data))
+            self.assertEqual(code, 2, out)
+            self.assertIn(want, out)
+            self.assertFalse(self.out.exists())
+
+
 class Post(Base):
     def post(self, body=None):
         return self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(body or self.out))

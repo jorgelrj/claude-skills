@@ -1,6 +1,8 @@
 # TEMPO built-in defaults. Do not edit per project: override in
 # <workspace>/.tempo/workspace.yaml or <repo>/.tempo/config.yaml.
 version: 1
+language: en        # BCP 47 tag (en, pt-BR, es): the language of what TEMPO writes for the project, handoffs in .tempo/,
+                    # PR text, PR and tracker comments, issues and commits. Talk with Jorge stays in his own language
 commands:
   test: null        # detected from the repo when null
   test_one: null
@@ -45,13 +47,13 @@ git:
   fold_fixes: true        # fixes before the PR become fixup! commits, squashed into their owner commit at SHIP
   commit:
     message: "{type}({ticket}): {summary}"   # no ticket: "{type}: {summary}"
-    language: en
+    language: null    # null: the top-level language
     extra_args: []
 pr:
   draft: true
   tool: gh
   title: "{type}({ticket}): {summary}"
-  language: en
+  language: null      # null: the top-level language
   qa_comment: true        # post the QA report the push rests on as a PR comment, screenshots attached (orchestrator 3.12.2)
 worktree:
   copy: []

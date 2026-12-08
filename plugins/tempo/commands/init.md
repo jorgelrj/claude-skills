@@ -22,6 +22,7 @@ Set up TEMPO config here: $ARGUMENTS
    - 3.1 Ask again only about a key that §11 marks `ask` and whose flag is `UNRECORDED` or `GUESS`, or whose detected value from §5 now differs from its recorded one (the code changed). Show the recorded value next to the new one.
    - 3.2 Keep every `answered` value unless I change it. A `CHANGED` key whose file is `config` or `local` was edited by hand: keep the file's value and record it as `answered`, without asking.
    - 3.3 A `detected` key whose detection now gives another value: update it and list the change. One whose detection gives the same value: leave it.
+   - 3.3.1 Language from before 0.41.0. (a) A config.yaml that holds `git.commit.language: en` (the old template kept the `git` block whole): it now overrides `language`. IF 5.5.1 finds the commits in the project language, THEN propose deleting it, and delete it only with my yes. (b) `keys` shows `pr.language` or `git.commit.language` CHANGED with value `null` and file `default`: the record holds the language detected or answered before 0.41.0, which no file kept, and the key now follows `language`. Ask whether to pin the recorded value in config.yaml or let it follow `language`; record the answer.
    - 3.4 List each change before writing. IF nothing changed, THEN write nothing, record nothing new, and say `No change`.
 4. IF a legacy `.tempo/config.md` exists, THEN start from `<cfg> migrate .tempo/config.md` and carry over its UNMAPPED lines where a key fits.
 5. Detect, for each repo in scope:
@@ -30,6 +31,7 @@ Set up TEMPO config here: $ARGUMENTS
    - 5.3 Base branch: the remote default branch, or `develop` if the team branches from it (`git branch -r`).
    - 5.4 Branch pattern: the 30 most recent remote branches (`git for-each-ref --sort=-committerdate refs/remotes`) and any branch rule in CONTRIBUTING or the docs. Turn the common shape into a template with `{type}` for the type word, e.g. `feat/AV-1234` and `fix/AV-99` → `{type}/{ticket}`. IF the words differ from the Conventional Commits types (`feature/`, `bugfix/`, `story/`), THEN map them in `git.branch_types`. Ignore `tempo/` branches: they are leftovers from older TEMPO runs, never a convention. Never write a fixed `feat/` when other types appear.
    - 5.5 Commit and PR conventions: the last 30 commit subjects, `.github/pull_request_template.md`, and title rules in `.github/workflows/*`, commitlint or danger config. Record the language they are written in.
+   - 5.5.1 Project language → `language`: the language the team writes its tickets, PR bodies and review comments in (the 5.11 tracker's last 10 tickets and their comments, the 5.12 PR bodies, the docs of 5.7.1). Commits or PR titles in another language than that → `git.commit.language` or `pr.language`; otherwise leave both unset, so they follow `language`. The language Jorge writes to you in decides nothing here.
    - 5.6 Hooks that block commits on this machine (a pre-commit hook that fails) → `git.commit.extra_args: [--no-verify]` only with my yes.
    - 5.7 Worktree needs: gitignored files the build or tests read (`.env*`, local config, keys) → `worktree.copy`; large dependency folders → `worktree.link` or a `worktree.setup` install step.
    - 5.7.0 Symlink-safe ignores. A linked folder is a symlink in each worktree, and a `.gitignore` line with a trailing slash (`node_modules/`) matches only a folder, so `git add -A` there would stage the link. For each `worktree.link` entry, make sure `.gitignore` ignores it without the slash (`node_modules`, `.fvm`); IF the line has the slash, THEN propose the change to me with the reason (it is a tracked file). `<cfg> check` warns about any link that is still not ignored as a symlink.
@@ -50,12 +52,12 @@ Set up TEMPO config here: $ARGUMENTS
      - the required checks of the base branch (`gh api repos/{owner}/{repo}/branches/<base>/protection/required_status_checks`, when gh can read it) and checks posted as commit statuses at the end of a run → `pr.required_checks`;
      - CI that runs the whole suite on a PR → recommend `limits.ci_rounds: 2` and `pr.draft: false`; none → `ci_rounds: 0`.
    - 5.11 Tracker. Ticket keys in the branch names, commit subjects and PR titles of 5.4 and 5.5 (`AV-123`, `#45`, `ENG-12`), links in the docs and the PR template (`atlassian.net/browse/`, `linear.app/`, `/issues/`), and whether `gh issue list --limit 1` answers → `task.tracker` (or `task.trackers` when two appear), `task.ticket_pattern` and `task.id` (`ticket` when a tracker appears, else `sequence`). Jira tickets are read through atlassian-multi's `atl.py`, GitHub issues through `gh`; say which one this machine has.
-   - 5.12 PRs. `gh pr list --state merged --limit 20 --json title,isDraft,body` (when `pr.tool` can be `gh`): the title shape → `pr.title`, its language → `pr.language`, the draft habit → `pr.draft`. `pr.body_template` only when the template sits somewhere other than `.github/pull_request_template.md`. `pr.tool: gh` when the remote is GitHub and `gh auth status` passes, else `none`. `pr.base` only when PRs target another branch than `git.base_branch`.
+   - 5.12 PRs. `gh pr list --state merged --limit 20 --json title,isDraft,body` (when `pr.tool` can be `gh`): the title shape → `pr.title`, its language (→ `pr.language` only when it differs from `language`, 5.5.1), the draft habit → `pr.draft`. `pr.body_template` only when the template sits somewhere other than `.github/pull_request_template.md`. `pr.tool: gh` when the remote is GitHub and `gh auth status` passes, else `none`. `pr.base` only when PRs target another branch than `git.base_branch`.
    - 5.13 This machine. Run `<cfg> machine`. It prints the CPUs, memory, free memory and load, then `SUGGEST: limits.<key>: <value>` lines and `TEST_WORKERS: N`. A machine where the user also runs emulators, a local cluster or other heavy work wants a lower load cap (`limits.heavy_max_load: 1.0`). The test runner from 5.1 tells the worker flag: `-j N` (flutter, make), `--maxWorkers=N` (jest, vitest), `-n N` (pytest-xdist), `-Dsurefire.forkCount=N` (maven), `--max-workers=N` (gradle).
 6. Ask about the keys §11 marks `ask` that §5 did not settle and §3 does not skip, in rounds by topic, in this order. Each round is one AskUserQuestion call of at most 4 questions. Skip a round with nothing to ask. Each question names its key, puts the inferred value first marked `(Recommended)`, and says in its description what the inference rests on (`3 of 3 PR workflows run melos test`, `no ticket key in 30 branches`). My notes from the arguments answer a question before it is asked.
    - 6.1 CI: does the PR's CI run the whole suite (`gates.full_bars`: `ci`, `on_demand`, `integrate`, `verify`)? Should a task wait for the PR's checks and fix them (`limits.ci_rounds`: 2, 0, 3)? Which platforms run only in CI (multiSelect, from 5.10 → `targets[].run: ci`)? Under `ci`, which command runs the local tier (`commands.test_local`)?
    - 6.2 Task management: which tracker (`task.tracker`: Jira, Linear, GitHub Issues, none; two of them → `task.trackers`)? Its ticket key format (`task.ticket_pattern`, the detected shape first)? For Jira or GitHub, should TEMPO assign the ticket and move it on start and on PR (`sync:`, config skill 2.5.3), and to which statuses? Any standing answer TEMPO should apply instead of asking (`task.standing_decisions`: none first; my free text through Other, one decision per line)?
-   - 6.3 PRs: open as draft or ready (`pr.draft`; ready when `ci_rounds` is above 0)? The title format (`pr.title`)? The language (`pr.language`, and `git.commit.language` when commits differ)? The body layout (`pr.body_template`: the detected template, none)? TEMPO has no key for reviewers or labels: IF I name some, THEN say so and leave them out.
+   - 6.3 PRs: open as draft or ready (`pr.draft`; ready when `ci_rounds` is above 0)? The title format (`pr.title`)? The project's language for handoffs, PRs, comments and tickets (`language`: the 5.5.1 language first, then `en`), and whether commits or PRs differ from it (`git.commit.language`, `pr.language`)? The body layout (`pr.body_template`: the detected template, none)? TEMPO has no key for reviewers or labels: IF I name some, THEN say so and leave them out.
    - 6.4 Working style: run on autopilot (`task.autopilot`), and stop once before each build to explain it in plain words (`task.explain`), in one question: neither, explain only, autopilot only, both? How many review and QA rounds (`limits.review_rounds` and `limits.qa_rounds` in one question: 3 and 3, 2 and 2 for speed, 5 and 5 for care)? A quick review of each Work Order before it integrates (`limits.order_check`)? When to suggest `/tempo:distill` (`distill.suggest_after`: 10, 5, 0 never)?
    - 6.5 This machine, from 5.13: how many builders, workspace children and heavy runs at once (`limits.max_parallel_builders`, `limits.max_parallel_children` and `limits.heavy_slots` in one question, the suggestion first, then one less and the defaults)? Add the worker flag with `TEST_WORKERS` to `commands.test_one` (and `commands.test_local` when set) in `config.local.yaml` (yes first when the runner takes one)? A free-memory floor for heavy runs (`limits.heavy_min_free_mb`, the suggestion first, then 0 off)? Does this machine run emulators or other heavy work beside TEMPO (`limits.heavy_max_load`: 1.5, 1.0)?
    - 6.6 An answer I give through Other is taken as written and recorded as `answered`. A question I dismiss keeps the recommended value, recorded as `guess` with the note `not answered`.
@@ -81,6 +83,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 
 | Key | Area | How | From |
 |---|---|---|---|
+| `language` | pr | ask | 5.5.1, 6.3; handoffs, PRs, comments, tickets and commits; talk with me stays in my language |
 | `toolchain` | commands | infer | workspace only: the toolchain the repo's build matches (5.8) |
 | `env` | commands | infer | toolchain paths (5.2) |
 | `commands.test` | commands | infer | 5.1 |
@@ -101,14 +104,14 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `git.worktree_root` | git | default | 5.7.0.1 names the runner exclude it needs |
 | `git.delete_merged_local_branches` | git | default | |
 | `git.commit.message` | git | infer | 5.5 |
-| `git.commit.language` | git | infer | 5.5; asked with `pr.language` when they differ (6.3) |
+| `git.commit.language` | git | infer | 5.5, 5.5.1; unset follows `language`; asked when it differs (6.3) |
 | `git.commit.extra_args` | git | ask | 5.6, only with my yes |
 | `git.fold_fixes` | git | default | |
 | `pr.draft` | pr | ask | 5.12, 6.3 |
 | `pr.tool` | pr | infer | 5.12 |
 | `pr.base` | pr | infer | 5.12; unset means `git.base_branch` |
 | `pr.title` | pr | ask | 5.5, 5.12, 6.3 |
-| `pr.language` | pr | ask | 5.5, 5.12, 6.3 |
+| `pr.language` | pr | infer | 5.5.1, 5.12; unset follows `language`; asked when it differs (6.3) |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
 | `pr.required_checks` | ci | infer | 5.10 |
 | `pr.qa_comment` | pr | default | |

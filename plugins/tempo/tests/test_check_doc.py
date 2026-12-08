@@ -263,6 +263,10 @@ class FindingsRules(unittest.TestCase):
         f = self.check(SCENARIO)
         self.assertTrue(any("Blocking: yes|no" in x for x in f), f)
 
+    def test_a_translated_severity_fails(self):
+        f = self.check(f"- Failure scenario: NIL\n{NO}", severity="MÉDIA")
+        self.assertTrue(any("SEVERITY" in x and "HIGH, MEDIUM or LOW" in x for x in f), f)
+
     def test_medium_with_nil_scenario_fails(self):
         f = self.check(f"- Failure scenario: NIL\n{NO}")
         self.assertTrue(any("Failure scenario" in x for x in f), f)

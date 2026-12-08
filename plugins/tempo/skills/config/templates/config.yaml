@@ -3,6 +3,9 @@
 # Values here override the workspace file and the built-in defaults.
 version: 1
 
+# language: pt-BR               # BCP 47, default en: handoffs, PR text, comments, issues and commits
+                                # are written in it; talk with you stays in your language
+
 # toolchain: maven21            # a toolchain from the workspace file
 
 env: {}                         # exported for every command, e.g. JAVA_HOME
@@ -46,14 +49,14 @@ git:
   worktree_root: .tempo/worktrees
   commit:
     message: "{type}({ticket}): {summary}"
-    language: en
+    # language: en              # only when commits differ from the top-level language
     extra_args: []              # e.g. [--no-verify]
 
 pr:
   draft: true
   tool: gh                      # gh | none
   title: "{type}({ticket}): {summary}"
-  language: en
+  # language: en                # only when the PR differs from the top-level language
   # required_checks: [ci-gate, ai-review]   # CI-WAIT waits until these report (a late commit status is not yet pending)
   # qa_comment: true            # the QA report, screenshots and responses go to the PR as one comment
 

@@ -12,13 +12,15 @@ redacted excerpts; the whole file stays local.
 
 Usage: tempo_evidence.py <command> --repo DIR ...
   render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--task-branch B] [--head SHA]
-          [--worktree-root DIR]
+          [--worktree-root DIR] [--labels FILE]
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
                     branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
-                    head, the two must have the same tree (FOLD), else ERROR.
+                    head, the two must have the same tree (FOLD), else ERROR. --labels is a JSON object that
+                    translates the comment's fixed words (the keys `labels` prints) into the project's `language`;
+                    a key it leaves out stays English, and each value keeps the English one's {placeholders}.
                     Images (png, gif, jpg, svg) and videos (mp4, mov, webm) up to 10 MB, at most 50, are
                     referenced in the body by their path relative to FILE (`![AC-2 AC-2.png](AC-2.png)`): `post`
                     attaches them and gh rewrites each reference to the uploaded file. Text evidence (responses,
@@ -35,6 +37,7 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                       ERROR: <why>                 nothing written (exit 2): a FAIL report, a stale head
                     Exit 3 when any LEAK line printed: rewrite those lines in FILE (name the thing instead),
                     then post.
+  labels            print the comment's fixed words, in English, as the JSON object --labels takes
   post    --pr N --body FILE
                     post FILE as a PR comment: `gh pr comment N --body-file FILE --attach <file> ...` with every
                     local image or video the body references, unless the PR already has a comment with the same
@@ -54,6 +57,7 @@ import hashlib
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -70,6 +74,45 @@ MAX_FILES = 50                      # gh attaches up to 50 files per command
 EXCERPT_LINES = 40
 EXCERPT_CHARS = 4000
 BODY_LIMIT = 60000                  # a GitHub comment holds 65536 characters
+
+# The fixed words of the comment body. `labels` prints them; a project whose config sets another `language` passes
+# a translation to `render --labels`. Each value keeps the {placeholders} of the English one.
+LABELS_EN = {
+    "qa": "QA",
+    "joint_qa": "Joint QA",
+    "heading": "{title}: PASS, {passed} of {total} criteria (round {round})",
+    "checked": "Checked on {head}{of_branch}, in the running product where a criterion changes behaviour, "
+               "and by the test that asserts it where it does not.",
+    "of_branch": " of {branch}",
+    "pushed_head": "the pushed head",
+    "same_tree": " (the pushed {pushed} has the same tree)",
+    "environment": "Environment",
+    "by": "by {who}",
+    "steps": "Steps",
+    "observed": "Observed",
+    "evidence": "Evidence",
+    "missing": "missing",
+    "excerpt_left_out": "excerpt left out: the comment would pass GitHub's size",
+    "kept_local": "kept local: {note}",
+    "not_attached": "not attached",
+    "too_big": "{size} MB, over GitHub's {limit} MB",
+    "too_many": "past the {limit} files gh attaches to one comment",
+    "supporting": "Supporting test",
+    "regression": "Regression",
+    "cut": "cut at GitHub's comment size",
+}
+
+
+def placeholders(text):
+    """The {placeholders} format() fills in text, as written ({{ escapes are not fields). ValueError on a stray brace."""
+    out = []
+    for _, name, spec, conv in string.Formatter().parse(text):
+        if name is None:
+            continue
+        if spec or conv or not re.fullmatch(r"\w+", name):
+            raise ValueError(f"{{{name}...}} is not a plain placeholder")
+        out.append(name)
+    return sorted(out)
 ZW = "\u200b"
 LABELS = ("Method", "By", "Steps", "Observed", "Evidence", "Supporting")
 RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE)\b\.?\s*(.*)$", re.S)
@@ -347,6 +390,7 @@ def render(args):
             raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")
         pushed = args.head
     crit = criteria_text(args.criteria or [])
+    labels = load_labels(args.labels)
     joint = report.name.startswith("qa-joint")
 
     def spellings(path, name):   # as given and resolved: macOS logs /var/... and /private/var/...
@@ -368,9 +412,9 @@ def render(args):
         if ext in IMAGE or ext in VIDEO:
             size = p.stat().st_size
             if size > MAX_ATTACH:
-                why = f"{size // (1024 * 1024)} MB, over GitHub's {MAX_ATTACH // (1024 * 1024)} MB"
+                why = labels["too_big"].format(size=size // (1024 * 1024), limit=MAX_ATTACH // (1024 * 1024))
             elif attached >= MAX_FILES:
-                why = f"past the {MAX_FILES} files gh attaches to one comment"
+                why = labels["too_many"].format(limit=MAX_FILES)
             else:
                 attached += 1
                 ref = Path(os.path.relpath(p.absolute(), out_dir)).as_posix()
@@ -382,15 +426,15 @@ def render(args):
         text = decode(p.read_bytes())
         if text is None:
             msgs.append(f"SKIPPED: qa/{rel} (not text, and GitHub takes no attachment of this type)")
-            prepared[rel] = {"kind": "local", "note": "not attached"}
+            prepared[rel] = {"kind": "local", "note": labels["not_attached"]}
         else:
             prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
     ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed)
-    body = compose(*ctx)
+    body = compose(*ctx, labels=labels)
     if len(body) > BODY_LIMIT:
-        body = compose(*ctx, excerpts=False)
+        body = compose(*ctx, excerpts=False, labels=labels)
     if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + "\n\n… (cut at GitHub's comment size)\n"
+        body = body[:BODY_LIMIT] + f"\n\n… ({labels['cut']})\n"
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(body, encoding="utf-8")
     found = leaks(body, base=out_dir)
@@ -407,45 +451,73 @@ def marker(rep, tbranch, joint):
     return f"<!-- qa-evidence {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
 
 
-def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=True):
+def load_labels(path):
+    """LABELS_EN with the translations in the JSON file at path laid over it. A key the English set lacks, or a value
+    whose {placeholders} differ from the English one, is an error: the body would lose a number or a link."""
+    labels = dict(LABELS_EN)
+    if not path:
+        return labels
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise Fail(f"{path}: the labels file must hold one JSON object")
+    for key, value in data.items():
+        if key not in LABELS_EN:
+            raise Fail(f"{path}: unknown label '{key}' (`labels` prints the known ones)")
+        if not isinstance(value, str) or not value.strip():
+            raise Fail(f"{path}: label '{key}' must be a non-empty string")
+        want = placeholders(LABELS_EN[key])
+        try:
+            got = placeholders(value)
+        except ValueError:
+            raise Fail(f"{path}: label '{key}' holds a brace that is not a plain {{placeholder}}; "
+                       "write a literal brace as {{ or }}")
+        if want != got:
+            raise Fail(f"{path}: label '{key}' must keep the placeholders {want or 'none'}, each once and plain, "
+                       f"it has {got or 'none'}")
+        labels[key] = value
+    return labels
+
+
+def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=True, labels=None):
+    L = labels or LABELS_EN
+
     def prose(t):
         return quiet(redact(t, paths))
     total = len([r for r in rep["results"] if r["tag"].startswith("AC-")])
     passed = len([r for r in rep["results"] if r["tag"].startswith("AC-") and r["status"] == "PASS"])
-    head = f"`{rep['head'][:10]}`" if rep["head"] else "the pushed head"
+    head = f"`{rep['head'][:10]}`" if rep["head"] else L["pushed_head"]
     if pushed:
-        head += f" (the pushed `{pushed[:10]}` has the same tree)"
-    title = "Joint QA" if joint else "QA"
+        head += L["same_tree"].format(pushed=f"`{pushed[:10]}`")
+    title = L["joint_qa"] if joint else L["qa"]
     out = [marker(rep, tbranch, joint),
-           f"## {title}: PASS, {passed} of {total} criteria (round {rep['round']})",
+           "## " + L["heading"].format(title=title, passed=passed, total=total, round=rep["round"]),
            "",
-           f"Checked on {head}{f' of `{tbranch}`' if tbranch else ''}, in the running product where a criterion "
-           "changes behaviour, and by the test that asserts it where it does not.",
+           L["checked"].format(head=head, of_branch=L["of_branch"].format(branch=f"`{tbranch}`") if tbranch else ""),
            ""]
     env = [prose(e) for e in rep["environment"] if not re.match(r"(?i)data:", e)]
     if env:
-        out += ["<details><summary>Environment</summary>", ""] + [f"- {e}" for e in env] + ["", "</details>", ""]
+        out += [f"<details><summary>{L['environment']}</summary>", ""] + [f"- {e}" for e in env] + ["", "</details>", ""]
     by_result = {}
     for i, rel, p in evid:
         by_result.setdefault(i, []).append((rel, p))
     for i, r in enumerate(rep["results"]):
         words = crit.get(r["tag"], "")
-        method = r.get("Method") or ("by " + r["By"] if r.get("By") else "")
+        method = r.get("Method") or (L["by"].format(who=r["By"]) if r.get("By") else "")
         out.append(f"### {r['tag']}: {r['status']}{f' · {method}' if method else ''}")
         if words:
             out.append(f"> {prose(words)}")
         out.append("")
         if r.get("Steps"):
-            out += [f"**Steps:** {prose(r['Steps'])}", ""]
+            out += [f"**{L['steps']}:** {prose(r['Steps'])}", ""]
         if r.get("Observed"):
-            out += [f"**Observed:** {prose(r['Observed'])}", ""]
+            out += [f"**{L['observed']}:** {prose(r['Observed'])}", ""]
         ev_text = EVIDENCE_PATH.sub("", r.get("Evidence", "")).strip(" ,;.")
         if ev_text and ev_text.upper() != "NIL":
-            out += [f"**Evidence:** {prose(ev_text)}", ""]
+            out += [f"**{L['evidence']}:** {prose(ev_text)}", ""]
         for rel, p in by_result.get(i, []):
             info = prepared.get(rel, {})
             if p is None:
-                out.append(f"- `{rel}` (missing)")
+                out.append(f"- `{rel}` ({L['missing']})")
             elif info.get("kind") == "image":
                 out.append(f"![{r['tag']} {rel}]({info['ref']})")
             elif info.get("kind") == "video":
@@ -455,14 +527,14 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=T
                     out += [f"<details><summary><code>{rel}</code></summary>", "", "```", info["excerpt"], "```", "",
                             "</details>"]
                 else:
-                    out.append(f"- `{rel}` (excerpt left out: the comment would pass GitHub's size)")
+                    out.append(f"- `{rel}` ({L['excerpt_left_out']})")
             else:
-                out.append(f"- `{rel}` (kept local: {info.get('note', 'not attached')})")
+                out.append(f"- `{rel}` ({L['kept_local'].format(note=info.get('note') or L['not_attached'])})")
             out.append("")
         if r.get("Supporting") and r["Supporting"].upper() != "NIL":
-            out += [f"Supporting test: {prose(r['Supporting'])}", ""]
+            out += [f"{L['supporting']}: {prose(r['Supporting'])}", ""]
     if rep["regression"]:
-        out += ["### Regression", ""] + [f"- {prose(x)}" for x in rep["regression"]] + [""]
+        out += [f"### {L['regression']}", ""] + [f"- {prose(x)}" for x in rep["regression"]] + [""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -538,11 +610,16 @@ def main(argv=None):
     r.add_argument("--task-branch", default="")
     r.add_argument("--head", default="")
     r.add_argument("--worktree-root", default="")
+    r.add_argument("--labels", default="")
+    sp.add_parser("labels").add_argument("--repo", default=".")   # taken like the others; the words are the same
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")
     o.add_argument("--pr", required=True)
     o.add_argument("--body", required=True)
     a = p.parse_args(argv)
+    if a.cmd == "labels":
+        print(json.dumps(LABELS_EN, indent=2, ensure_ascii=False))
+        return 0
     try:
         return render(a) if a.cmd == "render" else post(a)
     except (Fail, OSError, ValueError, KeyError) as e:

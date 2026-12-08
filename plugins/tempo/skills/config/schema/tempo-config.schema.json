@@ -12,6 +12,11 @@
     }
   ],
   "$defs": {
+    "language": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+      "description": "null means en. BCP 47 tag (en, pt-BR, es) for everything TEMPO writes for the project: the prose of the handoff documents in .tempo/ (their title lines, headings, tags and result words stay as the templates give them), PR titles, bodies and comments, the QA comment, review replies, issues and tracker comments, and commits, unless git.commit.language or pr.language says otherwise. Talk with Jorge stays in the language he writes in. Default en."
+    },
     "template": {
       "type": "string",
       "minLength": 1,
@@ -118,8 +123,8 @@
               "description": "Example: {type}({ticket}): {summary}."
             },
             "language": {
-              "type": "string",
-              "description": "BCP 47 tag for commit messages, for example en or pt-BR."
+              "$ref": "#/$defs/language",
+              "description": "BCP 47 tag for commit messages, for example en or pt-BR. null (the default): the top-level language."
             },
             "extra_args": {
               "type": "array",
@@ -159,8 +164,8 @@
           "description": "Example: feat({ticket}): {summary}."
         },
         "language": {
-          "type": "string",
-          "description": "BCP 47 tag for the PR title and body."
+          "$ref": "#/$defs/language",
+          "description": "BCP 47 tag for the PR title, body, QA comment and review replies. null (the default): the top-level language."
         },
         "body_template": {
           "type": "string",
@@ -510,6 +515,9 @@
         "version": {
           "const": 1
         },
+        "language": {
+          "$ref": "#/$defs/language"
+        },
         "toolchain": {
           "type": "string",
           "description": "Name of a toolchain in the workspace file."
@@ -597,6 +605,9 @@
         "description": {
           "type": "string"
         },
+        "language": {
+          "$ref": "#/$defs/language"
+        },
         "toolchain": {
           "type": "string",
           "description": "Name of a toolchain in the workspace file."
@@ -672,6 +683,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "language": {
+              "$ref": "#/$defs/language"
+            },
             "toolchain": {
               "type": "string",
               "description": "Name of a toolchain in the workspace file."
