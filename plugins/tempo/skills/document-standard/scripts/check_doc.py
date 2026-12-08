@@ -48,6 +48,7 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
 FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
+FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
 BLOCKING_RE = re.compile(r"^\s*[-*]\s+Blocking:\s*(yes|no)\b(.*)$", re.IGNORECASE)
 NIL_RE = re.compile(r"^(?:nil|none|n/a)?\.?$", re.IGNORECASE)
@@ -173,6 +174,9 @@ def check_findings(lines, add):
         if section != "confirmed findings":
             continue
         f = FINDING_RE.match(line)
+        if not f and FINDING_HEAD_RE.match(line):
+            add(i, "SEVERITY", f"{FINDING_HEAD_RE.match(line).group(1)} needs a severity of HIGH, MEDIUM or LOW, "
+                "in English whatever the project language (document-standard §1.5)")
         if f:
             blocks.append({"id": f.group(1), "severity": f.group(2).upper(), "line": i, "scenario": None, "blocking": None})
         elif blocks:

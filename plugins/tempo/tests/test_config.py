@@ -452,6 +452,10 @@ class Config(unittest.TestCase):
         (self.repo / ".tempo" / "init-answers.yaml").write_text(
             "keys:\n  pr.language: {source: default, value: en, at: '2026-11-01'}\n")
         self.assertEqual(rows()["pr.language"]["flag"], "")
+        # a detected or answered "en" was the team's choice, which no file kept: CHANGED, so init asks again
+        (self.repo / ".tempo" / "init-answers.yaml").write_text(
+            "keys:\n  pr.language: {source: detected, value: en, at: '2026-11-01'}\n")
+        self.assertEqual(rows()["pr.language"]["flag"], "CHANGED")
         self.write(OLD.replace("  draft: false\n", "  draft: false\n  language: Portuguese\n"))
         self.assertIn("pr.language: 'Portuguese' does not match", self.cfg("check", code=1))
         self.write("language: null\n" + OLD)  # null is the default, en

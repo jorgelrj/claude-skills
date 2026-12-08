@@ -93,7 +93,7 @@ qa:
 2.10 Language. `language` (top level; in a workspace file under `defaults:` or a repo entry) is a BCP 47 tag (`en`, `pt-BR`, `es`), default `en`. It is the language of everything TEMPO writes for the project. `language` covers the prose of the handoff documents in `.tempo/` (their fixed parts stay in English: document-standard §1.5), issues and tracker comments. `git.commit.language` covers commits. `pr.language` covers PR titles and bodies, the QA comment and every other PR comment.
   - 2.10.1 `git.commit.language` and `pr.language` default to `null`, which means `language`; set either only when commits or PRs use another language than the rest (a team that writes Jira in Portuguese and commits in English: `language: pt-BR`, `git.commit.language: en`). `resolve` and `names` print them filled in.
   - 2.10.1.1 Quote a tag YAML reads as something else: `language: "no"` (Norwegian; bare `no` is false).
-  - 2.10.1.2 A config written before 0.41.0 by `/tempo:init` may pin `git.commit.language: en` and `pr.language: en` (the old template's values). Those pins still win: delete them when commits and PRs should follow `language`.
+  - 2.10.1.2 Before 0.41.0. A config `/tempo:init` wrote then may hold `git.commit.language: en` (it kept the `git` block whole); that pin still wins, so delete it when commits should follow `language`. A `pr.language: en` it detected was left out of the file as the old default, so PRs now follow `language`; `keys` shows it CHANGED, and an init rerun asks whether to pin it (init 3.3.1).
   - 2.10.2 It never changes the language TEMPO talks to Jorge in: sessions, progress lines, gates and questions follow the language he writes in (orchestrator 1.7.3).
 
 ```yaml
