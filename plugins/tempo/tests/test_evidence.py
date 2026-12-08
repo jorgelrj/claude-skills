@@ -44,7 +44,7 @@ if a[:2] == ["pr", "comment"] and "--help" in a:
     print("FLAGS\n" + ("" if (d / "noattach").exists() else "      --attach file   Attach an image or video file\n")
           + "  -F, --body-file file"); sys.exit(0)
 if a[:2] == ["repo", "view"]:
-    print("o/r"); sys.exit(0)
+    print("https://github.com/o/r"); sys.exit(0)
 if a[:2] == ["pr", "comment"]:
     files = [a[k + 1] for k, x in enumerate(a) if x == "--attach"]
     for f in files:
@@ -64,20 +64,24 @@ if a[:2] == ["pr", "comment"]:
                 used.add(p)
                 return f"![{m.group(1)}]({urls[p]})"
         return m.group(0)
-    stored = re.sub(r"!\[([^\]\n]*)\]\(([^)\s]+)\)", rewrite, body)
+    # gh rewrites no reference inside a fenced block or inline code
+    pieces = re.split(r"(?ms)(^```.*?^```[ \t]*$|`[^`\n]+`)", body)
+    stored = "".join(p if k % 2 else re.sub(r"!\[([^\]\n]*)\]\(([^)\s]+)\)", rewrite, p)
+                     for k, p in enumerate(pieces))
     if not (d / "noappend").exists():
         for f in files:
             if go_abs(f) not in used:
                 stem = pathlib.Path(f).stem
                 url = urls[go_abs(f)]
-                stored = stored.rstrip() + "\n\n" + (url if f.endswith(".mp4") else f"![{stem}]({url})")
+                stored = stored.rstrip() + "\n\n" + (url if f.endswith((".mp4", ".mov", ".webm")) else f"![{stem}]({url})")
     (d / "comment.json").write_text(json.dumps({"body": stored}))
     print("https://github.com/o/r/pull/7#issuecomment-1"); sys.exit(0)
 if a[0] == "api" and "/issues/comments/1" in " ".join(a):
     if "PATCH" in a:
         if (d / "patch.err").exists():
             sys.stderr.write("gh: Forbidden (HTTP 403)\n"); sys.exit(1)
-        (d / "comment.json").write_text(pathlib.Path(a[a.index("--input") + 1]).read_text())
+        assert a[a.index("--input") + 1] == "-"
+        (d / "comment.json").write_text(sys.stdin.read())
     print((d / "comment.json").read_text()); sys.exit(0)
 if a[0] == "api" and "/issues/" in " ".join(a):
     if (d / "comments.err").exists():
@@ -439,7 +443,7 @@ class Post(Base):
         self.assertEqual(sent["body"], self.out.read_text())  # gh rewrites the references itself
         self.assert_inline(sent["body"])
         calls = (self.stub / "calls.txt").read_text()
-        self.assertIn("pr comment 7 -R o/r --body-file pr-comment-r2.md --attach AC-2.png", calls)
+        self.assertIn("pr comment 7 -R https://github.com/o/r --body-file pr-comment-r2.md --attach AC-2.png", calls)
         self.assertNotIn("PATCH", calls)
         self.assertNotIn("git", calls.replace("github", ""))
 
@@ -465,7 +469,25 @@ class Post(Base):
             .replace("(design/AC-2-F-1-side.png)", "(https://github.com/user-attachments/assets/1)")
         self.assertEqual(self.stored(), want)   # the body as rendered, byte for byte, blank lines in excerpts kept
         self.assertIn("PATCH", (self.stub / "calls.txt").read_text())
-        self.assertFalse((self.task / "qa" / ".settle.json").exists())
+        self.assertEqual(sorted(p.name for p in (self.task / "qa").iterdir() if p.name.startswith(".")), [])
+
+    def test_a_reference_quoted_in_an_excerpt_is_text(self):
+        self.qa("AC-3.txt", "the notes say ![AC-2](AC-2.png) and `![x](design/AC-2-F-1-side.png)`\n")
+        self.cite("AC-3.txt")
+        self.render()
+        for mode in ("new", "norewrite"):
+            (self.stub / mode).write_text("1")
+            code, out = self.post()
+            self.assertEqual(code, 0, out)
+            self.assertIn("ATTACHED: 2", out)
+            self.assertNotIn("FIXED", out) if mode == "new" else self.assertIn("FIXED: 2 screenshots", out)
+            shown = self.stored()
+            self.assertEqual(shown.count("user-attachments"), 2, shown)
+            self.assertIn("![AC-2 AC-2.png](https://github.com/user-attachments/assets/0)", shown)
+            self.assertIn("![AC-2 design/AC-2-F-1-side.png](https://github.com/user-attachments/assets/1)", shown)
+            self.assertIn("`![x](design/AC-2-F-1-side.png)`", shown)
+            self.assertIn("the notes say ![AC-2](AC-2.png)", self.stored())   # the excerpt as written
+            self.assertEqual(self.stored().count("](AC-2.png)"), 1)
 
     def test_uploads_that_cannot_be_matched_are_an_error(self):
         self.render()
