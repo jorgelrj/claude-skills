@@ -6,6 +6,7 @@ workspace:
   name: my-workspace
 
 defaults:                       # same keys as a repo config.yaml
+  language: en                  # BCP 47 (en, pt-BR, es): what TEMPO writes for these projects
   git:
     base_branch: develop
     branch: "{type}/{ticket}"

@@ -414,6 +414,30 @@ class Config(unittest.TestCase):
         self.assertEqual(ws(), 3)
         self.assertIn("PASS", self.cfg("check", "--repo", str(self.tmp)))
 
+    def test_language_is_one_key_commits_and_prs_follow_unless_set(self):
+        langs = lambda: (lambda n: (n["language"], n["commit_language"], n["pr_language"]))(
+            json.loads(self.cfg("names", "--ticket", "X-2")))
+        self.assertEqual(langs(), ("en", "en", "en"))  # nothing set: English, as before
+        self.write("language: pt-BR\n" + OLD)
+        self.assertEqual(langs(), ("pt-BR", "pt-BR", "pt-BR"))
+        resolved = json.loads(self.cfg("resolve"))["config"]
+        self.assertEqual((resolved["git"]["commit"]["language"], resolved["pr"]["language"]), ("pt-BR", "pt-BR"))
+        self.write("language: pt-BR\n" + OLD.replace('    message: "', '    language: en\n    message: "'))
+        self.assertEqual(langs(), ("pt-BR", "en", "pt-BR"))
+        self.write(OLD.replace("  draft: false\n", "  draft: false\n  language: es\n"))  # a 0.40 config with pr.language
+        self.assertEqual(langs(), ("en", "en", "es"))
+        self.write("language: Portuguese\n" + OLD)
+        self.assertIn("language: 'Portuguese' does not match", self.cfg("check", code=1))
+        # a workspace sets it for every repo; the repo's own file wins
+        self.write(OLD)
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndefaults: {language: es}\nrepos:\n  repo: {path: repo, language: pt-BR}\n")
+        self.assertEqual(langs(), ("pt-BR", "pt-BR", "pt-BR"))
+        self.assertEqual(json.loads(self.cfg("resolve", "--repo", str(self.tmp)))["config"]["language"], "es")
+        self.write("language: fr\n" + OLD)
+        self.assertEqual(langs(), ("fr", "fr", "fr"))
+
     def test_a_hand_set_default_branch_pattern_beats_the_remote_words(self):
         g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run([*g, "commit", "-qm", "x"], check=True)

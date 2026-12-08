@@ -92,6 +92,8 @@ Triage sizes from the request; Explore re-sizes from the files it actually found
 
 `docs:` in the config tells TEMPO where the project's own documentation lives: folders, files, globs or `re:` regexes, at the workspace level and per repo. `tempo_config.py docs` lists the files. Scouts read the index and the docs for their lens before searching, the architect follows the ADRs and conventions, reviewers treat rule-stating docs as rules (with `docs.rules: true`), and QA reads the QA harness or runbook. See `skills/config/SKILL.md` §2.6.
 
+`language:` in the config (a BCP 47 tag such as `pt-BR`, default `en`) is the language TEMPO writes in for the project: the handoff documents in `.tempo/` (the templates' headings, tags and result words stay as they are), PR titles and bodies, the QA comment, review replies, issues, tracker comments and commits. `git.commit.language` and `pr.language` override it for commits or PRs. TEMPO keeps talking to you in the language you write in. See `skills/config/SKILL.md` §2.10.
+
 ## Config
 
 YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later files win:

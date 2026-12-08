@@ -21,7 +21,8 @@ Commands:
   check   [FILE ...]                     validate files (default: the ones that apply to --repo)
   resolve [--format json|yaml]           print the merged config for --repo (or the workspace)
   names   [--type T] [--ticket KEY] [--slug S] [--suffix X] [--branch B] [--wo N ...]
-                                         print branch names, commit and PR title templates. Names carry the
+                                         print branch names, commit and PR title templates, and the languages
+                                         (language; commit_language and pr_language fall back to it). Names carry the
                                          ticket key, else the slug; a local T-NNN id never leaves .tempo/.
                                          The task branch follows the repo's convention (config, else the
                                          prefixes of its remote branches, else {type}/{ticket}); tempo/ names
@@ -567,6 +568,13 @@ def resolve(repo_arg):
             except ConfigError as e:
                 errors.append(str(e))
     merged.setdefault("pr", {}).setdefault("base", merged.get("git", {}).get("base_branch"))
+    # one language for what TEMPO writes for the project; commits and PRs follow it unless they set their own
+    merged["language"] = merged.get("language") or "en"
+    commit = merged.setdefault("git", {}).setdefault("commit", {})
+    if not commit.get("language"):
+        commit["language"] = merged["language"]
+    if not merged["pr"].get("language"):
+        merged["pr"]["language"] = merged["language"]
     br = (merged.get("git") or {}).get("branch")
     if isinstance(br, str) and "{type}" not in br and br.split("/", 1)[0] in TYPE_OF_PREFIX and "/" in br:
         info["warnings"].append(f"git.branch '{br}' fixes the prefix: bug fixes and chores get '{br.split('/', 1)[0]}/' too. "
@@ -1443,7 +1451,8 @@ def main(argv=None):
                    "commit_language": git["commit"].get("language"),
                    "commit_extra_args": git["commit"].get("extra_args", []),
                    "pr_title": tidy(fill(pr["title"], text)), "pr_language": pr.get("language"),
-                   "pr_base": pr.get("base"), "pr_draft": pr.get("draft"), "pr_tool": pr.get("tool")}
+                   "pr_base": pr.get("base"), "pr_draft": pr.get("draft"), "pr_tool": pr.get("tool"),
+                   "language": cfg.get("language")}
             print(json.dumps(out, indent=2, ensure_ascii=False)); return 0
 
         if a.cmd == "cmd":

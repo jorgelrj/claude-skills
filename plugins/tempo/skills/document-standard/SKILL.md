@@ -13,6 +13,7 @@ Handoff documents are plain markdown with a fixed shape. The shape is what lets 
 2. Every `## <n> <Title>` heading of the template is present, in template order, with the template's number. Do not add other `##` sections, except `## Changes` (rule 5).
 3. A section with nothing to say contains `NIL`. Do not delete it.
 4. Inside a section, use bullets, numbered steps or `###` items as the template shows. Do not number paragraphs.
+5. Language. Write the prose in the language the prompt names: the project's `language` from its TEMPO config, `en` by default. The fixed parts stay exactly as the template gives them, in English, whatever that language is, because the checker and the orchestrator read them: the title line, the `##` headings, tags (`AC-n`, `F-n`, `D-n`, `Q-n` ...), result words (PASS, FAIL, BLOCKED, NIL, NEEDS-JORGE), the template's labels (`Live:`, `Expect:`, `Method:`, `Steps:`, `Observed:`, `Evidence:`, `RULES:` ...) and the question line's `Options:` and `Recommended:`. Quotes keep their own language.
 
 ## 2 Tags and citations
 
