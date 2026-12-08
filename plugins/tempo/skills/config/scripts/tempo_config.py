@@ -1179,8 +1179,10 @@ def key_rows(cfg, info, prefixes=()):
         source = rec.get("source", "")
         # before 0.41.0 a language key no file set was recorded as "en": kept at its old default, it now follows
         # language. A detected or answered "en" was a choice of the team's, so it shows CHANGED and init asks again.
-        same = rec.get("value") == value or (key in info.get("_followed", ()) and rec.get("value") == "en"
-                                             and rec.get("source") == "default")
+        # A followed key whose old record names the language it resolves to now has not changed either.
+        old = rec.get("value")
+        same = old == value or (key in info.get("_followed", ()) and
+                                (old == get_path(cfg, key) or (old == "en" and rec.get("source") == "default")))
         if not rec:
             flag = "UNRECORDED"
         elif not same:
