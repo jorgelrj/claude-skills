@@ -719,6 +719,10 @@
             },
             "qa": {
               "$ref": "#/$defs/qa"
+            },
+            "docs": {
+              "$ref": "#/$defs/docs",
+              "description": "Docs every repo starts from, relative to each repo's root."
             }
           },
           "description": "Settings every repo in the workspace starts from."
@@ -797,6 +801,20 @@
         "rules": {
           "type": "boolean",
           "description": "true (default): docs that state conventions, ADRs or a design system count as rules for the spec lens and the spec pre-check."
+        },
+        "home": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The docs home /tempo:docs writes, repo-relative. Default: docs. Its doc files are always in the doc list. Per repo: not in a workspace file's top-level docs."
+        },
+        "adr": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The ADR folder, repo-relative. Default: <home>/adr. Its doc files are always in the doc list. Per repo: not in a workspace file's top-level docs."
+        },
+        "update": {
+          "type": "boolean",
+          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7). false: flows read the docs but never write them, and the review's docs checks are off. Per repo: not in a workspace file's top-level docs."
         }
       }
     },

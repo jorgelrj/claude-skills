@@ -44,6 +44,7 @@ After editing files here, restart Claude Code (Option A) or run `/plugin marketp
 | `/tempo:distill [--yes] [--delete]` | Save the rules Jorge gave in finished sessions into `.tempo/rules.md`, which every later run loads, then archive (or delete) those session folders. Shows the rules and sessions first and waits for a yes. Offers long-abandoned sessions and old `.tempo/archive/` folders in their own lists, only with an explicit yes (0.33.0). Never touches running tasks or tasks whose PR is still open (0.32.0) |
 | `/tempo:report [--task <id>] [--dry-run] <what went wrong>` | File a GitHub issue on the TEMPO repo about something TEMPO just did wrong, with the run's state, artifacts and transcript path attached; the task keeps going (0.19.0) |
 | `/tempo:dash [stop \| status] [folder]` | Start the local, read-only dashboard of running and recent tasks and print its URL; `stop` ends it (0.22.0) |
+| `/tempo:docs [build \| update \| check] [--product] [--repo <path>] [--yes]` | Write the project's docs and ADRs (`build`: read the code, ask only what it cannot answer, write `docs/`), refresh the docs whose code moved (`update`), or report where docs and code disagree (`check`, writes nothing). With no word: `build` when there are no TEMPO docs yet, else `update`. Never commits (0.42.0) |
 | `/tempo:init [repo\|workspace] [area] [notes]` | Write or update the TEMPO config for a repo or a multi-repo workspace and this machine: every key inferred from the code and the machine, asked, or kept at its default on purpose. `area` (`ci`, `pr`, `task`, `machine` ...) redoes one area |
 
 Everything for a task lives in `.tempo/<task-id>/` in the target repo. The task ID is the ticket key when the request names one (`AV-5696`), else `T-NNN`. A `T-NNN` id is local: each machine numbers its own tasks, so it never appears in a branch, commit, PR, issue or tracker (0.11.0). `tempo_state.py claim` hands out the id with an atomic mkdir, so tasks started in parallel never share one (0.17.1). TEMPO adds `.tempo/` to `.git/info/exclude`, so artifacts and config never show up in the diff.
@@ -91,6 +92,8 @@ Triage sizes from the request; Explore re-sizes from the files it actually found
 ## Project docs
 
 `docs:` in the config tells TEMPO where the project's own documentation lives: folders, files, globs or `re:` regexes, at the workspace level and per repo. `tempo_config.py docs` lists the files. Scouts read the index and the docs for their lens before searching, the architect follows the ADRs and conventions, reviewers treat rule-stating docs as rules (with `docs.rules: true`), and QA reads the QA harness or runbook. See `skills/config/SKILL.md` §2.6.
+
+`/tempo:docs` writes and refreshes those docs (0.42.0): an index, charter, architecture, conventions, domain, API, design system, workflow, troubleshooting and challenges docs, as the code calls for, in `docs.home` (default `docs/`), and ADRs in `docs.adr` (default `docs/adr/`). Existing docs are adopted, not duplicated. With `docs.update: true` (the default), tasks keep them current: the Spec plans doc updates and ADRs (§10 Docs impact), builders write them in the same commit as the code, every review checks for stale docs and missing ADRs, QA reports wrong run docs, SHIP sweeps up the stale docs left open, and `/tempo:distill` proposes doc and ADR changes from finished sessions, on Jorge's yes. The docs skill §7 (`skills/docs/SKILL.md`) says what needs a doc update and what needs an ADR.
 
 `language:` in the config (a BCP 47 tag such as `pt-BR`, default `en`) is the language TEMPO writes in for the project: the handoff documents in `.tempo/` (the templates' headings, tags and result words stay as they are), PR titles and bodies, the QA comment, review replies, issues, tracker comments and commits. `git.commit.language` (commits) and `pr.language` (PR text and PR comments) override it; a config `/tempo:init` wrote before 0.41.0 may still pin `git.commit.language: en`, so delete that line when commits should follow `language`. Handoff headings, tags and result words stay in English, since TEMPO's checker reads them. TEMPO keeps talking to you in the language you write in. See `skills/config/SKILL.md` §2.10.
 
@@ -140,7 +143,7 @@ Spec approval, the workspace plan, clarify questions with a recommendation, revi
 .claude-plugin/
   plugin.json                 plugin manifest (listed in the repo root's marketplace.json)
 commands/
-  feature.md  bug.md  plan.md  resume.md  init.md  cleanup.md  verify.md  sweep.md  report.md  dash.md
+  feature.md  bug.md  plan.md  resume.md  init.md  cleanup.md  verify.md  sweep.md  report.md  dash.md  distill.md  docs.md
 agents/
   triage.md        classify, clarity check, size, route → task.md
   scout.md         read-only explorer, one lens per instance → merged into context.md
@@ -172,6 +175,8 @@ skills/
   triage-rubric/             clarity questions, task types, S/M/L lanes, routes
   review-rules/              rules files, review depth, the three lenses
   config/                    config schema, defaults, starters, scripts/tempo_config.py
+  docs/                      project docs and ADRs: layout, writing rules, when a task updates them; templates/
+    scripts/tempo_docs.py    stale, gone and broken docs, ADR numbers and index, the docs stamp
     templates/REVIEW.md      starter REVIEW.md for a target repo
 tests/
   test_dash.py     the dashboard server and the event log (unittest, standard library)
@@ -181,6 +186,7 @@ tests/
   test_config.py   a config from 0.21.0, gates.full_bars: verify (through uv, else python3 with PyYAML and jsonschema)
   test_check_doc.py  the document checker, QA Method and evidence rules
   test_evidence.py   the QA comment: attachments through gh, redaction, local ids, posting once
+  test_docs.py       docs status (stale, gone, uncovered, broken, duplicate ADRs), ADR numbering and index, the stamp
 ```
 
 ## Document checker
@@ -686,3 +692,24 @@ Some projects keep their tickets, PRs and comments in a language other than the 
 ### QA screenshots show inline on every gh (0.41.1, #151)
 
 gh 2.100 matched a body reference to an `--attach` file only from its own working directory. `post` ran gh in the repo, so it matched none: every screenshot in the QA comment was a broken image, and the uploads were stacked unlabelled at the end. `post` now runs gh in the body's folder and names the body file and each attached file from there, so every gh version matches each reference, whether it resolves from the working directory (2.100) or from the body file's folder (later versions). After posting, `post` reads the comment back. When gh still left a reference local and appended its upload, `post` moves the upload back to its reference and updates the comment (`FIXED: <n> screenshots ...`). When the uploads cannot be matched (the comment was edited since, say), it prints `ERROR:` instead of `POSTED:`. Posting again checks a comment that is already up and fixes it when its uploads can still be matched: running `post` once more repairs a comment an older TEMPO left broken, as long as its screenshots are still in `qa/` and nobody edited the comment. A reference inside a code excerpt is text, so `post` neither attaches nor checks it. gh is given the repo's URL, so a GitHub Enterprise remote keeps its host.
+
+### Project docs and ADRs (0.42.0)
+
+TEMPO read a project's docs but never wrote them, so they drifted from the code and agents followed the drift.
+
+- **`/tempo:docs build`** sends read-only explorers over the code (architecture, conventions, domain and API, workflow and decision history, the UI design system), shows the doc plan and ADR candidates with at most 10 questions the code cannot answer, then writes the docs and ADRs. Every claim cites the path it comes from; what nobody could answer is written `TO BE COMPLETED`, never guessed. `--product` adds product docs (personas, journeys, features, strategy). It never commits.
+- **`update`** asks `tempo_docs.py status` which docs cite code that changed after them (`STALE`), cite paths that are gone (`GONE`) or have broken links, and which changed folders no doc covers, then proposes anchored edits and applies them on one yes. **`check`** reports drift and writes nothing.
+- **ADRs** are `NNNN-title.md` with Status, Date and Source, never rewritten once Accepted: a new ADR supersedes an old one. `tempo_docs.py adr next` numbers them and `adr index` keeps the table in `adr/index.md`; an existing ADR folder keeps its own format and width.
+- **In tasks** (`docs.update: true`, the default):
+  - More agents read the docs: triage, the investigator, the reproducer and builders.
+  - Scouts report docs that disagree with the code (Context Map §9).
+  - The architect plans doc updates and ADRs in Spec §10, and each Work Order's `DOCS` line carries its share.
+  - Builders write them in the same commit as the code, and grep the docs for anything they renamed or removed.
+  - Reviewers run a DOCS check at every depth. A stale rule doc, a missing ADR, or code that contradicts an Accepted ADR is MEDIUM.
+  - QA reports run docs that were wrong (QA §7).
+  - Before the PR, a doc-only sweep fixes what is still open. It runs no tests and no review round.
+  - SHIP renumbers an ADR whose number the base took meanwhile, and the PR lists the doc changes (§10).
+  - A "from now on" that is a decision about the code becomes a Spec §10 item.
+- **Distill** proposes `DOC` candidates (project decisions a session made that its PR did not put in the docs) beside the rules. They are tracked files, so they need Jorge's own yes, even with `--yes`, and are left uncommitted.
+- **Config.** `docs.home` (default `docs`), `docs.adr` (default `<home>/adr`) and `docs.update` (default true), per repo; a workspace's `defaults:` may now hold `docs:` too. The doc list includes the home and the ADR folder without a `docs.paths` entry. **Upgrade order:** older TEMPO fails `check` on these keys, so update TEMPO before adding them.
+- **Templates.** Context Map §9, Spec §10, QA report §7 and PR Summary §10 are new sections, and the Work Order gains a `DOCS` line. A task started before 0.42.0 resumes as `/tempo:resume` says.

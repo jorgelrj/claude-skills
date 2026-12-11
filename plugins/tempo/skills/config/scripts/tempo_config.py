@@ -64,7 +64,9 @@ Commands:
                                          git add -A in a worktree never stages them, then copy, link, setup
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
-  docs    [--format list|json]           list the project's doc files (config docs:), index files first
+  docs    [--format list|json]           list the project's doc files (config docs:, plus every doc file under
+                                         docs.home and docs.adr), index files first. json: rules, files, home
+                                         and adr (absolute) and update
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
@@ -129,6 +131,8 @@ WORKSPACE_FILE = Path(".tempo/workspace.yaml")
 DOC_SUFFIXES = {".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"}
 DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".dart_tool", ".idea", ".gradle", ".venv", "venv", "__pycache__"}
 DEFAULT_INDEX = ["index.md", "README.md"]
+DEFAULT_HOME = "docs"  # /tempo:docs writes here; docs.adr defaults to <home>/adr
+REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -206,9 +210,18 @@ def lint(data, path):
             repo_order(data)
         except ConfigError as e:
             out.append(f"{path}: repos: {e}")
+        for key in REPO_DOC_KEYS:
+            if key in (data.get("docs") or {}):
+                out.append(f"{path}: docs.{key}: belongs in a repo entry, defaults: or the repo's config.yaml; "
+                           "the top-level docs: are the workspace's shared docs.")
     else:
         blocks.append(("", data))
     for loc, block in blocks:
+        for key in ("home", "adr"):
+            val = (block.get("docs") or {}).get(key)
+            if isinstance(val, str) and (val.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", val)
+                                         or ".." in re.split(r"[\\/]", val)):
+                out.append(f"{path}: {loc + '.' if loc else ''}docs.{key}: '{val}' SHALL be a folder inside the repo, relative to its root.")
         git = block.get("git") or {}
         wob = git.get("work_order_branch")
         if isinstance(wob, str) and wob.startswith("{branch}/"):
@@ -495,9 +508,12 @@ def resolve(repo_arg):
         errors += validate(ws, wpath)
         info["files"].append(str(wpath))
         layers_before_tc.append(ws.get("defaults") or {})
-        labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": ws["docs"]} if ws.get("docs") else {})})))
+        wdocs = {**((ws.get("defaults") or {}).get("docs") or {}), **(ws.get("docs") or {})}
+        labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": wdocs} if wdocs else {})})))
         if ws.get("docs"):
             doc_layers.append((ws_root, ws["docs"]))
+        if repo and (ws.get("defaults") or {}).get("docs"):  # defaults: apply to each repo, so relative to its root
+            doc_layers.append((repo, ws["defaults"]["docs"]))
         if repo:
             for name, entry in (ws.get("repos") or {}).items():
                 if (ws_root / entry.get("path", "")).resolve() == repo:
@@ -598,15 +614,21 @@ def resolve(repo_arg):
 # ---------- project docs ----------
 
 def merge_docs(layers):
-    """Combine docs blocks. Paths add up; index and rules come from the last block that sets them."""
-    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True}
+    """Combine docs blocks. Paths add up; index, rules, home, adr and update come from the last block that sets them.
+    home and adr stay repo-relative; adr defaults to <home>/adr."""
+    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "update": True}
     for root, block in layers:
         out["sources"].append({"root": str(root), "paths": list(block.get("paths") or []),
                                "exclude": list(block.get("exclude") or [])})
         if block.get("index"):
             out["index"] = list(block["index"])
-        if "rules" in block:
-            out["rules"] = bool(block["rules"])
+        for key in ("rules", "update"):
+            if key in block:
+                out[key] = bool(block[key])
+        for key in ("home", "adr"):
+            if block.get(key) and isinstance(block[key], str):  # a wrong type: check names it
+                out[key] = block[key].rstrip("/\\")
+    out["adr"] = out["adr"] or f"{out['home']}/adr"
     return out
 
 
@@ -629,8 +651,9 @@ def fnmatch_path(rel, pattern):
     return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern.rstrip("/") + "/*")
 
 
-def expand_docs(docs):
-    """Return doc files as absolute paths, index files first, without duplicates."""
+def expand_docs(docs, repo=None):
+    """Return doc files as absolute paths, index files first, without duplicates. With repo, every doc file under
+    docs.home and docs.adr is in, whatever docs.paths says, less the excludes of the blocks rooted at the repo."""
     found = []
     for src in docs.get("sources", []):
         root = Path(src["root"])
@@ -651,6 +674,13 @@ def expand_docs(docs):
             if any(_matches(rel, x) for x in src["exclude"]):
                 continue
             found.append(f.resolve())
+    if repo:
+        repo = Path(repo)
+        exclude = [x for src in docs.get("sources", []) if Path(src["root"]) == repo for x in src["exclude"]]
+        for rel in (docs.get("home") or DEFAULT_HOME, docs.get("adr")):
+            if rel and (repo / rel).is_dir():
+                found += [f.resolve() for f in _walk_docs(repo / rel)
+                          if not any(_matches(f.relative_to(repo).as_posix(), x) for x in exclude)]
     seen, unique = set(), []
     for f in found:
         if f not in seen:
@@ -1594,13 +1624,16 @@ def main(argv=None):
             print("\n".join(steps) if steps else "# no worktree setup configured"); return 0
 
         if a.cmd == "docs":
-            files = expand_docs(cfg.get("docs") or {})
+            docs, repo = cfg.get("docs") or {}, info["repo"]
+            files = expand_docs(docs, repo)
             for src in (cfg.get("docs") or {}).get("sources", []):
                 for pat in src["paths"]:
                     if not pat.startswith("re:") and not any(ch in pat for ch in "*?[") and not (Path(src["root"]) / pat).exists():
                         sys.stderr.write(f"WARN: docs path not found: {Path(src['root']) / pat}\n")
             if a.format == "json":
-                print(json.dumps({"rules": cfg["docs"]["rules"], "files": [str(f) for f in files]}, indent=2, ensure_ascii=False))
+                where = lambda rel: str((Path(repo) / rel).resolve()) if repo and rel else None
+                print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": where(docs.get("home")),
+                                  "adr": where(docs.get("adr")), "update": docs.get("update", True)}, indent=2, ensure_ascii=False))
             else:
                 print("\n".join(str(f) for f in files))
             return 0

@@ -36,6 +36,9 @@ Inputs: spec.md, integration.md · Issued by: qa
 
 ## 6 Result
 {result}
+
+## 7 Docs
+- NIL
 """
 
 
@@ -318,6 +321,30 @@ class IntegrationRules(unittest.TestCase):
             p.write_text(INTEGRATION_NONE, encoding="utf-8")
             findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
             self.assertEqual(findings, [])
+
+
+class DocsSections(unittest.TestCase):
+    """The docs sections are template sections: a filled template passes, one without the section fails."""
+
+    CASES = {"spec.md": "10 Docs impact", "pr-summary.md": "10 Docs",
+             "context.md": "9 Docs that disagree with the code", "qa.md": "7 Docs"}
+
+    def check(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "doc.md"
+            p.write_text(text, encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return [x for x in findings if "SECTION" in x or "ORDER" in x]
+
+    def test_section_present_passes_and_missing_fails(self):
+        for name, heading in self.CASES.items():
+            with self.subTest(template=name):
+                text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / name).read_text(encoding="utf-8"))
+                self.assertEqual(self.check(text), [])
+                head, sep, _ = text.partition(f"\n## {heading}\n")
+                self.assertTrue(sep, heading)
+                f = self.check(head + "\n")
+                self.assertTrue(any(f"missing section '## {heading}'" in x for x in f), f)
 
 
 if __name__ == "__main__":

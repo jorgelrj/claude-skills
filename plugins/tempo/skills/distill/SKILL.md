@@ -1,6 +1,6 @@
 ---
 name: distill
-description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rules.md, which every later run loads, deletes or archives the finished session folders under .tempo/, offers long-abandoned sessions and old archive folders for clearing with Jorge's approval. Use when /tempo:distill runs, when the orchestrator saves a rule Jorge gives for every later task, or when asked which TEMPO rules are saved.
+description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rules.md, which every later run loads, offers the project decisions those sessions made for the project's docs with Jorge's approval, deletes or archives the finished session folders under .tempo/, offers long-abandoned sessions and old archive folders for clearing with Jorge's approval. Use when /tempo:distill runs, when the orchestrator saves a rule Jorge gives for every later task, or when asked which TEMPO rules are saved.
 ---
 
 # TEMPO distill
@@ -12,12 +12,12 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 
 ## 1 Saved rules: `.tempo/rules.md`
 
-1.1 `.tempo/rules.md` holds the rules Jorge gave for every later task: a way to test, a tool to use or avoid, a scoping habit, a wording rule. It is TEMPO's file, kept out of git with the rest of `.tempo/`. TEMPO never writes these rules into `CLAUDE.md`, `REVIEW.md` or any other project file.
+1.1 `.tempo/rules.md` holds the rules Jorge gave for every later task: a way to test, a tool to use or avoid, a scoping habit, a wording rule. It is TEMPO's file, kept out of git with the rest of `.tempo/`. TEMPO never writes these rules into `CLAUDE.md`, `REVIEW.md` or any other project file. The one project write distill makes is a DOC candidate (section 4), and only once Jorge approves it.
 1.2 Only `<distill> rules add`, `rules drop` and `rules show` touch it. Never edit it by hand or with `sed`.
 1.3 One rule is one line of at most 200 characters, in plain words, said as an instruction ("Run the API tests with `make test-api`, never `npm test`."). `add` refuses a rule past 200 characters (TOO-LONG), a rule that says the same words as a saved one (DUPLICATE), and a 41st rule (FULL).
 1.4 Keep the list short. Before `add`, read `rules show`. IF a saved rule already covers the new one, THEN do not add it. IF the new one sharpens or widens a saved rule, THEN `add` the merged rule and `drop` the old one. IF two saved rules contradict, THEN the newer wins: drop the older.
 1.5 `--from <ticket or task id>` records where a rule came from. It stays local, like the file.
-1.6 What is not a rule: a choice that only fit one task (this screen's copy, this ticket's scope), a TEMPO setting (commands, branches, limits belong in `.tempo/config.yaml`), a fact the code or docs already state, and `task.standing_decisions` already in config.
+1.6 What is not a rule: a choice that only fit one task (this screen's copy, this ticket's scope), a TEMPO setting (commands, branches, limits belong in `.tempo/config.yaml`), a fact the code or docs already state, `task.standing_decisions` already in config, and a decision about the project's code (section 4).
 
 ## 2 Which sessions it may clear
 
@@ -46,3 +46,19 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 3.1 `<distill> due --repo <repo> --threshold <distill.suggest_after>` prints `DISTILL: DUE <n> finished sessions` once the ELIGIBLE sessions reach the threshold, else `DISTILL: NOT-DUE`. A threshold of 0 never prints DUE.
 3.2 `due --mark` records that Jorge was told. DUE does not print again until `apply` clears the mark, so the suggestion comes once per pile.
 3.3 Distill never runs by itself. Only `/tempo:distill` runs `apply`.
+
+## 4 Project docs
+
+4.1 `<docs>` is `python3 <distill-skill>/../docs/scripts/tempo_docs.py`; the docs skill is `<distill-skill>/../docs/SKILL.md`. `<cfg> docs --repo <repo> --format json` gives `home`, `adr` and `update`. Every `<docs>` call takes `--repo <repo> --home <home> --adr <adr>`, both relative to the repo.
+4.2 A DOC candidate is a decision about the project's code that a session made or Jorge approved: an architecture choice, a convention, a domain rule. A rule about how TEMPO works is never one.
+  - 4.2.1 It holds beyond its task (1.6), and neither the session's `pr.md` `## 10 Docs` nor the target doc already states it.
+  - 4.2.2 The target follows docs skill §7.1 (which doc) and §7.2 (when a new ADR).
+  - 4.2.3 One line: `DOC <target doc path | new ADR> | <one-line content> | from <session file>`.
+4.3 DOC candidates need a docs home on disk and `update` true. IF either is missing, THEN the decision stays a rule candidate when it qualifies as one (1.1), else it gives nothing; IF the home is missing, THEN the tally suggests `/tempo:docs` in one line.
+4.4 Only Jorge's explicit yes to the DOCS list writes them: docs are tracked project files. `--yes` never covers them.
+4.5 Writing, for each approved candidate:
+  - 4.5.1 IF the target doc has uncommitted changes (`git status --porcelain -- <file>`), THEN skip it and tell Jorge.
+  - 4.5.2 Write in the repo's working tree as docs skill §2 and §3 say. Edit only the section the decision changes; never rewrite a doc. A new ADR takes its number from `<docs> adr next --title "<title>"`; its Source is the session's ticket key or PR link, never a task id.
+  - 4.5.3 Then `<docs> adr index` when an ADR was added or superseded, and `<docs> links`. Never `<docs> stamp`: an edit is not a refresh.
+  - 4.5.4 Never commit, push or switch branches. Tell Jorge the files changed, so he commits them on a branch.
+4.6 In a workspace, a decision belongs to the repo it was made in: use that repo's docs config and home.

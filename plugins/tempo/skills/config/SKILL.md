@@ -54,12 +54,16 @@ task:
       ticket_pattern: "\\b(POD-\\d+)\\b"
       sync: {assign: true, start: In Progress}
 ```
-2.6 Docs. `docs:` says where the project's own documentation lives. It MAY appear at the top of a workspace file (shared docs, relative to the workspace root), in a repo entry and in a repo's `config.yaml` (relative to the repo root). The paths of every block add up; `index` and `rules` come from the last block that sets them.
+2.6 Docs. `docs:` says where the project's own documentation lives. It MAY appear at the top of a workspace file (shared docs, relative to the workspace root), under the workspace `defaults:`, in a repo entry and in a repo's `config.yaml` (relative to the repo root). The paths of every block add up; `index`, `rules`, `home`, `adr` and `update` come from the last block that sets them.
   - 2.6.1 `paths`: each entry is a folder (every `.md`, `.mdx`, `.markdown`, `.rst`, `.txt`, `.adoc` file under it), a file, a glob (`docs/**/*.md`) or a regex over the root-relative path written `re:<regex>`.
   - 2.6.2 `exclude`: globs or `re:` regexes removed from the matches.
   - 2.6.3 `index`: file names listed first (default `index.md`, `README.md`).
   - 2.6.4 `rules`: true (default) makes rule-stating docs count for review (review-rules §1.6).
   - 2.6.5 Build output, dependency and VCS folders (`node_modules`, `build`, `.git`, `.tempo` ...) are never walked.
+  - 2.6.6 `home` (default `docs`): the repo-relative folder `/tempo:docs` writes the project docs in (docs skill §1). Its doc files are always listed, whatever `paths` says; `exclude` still applies.
+  - 2.6.7 `adr` (default `<home>/adr`): the repo-relative ADR folder (docs skill §3). Always listed, like `home`.
+  - 2.6.8 `update` (default true): TEMPO flows keep the docs current in the task branch (docs skill §7). false: flows still read the docs but never write them, and the review's docs checks are off.
+  - 2.6.9 `home`, `adr` and `update` are per repo. `check` fails them in a workspace file's top-level `docs:`, and fails a `home` or `adr` outside the repo.
 
 2.7 The CI tier. For a repo whose PR checks run the suites and a review:
   - `gates.full_bars: ci` makes every integrate LOCAL: the touched tests and their mirrors, one typecheck of the touched packages, lint. The final integrate alone also runs each touched package's whole unit-test folder and any LAST commands the standing decisions add, once per task, after the targeted set passes. Review, QA and CI fix rounds run the targeted set on the fix diff only; the PR's CI runs the whole suites. No build, no platform target, critical or not.
@@ -90,7 +94,7 @@ qa:
 2.9 Distill. `distill.suggest_after` (default 10) is how many finished sessions may pile up under `.tempo/` before the orchestrator suggests `/tempo:distill`, once per pile, at the end of a task. 0 never suggests it. A finished session is one `/tempo:distill` may clear: DONE with its PR merged, or a plan delivered (the distill skill, §2).
   - 2.9.1 `distill.abandoned_after_days` (default 30): a session that never shipped (FAILED, ABORTED, PR closed without merge, DONE with no PR) and has had no write for this many days is offered by `/tempo:distill` in its own list, cleared only with Jorge's explicit yes. 0 never offers them.
   - 2.9.2 `distill.archive_days` (default 90): folders in `.tempo/archive/` archived this many days ago are offered for deletion, with Jorge's explicit yes. 0 never prunes the archive.
-2.10 Language. `language` (top level; in a workspace file under `defaults:` or a repo entry) is a BCP 47 tag (`en`, `pt-BR`, `es`), default `en`. It is the language of everything TEMPO writes for the project. `language` covers the prose of the handoff documents in `.tempo/` (their fixed parts stay in English: document-standard §1.5), issues and tracker comments. `git.commit.language` covers commits. `pr.language` covers PR titles and bodies, the QA comment and every other PR comment.
+2.10 Language. `language` (top level; in a workspace file under `defaults:` or a repo entry) is a BCP 47 tag (`en`, `pt-BR`, `es`), default `en`. It is the language of everything TEMPO writes for the project. `language` covers the prose of the handoff documents in `.tempo/` (their fixed parts stay in English: document-standard §1.5), issues and tracker comments. Project docs follow the language of the docs already there, else `language`. `git.commit.language` covers commits. `pr.language` covers PR titles and bodies, the QA comment and every other PR comment.
   - 2.10.1 `git.commit.language` and `pr.language` default to `null`, which means `language`; set either only when commits or PRs use another language than the rest (a team that writes Jira in Portuguese and commits in English: `language: pt-BR`, `git.commit.language: en`). `resolve` and `names` print them filled in.
   - 2.10.1.1 Quote a tag YAML reads as something else: `language: "no"` (Norwegian; bare `no` is false).
   - 2.10.1.2 Before 0.41.0. A config `/tempo:init` wrote then may hold `git.commit.language: en` (it kept the `git` block whole); that pin still wins, so delete it when commits should follow `language`. A `pr.language: en` it detected was left out of the file as the old default, so PRs now follow `language`; `keys` shows it CHANGED, and an init rerun asks whether to pin it (init 3.3.1).
@@ -125,7 +129,7 @@ git:
 | `worktree.before_run` (no subcommand) | commands `tempo_run.py` runs at the root of a linked worktree before each command, never in the main checkout: clears what one run leaves that breaks the next. A failed step prints `BEFORE RUN: exit <n>: <step>` and the command still runs |
 | `<cfg> repos` | workspace repos in dependency order, with paths |
 | `<cfg> validation` | the workspace's `validation.steps` and `validation.teardown`, with `root` (the folder they run from), as JSON. NIL and exit 1 outside a workspace |
-| `<cfg> docs [--format json]` | the doc files `docs:` matches, one absolute path per line, index files first; warns on a path that does not exist |
+| `<cfg> docs [--format json]` | the doc files `docs:` matches plus every doc file under `docs.home` and `docs.adr`, one absolute path per line, index files first; warns on a path that does not exist. `--format json`: `{"rules", "files", "home", "adr", "update"}`, `home` and `adr` absolute |
 | `<cfg> migrate <.tempo/config.md>` | the legacy markdown config as YAML on stdout; unmapped lines as comments |
 | `<cfg> keys [<prefix> ...] [--format json]` | one line per schema key: `key  value  file  source  flag`. `file` is the last file that sets it (`default`, `workspace`, `config`, `local`, `unset`); `source` is what `/tempo:init` recorded; `flag` is `CHANGED` (the value differs from the record), `GUESS`, `UNRECORDED` or `-`. A prefix matches whole parts (`limits`, `pr.draft`) |
 | `<cfg> record --source detected\|answered\|guess\|default\|machine <key> ... [--note <why>]` | writes each key's resolved value and source to `.tempo/init-answers.yaml` (the main checkout's from a linked worktree). An unchanged entry keeps its date and the file is not rewritten. Exit 1 on a key the schema lacks |
