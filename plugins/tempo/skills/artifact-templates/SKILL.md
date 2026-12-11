@@ -34,6 +34,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `wo-NN.md` | `work-order.md` | architect | one builder; the verifier, for owners |
 | `report-NN.md` | `work-report.md` | builder | integrator |
 | `integration.md` | `integration.md` | integrator | reviewers, qa |
+| `integration-docs-N.md` | `integration.md` | integrator, a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP) |
 | `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |
 | `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER) | the order's builder (FIX), the SPEC reviewer |
 | `findings-rN.md` | `findings.md` | verifier | orchestrator, builders |
@@ -60,6 +61,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
     wo-01.md  report-01.md
     wo-02.md  report-02.md
     integration.md
+    integration-docs-1.md (a doc-only fix integrate)
     review/correctness-r1.md  review/security-r1.md  review/spec-r1.md
     findings-r1.md
     qa-r1.md

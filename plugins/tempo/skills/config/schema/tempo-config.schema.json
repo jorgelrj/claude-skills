@@ -829,7 +829,7 @@
         },
         "update": {
           "type": "boolean",
-          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7); with no active home, only the docs already listed, and no new doc or ADR. false: flows read the docs but never write them, and the review's docs checks are off. Per repo: not in a workspace file's top-level docs."
+          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7); with no active home, only the docs already listed, and no new doc or ADR. false: TEMPO's own doc upkeep is off (Spec §10 items, the review's docs checks, the docs sweep; docs skill §7.6.1); a doc edit the request asks for is still made. Per repo: not in a workspace file's top-level docs."
         }
       }
     },

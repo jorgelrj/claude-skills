@@ -11,6 +11,7 @@ Inputs: {{report-nn.md list}} · Issued by: integrator
 ## 3 Conflicts
 - `{{path}}`: {{how it was resolved, or RETURNED TO BUILD}}. NIL if none.
 - RENUMBERED `{{old ADR path}}` -> `{{new ADR path}}`: {{the base took NNNN | both new in this task, kept the one added first}}. Only when the Docs step renumbered an ADR.
+- ADR-REF `{{file}}:{{line}}` ADR-{{old}}: left as it is, it may mean either ADR. Only when two new ADRs shared the number.
 
 ## 4 Verification
 - Bars: {{FULL | NARROW | LOCAL | NONE}}: {{the packages, or the WHY of NONE}}

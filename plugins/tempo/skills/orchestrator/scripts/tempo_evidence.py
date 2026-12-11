@@ -19,8 +19,8 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR. --doc-only-move accepts another
-                    tree: the orchestrator passes it only after checking that every path changed since the QA head
-                    is doc-only (3.12), and the comment's footer says only docs changed after QA. --labels is a JSON
+                    tree: the orchestrator passes it only after `tempo_config.py bars` printed BARS: NONE for every
+                    path changed since the QA head (3.12), and the comment's footer says only docs changed after QA. --labels is a JSON
                     object that
                     translates the comment's fixed words (the keys `labels` prints) into the project's `language`;
                     a key it leaves out stays English, and each value keeps the English one's {placeholders}.

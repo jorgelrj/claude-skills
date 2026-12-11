@@ -65,7 +65,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 2.1 A DOCS finding needs no test: fix the doc by the BUILD 7.1.1 rules, then show with a grep that the old wording is gone.
 3. Change only files in your order's §3 IN, plus the BUILD step 5 exceptions (a doc file a finding, QA note or stale line sent to this order names: doc edits only). IF a fix needs another file or changes a criterion, THEN stop and report BLOCKED.
 4. Run every §5 Verification command. Commit:
-   - 4.1 IF fold fixes is true and the PR is not open yet, THEN commit each fix as `git commit --fixup=<hash>`, where `<hash>` is this task's commit that introduced the code you fix (`git log --format='%h %s' <base>..HEAD -- <path>`, or `git blame` on the line). The fixup is squashed into that commit before the PR. A fix that spans two such commits gets one fixup per commit.
+   - 4.1 IF fold fixes is true and the PR is not open yet, THEN commit each fix as `git commit --fixup=<hash>`, where `<hash>` is this task's commit that introduced the code you fix (`git log --format='%h %s' <base>..HEAD -- <path>`, or `git blame` on the line). The fixup is squashed into that commit before the PR. A fix that spans two such commits gets one fixup per commit. IF no task commit touched the file (a doc routed to this FIX), THEN commit it as in BUILD, type `docs`, not as a fixup.
    - 4.2 Otherwise commit as in BUILD.
 5. Update `report-NN.md`: add one bullet per finding to §5 Deviations: `F-n: fixed in <path:line>, test <name>`.
 

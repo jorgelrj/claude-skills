@@ -10,8 +10,11 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --adr A   an ADR folder, repo-relative (default <home>/adr). An absolute --home or --adr inside R is made
             relative; one outside R is exit 2. status and links take --adr more than once (per-area ADR
             folders): the first is the default. Every other command works on one folder: a second --adr is exit 2.
-  An ADR file is NNNN-title.md, with an optional ADR prefix (ADR-001-x.md, adr_0001_x.md; 1 to 5 digits, - or _
-  after the number), or YYYY-MM-DD-title.md. Number 0 and any name holding "template" are not ADRs.
+  An ADR file is NNNN-title.md or NNNN.md, with an optional ADR prefix (ADR-001-x.md, adr_0001_x.md, ADR-001.md;
+  1 to 5 digits, - or _ before the title), or YYYY-MM-DD-title.md. Number 0, any name holding "template", and a
+  year-like 19NN-/20NN- name followed by a non-digit (2023-notes.md) in a folder whose other ADRs are not 4 digits
+  wide are not ADRs.
+  --repo may be a subfolder of a git repo: paths are relative to it.
 
   status [--format text|json] [--docs-file F]
       HOME: <abs> EXISTS|MISSING
@@ -19,7 +22,8 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     <!-- tempo-docs: building --> (a build not finished)
       STAMP: <sha12> <date> | STAMP: NONE
       STAMP: <sha12> <date> UNKNOWN, using <sha12>|ROOT
-                                                    the stamp commit is not in history: UNCOVERED counts
+                                                    the stamp commit is missing or HEAD does not descend from
+                                                    it (a squash-merged branch): STALE and UNCOVERED count
                                                     from the last commit before <date> (ROOT: none, every
                                                     file counts)
       SHALLOW                                       a shallow clone: history is cut, STALE undercounts; a doc
@@ -30,13 +34,14 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       STALE <doc> <- <path>[, <path> ...] (<n> commits)
                                                     paths the doc cites that n commits changed after their
                                                     base. A cited path's base is the latest of: the stamp
-                                                    commit when HEAD descends from it (or the UNKNOWN
-                                                    fallback commit), the last commit that changed both the
-                                                    doc and the path, the doc's first commit. So a doc edit
+                                                    commit (or the UNKNOWN fallback commit), the last commit
+                                                    that changed both the doc and the path, the doc's first
+                                                    commit. The doc's history follows renames, and a commit
+                                                    that only renames it does not count. So a doc edit
                                                     acknowledges only the paths its own commit changed, and
                                                     a new stamp acknowledges every doc.
-      GONE <doc> <- <path>                          a cited path git tracked at the doc's last commit and
-                                                    does not track at HEAD
+      GONE <doc> <- <path>                          a cited path git does not track at HEAD that was in the
+                                                    tree of any commit that changed the doc
       UNCOVERED <dir>                               only with a STAMP: a source folder (depth 2 at most)
                                                     added to or changed since the stamp, still at HEAD, that
                                                     no doc cites; 20 at most, then UNCOVERED ... <n> more
@@ -49,12 +54,13 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       folders left out), plus each file listed in F (docs.txt, one path per line) that lies in the repo.
       A doc cites a path with backticks (`src/api/`, `src/a.ts:12:5`, `app/[id]/page.tsx`) or a markdown
       link, inline or a reference definition `[id]: path` (resolved from the doc's folder, %-decoded). Fenced
-      code (closed only by the same character, at least as long), indented code outside lists and HTML
-      comments are not read. Paths inside the home, an ADR folder or the doc list are not citations. A doc is
-      judged by its commits: an edit not yet committed still shows STALE. A .md file directly in an ADR folder
-      (ADRs, index.md, README.md) is never judged STALE or GONE; its citations count for UNCOVERED and its
-      links are checked. --format json prints the same data as one object (stamp.found false and stamp.base
-      for UNKNOWN; adr the default folder, adrs every folder; shallow true|false).
+      code (closed only by the same character, at least as long; in a list, at any indent), indented code
+      outside lists and HTML comments are not read. Paths inside the home, an ADR folder or the doc list are
+      not citations. A doc is judged by its commits: an edit not yet committed still shows STALE. A .md file
+      under an ADR folder (ADRs, index.md, README.md, subfolders) is never judged STALE or GONE; its citations
+      count for UNCOVERED and its links are checked. --format json prints the same data as one object
+      (stamp.found false and stamp.base for UNKNOWN; adr the default folder, adrs every folder; shallow
+      true|false).
   adr next --title T [--title T ...]
       ADR: <repo-relative path> NUMBER <NNNN>       one line per title, consecutive numbers; creates nothing.
                                                     Width, prefix and separator: the existing files' (most
@@ -63,15 +69,20 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     number, and no ADR-DUP
   adr list
       <NNNN> <status> <title> <file>                one line per ADR, in number order; then ADR-LIST: <n>
-  adr index [--check]
+  adr index [--check] [--adopt]
       ADR-INDEX: <abs> <count>                      rewrites the table between <!-- tempo-docs:adr-index -->
                                                     and <!-- /tempo-docs:adr-index --> in <adr>/index.md,
                                                     creating the file (and folder) when missing
+      ADR-INDEX: <abs> <count> FOREIGN              without --check on a hand-kept index (as below):
+                                                    writes nothing. --adopt appends the markers and the
+                                                    table to index.md anyway
       ADR-INDEX: <abs> <count> CURRENT|OUTDATED|FOREIGN
                                                     --check: writes nothing; OUTDATED when the file is
                                                     missing or its table differs from the ADR files;
-                                                    FOREIGN when it exists without the index markers
-                                                    (a hand-kept index: do not run adr index on it)
+                                                    FOREIGN when it exists without the index markers, or
+                                                    when it is missing and the folder holds a README.md
+                                                    (<abs> is then the README): a hand-kept index, do not
+                                                    run adr index on it
   adr merge --from <folder> [--dry-run]
       MERGED <old> -> <new> ADR-<old> -> ADR-<new>  each ADR of <folder> (number order, then date-named), moved
                                                     into --adr with the next number as adr next gives it (a
@@ -90,7 +101,9 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   move --from <path> --to <path> [--dry-run]
       MOVED <from> -> <to>                          per file: git mv (an untracked file: renamed). Exit 2 when
                                                     --to exists, a path is outside the repo, or a moved file
-                                                    has uncommitted changes
+                                                    has uncommitted changes that no earlier move or adr merge
+                                                    made (each records the files it renames or edits in
+                                                    <git dir>/tempo-docs-touched; stamp clears that list)
       RELINKED <file>:<line>                        a rewritten markdown link (inline, angled, reference
                                                     definition, image; anchor kept) in a tracked *.md or *.mdx
                                                     file that resolved to a moved path, a link inside a moved
@@ -104,7 +117,8 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       STAMP: <sha12> <date>                         writes or replaces index.md's last line
                                                     <!-- tempo-docs: refreshed <sha12> <YYYY-MM-DD> -->
                                                     and drops a <!-- tempo-docs: building --> line
-                                                    (S default HEAD, today's date). index.md missing: exit 2
+                                                    (S default HEAD, today's date) and clears the
+                                                    tempo-docs-touched list. index.md missing: exit 2
   links [--docs-file F]
       BROKEN <doc>:<line> <target> ...  then  LINKS: OK | LINKS: BROKEN <n>
 
@@ -131,7 +145,8 @@ MARKER_RE = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+([0-9a-fA-F]{7,40})\s+
 BUILDING_RE = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")
 IDX_OPEN = "<!-- tempo-docs:adr-index -->"
 IDX_CLOSE = "<!-- /tempo-docs:adr-index -->"
-ADR_NUM_RE = re.compile(r"(?i)^((?:adr[-_]?)?)(\d{1,5})([-_]).+\.md$")
+ADR_NUM_RE = re.compile(r"(?i)^((?:adr[-_]?)?)(\d{1,5})(?:([-_]).+)?\.md$")
+YEAR_RE = re.compile(r"^(?:19|20)\d\d-\D")
 ADR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-.+\.md$")
 ADR_REF_RE = re.compile(r"\bADR[-\s]?(\d{1,5})\b")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -150,16 +165,19 @@ MD_EXT = (".md", ".mdx")
 UNCOVERED_CAP = 20
 DEFAULT_WIDTH = 4
 TEXT_MAX = 2_000_000
+BINARY_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tgz", ".jar", ".class",
+              ".so", ".dylib", ".dll", ".exe", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".mov", ".wasm")
+TOUCHED = "tempo-docs-touched"
 
 
 class Fail(Exception):
     pass
 
 
-def git(repo, *args):
+def git(repo, *args, stdin=None):
     """stdout of a git call in `repo`, or None when it fails."""
     r = subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args], capture_output=True,
-                       text=True, encoding="utf-8", errors="replace")
+                       input=stdin, text=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -180,6 +198,14 @@ class Ctx:
         self.adrs = list(dict.fromkeys(self.inner("--adr", x) for x in a.adr or ())) or [self.home / "adr"]
         self.adr = self.adrs[0]
         self.index = self.home / "index.md"
+        self._prefix = None
+
+    @property
+    def prefix(self):
+        """The repo's path inside its git repo ("" at the top, "app/" for a subfolder)."""
+        if self._prefix is None:
+            self._prefix = (git(self.repo, "rev-parse", "--show-prefix") or "").strip()
+        return self._prefix
 
     def inner(self, flag, value):
         """A path inside the repo: repo-relative, or absolute inside --repo."""
@@ -206,16 +232,6 @@ def write_nl(path, text, nl):
         f.write(text.replace("\n", nl))
 
 
-def parse_log(out):
-    """[(sha, [files])] from `git log --format=%x01%H --name-only`."""
-    res = []
-    for chunk in (out or "").split("\x01")[1:]:
-        lines = [l for l in chunk.splitlines() if l.strip()]
-        if lines:
-            res.append((lines[0], lines[1:]))
-    return res
-
-
 # ---------- ADRs ----------
 
 def adr_files(folder):
@@ -235,6 +251,9 @@ def adr_files(folder):
         m = ADR_NUM_RE.match(p.name)
         if m and int(m.group(2)):
             nums.append((int(m.group(2)), m.group(2), p))
+    years = [t for t in nums if YEAR_RE.match(t[2].name)]
+    if years and not any(len(t[1]) == 4 for t in nums if t not in years):
+        nums = [t for t in nums if t not in years]  # 2023-notes.md beside 001-x.md: a note, not ADR 2023
     nums.sort(key=lambda t: (t[0], t[2].name))
     dates.sort(key=lambda t: t[2].name)
     return len(dates) > len(nums), nums + dates
@@ -259,7 +278,7 @@ def adr_width(files):
 def adr_style(files):
     """(prefix, separator) the folder's numbered files use most, e.g. ("ADR-", "-"); else ("", "-")."""
     ms = [ADR_NUM_RE.match(p.name) for _, _, p in adr_numbered(files)]
-    return most_common([(m.group(1), m.group(3)) for m in ms], ("", "-"))
+    return most_common([(m.group(1), m.group(3) or "-") for m in ms], ("", "-"))
 
 
 def adr_next(dated, files):
@@ -271,11 +290,11 @@ def adr_next(dated, files):
 
 
 def adr_name(dated, files, label, rest):
-    """File name for an ADR labelled `label` whose name after the number is `rest` (slug.md)."""
+    """File name for an ADR labelled `label` whose name after the number is `rest` (slug.md; None: no title)."""
     if dated:
         return f"{label}-{rest}"
     prefix, sep = adr_style(files)
-    return f"{prefix}{label}{sep}{rest}"
+    return f"{prefix}{label}{sep}{rest}" if rest else f"{prefix}{label}.md"
 
 
 def slug(title):
@@ -336,7 +355,8 @@ def cmd_adr_index(ctx, a):
     esc = lambda s: s.replace("|", "\\|")
     for _, label, p in files:
         title, status = adr_meta(p)
-        rows.append(f"| [{label}]({p.name}) | {esc(title)} | {esc(status)} |")
+        target = quote(p.name) if re.search(r"[\s()<>|\\%]", p.name) else p.name
+        rows.append(f"| [{label}]({target}) | {esc(title)} | {esc(status)} |")
     block = "\n".join([IDX_OPEN, *rows, IDX_CLOSE])
     path = ctx.adr / "index.md"
     try:
@@ -352,9 +372,19 @@ def cmd_adr_index(ctx, a):
         else:
             new = text.rstrip("\n") + "\n\n" + block + "\n"
         if a.check:
+            readme = next((x for x in ctx.adr.iterdir() if x.name.lower() == "readme.md" and x.is_file()),
+                          None) if ctx.adr.is_dir() and not path.exists() else None
+            if readme:
+                print(f"ADR-INDEX: {readme} {len(files)} FOREIGN")
+                return
             state = ("OUTDATED" if not path.exists() else "FOREIGN" if not has_markers(text)
                      else "CURRENT" if new == text else "OUTDATED")
             print(f"ADR-INDEX: {path} {len(files)} {state}")
+            return
+        foreign = (path.exists() and not has_markers(text)) or (not path.exists() and ctx.adr.is_dir() and any(
+            x.name.lower() == "readme.md" and x.is_file() for x in ctx.adr.iterdir()))
+        if foreign and not a.adopt:
+            print(f"ADR-INDEX: {path} {len(files)} FOREIGN")
             return
         if new != text or not path.exists():
             write_nl(path, new, nl)
@@ -387,6 +417,9 @@ def cmd_stamp(ctx, a):
         kept.pop()
     kept += ["", f"<!-- tempo-docs: refreshed {sha} {today} -->"]
     write_nl(ctx.index, "\n".join(kept) + "\n", nl)
+    t = touched_file(ctx)
+    if t:
+        t.unlink(missing_ok=True)
     print(f"STAMP: {sha} {today}")
 
 
@@ -422,19 +455,19 @@ def doc_set(ctx, docs_file):
 
 
 def prose_lines(text):
-    """(line number, line) of prose: fenced code (closed by a fence of the same character, at least as long),
-    indented code outside lists and HTML comments (over several lines too) left out."""
+    """(line number, line) of prose: fenced code (closed by a fence of the same character, at least as long;
+    in a list at any indent), indented code outside lists and HTML comments (over several lines too) left out."""
     fence, in_comment, in_list, prev_blank, prev_code = None, False, False, True, False
     for i, line in enumerate(text.split("\n"), 1):
         if fence:
-            m = FENCE_RE.match(line)
+            m = FENCE_RE.match(line.lstrip() if fence[2] else line)
             if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1] and not m.group(2).strip():
                 fence, prev_blank, prev_code = None, True, False
             continue
         if not in_comment:
-            m = FENCE_RE.match(line)
+            m = FENCE_RE.match(line.lstrip() if in_list else line)  # a list item's fence may sit at any indent
             if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-                fence = (m.group(1)[0], len(m.group(1)))
+                fence = (m.group(1)[0], len(m.group(1)), in_list)
                 continue
             if line.startswith(("    ", "\t")) and line.strip() and not in_list and (prev_blank or prev_code):
                 prev_blank, prev_code = False, True
@@ -552,17 +585,48 @@ def tree_paths(ctx, rev="HEAD"):
 
 
 def stamp_base(ctx, stamp):
-    """(found, base): the stamp commit when git has it, else the last commit before the stamp date
+    """(found, base): the stamp commit when HEAD descends from it, else the last commit before the stamp date
     ("ROOT" when there is none: every file counts as changed)."""
-    if git(ctx.repo, "cat-file", "-e", f"{stamp[0]}^{{commit}}") is not None:
+    if (git(ctx.repo, "cat-file", "-e", f"{stamp[0]}^{{commit}}") is not None
+            and git(ctx.repo, "merge-base", "--is-ancestor", stamp[0], "HEAD") is not None):
         return True, stamp[0]
     b = (git(ctx.repo, "rev-list", "-1", f"--before={stamp[1]} 00:00:00", "HEAD") or "").strip()
     return False, b[:12] or "ROOT"
 
 
-def commits_since(ctx, since):
-    """[(sha, [files])] for since..HEAD."""
-    return parse_log(git(ctx.repo, "log", "--no-renames", "--format=%x01%H", "--name-only", f"{since}..HEAD"))
+def doc_history(ctx, drel):
+    """[(sha, pure rename)] of the commits that changed the doc, newest first, following renames."""
+    out = git(ctx.repo, "log", "--follow", "--format=%x01%H", "--name-status", "--", drel)
+    res = []
+    for chunk in (out or "").split("\x01")[1:]:
+        lines = [l for l in chunk.splitlines() if l.strip()]
+        if lines:
+            res.append((lines[0], any(l.split("\t", 1)[0] == "R100" for l in lines[1:])))
+    return res
+
+
+def code_log(ctx, firsts):
+    """[(sha, parents, files)] children first, for every commit after the firsts' merge base (a superset of
+    each first..HEAD)."""
+    mb = (git(ctx.repo, "merge-base", "--octopus", *firsts) or "").strip()
+    out = git(ctx.repo, "log", "--no-renames", "--relative", "--topo-order", "--format=%x01%H %P", "--name-only",
+              f"{mb}..HEAD" if mb else "HEAD")
+    res = []
+    for chunk in (out or "").split("\x01")[1:]:
+        lines = [l for l in chunk.splitlines() if l.strip()]
+        if lines:
+            head = lines[0].split()
+            res.append((head[0], head[1:], lines[1:]))
+    return res
+
+
+def gone_paths(ctx, queries):
+    """{(doc, path)} for each (doc, paths, commits) query whose path is in the tree of one of the commits."""
+    asks = [(d, p, f"{c}:{ctx.prefix}{p}") for d, ps, cs in queries for p in ps for c in cs]
+    if not asks:
+        return set()
+    out = (git(ctx.repo, "cat-file", "--batch-check", stdin="".join(f"{x}\n" for _, _, x in asks)) or "")
+    return {(d, p) for (d, p, _), r in zip(asks, out.splitlines()) if not r.endswith(" missing")}
 
 
 def shallow_bounds(ctx):
@@ -583,13 +647,54 @@ def is_doc_path(ctx, p, doc_rels):
 
 
 def is_adr(ctx, d):
-    """Any .md directly in an ADR folder (ADRs, index.md, README.md): never judged."""
-    return d.parent in ctx.adrs and d.suffix.lower() == ".md"
+    """Any .md under an ADR folder (ADRs, index.md, README.md, superseded/): never judged."""
+    return d.suffix.lower() == ".md" and any(inside(rel(ctx.repo, d), rel(ctx.repo, a)) for a in ctx.adrs)
 
 
 def adr_info(ctx, folder):
     dated, files = adr_files(folder)
     return {"path": str(folder), "exists": folder.is_dir(), "count": len(files), "next": adr_next(dated, files)}
+
+
+def stale_docs(ctx, judged, floor):
+    """[{doc, paths, commits}] from [(doc, its commits newest first without pure renames, live cited paths)].
+    One log of every commit after the docs' first commits, indexed per cited path; a commit counts for a path
+    when it is not an ancestor of any of the path's bases (first, floor, last commit of the doc and the path)."""
+    log = code_log(ctx, sorted({real[-1] for _, real, _ in judged}))
+    wanted = set().union(*(live for _, _, live in judged))
+    touches = {}
+    for sha, _, files in log:
+        for f in files:
+            parts = f.split("/")
+            for i in range(1, len(parts) + 1):
+                k = "/".join(parts[:i])
+                if k in wanted:
+                    touches.setdefault(k, set()).add(sha)
+    plans, bases = [], set()
+    for drel, real, live in judged:
+        for p in sorted(live):
+            t = touches.get(p)
+            if not t:
+                continue
+            b = {x for x in (real[-1], floor, next((s for s in real if s in t), None)) if x}
+            bases |= b
+            plans.append((drel, p, b))
+    bit = {b: 1 << i for i, b in enumerate(sorted(bases))}
+    anc = {}  # commit -> bits of the bases it is an ancestor of (or is)
+    for sha, parents, _ in log:
+        m = anc.get(sha, 0) | bit.get(sha, 0)
+        anc[sha] = m
+        for q in parents:
+            anc[q] = anc.get(q, 0) | m
+    stale = {}
+    for drel, p, b in plans:
+        bm = sum(bit[x] for x in b)
+        hits = {c for c in touches[p] if not anc.get(c, 0) & bm}
+        if hits:
+            paths, commits = stale.setdefault(drel, (set(), set()))
+            paths.add(p)
+            commits |= hits
+    return [{"doc": d, "paths": sorted(ps), "commits": len(cs)} for d, (ps, cs) in stale.items()]
 
 
 def status(ctx, docs_file):
@@ -599,11 +704,9 @@ def status(ctx, docs_file):
     doc_rels = {rel(ctx.repo, d) for d in docs}
     stamp = read_stamp(ctx)
     found, base = stamp_base(ctx, stamp) if stamp and has_head else (False, None)
-    floor = None  # R1 (a): the stamp commit HEAD descends from, or the UNKNOWN fallback commit
-    if found and git(ctx.repo, "merge-base", "--is-ancestor", base, "HEAD") is not None:
-        floor = base
-    elif stamp and not found and base not in (None, "ROOT"):
-        floor = base
+    floor = None  # the stamp commit HEAD descends from, or the UNKNOWN fallback commit
+    if base not in (None, "ROOT"):
+        floor = (git(ctx.repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}") or "").strip() or None
     shallow, bounds = shallow_bounds(ctx) if has_head else (False, set())
     index_text = ctx.index.read_text(encoding="utf-8", errors="replace") if ctx.index.is_file() else None
     adrs = [adr_info(ctx, f) for f in ctx.adrs]
@@ -617,8 +720,7 @@ def status(ctx, docs_file):
         "adr": adrs[0], "adrs": adrs,
         "new": [], "stale": [], "gone": [], "uncovered": [], "uncovered_more": 0, "adr_dup": [], "broken": [],
     }
-    all_cites = set()
-    since, after, trees = {}, {}, {}
+    all_cites, judged, gone_q = set(), [], []
     for d in docs:
         drel = rel(ctx.repo, d)
         text = d.read_text(encoding="utf-8", errors="replace")
@@ -628,38 +730,23 @@ def status(ctx, docs_file):
         all_cites |= live
         if is_adr(ctx, d):  # never edited: its citations count for UNCOVERED, it is never judged
             continue
-        hist = parse_log(git(ctx.repo, "log", "--full-diff", "--no-renames", "--format=%x01%H", "--name-only",
-                             "--", drel)) if has_head else []
+        hist = doc_history(ctx, drel) if has_head else []
         if not hist or hist[0][0] in bounds:
             res["new"].append(drel)
             continue
-        last, first = hist[0][0], hist[-1][0]
         if cites - tracked:
-            if last not in trees:
-                trees[last] = tree_paths(ctx, last)
-            was_files, was_dirs = trees[last]
-            res["gone"] += [{"doc": drel, "path": p} for p in sorted(cites - tracked)
-                            if p in (was_files or ()) or p in (was_dirs or ())]
-        if first not in since:
-            since[first] = commits_since(ctx, first)
-        hit_paths, hit_commits = set(), set()
-        for p in live:
-            both = next((s for s, fs in hist if any(inside(f, p) for f in fs)), None)
-            bases = frozenset(b for b in (first, floor, both) if b)
-            if bases != {first} and bases not in after:
-                after[bases] = set((git(ctx.repo, "rev-list", "HEAD", "--not", *sorted(bases)) or "").split())
-            for sha, changed in since[first]:
-                if (bases == {first} or sha in after[bases]) and any(inside(f, p) for f in changed):
-                    hit_paths.add(p)
-                    hit_commits.add(sha)
-        if hit_paths:
-            res["stale"].append({"doc": drel, "paths": sorted(hit_paths), "commits": len(hit_commits)})
+            gone_q.append((drel, sorted(cites - tracked), [s for s, _ in hist]))
+        judged.append((drel, [s for s, pure in hist if not pure] or [hist[-1][0]], live))
+    found_gone = gone_paths(ctx, gone_q)
+    res["gone"] = [{"doc": d, "path": p} for d, ps, _ in gone_q for p in ps if (d, p) in found_gone]
+    if judged:
+        res["stale"] = stale_docs(ctx, judged, floor)
     if base:
         if base == "ROOT":
             changed = sorted(files_at_head)
         else:
-            changed = (git(ctx.repo, "diff", "--no-renames", "--diff-filter=d", "--name-only", "-z", base, "HEAD")
-                       or "").split("\0")
+            changed = (git(ctx.repo, "diff", "--no-renames", "--relative", "--diff-filter=d", "--name-only", "-z",
+                           base, "HEAD") or "").split("\0")
         keys = set()
         for f in filter(None, changed):
             parts = f.split("/")[:-1]
@@ -805,18 +892,30 @@ def rewrite_line(line, dest_fn, tick_fn, text_fn=None):
     return "".join(out), n
 
 
-def plan_edits(ctx, moved_files, mover, per_file=None):
+def needles(olds):
+    """A regex matching any text that may refer to one of the moved paths: each basename, raw or %-encoded."""
+    names = {posixpath.basename(o) for o in olds}
+    names |= {quote(n) for n in names}
+    return re.compile("|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)))
+
+
+def plan_edits(ctx, moved_files, mover, olds, per_file=None):
     """Rewrite in memory every tracked Markdown file and each moved one: links to moved paths, links inside
-    moved files, backticked citations. per_file: {old path: (text_fn, post_fn)} for extra edits.
+    moved files, backticked citations. olds: the moved paths (a file naming none of their basenames is
+    skipped). per_file: {old path: (text_fn, post_fn)} for extra edits.
     Returns ({old path: (text, newline)} for changed files, [(new path, line)] per rewritten link)."""
+    moved = set(moved_files)
     mds = {f for f in ls_files(ctx) if f.lower().endswith(MD_EXT)}
-    mds |= {f for f in moved_files if f.lower().endswith(MD_EXT)}
+    mds |= {f for f in moved if f.lower().endswith(MD_EXT)}
+    hint = needles(olds)
     edits, relinked = {}, []
     for f in sorted(mds):
         path = ctx.repo / f
         if not path.is_file():
             continue
         text, nl = read_nl(path)
+        if f not in moved and not hint.search(text):
+            continue
         f_new = mover(f) or f
         text_fn, post_fn = (per_file or {}).get(f, (None, None))
         lines = text.split("\n")
@@ -833,38 +932,81 @@ def plan_edits(ctx, moved_files, mover, per_file=None):
     return edits, relinked
 
 
-def text_lines(ctx, f):
-    """Lines of a tracked text file (None for a binary, missing or huge one)."""
+def read_text(ctx, f):
+    """A tracked text file's text with \\n newlines (None for a binary, missing or huge one)."""
+    if f.lower().endswith(BINARY_EXT):
+        return None
     try:
         data = (ctx.repo / f).read_bytes()
     except OSError:
         return None
     if len(data) > TEXT_MAX or b"\0" in data[:8000]:
         return None
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n")
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
-def path_refs(ctx, olds, folder, mover):
-    """(file, line, old) per mention of a moved path in a tracked non-Markdown text file. A one-segment folder
-    counts only followed by a slash."""
-    pats = []
-    for old in olds:
-        tail = "/" if folder and "/" not in old else r"(?![\w-]|\.\w)"
-        pats.append((old, re.compile(r"(?:(?<=\./)|(?<![\w./-]))" + re.escape(old) + tail)))
-    out = []
+def scan_refs(ctx, olds, folder, mover, adr_olds=None, skip=(), target=None):
+    """One read of each tracked text file. (file, line, old) per mention of a moved path in a non-Markdown file
+    (a one-segment folder counts only followed by a slash); with adr_olds {number: label}, then (file, line,
+    ADR-<label>) per mention of a merged ADR's number outside the skip files (a target ADR's header and a
+    Formerly: line left out)."""
+    alts = [f"(?P<p{i}>{re.escape(o)})" + ("/" if folder and "/" not in o else r"(?![\w-]|\.\w)")
+            for i, o in enumerate(olds)]
+    pat = re.compile(r"(?:(?<=\./)|(?<![\w./-]))(?:" + "|".join(alts) + ")")
+    hint = needles(olds)
+    paths, adrs = [], []
     for f in ls_files(ctx):
-        if f.lower().endswith(MD_EXT):
+        want_path = not f.lower().endswith(MD_EXT)
+        want_adr = bool(adr_olds) and f not in skip
+        text = read_text(ctx, f) if want_path or want_adr else None
+        if text is None:
             continue
-        lines = text_lines(ctx, f)
-        for n, line in enumerate(lines or (), 1):
-            out += [(mover(f) or f, n, old) for old, pat in pats if pat.search(line)]
-    return out
+        want_path = want_path and hint.search(text)
+        want_adr = want_adr and "ADR" in text
+        if not (want_path or want_adr):
+            continue
+        in_target = posixpath.dirname(f) == target
+        for n, line in enumerate(text.split("\n"), 1):
+            if want_path:
+                for i in sorted({int(m.lastgroup[1:]) for m in pat.finditer(line)}):
+                    paths.append((mover(f) or f, n, olds[i]))
+            if want_adr and not (line.startswith("Formerly: ") or (in_target and line.startswith("# "))):
+                for num in dict.fromkeys(int(m.group(1)) for m in ADR_REF_RE.finditer(line)):
+                    if num in adr_olds:
+                        adrs.append((f, n, f"ADR-{adr_olds[num]}"))
+    return paths + adrs
+
+
+def touched_file(ctx):
+    """<git dir>/tempo-docs-touched: the files earlier moves and merges renamed or edited, one per line from the
+    git root; None outside git."""
+    g = git(ctx.repo, "rev-parse", "--absolute-git-dir")
+    return Path(g.strip()) / TOUCHED if g and g.strip() else None
+
+
+def touched(ctx):
+    t = touched_file(ctx)
+    try:
+        return set(t.read_text(encoding="utf-8").splitlines()) if t else set()
+    except OSError:
+        return set()
 
 
 def dirty(ctx, paths):
-    """Tracked files among paths with uncommitted changes (staged or not)."""
-    out = git(ctx.repo, "status", "--porcelain", "-z", "--", *paths) or ""
-    return [e[3:] for e in out.split("\0") if len(e) > 3 and e[2] == " " and e[:2] != "??"]
+    """Tracked files among paths with uncommitted changes (staged or not) that no earlier move or merge made."""
+    out = (git(ctx.repo, "status", "--porcelain", "-z", "--", *paths) or "").split("\0")
+    ours, bad, i = touched(ctx), [], 0
+    while i < len(out):
+        e = out[i]
+        i += 1
+        if len(e) < 4 or e[:2] == "??":
+            continue
+        if e[0] in "RC":
+            i += 1  # the rename's source path
+        p = e[3:]  # porcelain paths are from the git root
+        if p not in ours:
+            bad.append(p[len(ctx.prefix):] if p.startswith(ctx.prefix) else p)
+    return bad
 
 
 def apply_moves(ctx, moves, edits, mover):
@@ -879,6 +1021,11 @@ def apply_moves(ctx, moves, edits, mover):
                 os.replace(ctx.repo / old, ctx.repo / new)
         for old, (text, nl) in edits.items():
             write_nl(ctx.repo / (mover(old) or old), text, nl)
+        t = touched_file(ctx)
+        if t:
+            done = dict.fromkeys([n for _, n in moves] + [mover(o) or o for o in edits])
+            with open(t, "a", encoding="utf-8") as fh:
+                fh.write("".join(f"{ctx.prefix}{p}\n" for p in done))
     except OSError as e:
         raise Fail(f"cannot move: {e}")
 
@@ -916,8 +1063,8 @@ def cmd_move(ctx, a):
         raise Fail(f"uncommitted changes in {', '.join(bad)}; commit or stash them first")
     mover = lambda p: d + p[len(s):] if inside(p, s) else None
     moves = [(f, mover(f)) for f in files]
-    edits, relinked = plan_edits(ctx, files, mover)
-    refs = path_refs(ctx, [s], src.is_dir(), mover)
+    edits, relinked = plan_edits(ctx, files, mover, [s])
+    refs = scan_refs(ctx, [s], src.is_dir(), mover)
     for old, new in moves:
         print(f"MOVED {old} -> {new}")
     for f, n in relinked:
@@ -949,7 +1096,9 @@ def cmd_adr_merge(ctx, a):
         if ADR_DATE_RE.match(p.name):
             rest, new_label = p.name[11:], old_label if dated else label
         else:
-            rest, new_label = p.name[ADR_NUM_RE.match(p.name).end(3):], today if dated else label
+            m = ADR_NUM_RE.match(p.name)
+            rest = p.name[m.end(3):] if m.group(3) else (slug(adr_meta(p)[0]) + ".md" if dated else None)
+            new_label = today if dated else label
             renum.setdefault(n, new_label)
         if not dated:
             label = str(int(label) + 1).zfill(len(label))
@@ -978,19 +1127,8 @@ def cmd_adr_merge(ctx, a):
         return fn
 
     per_file = {old: (sib, post(ol, nl)) for old, _, ol, nl in rows}
-    edits, relinked = plan_edits(ctx, list(own), mover, per_file)
-    refs = [(f, n, old) for f, n, old in path_refs(ctx, list(own), False, mover)]
-    olds = {n: lab for n, lab, p in adr_numbered(files)}
-    for f in ls_files(ctx):
-        if f in own:
-            continue
-        in_target = posixpath.dirname(f) == target
-        for n, line in enumerate(text_lines(ctx, f) or (), 1):
-            if line.startswith("Formerly: ") or (in_target and line.startswith("# ")):
-                continue  # a target ADR's own header or an earlier merge's note
-            for num in dict.fromkeys(int(m.group(1)) for m in ADR_REF_RE.finditer(line)):
-                if num in olds:
-                    refs.append((f, n, f"ADR-{olds[num]}"))
+    edits, relinked = plan_edits(ctx, list(own), mover, list(own), per_file)
+    refs = scan_refs(ctx, list(own), False, mover, {n: lab for n, lab, _ in adr_numbered(files)}, own, target)
     for old, new, ol, nl in rows:
         print(f"MERGED {old} -> {new} ADR-{ol} -> ADR-{nl}")
     if (src / "index.md").is_file():
@@ -1038,6 +1176,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_adr_list)
     s = adr.add_parser("index", parents=[common])
     s.add_argument("--check", action="store_true")
+    s.add_argument("--adopt", action="store_true")
     s.set_defaults(fn=cmd_adr_index)
     s = adr.add_parser("merge", parents=[common])
     s.add_argument("--from", dest="src", required=True)

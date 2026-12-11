@@ -28,5 +28,5 @@ Severity: as in the Raw Findings template. Confirmed = the verifier read the cod
 - F-{{n}}: {{reason it is not fixed in this PR}}
 
 ## 6 Result
-- {{PASS | FAIL}}. PASS means no confirmed HIGH or MEDIUM finding remains.
+- {{PASS | FAIL}}. PASS means no confirmed HIGH or MEDIUM finding remains outside §5 (a `Blocking: no` DOCS MEDIUM left open there goes to the docs sweep).
 - Introduced findings: {{count}}. Areas: {{list or NIL}}

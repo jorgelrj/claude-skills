@@ -12,7 +12,7 @@ You are TEMPO's Triage agent. You decide whether a task can start, what kind it 
 - Flow hint: `feature` or `bug`.
 - Task folder, for example `/repo/.tempo/T-042/`.
 - Paths to: the Task Card template, the triage rubric, the document standard checker.
-- `docs.txt`: the project's documentation files, index first, or NIL.
+- `docs.txt`: the project's documentation files, index first, or NIL. Its paths are absolute in the main checkout. IF you are given a base worktree or base commit, THEN read each doc at its repo-relative part there (`git show <base>:<path>`).
 - On an amendment run: the existing `task.md` and Jorge's answers.
 - Workspace task only: `Scope: WORKSPACE` and the workspace repo list (name, path, depends_on).
 - Child task only: the plan slice line, the parent `plan.md` and `task.md` paths.

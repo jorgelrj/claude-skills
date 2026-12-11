@@ -601,6 +601,36 @@ class Config(unittest.TestCase):
         self.assertEqual(rel(), everything)  # the workspace's own excludes never reach into the repo's home
         self.write(OLD + "docs:\n  exclude: [README.md, old/*]\n")  # the repo's own still match the path's tail
         self.assertEqual(rel(), ["docs/index.md"])
+        for f in ("docs/README.md", "docs/guide.md", "docs/old/plan.md"):  # the workspace's own paths: tails match
+            (self.tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / f).write_text("x")
+        shared = [f for f in json.loads(self.cfg("docs", "--format", "json"))["files"] if not Path(f).is_relative_to(self.repo)]
+        self.assertEqual(shared, [str(self.tmp / "docs" / "guide.md")])
+
+    def test_a_workspace_root_lists_its_shared_docs_without_ref(self):
+        (self.tmp / "docs").mkdir()
+        (self.tmp / "docs" / "a.md").write_text("x")
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndocs: {paths: [docs]}\nrepos:\n  repo: {path: repo}\n")
+        run = lambda *a: subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.tmp), "docs", *a],
+                                        capture_output=True, text=True, env=self.env)
+        out = json.loads(run("--format", "json").stdout)
+        self.assertEqual((out["files"], out["home"], out["adr"], out["home_active"]),
+                         ([str(self.tmp / "docs" / "a.md")], None, None, False))
+        r = run("--ref", "HEAD")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a workspace root runs docs without --ref", r.stdout + r.stderr)
+
+    def test_a_docs_block_of_the_wrong_type_is_a_schema_finding(self):
+        self.write("version: 1\ndocs: [docs, README.md]\n")
+        self.assertIn("docs: ['docs', 'README.md'] is not of type 'object'", self.cfg("check", code=1))
+        (self.tmp / ".tempo").mkdir()
+        ws = self.tmp / ".tempo" / "workspace.yaml"
+        ws.write_text("version: 1\nworkspace: {name: w}\ndefaults: {docs: docs}\nrepos:\n  repo: {path: repo, docs: [x]}\n")
+        out = self.cfg("check", ws, code=1)
+        self.assertIn("defaults.docs: 'docs' is not of type 'object'", out)
+        self.assertIn("repos.repo.docs: ['x'] is not of type 'object'", out)
 
     def test_docs_adr_per_area_follows_home_and_never_is_the_home(self):
         docs = lambda: json.loads(self.cfg("docs", "--format", "json"))

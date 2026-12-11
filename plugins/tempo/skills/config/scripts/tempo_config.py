@@ -69,7 +69,8 @@ Commands:
                                          files first. json: rules, files (absolute), home and adr (repo-relative;
                                          adr the default folder), adr_areas ([{area, adr}], longest prefix first),
                                          home_active and update. --ref: the repo's files and the home's stamp
-                                         come from commit C, never the working tree
+                                         come from commit C, never the working tree; a workspace root that
+                                         is not a git repo runs it without --ref
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
@@ -223,7 +224,9 @@ def lint(data, path):
     else:
         blocks.append(("", data))
     for loc, block in blocks:
-        docs = block.get("docs") or {}
+        if not isinstance(block, dict):
+            continue  # the schema names a wrong type
+        docs = block.get("docs") if isinstance(block.get("docs"), dict) else {}
         adr = docs.get("adr")
         folders = [("home", docs.get("home"))] + ([(f"adr.{k}", v) for k, v in adr.items()] if isinstance(adr, dict)
                                                   else [("adr", adr)])
@@ -244,7 +247,7 @@ def lint(data, path):
                     out.append(f"{where}: '{k}' and '{seen[doc_rel(v)]}' share the folder '{v}'; give each area its own.")
                 elif isinstance(v, str):
                     seen[doc_rel(v)] = k
-        git = block.get("git") or {}
+        git = block.get("git") if isinstance(block.get("git"), dict) else {}
         wob = git.get("work_order_branch")
         if isinstance(wob, str) and wob.startswith("{branch}/"):
             out.append(f"{path}: {loc + '.' if loc else ''}git.work_order_branch: '{wob}' puts a branch below the task branch; git cannot hold both. Use '{{branch}}-wo-{{nn}}'.")
@@ -765,6 +768,8 @@ def merge_docs(layers):
     out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "adr_map": None,
            "update": True, "explicit": []}
     for root, block in layers:
+        if not isinstance(block, dict):
+            continue  # a wrong type: check names it
         out["sources"].append({"root": str(root), "paths": list(block.get("paths") or []),
                                "exclude": list(block.get("exclude") or [])})
         if block.get("index"):
@@ -813,17 +818,16 @@ def fnmatch_path(rel, pattern):
 
 
 def expand_docs(docs, repo=None, ref=None):
-    """Return doc files as absolute paths, index files first, without duplicates. With repo, every doc file under
-    docs.home and the ADR folders is in, whatever docs.paths says, when the home is active or a block set them; the
-    excludes of every block whose root holds the repo still apply, matched on the path from that root (the whole
-    path for a block whose root is not the repo). With ref, the repo's files and its home's stamp come from that
-    commit."""
+    """Return doc files as absolute paths, index files first, without duplicates. A block's excludes match its own
+    paths' files on the root-relative path or its tail. With repo, every doc file under docs.home and the ADR folders
+    is in, whatever docs.paths says, when the home is active or a block set them; the excludes of every block whose
+    root holds the repo still apply there, matched on the path from that root (the whole path for a block whose root
+    is not the repo). With ref, the repo's files and its home's stamp come from that commit."""
     tree = DocTree(repo, ref)
     repo = Path(repo) if repo else None
     found = []
     for src in docs.get("sources", []):
         root = Path(src["root"])
-        anchored = root != repo
         hits = []
         for pat in src["paths"]:
             if pat.startswith("re:"):
@@ -838,7 +842,7 @@ def expand_docs(docs, repo=None, ref=None):
                     hits.append(target)
         for f in hits:
             rel = f.relative_to(root).as_posix() if f.is_relative_to(root) else str(f)
-            if any(_matches(rel, x, anchored) for x in src["exclude"]):
+            if any(_matches(rel, x) for x in src["exclude"]):
                 continue
             found.append(f.resolve())
     if repo:
@@ -1805,7 +1809,7 @@ def main(argv=None):
         if a.cmd == "docs":
             docs, repo = cfg.get("docs") or {}, info["repo"]
             if a.ref and not repo:
-                raise ConfigError("docs --ref: not inside a git repository")
+                raise ConfigError("docs --ref: not inside a git repository; a workspace root runs docs without --ref")
             files = expand_docs(docs, repo, a.ref)
             tree = DocTree(repo, a.ref)
             for src in (cfg.get("docs") or {}).get("sources", []):

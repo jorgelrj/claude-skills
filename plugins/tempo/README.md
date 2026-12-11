@@ -456,7 +456,7 @@ On TP-62 the Done-when said a table is "posted on #92". Triage assumed posting w
 
 The board's review bar (`blocking-medium`, the default) sends a card back for a MEDIUM only when the findings say `Blocking: yes` with a `Failure scenario:`. The verifier never wrote either, so on the board a confirmed MEDIUM that broke a Done-when line passed as "Review passed. Risk low." (tempo-bench TB-2, TB-3), while the terminal flow sent it back. From 0.30.1:
 
-- **Verifier.** Every confirmed finding has a `Failure scenario:` and a `Blocking:` line. HIGH is yes, LOW is no. A MEDIUM is yes when it breaks an acceptance criterion or Done-when line (`Breaks: AC-n`), or is a correctness or security defect in a changed line (`Breaks: CODE`), and says why it can't wait. Any other MEDIUM is no and becomes a follow-up on the board. The terminal flow still sends every MEDIUM back.
+- **Verifier.** Every confirmed finding has a `Failure scenario:` and a `Blocking:` line. HIGH is yes, LOW is no. A MEDIUM is yes when it breaks an acceptance criterion or Done-when line (`Breaks: AC-n`), or is a correctness or security defect in a changed line (`Breaks: CODE`), and says why it can't wait. Any other MEDIUM is no and becomes a follow-up on the board. The terminal flow still sends every MEDIUM back, except a `Blocking: no` DOCS MEDIUM, which the docs sweep fixes (0.42.0).
 - **Checker.** `check_doc.py` rule BLOCKING fails a confirmed MEDIUM without a real failure scenario or a `Blocking: yes|no` line, and a `Blocking: yes` without `Breaks:` and `Can't wait:`.
 
 ### Pushed task branches are rebased, not merged (0.30.0)
@@ -652,7 +652,7 @@ The QA report stayed in `.tempo/`, and the screenshots with it: the PR said "QA:
 
 - **Where the images live.** Up to 0.39.0 they were committed to a `qa-evidence` branch; see 0.39.1.
 - **What never leaves.** Text evidence is redacted in the excerpts: auth and cookie headers (indented, curl `-H`, `-u`, `-b`, HAR entries), bearer and basic tokens, JWTs, PEM private keys, GitHub, OpenAI, Slack, AWS and Google key shapes, passwords, secrets and tokens in JSON, YAML and `key=value` (quoted or not), credentials in URLs, and this machine's home path in any spelling. The repo path, `git.worktree_root` and any `.tempo/` path become `<repo>`, `<worktree>` and `<local path>`. Files that are neither text nor an image GitHub takes (a trace `.zip`) never leave. The QA account and seed line is left out; prose keeps its words ("a token generated for the user" stays), and `@name` and `#12` are posted so they notify and link nothing. `post` refuses a body that still has a leak.
-- **Once per round, on the pushed tree.** The comment carries a marker for its round and head; `post` reads every page of the PR's comments and skips one it already has, and a push the post follows writes it into the Next action, so a resume posts it. `--head` names the pushed head: after FOLD it is the same tree and the comment says so; any other tree is refused. A FAIL round is never posted, and earlier rounds' comments stay as they were.
+- **Once per round, on the pushed tree.** The comment carries a marker for its round and head; `post` reads every page of the PR's comments and skips one it already has, and a push the post follows writes it into the Next action, so a resume posts it. `--head` names the pushed head: after FOLD it is the same tree and the comment says so; any other tree is refused, except a doc-only move after QA (`--doc-only-move`, 0.42.0), which the comment's footer names. A FAIL round is never posted, and earlier rounds' comments stay as they were.
 - `pr.qa_comment: false` turns it off.
 
 ### QA screenshots are comment attachments, not commits (0.39.1)
@@ -702,22 +702,23 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
   - It shows one plan with the docs it will write, the ADR candidates and where each doc group already lives, plus at most 10 questions the code cannot answer, with one follow-up round when gaps remain.
   - Then it writes the docs and ADRs. Every claim cites the path it comes from; what nobody could answer is written `TO BE COMPLETED`, never guessed.
   - `--product` adds product docs (personas, journeys, features, strategy). It never commits.
-  - It refuses to rebuild an active home unless you confirm in words, and it resumes a build that was cut short (its index carries a `building` line until the stamp).
+  - It refuses to rebuild an active home unless you confirm in words, and it resumes a build that was cut short (a `building` index is written as soon as you approve the plan, and the stamp replaces it).
+  - Saving a new home or ADR folder, and adding kept groups to `docs.paths`, is part of the plan you approve; a missing `.tempo/config.yaml` is created with `version: 1`. If you decline the home, it writes nothing.
 - **Docs kept elsewhere.** Docs in other places stay supported through `docs.paths`, and build links them from its index by default. For each group the plan also offers:
   - `move` into the docs home: `tempo_docs.py move`, with `git mv` and every Markdown link and citation rewritten;
   - for an extra ADR folder, `merge` into the main one: `adr merge` renumbers it after the last ADR and adds `Formerly: ADR-0003 in <folder>`;
   - or `area` (below).
 
-  What the script cannot rewrite safely, such as a code comment or a bare `ADR-0003` mention, is listed as `REF` lines for you. Nothing is committed.
-- **`update`** asks `tempo_docs.py status` which docs went stale, then proposes anchored edits and applies them on one yes. It re-stamps the index only when every proposal was applied or declined. Status reports:
+  What the script cannot rewrite safely, such as a code comment or a bare `ADR-0003` mention, is listed as `REF` lines for you. Several moves and merges can run in a row. Nothing is committed. A kept group is added to `docs.paths`, so every check still sees it. `--yes` does not answer these lines: an unanswered one is `keep`.
+- **`update`** asks `tempo_docs.py status` which docs went stale, then proposes anchored edits and applies them on one yes. It re-stamps the index only when every proposal was applied or declined, no proposer hit its cap, and no stale doc was left out. Status reports:
   - `STALE`: a cited path changed after the stamp or after the last commit that changed the doc together with that path;
-  - `GONE`: a cited path no longer exists;
+  - `GONE`: a cited path that was in the tree when the doc was written no longer exists;
   - broken links;
   - changed folders no doc covers.
 - **`check`** reports drift and writes nothing.
 - **ADRs:**
   - A file is `NNNN-title.md` with Status, Date and Source, and is never rewritten once Accepted: a new ADR supersedes an old one.
-  - An existing folder keeps its own naming (`ADR-012-x.md`, date-named), width and a hand-kept index.
+  - An existing folder keeps its own naming (`ADR-012-x.md`, `0007.md`, date-named), its width and a hand-kept index. An index without TEMPO markers, or a lone `README.md`, is FOREIGN: `adr index` leaves it alone and the one owning order adds the row by hand.
   - `docs.adr` may map code areas to ADR folders (`{"*": docs/adr, services/api: services/api/adr}`): an ADR goes to the folder of the area its code is in.
 - **In tasks** (`docs.update: true`, the default):
   - Tasks read the docs as the base commit holds them; uncommitted docs get a one-line warning.
@@ -726,21 +727,24 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
   - The architect plans doc updates and ADRs in Spec §10, and each Work Order's `DOCS` line carries its share.
   - Builders write them in the same commit as the code, and grep the docs for anything they renamed or removed.
   - Reviewers run a DOCS check at every depth. A stale rule doc, a missing ADR, or code that contradicts an Accepted ADR is MEDIUM.
-  - The integrator owns ADR numbers and the generated ADR index. After each merge it renumbers a clash (`RENUMBERED`), and planned ADRs are matched by name.
+  - The integrator owns ADR numbers and the generated ADR index. After each merge it renumbers a clash (`RENUMBERED`), and planned ADRs are matched by name. A doc several orders touch has one owner.
+  - A rule doc the task changes is read as the task changes it. Code that contradicts an Accepted ADR needs a superseding ADR; an Accepted ADR is never edited.
   - After every review that passes, a doc-only sweep fixes the DOCS findings still open, with no tests and no review round. This includes CI rounds and rounds after the PR opened.
   - QA reports run docs that were wrong (QA §7).
-  - A fix after QA that only touches docs (in the doc list, the home or an ADR folder, and `BARS: NONE`) keeps the QA pass, and the QA comment notes it.
+  - A fix after QA whose files `bars` calls no-code (`BARS: NONE`) keeps the QA pass, and the QA comment notes it. A doc-only integrate writes `integration-docs-<n>.md`, so `integration.md` keeps the last code integrate. At the review hard stop the sweep keeps doc edits only.
   - The PR lists the doc changes (§10).
-  - A "from now on" that is a decision about the code becomes a Spec §10 item.
+  - A "from now on" that is a decision about the code becomes a Spec §10 item instead of a saved rule.
+  - `docs.update: false` turns off TEMPO's own upkeep only; a doc change the request asks for is still built.
+  - Workspace JOINT QA gets each child's docs, and its Docs notes go to the owning child.
 - **Active home.** The docs home counts once `/tempo:docs build` has stamped its index. Until then, tasks keep the listed docs current but write no new doc and no ADR, and an unrelated `docs/` folder is not pulled into every task.
 - **Distill** proposes `DOC` candidates beside the rules: decisions about the code from sessions whose PR merged, that the PR did not put in the docs, checked against the code first.
   - They are tracked files, so they need Jorge's own yes, even with `--yes`.
   - They are written only into an active home, only when the checkout is on its base branch and up to date, and are left uncommitted.
-  - A session whose approved candidate could not be written is kept.
+  - The checkout is checked before any candidate is offered, and a session whose candidate could not be offered or written is kept.
   - Without an active home, such a decision can still become a rule.
 - **Config:**
   - `docs.home` (default `docs`), `docs.adr` (default `<home>/adr`, or an area map) and `docs.update` (default true), per repo. A workspace's `defaults:` may now hold `docs:`.
-  - `docs --ref <commit>` reads the doc list from a commit.
+  - `docs --ref <commit>` reads the doc list from a commit; a workspace root lists its shared docs without it.
   - A `docs:` block in `config.local.yaml` is now a warning (it was ignored silently).
   - **Upgrade order:** older TEMPO fails `check` on the new keys, so update TEMPO before adding them.
 - **AUDIT.** The audit gains check 5, docs. Accepting a mismatch on it (option b) means a known-risk line in `pr.md` §5 for each missing item.

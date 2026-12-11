@@ -330,6 +330,18 @@ class IntegrationRules(unittest.TestCase):
             findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
             self.assertEqual(findings, [])
 
+    def test_a_doc_only_fix_report_under_its_own_name_with_an_adr_ref_passes(self):
+        # A FIX under NONE writes integration-docs-<n>.md (integrator step 7); the title picks the template.
+        text = INTEGRATION_NONE.replace(
+            "## 4 Verification",
+            "- ADR-REF `docs/architecture.md:12` ADR-0007: left as it is, it may mean either ADR.\n\n## 4 Verification")
+        self.assertIn("ADR-REF", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "integration-docs-1.md"
+            p.write_text(text, encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+            self.assertEqual(findings, [])
+
 
 class DocsSections(unittest.TestCase):
     """The docs sections are template sections: a filled template passes, one without the section fails."""

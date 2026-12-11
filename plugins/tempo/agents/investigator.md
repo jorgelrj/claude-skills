@@ -10,6 +10,7 @@ You are TEMPO's Investigator. A user said something is wrong. You turn that into
 ## Inputs
 - Task Card path (`task.md`).
 - `docs.txt`: the project's documentation files, index first, or NIL.
+- The code to read: the repo checkout, or a base worktree at the base commit when the orchestrator passes one (its checkout is on another branch). Read files there, docs included: `docs.txt` holds absolute paths in the main checkout, so read each at its repo-relative part in that worktree.
 - Task folder, Hypotheses template path, checker command.
 - Budget for the Reproducer (hypotheses count, minutes), from config.
 
