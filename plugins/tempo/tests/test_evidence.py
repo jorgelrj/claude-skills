@@ -21,25 +21,68 @@ SCRIPT = SCRIPTS / "tempo_evidence.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_evidence  # noqa: E402
 
-# The stub plays gh: `pr comment --help` (without --attach when $STUB/noattach exists), `pr comment` (saves the body
-# and the attached files to post.json, and fails when an attached file does not exist), and the PR's comments
-# (comments.json; comments.err makes reading them fail).
+# The stub plays gh: `pr comment --help` (without --attach when $STUB/noattach exists), `repo view`, `pr comment`
+# (saves the body, the attached files and its working directory to post.json, fails when an attached file does not
+# exist, and keeps what GitHub would store in comment.json), the PR's comments (comments.json; comments.err makes
+# reading them fail), and one comment read or updated by id (comment.json; patch.err makes the update fail).
+# `pr comment` matches a body reference to an attached file as gh does: both sides made absolute the way Go does
+# (from $PWD when it names the working directory, else the OS's own name for it), the body file's folder tried first.
+# $STUB/oldgh plays gh 2.100 (the working directory only); $STUB/norewrite a gh that matches none; $STUB/noappend
+# one that also appends nothing.
 GH = r"""#!/usr/bin/env python3
-import json, os, sys, pathlib
+import json, os, re, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
 with open(d / "calls.txt", "a") as f:
     f.write(" ".join(a) + "\n")
+def go_abs(p):
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    pwd = os.environ.get("PWD", "")
+    wd = pwd if os.path.isabs(pwd) and os.path.isdir(pwd) and os.path.samefile(pwd, ".") else os.getcwd()
+    return os.path.normpath(os.path.join(wd, p))
 if a[:2] == ["pr", "comment"] and "--help" in a:
     print("FLAGS\n" + ("" if (d / "noattach").exists() else "      --attach file   Attach an image or video file\n")
           + "  -F, --body-file file"); sys.exit(0)
+if a[:2] == ["repo", "view"]:
+    print("https://github.com/o/r"); sys.exit(0)
 if a[:2] == ["pr", "comment"]:
     files = [a[k + 1] for k, x in enumerate(a) if x == "--attach"]
     for f in files:
         if not pathlib.Path(f).is_file():
             sys.stderr.write(f"no such file {f}\n"); sys.exit(1)
-    body = pathlib.Path(a[a.index("--body-file") + 1]).read_text()
-    (d / "post.json").write_text(json.dumps({"pr": a[2], "body": body, "attach": files}))
+    bf = a[a.index("--body-file") + 1]
+    body = pathlib.Path(bf).read_text()
+    (d / "post.json").write_text(json.dumps({"pr": a[2], "body": body, "attach": files, "cwd": os.getcwd()}))
+    urls = {go_abs(f): f"https://github.com/user-attachments/assets/{i}" for i, f in enumerate(files)}
+    used = set()
+    def rewrite(m):
+        if (d / "norewrite").exists() or (d / "noappend").exists() or m.group(2).startswith("https://"):
+            return m.group(0)
+        dirs = ([] if (d / "oldgh").exists() else [os.path.dirname(bf)]) + [""]
+        for p in [go_abs(os.path.join(x, m.group(2))) for x in dirs]:
+            if p in urls:
+                used.add(p)
+                return f"![{m.group(1)}]({urls[p]})"
+        return m.group(0)
+    # gh rewrites no reference inside a fenced block or inline code
+    pieces = re.split(r"(?ms)(^```.*?^```[ \t]*$|`[^`\n]+`)", body)
+    stored = "".join(p if k % 2 else re.sub(r"!\[([^\]\n]*)\]\(([^)\s]+)\)", rewrite, p)
+                     for k, p in enumerate(pieces))
+    if not (d / "noappend").exists():
+        for f in files:
+            if go_abs(f) not in used:
+                stem = pathlib.Path(f).stem
+                url = urls[go_abs(f)]
+                stored = stored.rstrip() + "\n\n" + (url if f.endswith((".mp4", ".mov", ".webm")) else f"![{stem}]({url})")
+    (d / "comment.json").write_text(json.dumps({"body": stored}))
     print("https://github.com/o/r/pull/7#issuecomment-1"); sys.exit(0)
+if a[0] == "api" and "/issues/comments/1" in " ".join(a):
+    if "PATCH" in a:
+        if (d / "patch.err").exists():
+            sys.stderr.write("gh: Forbidden (HTTP 403)\n"); sys.exit(1)
+        assert a[a.index("--input") + 1] == "-"
+        (d / "comment.json").write_text(sys.stdin.read())
+    print((d / "comment.json").read_text()); sys.exit(0)
 if a[0] == "api" and "/issues/" in " ".join(a):
     if (d / "comments.err").exists():
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
@@ -373,16 +416,116 @@ class Post(Base):
     def post(self, body=None):
         return self.run_script("post", "--repo", str(self.tmp), "--pr", "7", "--body", str(body or self.out))
 
+    def stored(self):
+        """The comment as GitHub keeps it."""
+        return json.loads((self.stub / "comment.json").read_text())["body"]
+
+    def assert_inline(self, source):
+        """Every screenshot shows where the body put it, and nothing is appended after the body."""
+        shown = self.stored()
+        self.assertNotIn("](AC-2.png)", shown)
+        self.assertNotIn("](design/AC-2-F-1-side.png)", shown)
+        self.assertEqual(shown.count("user-attachments"), 2, shown)
+        self.assertIn("![AC-2 AC-2.png](https://github.com/user-attachments/assets/0)", shown)
+        self.assertIn("![AC-2 design/AC-2-F-1-side.png](https://github.com/user-attachments/assets/1)", shown)
+        self.assertEqual(shown.rstrip().rsplit("\n", 1)[-1], source.rstrip().rsplit("\n", 1)[-1])
+
     def test_attaches_what_the_body_references(self):
         self.render()
         code, out = self.post()
         self.assertEqual(code, 0, out)
         self.assertIn("POSTED: https://github.com/o/r/pull/7#issuecomment-1  ATTACHED: 2", out)
+        self.assertNotIn("FIXED", out)
         sent = self.posted()
-        qa = self.task / "qa"   # spelled as gh resolves the reference: the body's folder as given, no symlinks resolved
-        self.assertEqual(sent["attach"], [str(qa / "AC-2.png"), str(qa / "design" / "AC-2-F-1-side.png")])
+        # run in the body's folder, everything named from there, so both sides of gh's match share one directory
+        self.assertEqual(os.path.realpath(sent["cwd"]), os.path.realpath(self.task / "qa"))
+        self.assertEqual(sent["attach"], ["AC-2.png", os.path.join("design", "AC-2-F-1-side.png")])
         self.assertEqual(sent["body"], self.out.read_text())  # gh rewrites the references itself
-        self.assertNotIn("git", (self.stub / "calls.txt").read_text().replace("github", ""))
+        self.assert_inline(sent["body"])
+        calls = (self.stub / "calls.txt").read_text()
+        self.assertIn("pr comment 7 -R https://github.com/o/r --body-file pr-comment-r2.md --attach AC-2.png", calls)
+        self.assertNotIn("PATCH", calls)
+        self.assertNotIn("git", calls.replace("github", ""))
+
+    def test_gh_2_100_rewrites_the_references_too(self):
+        # 2.100 resolved a reference from its working directory only; run in --repo it matched none (#151)
+        self.render()
+        (self.stub / "oldgh").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("FIXED", out)
+        self.assert_inline(self.posted()["body"])
+        self.assertNotIn("PATCH", (self.stub / "calls.txt").read_text())
+
+    def test_references_gh_left_local_are_moved_to_their_uploads(self):
+        self.render()
+        (self.stub / "norewrite").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("POSTED: https://github.com/o/r/pull/7#issuecomment-1  ATTACHED: 2", out)
+        self.assertIn("FIXED: 2 screenshots", out)
+        self.assert_inline(self.posted()["body"])
+        want = self.out.read_text().replace("(AC-2.png)", "(https://github.com/user-attachments/assets/0)") \
+            .replace("(design/AC-2-F-1-side.png)", "(https://github.com/user-attachments/assets/1)")
+        self.assertEqual(self.stored(), want)   # the body as rendered, byte for byte, blank lines in excerpts kept
+        self.assertIn("PATCH", (self.stub / "calls.txt").read_text())
+        self.assertEqual(sorted(p.name for p in (self.task / "qa").iterdir() if p.name.startswith(".")), [])
+
+    def test_a_reference_quoted_in_an_excerpt_is_text(self):
+        self.qa("AC-3.txt", "the notes say ![AC-2](AC-2.png) and `![x](design/AC-2-F-1-side.png)`\n")
+        self.cite("AC-3.txt")
+        self.render()
+        for mode in ("new", "norewrite"):
+            (self.stub / mode).write_text("1")
+            code, out = self.post()
+            self.assertEqual(code, 0, out)
+            self.assertIn("ATTACHED: 2", out)
+            self.assertNotIn("FIXED", out) if mode == "new" else self.assertIn("FIXED: 2 screenshots", out)
+            shown = self.stored()
+            self.assertEqual(shown.count("user-attachments"), 2, shown)
+            self.assertIn("![AC-2 AC-2.png](https://github.com/user-attachments/assets/0)", shown)
+            self.assertIn("![AC-2 design/AC-2-F-1-side.png](https://github.com/user-attachments/assets/1)", shown)
+            self.assertIn("`![x](design/AC-2-F-1-side.png)`", shown)
+            self.assertIn("the notes say ![AC-2](AC-2.png)", self.stored())   # the excerpt as written
+            self.assertEqual(self.stored().count("](AC-2.png)"), 1)
+
+    def test_uploads_that_cannot_be_matched_are_an_error(self):
+        self.render()
+        (self.stub / "noappend").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 2, out)
+        self.assertIn("ERROR: gh left 2 screenshot references local in https://github.com/o/r/pull/7#issuecomment-1", out)
+        self.assertNotIn("POSTED", out)
+
+    def test_a_failed_update_is_an_error_and_a_resume_fixes_it(self):
+        self.render()
+        (self.stub / "norewrite").write_text("1")
+        (self.stub / "patch.err").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 2, out)
+        self.assertIn("updating the comment failed: gh: Forbidden", out)
+        (self.stub / "patch.err").unlink()
+        (self.stub / "comments.json").write_text(json.dumps(
+            [{"body": self.stored(), "html_url": "https://github.com/o/r/pull/7#issuecomment-1"}]))
+        (self.stub / "post.json").unlink()
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("POSTED: already https://github.com/o/r/pull/7#issuecomment-1", out)
+        self.assertIn("FIXED: 2 screenshots", out)
+        self.assertFalse((self.stub / "post.json").exists())   # not posted twice
+        self.assert_inline(self.out.read_text())
+
+    def test_a_video_left_local_becomes_a_player(self):
+        (self.task / "qa" / "AC-3.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+        self.cite("AC-3.mp4")
+        self.render()
+        (self.stub / "norewrite").write_text("1")
+        code, out = self.post()
+        self.assertEqual(code, 0, out)
+        self.assertIn("FIXED: 3 screenshots", out)
+        shown = self.stored()
+        self.assertIn("\nhttps://github.com/user-attachments/assets/2\n", shown)
+        self.assertNotIn("AC-3.mp4", shown)
 
     def test_a_symlinked_folder_keeps_its_spelling(self):
         link = self.tmp / "link"
@@ -392,9 +535,13 @@ class Post(Base):
         code, msg = self.run_script("render", "--repo", str(link), "--task", str(task), "--report", str(task / "qa-r2.md"),
                                     "--out", str(out))
         self.assertEqual(code, 0, msg)
-        code, msg = self.post(out)
-        self.assertEqual(code, 0, msg)
-        self.assertEqual(self.posted()["attach"][0], str(task / "qa" / "AC-2.png"))
+        for mode in ("new", "oldgh"):
+            (self.stub / mode).write_text("1")
+            code, msg = self.post(out)
+            self.assertEqual(code, 0, msg)
+            self.assertNotIn("FIXED", msg)
+            self.assertEqual(self.posted()["attach"][0], "AC-2.png")
+            self.assertNotIn("](AC-2.png)", self.stored())
 
     def test_a_relative_body_from_another_folder(self):
         self.render()
@@ -402,9 +549,8 @@ class Post(Base):
         r = subprocess.run([sys.executable, str(SCRIPT), "post", "--repo", str(self.repo), "--pr", "7", "--body", rel],
                            capture_output=True, text=True, env=self.env, cwd=self.tmp)
         self.assertEqual(r.returncode, 0, r.stdout)
-        calls = (self.stub / "calls.txt").read_text()
-        body = os.path.join(os.path.realpath(self.tmp), rel)   # the cwd as the OS names it; the attach paths match it
-        self.assertIn(f"--body-file {body} --attach {os.path.join(os.path.dirname(body), 'AC-2.png')}", calls)
+        self.assertIn("--body-file pr-comment-r2.md --attach AC-2.png", (self.stub / "calls.txt").read_text())
+        self.assertNotIn("](AC-2.png)", self.stored())
 
     def test_a_body_outside_qa_is_refused(self):
         code, out = self.run_script("render", "--repo", str(self.repo), "--task", str(self.task),
@@ -436,10 +582,11 @@ class Post(Base):
         posted = self.posted()["body"]
         (self.stub / "post.json").unlink()
         (self.stub / "comments.json").write_text(json.dumps([{"body": "other", "html_url": "https://x/c/0"},
-                                                             {"body": posted, "html_url": "https://x/c/1"}]))
+                                                             {"body": posted, "html_url": "https://github.com/o/r/pull/7#issuecomment-1"}]))
         code, out = self.post()
-        self.assertEqual(code, 0)
-        self.assertIn("POSTED: already https://x/c/1", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("POSTED: already https://github.com/o/r/pull/7#issuecomment-1", out)
+        self.assertNotIn("FIXED", out)
         self.assertFalse((self.stub / "post.json").exists())
         self.assertIn("--paginate", (self.stub / "calls.txt").read_text())
 

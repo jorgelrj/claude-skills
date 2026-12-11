@@ -40,11 +40,15 @@ Usage: tempo_evidence.py <command> --repo DIR ...
   labels            print the comment's fixed words, in English, as the JSON object --labels takes
   post    --pr N --body FILE
                     post FILE as a PR comment: `gh pr comment N --body-file FILE --attach <file> ...` with every
-                    local image or video the body references, unless the PR already has a comment with the same
-                    marker (the round and head the body was rendered for, so a resume never posts twice). A gh
-                    without --attach posts the comment with each screenshot named instead. Refuses a body with a
-                    LEAK line (exit 3). Prints
+                    local image or video the body references, run in FILE's folder, so every gh version matches
+                    each reference to its file. Skipped when the PR already has a comment with the same marker (the
+                    round and head the body was rendered for, so a resume never posts twice). Then it reads the
+                    comment back: a reference gh left local (a broken image, its upload appended at the end) is
+                    pointed at that upload and the comment updated; an already posted comment is checked the same
+                    way. A gh without --attach posts the comment with each screenshot named instead. Refuses a body
+                    with a LEAK line (exit 3). Prints
                       POSTED: <url>  ATTACHED: <n>  |  POSTED: already <url>  |  LEAK: <line>  |  ERROR: <why> (exit 2)
+                      FIXED: <n> screenshots ...   after POSTED, when it had to move uploads back to their references
 
 Prose (criterion, steps, observed) is posted with `@name` and `#12` broken by a zero-width space, so the comment
 notifies no one and links no issue.
@@ -291,9 +295,28 @@ def leaks(text, where="body", base=None):
     return out
 
 
+CODE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)|(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\2(?!`)")   # a code span ends at its paragraph
+
+
+def media_refs(text):
+    """The local image and video references gh sees: LOCAL_MEDIA matches outside fenced blocks and inline code, where
+    markdown makes no image of them (an excerpt quoting `![x](a.png)` stays text, and gh leaves it alone)."""
+    code = [m.span() for m in CODE.finditer(text)]
+    return [m for m in LOCAL_MEDIA.finditer(text) if not any(a <= m.start() < b for a, b in code)]
+
+
+def sub_refs(text, fn):
+    """text with each reference media_refs finds replaced by fn(match)."""
+    out, pos = [], 0
+    for m in media_refs(text):
+        out += [text[pos:m.start()], fn(m)]
+        pos = m.end()
+    return "".join(out) + text[pos:]
+
+
 def attach_path(base, ref):
-    """The path gh resolves a body reference to: the body's folder as given (symlinks not resolved, as gh does)
-    joined with the reference. None when no file is there."""
+    """The file a body reference names: the body's folder joined with the reference. post runs gh in that folder and
+    names each file from there, so gh's match agrees with it. None when no file is there."""
     path = os.path.normpath(os.path.join(str(base), ref))
     return path if os.path.isfile(path) else None
 
@@ -318,9 +341,9 @@ def decode(data):
 
 # ---------- gh and git ----------
 
-def gh(cwd, *args):
+def gh(cwd, *args, stdin=None):
     try:
-        r = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+        r = subprocess.run(["gh", *args], cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8")
     except FileNotFoundError:
         raise Fail("gh is not installed")
     return r.returncode, r.stdout, r.stderr
@@ -438,7 +461,7 @@ def render(args):
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(body, encoding="utf-8")
     found = leaks(body, base=out_dir)
-    print(f"BODY: {args.out}  ATTACH: {len(set(LOCAL_MEDIA.findall(body)))}  LEAKS: {len(found)}")
+    print(f"BODY: {args.out}  ATTACH: {len({m.group(1) for m in media_refs(body)})}  LEAKS: {len(found)}")
     for m in msgs:
         print(m)
     for line in found:
@@ -541,10 +564,10 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=T
 # ---------- post ----------
 
 def media(body_file, body):
-    """(attach paths, missing refs): the local images and videos the body references, spelled the way gh resolves
-    the reference (so it rewrites it), in order and once each."""
+    """(attach paths, missing refs): the local images and videos the body references, as paths under the body's folder
+    (symlinks not resolved), in order and once each."""
     base, out, missing = Path(body_file).absolute().parent, [], []
-    for ref in LOCAL_MEDIA.findall(body):
+    for ref in (m.group(1) for m in media_refs(body)):
         p = attach_path(base, ref)
         if p is None:
             missing.append(ref)
@@ -553,21 +576,75 @@ def media(body_file, body):
     return out, missing
 
 
+UPLOAD = re.compile(r"!\[[^\]\n]*\]\((https://\S+)\)|(https://\S+)")
+
+
+def settle(repo, url, base, files):
+    """Check the posted comment at url: every reference to an attached file must point at its upload. A gh that did
+    not match a reference to its file (2.100 resolved them from its working directory only) leaves it local, a broken
+    image, and appends the upload at the end, one paragraph per file in --attach order. Each one is moved back to
+    its reference and the comment updated. Returns how many files were moved; Fail when they cannot be."""
+    m = re.search(r"#issuecomment-(\d+)$", url)
+    if not m:
+        raise Fail(f"gh printed no comment link ({url or 'nothing'}), so the posted images cannot be checked")
+    api = f"repos/{{owner}}/{{repo}}/issues/comments/{m.group(1)}"
+
+    def fetch():
+        code, out, err = gh(repo, "api", api)
+        if code != 0:
+            raise Fail(f"cannot read the posted comment {url}: {err.strip()[:200]}")
+        return json.loads(out)["body"]
+
+    def local(text):   # attached files some reference still names, in --attach order
+        named = {attach_path(base, m.group(1)) for m in media_refs(text)}
+        return [f for f in files if f in named]
+
+    posted = fetch()
+    left = local(posted)
+    if not left:
+        return 0
+    parts = re.split(r"((?:\r?\n){2,})", posted.rstrip())   # paragraphs, and the blank lines between them kept
+    paras = parts[::2]
+    tail = [UPLOAD.fullmatch(p.strip()) for p in paras[len(paras) - len(left):]] if len(left) < len(paras) else []
+    if len(tail) != len(left) or not all(tail):
+        raise Fail(f"gh left {len(left)} screenshot references local in {url} (broken images), and the uploads it "
+                   "appended cannot be matched to them")
+    upload = {f: t.group(1) or t.group(2) for f, t in zip(left, tail)}
+
+    def point(m):
+        f = attach_path(base, m.group(1))
+        if f not in upload:
+            return m.group(0)
+        if Path(f).suffix.lower() in VIDEO:
+            return upload[f]   # a bare link alone in its paragraph: GitHub shows a player
+        return m.group(0)[:-len(m.group(1)) - 1] + upload[f] + ")"
+    fixed = sub_refs("".join(parts[:2 * (len(paras) - len(left)) - 1]), point) + "\n"
+    code, _, err = gh(repo, "api", "-X", "PATCH", api, "--input", "-", stdin=json.dumps({"body": fixed}))
+    if code != 0:
+        raise Fail(f"gh left {len(left)} screenshot references local in {url}, and updating the comment failed: "
+                   f"{err.strip()[:200]}")
+    if local(fetch()):
+        raise Fail(f"gh left screenshot references local in {url}, and they are still there after the update")
+    return len(left)
+
+
 def unattached(body):
     """A body for a gh without --attach: each local image or video named instead of shown."""
     def name(m):
         return f"- `{Path(m.group(1)).name}` (not attached: this gh cannot attach files)"
-    return LOCAL_MEDIA.sub(name, body)
+    return sub_refs(body, name)
 
 
 def post(args):
-    args.body = str(Path(args.body).absolute())   # gh runs in --repo, so a relative path would point elsewhere
-    body = Path(args.body).read_text(encoding="utf-8")
-    found = leaks(body, base=Path(args.body).parent)
+    body_path = Path(args.body).absolute()   # gh runs in the body's folder, so a relative path would point elsewhere
+    base = body_path.parent
+    body = body_path.read_text(encoding="utf-8")
+    found = leaks(body, base=base)
     if found:
         for line in found:
             print(f"LEAK: {line}")
         return 3
+    files, missing = media(body_path, body)
     m = re.match(r"<!-- qa-evidence [0-9a-f]+ -->", body)
     if m:
         code, out, err = gh(args.repo, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{args.pr}/comments",
@@ -575,26 +652,40 @@ def post(args):
         if code != 0:
             raise Fail(f"cannot read the PR's comments: {err.strip()[:200]}")
         if out.strip():
-            print(f"POSTED: already {out.strip().splitlines()[0]}")
+            url = out.strip().splitlines()[0]
+            fixed = settle(args.repo, url, base, files) if files and not missing else 0
+            print(f"POSTED: already {url}")
+            if fixed:
+                print(f"FIXED: {fixed} screenshots gh had left as local references now show inline")
             return 0
-    files, missing = media(args.body, body)
     if missing:
         raise Fail(f"the body references {', '.join(missing)}, which is not there (QA moved its round?): render again")
-    body_file = args.body
+    body_file = body_path
     if files:
         code, helptext, err = gh(args.repo, "pr", "comment", "--help")
         if code != 0:
             raise Fail(f"gh pr comment --help failed: {err.strip()[:200]}")
         if "--attach" not in helptext:
-            body_file = str(Path(args.body).with_suffix(".named.md"))
-            Path(body_file).write_text(unattached(body), encoding="utf-8")
+            body_file = body_path.with_suffix(".named.md")
+            body_file.write_text(unattached(body), encoding="utf-8")
             files = []
-    attach = [x for f in files for x in ("--attach", f)]
-    code, out, err = gh(args.repo, "pr", "comment", str(args.pr), "--body-file", body_file, *attach)
+    # the repo's URL, not owner/name: -R owner/name would take gh's default host, not the remote's (GHES)
+    code, out, err = gh(args.repo, "repo", "view", "--json", "url", "--jq", ".url")
+    if code != 0 or not out.strip():
+        raise Fail(f"cannot name the repo: {err.strip()[:200]}")
+    # gh runs in the body's folder, and the body file and every attached file are named relative to it: each gh
+    # resolves a reference there (2.100 from its working directory only, later ones from the body file's folder
+    # first), and both sides of the match then go through the same working directory, symlinks and all.
+    attach = [x for f in files for x in ("--attach", os.path.relpath(f, base))]
+    code, out, err = gh(str(base), "pr", "comment", str(args.pr), "-R", out.strip(),
+                        "--body-file", os.path.relpath(body_file, base), *attach)
     if code != 0:
         raise Fail(f"gh pr comment failed: {err.strip()[:200]}")
     url = out.strip().splitlines()[-1] if out.strip() else ""
+    fixed = settle(args.repo, url, base, files) if files else 0
     print(f"POSTED: {url}  ATTACHED: {len(files)}")
+    if fixed:
+        print(f"FIXED: {fixed} screenshots gh had left as local references now show inline")
     return 0
 
 
