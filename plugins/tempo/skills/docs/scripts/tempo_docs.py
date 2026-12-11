@@ -252,8 +252,10 @@ def adr_files(folder):
         if m and int(m.group(2)):
             nums.append((int(m.group(2)), m.group(2), p))
     years = [t for t in nums if YEAR_RE.match(t[2].name)]
-    if years and not any(len(t[1]) == 4 for t in nums if t not in years):
-        nums = [t for t in nums if t not in years]  # 2023-notes.md beside 001-x.md: a note, not ADR 2023
+    others = [t[0] for t in nums if t not in years]
+    # 2023-notes.md beside 001-x.md or 0001-x.md: a note, not ADR 2023. A year-like number is an ADR only
+    # when the folder's own sequence comes near it (within 50 of another ADR's number).
+    nums = [t for t in nums if t not in years or any(abs(t[0] - n) <= 50 for n in others)]
     nums.sort(key=lambda t: (t[0], t[2].name))
     dates.sort(key=lambda t: t[2].name)
     return len(dates) > len(nums), nums + dates
@@ -620,8 +622,23 @@ def code_log(ctx, firsts):
     return res
 
 
+def ever_paths(ctx):
+    """Every path (and its parent folders) any commit up to HEAD touched, relative to --repo."""
+    out = git(ctx.repo, "log", "--format=", "--name-only", "--no-renames", "--relative", "-z", "HEAD") or ""
+    seen = set()
+    for p in out.replace("\n", "\0").split("\0"):
+        p = p.strip()
+        while p and p not in seen:
+            seen.add(p)
+            p = posixpath.dirname(p)
+    return seen
+
+
 def gone_paths(ctx, queries):
     """{(doc, path)} for each (doc, paths, commits) query whose path is in the tree of one of the commits."""
+    if queries:
+        ever = ever_paths(ctx)
+        queries = [(d, [p for p in ps if p.rstrip("/") in ever], cs) for d, ps, cs in queries]
     asks = [(d, p, f"{c}:{ctx.prefix}{p}") for d, ps, cs in queries for p in ps for c in cs]
     if not asks:
         return set()

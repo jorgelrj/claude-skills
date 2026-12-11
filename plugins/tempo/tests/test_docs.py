@@ -602,9 +602,11 @@ class Adr(Repo):
         self.write("solo/2024-q1-review.md", "# Q1\n")
         self.assertEqual(self.lines("adr", "list", "--adr", "solo"), ["ADR-LIST: 0"])
         self.write("dec/0001-a.md", "# A\n")
-        self.write("dec/2023-b.md", "# B\n")
+        self.write("dec/0002-b.md", "# B\n")
+        self.write("dec/2023-notes.md", "# Notes\n")
+        self.assertEqual(self.lines("adr", "list", "--adr", "dec")[-1], "ADR-LIST: 2")
         self.assertEqual(self.lines("adr", "next", "--adr", "dec", "--title", "C"),
-                         ["ADR: dec/2024-c.md NUMBER 2024"])
+                         ["ADR: dec/0003-c.md NUMBER 0003"])
 
     def test_index_links_odd_names(self):
         self.write("docs/adr/0011-has space (x).md", "# ADR-0011: T\nStatus: Accepted\n")
@@ -920,7 +922,7 @@ class Perf(Repo):
         cmds = ["commit refs/heads/main", "committer t <t@t> 1700000000 +0000", blob("init")]
         cmds += [f"M 644 inline {f}\n" + blob(f"# see decisions/0001-a.md ADR-0001 {f}") for f in srcs]
         for i in range(30):
-            cites = " ".join(f"`{c}`" for c in rnd.sample(srcs, 15))
+            cites = " ".join(f"`{c}`" for c in rnd.sample(srcs, 15)) + " " + " ".join(f"`ident_{i}_{n}`" for n in range(100))
             cmds.append(f"M 644 inline docs/d{i:02d}.md\n" + blob(f"# D{i}\n{cites}\n"))
         for i in range(1, 21):
             cmds.append(f"M 644 inline decisions/{i:04d}-a{i}.md\n" + blob(f"# ADR-{i:04d}: A{i}\nStatus: Accepted\n"))
@@ -929,6 +931,9 @@ class Perf(Repo):
             cmds += [f"M 644 inline {f}\n" + blob(f"v{k}") for f in rnd.sample(srcs, 3)]
             if k % 40 == 0:
                 cmds.append(f"M 644 inline docs/d{k // 40:02d}.md\n" + blob(f"# D\n`{srcs[k % 300]}`\n"))
+            if k % 3 == 0:  # docs edited often, still citing many plain identifiers (GONE candidates)
+                i = k % 30
+                cmds.append(f"M 644 inline docs/d{i:02d}.md\n" + blob(f"# D{i} v{k}\n" + " ".join(f"`ident_{i}_{n}`" for n in range(100)) + "\n"))
         subprocess.run(["git", "-C", str(self.repo), "fast-import", "--quiet"], input="\n".join(cmds) + "\n",
                        capture_output=True, text=True, check=True)
         self.git("reset", "-q", "--hard", "main")

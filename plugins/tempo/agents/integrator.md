@@ -59,7 +59,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
    4. The target passes when no NEW failure is left. Put the compare counts (NEW, FIXED, STILL) in §4.
 5.2 A non-advisory target fails like the test command does: step 6.
 6. IF a test fails, THEN identify which order owns the failing code (from the reports' §2 Files changed). Record it in §6.
-7. Write `integration.md` from the template, with each run's ID and `TREE:` line in §4 (QA cites them). On later rounds, rewrite it for the new merge. A FIX under NONE (0.1 included) is the exception: write `integration-docs-<n>.md` from the same template instead (n one more than the highest such file, 1 for the first) and leave `integration.md` as it is: it keeps the last code integrate's bars and runs, which QA, the FULL-once rule and the PR's suite line read. Run the checker.
+7. Write `integration.md` from the template, with each run's ID and `TREE:` line in §4 (QA cites them). On later rounds, rewrite it for the new merge. A FIX under NONE (0.1 included) is the exception: write `integration-docs-<n>.md` from the same template instead (n one more than the highest such file, 1 for the first; only the newest one counts, as only the newest `integration.md` does) and leave `integration.md` as it is: it keeps the last code integrate's bars and runs, which QA, the FULL-once rule and the PR's suite line read. Run the checker.
 
 ## Mode REBASE
 Inputs: the task branch, its current base commit (old base), the new base commit, the paths this task changes, and at a base-drift check (orchestrator 3.9) the branch and worktree of each order the next MERGE merges (none for UPDATE).
