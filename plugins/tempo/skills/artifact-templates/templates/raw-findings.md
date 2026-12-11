@@ -1,6 +1,7 @@
 # Raw Findings: {{task-id}} / {{lens}} / R{{round}}
 Inputs: integration.md, {{spec.md | repro.md}} · Issued by: reviewer
 Severity: HIGH = wrong result, data loss, security exposure or a failed criterion. MEDIUM = wrong result in an edge case named in the finding. LOW = convention or maintainability issue named in REVIEW.md or CLAUDE.md.
+DOCS (review-rules §3.3, only when docs.update is on): MEDIUM = a Spec §10 item not done (an ADR item by slug, whatever its number), a docs skill §7.2 decision with no ADR (DOCS HOME ACTIVE only), code that contradicts an Accepted ADR with no superseding one (DOCS HOME ACTIVE only; never raised as a stale ADR), a rule-stating doc (conventions, design system; never an ADR) that still describes the old behaviour, or a changed doc that names a local task id, a `WO-`/`ESC-` reference, a `TASK-n`, `D-n`, `AC-n` or `F-n` tag, or a `.tempo/` path. LOW = a descriptive doc that still describes the old behaviour, an ADR edited beyond its status line, or a broken doc link the diff added.
 
 ## 1 Scope
 - Lens: {{CORRECTNESS | SECURITY | SPEC | SPEC-PRECHECK}}

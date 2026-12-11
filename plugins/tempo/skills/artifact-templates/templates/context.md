@@ -29,3 +29,6 @@ Lane: {{S|M|L}} · Issued by: orchestrator, from the scout reports
 NIL when the task calls nothing and ports nothing. Otherwise:
 - {{service, library or ported code}} | {{event: repeat, replay, timeout, decline, failure code, callback order}} | {{what it does}} | `{{path:line}}`
 - Why {{non-obvious line in ported code}}: {{reason from code, commit or test}} | `{{path:line}}`
+
+## 9 Docs that disagree with the code
+- `{{doc path:line}}` says {{claim}}; code `{{path:line}}` does {{what the code does}}. Or NIL

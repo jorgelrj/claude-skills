@@ -64,7 +64,13 @@ Commands:
                                          git add -A in a worktree never stages them, then copy, link, setup
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
-  docs    [--format list|json]           list the project's doc files (config docs:), index files first
+  docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
+                                         docs.home and the ADR folders when the home is active or set), index
+                                         files first. json: rules, files (absolute), home and adr (repo-relative;
+                                         adr the default folder), adr_areas ([{area, adr}], longest prefix first),
+                                         home_active and update. --ref: the repo's files and the home's stamp
+                                         come from commit C, never the working tree; a workspace root that
+                                         is not a git repo runs it without --ref
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
@@ -88,6 +94,7 @@ import argparse
 import copy
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -129,6 +136,10 @@ WORKSPACE_FILE = Path(".tempo/workspace.yaml")
 DOC_SUFFIXES = {".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"}
 DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".dart_tool", ".idea", ".gradle", ".venv", "venv", "__pycache__"}
 DEFAULT_INDEX = ["index.md", "README.md"]
+DEFAULT_HOME = "docs"  # /tempo:docs writes here; docs.adr defaults to <home>/adr
+REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
+HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
+BUILDING_MARK = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")  # a build in progress: the home is not active yet
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -206,10 +217,37 @@ def lint(data, path):
             repo_order(data)
         except ConfigError as e:
             out.append(f"{path}: repos: {e}")
+        for key in REPO_DOC_KEYS:
+            if key in (data.get("docs") or {}):
+                out.append(f"{path}: docs.{key}: belongs in a repo entry, defaults: or the repo's config.yaml; "
+                           "the top-level docs: are the workspace's shared docs.")
     else:
         blocks.append(("", data))
     for loc, block in blocks:
-        git = block.get("git") or {}
+        if not isinstance(block, dict):
+            continue  # the schema names a wrong type
+        docs = block.get("docs") if isinstance(block.get("docs"), dict) else {}
+        adr = docs.get("adr")
+        folders = [("home", docs.get("home"))] + ([(f"adr.{k}", v) for k, v in adr.items()] if isinstance(adr, dict)
+                                                  else [("adr", adr)])
+        for key, val in folders:
+            if not isinstance(val, str):
+                continue
+            if not_inside(val):
+                out.append(f"{path}: {loc + '.' if loc else ''}docs.{key}: '{val}' SHALL be a folder inside the repo, relative to its root.")
+            elif doc_rel(val) == ".":
+                out.append(f"{path}: {loc + '.' if loc else ''}docs.{key}: '{val}' is the repo root; name a folder inside it.")
+        if isinstance(adr, dict):
+            seen = {}
+            for k, v in adr.items():
+                where = f"{path}: {loc + '.' if loc else ''}docs.adr"
+                if k != "*" and (not_inside(k) or doc_rel(k) == "."):
+                    out.append(f"{where}: key '{k}' SHALL be a code path prefix inside the repo, relative to its root, or \"*\" (the default).")
+                if isinstance(v, str) and doc_rel(v) in seen:
+                    out.append(f"{where}: '{k}' and '{seen[doc_rel(v)]}' share the folder '{v}'; give each area its own.")
+                elif isinstance(v, str):
+                    seen[doc_rel(v)] = k
+        git = block.get("git") if isinstance(block.get("git"), dict) else {}
         wob = git.get("work_order_branch")
         if isinstance(wob, str) and wob.startswith("{branch}/"):
             out.append(f"{path}: {loc + '.' if loc else ''}git.work_order_branch: '{wob}' puts a branch below the task branch; git cannot hold both. Use '{{branch}}-wo-{{nn}}'.")
@@ -495,9 +533,12 @@ def resolve(repo_arg):
         errors += validate(ws, wpath)
         info["files"].append(str(wpath))
         layers_before_tc.append(ws.get("defaults") or {})
-        labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": ws["docs"]} if ws.get("docs") else {})})))
+        wdocs = {**((ws.get("defaults") or {}).get("docs") or {}), **(ws.get("docs") or {})}
+        labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": wdocs} if wdocs else {})})))
         if ws.get("docs"):
             doc_layers.append((ws_root, ws["docs"]))
+        if repo and (ws.get("defaults") or {}).get("docs"):  # defaults: apply to each repo, so relative to its root
+            doc_layers.append((repo, ws["defaults"]["docs"]))
         if repo:
             for name, entry in (ws.get("repos") or {}).items():
                 if (ws_root / entry.get("path", "")).resolve() == repo:
@@ -541,6 +582,9 @@ def resolve(repo_arg):
         mc.setdefault("version", 1)  # optional here: the file only overrides
         errors += validate(mc, mpath)
         mc.pop("version", None)
+        if mc.pop("docs", None) is not None:  # docs are shared, not per machine: ignored, as before 0.42.0
+            info["warnings"].append(f"{mpath}: docs: ignored here; the docs are shared, not per machine. "
+                                    "Move the block to .tempo/config.yaml or delete it.")
         labeled.append(("local", copy.deepcopy(mc)))
         layers_after_tc.append(mc)
         info["files"].append(str(mpath))
@@ -583,7 +627,11 @@ def resolve(repo_arg):
         info["warnings"].append(f"git.branch '{br}' fixes the prefix: bug fixes and chores get '{br.split('/', 1)[0]}/' too. "
                                 "Use '{type}/...' (and git.branch_types for words like feature/ or bugfix/).")
     merged["docs"] = merge_docs(doc_layers)
-    ctx = {"workspace": info["workspace"], "repo": info["repo"]}
+    if "adr" not in merged["docs"]["explicit"]:
+        info["_followed"].add("docs.adr")  # <home>/adr: it moves with docs.home, so a new home never makes it CHANGED
+    if repo:
+        errors += adr_home_clash(merged["docs"])
+    ctx ={"workspace": info["workspace"], "repo": info["repo"]}
     merged = interpolate(merged, ctx, "", errors, info["warnings"])
     if ws and not repo:
         info["repos"] = [{"name": n, "path": str((ws_root / ws["repos"][n]["path"]).resolve()),
@@ -597,16 +645,154 @@ def resolve(repo_arg):
 
 # ---------- project docs ----------
 
+def doc_rel(val):
+    """A repo-relative folder in posix form, without ./ or a trailing slash; the repo root is '.'."""
+    return posixpath.normpath(val.replace("\\", "/")) if val.strip() else "."
+
+
+def not_inside(val):
+    """True for an absolute path or one that climbs out of the root it is relative to."""
+    return val.startswith(("/", "\\")) or bool(re.match(r"[A-Za-z]:", val)) or ".." in re.split(r"[\\/]", val)
+
+
+def adr_folders(docs):
+    """Every ADR folder: the default first, then each area's, longest prefix first."""
+    return [docs.get("adr")] + [a["adr"] for a in docs.get("adr_areas") or []]
+
+
+def adr_home_clash(docs):
+    """An ADR folder that is the home, or holds it, makes the home's index.md and the ADR index one file."""
+    home = docs.get("home") or DEFAULT_HOME
+    return [f"docs.adr: '{f}' {'is' if f == home else 'holds'} the docs home '{home}'; give the ADRs a folder of their "
+            f"own ({home}/adr, or any folder outside the home)." for f in adr_folders(docs)
+            if f and (f == home or home.startswith(f + "/"))]
+
+
+def doc_order(path):
+    """os.walk order: a folder's files before its subfolders, each by name."""
+    parts = Path(path).parts
+    return tuple((1, p) for p in parts[:-1]) + ((0, parts[-1]),)
+
+
+def _glob_rx(pattern):
+    """A glob as a regex over a whole posix path: * and ? stay within a folder, **/ spans folders."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        elif pattern[i] == "[" and "]" in pattern[i + 1:]:
+            j = pattern.index("]", i + 1)
+            out, i = out + "[" + pattern[i + 1:j].replace("!", "^", 1) + "]", j + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+class DocTree:
+    """The files docs: reads. Without ref, the disk. With ref, the repo's files come from that commit (git ls-tree),
+    so a task reads the docs its worktrees hold, never uncommitted ones; files outside the repo stay on disk."""
+
+    def __init__(self, repo=None, ref=None):
+        self.repo = Path(repo) if repo else None
+        self.files = None
+        if repo and ref:
+            r = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--name-only", ref], capture_output=True)
+            if r.returncode != 0:
+                raise ConfigError(f"docs --ref {ref}: cannot list its files: {r.stderr.decode('utf-8', 'replace').strip()}")
+            self.files = [self.repo / f for f in sorted(r.stdout.decode("utf-8", "replace").split("\0")[:-1], key=doc_order)]
+
+    def _split(self, base):
+        """(walk the disk too, take committed files): which side answers for base."""
+        if self.files is None:
+            return True, False
+        if base.is_relative_to(self.repo):
+            return False, True
+        return True, self.repo.is_relative_to(base)
+
+    def _disk(self, files):
+        return [f for f in files if self.files is None or not f.is_relative_to(self.repo)]
+
+    def walk(self, base):
+        disk, com = self._split(base)
+        found = self._disk(_walk_docs(base)) if disk else []
+        found += [f for f in self.files if f.is_relative_to(base) and f.suffix.lower() in DOC_SUFFIXES
+                  and not set(f.relative_to(base).parts[:-1]) & DOC_SKIP_DIRS] if com else []
+        return sorted(found, key=lambda f: doc_order(f.relative_to(base)))
+
+    def glob(self, root, pattern):
+        disk, com = self._split(root)
+        found = self._disk(f for f in sorted(root.glob(pattern)) if f.is_file()) if disk else []
+        rx = _glob_rx(pattern)
+        return found + ([f for f in self.files if f.is_relative_to(root) and rx.match(f.relative_to(root).as_posix())]
+                        if com else [])
+
+    def is_file(self, p):
+        return p in self.files if self.files is not None and p.is_relative_to(self.repo) else p.is_file()
+
+    def is_dir(self, p):
+        if self.files is not None and p.is_relative_to(self.repo):
+            return any(f.is_relative_to(p) and f != p for f in self.files)
+        return p.is_dir()
+
+
+def index_text(repo, home, ref=None):
+    """<home>/index.md from the disk or from commit ref; None when there is none."""
+    if ref:
+        r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{home}/index.md"], capture_output=True)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    index = Path(repo) / home / "index.md"
+    try:
+        return index.read_text(encoding="utf-8", errors="replace") if index.is_file() else None
+    except OSError:
+        return None
+
+
+def home_active(repo, home, ref=None):
+    """True when <home>/index.md holds the /tempo:docs stamp line and no building line: only a finished
+    /tempo:docs build makes a home active. With ref, the index.md of that commit."""
+    lines = (index_text(repo, home, ref) or "").splitlines()
+    return not any(BUILDING_MARK.search(l) for l in lines) and any(HOME_MARK.search(l) for l in lines)
+
+
 def merge_docs(layers):
-    """Combine docs blocks. Paths add up; index and rules come from the last block that sets them."""
-    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True}
+    """Combine docs blocks. Paths add up; index, rules, home, adr and update come from the last block that sets them.
+    home and adr stay repo-relative; adr defaults to <home>/adr. adr may be a map of code path prefix to folder,
+    "*" the default: adr is then that default and adr_areas the rest, longest prefix first. explicit names the
+    ones a block set."""
+    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "adr_map": None,
+           "update": True, "explicit": []}
     for root, block in layers:
+        if not isinstance(block, dict):
+            continue  # a wrong type: check names it
         out["sources"].append({"root": str(root), "paths": list(block.get("paths") or []),
                                "exclude": list(block.get("exclude") or [])})
         if block.get("index"):
             out["index"] = list(block["index"])
-        if "rules" in block:
-            out["rules"] = bool(block["rules"])
+        for key in ("rules", "update"):
+            if key in block:
+                out[key] = bool(block[key])
+        for key in ("home", "adr"):
+            val = block.get(key)
+            if key == "adr" and isinstance(val, dict) and val:
+                out["adr"], out["adr_map"] = None, {k if k == "*" else doc_rel(k): doc_rel(v)
+                                                    for k, v in val.items() if isinstance(v, str)}
+            elif val and isinstance(val, str):  # a wrong type: check names it
+                out[key] = doc_rel(val)
+                if key == "adr":
+                    out["adr_map"] = None
+            else:
+                continue
+            out["explicit"] = sorted(set(out["explicit"]) | {key})
+    amap = out["adr_map"] or {}
+    out["adr"] = amap.get("*") or out["adr"] or f"{out['home']}/adr"
+    out["adr_areas"] = [{"area": k, "adr": v} for k, v in sorted(amap.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+                        if k != "*"]
     return out
 
 
@@ -618,10 +804,12 @@ def _walk_docs(base):
                 yield Path(dirpath) / f
 
 
-def _matches(rel, pattern):
+def _matches(rel, pattern, anchored=False):
+    """An exclude. anchored (a block whose root is not the repo): the glob matches the whole root-relative path;
+    else it also matches the path's tail (Path.match)."""
     if pattern.startswith("re:"):
         return re.search(pattern[3:], rel) is not None
-    return Path(rel).match(pattern) or fnmatch_path(rel, pattern)
+    return (not anchored and Path(rel).match(pattern)) or fnmatch_path(rel, pattern)
 
 
 def fnmatch_path(rel, pattern):
@@ -629,28 +817,44 @@ def fnmatch_path(rel, pattern):
     return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern.rstrip("/") + "/*")
 
 
-def expand_docs(docs):
-    """Return doc files as absolute paths, index files first, without duplicates."""
+def expand_docs(docs, repo=None, ref=None):
+    """Return doc files as absolute paths, index files first, without duplicates. A block's excludes match its own
+    paths' files on the root-relative path or its tail. With repo, every doc file under docs.home and the ADR folders
+    is in, whatever docs.paths says, when the home is active or a block set them; the excludes of every block whose
+    root holds the repo still apply there, matched on the path from that root (the whole path for a block whose root
+    is not the repo). With ref, the repo's files and its home's stamp come from that commit."""
+    tree = DocTree(repo, ref)
+    repo = Path(repo) if repo else None
     found = []
     for src in docs.get("sources", []):
         root = Path(src["root"])
         hits = []
         for pat in src["paths"]:
             if pat.startswith("re:"):
-                hits += [f for f in _walk_docs(root) if re.search(pat[3:], f.relative_to(root).as_posix())]
+                hits += [f for f in tree.walk(root) if re.search(pat[3:], f.relative_to(root).as_posix())]
             elif any(ch in pat for ch in "*?["):
-                hits += [f for f in sorted(root.glob(pat)) if f.is_file()]
+                hits += tree.glob(root, pat)
             else:
                 target = (root / pat)
-                if target.is_dir():
-                    hits += list(_walk_docs(target))
-                elif target.is_file():
+                if tree.is_dir(target):
+                    hits += tree.walk(target)
+                elif tree.is_file(target):
                     hits.append(target)
         for f in hits:
             rel = f.relative_to(root).as_posix() if f.is_relative_to(root) else str(f)
             if any(_matches(rel, x) for x in src["exclude"]):
                 continue
             found.append(f.resolve())
+    if repo:
+        home, explicit = docs.get("home") or DEFAULT_HOME, docs.get("explicit") or []
+        with_home = home_active(repo, home, ref) or "home" in explicit
+        exclude = [(Path(src["root"]), x, Path(src["root"]) != repo) for src in docs.get("sources", [])
+                   if repo.is_relative_to(Path(src["root"])) for x in src["exclude"]]
+        adrs = tuple(adr_folders(docs)) if with_home or "adr" in explicit else ()
+        for rel in ((home,) if with_home else ()) + adrs:
+            if rel and tree.is_dir(repo / rel):
+                found += [f.resolve() for f in tree.walk(repo / rel)
+                          if not any(_matches(f.relative_to(root).as_posix(), x, a) for root, x, a in exclude)]
     seen, unique = set(), []
     for f in found:
         if f not in seen:
@@ -1128,12 +1332,15 @@ def get_path(data, key):
 
 def key_value(cfg, key, info=None):
     """The resolved value of a dotted key. docs.paths and docs.exclude add up over every docs block. A language
-    key no file sets is null: it follows the top-level language, so changing that never makes it CHANGED."""
+    key no file sets is null: it follows the top-level language, so changing that never makes it CHANGED; so is
+    docs.adr, which follows docs.home."""
     if info and key in info.get("_followed", ()):
         return None
     if key in ("docs.paths", "docs.exclude"):
         field = key.split(".")[1]
         return [p for src in (cfg.get("docs") or {}).get("sources", []) for p in src[field]]
+    if key == "docs.adr" and (cfg.get("docs") or {}).get("adr_map"):
+        return cfg["docs"]["adr_map"]
     v = get_path(cfg, key)
     return None if v is _UNSET else v
 
@@ -1179,10 +1386,11 @@ def key_rows(cfg, info, prefixes=()):
         source = rec.get("source", "")
         # before 0.41.0 a language key no file set was recorded as "en": kept at its old default, it now follows
         # language. A detected or answered "en" was a choice of the team's, so it shows CHANGED and init asks again.
-        # A followed key whose old record names the language it resolves to now has not changed either.
+        # A followed key whose old record names the value it resolves to now, or was recorded as a default (it
+        # followed then too: docs.adr recorded as <old home>/adr), has not changed either.
         old = rec.get("value")
         same = old == value or (key in info.get("_followed", ()) and
-                                (old == get_path(cfg, key) or (old == "en" and rec.get("source") == "default")))
+                                (old == get_path(cfg, key) or rec.get("source") == "default"))
         if not rec:
             flag = "UNRECORDED"
         elif not same:
@@ -1348,6 +1556,7 @@ def main(argv=None):
     add("repos")
     add("validation")
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
+    dc.add_argument("--ref", help="read the repo's docs and its home's stamp from this commit (git ls-tree), not the working tree")
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("--text", required=True)
     du = add("dupes"); du.add_argument("--ticket", required=True)
@@ -1366,7 +1575,11 @@ def main(argv=None):
             if a.files:
                 errs = []
                 for f in a.files:
-                    errs += validate(load_yaml(f), f)
+                    data = load_yaml(f)
+                    errs += validate(data, f)
+                    if Path(f).name == LOCAL_FILE.name and "docs" in data:
+                        print(f"WARN: {f}: docs: ignored here; the docs are shared, not per machine. "
+                              "Move the block to .tempo/config.yaml or delete it.")
                 if errs:
                     print("\n".join(errs)); print(f"FAIL: {len(errs)} finding(s)"); return 1
                 print(f"PASS: {len(a.files)} file(s)"); return 0
@@ -1594,13 +1807,22 @@ def main(argv=None):
             print("\n".join(steps) if steps else "# no worktree setup configured"); return 0
 
         if a.cmd == "docs":
-            files = expand_docs(cfg.get("docs") or {})
+            docs, repo = cfg.get("docs") or {}, info["repo"]
+            if a.ref and not repo:
+                raise ConfigError("docs --ref: not inside a git repository; a workspace root runs docs without --ref")
+            files = expand_docs(docs, repo, a.ref)
+            tree = DocTree(repo, a.ref)
             for src in (cfg.get("docs") or {}).get("sources", []):
                 for pat in src["paths"]:
-                    if not pat.startswith("re:") and not any(ch in pat for ch in "*?[") and not (Path(src["root"]) / pat).exists():
-                        sys.stderr.write(f"WARN: docs path not found: {Path(src['root']) / pat}\n")
+                    p = Path(src["root"]) / pat
+                    if not pat.startswith("re:") and not any(ch in pat for ch in "*?[") and not (tree.is_file(p) or tree.is_dir(p)):
+                        sys.stderr.write(f"WARN: docs path not found{' in ' + a.ref if a.ref else ''}: {p}\n")
             if a.format == "json":
-                print(json.dumps({"rules": cfg["docs"]["rules"], "files": [str(f) for f in files]}, indent=2, ensure_ascii=False))
+                home, adr = (docs.get("home"), docs.get("adr")) if repo else (None, None)
+                print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": home, "adr": adr,
+                                  "adr_areas": docs.get("adr_areas", []) if repo else [],
+                                  "home_active": bool(home) and home_active(repo, home, a.ref),
+                                  "update": docs.get("update", True)}, indent=2, ensure_ascii=False))
             else:
                 print("\n".join(str(f) for f in files))
             return 0

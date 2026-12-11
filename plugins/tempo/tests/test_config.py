@@ -1,6 +1,7 @@
 """Tests for tempo_config.py: a config written for 0.21.0 still passes, gates.full_bars: verify, task.trackers,
 run: final targets, tests.always and tests.slow, dupes and the space WARN, the ci tier, run: ci targets, the
-machine override file, sync merged, the qa surfaces, worktree links kept out of commits and checked to resolve (with
+machine override file, sync merged, the qa surfaces, docs.home (listed when active or set), docs.adr and docs.update,
+worktree links kept out of commits and checked to resolve (with
 the Windows junction and copy fallbacks run through fake uname, cmd and cygpath), distill.suggest_after, and the
 scoped build and lint commands, and the keys, record and machine commands /tempo:init uses.
 
@@ -495,6 +496,184 @@ class Config(unittest.TestCase):
         self.assertIn("archive_days", self.cfg("check", code=1))
         self.write(OLD + "distill:\n  after: 5\n")
         self.assertIn("after", self.cfg("check", code=1))
+
+    def test_docs_home_adr_and_update_are_per_repo_and_listed_only_when_active_or_set(self):
+        docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
+        out = docs()
+        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"], out["files"]),
+                         ("docs", "docs/adr", False, True, []))
+        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], "docs/adr")
+        for f in ("README.md", "docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md",
+                  "decisions/0001-d.md", "src/a.py"):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("x")
+        rel = lambda: [str(Path(f).relative_to(self.repo)) for f in docs()["files"]]
+        # an unmarked docs/ is not a docs home: the list is what docs.paths says, as before 0.42.0
+        self.write(OLD + "docs:\n  paths: [README.md]\n")
+        self.assertEqual((rel(), docs()["home_active"]), (["README.md"], False))
+        (self.repo / "docs/index.md").write_text("# Docs\n\n<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        self.assertEqual((rel(), docs()["home_active"]), (["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md",
+                                                           "docs/drafts/y.md"], True))  # the marked home: listed whole
+        self.assertEqual(self.cfg("docs"), "".join(f"{self.repo / r}\n" for r in rel()))  # plain output: the list
+        (self.repo / "docs/index.md").write_text("# Docs\n")
+        self.write(OLD + "docs:\n  paths: [notes, docs]\n  exclude: [docs/drafts/*]\n  home: ./notes/\n  update: false\n")
+        self.assertIn("PASS", self.cfg("check"))
+        out = docs()
+        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"]), ("notes", "notes/adr", False, False))
+        self.assertEqual(rel(), ["docs/index.md", "notes/n.md", "docs/arch.md", "docs/adr/0001-x.md"])  # set home: listed; once each, excludes hold
+        self.write(OLD + "docs:\n  adr: decisions\n")
+        self.assertEqual((docs()["adr"], rel()), ("decisions", ["decisions/0001-d.md"]))  # a set adr alone: listed alone
+        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
+        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), ("docs", "default"))
+        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["file"]), ("decisions", "config"))
+        for bad, msg in (("home: 3", "docs.home: 3 is not of type 'string'"), ("update: maybe", "'maybe' is not of type 'boolean'"),
+                         ("home: ../other", "SHALL be a folder inside the repo"), ("adr: /abs/adr", "SHALL be a folder inside the repo"),
+                         ("home: .", "is the repo root"), ("adr: ./", "is the repo root"), ("home: ./.", "is the repo root"),
+                         ("adrs: x", "adrs")):
+            self.write(OLD + f"docs:\n  {bad}\n")
+            self.assertIn(msg, self.cfg("check", code=1))
+        self.write(OLD)
+        local = self.repo / ".tempo" / "config.local.yaml"
+        local.write_text("version: 1\ndocs:\n  update: false\n")  # docs are shared: a machine file's block is ignored, with a warning
+        self.assertIn("config.local.yaml: docs: ignored here; the docs are shared, not per machine", self.cfg("check"))
+        self.assertIn("docs: ignored here", self.cfg("check", local))
+        self.assertTrue(docs()["update"])
+        local.unlink()
+        # a workspace: defaults: and a repo entry may set them, the last block wins; the top-level docs: may not
+        (self.tmp / ".tempo").mkdir()
+        ws = self.tmp / ".tempo" / "workspace.yaml"
+        ws.write_text("version: 1\nworkspace: {name: w}\ndefaults:\n  docs: {update: false, home: handbook}\n"
+                      "repos:\n  repo: {path: repo, docs: {home: notes}}\n")
+        self.assertIn("PASS", self.cfg("check"))
+        out = docs()
+        self.assertEqual((out["home"], out["update"]), ("notes", False))
+        self.write(OLD + "docs:\n  update: true\n")
+        self.assertTrue(docs()["update"])
+        ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [shared], update: false}\nrepos:\n  repo: {path: repo}\n")
+        self.assertIn("docs.update: belongs in a repo entry", self.cfg("check", code=1))
+        # the workspace's own excludes, written from its root, hold for the repo's home too
+        (self.repo / "docs/index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [repo/README.md], exclude: ['repo/docs/drafts/**']}\n"
+                      "repos:\n  repo: {path: repo}\n")
+        self.write(OLD)
+        self.assertEqual(rel(), ["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md"])
+
+    def test_docs_ref_reads_the_committed_docs_and_a_building_home_is_not_active(self):
+        docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
+        rel = lambda out: [str(Path(f).relative_to(self.repo)) for f in out["files"]]
+        stamp = "<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n"
+        for f, text in (("docs/index.md", "# Docs\n\n" + stamp), ("docs/arch.md", "x"), ("docs/adr/0001-x.md", "x"),
+                        ("notes/ü.md", "x")):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text(text, encoding="utf-8")
+        self.write(OLD + "docs:\n  paths: [notes, missing.md]\n")
+        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*g, "add", "-A"], check=True)
+        subprocess.run([*g, "commit", "-qm", "docs"], check=True)
+        # uncommitted: a new doc, a deleted one and an index whose stamp was removed
+        (self.repo / "docs/new.md").write_text("x")
+        (self.repo / "docs/arch.md").unlink()
+        (self.repo / "docs/index.md").write_text("# Docs\n")
+        self.assertEqual((rel(docs()), docs()["home_active"]), (["notes/ü.md"], False))
+        out = docs("--ref", "HEAD")
+        self.assertEqual((rel(out), out["home_active"]),
+                         (["docs/index.md", "notes/ü.md", "docs/arch.md", "docs/adr/0001-x.md"], True))
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), "docs", "--ref", "HEAD"],
+                           capture_output=True, text=True, env=self.env)
+        self.assertIn("WARN: docs path not found in HEAD:", r.stderr)
+        self.assertIn("cannot list its files", self.cfg("docs", "--ref", "no-such-ref", code=1))
+        # a build in progress: the building line keeps the home inactive, even next to an old stamp
+        (self.repo / "docs/index.md").write_text("# Docs\n<!-- tempo-docs: building -->\n" + stamp)
+        self.assertFalse(docs()["home_active"])
+        (self.repo / "docs/index.md").write_text("# Docs\n" + stamp)
+        self.assertTrue(docs()["home_active"])
+
+    def test_workspace_excludes_match_the_whole_path_from_their_root(self):
+        for f in ("docs/index.md", "docs/old/migration.md", "docs/README.md", "docs/sub/README.md"):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n" if f == "docs/index.md" else "x")
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndocs: {paths: [docs], exclude: ['docs/old/*', README.md]}\n"
+            "repos:\n  repo: {path: repo}\n")
+        rel = lambda: sorted(str(Path(f).relative_to(self.repo)) for f in json.loads(self.cfg("docs", "--format", "json"))["files"])
+        everything = ["docs/README.md", "docs/index.md", "docs/old/migration.md", "docs/sub/README.md"]
+        self.assertEqual(rel(), everything)  # the workspace's own excludes never reach into the repo's home
+        self.write(OLD + "docs:\n  exclude: [README.md, old/*]\n")  # the repo's own still match the path's tail
+        self.assertEqual(rel(), ["docs/index.md"])
+        for f in ("docs/README.md", "docs/guide.md", "docs/old/plan.md"):  # the workspace's own paths: tails match
+            (self.tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / f).write_text("x")
+        shared = [f for f in json.loads(self.cfg("docs", "--format", "json"))["files"] if not Path(f).is_relative_to(self.repo)]
+        self.assertEqual(shared, [str(self.tmp / "docs" / "guide.md")])
+
+    def test_a_workspace_root_lists_its_shared_docs_without_ref(self):
+        (self.tmp / "docs").mkdir()
+        (self.tmp / "docs" / "a.md").write_text("x")
+        (self.tmp / ".tempo").mkdir()
+        (self.tmp / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndocs: {paths: [docs]}\nrepos:\n  repo: {path: repo}\n")
+        run = lambda *a: subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.tmp), "docs", *a],
+                                        capture_output=True, text=True, env=self.env)
+        out = json.loads(run("--format", "json").stdout)
+        self.assertEqual((out["files"], out["home"], out["adr"], out["home_active"]),
+                         ([str(self.tmp / "docs" / "a.md")], None, None, False))
+        r = run("--ref", "HEAD")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a workspace root runs docs without --ref", r.stdout + r.stderr)
+
+    def test_a_docs_block_of_the_wrong_type_is_a_schema_finding(self):
+        self.write("version: 1\ndocs: [docs, README.md]\n")
+        self.assertIn("docs: ['docs', 'README.md'] is not of type 'object'", self.cfg("check", code=1))
+        (self.tmp / ".tempo").mkdir()
+        ws = self.tmp / ".tempo" / "workspace.yaml"
+        ws.write_text("version: 1\nworkspace: {name: w}\ndefaults: {docs: docs}\nrepos:\n  repo: {path: repo, docs: [x]}\n")
+        out = self.cfg("check", ws, code=1)
+        self.assertIn("defaults.docs: 'docs' is not of type 'object'", out)
+        self.assertIn("repos.repo.docs: ['x'] is not of type 'object'", out)
+
+    def test_docs_adr_per_area_follows_home_and_never_is_the_home(self):
+        docs = lambda: json.loads(self.cfg("docs", "--format", "json"))
+        for f in ("docs/adr/0001-a.md", "services/api/adr/0001-b.md", "services/api/v2/adr/0001-c.md", "src/x.md"):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("x")
+        self.write(OLD + 'docs:\n  adr: {services/api: services/api/adr, "*": docs/adr, ./services/api/v2/: services/api/v2/adr}\n')
+        self.assertIn("PASS", self.cfg("check"))
+        out = docs()
+        self.assertEqual((out["adr"], out["adr_areas"]),
+                         ("docs/adr", [{"area": "services/api/v2", "adr": "services/api/v2/adr"},
+                                       {"area": "services/api", "adr": "services/api/adr"}]))
+        self.assertEqual([str(Path(f).relative_to(self.repo)) for f in out["files"]],
+                         ["docs/adr/0001-a.md", "services/api/v2/adr/0001-c.md", "services/api/adr/0001-b.md"])
+        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.adr", "--format", "json"))}
+        self.assertEqual(rows["docs.adr"]["value"]["services/api"], "services/api/adr")
+        self.write(OLD + "docs:\n  adr: {services/api: services/api/adr}\n")  # no "*": the default is <home>/adr
+        self.assertEqual((docs()["adr"], len(docs()["adr_areas"])), ("docs/adr", 1))
+        self.assertEqual(json.loads(self.cfg("docs", "--format", "json"))["adr_areas"], [{"area": "services/api", "adr": "services/api/adr"}])
+        self.write(OLD + "docs:\n  home: notes\n  adr: notes/adr\n")  # an ADR folder inside the home is fine
+        self.assertIn("PASS", self.cfg("check"))
+        for bad, msg in (("adr: docs", "docs.adr: 'docs' is the docs home 'docs'"),
+                         ("home: docs/project\n  adr: docs", "docs.adr: 'docs' holds the docs home 'docs/project'"),
+                         ("adr: {'*': docs/adr, svc: docs}", "docs.adr: 'docs' is the docs home"),
+                         ("adr: {../x: x/adr}", "key '../x' SHALL be a code path prefix inside the repo"),
+                         ("adr: {.: x/adr}", "key '.' SHALL be a code path prefix"),
+                         ("adr: {a: a/adr, b: ./a/adr}", "share the folder"),
+                         ("adr: {a: /abs}", "docs.adr.a: '/abs' SHALL be a folder inside the repo"),
+                         ("adr: {a: .}", "docs.adr.a: '.' is the repo root"),
+                         ("adr: {}", "docs.adr"), ("adr: {a: 3}", "docs.adr")):
+            self.write(OLD + f"docs:\n  {bad}\n")
+            self.assertIn(msg, self.cfg("check", code=1), bad)
+        # an unset docs.adr follows docs.home: a new home never makes it CHANGED
+        self.write(OLD)
+        self.cfg("record", "--source", "default", "docs.adr", "docs.home")
+        self.write(OLD + "docs:\n  home: notes\n")
+        self.cfg("record", "--source", "answered", "docs.home")
+        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
+        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["flag"], rows["docs.home"]["flag"]), (None, "", ""))
+        self.assertEqual(docs()["adr"], "notes/adr")
+        self.write(OLD + "docs:\n  home: notes\n  adr: decisions\n")  # set by hand: it is the file's value now
+        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.adr", "--format", "json"))}
+        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["flag"]), ("decisions", "CHANGED"))
 
     def test_qa_rejects_unknown_keys(self):
         self.write(OLD + QA.replace("kind: service", "kind: service, port: 5432"))

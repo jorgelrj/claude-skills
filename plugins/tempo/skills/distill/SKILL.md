@@ -1,6 +1,6 @@
 ---
 name: distill
-description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rules.md, which every later run loads, deletes or archives the finished session folders under .tempo/, offers long-abandoned sessions and old archive folders for clearing with Jorge's approval. Use when /tempo:distill runs, when the orchestrator saves a rule Jorge gives for every later task, or when asked which TEMPO rules are saved.
+description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rules.md, which every later run loads, offers the project decisions those sessions made for the project's docs with Jorge's approval, deletes or archives the finished session folders under .tempo/, offers long-abandoned sessions and old archive folders for clearing with Jorge's approval. Use when /tempo:distill runs, when the orchestrator saves a rule Jorge gives for every later task, or when asked which TEMPO rules are saved.
 ---
 
 # TEMPO distill
@@ -12,12 +12,12 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 
 ## 1 Saved rules: `.tempo/rules.md`
 
-1.1 `.tempo/rules.md` holds the rules Jorge gave for every later task: a way to test, a tool to use or avoid, a scoping habit, a wording rule. It is TEMPO's file, kept out of git with the rest of `.tempo/`. TEMPO never writes these rules into `CLAUDE.md`, `REVIEW.md` or any other project file.
+1.1 `.tempo/rules.md` holds the rules Jorge gave for every later task: a way to test, a tool to use or avoid, a scoping habit, a wording rule. It is TEMPO's file, kept out of git with the rest of `.tempo/`. TEMPO never writes these rules into `CLAUDE.md`, `REVIEW.md` or any other project file. A decision about the project's code reaches the project as a doc when it has a DOC path (4.3): a reviewed Spec §10 item in a task (orchestrator 5.9.1), or here a DOC candidate Jorge approves (section 4). Without one, a code decision that holds for every later task is a rule.
 1.2 Only `<distill> rules add`, `rules drop` and `rules show` touch it. Never edit it by hand or with `sed`.
 1.3 One rule is one line of at most 200 characters, in plain words, said as an instruction ("Run the API tests with `make test-api`, never `npm test`."). `add` refuses a rule past 200 characters (TOO-LONG), a rule that says the same words as a saved one (DUPLICATE), and a 41st rule (FULL).
 1.4 Keep the list short. Before `add`, read `rules show`. IF a saved rule already covers the new one, THEN do not add it. IF the new one sharpens or widens a saved rule, THEN `add` the merged rule and `drop` the old one. IF two saved rules contradict, THEN the newer wins: drop the older.
 1.5 `--from <ticket or task id>` records where a rule came from. It stays local, like the file.
-1.6 What is not a rule: a choice that only fit one task (this screen's copy, this ticket's scope), a TEMPO setting (commands, branches, limits belong in `.tempo/config.yaml`), a fact the code or docs already state, and `task.standing_decisions` already in config.
+1.6 What is not a rule: a choice that only fit one task (this screen's copy, this ticket's scope), a TEMPO setting (commands, branches, limits belong in `.tempo/config.yaml`), a fact the code or docs already state, `task.standing_decisions` already in config, and a decision about the project's code that has a DOC path (4.3).
 
 ## 2 Which sessions it may clear
 
@@ -46,3 +46,22 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 3.1 `<distill> due --repo <repo> --threshold <distill.suggest_after>` prints `DISTILL: DUE <n> finished sessions` once the ELIGIBLE sessions reach the threshold, else `DISTILL: NOT-DUE`. A threshold of 0 never prints DUE.
 3.2 `due --mark` records that Jorge was told. DUE does not print again until `apply` clears the mark, so the suggestion comes once per pile.
 3.3 Distill never runs by itself. Only `/tempo:distill` runs `apply`.
+
+## 4 Project docs
+
+4.1 `<docs>` is `python3 <distill-skill>/../docs/scripts/tempo_docs.py`; the docs skill is `<distill-skill>/../docs/SKILL.md`. `<cfg> docs --repo <repo> --format json` gives `home` and `adr` (repo-relative), `adr_areas`, `home_active` and `update`. Every `<docs>` call takes `--repo <repo> --home <home>` and the ADR folders as docs skill §0.3 says: `links` takes `--adr <adr>` and `--adr <folder>` per area; `adr next` and `adr index` take the one folder they work on. In a workspace, run it with `--repo <repo path>` for the repo each candidate targets (4.6); the workspace root has no home.
+4.1.1 The checkout, with a DOC path (4.3) and before any DOC candidate is picked (per repo, 4.6): run `git fetch`, then it must be on its base branch (`git.base_branch`, else origin's default; `git status -sb`) and not behind its remote (`git rev-list --count HEAD..@{u}` is 0). IF not, THEN offer no DOC candidates, tell Jorge why, and keep each session holding a code decision that would be one out of `apply` (4.7).
+4.2 A DOC candidate is a decision about the project's code that a session made or Jorge approved: an architecture choice, a convention, a domain rule. A rule about how TEMPO works is never one.
+  - 4.2.0 Only from an ELIGIBLE session whose code merged: `list` reason `done, PR merged`, a slice whose parent's is, or a workspace parent (`done, every child shipped`) whose every child not dropped has a merged PR. Never from an ABANDONED session, a delivered plan, or any session with no merged PR.
+  - 4.2.1 It holds beyond its task (1.6), the code at HEAD shows it (docs skill §2.1), and neither the session's `pr.md` `## 10 Docs` nor the target doc already states it: read the docs index and the target doc.
+  - 4.2.2 The target follows docs skill §7.1 (which doc) and §7.2 (when a new ADR).
+  - 4.2.3 One line: `DOC <target doc path | new ADR> | <one-line content> | from <session file>`.
+4.3 DOC candidates need an ACTIVE home (`home_active` true, docs skill §1.4) and `update` true: that is the DOC path. IF either is missing, THEN a code decision that holds for every later task is offered as a rule (1.3, 1.4), and one that does not gives nothing; IF the home is not ACTIVE, THEN the tally suggests `/tempo:docs build` in one line.
+4.4 Only Jorge's explicit yes to the DOCS list writes them: docs are tracked project files. `--yes` never covers them.
+4.5 Writing. First check the checkout again (4.1.1). IF it fails now, THEN write no doc, tell Jorge why, and keep the candidates in the tally. Then, for each approved candidate:
+  - 4.5.1 IF the target doc has uncommitted changes (`git status --porcelain -- <file>`), THEN skip it and tell Jorge.
+  - 4.5.2 Write in the repo's working tree as docs skill §2 and §3 say. Edit only the section the decision changes; never rewrite a doc. A new ADR takes its number from `<docs> adr next --adr <folder> --title "<title>"`, the folder of its area (docs skill §3.8); its Source is the session's ticket key or PR link, never a task id.
+  - 4.5.3 Then the index of each ADR folder where an ADR was added or superseded (docs skill §3.5: by hand when `adr index --check` prints FOREIGN), and `<docs> links`. Never `<docs> stamp`: an edit is not a refresh.
+  - 4.5.4 Never commit, push or switch branches. Tell Jorge the files changed, so he commits them on a branch.
+4.6 In a workspace, a decision belongs to the repo it was made in: use that repo's docs config, home and checkout (4.1, 4.5).
+4.7 Not written, not cleared. A session with an approved DOC candidate that was not written (4.5 refused the checkout, 4.5.1 skipped the doc), or with a code decision 4.1.1 kept from being offered, stays out of the `apply` that archives or deletes: its sources are what the next distill reads. The tally names it.

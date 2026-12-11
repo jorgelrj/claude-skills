@@ -357,6 +357,42 @@ class Render(Base):
         self.assertEqual(code, 2, out)
         self.assertIn("the pushed head cannot be checked", out)
 
+    def test_a_doc_only_move_keeps_the_qa_pass_and_says_so(self):
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "a.txt").write_text("1")
+        subprocess.run(git + ["add", "a.txt"], check=True)
+        subprocess.run(git + ["commit", "-qm", "one"], check=True)
+        qa_head = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "api.md").write_text("# API\n")
+        subprocess.run(git + ["add", "docs"], check=True)
+        subprocess.run(git + ["commit", "-qm", "docs"], check=True)
+        moved = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        (self.task / "qa-r2.md").write_text(REPORT.replace("0123456789abcdef0123", qa_head))
+        code, out = self.render("--head", moved)
+        self.assertEqual(code, 2, out)   # without the flag, another tree is QA again
+        code, out = self.render("--head", moved, "--doc-only-move")
+        self.assertEqual(code, 0, out)
+        body = self.out.read_text()
+        self.assertIn(f"Checked on `{qa_head[:10]}`", body)
+        self.assertTrue(body.endswith(f"\n---\n\nOnly docs changed after QA: the pushed `{moved[:10]}` differs from "
+                                      f"`{qa_head[:10]}` in docs alone.\n"))
+        with mock.patch.object(tempo_evidence, "BODY_LIMIT", 600), redirect_stdout(io.StringIO()):   # kept past the cut
+            self.assertEqual(tempo_evidence.main(["render", "--repo", str(self.repo), "--task", str(self.task),
+                                                  "--report", str(self.task / "qa-r2.md"), "--out", str(self.out),
+                                                  "--head", moved, "--doc-only-move"]), 0)
+        self.assertIn("Only docs changed after QA", self.out.read_text())
+        labels = self.task / "qa" / "labels-pt-BR.json"
+        labels.write_text(json.dumps({"doc_only_move": "Só docs mudaram após o QA: {pushed} difere de {head}."}),
+                          encoding="utf-8")
+        code, out = self.render("--head", moved, "--doc-only-move", "--labels", str(labels))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Só docs mudaram após o QA: `{moved[:10]}` difere de `{qa_head[:10]}`.", self.out.read_text())
+        code, out = self.render("--head", "f" * 40, "--doc-only-move")   # a head git does not know is still refused
+        self.assertEqual(code, 2, out)
+        self.assertIn("with another tree: QA again first", out)
+
 
 class Labels(Base):
     PT = {"heading": "{title}: PASS, {passed} de {total} critérios (rodada {round})",

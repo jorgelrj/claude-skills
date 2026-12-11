@@ -87,6 +87,10 @@ docs:                           # the project's own docs; agents read them befor
   paths: []                     # folders, globs (docs/**/*.md) or regexes (re:^svc/[^/]+/docs/), relative to the repo root
   exclude: []                   # globs or re: regexes to drop
   rules: true                   # conventions, ADRs and design-system docs count as review rules
+  # home: docs                  # where /tempo:docs writes the docs; listed once set or stamped by /tempo:docs
+  # adr: docs/adr               # the ADR folder (default <home>/adr); listed once set or the home is stamped
+  # adr: {"*": docs/adr, services/api: services/api/adr}   # or one per area: the longest code path prefix wins
+  update: true                  # flows keep the docs current in the task branch; false: read only
 
 limits:                         # the machine keys (max_parallel_*, heavy_*) belong in config.local.yaml: /tempo:init machine
   max_parallel_builders: 3

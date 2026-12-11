@@ -1,0 +1,971 @@
+"""Tests for tempo_docs.py: status (drift between docs and code), ADR numbering and index, stamp, links.
+
+Run: python3 -m unittest discover -s <plugin>/tests -p test_docs.py -v
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "docs" / "scripts" / "tempo_docs.py"
+TEMPLATES = SCRIPT.parents[1] / "templates"
+
+
+class Repo(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
+
+    def git(self, *a, env=None):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True, encoding="utf-8",
+                              env={**os.environ, **(env or {})}).stdout
+
+    def write(self, path, text):
+        p = self.repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def write_bytes(self, path, data):
+        p = self.repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def commit(self, msg, *paths, date=None):
+        self.git("add", "-A", *paths) if paths else self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", msg,
+                 env={"GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date} if date else None)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def read(self, path):
+        return (self.repo / path).read_text(encoding="utf-8")
+
+    def run_docs(self, *args, code=0, env=None):
+        r = subprocess.run([sys.executable, str(SCRIPT), *args, "--repo", str(self.repo)], capture_output=True,
+                           text=True, encoding="utf-8", env={**os.environ, **(env or {})})
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout
+
+    def lines(self, *args):
+        return self.run_docs(*args).splitlines()
+
+
+class Status(Repo):
+    def test_no_home(self):
+        self.commit("base")
+        out = self.lines("status")
+        self.assertEqual(out[0], f"HOME: {(self.repo / 'docs').resolve()} MISSING")
+        self.assertEqual(out[1], f"INDEX: {(self.repo / 'docs' / 'index.md').resolve()} MISSING")
+        self.assertEqual(out[2], "STAMP: NONE")
+        self.assertEqual(out[3], f"ADR: {(self.repo / 'docs' / 'adr').resolve()} MISSING NEXT 0001")
+        self.assertEqual(out[-1], "DOCS: MISSING")
+
+    def test_home_unmarked_then_marked_ok(self):
+        self.write("src/app.py", "x\n")
+        self.write("docs/index.md", "# Docs\n- [Architecture](architecture.md)\n")
+        self.write("docs/architecture.md", "Entry: `src/app.py`\n")
+        self.commit("docs")
+        out = self.lines("status")
+        self.assertIn("EXISTS", out[0])
+        self.assertTrue(out[1].endswith(" UNMARKED"))
+        self.assertEqual(out[-1], "DOCS: OK")
+        stamped = self.lines("stamp")[0]
+        self.assertRegex(stamped, r"^STAMP: [0-9a-f]{12} \d{4}-\d{2}-\d{2}$")
+        out = self.lines("status")
+        self.assertTrue(out[1].endswith(" MARKED"))
+        self.assertEqual(out[2], stamped)
+
+    def test_stale_after_code_commits(self):
+        self.write("src/api/routes.py", "a\n")
+        self.write("src/db.py", "a\n")
+        self.write("docs/architecture.md", "Routes in `src/api/` and `src/db.py:12`; see [db](../src/db.py).\n")
+        self.commit("docs and code")
+        self.write("src/api/routes.py", "b\n")
+        self.commit("change routes")
+        self.write("src/db.py", "b\n")
+        self.write("src/api/routes.py", "c\n")
+        self.commit("change both")
+        self.write("README.md", "unrelated\n")
+        self.commit("unrelated")
+        out = self.lines("status")
+        self.assertIn("STALE docs/architecture.md <- src/api, src/db.py (2 commits)", out)
+        self.assertEqual(out[-1], "DOCS: STALE 1")
+
+    def test_doc_committed_with_code_is_current(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/a.md", "`src/a.py`\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.write("docs/a.md", "`src/a.py` changed\n")
+        self.commit("code and doc together")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_new_doc_is_not_judged_stale(self):
+        self.write("src/a.py", "a\n")
+        self.commit("code")
+        self.write("docs/a.md", "`src/a.py`\n")
+        out = self.lines("status")
+        self.assertIn("NEW docs/a.md", out)
+        self.assertEqual(out[-1], "DOCS: OK")
+
+    def test_gone(self):
+        self.write("src/old.py", "a\n")
+        self.write("docs/a.md", "Uses `src/old.py` and `src/never.py` and `npm test`.\n")
+        self.commit("one")
+        (self.repo / "src/old.py").unlink()
+        self.commit("remove old")
+        out = self.lines("status")
+        self.assertIn("GONE docs/a.md <- src/old.py", out)
+        self.assertFalse(any("never.py" in l for l in out))
+        self.assertEqual(out[-1], "DOCS: STALE 1")
+
+    def test_citations_inside_docs_and_fences_are_ignored(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/index.md", "- [A](a.md) `docs/a.md`\n```\n`src/a.py`\n```\n")
+        self.write("docs/a.md", "text\n")
+        self.commit("one")
+        self.write("docs/a.md", "text 2\n")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_docs_file_adds_docs_outside_home(self):
+        self.write("src/a.py", "a\n")
+        self.write("README.md", "Run `src/a.py`.\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        listing = self.write("docs.txt", f"{self.repo / 'README.md'}\n\n{self.tmp / 'outside.md'}\n")
+        out = self.lines("status", "--docs-file", str(listing))
+        self.assertIn("STALE README.md <- src/a.py (1 commits)", out)
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_uncovered_needs_stamp(self):
+        self.write("src/api/a.py", "a\n")
+        self.write("src/web/b.py", "a\n")
+        self.write("docs/index.md", "API in `src/api/a.py`\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.assertFalse([l for l in self.lines("status") if l.startswith("UNCOVERED")])
+        self.write("src/api/a.py", "b\n")
+        self.write("src/web/b.py", "b\n")
+        self.write("lib/tool/c/d.py", "b\n")
+        self.write("node_modules/x/y.js", "b\n")
+        self.write("docs/extra.md", "b\n")
+        self.write("top.txt", "b\n")
+        self.commit("two")
+        unc = [l for l in self.lines("status") if l.startswith("UNCOVERED")]
+        self.assertEqual(unc, ["UNCOVERED lib/tool", "UNCOVERED src/web"])
+
+    def test_uncovered_without_stamp_is_silent(self):
+        self.write("src/web/b.py", "a\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.write("src/web/b.py", "b\n")
+        self.commit("two")
+        self.assertFalse([l for l in self.lines("status") if l.startswith("UNCOVERED")])
+
+    def test_uncovered_cap(self):
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        for i in range(23):
+            self.write(f"pkg/m{i:02d}/a.py", "x\n")
+        self.commit("many")
+        unc = [l for l in self.lines("status") if l.startswith("UNCOVERED")]
+        self.assertEqual(len(unc), 21)
+        self.assertEqual(unc[-1], "UNCOVERED ... 3 more")
+
+    def test_adr_dup_and_broken_count(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Accepted\n")
+        self.write("docs/adr/0002-c.md", "# ADR-0002: C\nStatus: Accepted\n")
+        self.write("docs/index.md", "# Docs\n\n- [Gone](missing.md)\n- [Web](https://x.y/z)\n- [Anchor](#top)\n")
+        self.commit("one")
+        out = self.lines("status")
+        self.assertIn(f"ADR: {(self.repo / 'docs/adr').resolve()} 3 NEXT 0003", out)
+        self.assertIn("ADR-DUP 0002 docs/adr/0002-b.md docs/adr/0002-c.md", out)
+        self.assertIn("BROKEN docs/index.md:3 missing.md", out)
+        self.assertEqual(out[-1], "DOCS: STALE 2")
+
+    def test_json(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/a.md", "`src/a.py` [x](nope.md)\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        data = json.loads(self.run_docs("status", "--format", "json"))
+        self.assertEqual(data["verdict"], "STALE")
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["stale"], [{"doc": "docs/a.md", "paths": ["src/a.py"], "commits": 1}])
+        self.assertEqual(data["broken"], [{"doc": "docs/a.md", "line": 1, "target": "nope.md"}])
+        self.assertEqual(data["index"]["state"], "MISSING")
+        self.assertIsNone(data["stamp"])
+        self.assertEqual(data["adr"]["next"], "0001")
+
+    def test_custom_home_and_adr(self):
+        self.write("docs/project/index.md", "# P\n")
+        self.write("decisions/001-x.md", "# ADR-001: X\nStatus: Accepted\n")
+        self.commit("one")
+        out = self.lines("status", "--home", "docs/project", "--adr", "decisions")
+        self.assertIn("EXISTS", out[0])
+        self.assertEqual(out[3], f"ADR: {(self.repo / 'decisions').resolve()} 1 NEXT 002")
+
+    def test_repo_without_commits(self):
+        self.write("docs/index.md", "`src/a.py`\n")
+        out = self.lines("status")
+        self.assertIn("NEW docs/index.md", out)
+        self.assertEqual(out[-1], "DOCS: OK")
+
+    def test_adr_is_never_judged_but_its_citations_cover(self):
+        self.write("src/a.py", "a\n")
+        self.write("src/gone.py", "a\n")
+        self.write("lib/b/c.py", "a\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Accepted\n"
+                                         "See `src/a.py`, `src/gone.py`, `lib/b/c.py`.\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.write("src/a.py", "b\n")
+        (self.repo / "src/gone.py").unlink()
+        self.write("lib/b/d.py", "b\n")
+        self.commit("change and remove")
+        out = self.lines("status")
+        self.assertFalse([l for l in out if l.startswith(("STALE", "GONE", "UNCOVERED"))], out)
+        self.assertEqual(out[-1], "DOCS: OK")
+
+    def test_non_ascii_paths(self):
+        self.write("src/café/x.py", "a\n")
+        self.write("src/naïve/y.py", "a\n")
+        self.write("docs/index.md", "See `src/café/x.py`.\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.write("src/café/x.py", "b\n")
+        self.write("src/naïve/y.py", "b\n")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertIn("STALE docs/index.md <- src/café/x.py (1 commits)", out)
+        self.assertEqual([l for l in out if l.startswith("UNCOVERED")], ["UNCOVERED src/naïve"])
+
+    def test_gitignored_and_skipped_folders_are_not_docs(self):
+        self.write(".gitignore", "docs/ignored/\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.write("docs/node_modules/pkg/README.md", "[c](./CHANGELOG.md)\n")
+        self.write("docs/ignored/x.md", "[c](./nope.md)\n")
+        self.write("docs/build/y.md", "[c](./nope.md)\n")
+        self.write("docs/guide/z.md", "untracked, kept\n")
+        out = self.lines("status")
+        self.assertEqual([l for l in out if l.startswith("NEW")],
+                         ["NEW docs/guide/z.md", "NEW docs/index.md"])
+        self.assertEqual(out[-1], "DOCS: OK")
+
+    def test_route_paths_with_brackets_and_parens(self):
+        self.write("app/(auth)/login/page.tsx", "a\n")
+        self.write("app/users/[id]/page.tsx", "a\n")
+        self.write("src/routes/[slug]/+page.svelte", "a\n")
+        self.write("docs/index.md", "`app/(auth)/login/page.tsx` `app/users/[id]/page.tsx` "
+                                    "[r](../src/routes/[slug]/+page.svelte) [g](../app/(auth)/login/page.tsx)\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        for f in ("app/(auth)/login/page.tsx", "app/users/[id]/page.tsx", "src/routes/[slug]/+page.svelte"):
+            self.write(f, "b\n")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertIn("STALE docs/index.md <- app/(auth)/login/page.tsx, app/users/[id]/page.tsx, "
+                      "src/routes/[slug]/+page.svelte (1 commits)", out)
+        self.assertFalse([l for l in out if l.startswith(("UNCOVERED", "BROKEN"))], out)
+
+    def test_unknown_stamp_falls_back_to_the_stamp_date(self):
+        self.write("src/old/a.py", "a\n")
+        self.write("docs/index.md", "# Docs\n\n<!-- tempo-docs: refreshed deadbeef1234 2020-01-01 -->\n")
+        self.commit("one", date="2020-01-02T12:00:00")
+        out = self.lines("status")
+        self.assertIn("STAMP: deadbeef1234 2020-01-01 UNKNOWN, using ROOT", out)
+        self.assertIn("UNCOVERED src/old", out)
+        self.write("docs/index.md", "# Docs\n\n<!-- tempo-docs: refreshed deadbeef1234 2020-02-01 -->\n")
+        base = self.commit("two", date="2020-01-31T12:00:00")
+        self.write("src/new/b.py", "b\n")
+        self.commit("three", date="2020-02-01T12:00:00")
+        out = self.lines("status")
+        self.assertIn(f"STAMP: deadbeef1234 2020-02-01 UNKNOWN, using {base[:12]}", out)
+        self.assertEqual([l for l in out if l.startswith("UNCOVERED")], ["UNCOVERED src/new"])
+        stamp = json.loads(self.run_docs("status", "--format", "json"))["stamp"]
+        self.assertEqual((stamp["found"], stamp["base"]), (False, base[:12]))
+
+    def test_gone_needs_the_path_at_the_docs_commit(self):
+        self.write(".env", "x\n")
+        self.write("src/a.py", "a\n")
+        self.commit("one")
+        self.git("rm", "-q", ".env")
+        self.write(".gitignore", ".env\n")
+        self.commit("drop env")
+        self.write("docs/index.md", "Copy `.env.example` to `.env`; see `src/a.py`.\n")
+        self.commit("doc")
+        self.git("rm", "-q", "--cached", "src/a.py")
+        self.write(".gitignore", ".env\nsrc/a.py\n")
+        self.commit("untrack a.py, copy stays")
+        out = self.lines("status")
+        self.assertEqual([l for l in out if l.startswith("GONE")], ["GONE docs/index.md <- src/a.py"])
+
+    def test_link_targets_decoded_and_angled(self):
+        self.write("src/my dir/y.py", "a\n")
+        self.write("docs/index.md", "[y](../src/my%20dir/y.py) [z](<../src/my dir/y.py>) [n](<no such.md>)\n")
+        self.commit("one")
+        self.write("src/my dir/y.py", "b\n")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertIn("STALE docs/index.md <- src/my dir/y.py (1 commits)", out)
+        self.assertEqual([l for l in out if l.startswith("BROKEN")], ["BROKEN docs/index.md:1 no such.md"])
+
+    def test_backslash_paths_and_line_column_suffix(self):
+        self.write("src/api/f.py", "a\n")
+        self.write("src/b/f.py", "a\n")
+        self.write("docs/index.md", "`src\\api\\f.py` and `src/b/f.py:12:5`\n")
+        self.commit("one")
+        self.write("src/api/f.py", "b\n")
+        self.write("src/b/f.py", "b\n")
+        self.commit("two")
+        self.assertIn("STALE docs/index.md <- src/api/f.py, src/b/f.py (1 commits)", self.lines("status"))
+
+    def test_home_inside_repo_absolute_or_outside(self):
+        self.write("docs/project/index.md", "# P\n")
+        self.commit("one")
+        out = self.lines("status", "--home", str(self.repo / "docs/project"))
+        self.assertIn("EXISTS", out[0])
+        for flag, val in (("--home", str(self.tmp)), ("--adr", "../decisions"), ("--home", "/")):
+            r = subprocess.run([sys.executable, str(SCRIPT), "adr", "next", "--title", "X", flag, val,
+                                "--repo", str(self.repo)], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 2, (flag, val))
+            self.assertIn("outside the repo", r.stderr)
+
+    def test_doc_edit_acknowledges_only_its_own_paths(self):
+        self.write("src/db.ts", "a\n")
+        self.write("src/api.ts", "a\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.write("docs/architecture.md", "DB in `src/db.ts`.\nAPI in `src/api.ts`.\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.write("src/db.ts", "b\n")
+        self.commit("db schema change")
+        self.write("src/api.ts", "b\n")
+        self.write("docs/architecture.md", "DB in `src/db.ts`.\nAPI in `src/api.ts`, v2.\n")
+        self.commit("api change with its doc")
+        out = self.lines("status")
+        self.assertIn("STALE docs/architecture.md <- src/db.ts (1 commits)", out)
+        self.run_docs("stamp")
+        self.commit("update: no doc edits needed, stamp")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_stamp_off_history_is_unknown(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/a.md", "`src/a.py`\n")
+        self.commit("one", date="2026-01-01T12:00:00")
+        self.git("checkout", "-q", "-b", "side")
+        side = self.commit("side", date="2026-01-02T12:00:00")
+        self.git("checkout", "-q", "main")
+        self.write("src/a.py", "b\n")
+        two = self.commit("two", date="2026-01-03T12:00:00")
+        self.write("docs/index.md", f"# Docs\n\n<!-- tempo-docs: refreshed {side[:12]} 2026-01-04 -->\n")
+        self.commit("stamp from a squash-merged branch", date="2026-01-05T12:00:00")
+        out = self.lines("status")
+        self.assertIn(f"STAMP: {side[:12]} 2026-01-04 UNKNOWN, using {two[:12]}", out)
+        self.assertFalse([l for l in out if l.startswith("STALE")], out)
+        stamp = json.loads(self.run_docs("status", "--format", "json"))["stamp"]
+        self.assertEqual((stamp["found"], stamp["base"]), (False, two[:12]))
+
+    def test_gone_survives_a_later_doc_edit(self):
+        self.write("src/old.py", "a\n")
+        self.write("src/keep.py", "a\n")
+        self.write("docs/a.md", "`src/old.py` and `src/keep.py`\n")
+        self.commit("one")
+        self.git("rm", "-q", "src/old.py")
+        self.write("docs/a.md", "`src/old.py` and `src/keep.py`, typo\n")
+        self.commit("drop old, edit doc")
+        self.write("docs/a.md", "`src/old.py` and `src/keep.py`, typo fixed\n")
+        self.commit("typo")
+        self.assertEqual([l for l in self.lines("status") if l.startswith("GONE")], ["GONE docs/a.md <- src/old.py"])
+
+    def test_rename_does_not_acknowledge_code_changes(self):
+        self.write("src/a.py", "a\n")
+        self.write("notes/a.md", "`src/a.py`\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("code")
+        self.lines("move", "--from", "notes/a.md", "--to", "docs/a.md")
+        self.commit("move the doc")
+        self.assertIn("STALE docs/a.md <- src/a.py (1 commits)", self.lines("status"))
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("index")
+        self.lines("stamp")
+        self.commit("reviewed: stamp")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_adr_subfolders_are_never_judged(self):
+        self.write("src/a.py", "a\n")
+        self.write("src/b.py", "a\n")
+        self.write("docs/adr/superseded/0001-x.md", "# ADR-0001: X\n`src/a.py` `src/b.py`\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.git("rm", "-q", "src/b.py")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertFalse([l for l in out if l.startswith(("STALE", "GONE", "NEW"))], out)
+
+    def test_repo_is_a_subfolder(self):
+        self.write("app/src/a.py", "a\n")
+        self.write("app/docs/a.md", "`src/a.py`\n")
+        self.write("app/docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.repo = self.repo / "app"
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.write("src/a.py", "b\n")
+        self.write("lib/x/y.py", "b\n")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertIn("STALE docs/a.md <- src/a.py (1 commits)", out)
+        self.assertEqual([l for l in out if l.startswith("UNCOVERED")], ["UNCOVERED lib/x"])
+
+    def test_building_index(self):
+        self.write("docs/index.md", "# Docs\n\n<!-- tempo-docs: building -->\n")
+        self.commit("one")
+        out = self.lines("status")
+        self.assertTrue(out[1].endswith(" BUILDING"), out)
+        self.assertEqual(json.loads(self.run_docs("status", "--format", "json"))["index"]["state"], "BUILDING")
+
+    def test_uncovered_ignores_deleted_folders(self):
+        self.write("legacy/a.py", "a\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.run_docs("stamp")
+        self.commit("stamp")
+        self.git("rm", "-q", "-r", "legacy")
+        self.write("lib/x/a.py", "a\n")
+        self.commit("drop legacy")
+        self.assertEqual([l for l in self.lines("status") if l.startswith("UNCOVERED")], ["UNCOVERED lib/x"])
+
+    def test_fences_comments_and_indented_code_are_not_read(self):
+        self.write("legacy/old.ts", "a\n")
+        self.write("docs/index.md", "# Docs\n\n````markdown\n```bash\nrm `legacy/old.ts`\n```\n[in](fence.md)\n````\n"
+                                    "<!-- [old](removed.md) -->\n<!--\n[multi](gone.md)\n-->\n\n"
+                                    "    [code](indented.md)\n\n- item\n\n    [listed](nope.md)\n\n"
+                                    "~~~\n```\n[tilde](t.md)\n~~~\n[after](after.md)\n")
+        self.commit("one")
+        self.git("rm", "-q", "-r", "legacy")
+        self.commit("drop legacy")
+        out = self.lines("status")
+        self.assertFalse([l for l in out if l.startswith("GONE")], out)
+        self.assertEqual([l for l in out if l.startswith("BROKEN")],
+                         ["BROKEN docs/index.md:18 nope.md", "BROKEN docs/index.md:24 after.md"])
+
+    def test_fence_indented_in_a_list(self):
+        self.write("docs/index.md", "1. Step one:\n\n    ```bash\n    echo \"[not a link](missing.md)\"\n    ```\n"
+                                    "2. [after](after.md)\n")
+        self.assertEqual(self.lines("links"), ["BROKEN docs/index.md:6 after.md", "LINKS: BROKEN 1"])
+
+    def test_reference_definitions(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/index.md", "See [ref] and [a].\n\n[ref]: ../src/missing.ts\n[a]: <../src/a.py> \"t\"\n"
+                                    "[^1]: a footnote, not a link\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        out = self.lines("status")
+        self.assertIn("STALE docs/index.md <- src/a.py (1 commits)", out)
+        self.assertEqual([l for l in out if l.startswith("BROKEN")], ["BROKEN docs/index.md:3 ../src/missing.ts"])
+
+    def test_shallow_clone(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/a.md", "`src/a.py`\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        shallow = self.tmp / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{self.repo}", str(shallow)], check=True)
+        self.repo = shallow
+        out = self.lines("status")
+        self.assertEqual(out[3], "SHALLOW")
+        self.assertIn("NEW docs/a.md", out)
+        self.assertTrue(json.loads(self.run_docs("status", "--format", "json"))["shallow"])
+
+    def test_utf8_output_on_a_cp1252_console(self):
+        self.write("docs/adr/0001-x.md", "# ADR-0001: Use 日本 → x\nStatus: Accepted\n")
+        out = self.run_docs("adr", "list", env={"PYTHONIOENCODING": "cp1252"})
+        self.assertIn("Use 日本 → x", out)
+
+    def test_area_adr_folders(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.write("services/api/adr/0001-b.md", "# ADR-0001: B\nStatus: Accepted\n`src/a.py`\n")
+        self.write("services/api/adr/0002-c.md", "# ADR-0002: C\n")
+        self.write("services/api/adr/0002-d.md", "# ADR-0002: D\n")
+        self.write("services/api/adr/README.md", "`src/a.py`\n")
+        self.commit("one")
+        self.write("src/a.py", "b\n")
+        self.commit("two")
+        out = self.lines("status", "--adr", "docs/adr", "--adr", "services/api/adr")
+        self.assertEqual([l for l in out if l.startswith("ADR")], [
+            f"ADR: {(self.repo / 'docs/adr').resolve()} 1 NEXT 0002",
+            f"ADR: {(self.repo / 'services/api/adr').resolve()} 3 NEXT 0003",
+            "ADR-DUP 0002 services/api/adr/0002-c.md services/api/adr/0002-d.md"])
+        self.assertFalse([l for l in out if l.startswith(("STALE", "NEW"))], out)
+        data = json.loads(self.run_docs("status", "--format", "json", "--adr", "docs/adr",
+                                        "--adr", "services/api/adr"))
+        self.assertEqual(data["adr"]["path"], str((self.repo / "docs/adr").resolve()))
+        self.assertEqual(len(data["adrs"]), 2)
+        self.run_docs("adr", "next", "--title", "X", "--adr", "docs/adr", "--adr", "services/api/adr", code=2)
+
+
+class Adr(Repo):
+    def test_next_default_width_and_consecutive(self):
+        out = self.lines("adr", "next", "--title", "Use Postgres", "--title", "Café & REST: v2!")
+        self.assertEqual(out, ["ADR: docs/adr/0001-use-postgres.md NUMBER 0001",
+                               "ADR: docs/adr/0002-cafe-rest-v2.md NUMBER 0002"])
+        self.assertFalse((self.repo / "docs").exists())
+
+    def test_next_with_absolute_adr_inside_repo_is_relative(self):
+        out = self.lines("adr", "next", "--title", "X", "--adr", str(self.repo / "decisions"))
+        self.assertEqual(out, ["ADR: decisions/0001-x.md NUMBER 0001"])
+
+    def test_date_named_folder(self):
+        self.write("docs/adr/2023-04-12-use-postgres.md", "# Use Postgres\nStatus: Accepted\n")
+        self.write("docs/adr/2023-09-01-use-redis.md", "# Use Redis\nStatus: Accepted\n")
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        today = datetime.date.today().isoformat()
+        self.assertEqual(self.lines("adr", "next", "--title", "Use Kafka"),
+                         [f"ADR: docs/adr/{today}-use-kafka.md NUMBER {today}"])
+        out = self.lines("status")
+        self.assertFalse([l for l in out if l.startswith("ADR-DUP")])
+        self.assertTrue(out[3].endswith(f" 2 NEXT {today}"))
+        self.assertEqual(out[-1], "DOCS: OK")
+        self.assertEqual(self.lines("adr", "list")[0],
+                         "2023-04-12 Accepted Use Postgres docs/adr/2023-04-12-use-postgres.md")
+
+    def test_next_follows_existing_width(self):
+        self.write("docs/adr/001-a.md", "# A\n")
+        self.write("docs/adr/007-b.md", "# B\n")
+        self.write("docs/adr/index.md", "x\n")
+        out = self.lines("adr", "next", "--title", "C", "--title", "D")
+        self.assertEqual([l.split()[-1] for l in out], ["008", "009"])
+        self.assertTrue(out[0].endswith("/008-c.md NUMBER 008"))
+
+    def test_list_in_number_order_with_status_and_title(self):
+        self.write("docs/adr/0010-late.md", "# ADR-0010: Late\nStatus: Accepted · Date: 2026-01-01 · Source: x\n")
+        self.write("docs/adr/0002-old.md",
+                   "# ADR-0002: Old one\nStatus: Superseded by ADR-0010 · Date: 2025-01-01\n")
+        self.write("docs/adr/0003-madr.md", "# Use MADR\n\n## Status\n\nDeprecated\n")
+        self.write("docs/adr/0004-bold.md", "# ADR 4: Bold\n**Status:** Accepted\n")
+        self.write("docs/adr/0005-none.md", "no heading\n")
+        self.assertEqual(self.lines("adr", "list"), [
+            "0002 Superseded by ADR-0010 Old one docs/adr/0002-old.md",
+            "0003 Deprecated Use MADR docs/adr/0003-madr.md",
+            "0004 Accepted Bold docs/adr/0004-bold.md",
+            "0005 UNKNOWN 0005-none docs/adr/0005-none.md",
+            "0010 Accepted Late docs/adr/0010-late.md",
+            "ADR-LIST: 5"])
+
+    def test_names_without_a_title(self):
+        self.write("docs/adr/ADR-001.md", "# ADR-001: A\n")
+        self.write("docs/adr/ADR-002.md", "# ADR-002: B\n")
+        self.assertEqual(self.lines("adr", "list")[-1], "ADR-LIST: 2")
+        self.assertEqual(self.lines("adr", "next", "--title", "New"), ["ADR: docs/adr/ADR-003-new.md NUMBER 003"])
+        self.write("old/0007.md", "# ADR-0007: Q\n")
+        self.commit("one")
+        out = self.lines("adr", "merge", "--from", "old")
+        self.assertEqual(out[0], "MERGED old/0007.md -> docs/adr/ADR-003.md ADR-0007 -> ADR-003")
+
+    def test_year_named_notes_are_not_adrs(self):
+        self.write("docs/adr/001-a.md", "# A\n")
+        self.write("docs/adr/002-b.md", "# B\n")
+        self.write("docs/adr/2023-notes.md", "# Notes\n")
+        self.assertEqual(self.lines("adr", "list")[-1], "ADR-LIST: 2")
+        self.assertEqual(self.lines("adr", "next", "--title", "C"), ["ADR: docs/adr/003-c.md NUMBER 003"])
+        self.write("solo/2024-q1-review.md", "# Q1\n")
+        self.assertEqual(self.lines("adr", "list", "--adr", "solo"), ["ADR-LIST: 0"])
+        self.write("dec/0001-a.md", "# A\n")
+        self.write("dec/0002-b.md", "# B\n")
+        self.write("dec/2023-notes.md", "# Notes\n")
+        self.assertEqual(self.lines("adr", "list", "--adr", "dec")[-1], "ADR-LIST: 2")
+        self.assertEqual(self.lines("adr", "next", "--adr", "dec", "--title", "C"),
+                         ["ADR: dec/0003-c.md NUMBER 0003"])
+
+    def test_index_links_odd_names(self):
+        self.write("docs/adr/0011-has space (x).md", "# ADR-0011: T\nStatus: Accepted\n")
+        self.lines("adr", "index")
+        self.assertIn("| [0011](0011-has%20space%20%28x%29.md) | T | Accepted |", self.read("docs/adr/index.md"))
+        self.assertEqual(self.lines("links", "--adr", "docs/adr"), ["LINKS: OK"])
+
+    def test_index_check_readme_is_foreign(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\n")
+        self.write("docs/adr/README.md", "# ADRs\n- [1](0001-a.md)\n")
+        self.assertEqual(self.lines("adr", "index", "--check"),
+                         [f"ADR-INDEX: {(self.repo / 'docs/adr/README.md').resolve()} 1 FOREIGN"])
+
+    def test_list_empty(self):
+        self.assertEqual(self.lines("adr", "list"), ["ADR-LIST: 0"])
+
+    def test_index_creates_and_is_idempotent(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A | pipe\nStatus: Accepted\n")
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Superseded by ADR-0003\n")
+        out = self.lines("adr", "index")
+        idx = (self.repo / "docs/adr/index.md").resolve()
+        self.assertEqual(out, [f"ADR-INDEX: {idx} 2"])
+        first = idx.read_text(encoding="utf-8")
+        self.assertIn("| [0001](0001-a.md) | A \\| pipe | Accepted |", first)
+        self.assertIn("| [0002](0002-b.md) | B | Superseded by ADR-0003 |", first)
+        self.lines("adr", "index")
+        self.assertEqual(idx.read_text(encoding="utf-8"), first)
+        self.assertEqual(first.count("<!-- tempo-docs:adr-index -->"), 1)
+
+    def test_index_keeps_text_around_markers_and_adds_new_rows(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.write("docs/adr/index.md", "# Decisions\n\nIntro.\n\n<!-- tempo-docs:adr-index -->\nold\n"
+                                        "<!-- /tempo-docs:adr-index -->\n\nFooter.\n")
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Accepted\n")
+        self.lines("adr", "index")
+        text = (self.repo / "docs/adr/index.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Decisions\n\nIntro.\n\n<!-- tempo-docs:adr-index -->\n| ADR |"))
+        self.assertTrue(text.endswith("<!-- /tempo-docs:adr-index -->\n\nFooter.\n"))
+        self.assertNotIn("old", text)
+        self.assertIn("[0002](0002-b.md)", text)
+
+    def test_index_appends_markers_to_a_foreign_index(self):
+        self.write("docs/adr/index.md", "# Our ADRs\n")
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.assertTrue(self.lines("adr", "index")[0].endswith(" 1 FOREIGN"))
+        self.assertEqual((self.repo / "docs/adr/index.md").read_text(encoding="utf-8"), "# Our ADRs\n")
+        self.lines("adr", "index", "--adopt")
+        text = (self.repo / "docs/adr/index.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Our ADRs\n\n<!-- tempo-docs:adr-index -->"))
+
+    def test_index_check_writes_nothing(self):
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        idx = (self.repo / "docs/adr/index.md").resolve()
+        self.assertEqual(self.lines("adr", "index", "--check"), [f"ADR-INDEX: {idx} 1 OUTDATED"])
+        self.assertFalse(idx.exists())
+        self.lines("adr", "index")
+        self.assertEqual(self.lines("adr", "index", "--check"), [f"ADR-INDEX: {idx} 1 CURRENT"])
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Accepted\n")
+        before = idx.read_text(encoding="utf-8")
+        self.assertEqual(self.lines("adr", "index", "--check"), [f"ADR-INDEX: {idx} 2 OUTDATED"])
+        self.assertEqual(idx.read_text(encoding="utf-8"), before)
+
+    def test_index_check_foreign(self):
+        self.write("docs/adr/index.md", "# Our ADRs\n\n| 1 | A |\n")
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.assertTrue(self.lines("adr", "index", "--check")[0].endswith(" 1 FOREIGN"))
+
+    def test_index_keeps_crlf(self):
+        self.write_bytes("docs/adr/index.md", b"# ADRs\r\n\r\n<!-- tempo-docs:adr-index -->\r\nold\r\n"
+                                              b"<!-- /tempo-docs:adr-index -->\r\n")
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.lines("adr", "index")
+        raw = (self.repo / "docs/adr/index.md").read_bytes()
+        self.assertIn(b"| [0001](0001-a.md) | A | Accepted |\r\n", raw)
+        self.assertNotRegex(raw, rb"[^\r]\n")
+        self.assertTrue(self.lines("adr", "index", "--check")[0].endswith(" CURRENT"))
+
+    def test_index_check_on_missing_folder_creates_nothing(self):
+        out = self.lines("adr", "index", "--check", "--adr", "nowhere")
+        self.assertTrue(out[0].endswith("nowhere/index.md 0 OUTDATED"))
+        self.assertFalse((self.repo / "nowhere").exists())
+
+    def test_index_on_empty_folder(self):
+        out = self.lines("adr", "index", "--adr", "decisions")
+        self.assertTrue(out[0].endswith("decisions/index.md 0"))
+        self.assertTrue((self.repo / "decisions/index.md").exists())
+
+    def test_prefixed_names_keep_prefix_and_width(self):
+        self.write("docs/index.md", "# Docs\n")
+        for i in (1, 2, 3):
+            self.write(f"dec/ADR-00{i}-x{i}.md", f"# ADR-00{i}: X{i}\nStatus: Accepted\n`src/a.ts`\n")
+        self.write("dec/0000-template.md", "# ADR-0000: template\n")
+        self.write("dec/adr-template.md", "# template\n")
+        self.write("dec/README.md", "`src/a.ts`\n")
+        self.write("src/a.ts", "a\n")
+        self.commit("one")
+        self.write("src/a.ts", "b\n")
+        self.commit("two")
+        self.assertEqual(self.lines("adr", "next", "--adr", "dec", "--title", "New"),
+                         ["ADR: dec/ADR-004-new.md NUMBER 004"])
+        self.assertEqual(self.lines("adr", "list", "--adr", "dec")[-1], "ADR-LIST: 3")
+        out = self.lines("status", "--adr", "dec")
+        self.assertFalse([l for l in out if l.startswith("STALE")], out)
+        self.write("low/adr_0007_y.md", "# y\n")
+        self.assertEqual(self.lines("adr", "next", "--adr", "low", "--title", "Z"),
+                         ["ADR: low/adr_0008_z.md NUMBER 0008"])
+
+
+class Stamp(Repo):
+    def test_insert_then_replace(self):
+        self.write("docs/index.md", "# Docs\n\ntext\n\n\n")
+        first = self.commit("one")
+        out = self.lines("stamp")
+        self.assertEqual(out[0].split()[1], first[:12])
+        text = (self.repo / "docs/index.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"^# Docs\n\ntext\n\n<!-- tempo-docs: refreshed [0-9a-f]{12} \d{4}-\d{2}-\d{2} -->\n$")
+        second = self.commit("two")
+        self.lines("stamp")
+        text = (self.repo / "docs/index.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count("tempo-docs: refreshed"), 1)
+        self.assertIn(second[:12], text)
+        self.assertTrue(text.rstrip("\n").endswith("-->"))
+
+    def test_explicit_sha(self):
+        self.write("docs/index.md", "# Docs\n<!-- tempo-docs: refreshed abcdefabcdef 2020-01-01 -->\nmore\n")
+        first = self.commit("one")
+        self.commit("two")
+        out = self.lines("stamp", "--sha", first)
+        self.assertTrue(out[0].startswith(f"STAMP: {first[:12]} "))
+        text = (self.repo / "docs/index.md").read_text(encoding="utf-8")
+        self.assertNotIn("abcdefabcdef", text)
+        self.assertTrue(text.startswith("# Docs\nmore\n\n<!-- tempo-docs"))
+
+    def test_keeps_crlf(self):
+        self.write_bytes("docs/index.md", b"# Docs\r\n\r\ntext\r\n")
+        self.commit("one")
+        self.lines("stamp")
+        raw = (self.repo / "docs/index.md").read_bytes()
+        self.assertRegex(raw, rb"^# Docs\r\n\r\ntext\r\n\r\n<!-- tempo-docs: refreshed [0-9a-f]{12} [0-9-]{10} -->\r\n$")
+
+    def test_missing_index_fails(self):
+        self.commit("one")
+        r = subprocess.run([sys.executable, str(SCRIPT), "stamp", "--repo", str(self.repo)],
+                           capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("ERROR:", r.stderr)
+
+    def test_bad_sha_fails(self):
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("one")
+        self.run_docs("stamp", "--sha", "nope", code=2)
+
+    def test_replaces_the_building_line(self):
+        self.write("docs/index.md", "# Docs\n\n<!-- tempo-docs: building -->\n")
+        self.commit("one")
+        self.lines("stamp")
+        text = self.read("docs/index.md")
+        self.assertNotIn("building", text)
+        self.assertTrue(self.lines("status")[1].endswith(" MARKED"))
+
+
+class Links(Repo):
+    def test_links(self):
+        self.write("src/a.py", "x\n")
+        self.write("docs/index.md", "# D\n[ok](a.md) [ok2](../src/a.py#L3) [root](/src/a.py)\n"
+                                    "`[not](a-link.md)`\n```\n[fenced](nope.md)\n```\n"
+                                    "[bad](sub/missing.md \"t\") ![img](img/x.png) [mail](mailto:a@b)\n")
+        self.write("docs/a.md", "[up](index.md)\n")
+        out = self.lines("links")
+        self.assertEqual(out, ["BROKEN docs/index.md:7 sub/missing.md", "BROKEN docs/index.md:7 img/x.png",
+                               "LINKS: BROKEN 2"])
+        (self.repo / "docs/index.md").write_text("# D\n[ok](a.md)\n", encoding="utf-8")
+        self.assertEqual(self.lines("links"), ["LINKS: OK"])
+
+    def test_usage_error_exits_2(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "adr", "next"], capture_output=True, text=True,
+                           encoding="utf-8")
+        self.assertEqual(r.returncode, 2)
+
+class Move(Repo):
+    def setUp(self):
+        super().setUp()
+        self.write("README.md", "# R\n[guide](notes/guide.md)\n")
+        self.write("docs/index.md", "# Docs\n- [Setup](../notes/guide.md#setup) ![pic](../notes/pic.png)\n"
+                                    "- See [g] and `notes/guide.md:3`.\n\n[g]: ../notes/guide.md\n"
+                                    "```\n[fenced](../notes/guide.md)\n```\n")
+        self.write("notes/guide.md", "# Guide\n[readme](../README.md) [other](other.md) [web](https://x.y)\n")
+        self.write("notes/other.md", "# Other\n")
+        self.write_bytes("notes/pic.png", b"\x89PNG\0\0")
+        self.write("src/app.py", "# docs: see notes/guide.md\nNOTES = 'mynotes/x'\n")
+        self.commit("one")
+
+    def test_move_folder(self):
+        out = self.lines("move", "--from", "notes", "--to", "docs/notes")
+        self.assertEqual(out[:3], ["MOVED notes/guide.md -> docs/notes/guide.md",
+                                   "MOVED notes/other.md -> docs/notes/other.md",
+                                   "MOVED notes/pic.png -> docs/notes/pic.png"])
+        self.assertEqual(sorted(l for l in out if l.startswith("RELINKED")), [
+            "RELINKED README.md:2", "RELINKED docs/index.md:2", "RELINKED docs/index.md:2",
+            "RELINKED docs/index.md:3", "RELINKED docs/index.md:5", "RELINKED docs/notes/guide.md:2"])
+        self.assertEqual([l for l in out if l.startswith("REF")], ["REF src/app.py:1 notes"])
+        self.assertEqual(out[-1], "MOVE: OK 3 6 REFS 1")
+        self.assertEqual(self.read("docs/index.md"),
+                         "# Docs\n- [Setup](notes/guide.md#setup) ![pic](notes/pic.png)\n"
+                         "- See [g] and `docs/notes/guide.md:3`.\n\n[g]: notes/guide.md\n"
+                         "```\n[fenced](../notes/guide.md)\n```\n")
+        self.assertEqual(self.read("docs/notes/guide.md"),
+                         "# Guide\n[readme](../../README.md) [other](other.md) [web](https://x.y)\n")
+        self.assertEqual(self.read("README.md"), "# R\n[guide](docs/notes/guide.md)\n")
+        self.assertFalse((self.repo / "notes").exists())
+        self.assertIn("R  notes/other.md -> docs/notes/other.md", self.git("status", "--porcelain"))
+
+    def test_move_file_keeps_crlf(self):
+        self.write_bytes("CONTRIBUTING.md", b"# C\r\nSee [readme](README.md).\r\n")
+        self.write("README.md", "# R\n[c](CONTRIBUTING.md#rules)\n")
+        self.commit("two")
+        out = self.lines("move", "--from", "CONTRIBUTING.md", "--to", "docs/contributing.md")
+        self.assertEqual(out[-1], "MOVE: OK 1 2 REFS 0")
+        self.assertEqual((self.repo / "docs/contributing.md").read_bytes(),
+                         b"# C\r\nSee [readme](../README.md).\r\n")
+        self.assertEqual(self.read("README.md"), "# R\n[c](docs/contributing.md#rules)\n")
+
+    def test_dry_run_changes_nothing(self):
+        before = self.git("status", "--porcelain")
+        out = self.lines("move", "--from", "notes", "--to", "docs/notes", "--dry-run")
+        self.assertEqual(out[-1], "MOVE: OK 3 6 REFS 1")
+        self.assertEqual(self.git("status", "--porcelain"), before)
+        self.assertTrue((self.repo / "notes/guide.md").exists())
+
+    def test_refusals(self):
+        self.write("docs/notes/x.md", "x\n")
+        self.run_docs("move", "--from", "notes", "--to", "docs/notes", code=2)
+        self.write("notes/other.md", "# Other, edited\n")
+        self.run_docs("move", "--from", "notes", "--to", "elsewhere", code=2)
+        self.run_docs("move", "--from", "../x", "--to", "elsewhere", code=2)
+        self.assertTrue((self.repo / "notes/guide.md").exists())
+
+    def test_moves_in_a_row_ignore_their_own_edits(self):
+        self.write("wiki/w.md", "[n](../notes/other.md)\n")
+        self.write("decisions/0001-x.md", "# ADR-0001: X\n[w](../wiki/w.md)\n")
+        self.commit("two")
+        self.lines("move", "--from", "notes", "--to", "docs/notes")
+        self.assertIn(" M wiki/w.md", self.git("status", "--porcelain"))
+        self.lines("move", "--from", "wiki", "--to", "docs/wiki")
+        self.lines("move", "--from", "docs/notes", "--to", "docs/guide")
+        self.lines("adr", "merge", "--from", "decisions")
+        self.assertEqual(self.read("docs/adr/0001-x.md"), "# ADR-0001: X\nFormerly: ADR-0001 in decisions\n"
+                                                          "[w](../wiki/w.md)\n")
+        self.assertEqual(self.read("docs/wiki/w.md"), "[n](../guide/other.md)\n")
+        self.write("src/app.py", "edited by hand\n")
+        self.run_docs("move", "--from", "src", "--to", "lib", code=2)
+        self.lines("stamp")
+        self.assertFalse((self.repo / ".git" / "tempo-docs-touched").exists())
+        self.run_docs("move", "--from", "docs/wiki", "--to", "wiki", code=2)
+
+
+class Merge(Repo):
+    def setUp(self):
+        super().setUp()
+        self.write("docs/adr/0001-a.md", "# ADR-0001: A\nStatus: Accepted\n")
+        self.write("docs/adr/0002-b.md", "# ADR-0002: B\nStatus: Accepted\n")
+        self.write("decisions/0001-x.md", "# ADR-0001: X\nStatus: Superseded by ADR-0002\n\nSee [y](0002-y.md).\n")
+        self.write("decisions/0002-y.md", "# ADR-0002: Y\nStatus: Accepted\nSupersedes: ADR-0001\n")
+        self.write("decisions/index.md", "# Decisions\n- [1](0001-x.md)\n")
+        self.write("docs/architecture.md", "See [x](../decisions/0001-x.md) and ADR-0001.\n")
+        self.write("src/a.py", "# decisions/0002-y.md\n")
+        self.commit("one")
+
+    def test_numbered_into_numbered(self):
+        out = self.lines("adr", "merge", "--from", "decisions")
+        self.assertEqual(out[:3], ["MERGED decisions/0001-x.md -> docs/adr/0003-x.md ADR-0001 -> ADR-0003",
+                                   "MERGED decisions/0002-y.md -> docs/adr/0004-y.md ADR-0002 -> ADR-0004",
+                                   "LEFT decisions/index.md"])
+        self.assertEqual(sorted(l for l in out if l.startswith("RELINKED")),
+                         ["RELINKED decisions/index.md:2", "RELINKED docs/adr/0003-x.md:4",
+                          "RELINKED docs/architecture.md:1"])
+        self.assertEqual(sorted(l for l in out if l.startswith("REF")),
+                         ["REF docs/architecture.md:1 ADR-0001", "REF src/a.py:1 decisions/0002-y.md"])
+        self.assertEqual(out[-1], "ADR-MERGE: OK 2 REFS 2")
+        self.assertEqual(self.read("docs/adr/0003-x.md"),
+                         "# ADR-0003: X\nFormerly: ADR-0001 in decisions\nStatus: Superseded by ADR-0004\n\n"
+                         "See [y](0004-y.md).\n")
+        self.assertEqual(self.read("docs/adr/0004-y.md"),
+                         "# ADR-0004: Y\nFormerly: ADR-0002 in decisions\nStatus: Accepted\nSupersedes: ADR-0003\n")
+        self.assertEqual(self.read("docs/architecture.md"), "See [x](adr/0003-x.md) and ADR-0001.\n")
+        self.assertEqual(self.read("decisions/index.md"), "# Decisions\n- [1](../docs/adr/0003-x.md)\n")
+
+    def test_date_named_into_numbered(self):
+        self.write("old/2023-04-12-use-pg.md", "# Use Postgres\nStatus: Accepted\n")
+        self.commit("two")
+        out = self.lines("adr", "merge", "--from", "old")
+        self.assertEqual(out[0], "MERGED old/2023-04-12-use-pg.md -> docs/adr/0003-use-pg.md "
+                                 "ADR-2023-04-12 -> ADR-0003")
+        self.assertEqual(self.read("docs/adr/0003-use-pg.md"),
+                         "# Use Postgres\nFormerly: ADR-2023-04-12 in old\nStatus: Accepted\n")
+
+    def test_dry_run_changes_nothing(self):
+        before = self.git("status", "--porcelain")
+        out = self.lines("adr", "merge", "--from", "decisions", "--dry-run")
+        self.assertEqual(out[-1], "ADR-MERGE: OK 2 REFS 2")
+        self.assertEqual(self.git("status", "--porcelain"), before)
+        self.assertFalse((self.repo / "docs/adr/0003-x.md").exists())
+
+
+class Perf(Repo):
+    def test_status_and_merge_stay_fast(self):
+        """400 commits, 300 files, 30 docs of 15 citations, 20 ADRs to merge: each call well under 5 s."""
+        import random
+        import time
+        rnd = random.Random(1)
+        srcs = [f"src/m{i}/f{j}.py" for i in range(30) for j in range(10)]
+        blob = lambda t: f"data {len(t.encode())}\n{t}"
+        cmds = ["commit refs/heads/main", "committer t <t@t> 1700000000 +0000", blob("init")]
+        cmds += [f"M 644 inline {f}\n" + blob(f"# see decisions/0001-a.md ADR-0001 {f}") for f in srcs]
+        for i in range(30):
+            cites = " ".join(f"`{c}`" for c in rnd.sample(srcs, 15)) + " " + " ".join(f"`ident_{i}_{n}`" for n in range(100))
+            cmds.append(f"M 644 inline docs/d{i:02d}.md\n" + blob(f"# D{i}\n{cites}\n"))
+        for i in range(1, 21):
+            cmds.append(f"M 644 inline decisions/{i:04d}-a{i}.md\n" + blob(f"# ADR-{i:04d}: A{i}\nStatus: Accepted\n"))
+        for k in range(1, 400):
+            cmds += ["commit refs/heads/main", f"committer t <t@t> {1700000000 + k} +0000", blob(f"c{k}")]
+            cmds += [f"M 644 inline {f}\n" + blob(f"v{k}") for f in rnd.sample(srcs, 3)]
+            if k % 40 == 0:
+                cmds.append(f"M 644 inline docs/d{k // 40:02d}.md\n" + blob(f"# D\n`{srcs[k % 300]}`\n"))
+            if k % 3 == 0:  # docs edited often, still citing many plain identifiers (GONE candidates)
+                i = k % 30
+                cmds.append(f"M 644 inline docs/d{i:02d}.md\n" + blob(f"# D{i} v{k}\n" + " ".join(f"`ident_{i}_{n}`" for n in range(100)) + "\n"))
+        subprocess.run(["git", "-C", str(self.repo), "fast-import", "--quiet"], input="\n".join(cmds) + "\n",
+                       capture_output=True, text=True, check=True)
+        self.git("reset", "-q", "--hard", "main")
+        for args in (("status",), ("adr", "merge", "--from", "decisions", "--dry-run")):
+            t = time.monotonic()
+            out = self.lines(*args)
+            self.assertLess(time.monotonic() - t, 5, args)
+            self.assertTrue(out, args)
+        self.assertTrue([l for l in self.lines("status") if l.startswith("STALE")])
+
+
+class Templates(unittest.TestCase):
+    def test_every_layout_doc_has_a_template(self):
+        names = {"index", "charter", "architecture", "conventions", "domain", "api", "design-system", "workflow",
+                 "troubleshooting", "challenges", "adr", "adr-index"}
+        for n in names:
+            self.assertTrue((TEMPLATES / f"{n}.md").is_file(), n)
+        for n in ("index", "personas", "journeys", "features", "strategy"):
+            self.assertTrue((TEMPLATES / "product" / f"{n}.md").is_file(), n)
+
+    def test_adr_template_matches_the_format(self):
+        text = (TEMPLATES / "adr.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# ADR-"))
+        self.assertIn("Status: ", text)
+        for h in ("Context", "Decision", "Rationale", "Consequences", "Alternatives considered"):
+            self.assertIn(f"\n## {h}\n", text)
+        self.assertIn("<!-- tempo-docs:adr-index -->", (TEMPLATES / "adr-index.md").read_text(encoding="utf-8"))
+
+    def test_no_template_carries_a_stamp(self):
+        for p in TEMPLATES.rglob("*.md"):
+            self.assertNotRegex(p.read_text(encoding="utf-8"), r"tempo-docs: refreshed [0-9a-f]", p.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

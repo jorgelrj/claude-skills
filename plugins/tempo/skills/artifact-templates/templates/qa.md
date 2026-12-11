@@ -23,3 +23,6 @@ Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 
 ## 6 Result
 {{PASS | FAIL}}. PASS only when every criterion is PASS with its saved evidence file and every Done-when step is PASS or STAGE.
+
+## 7 Docs
+- `{{doc path}}`: {{what was wrong in a doc QA followed (command fails, step missing) and what worked}}, or NIL

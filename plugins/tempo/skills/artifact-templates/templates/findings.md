@@ -1,6 +1,6 @@
 # Findings: {{task-id}} / R{{round}}
 Inputs: {{raw findings file list}} · Issued by: verifier
-Severity: as in the Raw Findings template. Confirmed = the verifier read the code and the failure scenario holds. Introduced = the finding's lines are in the fix diff, or its failure scenario exists only because of the last fix. Blocking = the finding must be fixed before the task ships: HIGH is always yes, LOW always no, and a MEDIUM is yes only when it breaks an acceptance criterion or Done-when line, or is a correctness or security defect in a line this diff changes, and it cannot wait for a follow-up.
+Severity: as in the Raw Findings template. Confirmed = the verifier read the code and the failure scenario holds. Introduced = the finding's lines are in the fix diff, or its failure scenario exists only because of the last fix. Blocking = the finding must be fixed before the task ships: HIGH is always yes, LOW always no, and a MEDIUM is yes only when it breaks an acceptance criterion or Done-when line, is a DOCS (b) item (a Spec §10 item or Work Order DOCS line not done), or is a correctness or security defect in a line this diff changes, and it cannot wait for a follow-up.
 
 ## 1 Scope
 - Round: {{n}} of {{limit}}. Kind: {{FULL | NARROW}}
@@ -14,7 +14,7 @@ Severity: as in the Raw Findings template. Confirmed = the verifier read the cod
 - Area: {{Spec §8 entity, or the files of the finding}}
 - Fix kind: {{LOCAL | STATE}}
 - Failure scenario: {{concrete input or state, and the wrong output}}
-- Blocking: {{yes | no}}. Breaks: {{AC-n or the Done-when line, CODE for a correctness or security defect in a changed line, or NIL}}. Can't wait: {{why it cannot be a follow-up, or NIL}}
+- Blocking: {{yes | no}}. Breaks: {{AC-n or the Done-when line, Spec §10 <item> for a DOCS (b) item, CODE for a correctness or security defect in a changed line, or NIL}}. Can't wait: {{why it cannot be a follow-up, or NIL}}
 - Evidence: {{code quote or command output}}
 - Fix direction: {{one line}}
 
@@ -28,5 +28,5 @@ Severity: as in the Raw Findings template. Confirmed = the verifier read the cod
 - F-{{n}}: {{reason it is not fixed in this PR}}
 
 ## 6 Result
-- {{PASS | FAIL}}. PASS means no confirmed HIGH or MEDIUM finding remains.
+- {{PASS | FAIL}}. PASS means no confirmed HIGH or MEDIUM finding remains outside §5 (a `Blocking: no` DOCS MEDIUM left open there goes to the docs sweep).
 - Introduced findings: {{count}}. Areas: {{list or NIL}}

@@ -719,6 +719,10 @@
             },
             "qa": {
               "$ref": "#/$defs/qa"
+            },
+            "docs": {
+              "$ref": "#/$defs/docs",
+              "description": "Docs every repo starts from, relative to each repo's root."
             }
           },
           "description": "Settings every repo in the workspace starts from."
@@ -797,6 +801,35 @@
         "rules": {
           "type": "boolean",
           "description": "true (default): docs that state conventions, ADRs or a design system count as rules for the spec lens and the spec pre-check."
+        },
+        "home": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: docs. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp and no building line. Per repo: not in a workspace file's top-level docs."
+        },
+        "adr": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "description": "The ADR folder, repo-relative, not the repo root, and not the home or a folder holding it. Default: <home>/adr, following docs.home. Or per area: a map from a repo-relative code path prefix to its ADR folder, \"*\" the default (without it, <home>/adr), e.g. {\"*\": docs/adr, services/api: services/api/adr}; an ADR goes to the folder of the longest prefix matching the code it is about. Its doc files are in the doc list when set here or when the home is active. Per repo: not in a workspace file's top-level docs."
+        },
+        "update": {
+          "type": "boolean",
+          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7); with no active home, only the docs already listed, and no new doc or ADR. false: TEMPO's own doc upkeep is off (Spec §10 items, the review's docs checks, the docs sweep; docs skill §7.6.1); a doc edit the request asks for is still made. Per repo: not in a workspace file's top-level docs."
         }
       }
     },

@@ -30,3 +30,7 @@ Issued by: orchestrator
 
 ## 9 Questions for the reporter
 - {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL
+
+## 10 Docs
+- `{{doc path}}`: {{updated | ADR added | ADR superseded | stale, not fixed: <what>}}, or NIL: {{reason}}
+- ADR not written (no docs home): {{the §7.2 decision, only when DOCS HOME is INACTIVE; drop the line otherwise}}
