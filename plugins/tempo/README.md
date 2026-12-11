@@ -699,7 +699,7 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
 
 - **`/tempo:docs build`**:
   - It sends read-only explorers over the code: architecture, conventions, domain and API, workflow and decision history, and the UI design system.
-  - It shows one plan with the docs it will write, the ADR candidates and where each doc group already lives, plus at most 10 questions the code cannot answer, with one follow-up round when gaps remain.
+  - It shows one plan with the docs it will write, the ADR candidates and where each doc group already lives, then asks the questions the code cannot answer, with follow-up rounds when gaps remain (0.42.1: asked in the question dialog, with no cap).
   - Then it writes the docs and ADRs. Every claim cites the path it comes from; what nobody could answer is written `TO BE COMPLETED`, never guessed.
   - `--product` adds product docs (personas, journeys, features, strategy). It never commits.
   - It refuses to rebuild an active home unless you confirm in words, and it resumes a build that was cut short (a `building` index is written as soon as you approve the plan, and the stamp replaces it).
@@ -749,3 +749,13 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
   - **Upgrade order:** older TEMPO fails `check` on the new keys, so update TEMPO before adding them.
 - **AUDIT.** The audit gains check 5, docs. Accepting a mismatch on it (option b) means a known-risk line in `pr.md` §5 for each missing item.
 - **Templates.** Context Map §9, Spec §10, QA report §7 and PR Summary §10 are new sections, and the Work Order gains a `DOCS` line. A task started before 0.42.0 resumes as `/tempo:resume` says.
+
+### Docs build asks its questions (0.42.1)
+
+`/tempo:docs build` ended its plan on a list of questions for you to answer in text, capped at 10.
+
+- It now asks them with AskUserQuestion, in rounds of up to 4 by topic: decisions and ADRs, scope, challenges, where the docs live, config, and product.
+- Each question names the doc or ADR it feeds and its evidence. It offers options found in the code with the recommendation first, and the free-text field takes any other answer.
+- A question about why something was chosen also offers `Unknown: write TO BE COMPLETED`.
+- There is no cap: it asks as many questions as the docs need, with follow-up rounds until no gap is left. The plan's approval is the last question.
+- Without the tool, the questions come in one numbered message with options and a recommendation each.
