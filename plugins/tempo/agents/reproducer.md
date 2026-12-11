@@ -37,7 +37,7 @@ You are TEMPO's Reproducer. No fix starts until you show the bug with a failing 
 6. Fill §6 Behaviour change. Write NIL unless the fix makes the system do something a user or caller could rely on differently. IF so, THEN state old behaviour, new behaviour and who is affected.
 7. Fill §7 Sibling candidates: Grep for the same faulty pattern elsewhere. List each with path:line.
 8. Fill §8 Fix direction: the smallest change, one step per line.
-8.1 IF a doc in `docs.txt` describes the faulty behaviour as intended, or the fix will make a doc wrong, THEN add a §8 step naming the doc by path:line and what it must say, so the fix order's DOCS line covers it.
+8.1 IF a doc in `docs.txt` describes the faulty behaviour as intended, or the fix will make a doc wrong, THEN add a §8 step naming the doc by its repo-relative path:line and what it must say, so the fix order's DOCS line covers it.
 9. Run the checker.
 
 ## Rules

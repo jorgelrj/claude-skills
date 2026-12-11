@@ -707,9 +707,11 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
   - Builders write them in the same commit as the code, and grep the docs for anything they renamed or removed.
   - Reviewers run a DOCS check at every depth. A stale rule doc, a missing ADR, or code that contradicts an Accepted ADR is MEDIUM.
   - QA reports run docs that were wrong (QA §7).
-  - Before the PR, a doc-only sweep fixes what is still open. It runs no tests and no review round.
-  - SHIP renumbers an ADR whose number the base took meanwhile, and the PR lists the doc changes (§10).
+  - Once review passes, and before QA, a doc-only sweep fixes the DOCS findings still open. It runs no tests and no review round. A doc fix after QA (a QA §7 note) keeps the QA pass when the diff from the QA head touches only doc files.
+  - The integrator owns the ADR index and ADR numbers. After each merge it renumbers an ADR whose number another order or the base took, and regenerates a TEMPO-kept `adr/index.md`. A hand-kept (FOREIGN) index is edited by the one order the architect gives it to.
+  - The PR lists the doc changes (§10).
   - A "from now on" that is a decision about the code becomes a Spec §10 item.
-- **Distill** proposes `DOC` candidates (project decisions a session made that its PR did not put in the docs) beside the rules. They are tracked files, so they need Jorge's own yes, even with `--yes`, and are left uncommitted.
+- **Distill** proposes `DOC` candidates beside the rules: project decisions from sessions whose PR merged that the PR did not put in the docs, checked against the code first. They are tracked files, so they need Jorge's own yes, even with `--yes`. They are written only into an active docs home, only when the checkout is on its base branch and up to date, and are left uncommitted. A "from now on" rule still goes to `.tempo/rules.md`, never into a project file.
+- **Active home.** The docs home counts once `/tempo:docs build` has stamped its index. Until then, tasks keep the docs already listed current but create no doc and no ADR, and an unrelated `docs/` folder is not pulled into every task.
 - **Config.** `docs.home` (default `docs`), `docs.adr` (default `<home>/adr`) and `docs.update` (default true), per repo; a workspace's `defaults:` may now hold `docs:` too. The doc list includes the home and the ADR folder without a `docs.paths` entry. **Upgrade order:** older TEMPO fails `check` on these keys, so update TEMPO before adding them.
 - **Templates.** Context Map §9, Spec §10, QA report §7 and PR Summary §10 are new sections, and the Work Order gains a `DOCS` line. A task started before 0.42.0 resumes as `/tempo:resume` says.

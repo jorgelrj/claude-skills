@@ -15,7 +15,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 - OUT: {{files owned by other orders, with the owner}}
 - CONTRACTS: {{each signature, type, schema, route or event this order shares with another order: its exact shape and the order that owns it, or NIL}}
 - RULES: {{each repo rule that applies to these files, with its file and line, or NIL}}
-- DOCS: {{each Spec §10 item this order owns, verbatim (lane S: what docs skill §7.1 asks of this change), or NIL}}. Its doc files are in IN.
+- DOCS: {{each Spec §10 item this order owns, verbatim (lane S: what docs skill §7.1 asks of this change), or NIL}}. Its doc files are in IN; `<adr>/index.md` only when the index is hand-kept (FOREIGN).
 
 ## 4 Steps
 1. {{One instruction per step. Cite the spec (for example "spec §4, bullet 3") instead of copying it.}}
@@ -30,7 +30,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 Stop before the first edit, or as soon as one of these holds, and write the report with Result BLOCKED:
 - Anything in this order is unclear, or two parts of it disagree.
 - A criterion conflicts with current behaviour.
-- A file outside §3 IN needs a change. Exception: a test file, test double or fixture in a package that already holds an IN file, when it only follows this order's change; change it and list it in the report's §5 Deviations. A doc outside IN that this change made stale (docs skill §7.3) is no stop: leave it and list it in §5 Deviations.
+- A file outside §3 IN needs a change. Exception: a test file, test double or fixture in a package that already holds an IN file, when it only follows this order's change; change it and list it in the report's §5 Deviations. A doc outside IN that this change made stale (docs skill §7.3) is no stop: leave it and list it in §5 Deviations. A doc file that a DOCS finding, a QA §7 Docs note or a `doc <path> now stale` line sent to this order names MAY be edited, doc text only.
 - A decision is not covered by this order or the spec.
 - The code does not match a §3 CONTRACTS line.
 

@@ -18,7 +18,7 @@ Scope: {{REPO | WORKSPACE}} · Inputs: {{task.md, spec.md or NIL}} · Issued by:
 - Test files: {{test files the slice adds or changes}}
 - Pattern: {{closest existing file or commit to follow}}
 - Test command: {{exact command or config command name}}
-- Docs: {{each doc update or ADR the slice owns, in Spec §10 line format, or NIL}}
+- Docs: {{docs: <which docs or decision the slice changes, in words; no paths or ADR numbers, the child derives them>, or NIL}}
 
 ## 4 Dependencies
 - {{S-1}} blocks-start {{S-2}} | {{reason: the contract, file or migration that links them}}

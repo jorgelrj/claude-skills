@@ -1,6 +1,7 @@
 """Tests for tempo_config.py: a config written for 0.21.0 still passes, gates.full_bars: verify, task.trackers,
 run: final targets, tests.always and tests.slow, dupes and the space WARN, the ci tier, run: ci targets, the
-machine override file, sync merged, the qa surfaces, docs.home, docs.adr and docs.update, worktree links kept out of commits and checked to resolve (with
+machine override file, sync merged, the qa surfaces, docs.home (listed when active or set), docs.adr and docs.update,
+worktree links kept out of commits and checked to resolve (with
 the Windows junction and copy fallbacks run through fake uname, cmd and cygpath), distill.suggest_after, and the
 scoped build and lint commands, and the keys, record and machine commands /tempo:init uses.
 
@@ -496,46 +497,64 @@ class Config(unittest.TestCase):
         self.write(OLD + "distill:\n  after: 5\n")
         self.assertIn("after", self.cfg("check", code=1))
 
-    def test_docs_home_adr_and_update_are_per_repo_and_their_files_are_always_listed(self):
+    def test_docs_home_adr_and_update_are_per_repo_and_listed_only_when_active_or_set(self):
         docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
         out = docs()
-        self.assertEqual((out["home"], out["adr"], out["update"], out["files"]),
-                         (str(self.repo / "docs"), str(self.repo / "docs" / "adr"), True, []))
+        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"], out["files"]),
+                         ("docs", "docs/adr", False, True, []))
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], "docs/adr")
-        for f in ("docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md", "src/a.py"):
+        for f in ("README.md", "docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md",
+                  "decisions/0001-d.md", "src/a.py"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("x")
         rel = lambda: [str(Path(f).relative_to(self.repo)) for f in docs()["files"]]
-        self.assertEqual(rel(), ["docs/index.md", "docs/arch.md", "docs/adr/0001-x.md", "docs/drafts/y.md"])  # no docs.paths
+        # an unmarked docs/ is not a docs home: the list is what docs.paths says, as before 0.42.0
+        self.write(OLD + "docs:\n  paths: [README.md]\n")
+        self.assertEqual((rel(), docs()["home_active"]), (["README.md"], False))
+        (self.repo / "docs/index.md").write_text("# Docs\n\n<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        self.assertEqual((rel(), docs()["home_active"]), (["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md",
+                                                           "docs/drafts/y.md"], True))  # the marked home: listed whole
         self.assertEqual(self.cfg("docs"), "".join(f"{self.repo / r}\n" for r in rel()))  # plain output: the list
-        self.write(OLD + "docs:\n  paths: [notes, docs]\n  exclude: [docs/drafts/*]\n  home: notes\n  update: false\n")
+        (self.repo / "docs/index.md").write_text("# Docs\n")
+        self.write(OLD + "docs:\n  paths: [notes, docs]\n  exclude: [docs/drafts/*]\n  home: ./notes/\n  update: false\n")
         self.assertIn("PASS", self.cfg("check"))
         out = docs()
-        self.assertEqual((out["home"], out["adr"], out["update"]), (str(self.repo / "notes"), str(self.repo / "notes" / "adr"), False))
-        self.assertEqual(rel(), ["docs/index.md", "notes/n.md", "docs/arch.md", "docs/adr/0001-x.md"])  # once each, excludes hold
+        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"]), ("notes", "notes/adr", False, False))
+        self.assertEqual(rel(), ["docs/index.md", "notes/n.md", "docs/arch.md", "docs/adr/0001-x.md"])  # set home: listed; once each, excludes hold
         self.write(OLD + "docs:\n  adr: decisions\n")
-        self.assertEqual(docs()["adr"], str(self.repo / "decisions"))
+        self.assertEqual((docs()["adr"], rel()), ("decisions", ["decisions/0001-d.md"]))  # a set adr alone: listed alone
         rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
         self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), ("docs", "default"))
         self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["file"]), ("decisions", "config"))
         for bad, msg in (("home: 3", "docs.home: 3 is not of type 'string'"), ("update: maybe", "'maybe' is not of type 'boolean'"),
                          ("home: ../other", "SHALL be a folder inside the repo"), ("adr: /abs/adr", "SHALL be a folder inside the repo"),
+                         ("home: .", "is the repo root"), ("adr: ./", "is the repo root"), ("home: ./.", "is the repo root"),
                          ("adrs: x", "adrs")):
             self.write(OLD + f"docs:\n  {bad}\n")
             self.assertIn(msg, self.cfg("check", code=1))
-        # a workspace: defaults: and a repo entry may set them, the last block wins; the top-level docs: may not
         self.write(OLD)
+        local = self.repo / ".tempo" / "config.local.yaml"
+        local.write_text("docs:\n  update: false\n")  # docs are shared: a machine file may not turn them off
+        self.assertIn("config.local.yaml: docs: the docs are shared, not per machine", self.cfg("check", code=1))
+        local.unlink()
+        # a workspace: defaults: and a repo entry may set them, the last block wins; the top-level docs: may not
         (self.tmp / ".tempo").mkdir()
         ws = self.tmp / ".tempo" / "workspace.yaml"
         ws.write_text("version: 1\nworkspace: {name: w}\ndefaults:\n  docs: {update: false, home: handbook}\n"
                       "repos:\n  repo: {path: repo, docs: {home: notes}}\n")
         self.assertIn("PASS", self.cfg("check"))
         out = docs()
-        self.assertEqual((out["home"], out["update"]), (str(self.repo / "notes"), False))
+        self.assertEqual((out["home"], out["update"]), ("notes", False))
         self.write(OLD + "docs:\n  update: true\n")
         self.assertTrue(docs()["update"])
         ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [shared], update: false}\nrepos:\n  repo: {path: repo}\n")
         self.assertIn("docs.update: belongs in a repo entry", self.cfg("check", code=1))
+        # the workspace's own excludes, written from its root, hold for the repo's home too
+        (self.repo / "docs/index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [repo/README.md], exclude: ['repo/docs/drafts/**']}\n"
+                      "repos:\n  repo: {path: repo}\n")
+        self.write(OLD)
+        self.assertEqual(rel(), ["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md"])
 
     def test_qa_rejects_unknown_keys(self):
         self.write(OLD + QA.replace("kind: service", "kind: service, port: 5432"))

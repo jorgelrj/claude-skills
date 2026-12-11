@@ -805,16 +805,16 @@
         "home": {
           "type": "string",
           "minLength": 1,
-          "description": "The docs home /tempo:docs writes, repo-relative. Default: docs. Its doc files are always in the doc list. Per repo: not in a workspace file's top-level docs."
+          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: docs. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp. Per repo: not in a workspace file's top-level docs."
         },
         "adr": {
           "type": "string",
           "minLength": 1,
-          "description": "The ADR folder, repo-relative. Default: <home>/adr. Its doc files are always in the doc list. Per repo: not in a workspace file's top-level docs."
+          "description": "The ADR folder, repo-relative, not the repo root. Default: <home>/adr. Its doc files are in the doc list when set here or when the home is active. Per repo: not in a workspace file's top-level docs."
         },
         "update": {
           "type": "boolean",
-          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7). false: flows read the docs but never write them, and the review's docs checks are off. Per repo: not in a workspace file's top-level docs."
+          "description": "true (default): TEMPO flows keep the docs current in the task branch (docs skill §7); with no active home, only the docs already listed, and no new doc or ADR. false: flows read the docs but never write them, and the review's docs checks are off. Per repo: not in a workspace file's top-level docs."
         }
       }
     },

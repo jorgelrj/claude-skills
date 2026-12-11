@@ -40,5 +40,5 @@ NIL when no criterion covers retries, repeated requests, callbacks, scheduled jo
 
 ## 10 Docs impact
 NIL when no change meets docs skill §7.1 or §7.2: write `NIL: {{no §7.1 trigger | docs.update off | no docs home}}`. Otherwise, one line per doc change:
-- Update: `{{doc path}}` {{section}}: {{what changes}}. Because: {{docs §7.1 trigger}}. TASK: TASK-{{n}}
-- ADR: `{{ADR path from <docs> adr next}}` {{title}}. Records: {{D-n | §4 bullet}}. Supersedes: {{ADR-NNNN | NIL}}. TASK: TASK-{{n}}
+- Update: `{{repo-relative doc path}}` {{section}}: {{what changes}}. Because: {{docs §7.1 trigger}}. TASK: TASK-{{n}}
+- ADR (DOCS HOME ACTIVE only): `{{repo-relative ADR path from <docs> adr next}}` {{title}}. Records: {{D-n | §4 bullet}}. Supersedes: {{ADR-NNNN | NIL}}. TASK: TASK-{{n}}

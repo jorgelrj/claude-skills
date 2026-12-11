@@ -15,7 +15,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 1.4 A starter `REVIEW.md` is in `templates/` next to this file. `/tempo:init` offers to copy it when absent. Copying it needs Jorge's yes.
 1.5 TEMPO settings (commands, branches, limits) are not rules. They live in the config files; see the `config` skill.
 1.6 Project docs. The config's `docs:` lists the project's own documentation (`tempo_config.py docs` prints the files). IF `docs.rules` is true (the default), THEN docs that state conventions, architecture decisions (ADRs), contributing rules or a design system count as rules files for the SPEC lens and SPEC-PRECHECK. Cite the doc's path and line. Descriptive docs (guides, business context, architecture overviews) are context, not rules: use them to understand the code, never as the basis of a CONVENTION finding. Any doc in `docs.txt` MAY be the basis of a DOCS finding (3.3).
-1.6.1 SPEC-PRECHECK, when the docs line says UPDATE on, also checks Spec §10 Docs impact against §4 Design: a §4 decision that docs skill §7.2 says warrants an ADR with no §10 ADR line, or a §4 choice that contradicts an Accepted ADR with no §10 ADR superseding it, is MEDIUM.
+1.6.1 SPEC-PRECHECK, when the docs line says UPDATE on and the home ACTIVE, also checks Spec §10 Docs impact against §4 Design: a §4 decision that docs skill §7.2 says warrants an ADR with no §10 ADR line, or a §4 choice that contradicts an Accepted ADR with no §10 ADR superseding it, is MEDIUM. Home INACTIVE: no ADR is written (docs skill §7.6), so this check does not run.
 
 1.7 Saved rules. The orchestrator passes `.tempo/rules.md` (or NIL): the rules Jorge gave in earlier TEMPO sessions for every later task (distill skill §1). It is not in git, so read it from disk, not from the base branch. It counts as a rules file for the SPEC lens and SPEC-PRECHECK; cite it as `.tempo/rules.md` and the rule's text.
 
@@ -36,7 +36,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
   - 2.1.2 Each reviews only the fix diff `<previous head>..<head>`, at STANDARD depth, plus the interaction-check criteria in the Spec.
   - 2.1.3 A problem outside the fix diff that the fix did not cause is out of scope for the round. Earlier full rounds covered that code.
 
-2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1) says UPDATE on, lane S QUICK included: it is cheap. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
+2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1, `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr> · UPDATE: on|off`) says UPDATE on, lane S QUICK included: it is cheap. Home INACTIVE: (c) does not apply. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
 
 ## 3 Lenses
 
@@ -65,9 +65,9 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 - DOCS (2.3 says who runs it). Tag each finding DOCS and cite the doc's path:line and the code's path:line:
   - (a) The diff changes what a doc in `docs.txt` describes (docs skill §7.1), and the doc still describes the old behaviour: LOW; MEDIUM when the doc states a rule agents follow (conventions, design system, an ADR).
   - (b) A Spec §10 item or a Work Order DOCS line not done: MEDIUM.
-  - (c) A decision in the diff that docs skill §7.2 says warrants an ADR, with none; or code that contradicts an Accepted ADR with no ADR superseding it: MEDIUM.
+  - (c) Home ACTIVE only. A decision in the diff that docs skill §7.2 says warrants an ADR, with none; or code that contradicts an Accepted ADR with no ADR superseding it: MEDIUM. Home INACTIVE: no finding; such a decision is at most a `pr.md` §10 line.
   - (d) An Accepted ADR edited beyond its Status line and typo fixes, or a doc link the diff broke: LOW.
-  - (e) A changed doc names a local id, a `WO-`/`ESC-` reference or a `.tempo/` path (orchestrator 1.6.1): MEDIUM.
+  - (e) A changed doc names a local id, a `WO-`/`ESC-` reference, a task-local tag (`TASK-n`, `D-n`, `AC-n`, `F-n`) or a `.tempo/` path (orchestrator 1.6.1): MEDIUM.
 
 ### 3.4 ORDER (one Work Order, before it integrates)
 - Depth STANDARD on the order's own diff `<start>..<branch>`. Run it on `sonnet`.

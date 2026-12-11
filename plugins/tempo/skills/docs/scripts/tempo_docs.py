@@ -6,18 +6,24 @@ Standard library only, plus git. It never commits and never edits a doc's prose:
 
 Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --repo R  the repo (default: the working directory). --home H the docs home, repo-relative (default docs).
-  --adr A   the ADR folder, repo-relative (default <home>/adr).
+  --adr A   the ADR folder, repo-relative (default <home>/adr). An absolute --home or --adr inside R is
+            made relative; one outside R is exit 2.
 
   status [--format text|json] [--docs-file F]
       HOME: <abs> EXISTS|MISSING
       INDEX: <abs> MARKED|UNMARKED|MISSING          MARKED: index.md holds the stamp line
       STAMP: <sha12> <date> | STAMP: NONE
+      STAMP: <sha12> <date> UNKNOWN, using <sha12>|ROOT
+                                                    the stamp commit is not in history: UNCOVERED counts
+                                                    from the last commit before <date> (ROOT: none, every
+                                                    file counts)
       ADR: <abs> <count> NEXT <number> | ADR: <abs> MISSING NEXT 0001
       NEW <doc>                                     a doc with no commit yet: not judged for STALE
       STALE <doc> <- <path>[, <path> ...] (<n> commits)
                                                     paths the doc cites that n commits changed after the
                                                     doc's own last commit
-      GONE <doc> <- <path>                          a cited path that git history had and HEAD has not
+      GONE <doc> <- <path>                          a cited path git tracked at the doc's last commit and
+                                                    does not track at HEAD
       UNCOVERED <dir>                               only with a STAMP: a source folder (depth 2 at most)
                                                     changed since the stamp that no doc cites; 20 at most,
                                                     then UNCOVERED ... <n> more
@@ -25,22 +31,31 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       BROKEN <doc>:<line> <target>                  a relative markdown link that does not resolve
       DOCS: OK | DOCS: STALE <n> | DOCS: MISSING    n counts STALE, GONE, ADR-DUP and BROKEN lines;
                                                     MISSING: no docs home
-      The docs are every *.md under the home and the ADR folder, plus each file listed in F (docs.txt,
-      one path per line) that lies in the repo. A doc cites a path with backticks (`src/api/`,
-      `src/a.ts:12`) or a markdown link (resolved from the doc's folder). Paths inside the home, the ADR
-      folder or the doc list are not citations. A doc is judged by its last commit: an edit not yet
-      committed still shows STALE. --format json prints the same data as one object.
+      The docs are every *.md under the home and the ADR folder (gitignored files and build or package
+      folders left out), plus each file listed in F (docs.txt, one path per line) that lies in the repo.
+      A doc cites a path with backticks (`src/api/`, `src/a.ts:12:5`, `app/[id]/page.tsx`) or a markdown
+      link (resolved from the doc's folder, %-decoded). Paths inside the home, the ADR folder or the doc
+      list are not citations. A doc is judged by its last commit: an edit not yet committed still shows
+      STALE. An ADR is never judged STALE or GONE (it is never edited); its citations count for UNCOVERED
+      and its links are checked. --format json prints the same data as one object (stamp.found false and
+      stamp.base for UNKNOWN).
   adr next --title T [--title T ...]
-      ADR: <abs path> NUMBER <NNNN>                 one line per title, consecutive numbers; creates nothing.
-                                                    Width: the existing files' width, else 4 digits
+      ADR: <repo-relative path> NUMBER <NNNN>       one line per title, consecutive numbers; creates nothing.
+                                                    Width: the existing files' width, else 4 digits.
+                                                    A date-named folder (YYYY-MM-DD-title.md files): today's
+                                                    date in place of the number, and no ADR-DUP
   adr list
       <NNNN> <status> <title> <file>                one line per ADR, in number order; then ADR-LIST: <n>
   adr index [--check]
       ADR-INDEX: <abs> <count>                      rewrites the table between <!-- tempo-docs:adr-index -->
                                                     and <!-- /tempo-docs:adr-index --> in <adr>/index.md,
                                                     creating the file (and folder) when missing
-      ADR-INDEX: <abs> <count> CURRENT|OUTDATED     --check: writes nothing; OUTDATED when the file is
-                                                    missing or its table differs from the ADR files
+      ADR-INDEX: <abs> <count> CURRENT|OUTDATED|FOREIGN
+                                                    --check: writes nothing; OUTDATED when the file is
+                                                    missing or its table differs from the ADR files;
+                                                    FOREIGN when it exists without the index markers
+                                                    (a hand-kept index: do not run adr index on it)
+  stamp and adr index keep the file's newline style (LF or CRLF).
   stamp [--sha S]
       STAMP: <sha12> <date>                         writes or replaces index.md's last line
                                                     <!-- tempo-docs: refreshed <sha12> <YYYY-MM-DD> -->
@@ -59,20 +74,25 @@ import re
 import subprocess
 import sys
 import unicodedata
+from urllib.parse import unquote
 from collections import Counter
 from pathlib import Path
 
 MARKER_RE = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+([0-9a-fA-F]{7,40})\s+(\d{4}-\d{2}-\d{2})\s*-->")
 IDX_OPEN = "<!-- tempo-docs:adr-index -->"
 IDX_CLOSE = "<!-- /tempo-docs:adr-index -->"
-ADR_FILE_RE = re.compile(r"^(\d+)-.+\.md$")
+ADR_NUM_RE = re.compile(r"^(\d{1,5})-.+\.md$")
+ADR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-.+\.md$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 TICK_RE = re.compile(r"`([^`\n]+)`")
-LINK_RE = re.compile(r"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^)\n]*[\"'])?\s*\)")
-LINE_SUFFIX_RE = re.compile(r"(?::L?\d+(?:-L?\d+)?|#L\d+(?:-L\d+)?)$")
+LINK_RE = re.compile(r"!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:[^()\s<>]|\([^()\s]*\))+))"
+                     r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?\s*\)")
+LINE_SUFFIX_RE = re.compile(r"(?::L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?|#L\d+(?:-L\d+)?)$")
 SKIP_DIRS = {".tempo", ".git", "node_modules", "build", "dist", "out", "target", "vendor", ".dart_tool",
              ".gradle", ".idea", ".vscode", "__pycache__", ".venv", "venv", "coverage", ".next", ".nuxt",
              "Pods", ".pytest_cache", ".mypy_cache", "bin", "obj", "tmp"}
+DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".dart_tool", ".idea", ".gradle",
+                 ".venv", "venv", "__pycache__"}  # same set as tempo_config.py DOC_SKIP_DIRS
 UNCOVERED_CAP = 20
 DEFAULT_WIDTH = 4
 
@@ -83,7 +103,8 @@ class Fail(Exception):
 
 def git(repo, *args):
     """stdout of a git call in `repo`, or None when it fails."""
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -100,28 +121,59 @@ class Ctx:
         self.repo = Path(a.repo or os.getcwd()).resolve()
         if not self.repo.is_dir():
             raise Fail(f"repo {self.repo} is not a folder")
-        home = Path(a.home or "docs")
-        self.home = (home if home.is_absolute() else self.repo / home).resolve()
-        adr = Path(a.adr) if a.adr else self.home / "adr"
-        self.adr = (adr if adr.is_absolute() else self.repo / adr).resolve()
+        self.home = self.inner("--home", a.home or "docs")
+        self.adr = self.inner("--adr", a.adr) if a.adr else self.home / "adr"
         self.index = self.home / "index.md"
+
+    def inner(self, flag, value):
+        """A path inside the repo: repo-relative, or absolute inside --repo."""
+        p = Path(value)
+        p = (p if p.is_absolute() else self.repo / p).resolve()
+        if not inside(p.as_posix(), self.repo.as_posix()):
+            raise Fail(f"{flag} {value} is outside the repo {self.repo}; pass it repo-relative")
+        return p
+
+
+def read_nl(path):
+    """(text with \\n newlines, the file's newline)."""
+    raw = path.read_bytes().decode("utf-8", errors="replace")
+    return raw.replace("\r\n", "\n"), "\r\n" if "\r\n" in raw else "\n"
+
+
+def write_nl(path, text, nl):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace("\n", nl))
 
 
 # ---------- ADRs ----------
 
 def adr_files(ctx):
-    """[(number int, digits str, path)] sorted by number then name."""
+    """(dated, [(number int, label str, path)]): numbered files by number then name, then date-named files
+    (YYYY-MM-DD-title.md, label the date) by name. dated: the folder is date-named (more dated than numbered
+    files): no numbering and no ADR-DUP."""
     if not ctx.adr.is_dir():
-        return []
-    out = []
+        return False, []
+    nums, dates = [], []
     for p in ctx.adr.iterdir():
-        m = ADR_FILE_RE.match(p.name)
-        if p.is_file() and m:
-            out.append((int(m.group(1)), m.group(1), p))
-    return sorted(out, key=lambda t: (t[0], t[2].name))
+        if not p.is_file():
+            continue
+        m = ADR_DATE_RE.match(p.name)
+        if m:
+            dates.append((0, m.group(1), p))
+        elif ADR_NUM_RE.match(p.name):
+            d = ADR_NUM_RE.match(p.name).group(1)
+            nums.append((int(d), d, p))
+    nums.sort(key=lambda t: (t[0], t[2].name))
+    dates.sort(key=lambda t: t[2].name)
+    return len(dates) > len(nums), nums + dates
+
+
+def adr_numbered(files):
+    return [f for f in files if not ADR_DATE_RE.match(f[2].name)]
 
 
 def adr_width(files):
+    files = adr_numbered(files)
     if not files:
         return DEFAULT_WIDTH
     counts = Counter(len(d) for _, d, _ in files)
@@ -129,8 +181,12 @@ def adr_width(files):
     return max(w for w, c in counts.items() if c == top)
 
 
-def adr_next_number(files):
-    return (max(n for n, _, _ in files) + 1) if files else 1
+def adr_next(dated, files):
+    """Next ADR label: today's date in a date-named folder, else the next number."""
+    if dated:
+        return datetime.date.today().isoformat()
+    nums = adr_numbered(files)
+    return str((max(n for n, _, _ in nums) + 1) if nums else 1).zfill(adr_width(files))
 
 
 def slug(title):
@@ -162,49 +218,54 @@ def adr_meta(path):
 
 
 def cmd_adr_next(ctx, a):
-    files = adr_files(ctx)
-    n, width = adr_next_number(files), adr_width(files)
+    dated, files = adr_files(ctx)
+    label = adr_next(dated, files)
     for t in a.title:
-        num = str(n).zfill(width)
-        print(f"ADR: {ctx.adr / (num + '-' + slug(t) + '.md')} NUMBER {num}")
-        n += 1
+        print(f"ADR: {rel(ctx.repo, ctx.adr / (label + '-' + slug(t) + '.md'))} NUMBER {label}")
+        if not dated:
+            label = str(int(label) + 1).zfill(len(label))
 
 
 def cmd_adr_list(ctx, a):
-    files = adr_files(ctx)
-    for _, digits, p in files:
+    _, files = adr_files(ctx)
+    for _, label, p in files:
         title, status = adr_meta(p)
-        print(f"{digits} {status} {title} {rel(ctx.repo, p)}")
+        print(f"{label} {status} {title} {rel(ctx.repo, p)}")
     print(f"ADR-LIST: {len(files)}")
 
 
+def has_markers(text):
+    return IDX_OPEN in text and IDX_CLOSE in text and text.index(IDX_OPEN) < text.index(IDX_CLOSE)
+
+
 def cmd_adr_index(ctx, a):
-    files = adr_files(ctx)
+    _, files = adr_files(ctx)
     rows = ["| ADR | Title | Status |", "|---|---|---|"]
-    for _, digits, p in files:
+    esc = lambda s: s.replace("|", "\\|")
+    for _, label, p in files:
         title, status = adr_meta(p)
-        esc = lambda s: s.replace("|", "\\|")
-        rows.append(f"| [{digits}]({p.name}) | {esc(title)} | {esc(status)} |")
+        rows.append(f"| [{label}]({p.name}) | {esc(title)} | {esc(status)} |")
     block = "\n".join([IDX_OPEN, *rows, IDX_CLOSE])
     path = ctx.adr / "index.md"
     try:
         if not a.check:
             ctx.adr.mkdir(parents=True, exist_ok=True)
-        text = path.read_text(encoding="utf-8") if path.exists() else (
+        text, nl = read_nl(path) if path.exists() else (
             "# Architecture decisions\n\n"
-            "Generated by `tempo_docs.py adr index`. Do not edit the table by hand.\n\n")
-        if IDX_OPEN in text and IDX_CLOSE in text and text.index(IDX_OPEN) < text.index(IDX_CLOSE):
+            "Generated by `tempo_docs.py adr index`. Do not edit the table by hand.\n\n", "\n")
+        if has_markers(text):
             head, rest = text.split(IDX_OPEN, 1)
             tail = rest.split(IDX_CLOSE, 1)[1]
             new = head + block + tail
         else:
             new = text.rstrip("\n") + "\n\n" + block + "\n"
         if a.check:
-            state = "CURRENT" if path.exists() and new == text else "OUTDATED"
+            state = ("OUTDATED" if not path.exists() else "FOREIGN" if not has_markers(text)
+                     else "CURRENT" if new == text else "OUTDATED")
             print(f"ADR-INDEX: {path} {len(files)} {state}")
             return
-        if new != text:
-            path.write_text(new, encoding="utf-8")
+        if new != text or not path.exists():
+            write_nl(path, new, nl)
     except OSError as e:
         raise Fail(f"cannot write {path}: {e}")
     print(f"ADR-INDEX: {path} {len(files)}")
@@ -228,22 +289,31 @@ def cmd_stamp(ctx, a):
     if not full:
         raise Fail(f"{a.sha or 'HEAD'} is not a commit in {ctx.repo}")
     sha, today = full.strip()[:12], datetime.date.today().isoformat()
-    text = ctx.index.read_text(encoding="utf-8")
-    kept = [l for l in text.splitlines() if not MARKER_RE.search(l)]
+    text, nl = read_nl(ctx.index)
+    kept = [l for l in text.split("\n") if not MARKER_RE.search(l)]
     while kept and not kept[-1].strip():
         kept.pop()
     kept += ["", f"<!-- tempo-docs: refreshed {sha} {today} -->"]
-    ctx.index.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    write_nl(ctx.index, "\n".join(kept) + "\n", nl)
     print(f"STAMP: {sha} {today}")
 
 
 # ---------- docs and citations ----------
 
 def doc_set(ctx, docs_file):
+    """Every *.md under the home and the ADR folder (tracked or untracked, not gitignored, no DOC_SKIP_DIRS
+    folder), plus each repo file docs_file lists."""
     found = set()
-    for root in (ctx.home, ctx.adr):
-        if root.is_dir():
-            found.update(p.resolve() for p in root.rglob("*.md") if p.is_file())
+    roots = [r for r in (ctx.home, ctx.adr) if r.is_dir()]
+    out = git(ctx.repo, "ls-files", "-co", "--exclude-standard", "-z", "--", *(rel(ctx.repo, r) for r in roots)) \
+        if roots else ""
+    if out is not None:
+        cands = [ctx.repo / f for f in out.split("\0") if f.endswith(".md")]
+    else:  # not a git repo
+        cands = [p for r in roots for p in r.rglob("*.md")]
+    for p in cands:
+        if p.is_file() and not DOC_SKIP_DIRS.intersection(Path(rel(ctx.repo, p)).parts[:-1]):
+            found.add(p.resolve())
     if docs_file:
         try:
             lines = Path(docs_file).read_text(encoding="utf-8").splitlines()
@@ -271,8 +341,12 @@ def prose_lines(text):
 
 
 def link_targets(line):
-    """Markdown link targets on a line, inline code removed."""
-    return LINK_RE.findall(TICK_RE.sub("", line))
+    """Markdown link targets on a line, inline code removed: (raw target, decoded path without #/?)."""
+    out = []
+    for angled, bare in LINK_RE.findall(TICK_RE.sub("", line)):
+        t = angled or bare
+        out.append((t, unquote(t.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")))
+    return out
 
 
 def is_external(t):
@@ -280,10 +354,10 @@ def is_external(t):
 
 
 def clean_path(tok):
-    tok = tok.strip().strip("\"'")
+    tok = tok.strip().strip("\"'").replace("\\", "/")
     if not tok or re.search(r"\s", tok) or tok.startswith(("/", "~", "-")) or "://" in tok:
         return None
-    if re.search(r"[*{}<>$|()\[\]]", tok):
+    if re.search(r"[*?<>$|]", tok):
         return None
     tok = LINE_SUFFIX_RE.sub("", tok).split("#", 1)[0]
     tok = tok[2:] if tok.startswith("./") else tok
@@ -302,11 +376,8 @@ def citations(text, doc_rel):
             p = clean_path(tok)
             if p:
                 out.add(p)
-        for t in link_targets(line):
-            if is_external(t):
-                continue
-            t = t.split("#", 1)[0].split("?", 1)[0]
-            if not t:
+        for raw, t in link_targets(line):
+            if is_external(raw) or not t:
                 continue
             p = posixpath.normpath(t.lstrip("/") if t.startswith("/") else posixpath.join(doc_dir, t))
             if p not in (".", "") and not p.startswith(".."):
@@ -319,23 +390,20 @@ def broken_links(ctx, docs):
     for d in docs:
         text = d.read_text(encoding="utf-8", errors="replace")
         for n, line in prose_lines(text):
-            for t in link_targets(line):
-                if is_external(t):
-                    continue
-                target = t.split("#", 1)[0].split("?", 1)[0]
-                if not target:
+            for raw, target in link_targets(line):
+                if is_external(raw) or not target:
                     continue
                 p = (ctx.repo / target.lstrip("/")) if target.startswith("/") else (d.parent / target)
                 if not p.exists():
-                    out.append((rel(ctx.repo, d), n, t))
+                    out.append((rel(ctx.repo, d), n, raw))
     return out
 
 
 # ---------- status ----------
 
-def head_paths(ctx):
-    """(files, dirs) at HEAD, or (None, None) without a commit."""
-    out = git(ctx.repo, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+def tree_paths(ctx, rev="HEAD"):
+    """(files, dirs) git tracks at rev, or (None, None) when rev is not a commit."""
+    out = git(ctx.repo, "ls-tree", "-r", "-z", "--name-only", rev)
     if out is None:
         return None, None
     files = {f for f in out.split("\0") if f}
@@ -347,15 +415,13 @@ def head_paths(ctx):
     return files, dirs
 
 
-def deleted_ever(ctx):
-    out = git(ctx.repo, "log", "--no-renames", "--diff-filter=D", "--format=", "--name-only", "-z", "HEAD") or ""
-    files = {f.strip("\n") for f in out.split("\0") if f.strip("\n")}
-    dirs = set()
-    for f in files:
-        parts = f.split("/")[:-1]
-        for i in range(1, len(parts) + 1):
-            dirs.add("/".join(parts[:i]))
-    return files | dirs
+def stamp_base(ctx, stamp):
+    """(found, base): the stamp commit when git has it, else the last commit before the stamp date
+    ("ROOT" when there is none: every file counts as changed)."""
+    if git(ctx.repo, "cat-file", "-e", f"{stamp[0]}^{{commit}}") is not None:
+        return True, stamp[0]
+    b = (git(ctx.repo, "rev-list", "-1", f"--before={stamp[1]} 00:00:00", "HEAD") or "").strip()
+    return False, b[:12] or "ROOT"
 
 
 def commits_since(ctx, since):
@@ -374,42 +440,49 @@ def is_doc_path(ctx, p, doc_rels):
     return p in doc_rels or inside(p, home) or inside(p, adr) or inside(p, ".tempo")
 
 
+def is_adr(ctx, d):
+    return d.parent == ctx.adr and (d.name == "index.md" or bool(ADR_NUM_RE.match(d.name))
+                                    or bool(ADR_DATE_RE.match(d.name)))
+
+
 def status(ctx, docs_file):
-    files_at_head, dirs_at_head = head_paths(ctx)
+    files_at_head, dirs_at_head = tree_paths(ctx)
     has_head = files_at_head is not None
     docs = doc_set(ctx, docs_file)
     doc_rels = {rel(ctx.repo, d) for d in docs}
-    gone_set = deleted_ever(ctx) if has_head else set()
     stamp = read_stamp(ctx)
-    adrs = adr_files(ctx)
-    width = adr_width(adrs)
+    found, base = stamp_base(ctx, stamp) if stamp and has_head else (False, None)
+    dated, adrs = adr_files(ctx)
     res = {
         "home": {"path": str(ctx.home), "exists": ctx.home.is_dir()},
         "index": {"path": str(ctx.index),
                   "state": "MISSING" if not ctx.index.is_file() else ("MARKED" if stamp else "UNMARKED")},
-        "stamp": {"sha": stamp[0], "date": stamp[1]} if stamp else None,
+        "stamp": {"sha": stamp[0], "date": stamp[1], "found": found, "base": base} if stamp else None,
         "adr": {"path": str(ctx.adr), "exists": ctx.adr.is_dir(), "count": len(adrs),
-                "next": str(adr_next_number(adrs)).zfill(width)},
+                "next": adr_next(dated, adrs)},
         "new": [], "stale": [], "gone": [], "uncovered": [], "uncovered_more": 0, "adr_dup": [], "broken": [],
     }
     all_cites = set()
-    cache = {}
+    cache, trees = {}, {}
     for d in docs:
         drel = rel(ctx.repo, d)
         text = d.read_text(encoding="utf-8", errors="replace")
         cites = {p for p in citations(text, drel) if not is_doc_path(ctx, p, doc_rels)}
-        if has_head:
-            live = {p for p in cites if p in files_at_head or p in dirs_at_head or (ctx.repo / p).exists()}
-            gone = sorted(p for p in cites - live if p in gone_set)
-        else:
-            live = {p for p in cites if (ctx.repo / p).exists()}
-            gone = []
+        tracked = {p for p in cites if p in files_at_head or p in dirs_at_head} if has_head else set()
+        live = tracked | {p for p in cites - tracked if (ctx.repo / p).exists()}
         all_cites |= live
-        res["gone"] += [{"doc": drel, "path": p} for p in gone]
+        if is_adr(ctx, d):  # an ADR is never edited: its citations count for UNCOVERED, it is never judged
+            continue
         last = (git(ctx.repo, "log", "-1", "--format=%H", "--", drel) or "").strip() if has_head else ""
         if not last:
             res["new"].append(drel)
             continue
+        if cites - tracked:
+            if last not in trees:
+                trees[last] = tree_paths(ctx, last)
+            was_files, was_dirs = trees[last]
+            res["gone"] += [{"doc": drel, "path": p} for p in sorted(cites - tracked)
+                            if p in (was_files or ()) or p in (was_dirs or ())]
         if last not in cache:
             cache[last] = commits_since(ctx, last)
         hit_paths, hit_commits = set(), set()
@@ -420,8 +493,11 @@ def status(ctx, docs_file):
                     hit_commits.add(sha)
         if hit_paths:
             res["stale"].append({"doc": drel, "paths": sorted(hit_paths), "commits": len(hit_commits)})
-    if stamp and has_head and git(ctx.repo, "cat-file", "-e", f"{stamp[0]}^{{commit}}") is not None:
-        changed = (git(ctx.repo, "diff", "--no-renames", "--name-only", stamp[0], "HEAD") or "").split("\n")
+    if base:
+        if base == "ROOT":
+            changed = sorted(files_at_head)
+        else:
+            changed = (git(ctx.repo, "diff", "--no-renames", "--name-only", "-z", base, "HEAD") or "").split("\0")
         keys = set()
         for f in filter(None, changed):
             parts = f.split("/")[:-1]
@@ -436,7 +512,7 @@ def status(ctx, docs_file):
         res["uncovered"] = unc[:UNCOVERED_CAP]
         res["uncovered_more"] = max(0, len(unc) - UNCOVERED_CAP)
     by_num = {}
-    for n, digits, p in adrs:
+    for n, digits, p in ([] if dated else adr_numbered(adrs)):
         by_num.setdefault(n, []).append((digits, rel(ctx.repo, p)))
     for n in sorted(by_num):
         if len(by_num[n]) > 1:
@@ -452,7 +528,13 @@ def print_status(res):
     h, i, a = res["home"], res["index"], res["adr"]
     print(f"HOME: {h['path']} {'EXISTS' if h['exists'] else 'MISSING'}")
     print(f"INDEX: {i['path']} {i['state']}")
-    print(f"STAMP: {res['stamp']['sha']} {res['stamp']['date']}" if res["stamp"] else "STAMP: NONE")
+    st = res["stamp"]
+    if not st:
+        print("STAMP: NONE")
+    elif st["found"]:
+        print(f"STAMP: {st['sha']} {st['date']}")
+    else:
+        print(f"STAMP: {st['sha']} {st['date']} UNKNOWN" + (f", using {st['base']}" if st["base"] else ""))
     print(f"ADR: {a['path']} {a['count'] if a['exists'] else 'MISSING'} NEXT {a['next']}")
     for d in res["new"]:
         print(f"NEW {d}")

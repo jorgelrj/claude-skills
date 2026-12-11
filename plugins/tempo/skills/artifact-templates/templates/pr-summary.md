@@ -33,3 +33,4 @@ Issued by: orchestrator
 
 ## 10 Docs
 - `{{doc path}}`: {{updated | ADR added | ADR superseded | stale, not fixed: <what>}}, or NIL: {{reason}}
+- ADR not written (no docs home): {{the §7.2 decision, only when DOCS HOME is INACTIVE; drop the line otherwise}}

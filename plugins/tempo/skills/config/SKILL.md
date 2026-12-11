@@ -60,10 +60,11 @@ task:
   - 2.6.3 `index`: file names listed first (default `index.md`, `README.md`).
   - 2.6.4 `rules`: true (default) makes rule-stating docs count for review (review-rules §1.6).
   - 2.6.5 Build output, dependency and VCS folders (`node_modules`, `build`, `.git`, `.tempo` ...) are never walked.
-  - 2.6.6 `home` (default `docs`): the repo-relative folder `/tempo:docs` writes the project docs in (docs skill §1). Its doc files are always listed, whatever `paths` says; `exclude` still applies.
-  - 2.6.7 `adr` (default `<home>/adr`): the repo-relative ADR folder (docs skill §3). Always listed, like `home`.
-  - 2.6.8 `update` (default true): TEMPO flows keep the docs current in the task branch (docs skill §7). false: flows still read the docs but never write them, and the review's docs checks are off.
-  - 2.6.9 `home`, `adr` and `update` are per repo. `check` fails them in a workspace file's top-level `docs:`, and fails a `home` or `adr` outside the repo.
+  - 2.6.6 `home` (default `docs`): the repo-relative folder `/tempo:docs` writes the project docs in (docs skill §1). The home is ACTIVE when `<home>/index.md` holds a line starting `<!-- tempo-docs: refreshed` (docs skill §1.4); only `/tempo:docs` build makes it so.
+  - 2.6.7 `adr` (default `<home>/adr`): the repo-relative ADR folder (docs skill §3).
+  - 2.6.8 Listing. With the home ACTIVE, or `home` set in a config block, every doc file under the home and the ADR folder is listed, whatever `paths` says; with `adr` set, its files are. Otherwise the list is `paths` alone: an unmarked `docs/` adds nothing. `exclude` of every block whose root holds the repo still applies, matched from that block's root.
+  - 2.6.9 `update` (default true): TEMPO flows keep the docs current in the task branch (docs skill §7). With the home INACTIVE they keep only the docs already listed current and create no doc and no ADR (docs skill §7.6). false: flows still read the docs but never write them, and the review's docs checks are off.
+  - 2.6.10 `home`, `adr` and `update` are per repo. `check` fails them in a workspace file's top-level `docs:`, and fails a `home` or `adr` outside the repo or at its root. `docs:` never goes in `config.local.yaml`: the docs are shared, not per machine.
 
 2.7 The CI tier. For a repo whose PR checks run the suites and a review:
   - `gates.full_bars: ci` makes every integrate LOCAL: the touched tests and their mirrors, one typecheck of the touched packages, lint. The final integrate alone also runs each touched package's whole unit-test folder and any LAST commands the standing decisions add, once per task, after the targeted set passes. Review, QA and CI fix rounds run the targeted set on the fix diff only; the PR's CI runs the whole suites. No build, no platform target, critical or not.
@@ -129,7 +130,7 @@ git:
 | `worktree.before_run` (no subcommand) | commands `tempo_run.py` runs at the root of a linked worktree before each command, never in the main checkout: clears what one run leaves that breaks the next. A failed step prints `BEFORE RUN: exit <n>: <step>` and the command still runs |
 | `<cfg> repos` | workspace repos in dependency order, with paths |
 | `<cfg> validation` | the workspace's `validation.steps` and `validation.teardown`, with `root` (the folder they run from), as JSON. NIL and exit 1 outside a workspace |
-| `<cfg> docs [--format json]` | the doc files `docs:` matches plus every doc file under `docs.home` and `docs.adr`, one absolute path per line, index files first; warns on a path that does not exist. `--format json`: `{"rules", "files", "home", "adr", "update"}`, `home` and `adr` absolute |
+| `<cfg> docs [--format json]` | the doc files `docs:` matches (2.6.8 adds the home and ADR folder), one absolute path per line, index files first; warns on a path that does not exist. `--format json`: `{"rules", "files", "home", "adr", "home_active", "update"}`, `files` absolute, `home` and `adr` repo-relative (posix) |
 | `<cfg> migrate <.tempo/config.md>` | the legacy markdown config as YAML on stdout; unmapped lines as comments |
 | `<cfg> keys [<prefix> ...] [--format json]` | one line per schema key: `key  value  file  source  flag`. `file` is the last file that sets it (`default`, `workspace`, `config`, `local`, `unset`); `source` is what `/tempo:init` recorded; `flag` is `CHANGED` (the value differs from the record), `GUESS`, `UNRECORDED` or `-`. A prefix matches whole parts (`limits`, `pr.draft`) |
 | `<cfg> record --source detected\|answered\|guess\|default\|machine <key> ... [--note <why>]` | writes each key's resolved value and source to `.tempo/init-answers.yaml` (the main checkout's from a linked worktree). An unchanged entry keeps its date and the file is not rewritten. Exit 1 on a key the schema lacks |

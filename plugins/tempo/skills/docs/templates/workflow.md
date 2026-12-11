@@ -7,7 +7,7 @@
 - {{who reviews, required checks, PR template}}: `{{.github/pull_request_template.md}}`
 
 ## Tests and checks
-- Run commands are in `.tempo/config.yaml` (`commands:`); this doc says when each is required: {{before push, in CI}}
+- {{command}}: `{{where it is defined: package.json scripts, Makefile, CI workflow}}`, required {{before push, in CI}}
 - CI: `{{workflow path}}`: {{what it runs on a PR}}
 
 ## Release and deploy

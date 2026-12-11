@@ -65,8 +65,9 @@ Commands:
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
   docs    [--format list|json]           list the project's doc files (config docs:, plus every doc file under
-                                         docs.home and docs.adr), index files first. json: rules, files, home
-                                         and adr (absolute) and update
+                                         docs.home and docs.adr when the home is active or set), index files
+                                         first. json: rules, files (absolute), home and adr (repo-relative),
+                                         home_active and update
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
@@ -90,6 +91,7 @@ import argparse
 import copy
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -133,6 +135,7 @@ DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".
 DEFAULT_INDEX = ["index.md", "README.md"]
 DEFAULT_HOME = "docs"  # /tempo:docs writes here; docs.adr defaults to <home>/adr
 REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
+HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -216,12 +219,16 @@ def lint(data, path):
                            "the top-level docs: are the workspace's shared docs.")
     else:
         blocks.append(("", data))
+        if Path(path).name == LOCAL_FILE.name and "docs" in data:
+            out.append(f"{path}: docs: the docs are shared, not per machine; move the block to .tempo/config.yaml.")
     for loc, block in blocks:
         for key in ("home", "adr"):
             val = (block.get("docs") or {}).get(key)
             if isinstance(val, str) and (val.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", val)
                                          or ".." in re.split(r"[\\/]", val)):
                 out.append(f"{path}: {loc + '.' if loc else ''}docs.{key}: '{val}' SHALL be a folder inside the repo, relative to its root.")
+            elif isinstance(val, str) and doc_rel(val) == ".":
+                out.append(f"{path}: {loc + '.' if loc else ''}docs.{key}: '{val}' is the repo root; name a folder inside it.")
         git = block.get("git") or {}
         wob = git.get("work_order_branch")
         if isinstance(wob, str) and wob.startswith("{branch}/"):
@@ -613,10 +620,25 @@ def resolve(repo_arg):
 
 # ---------- project docs ----------
 
+def doc_rel(val):
+    """A repo-relative folder in posix form, without ./ or a trailing slash; the repo root is '.'."""
+    return posixpath.normpath(val.replace("\\", "/")) if val.strip() else "."
+
+
+def home_active(repo, home):
+    """True when <home>/index.md holds the /tempo:docs stamp line: only /tempo:docs build makes a home active."""
+    index = Path(repo) / home / "index.md"
+    try:
+        return index.is_file() and any(HOME_MARK.search(l) for l in index.read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return False
+
+
 def merge_docs(layers):
     """Combine docs blocks. Paths add up; index, rules, home, adr and update come from the last block that sets them.
-    home and adr stay repo-relative; adr defaults to <home>/adr."""
-    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "update": True}
+    home and adr stay repo-relative; adr defaults to <home>/adr. explicit names the ones a block set."""
+    out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "update": True,
+           "explicit": []}
     for root, block in layers:
         out["sources"].append({"root": str(root), "paths": list(block.get("paths") or []),
                                "exclude": list(block.get("exclude") or [])})
@@ -627,7 +649,8 @@ def merge_docs(layers):
                 out[key] = bool(block[key])
         for key in ("home", "adr"):
             if block.get(key) and isinstance(block[key], str):  # a wrong type: check names it
-                out[key] = block[key].rstrip("/\\")
+                out[key] = doc_rel(block[key])
+                out["explicit"] = sorted(set(out["explicit"]) | {key})
     out["adr"] = out["adr"] or f"{out['home']}/adr"
     return out
 
@@ -653,7 +676,8 @@ def fnmatch_path(rel, pattern):
 
 def expand_docs(docs, repo=None):
     """Return doc files as absolute paths, index files first, without duplicates. With repo, every doc file under
-    docs.home and docs.adr is in, whatever docs.paths says, less the excludes of the blocks rooted at the repo."""
+    docs.home and docs.adr is in, whatever docs.paths says, when the home is active or a block set them; the
+    excludes of every block whose root holds the repo still apply, matched on the path from that root."""
     found = []
     for src in docs.get("sources", []):
         root = Path(src["root"])
@@ -675,12 +699,14 @@ def expand_docs(docs, repo=None):
                 continue
             found.append(f.resolve())
     if repo:
-        repo = Path(repo)
-        exclude = [x for src in docs.get("sources", []) if Path(src["root"]) == repo for x in src["exclude"]]
-        for rel in (docs.get("home") or DEFAULT_HOME, docs.get("adr")):
+        repo, home, explicit = Path(repo), docs.get("home") or DEFAULT_HOME, docs.get("explicit") or []
+        with_home = home_active(repo, home) or "home" in explicit
+        exclude = [(Path(src["root"]), x) for src in docs.get("sources", [])
+                   if repo.is_relative_to(Path(src["root"])) for x in src["exclude"]]
+        for rel in ((home,) if with_home else ()) + ((docs.get("adr"),) if with_home or "adr" in explicit else ()):
             if rel and (repo / rel).is_dir():
                 found += [f.resolve() for f in _walk_docs(repo / rel)
-                          if not any(_matches(f.relative_to(repo).as_posix(), x) for x in exclude)]
+                          if not any(_matches(f.relative_to(root).as_posix(), x) for root, x in exclude)]
     seen, unique = set(), []
     for f in found:
         if f not in seen:
@@ -1631,9 +1657,10 @@ def main(argv=None):
                     if not pat.startswith("re:") and not any(ch in pat for ch in "*?[") and not (Path(src["root"]) / pat).exists():
                         sys.stderr.write(f"WARN: docs path not found: {Path(src['root']) / pat}\n")
             if a.format == "json":
-                where = lambda rel: str((Path(repo) / rel).resolve()) if repo and rel else None
-                print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": where(docs.get("home")),
-                                  "adr": where(docs.get("adr")), "update": docs.get("update", True)}, indent=2, ensure_ascii=False))
+                home, adr = (docs.get("home"), docs.get("adr")) if repo else (None, None)
+                print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": home, "adr": adr,
+                                  "home_active": bool(home) and home_active(repo, home),
+                                  "update": docs.get("update", True)}, indent=2, ensure_ascii=False))
             else:
                 print("\n".join(str(f) for f in files))
             return 0
