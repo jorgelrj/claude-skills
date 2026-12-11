@@ -12,13 +12,16 @@ redacted excerpts; the whole file stays local.
 
 Usage: tempo_evidence.py <command> --repo DIR ...
   render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--task-branch B] [--head SHA]
-          [--worktree-root DIR] [--labels FILE]
+          [--worktree-root DIR] [--labels FILE] [--doc-only-move]
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
                     branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
-                    head, the two must have the same tree (FOLD), else ERROR. --labels is a JSON object that
+                    head, the two must have the same tree (FOLD), else ERROR. --doc-only-move accepts another
+                    tree: the orchestrator passes it only after checking that every path changed since the QA head
+                    is doc-only (3.12), and the comment's footer says only docs changed after QA. --labels is a JSON
+                    object that
                     translates the comment's fixed words (the keys `labels` prints) into the project's `language`;
                     a key it leaves out stays English, and each value keeps the English one's {placeholders}.
                     Images (png, gif, jpg, svg) and videos (mp4, mov, webm) up to 10 MB, at most 50, are
@@ -104,6 +107,7 @@ LABELS_EN = {
     "supporting": "Supporting test",
     "regression": "Regression",
     "cut": "cut at GitHub's comment size",
+    "doc_only_move": "Only docs changed after QA: the pushed {pushed} differs from {head} in docs alone.",
 }
 
 
@@ -404,16 +408,19 @@ def render(args):
     if os.path.normpath(str(Path(args.out).absolute().parent)) != qa_dir and \
             not os.path.normpath(str(Path(args.out).absolute())).startswith(qa_dir + os.sep):
         raise Fail(f"--out must be in {qa_dir}: the body references its files from there")
-    pushed = ""
+    labels = load_labels(args.labels)
+    pushed, footer = "", ""
     if args.head and not rep["head"]:
         raise Fail(f"{report.name} names no `Branch: <branch> at <commit>` in §1, so the pushed head cannot be checked")
     if args.head and not args.head.startswith(rep["head"]) and not rep["head"].startswith(args.head):
         qa_tree, head_tree = git_tree(args.repo, rep["head"]), git_tree(args.repo, args.head)
-        if not qa_tree or qa_tree != head_tree:
+        if qa_tree and qa_tree == head_tree:
+            pushed = args.head
+        elif args.doc_only_move and qa_tree and head_tree:
+            footer = labels["doc_only_move"].format(pushed=f"`{args.head[:10]}`", head=f"`{rep['head'][:10]}`")
+        else:
             raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")
-        pushed = args.head
     crit = criteria_text(args.criteria or [])
-    labels = load_labels(args.labels)
     joint = report.name.startswith("qa-joint")
 
     def spellings(path, name):   # as given and resolved: macOS logs /var/... and /private/var/...
@@ -453,11 +460,13 @@ def render(args):
         else:
             prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
     ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed)
+    footer = f"\n---\n\n{footer}\n" if footer else ""   # after the cut too: it says what QA did not see
     body = compose(*ctx, labels=labels)
-    if len(body) > BODY_LIMIT:
+    if len(body) + len(footer) > BODY_LIMIT:
         body = compose(*ctx, excerpts=False, labels=labels)
-    if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + f"\n\n… ({labels['cut']})\n"
+    if len(body) + len(footer) > BODY_LIMIT:
+        body = body[:BODY_LIMIT - len(footer)] + f"\n\n… ({labels['cut']})\n"
+    body += footer
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(body, encoding="utf-8")
     found = leaks(body, base=out_dir)
@@ -702,6 +711,7 @@ def main(argv=None):
     r.add_argument("--head", default="")
     r.add_argument("--worktree-root", default="")
     r.add_argument("--labels", default="")
+    r.add_argument("--doc-only-move", action="store_true")
     sp.add_parser("labels").add_argument("--repo", default=".")   # taken like the others; the words are the same
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")

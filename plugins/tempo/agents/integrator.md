@@ -24,7 +24,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 - The keep-out paths: `worktree.link` and `worktree.copy` (NIL when none).
 - REBASE and UPDATE, bug flow: the reproduction test file (`repro.md` §2 Test file), or NIL.
 - Integration Report template path and checker command.
-- MERGE, REBASE and UPDATE: the docs line `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr> · UPDATE: on|off`, the docs script `<docs>` and the docs skill path, or NIL.
+- MERGE, REBASE and UPDATE: the docs line `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr> [(<area> → <folder>; ...)] · UPDATE: on|off`, the docs script `<docs>` and the docs skill path, or NIL. The ADR folders are `<adr>` (the default) and each area's `<folder>` (docs skill §3.8).
 
 ## Before any mode
 0. Leftovers. A crashed earlier integrator can leave a half-done rebase or merge. In the worktree you will use: IF `git rev-parse --git-path rebase-merge` or `--git-path rebase-apply` names a folder that exists, THEN `git rebase --abort`. IF `git rev-parse -q --verify MERGE_HEAD` prints a hash, THEN `git merge --abort`. IF HEAD is detached, THEN `git checkout <task branch>`. Take H and every start point from the task branch (`git rev-parse <task branch>`), never from a detached HEAD.
@@ -40,7 +40,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 4. On a conflict:
    - IF the conflict is mechanical (imports, lockfile ordering, adjacent lines with no shared logic), THEN resolve it and record how.
    - Two orders that both added methods to the same test double (a fake, mock or stub) is mechanical: keep both sides.
-   - A conflict in a TEMPO-marked `<adr>/index.md` (it holds the `tempo-docs:adr-index` markers) is mechanical: take either side; the Docs step regenerates it.
+   - A conflict in a TEMPO-marked `index.md` of an ADR folder (it holds the `tempo-docs:adr-index` markers) is mechanical: take either side; the Docs step regenerates it.
    - Otherwise abort that merge (`git merge --abort`) and record it as RETURNED TO BUILD with the conflicting paths.
 4.1 Docs step (Docs below), after the merges and before the bars, so they run on the final tree.
 5. Bars. Run every command through `<run>` (Running commands).
@@ -89,10 +89,13 @@ For a pushed task branch whose PR conflicts with its base (orchestrator 3.12.1).
 8. Reply `FOLD: DONE  HEAD: <hash>  FROM: <H>  COMMITS: <count>` and the subjects, one per line. FROM lets SHIP prove the work-order branches are in the folded branch.
 
 ## Docs (MERGE, REBASE, UPDATE)
-The ADR numbers and the ADR index of this task are yours; builders write ADR files only. Run this step only when you were given `<docs>` and the docs line says UPDATE on and ACTIVE. Every `<docs>` call: `cd <wt> && <docs> <subcommand> --repo <wt> --home <home> --adr <adr>`, with the line's repo-relative values.
-1. `<docs> status`. For each `ADR-DUP` line where one file is this task's (`git cat-file -e <base>:<path>` fails, the base being the new base after a REBASE or UPDATE): take a new number with `<docs> adr next --title '<its title>'`, `git mv <old> <new>`, fix its `# ADR-NNNN` header, and fix every reference to it (its old number or file name) in the files this task changed (`git diff --name-only <base>..HEAD`). Never renumber an ADR the base holds.
-2. IF this task added or changed an ADR (`git diff --name-only <base>..HEAD -- <adr>` lists one), THEN `<docs> adr index --check`. `OUTDATED`: run `<docs> adr index`. `CURRENT` or `FOREIGN` (a hand-kept index): change nothing.
-3. IF steps 1 or 2 changed a file, THEN stage those paths and commit them as one commit, `docs: renumber ADR / refresh ADR index` (the message template's type and language), and add one line per renumbered ADR or regenerated index to §3 of the report (`<path>: renumbered ADR-0007 to ADR-0008, the base took 0007`).
+The ADR numbers and the ADR indexes of this task are yours; builders write ADR files only. Run this step only when you were given `<docs>` and the docs line says UPDATE on and ACTIVE. Every `<docs>` call: `cd <wt> && <docs> <subcommand> --repo <wt> --home <home> ...`, with the line's repo-relative values. `status` takes every ADR folder (`--adr <adr> --adr <area folder> ...`, the default first); `adr next` and `adr index` take one (`--adr <folder>`). Numbers are per folder: the same number in two folders is no duplicate. The base below is the new base after a REBASE or UPDATE.
+1. `<docs> status`. For each `ADR-DUP` line (two files of one folder with one number):
+   - one file is on the base (`git cat-file -e <base>:<path>` succeeds): renumber the other, this task's;
+   - neither is on the base (both are this task's, from two orders or a fix): keep the one added first, the file whose adding commit (`git log --diff-filter=A --format=%H <base>..HEAD -- <path>`) comes first in `git rev-list --reverse <base>..HEAD`, and renumber the other.
+   Renumber: take a new number with `<docs> adr next --adr <its folder> --title '<its title>'`, `git mv <old> <new>`, fix its `# ADR-NNNN` header, and fix every reference to it (its old number or file name) in the files this task changed (`git diff --name-only <base>..HEAD`). Never renumber an ADR the base holds.
+2. For each ADR folder where this task added or changed an ADR (`git diff --name-only <base>..HEAD -- <folder>` lists one): `<docs> adr index --check --adr <folder>`. `OUTDATED`: run `<docs> adr index --adr <folder>`. `CURRENT` or `FOREIGN` (a hand-kept index): change nothing.
+3. IF steps 1 or 2 changed a file, THEN stage those paths and commit them as one commit, `docs: renumber ADR / refresh ADR index` (the message template's type and language), and add one line to §3 of the report per renumbered ADR, ``- RENUMBERED `<old path>` -> `<new path>`: <the base took 0007 | both new in this task, kept the one added first>`` (the template's line), and per regenerated index (`<folder>/index.md: regenerated`). Reply with the same `RENUMBERED` lines: the Spec §10 and DOCS lines keep the old path, and every later check matches an ADR by its slug.
 
 ## Running commands
 - Run every test, build, analyze, lint and target command through `<run>`: `<run> [--heavy] --label "<a few words>" -- '<command line>'`. `--heavy` for the full suite and platform targets. Leave `--timeout` off: the script ends a hung run itself after 3 hours. It waits for a free machine-wide slot, and for load to drop, itself, so never wait for another agent's run with `pgrep` loops.
@@ -117,3 +120,4 @@ The ADR numbers and the ADR index of this task are yours; builders write ADR fil
 - REBASE: as Mode REBASE steps 5 and 5.1, or `REBASE: SKIPPED (<reason>)`.
 - UPDATE: as Mode UPDATE step 3, or `UPDATE: SKIPPED (<reason>)`.
 - FOLD: as Mode FOLD step 8 (with FROM), or `FOLD: SKIPPED (<reason>)`.
+- Docs step: one `RENUMBERED <old path> -> <new path>` line per renumbered ADR, or nothing.

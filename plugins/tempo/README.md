@@ -93,7 +93,7 @@ Triage sizes from the request; Explore re-sizes from the files it actually found
 
 `docs:` in the config tells TEMPO where the project's own documentation lives: folders, files, globs or `re:` regexes, at the workspace level and per repo. `tempo_config.py docs` lists the files. Scouts read the index and the docs for their lens before searching, the architect follows the ADRs and conventions, reviewers treat rule-stating docs as rules (with `docs.rules: true`), and QA reads the QA harness or runbook. See `skills/config/SKILL.md` §2.6.
 
-`/tempo:docs` writes and refreshes those docs (0.42.0): an index, charter, architecture, conventions, domain, API, design system, workflow, troubleshooting and challenges docs, as the code calls for, in `docs.home` (default `docs/`), and ADRs in `docs.adr` (default `docs/adr/`). Existing docs are adopted, not duplicated. With `docs.update: true` (the default), tasks keep them current: the Spec plans doc updates and ADRs (§10 Docs impact), builders write them in the same commit as the code, every review checks for stale docs and missing ADRs, QA reports wrong run docs, SHIP sweeps up the stale docs left open, and `/tempo:distill` proposes doc and ADR changes from finished sessions, on Jorge's yes. The docs skill §7 (`skills/docs/SKILL.md`) says what needs a doc update and what needs an ADR.
+`/tempo:docs` writes and refreshes those docs (0.42.0): an index, charter, architecture, conventions, domain, API, design system, workflow, troubleshooting and challenges docs, as the code calls for, in `docs.home` (default `docs/`), and ADRs in `docs.adr` (default `docs/adr/`). Existing docs are adopted, not duplicated, or moved into the home on your yes. With `docs.update: true` (the default), tasks keep them current: the Spec plans doc updates and ADRs (§10 Docs impact), builders write them in the same commit as the code, every review checks for stale docs and missing ADRs, QA reports wrong run docs, a doc-only sweep after each review fixes the stale docs left open, and `/tempo:distill` proposes doc and ADR changes from finished sessions, on Jorge's yes. The docs skill §7 (`skills/docs/SKILL.md`) says what needs a doc update and what needs an ADR.
 
 `language:` in the config (a BCP 47 tag such as `pt-BR`, default `en`) is the language TEMPO writes in for the project: the handoff documents in `.tempo/` (the templates' headings, tags and result words stay as they are), PR titles and bodies, the QA comment, review replies, issues, tracker comments and commits. `git.commit.language` (commits) and `pr.language` (PR text and PR comments) override it; a config `/tempo:init` wrote before 0.41.0 may still pin `git.commit.language: en`, so delete that line when commits should follow `language`. Handoff headings, tags and result words stay in English, since TEMPO's checker reads them. TEMPO keeps talking to you in the language you write in. See `skills/config/SKILL.md` §2.10.
 
@@ -697,21 +697,51 @@ gh 2.100 matched a body reference to an `--attach` file only from its own workin
 
 TEMPO read a project's docs but never wrote them, so they drifted from the code and agents followed the drift.
 
-- **`/tempo:docs build`** sends read-only explorers over the code (architecture, conventions, domain and API, workflow and decision history, the UI design system), shows the doc plan and ADR candidates with at most 10 questions the code cannot answer, then writes the docs and ADRs. Every claim cites the path it comes from; what nobody could answer is written `TO BE COMPLETED`, never guessed. `--product` adds product docs (personas, journeys, features, strategy). It never commits.
-- **`update`** asks `tempo_docs.py status` which docs cite code that changed after them (`STALE`), cite paths that are gone (`GONE`) or have broken links, and which changed folders no doc covers, then proposes anchored edits and applies them on one yes. **`check`** reports drift and writes nothing.
-- **ADRs** are `NNNN-title.md` with Status, Date and Source, never rewritten once Accepted: a new ADR supersedes an old one. `tempo_docs.py adr next` numbers them and `adr index` keeps the table in `adr/index.md`; an existing ADR folder keeps its own format and width.
+- **`/tempo:docs build`**:
+  - It sends read-only explorers over the code: architecture, conventions, domain and API, workflow and decision history, and the UI design system.
+  - It shows one plan with the docs it will write, the ADR candidates and where each doc group already lives, plus at most 10 questions the code cannot answer, with one follow-up round when gaps remain.
+  - Then it writes the docs and ADRs. Every claim cites the path it comes from; what nobody could answer is written `TO BE COMPLETED`, never guessed.
+  - `--product` adds product docs (personas, journeys, features, strategy). It never commits.
+  - It refuses to rebuild an active home unless you confirm in words, and it resumes a build that was cut short (its index carries a `building` line until the stamp).
+- **Docs kept elsewhere.** Docs in other places stay supported through `docs.paths`, and build links them from its index by default. For each group the plan also offers:
+  - `move` into the docs home: `tempo_docs.py move`, with `git mv` and every Markdown link and citation rewritten;
+  - for an extra ADR folder, `merge` into the main one: `adr merge` renumbers it after the last ADR and adds `Formerly: ADR-0003 in <folder>`;
+  - or `area` (below).
+
+  What the script cannot rewrite safely, such as a code comment or a bare `ADR-0003` mention, is listed as `REF` lines for you. Nothing is committed.
+- **`update`** asks `tempo_docs.py status` which docs went stale, then proposes anchored edits and applies them on one yes. It re-stamps the index only when every proposal was applied or declined. Status reports:
+  - `STALE`: a cited path changed after the stamp or after the last commit that changed the doc together with that path;
+  - `GONE`: a cited path no longer exists;
+  - broken links;
+  - changed folders no doc covers.
+- **`check`** reports drift and writes nothing.
+- **ADRs:**
+  - A file is `NNNN-title.md` with Status, Date and Source, and is never rewritten once Accepted: a new ADR supersedes an old one.
+  - An existing folder keeps its own naming (`ADR-012-x.md`, date-named), width and a hand-kept index.
+  - `docs.adr` may map code areas to ADR folders (`{"*": docs/adr, services/api: services/api/adr}`): an ADR goes to the folder of the area its code is in.
 - **In tasks** (`docs.update: true`, the default):
-  - More agents read the docs: triage, the investigator, the reproducer and builders.
+  - Tasks read the docs as the base commit holds them; uncommitted docs get a one-line warning.
+  - More agents read the docs: triage, the investigator, the reproducer, builders and the verifier.
   - Scouts report docs that disagree with the code (Context Map §9).
   - The architect plans doc updates and ADRs in Spec §10, and each Work Order's `DOCS` line carries its share.
   - Builders write them in the same commit as the code, and grep the docs for anything they renamed or removed.
   - Reviewers run a DOCS check at every depth. A stale rule doc, a missing ADR, or code that contradicts an Accepted ADR is MEDIUM.
+  - The integrator owns ADR numbers and the generated ADR index. After each merge it renumbers a clash (`RENUMBERED`), and planned ADRs are matched by name.
+  - After every review that passes, a doc-only sweep fixes the DOCS findings still open, with no tests and no review round. This includes CI rounds and rounds after the PR opened.
   - QA reports run docs that were wrong (QA §7).
-  - Once review passes, and before QA, a doc-only sweep fixes the DOCS findings still open. It runs no tests and no review round. A doc fix after QA (a QA §7 note) keeps the QA pass when the diff from the QA head touches only doc files.
-  - The integrator owns the ADR index and ADR numbers. After each merge it renumbers an ADR whose number another order or the base took, and regenerates a TEMPO-kept `adr/index.md`. A hand-kept (FOREIGN) index is edited by the one order the architect gives it to.
+  - A fix after QA that only touches docs (in the doc list, the home or an ADR folder, and `BARS: NONE`) keeps the QA pass, and the QA comment notes it.
   - The PR lists the doc changes (§10).
   - A "from now on" that is a decision about the code becomes a Spec §10 item.
-- **Distill** proposes `DOC` candidates beside the rules: project decisions from sessions whose PR merged that the PR did not put in the docs, checked against the code first. They are tracked files, so they need Jorge's own yes, even with `--yes`. They are written only into an active docs home, only when the checkout is on its base branch and up to date, and are left uncommitted. A "from now on" rule still goes to `.tempo/rules.md`, never into a project file.
-- **Active home.** The docs home counts once `/tempo:docs build` has stamped its index. Until then, tasks keep the docs already listed current but create no doc and no ADR, and an unrelated `docs/` folder is not pulled into every task.
-- **Config.** `docs.home` (default `docs`), `docs.adr` (default `<home>/adr`) and `docs.update` (default true), per repo; a workspace's `defaults:` may now hold `docs:` too. The doc list includes the home and the ADR folder without a `docs.paths` entry. **Upgrade order:** older TEMPO fails `check` on these keys, so update TEMPO before adding them.
+- **Active home.** The docs home counts once `/tempo:docs build` has stamped its index. Until then, tasks keep the listed docs current but write no new doc and no ADR, and an unrelated `docs/` folder is not pulled into every task.
+- **Distill** proposes `DOC` candidates beside the rules: decisions about the code from sessions whose PR merged, that the PR did not put in the docs, checked against the code first.
+  - They are tracked files, so they need Jorge's own yes, even with `--yes`.
+  - They are written only into an active home, only when the checkout is on its base branch and up to date, and are left uncommitted.
+  - A session whose approved candidate could not be written is kept.
+  - Without an active home, such a decision can still become a rule.
+- **Config:**
+  - `docs.home` (default `docs`), `docs.adr` (default `<home>/adr`, or an area map) and `docs.update` (default true), per repo. A workspace's `defaults:` may now hold `docs:`.
+  - `docs --ref <commit>` reads the doc list from a commit.
+  - A `docs:` block in `config.local.yaml` is now a warning (it was ignored silently).
+  - **Upgrade order:** older TEMPO fails `check` on the new keys, so update TEMPO before adding them.
+- **AUDIT.** The audit gains check 5, docs. Accepting a mismatch on it (option b) means a known-risk line in `pr.md` §5 for each missing item.
 - **Templates.** Context Map §9, Spec §10, QA report §7 and PR Summary §10 are new sections, and the Work Order gains a `DOCS` line. A task started before 0.42.0 resumes as `/tempo:resume` says.

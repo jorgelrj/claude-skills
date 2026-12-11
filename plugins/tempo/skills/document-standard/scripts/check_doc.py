@@ -200,7 +200,7 @@ def check_findings(lines, add):
         breaks = re.search(r"Breaks:\s*(.*?)(?:\.\s+Can't wait:|$)", rest)
         wait = re.search(r"Can't wait:\s*(.*)$", rest)
         if not breaks or NIL_RE.match(breaks.group(1).strip()):
-            add(at, "BLOCKING", f"{tag} says Blocking: yes but 'Breaks:' names no criterion, Done-when line or CODE")
+            add(at, "BLOCKING", f"{tag} says Blocking: yes but 'Breaks:' names no criterion, Done-when line, Spec §10 item (DOCS (b)) or CODE")
         if not wait or NIL_RE.match(wait.group(1).strip()):
             add(at, "BLOCKING", f"{tag} says Blocking: yes but 'Can't wait:' gives no reason it cannot be a follow-up")
 

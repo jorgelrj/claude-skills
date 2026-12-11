@@ -282,6 +282,14 @@ class FindingsRules(unittest.TestCase):
     def test_code_defect_may_block(self):
         self.assertEqual(self.check(f"{SCENARIO}\n- Blocking: yes. Breaks: CODE. Can't wait: it loses the user's config."), [])
 
+    def test_docs_b_item_may_block(self):
+        line = "- Blocking: yes. Breaks: Spec §10 Update docs/api.md. Can't wait: the planned doc change ships missing."
+        self.assertEqual(self.check(f"{SCENARIO}\n{line}"), [])
+
+    def test_blocking_message_names_the_docs_b_item(self):
+        f = self.check(f"{SCENARIO}\n- Blocking: yes. Breaks: NIL. Can't wait: the doc ships stale.")
+        self.assertTrue(any("Spec §10 item (DOCS (b))" in x for x in f), f)
+
     def test_high_and_low_need_no_blocking_line(self):
         self.assertEqual(self.check("- Note: NIL", severity="HIGH"), [])
         self.assertEqual(self.check("- Note: NIL", severity="LOW"), [])

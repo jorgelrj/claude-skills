@@ -805,12 +805,27 @@
         "home": {
           "type": "string",
           "minLength": 1,
-          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: docs. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp. Per repo: not in a workspace file's top-level docs."
+          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: docs. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp and no building line. Per repo: not in a workspace file's top-level docs."
         },
         "adr": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The ADR folder, repo-relative, not the repo root. Default: <home>/adr. Its doc files are in the doc list when set here or when the home is active. Per repo: not in a workspace file's top-level docs."
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "description": "The ADR folder, repo-relative, not the repo root, and not the home or a folder holding it. Default: <home>/adr, following docs.home. Or per area: a map from a repo-relative code path prefix to its ADR folder, \"*\" the default (without it, <home>/adr), e.g. {\"*\": docs/adr, services/api: services/api/adr}; an ADR goes to the folder of the longest prefix matching the code it is about. Its doc files are in the doc list when set here or when the home is active. Per repo: not in a workspace file's top-level docs."
         },
         "update": {
           "type": "boolean",

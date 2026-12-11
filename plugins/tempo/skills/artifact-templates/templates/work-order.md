@@ -15,7 +15,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 - OUT: {{files owned by other orders, with the owner}}
 - CONTRACTS: {{each signature, type, schema, route or event this order shares with another order: its exact shape and the order that owns it, or NIL}}
 - RULES: {{each repo rule that applies to these files, with its file and line, or NIL}}
-- DOCS: {{each Spec §10 item this order owns, verbatim (lane S: what docs skill §7.1 asks of this change), or NIL}}. Its doc files are in IN; `<adr>/index.md` only when the index is hand-kept (FOREIGN).
+- DOCS: {{each Spec §10 item this order owns, verbatim (lane S: what docs skill §7.1 asks of this change), or NIL}}. Its doc files are in IN; an ADR folder's `index.md` only when that index is hand-kept (FOREIGN).
 
 ## 4 Steps
 1. {{One instruction per step. Cite the spec (for example "spec §4, bullet 3") instead of copying it.}}

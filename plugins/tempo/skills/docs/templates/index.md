@@ -19,7 +19,17 @@ Read this file first, then only the docs that bear on your work. Each doc cites 
 | [Workflow](workflow.md) | you branch, test, release or set up the project | {{status}} |
 | [Troubleshooting](troubleshooting.md) | something fails in a known way | {{status}} |
 | [Challenges](challenges.md) | you plan a change in a fragile area | {{status}} |
-| [Decisions (ADRs)](adr/index.md) | you make or question an architecture choice | {{status}} |
+| [Decisions (ADRs)]({{adr folder, relative}}/index.md) | you make or question an architecture choice | {{status}} |
+| [Decisions: {{area}}]({{area ADR folder, relative}}/index.md) | you make or question a choice in `{{area code path}}` | {{status}} |
 | [Product](product/index.md) | you need users, journeys or strategy | {{status}} |
 
-{{Drop the rows of docs the project does not need. An adopted doc links to its own path (`../README.md`, `../CONTRIBUTING.md`).}}
+{{Drop the rows of docs the project does not need. An adopted doc links to its own path (`../README.md`, `../CONTRIBUTING.md`). One Decisions row per area ADR folder; none without areas.}}
+
+## Docs kept elsewhere
+| Docs | Read them when |
+|---|---|
+| [{{group}}]({{relative path}}) | {{when}} |
+
+{{One row per doc group kept outside this folder; drop the section when there is none.}}
+
+<!-- tempo-docs: building -->
