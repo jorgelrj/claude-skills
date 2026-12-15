@@ -35,6 +35,11 @@ fish, and it offers to add an account when there is none. `atl doctor` (or
 `atl init --check`) reports whether `atl` is on PATH, which plugin version the
 shim resolves to, and whether each account's credentials work.
 
+In Claude Code, `/atlassian-multi:init` does the checking for you: it runs
+`atl doctor`, gives you the exact command to run in your terminal for anything
+that needs your hands (the shim, an account token), and writes the repo's
+`.atlassian.json` defaults. It never asks for a token in the chat.
+
 ## Accounts
 
 Each account is an alias plus a site, a login email and an API token. Use a
