@@ -58,9 +58,10 @@ HOME = str(Path.home())
 SAFE_STATE_KEYS = ["flow", "mode", "lane", "stage", "status", "stage_since", "autopilot"]
 LOCAL_ID = re.compile(r"^T-\d+$")
 DEFAULT_TICKET = r"[A-Z][A-Z0-9]+-\d+"
-# TEMPO's own tags and common crypto and encoding names that look like ticket keys: never a hit
+# Default pattern only: TEMPO's own tags and common crypto and encoding names that look like ticket keys
 TICKET_OK = {"UTF", "SHA", "ISO", "MD", "CVE", "RFC", "HTTP", "TLS", "SSL", "AES", "RS", "ES", "HS", "PS", "EC",
              "RSA", "TCP", "UDP", "IPV", "AC", "WO", "ESC", "GATE", "CI", "DW", "F", "D", "T", "ADR", "NO"}
+TEMPO_TAGS = {"AC", "WO", "ESC", "GATE", "T"}  # all that passes when the project configures its own pattern
 PUBLIC_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
 _STOP = r"[^\s`'\")>\]]"
 ABS_PATH = re.compile(
@@ -147,13 +148,18 @@ def scrub_check(body, root=None, tempo=None, target=None):
         hits.append(("absolute path", m.group(0)))
     for m in EMAIL.finditer(body):
         hits.append(("email", m.group(0)))
-    rxs, _ = ticket_regexes(tempo)
+    rxs, configured = ticket_regexes(tempo)
     for rx in rxs:
         for m in rx.finditer(body):
             t = m.group(0)
-            if (LOCAL_ID.match(t) or t.startswith("#") or t.startswith("/issues/") or t.isdigit()
+            if LOCAL_ID.match(t):
+                continue
+            if configured:  # the project's own keys, #N issue numbers included: only TEMPO's own tags pass
+                if re.split(r"[-_]", t)[0].upper() in TEMPO_TAGS:
+                    continue
+            elif (t.startswith("#") or t.startswith("/issues/") or t.isdigit()
                     or re.split(r"[-_]", t)[0].upper() in TICKET_OK):
-                continue  # a local id, a bare issue number (TEMPO's own #165), a tag or a crypto name
+                continue  # default shape: a bare issue number, a tag or a crypto name is not a key
             hits.append(("ticket key", t))
     own = {x.lower() for x in (target or "").split("/")} | {"tempo", "claude-skills"}
     for name in remote_names(root):

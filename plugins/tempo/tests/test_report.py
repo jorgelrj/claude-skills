@@ -117,14 +117,19 @@ class ScrubTests(ReportBase):
             'task:\n  trackers:\n    - type: jira\n      ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"\n'
             '    - type: linear\n      ticket_pattern: "\\\\b(LIN-\\\\d+)\\\\b"\n'
             '    - type: github\n      ticket_pattern: "(?:#|/issues/)(\\\\d+)"\n')
-        kinds = {t for k, t in self.hits("ACME-1 LIN-22 fixes #165, see /issues/12")}
-        self.assertEqual(kinds, {"ACME-1", "LIN-22"})
+        kinds = {t for k, t in self.hits("ACME-1 LIN-22 fixes #215")}
+        self.assertEqual(kinds, {"ACME-1", "LIN-22", "#215"})
 
-    def test_configured_pattern_keeps_tempo_tags_and_crypto_names(self):
+    def test_default_mode_skips_bare_issue_numbers(self):
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        self.assertEqual(self.hits("fixes #165, see /issues/12"), [])
+
+    def test_configured_pattern_allows_only_tempo_tags(self):
         (self.repo / ".tempo" / "config.yaml").write_text(
             'task:\n  ticket_pattern: "[A-Z][A-Z0-9]+-\\\\d+"\n')
-        self.assertEqual(self.hits("WO-01 AC-1 ESC-2 UTF-8 SHA-256 AES-256 RS-256 T-001"), [])
-        self.assertEqual([t for _, t in self.hits("PD-4167 with AES-256")], ["PD-4167"])
+        self.assertEqual(self.hits("WO-01 AC-1 ESC-2 GATE-3 T-001"), [])
+        bad = {t for _, t in self.hits("ES-123 HS-77 EC-9 PS-2 NO-4 AES-256 UTF-8 PD-4167")}
+        self.assertEqual(bad, {"ES-123", "HS-77", "EC-9", "PS-2", "NO-4", "AES-256", "UTF-8", "PD-4167"})
 
     def test_default_pattern_ignores_crypto_names(self):
         (self.repo / ".tempo" / "config.yaml").unlink()
