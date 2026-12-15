@@ -1,6 +1,6 @@
 ---
 name: artifact-templates
-description: Templates for every TEMPO handoff artifact (Task Card, Context Map, Hypotheses, Repro and Root Cause Report, Spec, Work Order, Work Report, Integration Report, Raw Findings, Findings, QA Report, PR Summary, Escalation, Task State). Use when an agent writes or reads a file in .tempo/<task-id>/.
+description: Templates for every TEMPO handoff artifact (Task Card, Context Map, Hypotheses, Repro and Root Cause Report, Spec, Work Order, Work Report, Integration Report, Raw Findings, Findings, QA Report, PR Summary, Escalation, Task State, Ticket Ledger). Use when an agent writes or reads a file in .tempo/<task-id>/.
 ---
 
 # TEMPO artifact templates
@@ -21,6 +21,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | Artifact file in `.tempo/<task-id>/` | Template | Written by | Read by |
 |---|---|---|---|
 | `state.md` + `state.json` | `state.md` | `tempo_state.py` only | orchestrator, `/tempo:resume` |
+| `.tempo/tickets/<KEY>/ledger.md` (outside a task folder) | `ledger.md` | `tempo_ticket.py` only | every task on the ticket, `/tempo:ticket` |
 | `explain.md` | `explain.md` | orchestrator (`--explain` or `task.explain`) | Jorge (gate) |
 | `plan.md` | `plan.md` | orchestrator (single repo), architect (workspace) | Jorge (gate), child tasks |
 | `tracker.md` | none, generated | `tempo_state.py tracker` | Jorge (workspace tasks) |

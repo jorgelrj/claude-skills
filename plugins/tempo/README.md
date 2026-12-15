@@ -43,6 +43,7 @@ After editing files here, restart Claude Code (Option A) or run `/plugin marketp
 | `/tempo:sweep [--yes] [task-id]` | List processes TEMPO or a coding session left running (emulators, servers, watchers, Java stacks), with memory and age, and stop the ones you pick (0.17.0) |
 | `/tempo:distill [--yes] [--delete]` | Save the rules Jorge gave in finished sessions into `.tempo/rules.md`, which every later run loads, then archive (or delete) those session folders. Shows the rules and sessions first and waits for a yes. Offers long-abandoned sessions and old `.tempo/archive/` folders in their own lists, only with an explicit yes (0.33.0). Never touches running tasks or tasks whose PR is still open (0.32.0) |
 | `/tempo:report [--task <id>] [--dry-run] [--no-review] <what went wrong>` | File a GitHub issue on the TEMPO repo about something TEMPO just did wrong, with the run's state, artifacts and transcript path attached; the task keeps going (0.19.0) |
+| `/tempo:ticket <KEY> [refresh]` | Show what is done and what is left of a ticket across every TEMPO task that worked on it, from its ledger; offers to build the ledger when there is none (#162) |
 | `/tempo:dash [stop \| status] [folder]` | Start the local, read-only dashboard of running and recent tasks and print its URL; `stop` ends it (0.22.0) |
 | `/tempo:docs [build \| update \| check] [--product] [--repo <path>] [--yes]` | Write the project's docs and ADRs (`build`: read the code, ask only what it cannot answer, write `docs/`), refresh the docs whose code moved (`update`), or report where docs and code disagree (`check`, writes nothing). With no word: `build` when there are no TEMPO docs yet, else `update`. Never commits (0.42.0) |
 | `/tempo:init [repo\|workspace] [area] [notes]` | Write or update the TEMPO config for a repo or a multi-repo workspace and this machine: every key inferred from the code and the machine, asked, or kept at its default on purpose. `area` (`ci`, `pr`, `task`, `machine` ...) redoes one area |
@@ -168,6 +169,7 @@ skills/
     scripts/tempo_run.py       runs one test, build or lint command; prints a summary, waits for a heavy slot, stops what it left
     scripts/tempo_procs.py     starts and tracks long-lived processes, tears a task down, sweeps for leftovers
     scripts/tempo_report.py    collects a run's context and files a TEMPO issue (gh, or a prefilled link)
+    scripts/tempo_ticket.py    the ticket ledger (.tempo/tickets/<KEY>/ledger.md): a ticket's scope across tasks, which cards the sync may move
     scripts/tempo_dash.py      the dashboard's local, read-only server; serves scripts/dashboard.html
     scripts/tempo_evidence.py  posts the QA report a push rests on as a PR comment, screenshots attached through gh
   document-standard/         the document shape + scripts/check_doc.py (structure check)
@@ -795,3 +797,12 @@ The TEMPO repo is public, and a report used to carry the project's paths, machin
 ### Ticket bodies are never silently skipped (0.42.4, #164)
 
 Sessions kept logging "I didn't read the card body, because atl isn't on this shell's PATH". `tempo_config.py ticket <KEY>` now reads the body itself through `atl_script()` (newest cached atlassian-multi by version) or `gh issue view`, with no PATH needed. A failed read prints `TICKET-READ: FAILED <why and the fix>` and exits non-zero, and triage, the orchestrator and the config skill treat it as a MISSING source and ask, never sizing from the title alone. atlassian-multi 0.2.0 adds `atl init` and `atl doctor` (a version-independent shim on PATH), a `bin/atl` launcher, and a per-project `.atlassian.json` default for the Jira project and Confluence space (#163).
+
+### Ticket ledger across runs (0.43.0, #162)
+
+**A large ticket takes several runs, and nothing tracked its scope across them.** The first run shipped and moved the child stories to code review at merge; review findings, a fix in another repo and non-code tracker steps needed more tasks, started by hand under invented folder ids (`claim --id <ticket>` answered `EXISTS`), and two stories sat in code review only partly done.
+
+- **The ledger.** `.tempo/tickets/<KEY>/ledger.md` (template `ledger.md`, written only by the new `tempo_ticket.py`): one line per child story, acceptance criterion, dependency (with its owner) and non-code step, each with a state (`OPEN`, `PARTLY`, `DONE`, `BLOCKED`, `ELSEWHERE`), and the task and PR that cover it. The orchestrator builds it once, before triage, when the ticket has child stories or this is a second task on the key (1.6.4). Every task on the key reads it, records the items it covers after triage and writes them back at SHIP.
+- **Several tasks per ticket.** `tempo_state.py claim .tempo --id <KEY> --more` claims `<KEY>-2`, `<KEY>-3` ... when the key already holds a task, and lists it on the ledger. No invented ids. A task still running or waiting is resumed, as before.
+- **Ticket sync follows the ledger.** `tempo_ticket.py cards` prints `READY`, `HOLD` or `MOVED` per card. A child card moves to code review (`sync pr`) or to its merged status only when every one of its items is `DONE`; the ticket itself only when the whole ledger is. A held card is named, with the items that hold it, in the progress line (orchestrator 1.10.2.2). A card with no item (an empty ledger, or a child no item names, passed with `cards --card`) holds too, and a held sync is recorded in the state (`synced --result HOLD`).
+- **`/tempo:ticket <KEY>`** answers "what's done, what's left" from the ledger: the items left with their owners, which cards the sync may move, and the tasks that worked on the key. `refresh` adds scope the tracker gained.

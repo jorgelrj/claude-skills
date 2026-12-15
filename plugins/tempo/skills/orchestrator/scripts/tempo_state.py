@@ -8,11 +8,13 @@ A command holds a lock on <task-dir>/.state.lock from its read to its write, so 
 Times come from this machine's clock, never from the caller.
 
 Usage: tempo_state.py <command> <task-dir> [args]
-  claim     <tempo-root> [--id KEY]          (reserve a task folder atomically and print its ID. Without --id: the
+  claim     <tempo-root> [--id KEY [--more]] (reserve a task folder atomically and print its ID. Without --id: the
                                               next T-NNN after the highest one in <tempo-root>, safe when tasks
                                               start in parallel. With --id: that folder; exit 3 and EXISTS when it
                                               is already there, so the caller resumes it. A folder with no state
-                                              whose claiming Claude session no longer runs is taken over)
+                                              whose claiming Claude session no longer runs is taken over. --more: when KEY
+                                              already holds a task, claim KEY-2, KEY-3 ... instead, another
+                                              task on the same ticket, linked to its ledger, tempo_ticket.py)
   init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
@@ -113,6 +115,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_ticket  # noqa: E402
 
 
 def teardown(d, services_only):
@@ -476,10 +479,27 @@ def claim(root, key=None, owner=0):
         return tid, True
 
 
+def claim_more(root, key, owner=0):
+    """Another task on a ticket that already has one (#162): KEY-2, KEY-3 ... The first free suffix, claimed atomically.
+    Returns (id, created). Only a folder KEY that holds a state counts as a task to follow; one a live session is
+    still starting (no state) stays an EXISTS."""
+    first, created = claim(root, key, owner)
+    if created or not (Path(root) / key / "state.json").exists():
+        return first, created
+    n = 2
+    while True:
+        tid, created = claim(root, f"{key}-{n}", owner)
+        if created:
+            return tid, True
+        if not (Path(root) / tid / "state.json").exists():
+            return tid, False  # another session is starting this one right now
+        n += 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
-    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key")
+    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
     i = sp.add_parser("init"); i.add_argument("dir")
     for a in ("--task", "--title", "--base-branch", "--base-commit"):
         i.add_argument(a, required=True)
@@ -535,11 +555,15 @@ def main(argv=None):
     d = Path(a.dir)
     if a.cmd == "claim":
         owner = tempo_procs.find_owner()
-        tid, created = claim(d, a.key, owner)
+        tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
         if not created:
-            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or pick another ID)"); return 3
+            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
         tempo_procs.register(d / tid, owner)
-        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}"); return 0
+        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
+        if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
+            print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
+                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init)")
+        return 0
     if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
         return watch(d, a.file, a.idle, a.poll, a.agent)
     tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
