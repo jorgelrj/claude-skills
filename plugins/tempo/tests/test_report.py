@@ -81,6 +81,25 @@ class ContextTests(ReportBase):
             self.assertIn(want, out)
 
 
+class WorkspaceContextTests(unittest.TestCase):
+    def test_outside_git_repo_prints_placeholders(self):
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ws = tmp / "clientco-workspace"
+        (ws / ".tempo" / "T-001").mkdir(parents=True)
+        (ws / ".tempo" / "T-001" / "state.json").write_text('{"stage": "PLAN", "status": "RUNNING"}')
+        (ws / ".tempo" / "PD-4167").mkdir()
+        (ws / ".tempo" / "PD-4167" / "state.json").write_text('{"stage": "SPEC"}')
+        for extra in ([], ["--task", "T-001"]):
+            p = subprocess.run([sys.executable, str(SCRIPT), "context", "--repo", str(ws), *extra],
+                               capture_output=True, text=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp)})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            for bad in ["clientco", str(tmp), "PD-4167"]:
+                self.assertNotIn(bad, p.stdout)
+        self.assertIn("<workspace>", p.stdout)
+        self.assertIn("`<workspace>/.tempo/T-001`", p.stdout)
+
+
 class ScrubTests(ReportBase):
     def hits(self, body):
         root = tempo_report.git_root(self.repo)
@@ -92,6 +111,35 @@ class ScrubTests(ReportBase):
 
     def test_clean_body_passes(self):
         self.assertEqual(self.hits("QA left the emulator running at stage DONE in T-001 (UTF-8, <repo>/x, <home>)"), [])
+
+    def test_multiple_trackers_and_issue_refs(self):
+        (self.repo / ".tempo" / "config.yaml").write_text(
+            'task:\n  trackers:\n    - type: jira\n      ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"\n'
+            '    - type: linear\n      ticket_pattern: "\\\\b(LIN-\\\\d+)\\\\b"\n'
+            '    - type: github\n      ticket_pattern: "(?:#|/issues/)(\\\\d+)"\n')
+        kinds = {t for k, t in self.hits("ACME-1 LIN-22 fixes #165, see /issues/12")}
+        self.assertEqual(kinds, {"ACME-1", "LIN-22"})
+
+    def test_configured_pattern_keeps_tempo_tags_and_crypto_names(self):
+        (self.repo / ".tempo" / "config.yaml").write_text(
+            'task:\n  ticket_pattern: "[A-Z][A-Z0-9]+-\\\\d+"\n')
+        self.assertEqual(self.hits("WO-01 AC-1 ESC-2 UTF-8 SHA-256 AES-256 RS-256 T-001"), [])
+        self.assertEqual([t for _, t in self.hits("PD-4167 with AES-256")], ["PD-4167"])
+
+    def test_default_pattern_ignores_crypto_names(self):
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        self.assertEqual(self.hits("AES-256 RS-256 UTF-8"), [])
+
+    def test_path_forms(self):
+        for bad in ["file:///Users/bob/x", "at /Volumes/Work/x", "in /workspace/app/y", "C:/Users/bob/x",
+                    "C:\\Users\\bob", "~/Projects/x"]:
+            self.assertIn("absolute path", {k for k, _ in self.hits(bad)}, bad)
+        self.assertEqual(self.hits("snapshot `~/.cache/tempo/reports/20261214-1/T-001`"), [])
+
+    def test_remote_host_flagged(self):
+        git(self.repo, "remote", "add", "up", "https://git.corp-internal.example/grp/proj.git")
+        kinds = self.hits("cloned from git.corp-internal.example")
+        self.assertEqual([(k, t) for k, t in kinds], [("remote org or repo name", "git.corp-internal.example")])
 
     def test_redact_placeholders(self):
         txt = tempo_report.redact(f"{tempo_report.HOME}/a {tempo_report.PLUGIN_ROOT}/b", self.repo)
@@ -150,6 +198,30 @@ esac
         p = self.file("see ACME-77 at /Users/bob/x")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(self.created())
+
+    def test_snapshot_line_has_no_task_folder_name(self):
+        self.fake_gh("PUBLIC")
+        (self.repo / ".tempo" / "AV-5696").mkdir()
+        (self.repo / ".tempo" / "AV-5696" / "state.json").write_text("{}")
+        p = self.file("QA skipped GATE-SPEC", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        review = p.stdout.split("REVIEW:", 1)[1]
+        self.assertNotIn("AV-5696", review)
+        self.assertNotIn(str(self.tmp), review)
+        self.assertIn("/<task>`", review)
+        p = self.file("QA skipped GATE-SPEC", "--snapshot", str(self.repo / ".tempo" / "T-001"))
+        self.assertIn("/T-001`", p.stdout)
+
+    def test_fallback_url_is_clean(self):
+        self.fake_gh("PUBLIC")
+        (self.bin / "gh").write_text('#!/bin/sh\ncase "$1 $2" in "repo view") echo PUBLIC;; *) exit 1;; esac\n')
+        (self.repo / ".tempo" / "AV-5696").mkdir()
+        (self.repo / ".tempo" / "AV-5696" / "state.json").write_text("{}")
+        p = self.file("QA skipped GATE-SPEC", "--no-review", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        fb = p.stdout.split("FALLBACK:", 1)[1]
+        self.assertNotIn("AV-5696", fb)
+        self.assertNotIn(str(self.tmp).replace("/", "%2F"), fb)
 
     def test_full_context_refused_on_public(self):
         self.fake_gh("PUBLIC")

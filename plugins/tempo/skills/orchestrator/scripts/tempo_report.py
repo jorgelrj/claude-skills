@@ -58,9 +58,16 @@ HOME = str(Path.home())
 SAFE_STATE_KEYS = ["flow", "mode", "lane", "stage", "status", "stage_since", "autopilot"]
 LOCAL_ID = re.compile(r"^T-\d+$")
 DEFAULT_TICKET = r"[A-Z][A-Z0-9]+-\d+"
-TICKET_OK = {"UTF", "SHA", "ISO", "MD", "CVE", "RFC", "HTTP", "TLS", "AC", "WO", "ESC", "GATE", "CI", "TCP", "UDP"}
-ABS_PATH = re.compile(r"(?<![\w./:-])(?:/(?:Users|home|private|var|opt|mnt|tmp|root|srv|etc)/[^\s`'\")>\]]+|"
-                      r"[A-Za-z]:\\(?:Users|Documents)[^\s`'\")>\]]*|~/[^\s`'\")>\]]+)")
+# TEMPO's own tags and common crypto and encoding names that look like ticket keys: never a hit
+TICKET_OK = {"UTF", "SHA", "ISO", "MD", "CVE", "RFC", "HTTP", "TLS", "SSL", "AES", "RS", "ES", "HS", "PS", "EC",
+             "RSA", "TCP", "UDP", "IPV", "AC", "WO", "ESC", "GATE", "CI", "DW", "F", "D", "T", "ADR", "NO"}
+PUBLIC_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
+_STOP = r"[^\s`'\")>\]]"
+ABS_PATH = re.compile(
+    r"(?:(?<![\w./:-])|(?<=file://))(?:/(?:Users|home|private|var|opt|mnt|tmp|root|srv|etc|Volumes|workspaces?|"
+    r"work|projects?|code|repos?|src|data)/" + _STOP + r"+|"
+    r"[A-Za-z]:[\\/](?:Users|Documents|Projects|work|src)" + _STOP + r"*|"
+    r"~/(?!\.cache/tempo/reports)" + _STOP + r"+)", re.I)
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
@@ -85,32 +92,51 @@ def repo_visibility(repo):
     return out if code == 0 and out in ("PUBLIC", "PRIVATE", "INTERNAL") else "UNKNOWN"
 
 
-def ticket_regex(tempo):
-    """The project's ticket_pattern from .tempo/config.yaml, else the default shape."""
+def ticket_regexes(tempo):
+    """Every ticket_pattern in .tempo/config.yaml (task.ticket_pattern and each task.trackers entry),
+    else the default shape. Returns (patterns, configured)."""
+    pats = []
     if tempo:
         try:
             for line in (Path(tempo) / "config.yaml").read_text(encoding="utf-8").splitlines():
-                m = re.match(r"\s*ticket_pattern:\s*(.+?)\s*$", line)
-                if m:
-                    raw = m.group(1)
-                    if raw[:1] in "\"'" and raw[-1:] == raw[:1]:
-                        raw = raw[1:-1]
-                        if line.split(":", 1)[1].strip().startswith('"'):
-                            raw = raw.replace("\\\\", "\\")
-                    return re.compile(raw), True
-        except (OSError, re.error):
+                m = re.match(r"\s*(?:-\s*)?ticket_pattern:\s*(.+?)\s*$", line)
+                if not m:
+                    continue
+                raw = m.group(1)
+                if raw[:1] in "\"'" and raw[-1:] == raw[:1]:
+                    dq = raw[0] == '"'
+                    raw = raw[1:-1]
+                    if dq:
+                        raw = raw.replace("\\\\", "\\")
+                try:
+                    pats.append(re.compile(raw))
+                except re.error:
+                    pass
+        except OSError:
             pass
-    return re.compile(DEFAULT_TICKET), False
+    return (pats, True) if pats else ([re.compile(DEFAULT_TICKET)], False)
 
 
 def remote_names(root):
-    """Org and repo of every remote of the project's repo: names that must not appear in the issue."""
+    """Org, repo and host of every remote of the project's repo: names that must not appear in the issue."""
     names = set()
     if not root:
         return names
     _, out, _ = run(["git", "remote", "-v"], cwd=root)
-    for m in re.finditer(r"[:/]([^/:\s]+)/([^/\s]+?)(?:\.git)?\s", out + " "):
-        names.update(x for x in m.groups() if len(x) > 2)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        url = re.sub(r"^[a-z+]+://", "", parts[1])
+        url = re.sub(r"^[^@/]*@", "", url)
+        m = re.match(r"([^:/]+)[:/](.*)$", url)
+        if not m:
+            continue
+        host, path = m.groups()
+        if host.lower() not in PUBLIC_HOSTS:
+            names.add(host)
+        path = re.sub(r"\.git$", "", path.strip("/"))
+        names.update(x for x in path.split("/") if len(x) > 2)
     return names
 
 
@@ -121,12 +147,14 @@ def scrub_check(body, root=None, tempo=None, target=None):
         hits.append(("absolute path", m.group(0)))
     for m in EMAIL.finditer(body):
         hits.append(("email", m.group(0)))
-    rx, configured = ticket_regex(tempo)
-    for m in rx.finditer(body):
-        t = m.group(0)
-        if LOCAL_ID.match(t) or (not configured and t.split("-")[0] in TICKET_OK):
-            continue
-        hits.append(("ticket key", t))
+    rxs, _ = ticket_regexes(tempo)
+    for rx in rxs:
+        for m in rx.finditer(body):
+            t = m.group(0)
+            if (LOCAL_ID.match(t) or t.startswith("#") or t.startswith("/issues/") or t.isdigit()
+                    or re.split(r"[-_]", t)[0].upper() in TICKET_OK):
+                continue  # a local id, a bare issue number (TEMPO's own #165), a tag or a crypto name
+            hits.append(("ticket key", t))
     own = {x.lower() for x in (target or "").split("/")} | {"tempo", "claude-skills"}
     for name in remote_names(root):
         if name.lower() in own:
@@ -228,6 +256,8 @@ def cmd_context(a):
     cwd = Path(a.repo or os.getcwd()).resolve()
     meta = plugin_meta()
     root = git_root(cwd)
+    tempo = find_tempo_root(cwd)
+    base = "<repo>" if root else "<workspace>"
     sub = (lambda t: t) if full else (lambda t: redact(t, root))
     out = ["## Context (collected by /tempo:report" + ("" if full else ", safe: no project data") + ")", ""]
     out.append(f"- TEMPO: {meta.get('version', '?')} at `{sub(str(PLUGIN_ROOT))}`")
@@ -244,13 +274,12 @@ def cmd_context(a):
         else:
             out.append(f"- Repo: `<repo>` ({n} changed files)")
     else:
-        out.append(f"- Folder: `{sub(str(cwd))}` (not a git repo: workspace task or no task)")
+        out.append(f"- Folder: `{cwd if full else '<workspace>'}` (not a git repo: workspace task or no task)")
     if full:
         tr = transcript_path(cwd)
         if tr:
             out.append(f"- Session transcript (newest for this folder): `{tr}`")
 
-    tempo = find_tempo_root(cwd)
     if not tempo:
         out += ["", "No `.tempo/` folder found: the report is not tied to a task."]
         print("\n".join(out))
@@ -262,7 +291,7 @@ def cmd_context(a):
         if not chosen and (tempo / a.task).is_dir():
             chosen = (0, tempo / a.task, {})
         if not chosen:
-            print(f"ERROR: no task {a.task} under {sub(str(tempo))}", file=sys.stderr)
+            print(f"ERROR: no task {a.task} under {tempo if full else base + '/.tempo'}", file=sys.stderr)
             return 1
     elif tasks:
         chosen = tasks[0]
@@ -273,7 +302,7 @@ def cmd_context(a):
     if chosen:
         _, d, st = chosen
         out += ["", f"### Task `{tid(d)}`" + (f" (local id on {platform.node()})" if full else " (local id)"), ""]
-        out.append(f"- Folder: `{d if full else sub(str(d)) if tid(d) == d.name else '<repo>/.tempo/<task>'}`")
+        out.append(f"- Folder: `{d if full else base + '/.tempo/' + tid(d)}`")
         if st:
             keys = (["flow", "mode", "lane", "stage", "status", "stage_since", "task_branch", "base_branch",
                      "pr", "autopilot", "waiting", "next"] if full else SAFE_STATE_KEYS)
@@ -364,11 +393,16 @@ def cmd_file(a):
             return 1
         cwd = Path(a.repo or os.getcwd()).resolve()
         root = git_root(cwd)
-        hits = scrub_check(body + "\n" + a.title, root, find_tempo_root(cwd), repo)
-        if hits:
-            print(f"SCRUB: {repo} is public ({vis}); rewrite these with placeholders, then file again:")
-            for kind, text in hits:
-                print(f"SCRUB: {kind}: {text}")
+        tempo = find_tempo_root(cwd)
+
+        def scrub(text):
+            hits = scrub_check(text + "\n" + a.title, root, tempo, repo)
+            if hits:
+                print(f"SCRUB: {repo} is public ({vis}); rewrite these with placeholders, then file again:")
+                for kind, t in hits:
+                    print(f"SCRUB: {kind}: {t}")
+            return not hits
+        if not scrub(body):
             return 1
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     labels = a.label or DEFAULT_LABELS
@@ -376,9 +410,12 @@ def cmd_file(a):
         print(f"DRY RUN: would copy {a.snapshot} to {REPORTS / stamp}")
     elif a.snapshot:
         dest, n = snapshot(Path(a.snapshot), stamp)
-        where = str(dest) if not public else redact(str(dest))
+        name = dest.name if LOCAL_ID.match(dest.name) else "<task>"
+        where = f"~/.cache/tempo/reports/{stamp}/{name}" if public else str(dest)
         body += f"\n\n- Snapshot of the task folder ({n} files, worktrees left out): `{where}` on this machine\n"
         print(f"SNAPSHOT: {dest} ({n} files)")
+        if public and not scrub(body):
+            return 1
     if a.dry_run:
         print(f"DRY RUN: would file on {repo} ({vis.lower()}) with labels {','.join(labels)}: {a.title}")
         print(body)
