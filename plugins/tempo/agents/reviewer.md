@@ -49,3 +49,4 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 ## Reply
 - `RAW FINDINGS: <path>  CHECK: PASS|FAIL`
 - `CANDIDATES: <count> (HIGH <n>, MEDIUM <n>, LOW <n>)`
+- Refused write: IF the environment refuses your Write or Edit of an output file the prompt names (any refusal but a `TEMPO guard:` denial, which means the path is wrong), THEN do not try it another way. Finish the rest of the work and reply as document-standard §7 says: first line `WRITE-REFUSED: <absolute path>[ <absolute path> ...]`, then your usual reply (a `CHECK:` field reads `NOT RUN`), then each refused file whole, from a line `=== FILE <absolute path> ===` to a line `=== END FILE ===`. The orchestrator saves the files and runs the checker.
