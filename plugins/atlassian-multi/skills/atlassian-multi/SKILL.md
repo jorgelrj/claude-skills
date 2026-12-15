@@ -12,23 +12,39 @@ python3 <skill-dir>/scripts/atl.py <group> <command> [args]
 ```
 
 `<skill-dir>` is the base directory this skill was loaded from. Below, `atl`
-stands for that whole command. Every command accepts `-a/--account <alias>`,
+stands for that whole command. The plugin's `bin/` puts a bare `atl` on the
+Bash PATH while the plugin is enabled, so try `atl` first. **If `atl` is not
+found, run `python3 <skill-dir>/scripts/atl.py ...` instead; never stop at the
+PATH error or skip reading the ticket.** If a ticket body still can't be read,
+say why and the fix (`atl init`, `atl doctor`), and don't carry on from the
+title alone without flagging it. Every command accepts `-a/--account <alias>`,
 `--json` (raw API output) and `--dry-run` (reads go out, writes are printed
 instead of sent), either before or after the subcommand.
 
 ## Which account a call uses
 
-**There is no default account.** Every command has to name its target, and the
-account is derived from that:
+**There is no default account.** Every command names its target, and the
+account is derived from that. Precedence: an explicit target (issue key, `-p`,
+`--space`, URL, `-a`) > the project file (`.atlassian.json`, below) > refuse.
 
 - **Jira:** the issue key (`DB-12`) or `-p PROJ`. `jira search` and
-  `jira create` require `-p`. `-p` takes several keys (`-p DB,RM`) if they're
-  all on the same account.
-- **Confluence:** `--space KEY` (required for `conf search`), or a page URL.
-  A bare page id carries no account, so it needs `-a`.
+  `jira create` require `-p` unless the project file sets `jira.project`.
+  `-p` takes several keys (`-p DB,RM`) if they're all on the same account.
+- **Confluence:** `--space KEY` (required for `conf search`, unless the project
+  file sets `confluence.space`), or a page URL. A bare page id carries no
+  account, so it needs `-a`.
 - **Pasted URLs:** the URL's site picks the account.
 - **Commands with no project** (`jira projects`, `jira users`, `conf spaces`,
   `api`): `-a <alias>` is required.
+
+**Project file.** A `.atlassian.json` found by walking up from the current
+directory holds `{"account": "work", "jira": {"project": "AV"}, "confluence":
+{"space": "ENG"}}` (all optional, no secrets). When it sets a project or
+space, **don't ask the user for it**: run the command without `-p`/`--space`.
+The CLI prints `atl: using project AV from <path>` on stderr, goes through the
+same routing checks, and refuses on an unknown or ambiguous key or an `account`
+mismatch. `atl config show` prints the defaults and their file;
+`atl init --project AV --space ENG` writes it.
 
 `accounts add` and `accounts sync` index each account's project and space keys.
 The CLI refuses, rather than guesses, when:
@@ -45,6 +61,14 @@ results, say which account they came from.
 
 `atl accounts which <KEY ...>` shows where keys route without calling the API.
 Add `--space` for space keys.
+
+## Setup and health
+
+```
+atl init       # once per machine, in the user's terminal: installs a version-independent `atl` shim
+               # (~/.local/bin/atl), warns if it isn't on PATH, offers to add an account
+atl doctor     # shim on PATH? which plugin version does it resolve to? do the accounts work?
+```
 
 ## Managing accounts
 
