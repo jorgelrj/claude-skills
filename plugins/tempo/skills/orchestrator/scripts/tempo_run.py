@@ -241,8 +241,8 @@ def with_env(cmd, env, dirs):
     if not pre and not path:
         return list(cmd)
     line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
-    if pre and line.startswith(pre):  # a line from `tempo_config.py cmd` already exports it
-        pre = ""
+    if pre and line.startswith(pre):  # a line from `tempo_config.py cmd` already exports it: the tool folders go after
+        return [pre + path + line[len(pre):]]  # it, so its own PATH entries never come before them
     return [pre + path + line]
 
 

@@ -217,6 +217,19 @@ class Env(BeforeRun):
         self.assertEqual(tempo_run.with_env(["flutter test"], {}, [Path("/w/.fvm/flutter_sdk/bin")]),
                          ['export PATH="/w/.fvm/flutter_sdk/bin:$PATH"; flutter test'])
 
+    @unittest.skipIf(shutil.which("bash") is None, "needs bash")
+    def test_tool_folders_come_before_a_path_entry_of_the_config_env(self):
+        # review of PR 160: a line from `cmd` already starts with the env; the tool folders went before it, so its own
+        # `export PATH="<config>:$PATH"` put the config's entries ahead of node_modules/.bin and the pinned SDK
+        env = {"PATH": "/cfg/bin:$PATH"}
+        pre = tempo_run.env_prefix(env)
+        tools = [Path("/w/node_modules/.bin"), Path("/w/.fvm/flutter_sdk/bin")]
+        for line in (pre + 'echo "$PATH"', 'echo "$PATH"'):
+            out = tempo_run.with_env([line], env, tools)
+            self.assertEqual(out[0].count(pre), 1, out)
+            got = subprocess.run(["bash", "-c", out[0]], capture_output=True, text=True).stdout.strip().split(":")
+            self.assertEqual(got[:3], ["/w/node_modules/.bin", "/w/.fvm/flutter_sdk/bin", "/cfg/bin"], (line, out))
+
     def test_tool_folders_are_the_tree_s_own(self):
         main, wt = self.repo()
         pkg = wt / "server" / "src"

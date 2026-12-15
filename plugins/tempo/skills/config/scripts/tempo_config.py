@@ -985,12 +985,22 @@ SETUP_NAMES = {".fvm", ".env", ".env.local", ".env.development", ".env.developme
                "GoogleService-Info.plist"}
 
 
-# Git-ignored dependency folders an install makes: name -> (a manifest beside it, the install that makes it, an example).
-DEP_DIRS = {
-    "node_modules": (("package.json",), r"\b(npm|pnpm|yarn|bun)\b", "pnpm install"),
-    "Pods": (("Podfile",), r"\bpod\s+install\b", "pod install"),
-    ".venv": (("pyproject.toml", "requirements.txt"), r"\b(uv\s+sync|pip3?\s+install|poetry\s+install|venv)\b", "uv sync"),
+# Git-ignored dependency folders an install makes: name -> the manifests one sits beside.
+DEP_DIRS = {"node_modules": ("package.json",), "Pods": ("Podfile",), ".venv": ("pyproject.toml", "requirements.txt")}
+# The install each lockfile asks for, first match wins; the nearest folder holding one (up to the repo root) decides.
+LOCK_INSTALLS = {
+    "node_modules": (("pnpm-lock.yaml", "pnpm install --frozen-lockfile"), ("package-lock.json", "npm ci"),
+                     ("npm-shrinkwrap.json", "npm ci"), ("yarn.lock", "yarn install --frozen-lockfile"),
+                     ("bun.lock", "bun install"), ("bun.lockb", "bun install")),
+    "Pods": (("Podfile", "pod install"),),
+    ".venv": (("uv.lock", "uv sync"), ("poetry.lock", "poetry install"), ("pyproject.toml", "uv sync"),
+              ("requirements.txt", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")),
 }
+NODE_TOOLS = {"npm", "pnpm", "yarn", "bun"}
+NODE_INSTALL = {"install", "i", "ci"}
+NODE_OPT_VALUE = {"--dir", "-C", "--prefix", "--cwd", "--filter", "-F", "--workspace"}
+VENV_INSTALL = re.compile(r"\b(uv\s+(sync|venv|pip\s+install)|pip3?\s+install|-m\s+(pip\s+install|venv|virtualenv)"
+                          r"|poetry\s+install|virtualenv)\b")
 ELSEWHERE = re.compile(r"(^|[\s;&(])(cd|pushd)\s|\s(--prefix|--dir|-C|--cwd|--project-directory)[\s=]")
 
 
@@ -1009,11 +1019,66 @@ def js_workspaces(repo):
         return []
 
 
+def node_installs(line):
+    """Whether a shell line runs a JS package install: npm/pnpm/yarn/bun whose subcommand (after its options) is
+    install, i or ci, or a bare `yarn`. `pnpm exec ...`, `npm run build` and `yarn test` are not installs."""
+    for seg in re.split(r"&&|\|\||[;|&()]", line):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            words = seg.split()
+        while words and (re.match(r"^\w+=", words[0]) or words[0] in ("corepack", "env", "sudo")):
+            words = words[1:]  # `CI=1 pnpm install`, `corepack pnpm install`: the tool is the command word
+        if not words or words[0] not in NODE_TOOLS:
+            continue
+        rest, verb = iter(words[1:]), None
+        for x in rest:
+            if x in NODE_OPT_VALUE:
+                next(rest, None)
+            elif not x.startswith("-"):
+                verb = x
+                break
+        if verb in NODE_INSTALL or (words[0] == "yarn" and verb is None):
+            return True
+    return False
+
+
+def dep_installs(name, line):
+    """Whether a worktree.setup line installs a dependency folder named `name`."""
+    if name == "node_modules":
+        return node_installs(line)
+    if name == "Pods":
+        return re.search(r"\bpod\s+install\b", line) is not None
+    return VENV_INSTALL.search(line) is not None
+
+
+def install_hint(repo, rel):
+    """The install line for the dependency folder `rel`, from the nearest lockfile or manifest beside it (up to the
+    repo root), as `cd <parent> && <install>` for a subfolder; None when nothing says which manager it uses."""
+    name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
+    here = Path(parent) if parent else Path()
+    cmd = None
+    for d in [here, *here.parents]:
+        cmd = next((c for f, c in LOCK_INSTALLS[name] if Path(repo, d, f).is_file()), None)
+        if cmd:
+            break
+        if name != "node_modules":  # a venv or a Pods folder belongs to the manifest beside it only
+            break
+    if not cmd and name == "node_modules":  # no lockfile: package.json may still name its manager
+        try:
+            pm = str(json.loads(Path(repo, here, "package.json").read_text(encoding="utf-8")).get("packageManager") or "")
+        except (OSError, ValueError, AttributeError):
+            pm = ""
+        tool = pm.split("@")[0]
+        cmd = f"{tool} install" if tool in NODE_TOOLS else None
+    return (f"cd {parent} && {cmd}" if parent else cmd) if cmd else None
+
+
 def setup_installs(repo, cfg, rel):
     """Whether a worktree.setup line installs the dependency folder `rel`: an install line that names its parent folder,
     or, for the top folder and the members of the root JS workspace, an install line that runs at the worktree root."""
     name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
-    lines = [x for x in ((cfg.get("worktree") or {}).get("setup") or []) if re.search(DEP_DIRS[name][1], x)]
+    lines = [x for x in ((cfg.get("worktree") or {}).get("setup") or []) if dep_installs(name, x)]
     if parent and any(re.search(r"(^|[\s/'\"=])" + re.escape(parent) + r"(/|$|[\s'\";&)])", x) for x in lines):
         return True
     at_root = any(not ELSEWHERE.search(x) for x in lines)
@@ -1042,18 +1107,20 @@ def worktree_gaps(repo, cfg):
         if parts[0] == ".tempo" or any(rel == c or rel.startswith(c + "/") for c in covered):
             continue
         if parts[-1] in DEP_DIRS and not any(x in DEP_DIRS for x in parts[:-1]):
-            if any(Path(repo, *parts[:-1], m).is_file() for m in DEP_DIRS[parts[-1]][0]) and not setup_installs(repo, cfg, rel):
+            if parts[-1] == "Pods" and parts[-2:-1] in (["ios"], ["macos"]) and Path(repo, *parts[:-2], "pubspec.yaml").is_file():
+                continue  # a Flutter app's Pods: Flutter runs pod install when it builds for iOS or macOS
+            if any(Path(repo, *parts[:-1], m).is_file() for m in DEP_DIRS[parts[-1]]) and not setup_installs(repo, cfg, rel):
                 deps.append(rel)
             continue
         if parts[-1] in SETUP_NAMES and "node_modules" not in parts:
             gaps.append(rel)
     def install(rel):
-        parent, example = rel.rpartition("/")[0], DEP_DIRS[rel.split("/")[-1]][2]
-        return f"cd {parent} && {example}" if parent else example
+        hint = install_hint(repo, rel)
+        return f"(`{hint}`)" if hint else "(no lockfile beside it says which package manager it uses)"
     return ([f"{g} is git-ignored, so a new worktree will not have it; add it to worktree.link (or worktree.copy)"
              for g in sorted(gaps)] +
             [f"{d} is a git-ignored dependency folder and no worktree.setup line installs it, so a new worktree will not "
-             f"have it; add a worktree.setup line that installs it (`{install(d)}`), or add it to worktree.link"
+             f"have it; add a worktree.setup line that installs it {install(d)}, or add it to worktree.link"
              for d in sorted(deps)])
 
 

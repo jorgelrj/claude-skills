@@ -104,6 +104,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -262,9 +263,9 @@ def start_sync_missing(d, st, target, mode):
         return None
     if not out.startswith("SYNC: DUE"):
         return None
-    title = st["title"].replace('"', '\\"')
+    q = shlex.quote  # a title can hold $, ` or quotes: the command is pasted into a shell as it is
     return (f"tempo_state: the ticket sync `start` has not run for {st['task']} ({out.strip()}). Run "
-            f"`<cfg> sync start --repo {root.as_posix()} --text \"{title}\" --task {d.as_posix()}` "
+            f"`<cfg> sync start --repo {q(root.as_posix())} --text {q(st['title'])} --task {q(d.as_posix())}` "
             f"(orchestrator 1.9.1), then move to {target} again")
 
 

@@ -52,3 +52,20 @@ class RefusedWriteTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunInTest(unittest.TestCase):
+    def test_every_agent_that_runs_code_passes_in(self):
+        """Review of PR 160: the reviewer ran `<run>` with no `--in` rule; the reproducer's rule had a backtick typo."""
+        runners = []
+        for p in sorted(AGENTS.glob("*.md")):
+            text = p.read_text(encoding="utf-8")
+            if "<run>" not in text:
+                continue
+            runners.append(p.stem)
+            rules = [l for l in text.splitlines() if l.startswith("- Pass `--in <") and "on every `<run>` call" in l]
+            self.assertEqual(len(rules), 1, f"{p.name}: one --in rule")
+            self.assertRegex(rules[0], r"^- Pass `--in <[^`<>]+>` on every", p.name)
+            for part in ("your Bash folder can reset to the main checkout", "AT: <the tree it ran in>", "`WRONG TREE` (exit 2)"):
+                self.assertIn(part, rules[0], p.name)
+        self.assertTrue({"builder", "integrator", "qa", "reproducer", "reviewer"} <= set(runners), runners)

@@ -31,9 +31,10 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         poll, and at MERGED or CLOSED) it also reads the PR's reviews
                                         (`gh api .../pulls/N/reviews`), inline review comments (`.../pulls/N/comments`)
                                         and PR comments (`.../issues/N/comments`). New means after the cutoff: the
-                                        later of the head commit's committer date and the time in --ack FILE (what
-                                        TEMPO already read, written by `ack`). A changes request submitted before the
-                                        cutoff that still stands is not new: TIMEOUT green then ends
+                                        time in --ack FILE (what TEMPO already read and handled, written by `ack`);
+                                        no FILE yet, everything counts. A new commit never moves it: a comment that
+                                        came during a CI round is new until acked. A changes request submitted before
+                                        the cutoff (so acked) that still stands is not new: TIMEOUT green then ends
                                         `; changes still requested by <login> (before <time>)`. TEMPO's own comments do
                                         not count: a body holding `<!-- qa-evidence ` (the QA comment, 3.12.2) or
                                         `<!-- agent-reply -->` (every other comment TEMPO posts), or a one-line slash
@@ -172,7 +173,6 @@ def waiting(checks):
 
 
 OURS = ("<!-- qa-evidence ", "<!-- agent-reply -->")  # the QA comment (tempo_evidence.py) and every other TEMPO comment
-HEAD_DATES = {}
 
 
 def ours(body):
@@ -210,14 +210,11 @@ def read_ack(path):
         return ""
 
 
-def cutoff(cwd, head, ack=None):
-    """New means after this: the later of the head commit's committer date (a rebase or a fix commit moves it) and
-    the time TEMPO last recorded with `ack`."""
-    oid = head.get("headRefOid") or ""
-    if oid not in HEAD_DATES:
-        data = json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/commits/{oid}") or "{}") if oid else {}
-        HEAD_DATES[oid] = utc(((data.get("commit") or {}).get("committer") or {}).get("date"))
-    return max(HEAD_DATES[oid], read_ack(ack))
+def cutoff(ack=None):
+    """New means after this: the time TEMPO last recorded with `ack`, and only that. A new commit (a fix, a rebase, a
+    fold) never moves it: a comment that came while TEMPO fixed a red check was never read, whatever the head's date.
+    No ack yet: every review and comment counts."""
+    return read_ack(ack)
 
 
 def login(x):
@@ -228,9 +225,9 @@ def pr_feedback(cwd, pr, head, ack=None):
     """What the PR's reviewers said since the cutoff: {cutoff, changes, stale, items, until}.
 
     changes: who requests changes in a review submitted after the cutoff (their latest decisive review);
-    stale: who still requests changes from before it; items: review bodies, inline comments and PR comments
+    stale: who still requests changes in a review TEMPO acked (handled in a round or handed to Jorge); items: review bodies, inline comments and PR comments
     after it, TEMPO's own left out, oldest first."""
-    since = cutoff(cwd, head, ack)
+    since = cutoff(ack)
     reviews = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/reviews")
     inline = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/comments")
     comments = gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr}/comments")
@@ -258,7 +255,7 @@ def pr_feedback(cwd, pr, head, ack=None):
                           "where": c.get("html_url") or "", "body": c.get("body") or ""})
     items = sorted((i for i in items if i["when"] > since), key=lambda i: i["when"])
     until = max([i["when"] for i in items] + [utc(latest[u].get("submitted_at")) for u in changes] or [""])
-    return {"cutoff": since or "the first commit", "changes": changes, "stale": stale, "items": items, "until": until}
+    return {"cutoff": since or "the PR opened", "changes": changes, "stale": stale, "items": items, "until": until}
 
 
 def by_author(items):

@@ -6,6 +6,7 @@ Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -713,7 +714,7 @@ class TicketSync(Base):
             with self.subTest(args=args):
                 err = self.refused(*args)
                 self.assertIn("the ticket sync `start` has not run for POD-7", err)
-                self.assertIn(f"sync start --repo {self.repo.as_posix()} --text \"POD-7: Tidy up\" --task", err)
+                self.assertIn(f"sync start --repo {self.repo.as_posix()} --text 'POD-7: Tidy up' --task", err)
         st = self.json()
         self.assertEqual((st["stage"], st["log"]), ("TRIAGE", []))  # a refused log writes nothing
         self.assertEqual(self.sync("--check"), "SYNC: DUE (jira POD-7: start)\n")
@@ -725,6 +726,16 @@ class TicketSync(Base):
         self.assertIn("- Ticket sync: start at ", (self.d / "state.md").read_text())
         self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
         self.assertEqual(self.json()["stage"], "BUILD")
+
+    def test_the_refusal_command_quotes_a_title_for_the_shell(self):
+        # review of PR 160: only `"` was escaped, so a title with $(...) or a backtick ran in the pasted command
+        title = 'POD-7: fix "$(touch pwned)" `id` it\'s $HOME'
+        self.init(title=title)
+        err = self.refused("set", "--stage", "SLICES")
+        cmd = err.split("`<cfg> ", 1)[1].rsplit("` (orchestrator", 1)[0]
+        args = shlex.split(cmd)
+        self.assertEqual(args[args.index("--text") + 1], title)
+        self.assertEqual(args[args.index("--task") + 1], self.d.as_posix())
 
     def test_a_planned_task_syncs_before_build(self):
         self.init("--mode", "PLAN-ONLY")
