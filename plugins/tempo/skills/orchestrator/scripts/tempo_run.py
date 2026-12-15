@@ -40,7 +40,20 @@ named in the summary as LEFTOVERS. Build daemons that make the next build faster
 pattern, and an empty value keeps nothing. A long-lived process that should outlive the
 command (a dev server, an emulator for QA) is started with `tempo_procs.py start`.
 
-Usage: tempo_run.py [--task DIR] [--heavy] [--slots N] [--lock NAME] [--label L] [--log-dir DIR] [--tail N]
+Environment. With --task and a config that can be read, the command runs with the config's `env` exported first,
+the same prefix `tempo_config.py cmd` prints (a line that already starts with it gets it once), so a raw command
+finds the toolchain the config's commands find (fnm's pnpm, pub-cache's melos, rbenv's pod). worktree.before_run
+steps get `env` plus worktree.env, as setup lines do. Every run, with or without a config, then puts the tree's own
+tool folders first on PATH: each node_modules/.bin from the run folder up to the git top, and the Flutter SDK
+FVM pins (.fvm/flutter_sdk/bin: the nearest from the run folder up, else the shallowest under the top, two levels
+down). A folder that does not exist is left out.
+
+Tree. --in DIR runs the command in DIR instead of the current folder; agents pass their worktree, since an agent's
+Bash folder can reset to the main checkout between calls. TREE names the top of the tree the run used (AT:). With
+--task and no --in, a run in a main checkout that has worktrees of this task (named <task-id>-...) is refused:
+exit 2, WRONG TREE, nothing runs. `--in <main checkout>` runs there on purpose.
+
+Usage: tempo_run.py [--task DIR] [--in DIR] [--heavy] [--slots N] [--lock NAME] [--label L] [--log-dir DIR] [--tail N]
                     [--timeout SECONDS] [--max SECONDS] -- COMMAND [ARG ...]
        tempo_run.py [--task DIR] wait ID [--max SECONDS]
        tempo_run.py [--task DIR] stop ID
@@ -53,8 +66,8 @@ Usage: tempo_run.py [--task DIR] [--heavy] [--slots N] [--lock NAME] [--label L]
   several run as an argument list (on Windows through Git Bash too, so a .bat or .cmd program such as flutter starts). --max defaults to 110, inside the Bash tool's default 2-minute timeout; 0 blocks until the run ends.
 Prints:
   RUN: <label>  EXIT: <code>  TIME: <m:ss>  WAITED: <m:ss>  LOG: <path>
-  TREE: <sha> clean|dirty   the git HEAD of the run's folder when it started, and whether the tree had no change
-                            (untracked files count); TREE: none outside git
+  TREE: <sha> clean|dirty  AT: <top>   the git HEAD of the run's folder when it started, whether the tree had no
+                            change (untracked files count), and the top folder of that tree; TREE: none outside git
   WAITED FOR: <who held the slot>; <load 14.2 / 10 CPUs | memory 900 MB free, under 2048>[, started at the
                             <m:ss> cap]   after a wait of a second or more
   BEFORE RUN: exit <n>: <step>   a worktree.before_run step that failed; the command ran anyway. The steps run at
@@ -72,12 +85,13 @@ QA cites an integrator's run instead of running it again only when its TREE is c
 it passed and QA's tree is clean too.
 --timeout defaults to 3 hours, so a hung run always ends; agents leave it off.
 Exit: the command's exit code (128 + n when signal n ended it); 75 while it still runs; 124 when --timeout killed it;
-2 on a usage error.
+2 on a usage error, a missing --in folder or a WRONG TREE.
 """
 import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -168,25 +182,98 @@ def decide_heavy(cmd, flag, cfg):
     return flag
 
 
-def before_run(cmds, cwd):
-    """Runs worktree.before_run at the root of the linked worktree holding cwd; never in a main checkout or outside git.
-    Returns a BEFORE RUN line for each step that failed."""
-    if not cmds:
-        return []
+def git_dirs(cwd):
+    """(top folder, git dir, common git dir) of the git tree holding cwd, each None outside git. A linked worktree has
+    its own git dir; the main checkout's git dir is the common one."""
     def git(*a):
         r = subprocess.run(["git", "rev-parse", "--path-format=absolute", *a], cwd=cwd, capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=30)
         return r.stdout.strip() if r.returncode == 0 else None
     try:
-        top, gdir, common = git("--show-toplevel"), git("--git-dir"), git("--git-common-dir")
+        return git("--show-toplevel"), git("--git-dir"), git("--git-common-dir")
     except (OSError, subprocess.TimeoutExpired):
+        return None, None, None
+
+
+def env_prefix(env):
+    """The `export K="v" ...; ` prefix for an env map, as tempo_config.py's env_prefix writes it: double quotes, so a
+    ${VAR} in a value still expands in the shell. The two SHALL stay the same (test_run checks it)."""
+    if not env:
+        return ""
+    def dq(v):
+        return '"' + re.sub(r'(["\\`])', r"\\\1", str(v)) + '"'
+    return "export " + " ".join(f"{k}={dq(v)}" for k, v in env.items()) + "; "
+
+
+def bash_path(p):
+    """A folder as bash on this machine writes it in PATH: C:/x is /c/x under Git Bash, whose PATH splits on colons."""
+    s = Path(p).as_posix()
+    return re.sub(r"^([A-Za-z]):", lambda m: "/" + m.group(1).lower(), s) if tempo_os.WINDOWS else s
+
+
+FVM_BIN = Path(".fvm") / "flutter_sdk" / "bin"
+
+
+def tool_dirs(where, top):
+    """The tree's own tool folders, first on a run's PATH: each node_modules/.bin from `where` up to `top`, nearest
+    first, then the FVM-pinned Flutter SDK (nearest from `where` up, else the shallowest under `top`, two levels down).
+    Only folders that exist; outside git (`top` None) only `where` itself is looked at."""
+    where = Path(where).resolve()  # git names the top by its real path (/private/var on macOS, not /var)
+    root = Path(top).resolve() if top else where
+    chain = [where]
+    if root in where.parents:
+        chain += [d for d in where.parents if d == root or root in d.parents]
+    out = [d / "node_modules" / ".bin" for d in chain if (d / "node_modules" / ".bin").is_dir()]
+    fvm = next((d / FVM_BIN for d in chain if (d / FVM_BIN).is_dir()), None)
+    if fvm is None and top:  # outside git there is no tree to search
+        try:
+            fvm = next(iter(sorted(root.glob(f"*/{FVM_BIN.as_posix()}")) + sorted(root.glob(f"*/*/{FVM_BIN.as_posix()}"))), None)
+        except OSError:
+            fvm = None
+    return out + ([fvm] if fvm else [])
+
+
+def with_env(cmd, env, dirs):
+    """The run's command with the config's env exported first and the tree's tool folders put first on PATH. Nothing to
+    add: `cmd` as it is. Otherwise one bash line (an argument list is quoted into one), which tempo_os.command runs."""
+    pre = env_prefix(env)
+    path = f'export PATH="{":".join(bash_path(d) for d in dirs)}:$PATH"; ' if dirs else ""
+    if not pre and not path:
+        return list(cmd)
+    line = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    if pre and line.startswith(pre):  # a line from `tempo_config.py cmd` already exports it
+        pre = ""
+    return [pre + path + line]
+
+
+def wrong_tree(task, where):
+    """This task's worktrees when `where` is in a main checkout that has some (named <task-id>-...), else None: a run
+    there would test the main checkout's HEAD, not the task's."""
+    top, gdir, common = git_dirs(where)
+    if not top or gdir != common:
+        return None
+    try:
+        out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=where, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    tid = Path(task).resolve().name
+    mine = [x[9:] for x in out.splitlines() if x.startswith("worktree ") and Path(x[9:]).name.startswith(tid + "-")]
+    return mine or None
+
+
+def before_run(cmds, cwd, prefix=""):
+    """Runs worktree.before_run at the root of the linked worktree holding cwd; never in a main checkout or outside git.
+    Each step gets `prefix` (the env export). Returns a BEFORE RUN line for each step that failed."""
+    if not cmds:
         return []
+    top, gdir, common = git_dirs(cwd)
     if not top or gdir == common:  # the main checkout has one git dir; a linked worktree has its own
         return []
     bad = []
     for c in cmds:
         try:
-            code = subprocess.run(tempo_os.shell(c), cwd=top, capture_output=True, stdin=subprocess.DEVNULL,
+            code = subprocess.run(tempo_os.shell(prefix + c), cwd=top, capture_output=True, stdin=subprocess.DEVNULL,
                                   timeout=60).returncode
         except (OSError, subprocess.TimeoutExpired):
             code = "timeout"
@@ -211,7 +298,10 @@ def tree(cwd):
 
 
 def tree_line(opts):
-    return f"TREE: {opts['head']} {'clean' if opts.get('clean') else 'dirty'}" if opts.get("head") else "TREE: none"
+    if not opts.get("head"):
+        return "TREE: none"
+    at = f"  AT: {Path(opts['top']).as_posix()}" if opts.get("top") else ""
+    return f"TREE: {opts['head']} {'clean' if opts.get('clean') else 'dirty'}{at}"
 
 
 def killed_line(sig):
@@ -627,6 +717,7 @@ def main(argv=None):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--heavy", action="store_true", help="take a machine-wide slot first")
     p.add_argument("--task", help="the task folder, .tempo/<task-id>")
+    p.add_argument("--in", dest="where", help="run the command in this folder (default: the current one)")
     p.add_argument("--slots", type=int, help="heavy slots (default: env TEMPO_HEAVY_SLOTS, limits.heavy_slots, CPUs / 4)")
     p.add_argument("--lock", help="hold this machine-wide lock for the whole run (runs that share one install folder)")
     p.add_argument("--label", help="a few words naming the run (default: the command)")
@@ -640,16 +731,26 @@ def main(argv=None):
     if not cmd:
         p.print_usage(sys.stderr); return 2
     task = task or a.task
-    heavy, steps, limits = a.heavy, [], {}
+    where = os.path.abspath(a.where or os.getcwd())
+    if not os.path.isdir(where):
+        print(f"tempo_run: --in {a.where}: no such folder", file=sys.stderr); return 2
+    if task and not a.where and (mine := wrong_tree(task, where)):
+        print(f"WRONG TREE: {Path(git_dirs(where)[0]).as_posix()} is the main checkout, and this task has worktrees "
+              f"({', '.join(mine)}). A run here tests the checkout's HEAD, not the task's; nothing ran. Add "
+              f"--in <the worktree> (--in <the main checkout> to run here on purpose).")
+        return 2
+    heavy, steps, limits, env, wt_env = a.heavy, [], {}, {}, {}
     if task:
         try:
             cfg = json.loads(tempo_procs.cfg(Path(task).resolve().parent.parent, "resolve", "--format", "json"))
             heavy = decide_heavy(cmd, a.heavy, cfg["config"])
             steps = (cfg["config"].get("worktree") or {}).get("before_run") or []
             limits = cfg["config"].get("limits") or {}
+            env = cfg["config"].get("env") or {}
+            wt_env = {**env, **((cfg["config"].get("worktree") or {}).get("env") or {})}
         except Exception as e:  # no config, or tempo_config.py cannot run here: the caller's flag decides, as before
             why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines() or [type(e).__name__]
-            print(f"CONFIG: not resolved, so worktree.before_run and limits are skipped: {why[-1][:200]}")
+            print(f"CONFIG: not resolved, so env, worktree.before_run and limits are skipped: {why[-1][:200]}")
     a.slots = a.slots or default_slots(limits)
     # a hung run ends on its own; the default clears a whole suite or package folder several times over under load
     a.timeout = a.timeout or DEFAULT_TIMEOUT
@@ -659,12 +760,14 @@ def main(argv=None):
     log_dir.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-")[:40] or "run"
     log = log_dir.resolve() / f"{time.strftime('%H%M%S')}-{slug}.log"
-    before = before_run(steps, os.getcwd())  # first, so TREE sees the tree the command runs on
-    head, tidy = tree(os.getcwd())
+    before = before_run(steps, where, env_prefix(wt_env))  # first, so TREE sees the tree the command runs on
+    head, tidy = tree(where)
+    top = git_dirs(where)[0] if head else None
     lock = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.lock).strip("-.") if a.lock else None
     opts = {"label": label, "log": log.as_posix(), "heavy": heavy, "lock": lock, "slots": a.slots, "tail": a.tail,
-            "timeout": a.timeout, "room": room_settings(limits), "cmd": cmd, "cwd": os.getcwd(), "started": time.time(),
-            "task": os.path.abspath(task) if task else None, "head": head, "clean": tidy, "before": before}
+            "timeout": a.timeout, "room": room_settings(limits), "cmd": with_env(cmd, env, tool_dirs(where, top)),
+            "cwd": where, "started": time.time(), "task": os.path.abspath(task) if task else None, "head": head,
+            "clean": tidy, "top": top, "before": before}
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")
     owner = tempo_procs.find_owner()
     if task:

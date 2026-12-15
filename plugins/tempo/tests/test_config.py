@@ -681,6 +681,36 @@ class Config(unittest.TestCase):
         self.write(OLD + QA.replace("kind: service", "kind: database"))
         self.assertIn("'database' is not one of", self.cfg("check", code=1))
 
+    def test_check_flags_a_dependency_folder_no_setup_line_installs(self):
+        """#157: image-resizer/node_modules was in the main checkout, git-ignored, and missing in every worktree."""
+        (self.repo / ".gitignore").write_text(".fvm\nnode_modules\nPods\n")
+        for pkg in ("image-resizer", "server", "packages/ui", "ios"):
+            (self.repo / pkg).mkdir(parents=True, exist_ok=True)
+            (self.repo / pkg / ("Podfile" if pkg == "ios" else "package.json")).write_text("{}")
+            (self.repo / pkg / ("Pods" if pkg == "ios" else "node_modules") / "x").mkdir(parents=True)
+        (self.repo / "docs" / "node_modules" / "x").mkdir(parents=True)  # no package.json beside it: not a dependency folder
+        (self.repo / "package.json").write_text('{"workspaces": ["packages/*"]}')
+        (self.repo / "node_modules" / "x").mkdir(parents=True)
+
+        def deps(setup, link="[app/.fvm]"):
+            lines = "".join(f"\n    - {x}" for x in setup) or " []"
+            self.write(OLD.replace("link: [app/.fvm]", f"link: {link}\n  setup:{lines}"))
+            return [l.split()[1] for l in self.cfg("check").splitlines() if "dependency folder" in l]
+
+        self.assertEqual(deps([]), ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules",
+                                    "server/node_modules"])
+        line = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: image-resizer")][0]
+        self.assertIn("add a worktree.setup line that installs it (`cd image-resizer && pnpm install`), or add it to "
+                      "worktree.link", line)
+        # an install in server covers server only: the root and the workspace members need a root install
+        self.assertEqual(deps(["cd server && pnpm install --frozen-lockfile"]),
+                         ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules"])
+        # a root install covers the root and its workspace members; a link or a named folder covers the rest
+        self.assertEqual(deps(["pnpm install", "cd server && pnpm install", "cd ios && pod install"]),
+                         ["image-resizer/node_modules"])
+        self.assertEqual(deps(["pnpm install", "pnpm --dir server install", "cd ios && pod install"],
+                              link="[app/.fvm, image-resizer/node_modules]"), [])
+
     def test_check_flags_a_link_ignored_only_as_a_folder(self):
         self.write(OLD.replace("link: [app/.fvm]", "link: [app/.fvm, node_modules/]"))
         (self.repo / "node_modules").mkdir()  # the real folder in the checkout matches `node_modules/`; the link would not
