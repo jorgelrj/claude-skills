@@ -8,6 +8,9 @@ Rendered by tempo_state.py from state.json. Do not edit.
 - Base branch: {{branch}} at {{commit hash}}
 - Task branch: {{branch name from config}}
 - Parent: {{workspace task folder, or NIL}}
+- Pull request: {{main PR link; only once opened}}
+- Pull request (also): {{link | repo | base | state [| depends on <links>]; one line per further PR}}
+- Follow-up F-{{n}} [{{OPEN | DONE | DROPPED}}] after {{PR links}} merge: {{what waits on the merge}}
 
 ## 2 Stage
 - Current: {{TRIAGE | EXPLORE | INVESTIGATE | REPRODUCE | ROOT-CAUSE | SPEC | HANDOFF | PLAN | PLANNED | BUILD | INTEGRATE | REVIEW | QA | SHIP | CI-WAIT | REPOS | JOINT-QA | DONE}}

@@ -30,8 +30,19 @@ def out(name, code=0):
     p = d / name
     sys.stdout.write(p.read_text() if p.exists() else "")
     sys.exit(code)
-if a[:2] == ["pr", "view"]: out("pr.json")
-if a[:2] == ["pr", "checks"]: out("checks.json", int((d / "checks.exit").read_text()) if (d / "checks.exit").exists() else 0)
+def per_pr(name):  # pr-<n>.json, checks-<n>.json answer for PR n when they exist (several PRs), else the plain file
+    ext = name.split(".")[0] + "-" + a[2] + "." + name.split(".")[1]
+    return ext if (d / ext).exists() else name
+if a[:2] == ["pr", "view"]: out(per_pr("pr.json"))
+if a[:2] == ["pr", "checks"]:
+    x = per_pr("checks.exit") if (d / per_pr("checks.exit")).exists() else None
+    out(per_pr("checks.json"), int((d / x).read_text()) if x else 0)
+if a[:1] == ["api"] and "/commits/" in a[1] and a[1].endswith(("/check-runs", "/status")):
+    base = a[1].split("/commits/")[1].split("/")[0]
+    f = "base-" + base + ("-runs.json" if a[1].endswith("/check-runs") else "-status.json")
+    if (d / "base.err").exists():
+        sys.stderr.write((d / "base.err").read_text()); sys.exit(1)
+    out(f)
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
@@ -101,7 +112,7 @@ class Verdict(unittest.TestCase):
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
-class Stub(unittest.TestCase):
+class StubBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-ci-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -120,6 +131,8 @@ class Stub(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
+
+class Stub(StubBase):
     def test_watch_waits_on_green_and_stops_on_merge_or_red(self):
         self.put("checks.json", [{"name": "ci-gate", "bucket": "pass", "state": "SUCCESS"}])
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.3"),
@@ -418,6 +431,104 @@ class Stub(unittest.TestCase):
         self.put("checks.json", [{"name": "ai-review", "bucket": "fail", "state": "FAILURE",
                                   "link": "https://g/o/r/actions/runs/43"}])
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
+
+
+@unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class Settle(StubBase):
+    """Issue 170: the end-of-run check over several PRs, each red check named new or pre-existing against its own base."""
+    def settle(self, *args, prs=(("7", "."),)):
+        a = []
+        for pr, repo in prs:
+            a += ["--pr", pr, "--repo", str(self.tmp / repo) if repo != "." else str(self.tmp)]
+        (self.tmp / "lib").mkdir(exist_ok=True)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "settle", *a, *map(str, args)],
+                           capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def two_prs(self):
+        main = {**PR, "url": "https://github.com/o/app/pull/7", "baseRefName": "develop"}
+        lib = {**PR, "url": "https://github.com/o/lib/pull/3", "baseRefName": "main"}
+        self.put("pr-7.json", main); self.put("pr-3.json", lib)
+        self.put("checks-7.json", [{"name": "ci-gate", "bucket": "pass"}])
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "fail"},
+                                   {"name": "build", "bucket": "pass"}, {"name": "slow", "bucket": "pending"}])
+        self.put("checks-3.exit", "8")
+
+    def test_it_waits_while_any_pr_has_a_check_pending(self):
+        self.two_prs()
+        out = self.settle("--poll", "0.1", "--max", "0.3", prs=(("7", "."), ("3", "lib")))
+        self.assertIn("PR 3 https://github.com/o/lib/pull/3: OPEN  base main  green 1  pending 1  red 2", out)
+        self.assertEqual(out.splitlines()[-1], "TIMEOUT: pending 3: slow")  # the pending check of the second PR holds the report back
+        self.assertIn("PR 7 https://github.com/o/app/pull/7: OPEN  base develop  green 1  pending 0  red 0", out)
+
+    def test_each_red_check_is_new_or_pre_existing_against_its_own_base(self):
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "fail"}, {"name": "build", "bucket": "pass"}])
+        self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "completed", "conclusion": "failure"}, {"name": "test", "status": "completed", "conclusion": "success"}]})
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("7", "."), ("3", "lib")))
+        self.assertIn("RED 3 lint: PRE-EXISTING (fails on main)", out)
+        self.assertIn("RED 3 test: NEW (passes on main)", out)
+        self.assertEqual(out.splitlines()[-1], "SETTLED: 2 PRs, none pending; red: 1 new, 1 pre-existing, 0 unknown")
+
+    def test_a_status_context_and_an_unreadable_base(self):
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "ai-review", "bucket": "fail"}]); self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": []})
+        self.put("base-main-status.json", {"statuses": [{"context": "ai-review", "state": "failure"}]})
+        self.assertIn("RED 3 ai-review: PRE-EXISTING (fails on main)", self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),)))
+        self.put("base.err", "HTTP 404")
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
+        self.assertIn("RED 3 ai-review: UNKNOWN (could not read main:", out)
+        self.assertTrue(out.splitlines()[-1].endswith("0 new, 0 pre-existing, 1 unknown"))
+
+    def test_a_base_check_still_running_or_missing_is_unknown_not_new(self):
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "fail"}, {"name": "unit", "bucket": "fail"}])
+        self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "in_progress", "conclusion": None},
+                                                         {"name": "test", "status": "completed", "conclusion": None}]})
+        self.put("base-main-status.json", {"statuses": []})
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
+        self.assertIn("RED 3 lint: UNKNOWN (still running on main)", out)
+        self.assertIn("RED 3 test: UNKNOWN (still running on main)", out)
+        self.assertIn("RED 3 unit: UNKNOWN (main has no check named unit, so it cannot be compared)", out)
+        self.assertTrue(out.splitlines()[-1].endswith("0 new, 0 pre-existing, 3 unknown"))
+
+    def test_a_pr_with_no_checks_is_waited_on_for_the_grace_period_only(self):
+        self.two_prs()
+        self.put("checks-3.json", [])
+        out = self.settle("--poll", "0.1", "--max", "5", "--grace", "0.5", prs=(("3", "lib"),))
+        self.assertIn("red 0  none configured", out)
+        self.assertEqual(out.splitlines()[-1], "SETTLED: 1 PRs, none pending; red: 0 new, 0 pre-existing, 0 unknown")
+        out = self.settle("--poll", "0.1", "--max", "0.3", "--grace", "60", prs=(("3", "lib"),))  # inside the grace the wait goes on
+        self.assertEqual(out.splitlines()[-1], "TIMEOUT: pending 3: (no checks reported yet)")
+
+    def test_the_base_is_looked_up_in_the_prs_own_repository(self):
+        # issue 170 review: a dependency PR with no checkout was compared against the folder gh ran in
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}]); self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]})
+        self.settle("--poll", "0.1", "--max", "5", prs=(("3", "."),))  # the folder is the main repo's
+        calls = (self.tmp / "calls.txt").read_text()
+        self.assertIn("api repos/o/lib/commits/main/check-runs", calls)
+        self.assertNotIn("{owner}", calls)
+
+    def test_a_merged_pr_with_no_checks_says_merged_not_none_configured(self):
+        self.two_prs()
+        self.put("pr-3.json", {**PR, "url": "https://github.com/o/lib/pull/3", "state": "MERGED", "baseRefName": "main"})
+        self.put("checks-3.json", [])
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
+        self.assertIn("MERGED  base main  green 0  pending 0  red 0  merged", out)
+        self.assertNotIn("none configured", out)
+
+    def test_a_merged_pr_is_not_waited_on(self):
+        self.two_prs()
+        self.put("pr-3.json", {**PR, "url": "https://github.com/o/lib/pull/3", "state": "MERGED", "baseRefName": "main"})
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("7", "."), ("3", "lib")))
+        self.assertTrue(out.splitlines()[-1].startswith("SETTLED: 2 PRs, none pending"), out)  # PR 3 still lists a pending check: it merged
+        self.assertIn("PR 3 https://github.com/o/lib/pull/3: MERGED", out)
 
 
 if __name__ == "__main__":

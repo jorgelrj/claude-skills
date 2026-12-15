@@ -490,7 +490,10 @@ class OldState(Base):
         self.d.mkdir(parents=True)
         (self.d / "state.json").write_text(json.dumps(OLD_STATE, indent=2, ensure_ascii=False) + "\n")
         self.assertIn("# Task State: NOV-592", self.state("show"))
-        self.assertEqual(json.loads(self.state("show", "--json")), OLD_STATE)
+        shown = json.loads(self.state("show", "--json"))  # read as a one-entry list of PRs (#170): the old keys are all there, unchanged
+        self.assertEqual({k: v for k, v in shown.items() if k not in ("prs", "followups")}, OLD_STATE)
+        self.assertEqual([(e["url"], e["number"], e["base"]) for e in shown["prs"]], [(OLD_STATE["pr"], 342, "develop")])
+        self.assertEqual(shown["followups"], [])
         self.state("set", "--status", "RUNNING", "--stage", "REVIEW", "--next", "Fix round", "--lane", "L",
                    "--title", "T", "--task-branch", "feature/NOV-592", "--base-commit", "abc", "--review-limit", "3",
                    "--review-extensions", "1", "--autopilot", "on", "--mode", "FULL")
@@ -511,7 +514,7 @@ class OldState(Base):
         self.state("tracker")
         self.state("set", "--pr", "https://example.test/pull/343", "--stage", "DONE")
         st = self.json()
-        self.assertEqual(set(st), set(OLD_STATE))  # the schema is the one 0.21.0 wrote
+        self.assertEqual(set(st) - {"prs", "followups"}, set(OLD_STATE))  # the schema is the one 0.21.0 wrote, plus the PR list (#170)
         self.assertEqual(set(st["counters"]), set(OLD_STATE["counters"]))
         self.assertEqual((st["status"], st["next"], st["agents"], st["counters"]["review"], st["counters"]["qa"]),
                          ("DONE", None, {}, 4, 1))
@@ -766,6 +769,116 @@ class TicketSync(Base):
         self.state("set", "--stage", "DONE")
         self.state("set", "--status", "RUNNING", "--stage", "BUILD")  # 3.10.7 reopens: a start sync would move the ticket back
         self.assertNotIn("synced", self.json())
+
+
+class SeveralPrs(Base):
+    """Issue 170: a task holds several PRs, in several repos, and the follow-ups that wait on one merging."""
+    MAIN = "https://github.com/o/app/pull/7"
+    LIB = "https://github.com/o/lib/pull/3"
+
+    def test_set_pr_keeps_working_and_lists_the_main_pr(self):
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        s = self.json()
+        self.assertEqual(s["pr"], self.MAIN)
+        self.assertEqual([(e["url"], e["repo"], e["number"], e["base"], e["state"]) for e in s["prs"]],
+                         [(self.MAIN, "o/app", 7, "main", "OPEN")])
+        self.assertIn(f"Pull request: {self.MAIN}", (self.d / "state.md").read_text())
+        self.state("set", "--pr", self.MAIN)  # again: no second entry
+        self.assertEqual(len(self.json()["prs"]), 1)
+        new = "https://github.com/o/app/pull/9"  # a renamed branch: the new PR replaces the main one
+        self.state("set", "--pr", new)
+        self.assertEqual([e["url"] for e in self.json()["prs"]], [new])
+
+    def test_a_second_pr_in_another_repo_with_its_own_base_and_a_followup(self):
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        self.state("pr", "add", self.LIB, "--base", "release", "--checkout", "/work/lib")
+        self.state("pr", "add", "https://github.com/o/app/pull/8", "--depends-on", self.LIB)
+        out = self.state("followup", "add", "--text", "move the lib pin to the merged commit", "--after", self.LIB)
+        self.assertIn("F-1  STATUS: OPEN after " + self.LIB + " merges", out)
+        s = self.json()
+        self.assertEqual(s["pr"], self.MAIN)  # the single field every older consumer reads
+        lib = s["prs"][1]
+        self.assertEqual((lib["repo"], lib["number"], lib["base"], lib["checkout"], lib["key"]), ("o/lib", 3, "release", "/work/lib", "o-lib-3"))
+        self.assertEqual(s["prs"][2]["depends_on"], [self.LIB])
+        md = (self.d / "state.md").read_text()
+        self.assertIn(f"Pull request (also): {self.LIB} | repo o/lib | base release | OPEN", md)
+        self.assertIn(f"Follow-up F-1 [OPEN] after {self.LIB} merges: move the lib pin", md)
+        listed = self.state("pr", "list")
+        self.assertIn(f"PR: {self.LIB}  MAIN: no  REPO: o/lib  NUMBER: 3  BASE: release  CHECKOUT: /work/lib  KEY: o-lib-3  STATE: OPEN", listed)
+        self.state("pr", "add", "https://github.com/o/app/pull/10", "--depends-on", "https://github.com/o/none/pull/1", code=1)
+
+    def test_the_main_pr_is_flagged_so_the_order_of_set_and_add_never_matters(self):
+        # issue 170 review: `pr add` on an empty list, then `set --pr`, renamed the extra PR into the main one
+        self.init()
+        self.state("pr", "add", self.LIB, "--base", "release")
+        self.state("set", "--pr", self.MAIN)
+        s = self.json()
+        self.assertEqual(s["pr"], self.MAIN)
+        self.assertEqual(sorted((e["url"], e["main"]) for e in s["prs"]), sorted([(self.MAIN, True), (self.LIB, False)]))
+        self.assertEqual([e["base"] for e in s["prs"] if e["url"] == self.LIB], ["release"])
+        self.assertIn(f"Pull request: {self.MAIN}", (self.d / "state.md").read_text())
+        self.assertIn(f"Pull request (also): {self.LIB}", (self.d / "state.md").read_text())
+        self.assertTrue(self.state("pr", "list").splitlines()[0].startswith(f"PR: {self.MAIN}  MAIN: yes"))
+        self.state("set", "--pr", "7")  # a bare number or #7 names the same main PR: no rename, no second entry
+        self.state("set", "--pr", "#7")
+        s = self.json()
+        self.assertEqual((s["pr"], len(s["prs"])), (self.MAIN, 2))
+        # the other order, and an extra that becomes the main one
+        self.state("set", "--pr", self.LIB)
+        s = self.json()
+        self.assertEqual((s["pr"], [e["url"] for e in s["prs"] if e["main"]]), (self.LIB, [self.LIB]))
+        self.assertEqual(len(s["prs"]), 2)
+
+    def test_a_pr_added_before_any_set_pr_still_counts_as_the_tasks_pr(self):
+        self.init()
+        self.state("pr", "add", self.LIB)
+        self.assertIn(f"Pull request: {self.LIB}", (self.d / "state.md").read_text())
+        self.assertNotIn("Pull request (also)", (self.d / "state.md").read_text())
+
+    def test_a_followup_is_ready_once_its_pr_merged_and_blocks_done_until_then(self):
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        self.state("pr", "add", self.LIB)
+        self.state("followup", "add", "--text", "move the pin", "--after", self.LIB)
+        self.assertNotIn("READY", self.state("followup", "list"))
+        self.assertEqual(self.state("followup", "list", "--ready").strip(), "")
+        self.state("pr", "merged", self.MAIN)  # the main PR merging does not free a follow-up that waits on the library's
+        self.assertNotIn("READY", self.state("followup", "list"))
+        r = subprocess.run(self.cmd("set", "--stage", "DONE"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("F-1", r.stderr)
+        self.assertEqual(self.json()["status"], "RUNNING")
+        out = self.state("pr", "merged", self.LIB)
+        self.assertIn("READY: F-1 after " + self.LIB + " merges: move the pin", out)
+        self.assertIn("READY", self.state("followup", "list", "--ready"))
+        self.state("followup", "done", "F-1")
+        self.state("set", "--stage", "DONE")
+        self.assertEqual(self.json()["status"], "DONE")
+
+    def test_done_with_a_followup_left_open_needs_leave_open_and_drop_needs_a_reason(self):
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        self.state("followup", "add", "--text", "bump the pin")
+        self.state("followup", "drop", "F-1", code=1)
+        self.state("set", "--status", "DONE", code=1)
+        self.state("set", "--stage", "DONE", "--leave-open")
+        self.assertEqual(self.json()["followups"][0]["status"], "OPEN")  # the task ended with it named
+        self.state("followup", "drop", "F-1", "--why", "Jorge moved the pin by hand")
+        self.assertIn("(dropped: Jorge moved the pin by hand)", (self.d / "state.md").read_text())
+
+    def test_a_state_from_before_several_prs_reads_as_a_one_entry_list(self):
+        self.d.mkdir(parents=True)
+        (self.d / "state.json").write_text(json.dumps(OLD_STATE))
+        out = self.state("pr", "list")
+        self.assertIn("PR: https://example.test/pull/342  MAIN: yes  REPO: NIL  NUMBER: 342  BASE: develop", out)
+        self.assertEqual(self.state("followup", "list").strip(), "FOLLOWUP: NIL")
+        self.state("pr", "add", "https://github.com/o/lib/pull/3")
+        s = self.json()
+        self.assertEqual(s["pr"], OLD_STATE["pr"])
+        self.assertEqual(len(s["prs"]), 2)
+        self.assertEqual(self.json()["stage"], "DONE")
 
 
 if __name__ == "__main__":

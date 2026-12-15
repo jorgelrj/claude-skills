@@ -49,6 +49,30 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
                                         foreground under the 110 s cap instead.
+  settle  --pr URL|N [--repo DIR] [--pr URL2|M [--repo DIR2]]... [--poll S] [--max S] [--grace S]
+                                        the end-of-run check for a task with one or several PRs (orchestrator 3.12.3):
+                                        poll every OPEN PR until none has a check pending (a PR merged or closed
+                                        is not waited on), then print per PR one line and per red check one line:
+                                          PR <n> <url>: OPEN|MERGED|CLOSED  base <branch>  green <g>  pending <p>  red <r>[  none configured]
+                                          RED <n> <check>: NEW (<why>)            passes on the PR's own base branch
+                                          RED <n> <check>: PRE-EXISTING (<why>)   fails on the PR's own base branch too
+                                          RED <n> <check>: UNKNOWN (<why>)        cannot be compared: the base's run is still
+                                                                                   going, the base has no check of that name
+                                                                                   (a workflow that runs only on pull requests:
+                                                                                   nothing shows the failure is new), or the
+                                                                                   lookup failed
+                                        and last one verdict line:
+                                          SETTLED: <k> PRs, none pending; red: <new> new, <pre> pre-existing, <unknown> unknown
+                                          TIMEOUT: pending <n>: <checks>; ...      --max (default 3600) ended first: run it again
+                                        A PR that reports no check at all is waited on for --grace seconds (default 120)
+                                        from the first poll, then listed with `none configured`: no checks is not a pending one.
+                                        Pass each PR's URL as --pr: gh then reads the right repository from anywhere, and the
+                                        base is looked up in the repository of the PR's own URL (`repos/<owner>/<name>/commits/
+                                        <base>`), never the folder's. --repo pairs with --pr in order (one --repo serves every
+                                        PR; none: this folder) and is only the folder gh runs in.
+                                        It reads checks only: `watch` reads reviews and comments.
+                                        Like `watch` it runs as a background Bash command (the spawn guard allows it by name, the
+                                        whole command only); --max 100 runs it in the foreground under the 110 s cap instead.
   collect --pr N --out FILE [--lines N] [--artifact NAME] [--ack FILE]
                                         write the evidence of the red checks to FILE: the last --lines lines
                                         (default 80) of `gh run view --log-failed` per failed job, and the
@@ -111,7 +135,7 @@ def gh(cwd, *args, ok=(0,)):
 
 
 def pr_view(cwd, pr):
-    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision"))
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision,baseRefName"))
 
 
 def pr_checks(cwd, pr):
@@ -347,6 +371,91 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
         time.sleep(poll)
 
 
+PR_SLUG = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/pull/\d+")
+
+
+def base_result(cwd, slug, base, check):
+    """How `check` ended on the head of the base branch of the repo `slug` (owner/name, from the PR's own URL, never from the
+    folder gh runs in): ('fail'|'pass', why), or ('unknown', why) when the answer is not final or cannot be read: the base's
+    run is still going, it has no check of that name (a workflow that runs only on pull requests, so nothing says the PR's
+    red check is not new), or the lookup failed."""
+    if not slug:
+        return "unknown", "the PR's repository is unknown"
+    try:
+        runs, out, dec, i = [], gh(cwd, "api", f"repos/{slug}/commits/{base}/check-runs", "--paginate").strip(), json.JSONDecoder(), 0
+        while i < len(out):
+            obj, i = dec.raw_decode(out, i)
+            runs += obj.get("check_runs", []) if isinstance(obj, dict) else []
+            while i < len(out) and out[i].isspace():
+                i += 1
+        hit = [r for r in runs if r.get("name") == check]
+        if hit:
+            if any(r.get("status") != "completed" or not r.get("conclusion") for r in hit):
+                return "unknown", f"still running on {base}"
+            if any(r.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required", "startup_failure") for r in hit):
+                return "fail", f"fails on {base}"
+            return "pass", f"passes on {base}"
+        st = json.loads(gh(cwd, "api", f"repos/{slug}/commits/{base}/status") or "{}")
+        hit = [s for s in st.get("statuses", []) if s.get("context") == check]
+        if hit:
+            state = hit[0].get("state")
+            if state in ("failure", "error"):
+                return "fail", f"fails on {base}"
+            return ("pass", f"passes on {base}") if state == "success" else ("unknown", f"still {state} on {base}")
+        return "unknown", f"{base} has no check named {check}, so it cannot be compared"
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        return "unknown", f"could not read {base}: {e}"
+
+
+def pr_label(pr):
+    m = re.search(r"(\d+)\s*$", str(pr))
+    return m.group(1) if m else str(pr)
+
+
+def settle(targets, poll, max_s, grace=120):
+    """Wait until no OPEN PR of targets [(cwd, pr)] has a check pending, then report each red check against its PR's own base.
+    A PR that reports no check at all is waited on for `grace` seconds from the first poll, then reported as having none."""
+    start = time.time()
+    end, rows = start + max_s, []
+    while True:
+        rows, pending, last = [], [], time.time() + poll > end
+        for cwd, pr in targets:
+            try:
+                head, checks = pr_view(cwd, pr), pr_checks(cwd, pr)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                rows.append((cwd, pr, None, [], f"gh did not answer: {e}")); pending.append(f"{pr_label(pr)}: (gh did not answer)")
+                continue
+            rows.append((cwd, pr, head, checks, None))
+            if head.get("state") == "OPEN":
+                wait = [c.get("name") or "?" for c in checks if c.get("bucket") == "pending"]
+                if wait or (not checks and time.time() - start < grace):
+                    pending.append(f"{pr_label(pr)}: {', '.join(wait) or '(no checks reported yet)'}")
+        if not pending or last:
+            break
+        time.sleep(poll)
+    counts = {"new": 0, "pre": 0, "unknown": 0}
+    for cwd, pr, head, checks, err in rows:
+        if head is None:
+            print(f"PR {pr_label(pr)}: UNKNOWN  ({err})"); continue
+        base, n_ = head.get("baseRefName") or "?", pr_label(pr)
+        n = lambda *b: sum(1 for c in checks if c.get("bucket") in b)
+        slug = (PR_SLUG.search(head.get("url") or "") or [None, None])[1]
+        print(f"PR {n_} {head.get('url') or ''}: {head.get('state')}  base {base}  green {n('pass', 'skipping')}  pending {n('pending')}  red {n('fail', 'cancel')}"
+              + (("  none configured" if head.get("state") == "OPEN" else f"  {head.get('state', '').lower()}") if not checks else ""))
+        for c in checks:
+            if c.get("bucket") not in ("fail", "cancel"):
+                continue
+            res, why = base_result(cwd, slug, base, c.get("name")) if base != "?" else ("unknown", "the PR's base branch is unknown")
+            kind = {"fail": "PRE-EXISTING", "pass": "NEW"}.get(res, "UNKNOWN")
+            counts[{"fail": "pre", "pass": "new"}.get(res, "unknown")] += 1
+            print(f"RED {n_} {c.get('name')}: {kind} ({why})")
+    if pending:
+        print(f"TIMEOUT: pending {'; '.join(pending)}")
+    else:
+        print(f"SETTLED: {len(rows)} PRs, none pending; red: {counts['new']} new, {counts['pre']} pre-existing, {counts['unknown']} unknown")
+    return 0
+
+
 def review_findings(data):
     """CRITICAL and HIGH findings from a review JSON: a list, or an object with a findings list."""
     items = data.get("findings", []) if isinstance(data, dict) else data
@@ -545,6 +654,12 @@ def main(argv=None):
     s = sp.add_parser("approvals")
     s.add_argument("--base", required=True)
     s.add_argument("--repo", default=".")
+    s = sp.add_parser("settle")
+    s.add_argument("--pr", action="append", required=True)
+    s.add_argument("--repo", action="append", default=[])
+    s.add_argument("--poll", type=float, default=60)
+    s.add_argument("--max", type=float, default=3600)
+    s.add_argument("--grace", type=float, default=120)
     s = sp.add_parser("ack")
     s.add_argument("--file", required=True)
     s.add_argument("--until", required=True)
@@ -566,6 +681,11 @@ def main(argv=None):
     try:
         if a.cmd == "approvals":
             return approvals(a.repo, a.base)
+        if a.cmd == "settle":
+            repos = a.repo or ["."]
+            if len(repos) not in (1, len(a.pr)):
+                raise ValueError("settle: give one --repo, or one per --pr")
+            return settle(list(zip(repos * len(a.pr) if len(repos) == 1 else repos, a.pr)), a.poll, a.max, a.grace)
         if a.cmd == "ack":
             return ack_until(a.file, a.until)
         if a.cmd == "watch":

@@ -276,6 +276,11 @@ function prLink(u) {
   const url = safeUrl(u), m = /\/pull\/(\d+)/.exec(u);
   return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${m ? 'PR #' + m[1] : 'PR'}</a>` : `<span class="dim">${esc(u)}</span>`;
 }
+function morePrs(s) {  // the task's other PRs (state.json prs, past the main one), and the follow-ups still open
+  const more = (s.prs || []).filter(e => e.url !== (s.pr || ((s.prs || [])[0] || {}).url)).map(e => prLink(e.url) + (e.state && e.state !== 'OPEN' ? `<span class="dim"> ${esc(e.state.toLowerCase())}</span>` : ''));
+  const open = (s.followups || []).filter(f => f.status === 'OPEN').length;
+  return more.join('') + (open ? chip('warn', open + ' follow-up' + (open > 1 ? 's' : '') + ' open') : '');
+}
 function tags(s) {
   return (s.flow ? chip('plain', s.flow) : '') + (s.lane ? chip('plain', 'lane ' + s.lane) : '') + (s.critical ? chip('warn', 'Critical') : '') +
     (s.autopilot ? chip('info', 'Autopilot') : '') + (s.mode === 'PLAN-ONLY' ? chip('plain', 'Plan-only') : '');
@@ -353,7 +358,7 @@ function renderCard(t, n, ctx) {
     `<div class="hd">${s.status === 'RUNNING' && t.alive !== false ? '<span class="dot" role="img" aria-label="running"></span>' : ''}` +
     `<span class="id">${esc(t.task)}</span><span class="dim">${esc(t.checkout)}</span>${t.alive === false && !fin ? chip('plain', 'session gone') : ''}</div>` +
     `<div class="title">${esc(s.title)}</div>` +
-    `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${failed ? chip('bad', s.status) : ''}${prLink(s.pr)}</div>` +
+    `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${failed ? chip('bad', s.status) : ''}${prLink(s.pr || ((s.prs || [])[0] || {}).url)}${morePrs(s)}</div>` +
     (woRow ? `<div class="chips">${woRow}</div>` : '') + verdictRows(t) +
     (fly.length ? `<div class="ln">${fly.length} agent${fly.length > 1 ? 's' : ''} · <span class="mono">${esc(fly[fly.length - 1].label)}</span></div>` : '') +
     (run ? `<div class="ln">test: <span class="mono">${esc(run.label)}</span>${run.state === 'running' ? '' : ' ' + chip('warn', run.state)}</div>` : '') +
@@ -389,7 +394,7 @@ function renderHead(t, n, ctx) {
     (t.alive === false && columnOf(t) !== 'done' ? chip('plain', 'session gone') : '') +
     (par ? `<button type="button" class="lnk" data-open="${esc(par.tag)}" data-f="up">↑ parent ${esc(par.task)} (${esc(par.checkout)})</button>` : '') + '</div>' +
     `<div class="title">${esc(s.title)}</div>` +
-    `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${statusChip(s.status)}${prLink(s.pr)}</div>` +
+    `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${statusChip(s.status)}${prLink(s.pr || ((s.prs || [])[0] || {}).url)}${morePrs(s)}</div>` +
     `<div class="meta">mode ${esc(s.mode || 'FULL')} · base ${esc(s.base_branch || '–')}@${esc(String(s.base_commit || '').slice(0, 9))} · ` +
     `branch ${esc(s.task_branch || '–')} · started ${esc(shortTime(s.started))} · elapsed ${total(t, ctx)}</div>`;
 }
