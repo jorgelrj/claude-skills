@@ -705,8 +705,15 @@ class Config(unittest.TestCase):
         self.assertEqual(deps([]), ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules",
                                     "server/node_modules"])
         line = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: image-resizer")][0]
-        self.assertIn("add a worktree.setup line that installs it (`cd image-resizer && pnpm install --frozen-lockfile`), or add it to "
-                      "worktree.link", line)
+        # image-resizer is no member of the root workspace: the root's lockfile does not speak for it (review of PR 160:
+        # `cd image-resizer && npm ci` fails with no lockfile beside its package.json); a member gets the root install
+        self.assertIn("add a worktree.setup line that installs it (no lockfile beside it says which package manager it uses), "
+                      "or add it to worktree.link", line)
+        member = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: packages/ui/node_modules")][0]
+        self.assertIn("installs it (`pnpm install --frozen-lockfile`), or add", member)
+        (self.repo / "image-resizer" / "package-lock.json").write_text("{}")
+        line = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: image-resizer")][0]
+        self.assertIn("installs it (`cd image-resizer && npm ci`), or add", line)
         # an install in server covers server only: the root and the workspace members need a root install
         self.assertEqual(deps(["cd server && pnpm install --frozen-lockfile"]),
                          ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules"])
@@ -758,6 +765,7 @@ class Config(unittest.TestCase):
                 self.assertIn("installs it (no lockfile beside it says which package manager it uses), or add", got[rel])
         # lines that run a tool but install nothing do not cover a folder
         not_installs = ["cd npmapp && npm run build", "cd pnpmapp && pnpm exec tsc", "cd yarnapp && yarn test",
+                        "cd nolock && npm install -g pnpm", "cd nolock && npm i --global x", "cd yarnapp && yarn global add x",
                         "cd uvapp && source .venv/bin/activate", "cd bunapp && bun run x"]
         self.assertEqual(sorted(warns(not_installs)), sorted(expect))
         installs = ["cd npmapp && npm ci", "pnpm --dir pnpmapp install", "cd yarnapp && yarn", "cd bunapp && bun i",

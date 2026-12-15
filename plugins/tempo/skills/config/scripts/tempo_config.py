@@ -1031,6 +1031,8 @@ def node_installs(line):
             words = words[1:]  # `CI=1 pnpm install`, `corepack pnpm install`: the tool is the command word
         if not words or words[0] not in NODE_TOOLS:
             continue
+        if {"-g", "--global", "--location=global", "global"} & set(words[1:]):
+            continue  # a global install (`npm install -g pnpm`, `yarn global add`) makes no node_modules here
         rest, verb = iter(words[1:]), None
         for x in rest:
             if x in NODE_OPT_VALUE:
@@ -1052,18 +1054,23 @@ def dep_installs(name, line):
     return VENV_INSTALL.search(line) is not None
 
 
+def js_member(repo, parent):
+    """Whether the folder `parent` is a member of the repo's root JS workspace."""
+    globs = js_workspaces(repo)
+    return bool(parent) and any(fnmatch_path(parent, re.sub(r"^\./", "", g.strip()).rstrip("/").removesuffix("/**"))
+                                for g in globs if not g.startswith("!"))
+
+
 def install_hint(repo, rel):
-    """The install line for the dependency folder `rel`, from the nearest lockfile or manifest beside it (up to the
-    repo root), as `cd <parent> && <install>` for a subfolder; None when nothing says which manager it uses."""
+    """The install line for the dependency folder `rel`, from the lockfile or manifest beside it, as
+    `cd <parent> && <install>` for a subfolder; for a member of the root JS workspace, the root's install (a root
+    install brings the members). None when nothing says which manager it uses: a parent's lockfile never speaks for a
+    folder outside its workspace (`npm ci` there fails without a lockfile beside package.json)."""
     name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
+    if name == "node_modules" and js_member(repo, parent):
+        parent = ""
     here = Path(parent) if parent else Path()
-    cmd = None
-    for d in [here, *here.parents]:
-        cmd = next((c for f, c in LOCK_INSTALLS[name] if Path(repo, d, f).is_file()), None)
-        if cmd:
-            break
-        if name != "node_modules":  # a venv or a Pods folder belongs to the manifest beside it only
-            break
+    cmd = next((c for f, c in LOCK_INSTALLS[name] if Path(repo, here, f).is_file()), None)
     if not cmd and name == "node_modules":  # no lockfile: package.json may still name its manager
         try:
             pm = str(json.loads(Path(repo, here, "package.json").read_text(encoding="utf-8")).get("packageManager") or "")
@@ -1084,8 +1091,7 @@ def setup_installs(repo, cfg, rel):
     at_root = any(not ELSEWHERE.search(x) for x in lines)
     if not parent or not at_root:
         return at_root and not parent
-    globs = js_workspaces(repo) if name == "node_modules" else []
-    return any(fnmatch_path(parent, re.sub(r"^\./", "", g.strip()).rstrip("/").removesuffix("/**")) for g in globs if not g.startswith("!"))
+    return name == "node_modules" and js_member(repo, parent)
 
 
 def worktree_gaps(repo, cfg):
