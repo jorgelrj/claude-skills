@@ -515,6 +515,14 @@ class Settle(StubBase):
         self.assertIn("api repos/o/lib/commits/main/check-runs", calls)
         self.assertNotIn("{owner}", calls)
 
+    def test_a_merged_pr_with_no_checks_says_merged_not_none_configured(self):
+        self.two_prs()
+        self.put("pr-3.json", {**PR, "url": "https://github.com/o/lib/pull/3", "state": "MERGED", "baseRefName": "main"})
+        self.put("checks-3.json", [])
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
+        self.assertIn("MERGED  base main  green 0  pending 0  red 0  merged", out)
+        self.assertNotIn("none configured", out)
+
     def test_a_merged_pr_is_not_waited_on(self):
         self.two_prs()
         self.put("pr-3.json", {**PR, "url": "https://github.com/o/lib/pull/3", "state": "MERGED", "baseRefName": "main"})

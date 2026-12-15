@@ -441,7 +441,7 @@ def settle(targets, poll, max_s, grace=120):
         n = lambda *b: sum(1 for c in checks if c.get("bucket") in b)
         slug = (PR_SLUG.search(head.get("url") or "") or [None, None])[1]
         print(f"PR {n_} {head.get('url') or ''}: {head.get('state')}  base {base}  green {n('pass', 'skipping')}  pending {n('pending')}  red {n('fail', 'cancel')}"
-              + ("  none configured" if not checks else ""))
+              + (("  none configured" if head.get("state") == "OPEN" else f"  {head.get('state', '').lower()}") if not checks else ""))
         for c in checks:
             if c.get("bucket") not in ("fail", "cancel"):
                 continue

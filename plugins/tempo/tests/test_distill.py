@@ -162,6 +162,17 @@ class Eligibility(Base):
         (d / "state.json").write_text(json.dumps(s))
         self.assertIn("follow-up still open: F-1", self.verdicts()["T-001"][1])
 
+    def test_a_task_whose_only_pr_was_added_with_pr_add_is_not_never_shipped(self):
+        d = self.task("T-001")
+        s = json.loads((d / "state.json").read_text())
+        s["prs"] = [{"url": "https://x/pull/5", "main": False}]
+        (d / "state.json").write_text(json.dumps(s))
+        self.prs["https://x/pull/5"] = "OPEN"; self.write_prs()
+        ok, why = self.verdicts()["T-001"]
+        self.assertEqual((ok, why), (False, "PR still OPEN: https://x/pull/5"))
+        self.prs["https://x/pull/5"] = "MERGED"; self.write_prs()
+        self.assertTrue(self.verdicts()["T-001"][0])
+
     def test_slices_of_an_open_pr_are_kept(self):
         self.task("T-001", pr="https://x/pull/1", pr_state="OPEN")
         self.task("T-001-s1", parent="T-001")

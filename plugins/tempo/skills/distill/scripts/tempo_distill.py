@@ -157,13 +157,13 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
     if left:
         return "KEPT", f"worktree still there: {left[0]}"
     if unshipped is None:
-        pr = s.get("pr")
+        pr = s.get("pr") or next((e.get("url") for e in (s.get("prs") or []) if e.get("url")), None)  # PRs added before any `set --pr` count too
         if pr:
             state, err = pr_state(repo, pr)
             if err:
                 return "KEPT", f"PR state unknown ({err})"
             if state == "MERGED":
-                for e in [e for e in (s.get("prs") or []) if not e.get("main")]:  # the task's other PRs (orchestrator 3.12.3) ship with it
+                for e in [e for e in (s.get("prs") or []) if e.get("url") != pr]:  # the task's other PRs (orchestrator 3.12.3) ship with it
                     st2, err2 = pr_state(repo, e["url"])
                     if err2:
                         return "KEPT", f"PR state unknown ({err2})"

@@ -831,6 +831,12 @@ class SeveralPrs(Base):
         self.assertEqual((s["pr"], [e["url"] for e in s["prs"] if e["main"]]), (self.LIB, [self.LIB]))
         self.assertEqual(len(s["prs"]), 2)
 
+    def test_a_pr_added_before_any_set_pr_still_counts_as_the_tasks_pr(self):
+        self.init()
+        self.state("pr", "add", self.LIB)
+        self.assertIn(f"Pull request: {self.LIB}", (self.d / "state.md").read_text())
+        self.assertNotIn("Pull request (also)", (self.d / "state.md").read_text())
+
     def test_a_followup_is_ready_once_its_pr_merged_and_blocks_done_until_then(self):
         self.init()
         self.state("set", "--pr", self.MAIN)

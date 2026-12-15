@@ -258,6 +258,11 @@ def save(d, s):
         tempo_os.replace(tmp, d / name)  # the dashboard reads both while a task runs: never a half-written file
 
 
+def shown_pr(s):
+    """The PR state.md names first: the main one, else the first listed (PRs added before any `set --pr`)."""
+    return s.get("pr") or next((e["url"] for e in s.get("prs", [])), None)
+
+
 def pr_line(e):
     return (f"Pull request (also): {e['url']} | repo {e.get('repo') or 'NIL'} | base {e.get('base') or 'NIL'} | {e.get('state', 'OPEN')}"
             + (f" | depends on {', '.join(e['depends_on'])}" if e.get("depends_on") else ""))
@@ -285,8 +290,8 @@ def render(s):
         f"Base branch: {s['base_branch']} at {s['base_commit']}",
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
-    ] + ([f"Pull request: {s['pr']}"] if s.get("pr") else [])
-      + [pr_line(e) for e in s.get("prs", []) if not e.get("main")]
+    ] + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
+      + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"])
