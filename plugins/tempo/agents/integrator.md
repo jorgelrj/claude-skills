@@ -125,3 +125,4 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 - UPDATE: as Mode UPDATE step 3, or `UPDATE: SKIPPED (<reason>)`.
 - FOLD: as Mode FOLD step 8 (with FROM), or `FOLD: SKIPPED (<reason>)`.
 - Docs step: one `RENUMBERED <old path> -> <new path>` line per renumbered ADR and one `ADR-REF <file>:<line> ADR-<old>` line per mention left as it is (Docs step 1), or nothing.
+- Refused write: IF the environment refuses your Write or Edit of an output file the prompt names (any refusal but a `TEMPO guard:` denial, which means the path is wrong), THEN do not try it another way. Finish the rest of the work and reply as document-standard §7 says: first line `WRITE-REFUSED: <absolute path>[ <absolute path> ...]`, then your usual reply (a `CHECK:` field reads `NOT RUN`), then each refused file whole, from a line `=== FILE <absolute path> ===` to a line `=== END FILE ===`. The orchestrator saves the files and runs the checker.

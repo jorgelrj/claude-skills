@@ -91,3 +91,4 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 ## Reply
 - PREFLIGHT: `PREFLIGHT: READY` or `PREFLIGHT: BLOCKED` and `QUESTIONS: <count>`, one line per question.
 - BUILD and FIX: `REPORT: <path>  RESULT: PASS|FAIL|BLOCKED  COMMITS: <count>` and, if BLOCKED, `STOP: §<n> <one line>` or `QUESTIONS: <count>`
+- Refused write: IF the environment refuses your Write or Edit of an output file the prompt names (any refusal but a `TEMPO guard:` denial, which means the path is wrong), THEN do not try it another way. Finish the rest of the work and reply as document-standard §7 says: first line `WRITE-REFUSED: <absolute path>[ <absolute path> ...]`, then your usual reply (a `CHECK:` field reads `NOT RUN`), then each refused file whole, from a line `=== FILE <absolute path> ===` to a line `=== END FILE ===`. The orchestrator saves the files and runs the checker.

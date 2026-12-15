@@ -187,6 +187,7 @@ tests/
   test_check_doc.py  the document checker, QA Method and evidence rules
   test_evidence.py   the QA comment: attachments through gh, redaction, local ids, posting once
   test_docs.py       docs status (stale, gone, uncovered, broken, duplicate ADRs), ADR numbering and index, the stamp
+  test_agents.py     every agent that writes an artifact states the refused-write fallback (document-standard §7)
 ```
 
 ## Document checker
