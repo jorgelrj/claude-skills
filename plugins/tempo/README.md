@@ -187,6 +187,7 @@ tests/
   test_check_doc.py  the document checker, QA Method and evidence rules
   test_evidence.py   the QA comment: attachments through gh, redaction, local ids, posting once
   test_docs.py       docs status (stale, gone, uncovered, broken, duplicate ADRs), ADR numbering and index, the stamp
+  test_agents.py     every agent that writes an artifact states the refused-write fallback (document-standard §7)
 ```
 
 ## Document checker
@@ -759,3 +760,30 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
 - A question about why something was chosen also offers `Unknown: write TO BE COMPLETED`.
 - There is no cap: it asks as many questions as the docs need, with follow-up rounds until no gap is left. The plan's approval is the last question.
 - Without the tool, the questions come in one numbered message with options and a recommendation each.
+
+### Ticket sync, refused writes, run env, CI-WAIT reviews (0.42.2, #155-#159)
+
+**Ticket start sync can no longer be skipped (#155).** A FULL run went from `init` straight to triage and left its ticket in Backlog for hours.
+
+- `tempo_state.py` refuses a move into BUILD, SLICES or REPOS for a task with no parent while the config has a due `sync:` and no `start` sync is recorded; the message prints the exact command.
+- `tempo_config.py sync` takes `--task DIR`, which records the sync in the state (`state.md` §1 shows it), and `--check`, which only prints `SYNC: DUE|OFF`.
+- Children and slices, PLAN-ONLY tasks, requests with no ticket, configs with no `sync:` and tasks coming back from a later stage are never stopped. The orchestrator runs the sync at the new step 1.9.1, and a split task runs it once, at the parent (9.2.1).
+
+**A refused write comes back in the reply (#156).** Some agents' Write of their artifact was refused, and the orchestrator improvised.
+
+- Every agent that writes a file: if the environment refuses it, the reply starts `WRITE-REFUSED: <path>` and carries the whole file between `=== FILE <path> ===` and `=== END FILE ===`, with no shell workaround (document-standard §7).
+- The orchestrator saves it with Write, runs the checker and goes on (5.2.3).
+
+**Runs see the config's toolchain and their own tree (#157).** Builders could not find `pnpm`, `flutter` or `melos` under `tempo_run.py`, a worktree lacked a git-ignored `node_modules` that `check` never named, and an integrator's check ran in the main checkout.
+
+- **The config's env.** With `--task`, `tempo_run.py` exports the config's `env` before the command, the same prefix `tempo_config.py cmd` prints. `worktree.before_run` steps get `env` plus `worktree.env`.
+- **The tree's own tools.** Every run puts the tree's `node_modules/.bin` folders and the FVM-pinned Flutter SDK (`.fvm/flutter_sdk/bin`) first on PATH, ahead of the config's own PATH entries.
+- **`--in DIR` and `AT:`.** A run can name its folder, and `TREE:` ends with `AT: <top>`. With `--task` and no `--in`, a run in a main checkout that has worktrees of this task is refused with `WRONG TREE`. Every agent that runs code passes `--in`, and the integrator records only runs in its integration worktree.
+- **Dependency folders.** `tempo_config.py check` warns about a git-ignored `node_modules`, `Pods` or `.venv` that no `worktree.link`, `copy` or setup install line covers. It suggests the install from the lockfile beside the folder (`npm ci`, `pnpm install --frozen-lockfile`, `uv sync`, ...), or says no lockfile names the manager. Only real install commands count; global installs and Flutter apps' `Pods` do not.
+- **zsh.** Agents and the orchestrator write each script out in full in every command, or define a shell function: zsh does not split `$CFG` into words.
+
+**CI-WAIT reads PR reviews and comments (#158, #159).** A PR whose reviewers requested changes was reported as green and merged.
+
+- `tempo_ci.py watch` also reads the review decision, reviews, review comments and PR comments since the last `ack`. `REVIEW: CHANGES_REQUESTED ...` and `COMMENTS: n new ...` win over green and timeout; a standing changes request is named on the green line; `REVIEW-OPEN:` comes before `MERGED:` or `CLOSED:`, and the end-of-run message lists those findings.
+- TEMPO's own comments are told apart by a body marker (`qa-evidence`, `<!-- agent-reply -->`). Step 3.12.1 2.8 sorts the rest into a CI round, a reply, CI-STUCK or a progress line.
+- `watch --known-red FILE`: a check that is red on the base too makes no `RED`; the orchestrator confirms it on the base head and tells you (#159).

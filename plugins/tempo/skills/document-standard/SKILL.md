@@ -71,3 +71,19 @@ python3 <this skill dir>/scripts/check_doc.py <file.md> [<file.md> ...]
 3.2 In a Findings document, every confirmed MEDIUM in §2 has a `- Failure scenario:` with a concrete input and wrong result (not NIL), and a `- Blocking: yes|no` line. A `Blocking: yes` MEDIUM names what it breaks after `Breaks:` (an AC-n, a Done-when line, `Spec §10 <item>` for a DOCS (b) item, or CODE) and why it cannot be a follow-up after `Can't wait:` (rule BLOCKING). HIGH and LOW are not checked for these fields.
 4. It reads each type's sections from the `artifact-templates` skill. Editing a template changes what is checked.
 5. A document in the old ICAO layout (a first line in capitals with `AMDT`) is reported as LEGACY and passes, so tasks started before v0.6.0 can finish.
+
+## 7 Refused write
+
+1. The environment sometimes refuses a subagent's Write or Edit of its artifact ("Subagents should return findings as text, not write report files"), and not every time. A `TEMPO guard:` denial is not such a refusal: it means the path is wrong, so write the path the prompt names.
+2. IF a Write or Edit of an output file the prompt names is refused, THEN do not try it another way (a shell redirect, another path, a temp folder). Finish the rest of your work: code, commits and every other file. Reply in this form, so the orchestrator saves the files for you:
+
+```
+WRITE-REFUSED: <absolute path>[ <absolute path> ...]
+<your usual reply, with CHECK: NOT RUN>
+=== FILE <absolute path> ===
+<the whole file, exactly as you would have written it>
+=== END FILE ===
+```
+
+3. Line 1 names every refused file. One `=== FILE` block per file, in the same order, each holding the whole file (for a refused Edit, the whole file after the edit), with no code fence around it and nothing after the last `=== END FILE ===`.
+4. You cannot run the checker on a file you could not write. Check its shape against the template by eye instead; the orchestrator runs the checker once it has saved the file (orchestrator 5.2.3).

@@ -158,6 +158,10 @@ class Config(unittest.TestCase):
         self.assertIn("atlassian-multi is not installed", self.cfg("sync", "start", "--text", "POD-3"))  # CLAUDE_CONFIG_DIR is empty
         self.assertEqual(self.cfg("sync", "pr", "--text", "#215"),
                          "WARN: 215 not moved: sync.project names no GitHub Projects board\n")
+        self.assertEqual(self.cfg("sync", "start", "--text", "POD-3", "--check"), "SYNC: DUE (jira POD-3: start)\n")  # #155
+        self.assertEqual(self.cfg("sync", "pr", "--text", "POD-3", "--check"), "SYNC: OFF (jira POD-3: nothing set for pr)\n")
+        out = self.cfg("sync", "start", "--text", "nothing here", "--task", self.repo / ".tempo" / "T-009")
+        self.assertIn("SYNC: OFF (no ticket in the request)\nWARN: the start sync ran but was not recorded", out)  # no state.json
         self.write(OLD + TRACKERS.replace("task:\n", ""))
         self.assertIn("trackers replaces tracker and ticket_pattern", self.cfg("check", code=1))
 
@@ -680,6 +684,95 @@ class Config(unittest.TestCase):
         self.assertIn("port", self.cfg("check", code=1))
         self.write(OLD + QA.replace("kind: service", "kind: database"))
         self.assertIn("'database' is not one of", self.cfg("check", code=1))
+
+    def test_check_flags_a_dependency_folder_no_setup_line_installs(self):
+        """#157: image-resizer/node_modules was in the main checkout, git-ignored, and missing in every worktree."""
+        (self.repo / ".gitignore").write_text(".fvm\nnode_modules\nPods\n")
+        for pkg in ("image-resizer", "server", "packages/ui", "ios"):
+            (self.repo / pkg).mkdir(parents=True, exist_ok=True)
+            (self.repo / pkg / ("Podfile" if pkg == "ios" else "package.json")).write_text("{}")
+            (self.repo / pkg / ("Pods" if pkg == "ios" else "node_modules") / "x").mkdir(parents=True)
+        (self.repo / "docs" / "node_modules" / "x").mkdir(parents=True)  # no package.json beside it: not a dependency folder
+        (self.repo / "package.json").write_text('{"workspaces": ["packages/*"]}')
+        (self.repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        (self.repo / "node_modules" / "x").mkdir(parents=True)
+
+        def deps(setup, link="[app/.fvm]"):
+            lines = "".join(f"\n    - {x}" for x in setup) or " []"
+            self.write(OLD.replace("link: [app/.fvm]", f"link: {link}\n  setup:{lines}"))
+            return [l.split()[1] for l in self.cfg("check").splitlines() if "dependency folder" in l]
+
+        self.assertEqual(deps([]), ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules",
+                                    "server/node_modules"])
+        line = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: image-resizer")][0]
+        # image-resizer is no member of the root workspace: the root's lockfile does not speak for it (review of PR 160:
+        # `cd image-resizer && npm ci` fails with no lockfile beside its package.json); a member gets the root install
+        self.assertIn("add a worktree.setup line that installs it (no lockfile beside it says which package manager it uses), "
+                      "or add it to worktree.link", line)
+        member = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: packages/ui/node_modules")][0]
+        self.assertIn("installs it (`pnpm install --frozen-lockfile`), or add", member)
+        (self.repo / "image-resizer" / "package-lock.json").write_text("{}")
+        line = [l for l in self.cfg("check").splitlines() if l.startswith("WARN: image-resizer")][0]
+        self.assertIn("installs it (`cd image-resizer && npm ci`), or add", line)
+        # an install in server covers server only: the root and the workspace members need a root install
+        self.assertEqual(deps(["cd server && pnpm install --frozen-lockfile"]),
+                         ["image-resizer/node_modules", "ios/Pods", "node_modules", "packages/ui/node_modules"])
+        # a root install covers the root and its workspace members; a link or a named folder covers the rest
+        self.assertEqual(deps(["pnpm install", "cd server && pnpm install", "cd ios && pod install"]),
+                         ["image-resizer/node_modules"])
+        self.assertEqual(deps(["pnpm install", "pnpm --dir server install", "cd ios && pod install"],
+                              link="[app/.fvm, image-resizer/node_modules]"), [])
+
+    def test_the_install_named_is_the_repo_s_own_and_only_installs_count(self):
+        """Review of PR 160: the install named was always `pnpm install` or `uv sync`; `pnpm exec`, `npm run build` and
+        `source .venv/bin/activate` counted as installs; a Flutter app's ios/Pods got a warning Flutter makes moot."""
+        (self.repo / ".gitignore").write_text(".fvm\nnode_modules\nPods\n.venv\n")
+        managers = {"npmapp": ("package-lock.json", "npm ci"), "yarnapp": ("yarn.lock", "yarn install --frozen-lockfile"),
+                    "bunapp": ("bun.lockb", "bun install"), "pnpmapp": ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
+                    "nolock": (None, None)}
+        for pkg, (lock, _) in managers.items():
+            (self.repo / pkg / "node_modules" / "x").mkdir(parents=True)
+            (self.repo / pkg / "package.json").write_text("{}")
+            if lock:
+                (self.repo / pkg / lock).write_text("")
+        pys = {"uvapp": ("uv.lock", "uv sync"), "pyproj": ("pyproject.toml", "uv sync"),
+               "reqs": ("requirements.txt", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")}
+        for pkg, (f, _) in pys.items():
+            (self.repo / pkg / ".venv" / "x").mkdir(parents=True)
+            (self.repo / pkg / f).write_text("")
+            if pkg == "uvapp":
+                (self.repo / pkg / "pyproject.toml").write_text("")
+        (self.repo / "native" / "ios" / "Pods" / "x").mkdir(parents=True)
+        (self.repo / "native" / "ios" / "Podfile").write_text("")
+        (self.repo / "flutterapp" / "ios" / "Pods" / "x").mkdir(parents=True)  # Flutter: no warning
+        (self.repo / "flutterapp" / "ios" / "Podfile").write_text("")
+        (self.repo / "flutterapp" / "pubspec.yaml").write_text("name: x\n")
+
+        def warns(setup):
+            lines = "".join(f"\n    - {x}" for x in setup) or " []"
+            self.write(OLD.replace("link: [app/.fvm]", f"link: [app/.fvm]\n  setup:{lines}"))
+            return {l.split()[1]: l for l in self.cfg("check").splitlines() if "dependency folder" in l}
+
+        got = warns([])
+        expect = {**{f"{p}/node_modules": c for p, (_, c) in managers.items()}, **{f"{p}/.venv": c for p, (_, c) in pys.items()},
+                  "native/ios/Pods": "pod install"}
+        self.assertEqual(sorted(got), sorted(expect))
+        for rel, cmd in expect.items():
+            parent = rel.rsplit("/", 1)[0]
+            if cmd:
+                self.assertIn(f"installs it (`cd {parent} && {cmd}`), or add", got[rel])
+            else:
+                self.assertIn("installs it (no lockfile beside it says which package manager it uses), or add", got[rel])
+        # lines that run a tool but install nothing do not cover a folder
+        not_installs = ["cd npmapp && npm run build", "cd pnpmapp && pnpm exec tsc", "cd yarnapp && yarn test",
+                        "cd nolock && npm install -g pnpm", "cd nolock && npm i --global x", "cd yarnapp && yarn global add x",
+                        "cd uvapp && source .venv/bin/activate", "cd bunapp && bun run x"]
+        self.assertEqual(sorted(warns(not_installs)), sorted(expect))
+        installs = ["cd npmapp && npm ci", "pnpm --dir pnpmapp install", "cd yarnapp && yarn", "cd bunapp && bun i",
+                    "cd nolock && npm install", "cd uvapp && uv sync", "cd pyproj && uv sync",
+                    "cd reqs && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt",
+                    "cd native/ios && pod install"]
+        self.assertEqual(warns(installs), {})
 
     def test_check_flags_a_link_ignored_only_as_a_folder(self):
         self.write(OLD.replace("link: [app/.fvm]", "link: [app/.fvm, node_modules/]"))

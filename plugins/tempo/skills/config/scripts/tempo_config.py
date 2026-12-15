@@ -74,10 +74,14 @@ Commands:
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
-  sync    start|pr|merged --text REQUEST assign the request's ticket and move it to the status that tracker's
+  sync    start|pr|merged --text REQUEST [--task DIR] [--check]
+                                         assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
                                          via gh and its Projects board). Prints ASSIGNED:/MOVED:/WARN:/SYNC: OFF
-                                         lines and exits 0 whatever the tracker answers
+                                         lines and exits 0 whatever the tracker answers. --task records in the
+                                         task's state that the sync ran (a RECORDED: line): tempo_state.py
+                                         refuses BUILD, SLICES and REPOS without a due start sync recorded.
+                                         --check writes nothing anywhere: SYNC: DUE or SYNC: OFF
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
                                          file that set it (default|workspace|config|local|unset), the source
@@ -369,8 +373,9 @@ def github_move(cwd, number, project, status):
           "--single-select-option-id", opt["id"]], cwd)
 
 
-def sync_ticket(cfg, cwd, event, text):
-    """Print what was done. Never raises: a tracker that refuses never stops a task."""
+def sync_ticket(cfg, cwd, event, text, check=False):
+    """Print what was done. Never raises: a tracker that refuses never stops a task.
+    check: write nothing to the tracker, only say whether the event is due (SYNC: DUE) or off (SYNC: OFF)."""
     key, tr = find_ticket(cfg, text)
     if not key:
         return ["SYNC: OFF (no ticket in the request)"]
@@ -378,6 +383,8 @@ def sync_ticket(cfg, cwd, event, text):
     status = sync.get(event)
     if not sync or not (status or (event == "start" and sync.get("assign"))):
         return [f"SYNC: OFF ({tr['type']} {key}: nothing set for {event})"]
+    if check:
+        return [f"SYNC: DUE ({tr['type']} {key}: {event})"]
     out = []
     if tr["type"] == "jira":
         atl = atl_script()
@@ -405,6 +412,20 @@ def sync_ticket(cfg, cwd, event, text):
                 hint = " (gh needs the project scope: gh auth refresh -s project)" if "scope" in str(e) else ""
                 out.append(f"WARN: moving {key} to {status} failed: {e}{hint}")
     return out
+
+
+STATE_SCRIPT = CONFIG_DIR.parent / "orchestrator" / "scripts" / "tempo_state.py"
+
+
+def record_sync(task, event, lines):
+    """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
+    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1)."""
+    r = subprocess.run([sys.executable, str(STATE_SCRIPT), "synced", str(task), event, "--result", "; ".join(lines)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode:
+        why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
+        return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
+    return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
 
 
 # ---------- discovery and merge ----------
@@ -964,8 +985,119 @@ SETUP_NAMES = {".fvm", ".env", ".env.local", ".env.development", ".env.developme
                "GoogleService-Info.plist"}
 
 
+# Git-ignored dependency folders an install makes: name -> the manifests one sits beside.
+DEP_DIRS = {"node_modules": ("package.json",), "Pods": ("Podfile",), ".venv": ("pyproject.toml", "requirements.txt")}
+# The install each lockfile asks for, first match wins; the nearest folder holding one (up to the repo root) decides.
+LOCK_INSTALLS = {
+    "node_modules": (("pnpm-lock.yaml", "pnpm install --frozen-lockfile"), ("package-lock.json", "npm ci"),
+                     ("npm-shrinkwrap.json", "npm ci"), ("yarn.lock", "yarn install --frozen-lockfile"),
+                     ("bun.lock", "bun install"), ("bun.lockb", "bun install")),
+    "Pods": (("Podfile", "pod install"),),
+    ".venv": (("uv.lock", "uv sync"), ("poetry.lock", "poetry install"), ("pyproject.toml", "uv sync"),
+              ("requirements.txt", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")),
+}
+NODE_TOOLS = {"npm", "pnpm", "yarn", "bun"}
+NODE_INSTALL = {"install", "i", "ci"}
+NODE_OPT_VALUE = {"--dir", "-C", "--prefix", "--cwd", "--filter", "-F", "--workspace"}
+VENV_INSTALL = re.compile(r"\b(uv\s+(sync|venv|pip\s+install)|pip3?\s+install|-m\s+(pip\s+install|venv|virtualenv)"
+                          r"|poetry\s+install|virtualenv)\b")
+ELSEWHERE = re.compile(r"(^|[\s;&(])(cd|pushd)\s|\s(--prefix|--dir|-C|--cwd|--project-directory)[\s=]")
+
+
+def js_workspaces(repo):
+    """The package globs of the repo's root JS workspace: pnpm-workspace.yaml packages, else package.json workspaces."""
+    try:
+        data = load_yaml(Path(repo, "pnpm-workspace.yaml")) or {}
+        if data.get("packages"):
+            return [str(x) for x in data["packages"]]
+    except (OSError, ConfigError, AttributeError):
+        pass
+    try:
+        ws = json.loads(Path(repo, "package.json").read_text(encoding="utf-8")).get("workspaces") or []
+        return [str(x) for x in (ws.get("packages") or [] if isinstance(ws, dict) else ws)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def node_installs(line):
+    """Whether a shell line runs a JS package install: npm/pnpm/yarn/bun whose subcommand (after its options) is
+    install, i or ci, or a bare `yarn`. `pnpm exec ...`, `npm run build` and `yarn test` are not installs."""
+    for seg in re.split(r"&&|\|\||[;|&()]", line):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            words = seg.split()
+        while words and (re.match(r"^\w+=", words[0]) or words[0] in ("corepack", "env", "sudo")):
+            words = words[1:]  # `CI=1 pnpm install`, `corepack pnpm install`: the tool is the command word
+        if not words or words[0] not in NODE_TOOLS:
+            continue
+        if {"-g", "--global", "--location=global", "global"} & set(words[1:]):
+            continue  # a global install (`npm install -g pnpm`, `yarn global add`) makes no node_modules here
+        rest, verb = iter(words[1:]), None
+        for x in rest:
+            if x in NODE_OPT_VALUE:
+                next(rest, None)
+            elif not x.startswith("-"):
+                verb = x
+                break
+        if verb in NODE_INSTALL or (words[0] == "yarn" and verb is None):
+            return True
+    return False
+
+
+def dep_installs(name, line):
+    """Whether a worktree.setup line installs a dependency folder named `name`."""
+    if name == "node_modules":
+        return node_installs(line)
+    if name == "Pods":
+        return re.search(r"\bpod\s+install\b", line) is not None
+    return VENV_INSTALL.search(line) is not None
+
+
+def js_member(repo, parent):
+    """Whether the folder `parent` is a member of the repo's root JS workspace."""
+    globs = js_workspaces(repo)
+    return bool(parent) and any(fnmatch_path(parent, re.sub(r"^\./", "", g.strip()).rstrip("/").removesuffix("/**"))
+                                for g in globs if not g.startswith("!"))
+
+
+def install_hint(repo, rel):
+    """The install line for the dependency folder `rel`, from the lockfile or manifest beside it, as
+    `cd <parent> && <install>` for a subfolder; for a member of the root JS workspace, the root's install (a root
+    install brings the members). None when nothing says which manager it uses: a parent's lockfile never speaks for a
+    folder outside its workspace (`npm ci` there fails without a lockfile beside package.json)."""
+    name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
+    if name == "node_modules" and js_member(repo, parent):
+        parent = ""
+    here = Path(parent) if parent else Path()
+    cmd = next((c for f, c in LOCK_INSTALLS[name] if Path(repo, here, f).is_file()), None)
+    if not cmd and name == "node_modules":  # no lockfile: package.json may still name its manager
+        try:
+            pm = str(json.loads(Path(repo, here, "package.json").read_text(encoding="utf-8")).get("packageManager") or "")
+        except (OSError, ValueError, AttributeError):
+            pm = ""
+        tool = pm.split("@")[0]
+        cmd = f"{tool} install" if tool in NODE_TOOLS else None
+    return (f"cd {parent} && {cmd}" if parent else cmd) if cmd else None
+
+
+def setup_installs(repo, cfg, rel):
+    """Whether a worktree.setup line installs the dependency folder `rel`: an install line that names its parent folder,
+    or, for the top folder and the members of the root JS workspace, an install line that runs at the worktree root."""
+    name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
+    lines = [x for x in ((cfg.get("worktree") or {}).get("setup") or []) if dep_installs(name, x)]
+    if parent and any(re.search(r"(^|[\s/'\"=])" + re.escape(parent) + r"(/|$|[\s'\";&)])", x) for x in lines):
+        return True
+    at_root = any(not ELSEWHERE.search(x) for x in lines)
+    if not parent or not at_root:
+        return at_root and not parent
+    return name == "node_modules" and js_member(repo, parent)
+
+
 def worktree_gaps(repo, cfg):
-    """Warn about ignored setup files in the checkout that worktree.copy/link do not bring into a worktree."""
+    """Warn about ignored setup files in the checkout that worktree.copy/link do not bring into a worktree, and about
+    ignored dependency folders (node_modules, Pods, .venv beside their manifest) that neither those nor a
+    worktree.setup install line bring."""
     if not repo:
         return []
     out = subprocess.run(["git", "-C", str(repo), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
@@ -973,17 +1105,29 @@ def worktree_gaps(repo, cfg):
     if out.returncode != 0:
         return []
     w = cfg.get("worktree") or {}
-    covered = [c.rstrip("/") for c in (w.get("copy") or []) + (w.get("link") or [])]
-    gaps = []
+    covered = [c.strip().strip("/") for c in (w.get("copy") or []) + (w.get("link") or [])]
+    gaps, deps = [], []
     for rel in out.stdout.splitlines():
         rel = rel.rstrip("/")
         parts = rel.split("/")
-        if parts[-1] not in SETUP_NAMES or parts[0] == ".tempo" or "node_modules" in parts:
+        if parts[0] == ".tempo" or any(rel == c or rel.startswith(c + "/") for c in covered):
             continue
-        if not any(rel == c or rel.startswith(c + "/") for c in covered):
+        if parts[-1] in DEP_DIRS and not any(x in DEP_DIRS for x in parts[:-1]):
+            if parts[-1] == "Pods" and parts[-2:-1] in (["ios"], ["macos"]) and Path(repo, *parts[:-2], "pubspec.yaml").is_file():
+                continue  # a Flutter app's Pods: Flutter runs pod install when it builds for iOS or macOS
+            if any(Path(repo, *parts[:-1], m).is_file() for m in DEP_DIRS[parts[-1]]) and not setup_installs(repo, cfg, rel):
+                deps.append(rel)
+            continue
+        if parts[-1] in SETUP_NAMES and "node_modules" not in parts:
             gaps.append(rel)
-    return [f"{g} is git-ignored, so a new worktree will not have it; add it to worktree.link (or worktree.copy)"
-            for g in sorted(gaps)]
+    def install(rel):
+        hint = install_hint(repo, rel)
+        return f"(`{hint}`)" if hint else "(no lockfile beside it says which package manager it uses)"
+    return ([f"{g} is git-ignored, so a new worktree will not have it; add it to worktree.link (or worktree.copy)"
+             for g in sorted(gaps)] +
+            [f"{d} is a git-ignored dependency folder and no worktree.setup line installs it, so a new worktree will not "
+             f"have it; add a worktree.setup line that installs it {install(d)}, or add it to worktree.link"
+             for d in sorted(deps)])
 
 
 def exclude_line(rel):
@@ -1562,6 +1706,8 @@ def main(argv=None):
     du = add("dupes"); du.add_argument("--ticket", required=True)
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
+    sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
+    sy.add_argument("--check", action="store_true", help="write nothing: print SYNC: DUE when the event would sync, else SYNC: OFF")
     ks = add("keys"); ks.add_argument("prefixes", nargs="*", help="only these keys or sections, e.g. limits pr.draft")
     ks.add_argument("--format", choices=["tsv", "json"], default="tsv")
     rc = add("record"); rc.add_argument("keys", nargs="+")
@@ -1847,7 +1993,10 @@ def main(argv=None):
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
         if a.cmd == "sync":
-            print("\n".join(sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text))); return 0
+            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            if a.task and not a.check:
+                out.append(record_sync(a.task, a.event, out))
+            print("\n".join(out)); return 0
 
         if a.cmd == "repos":
             if not info.get("workspace"):

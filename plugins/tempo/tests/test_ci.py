@@ -18,7 +18,9 @@ import tempo_ci  # noqa: E402
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
 # runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
-# protection.json or protection.err (its classic protection, or gh's error for it).
+# protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
+# (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
+# back as `gh api --paginate` prints them).
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
@@ -39,6 +41,12 @@ if a[:1] == ["api"] and a[1].endswith("/protection"):
     if (d / "protection.err").exists():
         sys.stderr.write((d / "protection.err").read_text()); sys.exit(1)
     out("protection.json")
+if a[:1] == ["api"] and a[1].endswith("/reviews"): out("reviews.json")
+if a[:1] == ["api"] and "/pulls/" in a[1] and a[1].endswith("/comments"):
+    if (d / "review-comments.err").exists():
+        sys.stderr.write((d / "review-comments.err").read_text()); sys.exit(1)
+    out("review-comments.json")
+if a[:1] == ["api"] and "/issues/" in a[1] and a[1].endswith("/comments"): out("issue-comments.json")
 if a[:1] == ["api"]: out("job-" + a[1].rsplit("/", 1)[-1] + ".json")
 if a[:2] == ["run", "list"]: out("runs-prt.json" if "--event" in a else "runs.json")
 if a[:2] == ["run", "download"]:
@@ -49,6 +57,7 @@ if a[:2] == ["run", "download"]:
 sys.exit(2)
 """
 
+NONE = "  REVIEW: NIL  COMMENTS: 0  UNTIL: NIL"  # collect's summary tail when the PR has no reviews or comments
 PR = {"state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "headRefOid": "abc123", "url": "https://x/pull/7",
       "title": "feat(PD-1): a change"}
 
@@ -73,6 +82,16 @@ class Verdict(unittest.TestCase):
         fast_fail = tempo_ci.with_required([{"name": "ci-gate", "bucket": "fail"}], ["ci-gate", "ai-review"])
         self.assertIsNone(tempo_ci.verdict(PR, fast_fail))
         self.assertEqual(tempo_ci.waiting(tempo_ci.with_required(green, ["ai-review"])), "pending ai-review")
+
+    def test_ours_and_utc(self):
+        self.assertTrue(tempo_ci.ours("<!-- qa-evidence 0123 -->\n## QA"))
+        self.assertTrue(tempo_ci.ours("<!-- agent-reply -->\nFixed in abc."))
+        self.assertTrue(tempo_ci.ours(" /code-review\n"))
+        self.assertFalse(tempo_ci.ours("/code-review found:\n- a bug"))
+        self.assertFalse(tempo_ci.ours("Please target master"))
+        self.assertEqual(tempo_ci.utc("2026-12-15T09:00:00+01:00"), "2026-12-15T08:00:00Z")
+        self.assertEqual(tempo_ci.utc("2026-12-15T08:00:00Z"), "2026-12-15T08:00:00Z")
+        self.assertEqual(tempo_ci.utc(None), "")
 
     def test_review_findings_keeps_critical_and_high(self):
         items = [{"severity": "HIGH", "file": "a"}, {"severity": "medium"}, {"severity": "critical"}, "junk"]
@@ -112,6 +131,136 @@ class Stub(unittest.TestCase):
         self.put("pr.json", {**PR, "state": "MERGED"})
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), f"MERGED: {PR['url']}\n")
 
+    def put_pr824(self):
+        """Issue 158 (PR 824): green checks, but two reviews request changes, sonar left inline comments and a bot
+        comment says the validation failed. TEMPO's own QA comment and its /code-review are there too."""
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "SonarCloud", "bucket": "pass"}])
+        self.put("pr.json", {**PR, "reviewDecision": "CHANGES_REQUESTED"})
+        # two pages back to back, as `gh api --paginate` prints them
+        self.put("reviews.json", json.dumps([
+            {"user": {"login": "github-actions[bot]"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-14T21:20:00Z",
+             "commit_id": "abc123", "body": "Code review automatizado: REPROVADO\n1 alto: BUG001 account_move_payment.py:51"}])
+            + "\n" + json.dumps([
+            {"user": {"login": "sonarqubecloud[bot]"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-14T21:25:00Z",
+             "commit_id": "abc123", "body": "Changes requested. High risk, 2 findings"},
+            {"user": {"login": "sonarqubecloud[bot]"}, "state": "COMMENTED", "submitted_at": "2026-12-14T21:25:01Z", "body": ""}]))
+        self.put("review-comments.json", [
+            {"user": {"login": "sonarqubecloud[bot]"}, "path": "migrations/18.0.2/pre.py", "line": 3,
+             "updated_at": "2026-12-14T21:25:01Z", "body": "Migration version clashes with 18.0.2 on the base"},
+            {"user": {"login": "sonarqubecloud[bot]"}, "path": "models/move.py", "line": None, "original_line": 40,
+             "updated_at": "2026-12-14T21:25:02Z", "body": "No backfill for the new column"}])
+        self.put("issue-comments.json", [
+            {"user": {"login": "jorge"}, "updated_at": "2026-12-14T21:05:00Z", "html_url": "https://x/pull/7#c1",
+             "body": "<!-- qa-evidence 0123456789abcdef -->\n## QA: 5 of 5 criteria pass"},
+            {"user": {"login": "jorge"}, "updated_at": "2026-12-14T21:06:00Z", "body": "/code-review"},
+            {"user": {"login": "jorge"}, "updated_at": "2026-12-14T21:07:00Z", "body": "<!-- agent-reply -->\nFixed in abc123."},
+            {"user": {"login": "github-actions[bot]"}, "updated_at": "2026-12-14T21:10:00Z", "html_url": "https://x/pull/7#c4",
+             "body": "Validação de Jira/branch falhou: o PR deve apontar para 'master'"},
+            {"user": {"login": "someone"}, "updated_at": "2026-12-14T20:00:00Z", "body": "an old comment, before the last push"}])
+
+    def test_watch_reports_a_changes_request_on_green_checks(self):
+        # issue 158: watch said TIMEOUT green, TEMPO told Jorge the PR was ready, and it merged with the findings open
+        self.put_pr824()
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"),
+                         "REVIEW: CHANGES_REQUESTED by github-actions[bot], sonarqubecloud[bot]; 6 new comments since "
+                         "the PR opened (someone 1, github-actions[bot] 2, sonarqubecloud[bot] 3)\n")
+        # comments only: COMMENTS, and it ends the wait before the window does
+        self.put("reviews.json", [])
+        self.put("pr.json", PR)
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"),
+                         "COMMENTS: 4 new since the PR opened (someone 1, github-actions[bot] 1, sonarqubecloud[bot] 2)\n")
+        # a red check wins: the CI round's collect reads the reviews too
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}]); self.put("checks.exit", "1")
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), "RED: ci-gate\n")
+
+    def test_watch_waits_for_pending_checks_before_reading_reviews(self):
+        self.put_pr824()
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pending"}]); self.put("checks.exit", "8")
+        out = self.ci("watch", "--poll", "0.5", "--max", "0.6")  # the last poll reads them: REVIEW wins over TIMEOUT
+        self.assertTrue(out.startswith("REVIEW: CHANGES_REQUESTED by "), out)
+        self.assertEqual(sum(1 for c in (self.tmp / "calls.txt").read_text().splitlines() if c.endswith("/reviews --paginate")), 1)
+
+    def test_ack_hides_what_was_read_and_a_standing_request_is_not_green(self):
+        self.put_pr824()
+        ack = self.tmp / "ci" / "reviews-read.txt"
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-14T21:25:02Z"],
+                           capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(r.stdout, "ACK: 2026-12-14T21:25:02Z\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
+                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
+                         "github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z)\n")
+        # an earlier ack never moves the cutoff back
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-01T00:00:00Z"],
+                       capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(ack.read_text(), "2026-12-14T21:25:02Z\n")
+        # a fix pushed after it: the bot approves the new head; nothing stands, the comments are old
+        self.put("reviews.json", [
+            {"user": {"login": "github-actions[bot]"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-14T21:20:00Z", "body": ""},
+            {"user": {"login": "github-actions[bot]"}, "state": "APPROVED", "submitted_at": "2026-12-15T08:30:00Z", "body": "ok"}])
+        self.put("pr.json", PR)
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
+                         "TIMEOUT: green (every check passed; the PR is not merged yet)\n")
+
+    def test_a_new_commit_never_hides_a_comment_that_was_not_acked(self):
+        # review of PR 160: RED at 10:05, the round's collect read nothing, a bot commented at 10:08 while TEMPO fixed
+        # the check, the fix was pushed at 10:20. The head's date moved past the comment: it was never reported, and a
+        # changes request from that window passed as already handled.
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        ack = self.tmp / "ci" / "reviews-read.txt"
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:00:00Z"],
+                       capture_output=True, text=True, env=self.env, timeout=60, check=True)
+        self.put("reviews.json", [{"user": {"login": "coderabbit[bot]"}, "state": "CHANGES_REQUESTED",
+                                   "submitted_at": "2026-12-15T10:07:00Z", "body": ""}])
+        self.put("review-comments.json", [])
+        self.put("issue-comments.json", [{"user": {"login": "coderabbit[bot]"}, "updated_at": "2026-12-15T10:08:00Z",
+                                          "body": "Bug: null deref in foo.py:12"}])
+        self.put("pr.json", {**PR, "headRefOid": "fix1020", "reviewDecision": "CHANGES_REQUESTED"})
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60", "--ack", ack),
+                         "REVIEW: CHANGES_REQUESTED by coderabbit[bot]; 1 new comments since 2026-12-15T10:00:00Z "
+                         "(coderabbit[bot] 1)\n")
+        self.assertNotIn("/commits/", (self.tmp / "calls.txt").read_text())  # the head's date plays no part
+        # once acked, the request that still stands is stale, and only then
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
+                       capture_output=True, text=True, env=self.env, timeout=60, check=True)
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
+                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
+                         "coderabbit[bot] (before 2026-12-15T10:08:00Z)\n")
+
+    def test_merged_names_what_was_still_open(self):
+        self.put_pr824()
+        self.put("pr.json", {**PR, "state": "MERGED", "reviewDecision": "CHANGES_REQUESTED"})
+        out = self.ci("watch", "--poll", "5", "--max", "60").splitlines()
+        self.assertEqual(out[-1], f"MERGED: {PR['url']}")
+        self.assertTrue(out[0].startswith("REVIEW-OPEN: REVIEW: CHANGES_REQUESTED by github-actions[bot], sonarqubecloud[bot]"), out)
+        # nothing open: the merge line alone; reviews unreadable: a WARN, and the merge still reported
+        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
+            self.put(f, [])
+        self.put("pr.json", {**PR, "state": "MERGED"})
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), f"MERGED: {PR['url']}\n")
+        self.put("review-comments.err", "gh: Not Found (HTTP 404)\n")
+        out = self.ci("watch", "--poll", "5", "--max", "60").splitlines()
+        self.assertEqual(out, ["WARN: reviews not read: gh api repos/{owner}/{repo}/pulls/7/comments: gh: Not Found (HTTP 404)",
+                               f"MERGED: {PR['url']}"])
+        # on an open green PR, unread reviews are not green
+        self.put("pr.json", PR)
+        self.assertIn("TIMEOUT: pending (reviews not read:", self.ci("watch", "--poll", "0.1", "--max", "0.1"))
+
+    def test_collect_writes_the_reviews_and_comments(self):
+        self.put_pr824()
+        out = self.tmp / "ci" / "round-1.md"
+        self.assertEqual(self.ci("collect", "--out", out, "--lines", "5"),
+                         f"CI: {out}  FAILED: 0  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 0  REVIEW: github-actions[bot], "
+                         "sonarqubecloud[bot]  COMMENTS: 6  UNTIL: 2026-12-14T21:25:02Z\n")
+        text = out.read_text()
+        self.assertIn("## PR reviews and comments since the PR opened", text)
+        self.assertIn("an old comment", text)  # no ack yet: everything counts
+        self.assertIn("1 alto: BUG001 account_move_payment.py:51", text)
+        self.assertIn("### inline comment by sonarqubecloud[bot] at 2026-12-14T21:25:01Z migrations/18.0.2/pre.py:3", text)
+        self.assertIn("models/move.py:40", text)
+        self.assertIn("o PR deve apontar para 'master'", text)
+        for ours in ("qa-evidence", "/code-review", "Fixed in abc123"):
+            self.assertNotIn(ours, text)
+
     def test_approvals_reads_rulesets_and_classic_protection(self):
         def approvals():
             r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "approvals", "--base", "main", "--repo", str(self.tmp)],
@@ -135,6 +284,17 @@ class Stub(unittest.TestCase):
         self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
         self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
         self.assertEqual(approvals(), "APPROVALS: UNKNOWN  WHY: gh api repos/{owner}/{repo}/rules/branches/main: gh: Not Found (HTTP 404)\n")
+
+    def test_watch_passes_a_check_known_red_on_the_base_and_names_it(self):
+        # issue 159: SonarCloud failed on every PR into the base; the orchestrator called RED green on its own
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "SonarCloud", "bucket": "fail"}])
+        self.put("checks.exit", "1")
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60", "--known-red", self.tmp / "none.txt"), "RED: SonarCloud\n")
+        self.put("known-red.txt", "SonarCloud\n\n")
+        self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--known-red", self.tmp / "known-red.txt"),
+                         "TIMEOUT: green (every check passed; the PR is not merged yet); red on the base too: SonarCloud\n")
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}, {"name": "SonarCloud", "bucket": "fail"}])
+        self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60", "--known-red", self.tmp / "known-red.txt"), "RED: ci-gate\n")
 
     def test_watch_survives_gh_that_does_not_answer(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n")
@@ -192,7 +352,7 @@ class Stub(unittest.TestCase):
             {"severity": "MEDIUM", "file": "lib/b.dart", "line": 1, "title": "Naming"}]})
         out = self.tmp / "ci" / "round-1.md"
         self.assertEqual(self.ci("collect", "--out", out, "--lines", "5"),
-                         f"CI: {out}  FAILED: 2  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0\n")
+                         f"CI: {out}  FAILED: 2  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0{NONE}\n")
         text = out.read_text()
         self.assertIn("Expected: 2 Actual: 3", text)
         self.assertNotIn("line 150", text)  # only the tail
@@ -220,7 +380,7 @@ class Stub(unittest.TestCase):
                  "server-int\tUNKNOWN STEP\t2026-11-25T10:02:59.9Z expected 2 to be 3\n"
                  "server-int\tUNKNOWN STEP\t2026-11-25T10:03:01.5Z ##[error]The operation was canceled.\n")
         out = self.tmp / "r.md"
-        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1\n")
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
         text = out.read_text()
         self.assertIn("failed step: Run pnpm test:int", text)
         self.assertIn("FAIL src/a.int-spec.ts > lists rows", text)
@@ -232,12 +392,12 @@ class Stub(unittest.TestCase):
         # a failed step with no lines in its window is no evidence; with nothing else in the round, nothing is
         self.put("joblog.txt", "")
         self.assertEqual(self.ci("collect", "--out", out),
-                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0\n")
+                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0{NONE}\n")
         self.assertNotIn("Run pnpm test:int (the job then cancelled its own run, so it shows as cancelled)\n- cancelled", out.read_text())
         # no job failed on its own (a runner died, or every job was stopped): that is NO-EVIDENCE again
         self.put("job-11.json", {"steps": [{"name": "Run pnpm test:int", "conclusion": "cancelled"}]})
         self.assertEqual(self.ci("collect", "--out", out),
-                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0\n")
+                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0{NONE}\n")
 
     def test_collect_finds_the_review_run_off_the_head(self):
         # pull_request_target runs on the base's head commit, so no run on the PR head holds the review
@@ -246,13 +406,13 @@ class Stub(unittest.TestCase):
         self.put("runs.json", [{"databaseId": 41, "displayTitle": PR["title"]}])
         self.put("review.json", {"findings": [{"severity": "CRITICAL", "file": "a.ts", "line": 2, "title": "Leak"}]})
         out = self.tmp / "r.md"
-        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 1  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0\n")
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 1  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0{NONE}\n")
         downloads = [c for c in (self.tmp / "calls.txt").read_text().splitlines() if c.startswith("run download")]
         self.assertTrue(downloads[0].startswith("run download 42 "), downloads)  # the link's run, tried first
         # no link: the pull_request_target run with the PR's title
         self.put("checks.json", [{"name": "ai-review", "bucket": "fail", "state": "FAILURE", "link": ""}])
         self.put("runs-prt.json", [{"databaseId": 40, "displayTitle": "another PR"}, {"databaseId": 42, "displayTitle": PR["title"]}])
-        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 1  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0\n")
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 1  BLOCKING: 1  NO-EVIDENCE: NIL  CANCELLED: 0{NONE}\n")
         self.assertNotIn("run download 40 ", (self.tmp / "calls.txt").read_text())
         # the review's own run has no artifact (an indeterminate review): an older run's findings do not count
         self.put("checks.json", [{"name": "ai-review", "bucket": "fail", "state": "FAILURE",

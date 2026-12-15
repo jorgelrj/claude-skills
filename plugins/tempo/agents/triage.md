@@ -56,3 +56,4 @@ Reply in 5 lines or fewer:
 - `TYPE: <type>  SIZE: <S|M|L>  ROUTE: <stages>  ESTIMATE: <minutes>`
 - `QUESTIONS: NIL` or the count, and how many are NEEDS-JORGE
 - `ASSUMPTIONS: NIL` or the count
+- Refused write: IF the environment refuses your Write or Edit of an output file the prompt names (any refusal but a `TEMPO guard:` denial, which means the path is wrong), THEN do not try it another way. Finish the rest of the work and reply as document-standard §7 says: first line `WRITE-REFUSED: <absolute path>[ <absolute path> ...]`, then your usual reply (the 5-line limit leaves the files out; its `CHECK:` reads `NOT RUN`), then each refused file whole, from a line `=== FILE <absolute path> ===` to a line `=== END FILE ===`. The orchestrator saves the files and runs the checker.
