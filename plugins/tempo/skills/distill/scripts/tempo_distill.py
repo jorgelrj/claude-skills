@@ -163,6 +163,15 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
             if err:
                 return "KEPT", f"PR state unknown ({err})"
             if state == "MERGED":
+                for e in (s.get("prs") or [])[1:]:  # the task's other PRs (orchestrator 3.12.3) ship with it
+                    st2, err2 = pr_state(repo, e["url"])
+                    if err2:
+                        return "KEPT", f"PR state unknown ({err2})"
+                    if st2 not in ("MERGED", "CLOSED"):
+                        return "KEPT", f"PR still {st2 or 'unknown'}: {e['url']}"
+                left = [f for f in (s.get("followups") or []) if f.get("status") == "OPEN"]
+                if left:
+                    return "KEPT", f"follow-up still open: {left[0].get('id')}: {left[0].get('text')}"
                 return "ELIGIBLE", "done, PR merged"
             if state != "CLOSED":
                 return "KEPT", f"PR still {state or 'unknown'}: {pr}"

@@ -144,6 +144,24 @@ class Eligibility(Base):
         self.assertIn("child T-001-s2", v["T-001"][1])
         self.assertFalse(v["T-001-s1"][0])
 
+    def test_a_second_open_pr_or_an_open_followup_keeps_the_task(self):
+        # issue 170: a task with a library PR besides its main one is not finished when the main one merged
+        d = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.prs["https://x/pull/2"] = "OPEN"
+        self.write_prs()
+        s = json.loads((d / "state.json").read_text())
+        s["prs"] = [{"url": "https://x/pull/1"}, {"url": "https://x/pull/2"}]
+        (d / "state.json").write_text(json.dumps(s))
+        ok, why = self.verdicts()["T-001"]
+        self.assertFalse(ok)
+        self.assertIn("PR still OPEN: https://x/pull/2", why)
+        self.prs["https://x/pull/2"] = "MERGED"
+        self.write_prs()
+        self.assertTrue(self.verdicts()["T-001"][0])
+        s["followups"] = [{"id": "F-1", "text": "move the pin", "status": "OPEN"}]
+        (d / "state.json").write_text(json.dumps(s))
+        self.assertIn("follow-up still open: F-1", self.verdicts()["T-001"][1])
+
     def test_slices_of_an_open_pr_are_kept(self):
         self.task("T-001", pr="https://x/pull/1", pr_state="OPEN")
         self.task("T-001-s1", parent="T-001")

@@ -35,6 +35,19 @@ Usage: tempo_state.py <command> <task-dir> [args]
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
              1.9.1)
+  pr        <dir> add URL [--base B] [--checkout DIR] [--depends-on URL]... | merged URL | closed URL | list
+                                                 (the task's pull requests, in one repo or several: `state.json` `prs`,
+                                                  each with repo, number, base branch, the local checkout the CI script
+                                                  runs in, depends_on (PRs that must merge first) and state OPEN, MERGED
+                                                  or CLOSED. `set --pr URL` still records the main PR, the first entry,
+                                                  and `pr` stays its URL. `add` is an upsert by URL; `merged` and
+                                                  `closed` record what CI-WAIT saw and print each follow-up that became
+                                                  ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
+  followup  <dir> add --text T [--after URL]... | done F-n | drop F-n --why TEXT | list [--ready]
+                                                 (work that waits on a PR merging, such as moving a dependency pin:
+                                                  `followups` in state.json, shown in state.md §1. `set --stage DONE`
+                                                  and `--status DONE` are refused while one is OPEN, unless
+                                                  --leave-open comes with it: the task ends with it named)
   synced    <dir> start|pr|merged [--result TEXT]
                                                  (record that the ticket sync for the event ran, with what it
                                                   printed. tempo_config.py sync --task runs it; shown in state.md §1)
@@ -192,11 +205,41 @@ def wo_line(k, v):
     return f"{k} | {v.get('worktree') or 'TBD'} | {v.get('branch') or 'TBD'} | {v.get('status') or 'ISSUED'}{took}"
 
 
+PR_URL = re.compile(r"^(?:https?://[^/]+/)?([^/\s]+/[^/\s]+)/pull/(\d+)")
+
+
+def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
+    """One entry of `prs`: where the PR is (repo, number), what it targets, and what must merge before it."""
+    m = PR_URL.match(str(url).strip())
+    repo, number = (m.group(1), int(m.group(2))) if m else (None, int(re.search(r"(\d+)\s*$", str(url)).group(1)) if re.search(r"(\d+)\s*$", str(url)) else None)
+    return {"url": str(url), "repo": repo, "number": number, "key": f"{repo.replace('/', '-')}-{number}" if repo else f"pr-{number}",
+            "base": base, "checkout": checkout, "depends_on": list(depends_on), "state": state}
+
+
+def migrate(s):
+    """A state.json written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
+    if "prs" not in s:
+        s["prs"] = [pr_entry(s["pr"], base=s.get("base_branch"))] if isinstance(s.get("pr"), str) and s["pr"] else []
+    s.setdefault("followups", [])
+    return s
+
+
+def find_pr(s, url):
+    """The entry for URL; a bare number matches one entry only."""
+    u = str(url).strip()
+    hit = [e for e in s["prs"] if e["url"] == u or (u.isdigit() and str(e.get("number")) == u)]
+    return hit[0] if len(hit) == 1 else None
+
+
+def followup_ready(s, f):
+    return f["status"] == "OPEN" and all((find_pr(s, u) or {}).get("state") == "MERGED" for u in f.get("after", []))
+
+
 def load(d):
     p = Path(d) / "state.json"
     if not p.is_file():
         sys.exit(f"tempo_state: {p} not found. Run `init`, or `adopt` for a task started before v0.3.0.")
-    return json.loads(p.read_text(encoding="utf-8"))
+    return migrate(json.loads(p.read_text(encoding="utf-8")))
 
 
 def save(d, s):
@@ -205,6 +248,15 @@ def save(d, s):
         tmp = d / f".{name}.{os.getpid()}.tmp"
         tmp.write_text(text, encoding="utf-8")
         tempo_os.replace(tmp, d / name)  # the dashboard reads both while a task runs: never a half-written file
+
+
+def pr_line(e):
+    return (f"Pull request (also): {e['url']} | repo {e.get('repo') or 'NIL'} | base {e.get('base') or 'NIL'} | {e.get('state', 'OPEN')}"
+            + (f" | depends on {', '.join(e['depends_on'])}" if e.get("depends_on") else ""))
+
+
+def pr_after(f):
+    return f" after {', '.join(f['after'])} merge{'s' if len(f['after']) == 1 else ''}" if f.get("after") else ""
 
 
 def render(s):
@@ -226,6 +278,8 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"Pull request: {s['pr']}"] if s.get("pr") else [])
+      + [pr_line(e) for e in s.get("prs", [])[1:]]
+      + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"])
     section(3, "Stage log", [log_line(e) for e in s["log"]] +
@@ -352,7 +406,7 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
               review_limit=3, qa_limit=3, review_extensions=1, autopilot=False, ci_limit=0):
     s = {"version": 1, "task": task, "flow": flow, "lane": None, "mode": mode, "title": title,
             "started": now(), "stage_since": now(), "base_branch": base_branch, "base_commit": base_commit,
-            "task_branch": task_branch, "parent": parent, "pr": None, "stage": "TRIAGE", "status": "RUNNING",
+            "task_branch": task_branch, "parent": parent, "pr": None, "prs": [], "followups": [], "stage": "TRIAGE", "status": "RUNNING",
             "log": [], "counters": {"review": 0, "review_limit": review_limit, "review_extensions": review_extensions,
                          "qa": 0, "qa_limit": qa_limit, "reissue": 0},
             "work_orders": {}, "waiting": None, "next": None, "agents": {}, "children": {},
@@ -518,6 +572,7 @@ def main(argv=None):
     s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
     s_.add_argument("--autopilot", choices=["on", "off"])
     s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
@@ -547,6 +602,12 @@ def main(argv=None):
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list"])
+    pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
+    pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
+    fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
+    fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
     sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
     sy.add_argument("--result", help="what the sync printed")
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
@@ -621,6 +682,11 @@ def main(argv=None):
         miss = a.stage and start_sync_missing(d, st, a.stage, a.mode or st.get("mode", "FULL"))
         if miss:
             sys.exit(miss)
+        if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
+            left = [f for f in st["followups"] if f["status"] == "OPEN"]
+            if left:
+                sys.exit("tempo_state: follow-up(s) still OPEN: " + "; ".join(f"{f['id']}{pr_after(f)}: {f['text']}" for f in left)
+                         + ". Do them and `followup done`, drop them with `followup drop --why`, or end the task with --leave-open.")
         if a.pr and (not st["log"] or st["log"][-1][-3] != "SHIP"):  # only a FOLD logs SHIP (3.12): the PR is its record
             st["log"].append([st.get("stage_since") or st["started"], now(), "SHIP", "pr.md", "PASS"])
             st["stage_since"] = now()
@@ -630,6 +696,18 @@ def main(argv=None):
             v = getattr(a, k)
             if v is not None:
                 st[k] = v
+        if a.pr:  # the main PR is the first entry of prs; a new URL (a renamed branch) replaces it
+            first = st["prs"][0] if st["prs"] else None
+            if not first or first["url"] != a.pr:
+                new = pr_entry(a.pr, base=(first or {}).get("base") or st["base_branch"], checkout=(first or {}).get("checkout"))
+                dupe = find_pr(st, a.pr)
+                if dupe:  # already listed as an extra: it becomes the main one
+                    st["prs"].remove(dupe)
+                    new = dupe
+                if first and not dupe:
+                    st["prs"][0] = new
+                else:
+                    st["prs"].insert(0, new)
         if a.task_branch: st["task_branch"] = a.task_branch
         if a.base_commit: st["base_commit"] = a.base_commit
         if a.review_limit is not None: st["counters"]["review_limit"] = a.review_limit
@@ -812,6 +890,69 @@ def main(argv=None):
             st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None,
                                       **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
         tracker(d, st)
+    elif a.cmd == "pr":
+        if a.action == "list":
+            for e in st["prs"]:
+                print(f"PR: {e['url']}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
+                      f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
+            if not st["prs"]:
+                print("PR: NIL")
+            return 0
+        if not a.url:
+            sys.exit(f"tempo_state: pr {a.action} needs the PR's URL")
+        e = find_pr(st, a.url)
+        if a.action == "add":
+            if not PR_URL.match(a.url.strip()):
+                sys.exit(f"tempo_state: pr add needs the PR's full URL (https://github.com/<owner>/<repo>/pull/<n>), got {a.url!r}")
+            for u in a.depends_on:
+                if not find_pr(st, u):
+                    sys.exit(f"tempo_state: --depends-on {u}: not one of the task's PRs; add it first")
+            if e:
+                if a.base: e["base"] = a.base
+                if a.checkout: e["checkout"] = a.checkout
+                e["depends_on"] = sorted(set(e["depends_on"]) | {find_pr(st, u)["url"] for u in a.depends_on})
+            else:
+                e = pr_entry(a.url, base=a.base, checkout=a.checkout, depends_on=[find_pr(st, u)["url"] for u in a.depends_on])
+                st["prs"].append(e)
+                if not st.get("pr"):
+                    st["pr"] = e["url"]
+        else:
+            if not e:
+                sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")
+            e["state"] = "MERGED" if a.action == "merged" else "CLOSED"
+        print(f"PR: {e['url']}  STATE: {e['state']}  PRS: {len(st['prs'])}")
+        for f in st["followups"]:
+            if followup_ready(st, f):
+                print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
+    elif a.cmd == "followup":
+        if a.action == "list":
+            for f in st["followups"]:
+                if not a.ready or followup_ready(st, f):
+                    print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{'  READY' if followup_ready(st, f) else ''}{pr_after(f)}: {f['text']}")
+            if not st["followups"]:
+                print("FOLLOWUP: NIL")
+            return 0
+        if a.action == "add":
+            if not a.text:
+                sys.exit("tempo_state: followup add needs --text")
+            urls = []
+            for u in a.after:
+                e = find_pr(st, u)
+                if not e:
+                    sys.exit(f"tempo_state: --after {u}: not one of the task's PRs; `pr add` it first")
+                urls.append(e["url"])
+            f = {"id": f"F-{len(st['followups']) + 1}", "text": a.text, "after": urls, "status": "OPEN"}
+            st["followups"].append(f)
+        else:
+            f = next((x for x in st["followups"] if x["id"] == a.id), None)
+            if not f:
+                sys.exit(f"tempo_state: no follow-up {a.id!r} (`followup list`)")
+            if a.action == "drop":
+                if not a.why:
+                    sys.exit("tempo_state: followup drop needs --why")
+                f["why"] = a.why
+            f["status"] = "DONE" if a.action == "done" else "DROPPED"
+        print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{pr_after(f)}: {f['text']}")
     elif a.cmd == "synced":
         st.setdefault("synced", {})[a.event] = {"at": now(), "result": a.result}
     elif a.cmd == "tracker":

@@ -49,6 +49,22 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
                                         foreground under the 110 s cap instead.
+  settle  --pr N [--repo DIR] [--pr M [--repo DIR2]]... [--poll S] [--max S]
+                                        the end-of-run check for a task with one or several PRs (orchestrator 3.12.3):
+                                        poll every OPEN PR until none has a check pending (a PR merged or closed
+                                        is not waited on), then print per PR one line and per red check one line:
+                                          PR <n> <url>: OPEN|MERGED|CLOSED  base <branch>  green <g>  pending <p>  red <r>
+                                          RED <n> <check>: NEW (<why>)            passes on the PR's own base branch, or
+                                                                                   the base has no such check
+                                          RED <n> <check>: PRE-EXISTING (<why>)   fails on the PR's own base branch too
+                                          RED <n> <check>: UNKNOWN (<why>)        the base's result could not be read
+                                        and last one verdict line:
+                                          SETTLED: <k> PRs, none pending; red: <new> new, <pre> pre-existing, <unknown> unknown
+                                          TIMEOUT: pending <n>: <checks>; ...      --max (default 3600) ended first
+                                        --repo pairs with --pr in order (one --repo serves every PR; none: this folder).
+                                        Each PR is compared with its own base branch (`gh pr view` baseRefName), in its
+                                        own repo, so PRs in different repos never share a result. It reads checks only:
+                                        `watch` reads reviews and comments.
   collect --pr N --out FILE [--lines N] [--artifact NAME] [--ack FILE]
                                         write the evidence of the red checks to FILE: the last --lines lines
                                         (default 80) of `gh run view --log-failed` per failed job, and the
@@ -111,7 +127,7 @@ def gh(cwd, *args, ok=(0,)):
 
 
 def pr_view(cwd, pr):
-    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision"))
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision,baseRefName"))
 
 
 def pr_checks(cwd, pr):
@@ -347,6 +363,68 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
         time.sleep(poll)
 
 
+def base_result(cwd, base, check):
+    """How `check` ended on the head of the base branch: ('fail'|'pass', why), or ('unknown', why) when it cannot be read."""
+    try:
+        runs, out, dec, i = [], gh(cwd, "api", f"repos/{{owner}}/{{repo}}/commits/{base}/check-runs", "--paginate").strip(), json.JSONDecoder(), 0
+        while i < len(out):
+            obj, i = dec.raw_decode(out, i)
+            runs += obj.get("check_runs", []) if isinstance(obj, dict) else []
+            while i < len(out) and out[i].isspace():
+                i += 1
+        hit = [r for r in runs if r.get("name") == check]
+        if hit:
+            bad = [r for r in hit if r.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required", "startup_failure")]
+            return ("fail", f"fails on {base}") if bad else ("pass", f"passes on {base}")
+        st = json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/commits/{base}/status") or "{}")
+        hit = [s for s in st.get("statuses", []) if s.get("context") == check]
+        if hit:
+            return ("fail", f"fails on {base}") if hit[0].get("state") in ("failure", "error") else ("pass", f"passes on {base}")
+        return "pass", f"{base} has no such check"
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        return "unknown", f"could not read {base}: {e}"
+
+
+def settle(targets, poll, max_s):
+    """Wait until no OPEN PR of targets [(cwd, pr)] has a check pending, then report each red check against its PR's own base."""
+    end, rows = time.time() + max_s, []
+    while True:
+        rows, pending, last = [], [], time.time() + poll > end
+        for cwd, pr in targets:
+            try:
+                head, checks = pr_view(cwd, pr), pr_checks(cwd, pr)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                rows.append((cwd, pr, None, [], f"gh did not answer: {e}")); pending.append(f"{pr}: (gh did not answer)")
+                continue
+            rows.append((cwd, pr, head, checks, None))
+            if head.get("state") == "OPEN":
+                wait = [c.get("name") or "?" for c in checks if c.get("bucket") == "pending"]
+                if wait or not checks:
+                    pending.append(f"{pr}: {', '.join(wait) or '(no checks reported yet)'}")
+        if not pending or last:
+            break
+        time.sleep(poll)
+    counts = {"new": 0, "pre": 0, "unknown": 0}
+    for cwd, pr, head, checks, err in rows:
+        if head is None:
+            print(f"PR {pr}: UNKNOWN  ({err})"); continue
+        base = head.get("baseRefName") or "?"
+        n = lambda *b: sum(1 for c in checks if c.get("bucket") in b)
+        print(f"PR {pr} {head.get('url') or ''}: {head.get('state')}  base {base}  green {n('pass', 'skipping')}  pending {n('pending')}  red {n('fail', 'cancel')}")
+        for c in checks:
+            if c.get("bucket") not in ("fail", "cancel"):
+                continue
+            res, why = base_result(cwd, base, c.get("name")) if base != "?" else ("unknown", "the PR's base branch is unknown")
+            kind = {"fail": "PRE-EXISTING", "pass": "NEW"}.get(res, "UNKNOWN")
+            counts[{"fail": "pre", "pass": "new"}.get(res, "unknown")] += 1
+            print(f"RED {pr} {c.get('name')}: {kind} ({why})")
+    if pending:
+        print(f"TIMEOUT: pending {'; '.join(pending)}")
+    else:
+        print(f"SETTLED: {len(rows)} PRs, none pending; red: {counts['new']} new, {counts['pre']} pre-existing, {counts['unknown']} unknown")
+    return 0
+
+
 def review_findings(data):
     """CRITICAL and HIGH findings from a review JSON: a list, or an object with a findings list."""
     items = data.get("findings", []) if isinstance(data, dict) else data
@@ -545,6 +623,11 @@ def main(argv=None):
     s = sp.add_parser("approvals")
     s.add_argument("--base", required=True)
     s.add_argument("--repo", default=".")
+    s = sp.add_parser("settle")
+    s.add_argument("--pr", action="append", required=True)
+    s.add_argument("--repo", action="append", default=[])
+    s.add_argument("--poll", type=float, default=60)
+    s.add_argument("--max", type=float, default=3600)
     s = sp.add_parser("ack")
     s.add_argument("--file", required=True)
     s.add_argument("--until", required=True)
@@ -566,6 +649,11 @@ def main(argv=None):
     try:
         if a.cmd == "approvals":
             return approvals(a.repo, a.base)
+        if a.cmd == "settle":
+            repos = a.repo or ["."]
+            if len(repos) not in (1, len(a.pr)):
+                raise ValueError("settle: give one --repo, or one per --pr")
+            return settle(list(zip(repos * len(a.pr) if len(repos) == 1 else repos, a.pr)), a.poll, a.max)
         if a.cmd == "ack":
             return ack_until(a.file, a.until)
         if a.cmd == "watch":
