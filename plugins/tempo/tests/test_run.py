@@ -180,7 +180,107 @@ class BeforeRun(Base):
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
                             "test ! -e ran"], cwd=wt, capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("CONFIG: not resolved, so worktree.before_run and limits are skipped: ", r.stdout)
+        self.assertIn("CONFIG: not resolved, so env, worktree.before_run and limits are skipped: ", r.stdout)
+
+
+def needs_config(test):
+    """Skip when tempo_config.py cannot run here (no uv, and no PyYAML or jsonschema)."""
+    if not shutil.which("uv"):
+        try:
+            import jsonschema, yaml  # noqa: F401
+        except ImportError:
+            return unittest.skip("tempo_config.py needs uv, or PyYAML and jsonschema")(test)
+    return test
+
+
+class Env(BeforeRun):
+    """#157: a run sees the toolchain the config's commands see, and the tree's own tool folders."""
+
+    def test_the_prefix_is_the_one_tempo_config_cmd_prints(self):
+        env = {"PATH": "${HOME}/.local/share/fnm/aliases/default/bin:${PATH}", "Q": 'a "b" `c` \\d'}
+        cfgdir = PLUGIN / "skills" / "config" / "scripts"
+        code = ("import sys; sys.argv = ['x']; sys.path.insert(0, %r); import tempo_config; "
+                "print(tempo_config.env_prefix(%r), end='')" % (str(cfgdir), env))
+        runner = ["uv", "run", "--quiet", "--with", "pyyaml", "--with", "jsonschema", "python"] if shutil.which("uv") else [sys.executable]
+        r = subprocess.run([*runner, "-c", code], capture_output=True, text=True)
+        if r.returncode:
+            self.skipTest("tempo_config.py cannot be imported here: " + r.stderr[-200:])
+        self.assertEqual(tempo_run.env_prefix(env), r.stdout)
+        self.assertEqual(tempo_run.env_prefix({}), "")
+
+    def test_with_env_exports_the_env_once_then_puts_tool_folders_first(self):
+        env = {"A": "1"}
+        pre = tempo_run.env_prefix(env)
+        self.assertEqual(tempo_run.with_env(["pnpm", "x"], {}, []), ["pnpm", "x"])  # nothing to add: unchanged
+        self.assertEqual(tempo_run.with_env(["pnpm", "run", "a b"], env, []), [pre + "pnpm run 'a b'"])
+        self.assertEqual(tempo_run.with_env([pre + "melos run test"], env, []), [pre + "melos run test"])  # from `cmd`: once
+        self.assertEqual(tempo_run.with_env(["flutter test"], {}, [Path("/w/.fvm/flutter_sdk/bin")]),
+                         ['export PATH="/w/.fvm/flutter_sdk/bin:$PATH"; flutter test'])
+
+    def test_tool_folders_are_the_tree_s_own(self):
+        main, wt = self.repo()
+        pkg = wt / "server" / "src"
+        for d in ("node_modules/.bin", "server/node_modules/.bin", "server/src", "flutter-client/.fvm/flutter_sdk/bin"):
+            (wt / d).mkdir(parents=True)
+        (self.tmp / "node_modules" / ".bin").mkdir(parents=True)  # above the tree: never
+        nm = lambda *p: wt.joinpath(*p, "node_modules", ".bin")
+        fvm = wt / "flutter-client" / ".fvm" / "flutter_sdk" / "bin"
+        self.assertEqual(tempo_tool(pkg, wt), [nm("server"), nm(), fvm])
+        self.assertEqual(tempo_tool(wt, wt), [nm(), fvm])
+        (wt / "server" / ".fvm" / "flutter_sdk" / "bin").mkdir(parents=True)  # the nearest pin wins
+        self.assertEqual(tempo_tool(pkg, wt)[-1], wt / "server" / ".fvm" / "flutter_sdk" / "bin")
+        self.assertEqual(tempo_tool(self.tmp / "nogit", None), [])
+
+    @needs_config
+    def test_a_task_run_gets_the_config_env_and_the_tree_s_tools(self):
+        main, wt = self.repo()
+        d = main / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        (d.parent / "config.yaml").write_text(
+            "version: 1\nenv:\n  PATH: ${env:HOME}/tempo-test-bin:${env:PATH}\n  TEMPO_T: from config\n"
+            "worktree:\n  env:\n    TEMPO_W: wt\n  before_run:\n    - test \"$TEMPO_W\" = wt\n")
+        bin_ = wt / "node_modules" / ".bin"
+        bin_.mkdir(parents=True)
+        (bin_ / "tempo-tool").write_text("#!/bin/sh\necho tool ran\n")
+        (bin_ / "tempo-tool").chmod(0o755)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
+                            "sh", "-c", 'echo "T=$TEMPO_T W=${TEMPO_W:-unset} P=$PATH"; tempo-tool'],
+                           cwd=wt, capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("BEFORE RUN", r.stdout)  # the step saw worktree.env
+        self.assertIn("T=from config W=unset P=" + str(bin_.resolve()) + ":" + os.environ["HOME"] + "/tempo-test-bin:", r.stdout)
+        self.assertIn("tool ran", r.stdout)
+
+
+def tempo_tool(where, top):
+    return [p.resolve() for p in tempo_run.tool_dirs(where, top)]
+
+
+class Tree(BeforeRun):
+    """#157: an integrator's check ran in the main checkout, so its TREE named the wrong commit."""
+
+    def test_a_task_run_in_the_main_checkout_with_task_worktrees_is_refused(self):
+        main, wt = self.repo()
+        d = main / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        run = lambda cwd, *a: subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), *a,
+                                              "--max", "0", "--", "pwd"], cwd=cwd, capture_output=True, text=True, env=self.env)
+        self.assertEqual(run(main).returncode, 0)  # no worktree of this task yet
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(self.tmp / "T-001-int")], check=True)
+        r = run(main)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith(f"WRONG TREE: {main.as_posix()} is the main checkout"), r.stdout)
+        self.assertIn("T-001-int", r.stdout)
+        self.assertEqual(len(self.events(d, "run")), 1)  # nothing ran
+        r = run(main, "--in", self.tmp / "T-001-int")  # from the wrong folder, run in the right tree
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"  AT: {(self.tmp / 'T-001-int').as_posix()}", r.stdout.splitlines()[1])
+        self.assertIn(str(self.tmp / "T-001-int"), r.stdout.split("TAIL:")[1])
+        self.assertEqual(run(self.tmp, "--in", main).returncode, 0)  # the main checkout on purpose
+        self.assertEqual(run(wt).returncode, 0)  # another linked worktree is not the main checkout
+        r = run(main, "--in", self.tmp / "missing")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no such folder", r.stderr)
 
 
 class Lock(Base):
@@ -369,18 +469,19 @@ class Summary(Base):
         d = repo / ".tempo" / "T-001"  # the task folder inside the repo, not ignored: TEMPO's own files never dirty it
         d.mkdir(parents=True)
         r = self.run_in(repo, "exit 0", "--task", d)
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean", r.stdout)
+        at = f"  AT: {repo.as_posix()}"
+        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
         self.assertEqual([(e["head"], e["clean"]) for e in self.events(d)], [(head, True)])
         (repo / "sub").mkdir()
         r = self.run_in(repo / "sub", "exit 0")  # a run in a subfolder still sees a change at the top
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean", r.stdout)
+        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
         (repo / "a.txt").write_text("changed")
         r = self.run_in(repo / "sub", "exit 0")
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty", r.stdout)
+        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty{at}", r.stdout)
         git("checkout", "a.txt")
         (repo / "new.txt").write_text("untracked")  # an untracked file makes the tree dirty
         r = self.run_in(repo, "exit 0")
-        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty", r.stdout)
+        self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} dirty{at}", r.stdout)
         out = self.tmp / "nogit"
         out.mkdir()
         r = self.run_in(out, "exit 0")

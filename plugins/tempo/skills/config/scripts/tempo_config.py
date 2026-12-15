@@ -985,8 +985,48 @@ SETUP_NAMES = {".fvm", ".env", ".env.local", ".env.development", ".env.developme
                "GoogleService-Info.plist"}
 
 
+# Git-ignored dependency folders an install makes: name -> (a manifest beside it, the install that makes it, an example).
+DEP_DIRS = {
+    "node_modules": (("package.json",), r"\b(npm|pnpm|yarn|bun)\b", "pnpm install"),
+    "Pods": (("Podfile",), r"\bpod\s+install\b", "pod install"),
+    ".venv": (("pyproject.toml", "requirements.txt"), r"\b(uv\s+sync|pip3?\s+install|poetry\s+install|venv)\b", "uv sync"),
+}
+ELSEWHERE = re.compile(r"(^|[\s;&(])(cd|pushd)\s|\s(--prefix|--dir|-C|--cwd|--project-directory)[\s=]")
+
+
+def js_workspaces(repo):
+    """The package globs of the repo's root JS workspace: pnpm-workspace.yaml packages, else package.json workspaces."""
+    try:
+        data = load_yaml(Path(repo, "pnpm-workspace.yaml")) or {}
+        if data.get("packages"):
+            return [str(x) for x in data["packages"]]
+    except (OSError, ConfigError, AttributeError):
+        pass
+    try:
+        ws = json.loads(Path(repo, "package.json").read_text(encoding="utf-8")).get("workspaces") or []
+        return [str(x) for x in (ws.get("packages") or [] if isinstance(ws, dict) else ws)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def setup_installs(repo, cfg, rel):
+    """Whether a worktree.setup line installs the dependency folder `rel`: an install line that names its parent folder,
+    or, for the top folder and the members of the root JS workspace, an install line that runs at the worktree root."""
+    name, parent = rel.split("/")[-1], rel.rpartition("/")[0]
+    lines = [x for x in ((cfg.get("worktree") or {}).get("setup") or []) if re.search(DEP_DIRS[name][1], x)]
+    if parent and any(re.search(r"(^|[\s/'\"=])" + re.escape(parent) + r"(/|$|[\s'\";&)])", x) for x in lines):
+        return True
+    at_root = any(not ELSEWHERE.search(x) for x in lines)
+    if not parent or not at_root:
+        return at_root and not parent
+    globs = js_workspaces(repo) if name == "node_modules" else []
+    return any(fnmatch_path(parent, re.sub(r"^\./", "", g.strip()).rstrip("/").removesuffix("/**")) for g in globs if not g.startswith("!"))
+
+
 def worktree_gaps(repo, cfg):
-    """Warn about ignored setup files in the checkout that worktree.copy/link do not bring into a worktree."""
+    """Warn about ignored setup files in the checkout that worktree.copy/link do not bring into a worktree, and about
+    ignored dependency folders (node_modules, Pods, .venv beside their manifest) that neither those nor a
+    worktree.setup install line bring."""
     if not repo:
         return []
     out = subprocess.run(["git", "-C", str(repo), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
@@ -994,17 +1034,27 @@ def worktree_gaps(repo, cfg):
     if out.returncode != 0:
         return []
     w = cfg.get("worktree") or {}
-    covered = [c.rstrip("/") for c in (w.get("copy") or []) + (w.get("link") or [])]
-    gaps = []
+    covered = [c.strip().strip("/") for c in (w.get("copy") or []) + (w.get("link") or [])]
+    gaps, deps = [], []
     for rel in out.stdout.splitlines():
         rel = rel.rstrip("/")
         parts = rel.split("/")
-        if parts[-1] not in SETUP_NAMES or parts[0] == ".tempo" or "node_modules" in parts:
+        if parts[0] == ".tempo" or any(rel == c or rel.startswith(c + "/") for c in covered):
             continue
-        if not any(rel == c or rel.startswith(c + "/") for c in covered):
+        if parts[-1] in DEP_DIRS and not any(x in DEP_DIRS for x in parts[:-1]):
+            if any(Path(repo, *parts[:-1], m).is_file() for m in DEP_DIRS[parts[-1]][0]) and not setup_installs(repo, cfg, rel):
+                deps.append(rel)
+            continue
+        if parts[-1] in SETUP_NAMES and "node_modules" not in parts:
             gaps.append(rel)
-    return [f"{g} is git-ignored, so a new worktree will not have it; add it to worktree.link (or worktree.copy)"
-            for g in sorted(gaps)]
+    def install(rel):
+        parent, example = rel.rpartition("/")[0], DEP_DIRS[rel.split("/")[-1]][2]
+        return f"cd {parent} && {example}" if parent else example
+    return ([f"{g} is git-ignored, so a new worktree will not have it; add it to worktree.link (or worktree.copy)"
+             for g in sorted(gaps)] +
+            [f"{d} is a git-ignored dependency folder and no worktree.setup line installs it, so a new worktree will not "
+             f"have it; add a worktree.setup line that installs it (`{install(d)}`), or add it to worktree.link"
+             for d in sorted(deps)])
 
 
 def exclude_line(rel):

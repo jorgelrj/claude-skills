@@ -760,3 +760,13 @@ TEMPO read a project's docs but never wrote them, so they drifted from the code 
 - A question about why something was chosen also offers `Unknown: write TO BE COMPLETED`.
 - There is no cap: it asks as many questions as the docs need, with follow-up rounds until no gap is left. The plan's approval is the last question.
 - Without the tool, the questions come in one numbered message with options and a recommendation each.
+
+### Runs see the config's toolchain and their own tree (#157)
+
+On a long macOS run, builders could not find `pnpm`, `flutter` or `melos` under `tempo_run.py`, a worktree lacked a git-ignored `node_modules` that `check` never named, and an integrator's check ran in the main checkout, so its TREE named the wrong commit.
+
+- **The config's env.** With `--task`, `tempo_run.py` exports the config's `env` before the command, the same prefix `tempo_config.py cmd` prints (once: a line from `cmd` already has it). `worktree.before_run` steps get `env` plus `worktree.env`, as setup lines do.
+- **The tree's own tools.** Every run puts the tree's `node_modules/.bin` folders (from the run folder up to the git top, nearest first) and the FVM-pinned Flutter SDK (`.fvm/flutter_sdk/bin`, nearest up, else the shallowest under the top, two levels down) first on PATH.
+- **`--in DIR` and `AT:`.** A run can name its folder (`--in <worktree>`), so an agent's Bash folder resetting to the main checkout no longer matters. `TREE:` ends with `AT: <top>`, the tree it ran in. With `--task` and no `--in`, a run in a main checkout that has worktrees of this task is refused with `WRONG TREE` (exit 2) and nothing runs; `--in <main checkout>` runs there on purpose. Builder, integrator, QA and reproducer pass `--in`, and the integrator records only runs whose `AT:` is its integration worktree.
+- **Dependency folders.** `tempo_config.py check` warns about a git-ignored `node_modules`, `Pods` or `.venv` beside its manifest (`package.json`, `Podfile`, `pyproject.toml` or `requirements.txt`) that no `worktree.link` or `worktree.copy` covers and no `worktree.setup` install line makes: a line naming its folder (`cd image-resizer && pnpm install`, `pnpm --dir x install`), or, for the top folder and the members of the root JS workspace, an install at the worktree root.
+- **zsh.** Agents and the orchestrator write each script out in full in every command, or define a shell function: zsh does not split `$CFG` into words, so `CFG="uv run ..."; $CFG check` fails there.

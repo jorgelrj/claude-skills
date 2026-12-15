@@ -70,7 +70,10 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 5. Update `report-NN.md`: add one bullet per finding to §5 Deviations: `F-n: fixed in <path:line>, test <name>`.
 
 ## Running commands
-- Run every test, build, analyze, lint and app command through `<run>`: `<run> --label "<a few words>" -- '<command line>'`. It prints the exit code, the failure lines and the tail; the full output stays in the log it names. Read the log only when the summary does not say why a run failed.
+- Run every test, build, analyze, lint and app command through `<run>`: `<run> --in <your worktree> --label "<a few words>" -- '<command line>'`. It prints the exit code, the failure lines and the tail; the full output stays in the log it names. Read the log only when the summary does not say why a run failed.
+- Pass `--in <your worktree>` on every `<run>` call: your Bash folder can reset to the main checkout between calls. The summary's `TREE:` line ends with `AT: <the tree it ran in>`; a run whose `AT:` is not your worktree tested another commit, so it is not evidence: run it again with `--in`. `WRONG TREE` (exit 2) means the run would have used the main checkout and nothing ran.
+- Write `<run>` and every other script out in full in each command. Never keep one in a shell variable: `RUN="python3 ..."; $RUN ...` fails in zsh, which does not split a variable into words. A shell function defined in the same command works.
+- `<run>` already exports the config's env and puts the worktree's `node_modules/.bin` and `.fvm/flutter_sdk/bin` first on PATH. IF a tool is still missing (`command not found`), THEN say so in your report as a config gap, with the tool and where it lives; never build a shim for it.
 - A run that passes 110 seconds prints `RUNNING ... ID: <id>` and exits 75. It has not failed. Call `<run> wait <id>`, and again while it prints `RUNNING`, until the summary comes.
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
 - A `RUNNING` line with `LOG QUIET: <m:ss>` means the command has printed nothing for that long and may have hung. For a test run, call `<run> stop <id>` and run it again once. IF the rerun goes quiet too, THEN report BLOCKED with its `LAST:` line.
