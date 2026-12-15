@@ -177,6 +177,15 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("ticket", "--text", "POD-3: see #215"), "TICKET: POD-3\nTRACKER: jira\n")  # --text unchanged
         self.cfg("ticket", "nonsense words", code=1)
 
+    def test_ticket_key_reads_a_jira_shaped_key_with_no_tracker_and_picks_the_newest_version(self):  # review of #168
+        d = lambda v: self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / v / "skills" / "atlassian-multi" / "scripts"
+        for v in ("0.10.0", "0.9.0"):
+            d(v).mkdir(parents=True)
+            (d(v) / "atl.py").write_text(f"print('v{v}')\n")
+        os.utime(d("0.10.0") / "atl.py", (1, 1))  # 0.9.0 is newer by mtime, 0.10.0 by version
+        self.assertEqual(self.cfg("ticket", "AV-1"), "v0.10.0\n")  # the default config: tracker none
+        self.assertEqual(self.cfg("ticket", "--text", "AV-1"), "TICKET: NONE\n")
+
     def test_ticket_key_fails_loudly_when_the_plugin_is_missing_or_errors(self):  # #164
         self.write(OLD.split("task:")[0] + TRACKERS)
         out = self.cfg("ticket", "POD-3", code=2)  # CLAUDE_CONFIG_DIR is empty

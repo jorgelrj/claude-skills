@@ -74,6 +74,10 @@ Commands:
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
+  ticket  KEY                            print the ticket's full body: Jira through the newest installed
+                                         atlassian-multi's atl.py (found in the plugin cache, no PATH needed;
+                                         a Jira-shaped key reads even with no tracker set), GitHub through
+                                         gh. Failure prints TICKET-READ: FAILED <why, fix> and exits 1 or 2
   sync    start|pr|merged --text REQUEST [--task DIR] [--check]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
@@ -353,7 +357,9 @@ def atl_script():
     """The newest installed atlassian-multi atl.py, or None."""
     cache = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "plugins" / "cache"
     hits = list(cache.glob("*/atlassian-multi/*/skills/atlassian-multi/scripts/atl.py"))
-    return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
+    # newest by parsed version (0.10.0 beats 0.9.0), the way the atl shim picks; mtime only breaks a tie
+    ver = lambda p: ([int(x) for x in re.findall(r"\d+", p.parents[3].name)], p.stat().st_mtime)
+    return max(hits, key=ver) if hits else None
 
 
 JIRA_KEY = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
@@ -364,8 +370,8 @@ def read_ticket(cfg, cwd, key):
     Never a silent skip: when the body cannot be read, the text starts with `TICKET-READ: FAILED` and says why and how to fix it."""
     key = key.strip()
     found, tr = find_ticket(cfg, key)
-    if not found and JIRA_KEY.fullmatch(key.upper()):
-        found, tr = key.upper(), {"type": "jira"}  # a Jira-shaped key with no tracker configured still reads
+    if (not found or tr["type"] not in ("jira", "github")) and JIRA_KEY.fullmatch((found or key).upper()):
+        found, tr = (found or key).upper(), {"type": "jira"}  # a Jira-shaped key with no (or `none`) tracker still reads
     if not found:
         return 1, f"TICKET-READ: FAILED {key} matches no tracker's ticket_pattern (task.trackers); read it by hand and say so"
     key = found

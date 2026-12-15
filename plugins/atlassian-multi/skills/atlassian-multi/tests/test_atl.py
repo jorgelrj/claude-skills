@@ -559,6 +559,67 @@ class AtlTest(unittest.TestCase):
         self.assertIn("atlassian-multi is not installed", r.stderr)
 
     @unittest.skipIf(os.name == "nt", "posix shim")
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_shim_marker_must_be_exact_and_symlinks_are_handled(self):
+        env, home, binp = self.shim_env()
+        binp.mkdir(parents=True)
+        f = binp / "atl"
+        f.write_text("#!/bin/sh\n# mentions atl-shim in passing\necho mine\n")  # a substring is not the marker
+        self.assertIn("is not an atl shim", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        f.unlink()
+        f.symlink_to(home / "gone" / "atl.py")  # dangling
+        self.assertIn("is a symlink to", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        self.assertTrue(f.is_symlink())
+        f.unlink()
+        f.symlink_to(ATL)  # the old README `ln -s`
+        out = self.atl("init", "--no-accounts", env=env).stdout
+        self.assertIn("migrating the old symlink", out)
+        self.assertFalse(f.is_symlink())
+        self.assertTrue(ATL.exists())  # the target was not written through
+        self.assertIn("python3", ATL.read_text()[:30])
+        d = binp / "atl"
+        d.unlink()
+        d.mkdir()
+        for extra in ([], ["--force"]):
+            r = self.atl("init", "--no-accounts", *extra, env=env, ok=False)
+            self.assertIn("is a directory", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_malformed_project_files_refuse_cleanly(self):
+        self.add_both()
+        for bad in ({"jira": {"project": ["DB"]}}, {"jira": {"project": 5}}, {"confluence": {"space": {}}},
+                    {"account": 3}):
+            self.project_file(bad)
+            r = self.atl("jira", "search", ok=False)
+            self.assertIn("must be a string", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        (self.cwd / ".atlassian.json").write_text("[]")
+        self.assertIn("must hold a JSON object", self.atl("jira", "search", ok=False).stderr)
+        repo = self.cwd / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".atlassian.json").write_text("[]")
+        r = self.atl("init", "--no-shim", "--project", "DB", cwd=repo, ok=False)
+        self.assertIn("is not an atl project file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_doctor_verifies_what_is_on_path_and_quotes_fish_paths(self):
+        env, home, binp = self.shim_env()
+        foreign = home / "foreign"
+        foreign.mkdir()
+        (foreign / "atl").write_text("#!/bin/sh\necho other\n")
+        (foreign / "atl").chmod(0o755)
+        self.fake_plugin(home, "1.0.0", "p")
+        r = self.atl("doctor", env={**env, "PATH": f"{foreign}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("NOT an atlassian-multi atl", r.stdout)
+        self.assertIn("a foreign `atl` is on PATH", r.stdout)
+        launcher = self.atl("doctor", env={**env, "PATH": f"{ATL.parents[3] / 'bin'}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("the plugin's bin launcher", launcher.stdout)
+        spaced = {**env, "ATL_BIN_DIR": str(home / "my bin"), "SHELL": "/usr/bin/fish"}
+        self.assertIn(f"fish_add_path '{home / 'my bin'}'", self.atl("init", "--no-accounts", env=spaced).stdout)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
     def test_doctor_reports_path_version_and_accounts(self):
         env, home, binp = self.shim_env()
         r = self.atl("doctor", env=env, ok=False)
@@ -575,6 +636,7 @@ class AtlTest(unittest.TestCase):
         r = self.atl("doctor", env=env2)
         self.assertIn("account:   work", r.stdout)
         self.assertIn("jira ok", r.stdout)
+        self.assertIn("(the atl shim, resolves to plugin version 1.2.3)", r.stdout)
         self.assertIn("problems:  none", r.stdout)
         self.assertIn("problems:", self.atl("init", "--check", env=env2).stdout)
 

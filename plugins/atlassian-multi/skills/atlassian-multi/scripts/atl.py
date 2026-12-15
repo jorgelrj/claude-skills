@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -181,7 +182,10 @@ def load_project_file(start=None):
     jira, conf = raw.get("jira") or {}, raw.get("confluence") or {}
     if not isinstance(jira, dict) or not isinstance(conf, dict):
         die(f"{f}: 'jira' and 'confluence' must be objects")
-    clean = lambda v: str(v).strip().upper() if v else None
+    for label, value in (("account", raw.get("account")), ("jira.project", jira.get("project")),
+                         ("confluence.space", conf.get("space"))):
+        if value is not None and not isinstance(value, str):
+            die(f"{f}: {label} must be a string (comma-separated keys), not {type(value).__name__}")
     account = raw.get("account")
     return f, {"account": str(account).strip() if account else None,
                "project": ",".join(split_keys(jira.get("project"))) or None,
@@ -1044,9 +1048,9 @@ def cmd_api(args):
 
 # --------------------------------------------------------------------------- init, doctor, config
 
-SHIM_MARK = "atl-shim"
+SHIM_MARK = "# atl-shim: written by `atl init`. Finds the newest installed atlassian-multi plugin each time it runs,"
 SHIM_TEMPLATE = r"""#!/usr/bin/env python3
-# atl-shim: written by `atl init`. Finds the newest installed atlassian-multi plugin each time it runs,
+__MARK__
 # so plugin updates never break it. Delete this file to remove it; `atl init` rewrites it.
 import os
 import re
@@ -1100,23 +1104,37 @@ def shim_file():
 
 
 def shim_text():
-    return SHIM_TEMPLATE.replace("__FALLBACK__", repr(str(Path(__file__).resolve())))
+    return SHIM_TEMPLATE.replace("__MARK__", SHIM_MARK).replace("__FALLBACK__", repr(str(Path(__file__).resolve())))
+
+
+def is_shim_text(text):
+    """True only when the file's second line is exactly the marker `atl init` writes."""
+    return text.splitlines()[1:2] == [SHIM_MARK]
 
 
 def install_shim(force=False):
     """Writes the shim (and atl.cmd on Windows). Returns 'installed', 'updated' or 'unchanged'."""
     f = shim_file()
+    if f.is_dir() and not f.is_symlink():
+        die(f"{f} is a directory; remove or move it, then run `atl init` again")
     f.parent.mkdir(parents=True, exist_ok=True)
     text = shim_text()
     state = "installed"
+    if f.is_symlink():
+        target = os.readlink(f)
+        if f.exists() and Path(target).name == "atl.py" and not f.is_dir():
+            print(f"migrating the old symlink {f} -> {target} (it points at one versioned file) to the shim")
+            f.unlink()
+        elif force:
+            f.unlink()
+        else:
+            die(f"{f} is a symlink to {target}{'' if f.exists() else ' (missing)'}, not an atl shim; remove it, or re-run with --force")
     if f.exists():
-        old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
-        if SHIM_MARK not in old and not force:
+        old = f.read_text(encoding="utf-8", errors="replace")
+        if not is_shim_text(old) and not force:
             die(f"{f} exists and is not an atl shim; remove it, or re-run with --force")
         state = "unchanged" if old == text and os.access(f, os.X_OK) else "updated"
     if state != "unchanged":
-        if f.is_symlink():
-            f.unlink()  # never write through a symlink into a plugin cache
         f.write_text(text, encoding="utf-8")
         f.chmod(0o755)
     if is_windows():
@@ -1148,7 +1166,7 @@ def path_line(d):
     shell = os.path.basename(os.environ.get("SHELL", ""))
     shown = str(d).replace(str(Path.home()), "$HOME", 1)
     if shell == "fish":
-        return f"fish_add_path {d}"
+        return f"fish_add_path {shlex.quote(str(d))}"
     rc = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
     return f"echo 'export PATH=\"{shown}:$PATH\"' >> {rc}"
 
@@ -1188,6 +1206,8 @@ def write_project_file(cfg, args):
             data = json.loads(f.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
             die(f"{f} is not valid JSON: {e}")
+        if not isinstance(data, dict) or any(k in data and not isinstance(data[k], dict) for k in ("jira", "confluence")):
+            die(f"{f} is not an atl project file (a JSON object with 'jira' and 'confluence' objects); fix or remove it")
     if args.account:
         data["account"] = args.account
     if projects:
@@ -1232,7 +1252,7 @@ def cmd_init(args):
 def cmd_doctor(args):
     problems = []
     f = shim_file()
-    if f.is_file() and SHIM_MARK in f.read_text(encoding="utf-8", errors="replace"):
+    if f.is_file() and is_shim_text(f.read_text(encoding="utf-8", errors="replace")):
         print(f"shim:      {f}")
         target, why = shim_resolves()
         if target:
@@ -1244,7 +1264,26 @@ def cmd_doctor(args):
         print(f"shim:      not installed ({f}); `atl init` installs it")
     found = shutil.which("atl")
     if found:
-        print(f"on PATH:   {found}")
+        text = Path(found).read_text(encoding="utf-8", errors="replace") if Path(found).is_file() else ""
+        real = Path(os.path.realpath(found))
+        if is_shim_text(text):
+            kind, cmd = "the atl shim", [sys.executable, found]
+        elif real.parent.name == "bin" and (real.parent.parent / "skills" / "atlassian-multi" / "scripts" / "atl.py").is_file():
+            kind, cmd = "the plugin's bin launcher", None
+        else:
+            kind, cmd = None, None
+        if kind:
+            version = ""
+            if cmd:
+                env = {**os.environ, "ATL_SHIM_WHICH": "1"}
+                r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+                version = f", resolves to plugin version {Path(r.stdout.strip()).parents[3].name}" if r.returncode == 0 and r.stdout.strip() else ""
+            else:
+                version = f", plugin version {real.parents[1].name}"
+            print(f"on PATH:   {found} ({kind}{version})")
+        else:
+            print(f"on PATH:   {found} is NOT an atlassian-multi atl (a foreign command shadows it); remove it, or put {shim_dir()} first on PATH")
+            problems.append("a foreign `atl` is on PATH")
     else:
         d = shim_dir()
         hint = f" ({d} is not on PATH; add it with: {path_line(d)})" if f.is_file() and not on_path(d) else " (run `atl init`)"
