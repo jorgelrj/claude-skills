@@ -370,7 +370,7 @@ def read_ticket(cfg, cwd, key):
     Never a silent skip: when the body cannot be read, the text starts with `TICKET-READ: FAILED` and says why and how to fix it."""
     key = key.strip()
     found, tr = find_ticket(cfg, key)
-    if (not found or tr["type"] not in ("jira", "github")) and JIRA_KEY.fullmatch((found or key).upper()):
+    if (not found or tr["type"] == "none") and JIRA_KEY.fullmatch((found or key).upper()):
         found, tr = (found or key).upper(), {"type": "jira"}  # a Jira-shaped key with no (or `none`) tracker still reads
     if not found:
         return 1, f"TICKET-READ: FAILED {key} matches no tracker's ticket_pattern (task.trackers); read it by hand and say so"

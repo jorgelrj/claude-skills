@@ -620,6 +620,39 @@ class AtlTest(unittest.TestCase):
         self.assertIn(f"fish_add_path '{home / 'my bin'}'", self.atl("init", "--no-accounts", env=spaced).stdout)
 
     @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_doctor_accepts_the_legacy_symlink_and_reports_an_unreadable_atl(self):
+        env, home, binp = self.shim_env()
+        legacy = home / "legacy"
+        legacy.mkdir()
+        (legacy / "atl").symlink_to(ATL)
+        r = self.atl("doctor", env={**env, "PATH": f"{legacy}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("legacy symlink", r.stdout)
+        self.assertIn("run `atl init` to migrate", r.stdout)
+        self.assertNotIn("foreign", r.stdout)
+        locked = home / "locked"
+        locked.mkdir()
+        (locked / "atl").write_text("#!/bin/sh\n")
+        (locked / "atl").chmod(0o111)
+        if os.access(locked / "atl", os.R_OK):
+            self.skipTest("running as a user that reads anything")
+        r = self.atl("doctor", env={**env, "PATH": f"{locked}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("cannot be read", r.stdout)
+        self.assertIn("unreadable", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_init_only_migrates_symlinks_to_a_plugin_atl_py(self):
+        env, home, binp = self.shim_env()
+        binp.mkdir(parents=True)
+        other = home / "x" / "atl.py"
+        other.parent.mkdir()
+        other.write_text("print(1)\n")
+        (binp / "atl").symlink_to(other)
+        self.assertIn("is a symlink to", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        self.assertTrue((binp / "atl").is_symlink())
+        self.assertEqual(other.read_text(), "print(1)\n")
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
     def test_doctor_reports_path_version_and_accounts(self):
         env, home, binp = self.shim_env()
         r = self.atl("doctor", env=env, ok=False)

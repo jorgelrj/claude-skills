@@ -186,6 +186,15 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("ticket", "AV-1"), "v0.10.0\n")  # the default config: tracker none
         self.assertEqual(self.cfg("ticket", "--text", "AV-1"), "TICKET: NONE\n")
 
+    def test_ticket_key_of_another_configured_tracker_is_not_sent_to_jira(self):  # re-review of #168
+        self.write(OLD.split("task:")[0] + "task:\n  trackers:\n    - type: linear\n      ticket_pattern: \"\\\\b(ENG-\\\\d+)\\\\b\"\n")
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.2.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True)
+        (d / "atl.py").write_text("print('JIRA')\n")
+        out = self.cfg("ticket", "ENG-12", code=1)
+        self.assertIn("TICKET-READ: FAILED no reader for tracker type linear", out)
+        self.assertNotIn("JIRA", out)
+
     def test_ticket_key_fails_loudly_when_the_plugin_is_missing_or_errors(self):  # #164
         self.write(OLD.split("task:")[0] + TRACKERS)
         out = self.cfg("ticket", "POD-3", code=2)  # CLAUDE_CONFIG_DIR is empty

@@ -1107,6 +1107,12 @@ def shim_text():
     return SHIM_TEMPLATE.replace("__MARK__", SHIM_MARK).replace("__FALLBACK__", repr(str(Path(__file__).resolve())))
 
 
+def is_plugin_atl_py(path):
+    """True for an atlassian-multi plugin's own .../atlassian-multi/.../scripts/atl.py."""
+    p = Path(path)
+    return p.name == "atl.py" and p.parent.name == "scripts" and "atlassian-multi" in p.parts
+
+
 def is_shim_text(text):
     """True only when the file's second line is exactly the marker `atl init` writes."""
     return text.splitlines()[1:2] == [SHIM_MARK]
@@ -1122,7 +1128,7 @@ def install_shim(force=False):
     state = "installed"
     if f.is_symlink():
         target = os.readlink(f)
-        if f.exists() and Path(target).name == "atl.py" and not f.is_dir():
+        if f.exists() and is_plugin_atl_py(os.path.realpath(f)):
             print(f"migrating the old symlink {f} -> {target} (it points at one versioned file) to the shim")
             f.unlink()
         elif force:
@@ -1264,20 +1270,33 @@ def cmd_doctor(args):
         print(f"shim:      not installed ({f}); `atl init` installs it")
     found = shutil.which("atl")
     if found:
-        text = Path(found).read_text(encoding="utf-8", errors="replace") if Path(found).is_file() else ""
+        try:
+            text = Path(found).read_text(encoding="utf-8", errors="replace") if Path(found).is_file() else ""
+        except OSError as e:
+            text = None
+            print(f"on PATH:   {found} cannot be read ({e.strerror or e})")
+            problems.append("the `atl` on PATH is unreadable")
         real = Path(os.path.realpath(found))
-        if is_shim_text(text):
+        if text is None:
+            kind, cmd = "unreadable", None
+        elif is_plugin_atl_py(real):
+            kind, cmd = "legacy symlink to one plugin version's atl.py; run `atl init` to migrate it to the shim", None
+        elif is_shim_text(text):
             kind, cmd = "the atl shim", [sys.executable, found]
         elif real.parent.name == "bin" and (real.parent.parent / "skills" / "atlassian-multi" / "scripts" / "atl.py").is_file():
             kind, cmd = "the plugin's bin launcher", None
         else:
             kind, cmd = None, None
-        if kind:
+        if kind == "unreadable":
+            pass
+        elif kind:
             version = ""
             if cmd:
                 env = {**os.environ, "ATL_SHIM_WHICH": "1"}
                 r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
                 version = f", resolves to plugin version {Path(r.stdout.strip()).parents[3].name}" if r.returncode == 0 and r.stdout.strip() else ""
+            elif is_plugin_atl_py(real):
+                version = f", plugin version {real.parents[3].name}"
             else:
                 version = f", plugin version {real.parents[1].name}"
             print(f"on PATH:   {found} ({kind}{version})")
