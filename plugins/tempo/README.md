@@ -807,7 +807,7 @@ Sessions kept logging "I didn't read the card body, because atl isn't on this sh
 - **Ticket sync follows the ledger.** `tempo_ticket.py cards` prints `READY`, `HOLD` or `MOVED` per card. A child card moves to code review (`sync pr`) or to its merged status only when every one of its items is `DONE`; the ticket itself only when the whole ledger is. A held card is named, with the items that hold it, in the progress line (orchestrator 1.10.2.2). A card with no item (an empty ledger, or a child no item names, passed with `cards --card`) holds too, and a held sync is recorded in the state (`synced --result HOLD`).
 - **`/tempo:ticket <KEY>`** answers "what's done, what's left" from the ledger: the items left with their owners, which cards the sync may move, and the tasks that worked on the key. `refresh` adds scope the tracker gained.
 
-### Several PRs per task (unreleased, #170, #171)
+### Several PRs per task (0.43.1, #170, #171)
 
 **A task that opened a second PR, in a dependency's repo, watched and reported only the main one.** The state held a single PR, so the orchestrator opened the library PR by hand, outside the task's model. CI-WAIT watched only the main PR, the end-of-run report came after its first verdict with a check still running on the other, that PR's red lint and test checks (pre-existing on its base) were neither compared nor named, and nobody read its reviews or comments.
 
