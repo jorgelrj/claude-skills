@@ -166,6 +166,39 @@ class Config(unittest.TestCase):
         self.assertIn("trackers replaces tracker and ticket_pattern", self.cfg("check", code=1))
 
 
+    def test_ticket_key_reads_the_body_through_the_plugin_cache_without_atl_on_path(self):  # #164
+        self.write(OLD.split("task:")[0] + TRACKERS)
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.2.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True)
+        (d / "atl.py").write_text("import sys\nprint('BODY of', sys.argv[3], '|', ' '.join(sys.argv[1:3]))\n")
+        self.env["PATH"] = os.pathsep.join(p for p in self.env["PATH"].split(os.pathsep) if not shutil.which("atl", path=p))
+        self.assertIsNone(shutil.which("atl", path=self.env["PATH"]))  # a bare `atl` would fail here
+        self.assertEqual(self.cfg("ticket", "POD-3"), "BODY of POD-3 | jira get\n")
+        self.assertEqual(self.cfg("ticket", "--text", "POD-3: see #215"), "TICKET: POD-3\nTRACKER: jira\n")  # --text unchanged
+        self.cfg("ticket", "nonsense words", code=1)
+
+    def test_ticket_key_fails_loudly_when_the_plugin_is_missing_or_errors(self):  # #164
+        self.write(OLD.split("task:")[0] + TRACKERS)
+        out = self.cfg("ticket", "POD-3", code=2)  # CLAUDE_CONFIG_DIR is empty
+        self.assertIn("TICKET-READ: FAILED POD-3: atlassian-multi is not installed", out)
+        self.assertIn("atl init", out)
+        self.assertIn("without flagging", out)
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.2.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True)
+        (d / "atl.py").write_text("import sys\nsys.exit('atl: no account named')\n")
+        out = self.cfg("ticket", "POD-3", code=2)
+        self.assertIn("TICKET-READ: FAILED POD-3: atl: no account named", out)
+        self.assertIn("atl doctor", out)
+
+    def test_triage_and_orchestrator_never_skip_a_ticket_body_silently(self):  # #164
+        root = CONFIG.parent.parent
+        triage = (root / "agents" / "triage.md").read_text()
+        orch = (root / "skills" / "orchestrator" / "SKILL.md").read_text()
+        for text in (triage, orch):
+            self.assertIn("ticket <KEY>", text)
+            self.assertIn("TICKET-READ: FAILED", text)
+        self.assertIn("never a bare `atl`", triage)
+
     def test_final_targets_print_with_final_critical_or_full_only(self):
         self.write(OLD.replace("    run: critical\n", "    run: final\n"))  # e2e becomes final; web keeps the advisory default
         e2e = "e2e\tcd app && melos run e2e\n"

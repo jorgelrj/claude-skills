@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 VERSION = "0.1.0"
+PROJECT_FILE = ".atlassian.json"
 ISSUE_KEY_RE = re.compile(r"^([A-Z][A-Z0-9_]+)-\d+$", re.I)
 
 
@@ -149,6 +151,59 @@ def resolve_alias(cfg, explicit=None, keys=(), kind="projects", site=None, hint=
     if len(owners) > 1:
         die(f"{' and '.join(evidence)} exist on several accounts ({', '.join(sorted(owners))}); pass -a <alias>")
     return owners.pop()
+
+
+# --------------------------------------------------------------------------- project file
+
+
+def find_project_file(start=None):
+    """The nearest .atlassian.json walking up from start (default: the current directory), or None."""
+    d = Path(start or os.getcwd()).resolve()
+    for p in [d, *d.parents]:
+        f = p / PROJECT_FILE
+        if f.is_file():
+            return f
+    return None
+
+
+def load_project_file(start=None):
+    """(path, settings) of the project file, or (None, {}). Settings: account, project, space (each str or None).
+    The file holds no secrets: {"account": "work", "jira": {"project": "AV"}, "confluence": {"space": "ENG"}}."""
+    f = find_project_file(start)
+    if not f:
+        return None, {}
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        die(f"{f} is not valid JSON: {e}")
+    if not isinstance(raw, dict):
+        die(f"{f} must hold a JSON object")
+    jira, conf = raw.get("jira") or {}, raw.get("confluence") or {}
+    if not isinstance(jira, dict) or not isinstance(conf, dict):
+        die(f"{f}: 'jira' and 'confluence' must be objects")
+    clean = lambda v: str(v).strip().upper() if v else None
+    account = raw.get("account")
+    return f, {"account": str(account).strip() if account else None,
+               "project": ",".join(split_keys(jira.get("project"))) or None,
+               "space": ",".join(split_keys(conf.get("space"))) or None}
+
+
+def apply_default(args, field, label):
+    """When the command names no target, take it from the project file. An explicit target never gets here.
+    Says on stderr where the default came from, and remembers the file's account so routing can check it."""
+    path, st = load_project_file()
+    if not st.get(field):
+        return False
+    setattr(args, field, st[field])
+    args._default_account = st["account"]
+    print(f"atl: using {label} {st[field]} from {path}", file=sys.stderr)
+    return True
+
+
+def check_default_account(args, alias):
+    want = getattr(args, "_default_account", None)
+    if want and not args.account and alias != want:
+        die(f"the project file sets account '{want}', but its project/space routes to '{alias}'; fix {PROJECT_FILE} or pass -a")
 
 
 # --------------------------------------------------------------------------- http
@@ -483,6 +538,16 @@ def cmd_accounts_list(args):
 
 def cmd_accounts_which(args):
     cfg = load_config()
+    if not args.key:
+        path, st = load_project_file()
+        if not (st.get("project") or st.get("space")):
+            die(f"name keys, or set jira.project / confluence.space in a {PROJECT_FILE} (none found from {os.getcwd()})")
+        for field, kind, label in (("project", "projects", "project"), ("space", "spaces", "space")):
+            if st.get(field):
+                alias = resolve_alias(cfg, args.account or st["account"], keys=split_keys(st[field]), kind=kind)
+                a = cfg["accounts"][alias]
+                print(f"{label} {st[field]} (from {path}): {alias} ({a['site']}, {a['email']})")
+        return
     keys = [project_of(k) if ISSUE_KEY_RE.match(k) else k for k in args.key]
     alias = resolve_alias(cfg, args.account, keys=keys, kind="spaces" if args.space else "projects")
     a = cfg["accounts"][alias]
@@ -556,6 +621,7 @@ def jira_client(args, key=None, project=None, url=None, hint="name a project (-p
     cfg = load_config()
     keys = [project_of(key) if key else None] + split_keys(project)
     alias = resolve_alias(cfg, args.account, keys=keys, kind="projects", site=url, hint=hint)
+    check_default_account(args, alias)
     return Client(alias, cfg["accounts"][alias], dry_run=args.dry_run)
 
 
@@ -588,6 +654,8 @@ def fmt_issue_line(issue):
 
 
 def cmd_jira_search(args):
+    if not args.project:
+        apply_default(args, "project", "project") or die("name a project (-p KEY), or set jira.project in " + PROJECT_FILE)
     c = jira_client(args, project=args.project)
     where, order = split_order_by(args.jql)
     jql = scope_clause("project", split_keys(args.project))
@@ -671,6 +739,8 @@ def build_issue_fields(c, args, creating):
 
 
 def cmd_jira_create(args):
+    if not args.project:
+        apply_default(args, "project", "project") or die("name a project (-p KEY), or set jira.project in " + PROJECT_FILE)
     c = jira_client(args, project=args.project)
     fields = build_issue_fields(c, args, creating=True)
     r = c.request("POST", "/rest/api/2/issue", body={"fields": fields})
@@ -796,6 +866,7 @@ def cmd_jira_users(args):
 def conf_client(args, space=None, url=None, hint="give a page URL or --space KEY, or pass -a <alias>"):
     cfg = load_config()
     alias = resolve_alias(cfg, args.account, keys=split_keys(space), kind="spaces", site=url, hint=hint)
+    check_default_account(args, alias)
     return Client(alias, cfg["accounts"][alias], dry_run=args.dry_run)
 
 
@@ -823,6 +894,8 @@ def cmd_conf_spaces(args):
 def cmd_conf_search(args):
     if not args.cql and not args.text:
         die("give a CQL query or --text")
+    if not args.space:
+        apply_default(args, "space", "space") or die("name a space (--space KEY), or set confluence.space in " + PROJECT_FILE)
     if args.cql:
         where, order = split_order_by(args.cql)
         clauses = [f"({where})"] if where else []
@@ -876,7 +949,7 @@ def cmd_conf_children(args):
 
 def cmd_conf_create(args):
     if not args.space and not args.parent:
-        die("give --space or --parent")
+        apply_default(args, "space", "space") or die("give --space or --parent, or set confluence.space in " + PROJECT_FILE)
     parent_id, url = page_id_from(args.parent) if args.parent else (None, None)
     c = conf_client(args, space=args.space, url=url)
     if args.space:
@@ -969,13 +1042,251 @@ def cmd_api(args):
         print(r)
 
 
+# --------------------------------------------------------------------------- init, doctor, config
+
+SHIM_MARK = "atl-shim"
+SHIM_TEMPLATE = r"""#!/usr/bin/env python3
+# atl-shim: written by `atl init`. Finds the newest installed atlassian-multi plugin each time it runs,
+# so plugin updates never break it. Delete this file to remove it; `atl init` rewrites it.
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FALLBACK = __FALLBACK__
+
+
+def newest():
+    cache = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "plugins" / "cache"
+    hits = list(cache.glob("*/atlassian-multi/*/skills/atlassian-multi/scripts/atl.py"))
+
+    def key(p):
+        ver = p.parents[3].name
+        return ([int(x) for x in re.findall(r"\d+", ver)], p.stat().st_mtime)
+
+    if hits:
+        return max(hits, key=key)
+    return Path(FALLBACK) if FALLBACK and Path(FALLBACK).is_file() else None
+
+
+script = newest()
+if not script:
+    sys.exit("atl: atlassian-multi is not installed. Run: claude plugin install atlassian-multi@jorgelrj-skills")
+if os.environ.get("ATL_SHIM_WHICH"):
+    print(script)
+    sys.exit(0)
+try:
+    sys.exit(subprocess.call([sys.executable, str(script)] + sys.argv[1:]))
+except KeyboardInterrupt:
+    sys.exit(130)
+"""
+
+
+def is_windows():
+    return os.name == "nt"
+
+
+def shim_dir():
+    if os.environ.get("ATL_BIN_DIR"):
+        return Path(os.environ["ATL_BIN_DIR"]).expanduser()
+    if is_windows():
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "atl" / "bin"
+    return Path.home() / ".local" / "bin"
+
+
+def shim_file():
+    return shim_dir() / ("atl-shim.py" if is_windows() else "atl")
+
+
+def shim_text():
+    return SHIM_TEMPLATE.replace("__FALLBACK__", repr(str(Path(__file__).resolve())))
+
+
+def install_shim(force=False):
+    """Writes the shim (and atl.cmd on Windows). Returns 'installed', 'updated' or 'unchanged'."""
+    f = shim_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    text = shim_text()
+    state = "installed"
+    if f.exists():
+        old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        if SHIM_MARK not in old and not force:
+            die(f"{f} exists and is not an atl shim; remove it, or re-run with --force")
+        state = "unchanged" if old == text and os.access(f, os.X_OK) else "updated"
+    if state != "unchanged":
+        if f.is_symlink():
+            f.unlink()  # never write through a symlink into a plugin cache
+        f.write_text(text, encoding="utf-8")
+        f.chmod(0o755)
+    if is_windows():
+        cmd = f.parent / "atl.cmd"
+        body = '@echo off\r\npython "%~dp0atl-shim.py" %*\r\n'
+        if not cmd.exists() or cmd.read_text() != body:
+            cmd.write_text(body)
+    return state
+
+
+def shim_resolves():
+    """The atl.py the installed shim runs now, or (None, why)."""
+    f = shim_file()
+    r = subprocess.run([sys.executable, str(f)], env={**os.environ, "ATL_SHIM_WHICH": "1"},
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return None, (r.stderr.strip() or "the shim failed")
+    return r.stdout.strip(), None
+
+
+def on_path(d):
+    want = os.path.realpath(str(d))
+    return any(e and os.path.realpath(e) == want for e in os.environ.get("PATH", "").split(os.pathsep))
+
+
+def path_line(d):
+    if is_windows():
+        return f'setx PATH "%PATH%;{d}"'
+    shell = os.path.basename(os.environ.get("SHELL", ""))
+    shown = str(d).replace(str(Path.home()), "$HOME", 1)
+    if shell == "fish":
+        return f"fish_add_path {d}"
+    rc = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
+    return f"echo 'export PATH=\"{shown}:$PATH\"' >> {rc}"
+
+
+def git_top():
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def infer_project(cfg):
+    """The Jira project most branch names (current and recent) carry, when an account has it, else None."""
+    r = subprocess.run(["git", "for-each-ref", "--count=30", "--sort=-committerdate", "--format=%(refname:short)",
+                        "refs/heads"], capture_output=True, text=True)
+    cur = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True)
+    names = (cur.stdout.splitlines() if cur.returncode == 0 else []) * 3 + (r.stdout.splitlines() if r.returncode == 0 else [])
+    known = {k for a in cfg["accounts"].values() for k in a.get("projects", [])}
+    counts = {}
+    for n in names:
+        for m in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9_]+)-\d+", n):
+            k = m.group(1).upper()
+            if k in known:
+                counts[k] = counts.get(k, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def write_project_file(cfg, args):
+    projects, spaces = split_keys(args.project), split_keys(args.space)
+    if projects:
+        resolve_alias(cfg, args.account, keys=projects, kind="projects")
+    if spaces:
+        resolve_alias(cfg, args.account, keys=spaces, kind="spaces")
+    top = git_top() or Path.cwd()
+    f = top / PROJECT_FILE
+    data = {}
+    if f.exists():
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            die(f"{f} is not valid JSON: {e}")
+    if args.account:
+        data["account"] = args.account
+    if projects:
+        data.setdefault("jira", {})["project"] = ",".join(projects)
+    if spaces:
+        data.setdefault("confluence", {})["space"] = ",".join(spaces)
+    f.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {f} (no secrets; safe to commit)")
+
+
+def cmd_init(args):
+    if args.check:
+        return cmd_doctor(args)
+    if not args.no_shim:
+        d = shim_dir()
+        state = install_shim(args.force)
+        print(f"shim {state}: {shim_file()}")
+        if not on_path(d):
+            print(f"warning: {d} is not on your PATH, so `atl` will not be found. Add it with:\n    {path_line(d)}\n"
+                  "then open a new terminal.")
+        target, why = shim_resolves()
+        print(f"resolves to: {target}" if target else f"warning: the shim cannot find atlassian-multi: {why}")
+    cfg = load_config()
+    if not cfg["accounts"] and not args.no_accounts:
+        if sys.stdin.isatty():
+            if input("No account yet. Add one now? [y/N] ").strip().lower() == "y":
+                alias = input("alias (e.g. work): ").strip()
+                site = input("site (acme or acme.atlassian.net): ").strip()
+                email = input("login email: ").strip()
+                main(["accounts", "add", alias, "--site", site, "--email", email])  # prompts for the token, hidden
+                cfg = load_config()
+        else:
+            print("no account yet: run `atl accounts add <alias> --site <site> --email <email>` in your terminal")
+    if args.project or args.space:
+        write_project_file(cfg, args)
+    elif cfg["accounts"] and git_top() and not find_project_file():
+        guess = infer_project(cfg)
+        if guess:
+            print(f"this repo's branches mention project {guess}; to set it as the default here: atl init --project {guess}")
+
+
+def cmd_doctor(args):
+    problems = []
+    f = shim_file()
+    if f.is_file() and SHIM_MARK in f.read_text(encoding="utf-8", errors="replace"):
+        print(f"shim:      {f}")
+        target, why = shim_resolves()
+        if target:
+            print(f"resolves:  {target}  (plugin version {Path(target).parents[3].name})")
+        else:
+            print(f"resolves:  NO ({why})")
+            problems.append("the shim cannot find the plugin")
+    else:
+        print(f"shim:      not installed ({f}); `atl init` installs it")
+    found = shutil.which("atl")
+    if found:
+        print(f"on PATH:   {found}")
+    else:
+        d = shim_dir()
+        hint = f" ({d} is not on PATH; add it with: {path_line(d)})" if f.is_file() and not on_path(d) else " (run `atl init`)"
+        print(f"on PATH:   NO{hint}")
+        problems.append("atl is not on PATH")
+    cfg = load_config()
+    if not cfg["accounts"]:
+        print(f"accounts:  none (config: {config_path()})")
+        problems.append("no accounts")
+    for alias in sorted(cfg["accounts"]):
+        status = whoami(Client(alias, cfg["accounts"][alias]))
+        ok = status["jira"]["ok"] or status["confluence"]["ok"]
+        detail = ", ".join(f"{p} {'ok' if s['ok'] else 'FAIL'}" for p, s in status.items())
+        print(f"account:   {alias} ({cfg['accounts'][alias]['site']}): {detail}")
+        if not ok:
+            problems.append(f"account {alias} fails")
+    path, st = load_project_file()
+    print(f"project:   {path}" if path else f"project:   no {PROJECT_FILE} found from {os.getcwd()}")
+    print("problems:  " + ("; ".join(problems) if problems else "none"))
+    sys.exit(1 if problems else 0)
+
+
+def cmd_config_show(args):
+    path, st = load_project_file()
+    if args.json:
+        return emit_json({"file": str(path) if path else None, **st})
+    if not path:
+        print(f"no {PROJECT_FILE} found from {os.getcwd()}; commands need an explicit -p / --space / key")
+        return
+    print(f"file:             {path}")
+    print(f"account:          {st['account'] or '-'}")
+    print(f"jira.project:     {st['project'] or '-'}")
+    print(f"confluence.space: {st['space'] or '-'}")
+
+
 # --------------------------------------------------------------------------- cli
 
 
 def build_parser():
     # Global flags are accepted both before and after the subcommand.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("-a", "--account", default=argparse.SUPPRESS, help="account alias; required when the command names no project, space or URL")
+    common.add_argument("-a", "--account", default=argparse.SUPPRESS, help="account alias; required when the command names no project, space or URL (and the project file sets none)")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print raw JSON")
     common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS,
                         help="send reads, but print writes instead of sending them")
@@ -983,7 +1294,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="atl", parents=[common], description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"atl {VERSION}")
-    groups = p.add_subparsers(dest="group", required=True, metavar="{accounts,jira,conf,api}")
+    groups = p.add_subparsers(dest="group", required=True, metavar="{accounts,jira,conf,config,init,doctor,api}")
 
     def sub(parent, name, func, help_text, aliases=()):
         sp = parent.add_parser(name, parents=[common], help=help_text, description=help_text, aliases=list(aliases))
@@ -1012,7 +1323,7 @@ def build_parser():
     sp.add_argument("--force", action="store_true", help="overwrite an existing alias")
     sub(a, "list", cmd_accounts_list, "list accounts (tokens are never printed)", aliases=["ls"])
     sp = sub(a, "which", cmd_accounts_which, "show which account issue/project keys (or --space keys) route to")
-    sp.add_argument("key", nargs="+", help="issue or project keys, or space keys with --space")
+    sp.add_argument("key", nargs="*", help="issue or project keys, or space keys with --space; none = the project file's defaults")
     sp.add_argument("--space", action="store_true", help="treat keys as Confluence space keys")
     sp = sub(a, "edit", cmd_accounts_edit, "change an account's site, email, token or routing keys")
     sp.add_argument("alias")
@@ -1036,7 +1347,7 @@ def build_parser():
     j = jira.add_subparsers(dest="cmd", required=True)
     sp = sub(j, "search", cmd_jira_search, "search issues with JQL")
     sp.add_argument("jql", nargs="?", default="ORDER BY updated DESC")
-    sp.add_argument("-p", "--project", required=True,
+    sp.add_argument("-p", "--project",
                     help="project key(s), comma-separated; scopes the JQL and picks the account")
     sp.add_argument("-n", "--limit", type=int, default=25)
     sp.add_argument("--fields", help="comma-separated fields to return (with --json)")
@@ -1054,7 +1365,7 @@ def build_parser():
                         help="any field; VALUE is parsed as JSON when possible (repeatable)")
 
     sp = sub(j, "create", cmd_jira_create, "create an issue")
-    sp.add_argument("-p", "--project", required=True, help="project key; picks the account")
+    sp.add_argument("-p", "--project", help="project key; picks the account")
     sp.add_argument("-t", "--type", default="Task", help="issue type name (default Task)")
     issue_field_flags(sp)
     sp.add_argument("--assignee", help="me, an email/name, or an accountId")
@@ -1100,7 +1411,7 @@ def build_parser():
     sp = sub(cf, "search", cmd_conf_search, "search with CQL (or --text)")
     sp.add_argument("cql", nargs="?")
     sp.add_argument("-t", "--text", help="full-text search instead of raw CQL")
-    sp.add_argument("--space", required=True,
+    sp.add_argument("--space",
                     help="space key(s), comma-separated; scopes the search and picks the account")
     sp.add_argument("--type", choices=["page", "blogpost", "comment", "attachment"])
     sp.add_argument("-n", "--limit", type=int, default=20)
@@ -1136,6 +1447,21 @@ def build_parser():
     sp = sub(cf, "comments", cmd_conf_comments, "list footer comments on a page")
     sp.add_argument("page")
     sp.add_argument("-n", "--limit", type=int, default=25)
+
+    # setup
+    sp = groups.add_parser("init", parents=[common], help="install the `atl` shim on PATH, offer to add an account, optionally write the project file")
+    sp.set_defaults(func=cmd_init)
+    sp.add_argument("--check", action="store_true", help="only report (same as `atl doctor`)")
+    sp.add_argument("--no-shim", action="store_true", help="skip the PATH shim")
+    sp.add_argument("--no-accounts", action="store_true", help="do not offer to add an account")
+    sp.add_argument("--force", action="store_true", help="overwrite a file at the shim path that is not an atl shim")
+    sp.add_argument("--project", help=f"write jira.project into {PROJECT_FILE} at the repo root")
+    sp.add_argument("--space", help=f"write confluence.space into {PROJECT_FILE} at the repo root")
+    sp = groups.add_parser("doctor", parents=[common], help="check the shim, PATH, plugin version and accounts")
+    sp.set_defaults(func=cmd_doctor)
+    cfgp = groups.add_parser("config", help=f"show the project defaults from {PROJECT_FILE}")
+    cc = cfgp.add_subparsers(dest="cmd", required=True)
+    sub(cc, "show", cmd_config_show, "print the resolved project defaults and the file they came from")
 
     # raw
     sp = groups.add_parser("api", parents=[common], help="call any REST endpoint with the account's auth")

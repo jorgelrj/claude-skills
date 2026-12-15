@@ -356,6 +356,38 @@ def atl_script():
     return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
 
 
+JIRA_KEY = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
+
+
+def read_ticket(cfg, cwd, key):
+    """(exit code, text) for the ticket's full body, read through the tracker's tool, never through PATH.
+    Never a silent skip: when the body cannot be read, the text starts with `TICKET-READ: FAILED` and says why and how to fix it."""
+    key = key.strip()
+    found, tr = find_ticket(cfg, key)
+    if not found and JIRA_KEY.fullmatch(key.upper()):
+        found, tr = key.upper(), {"type": "jira"}  # a Jira-shaped key with no tracker configured still reads
+    if not found:
+        return 1, f"TICKET-READ: FAILED {key} matches no tracker's ticket_pattern (task.trackers); read it by hand and say so"
+    key = found
+    if tr["type"] == "jira":
+        atl = atl_script()
+        if not atl:
+            return 2, (f"TICKET-READ: FAILED {key}: atlassian-multi is not installed. Fix: claude plugin install "
+                       "atlassian-multi@jorgelrj-skills, then run `atl init` once in your terminal. Do not go on "
+                       "from the title alone without flagging that the ticket body was not read.")
+        try:
+            return 0, _run([sys.executable, str(atl), "jira", "get", key], cwd).rstrip("\n")
+        except Exception as e:
+            return 2, (f"TICKET-READ: FAILED {key}: {e}. Fix: `atl doctor` shows the accounts and what is wrong; "
+                       "`atl init` sets them up. Do not go on from the title alone without flagging that the body was not read.")
+    if tr["type"] == "github":
+        try:
+            return 0, _run(["gh", "issue", "view", key.lstrip("#")], cwd).rstrip("\n")
+        except Exception as e:
+            return 2, f"TICKET-READ: FAILED {key}: {e}. Fix: gh auth status. Do not go on from the title alone without flagging it."
+    return 1, f"TICKET-READ: FAILED no reader for tracker type {tr['type']}"
+
+
 def github_move(cwd, number, project, status):
     owner, num = project.rsplit("/", 1)
     url = _run(["gh", "issue", "view", number, "--json", "url", "-q", ".url"], cwd).strip()
@@ -1702,7 +1734,8 @@ def main(argv=None):
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
     dc.add_argument("--ref", help="read the repo's docs and its home's stamp from this commit (git ls-tree), not the working tree")
     g = add("migrate"); g.add_argument("file")
-    tk = add("ticket"); tk.add_argument("--text", required=True)
+    tk = add("ticket"); tk.add_argument("key", nargs="?", help="read this ticket's full body (the plugin's atl.py is found by itself; no PATH needed)")
+    tk.add_argument("--text", help="find the ticket named first in this text")
     du = add("dupes"); du.add_argument("--ticket", required=True)
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
@@ -1988,7 +2021,13 @@ def main(argv=None):
         if a.cmd == "record":
             print("\n".join(record_keys(cfg, info, a.keys, a.source, a.note))); return 0
 
+        if a.cmd == "ticket" and a.key:
+            code, text = read_ticket(cfg, info.get("repo") or a.repo, a.key)
+            print(text); return code
+
         if a.cmd == "ticket":
+            if a.text is None:
+                print("ticket: give a KEY to read, or --text <request> to find the ticket in", file=sys.stderr); return 2
             key, tr = find_ticket(cfg, a.text)
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
