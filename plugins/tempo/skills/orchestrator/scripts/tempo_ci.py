@@ -4,8 +4,8 @@
 Used by the CI-WAIT stage (orchestrator 3.12.1), which runs after SHIP when `limits.ci_rounds` is above 0.
 TEMPO never merges: the repo's CI (or Jorge) does. This script only reads the PR with `gh`.
 
-Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base instead of --pr)
-  watch   --pr N [--poll S] [--max S] [--require NAME]...
+Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack --file and --until, instead)
+  watch   --pr N [--poll S] [--max S] [--require NAME]... [--ack FILE] [--known-red FILE]
                                         poll `gh pr view` and `gh pr checks` every --poll seconds (default 60)
                                         for at most --max seconds (default 3600), then print one verdict line and exit 0:
                                           MERGED: <url>            the PR merged; the task may end
@@ -13,6 +13,10 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base inste
                                           CONFLICT: <url>          the PR conflicts with its base (CI does not run)
                                           DRAFT: <url>             a draft never merges: `gh pr ready`
                                           RED: <check>, ...        a check failed or was cancelled, and none is pending
+                                          REVIEW: CHANGES_REQUESTED by <login>, ...[; <n> new comments since <time> (<login> <n>, ...)]
+                                                                   a review submitted since the cutoff requests changes
+                                          COMMENTS: <n> new since <time> (<login> <n>, ...)
+                                                                   new review bodies, inline review comments or PR comments
                                           TIMEOUT: green|pending <checks>   nothing decided within --max
                                           ERROR: <gh error>        every poll of the window failed, two or more
                                                                    (auth, repo, network); one failed poll is a blip
@@ -23,10 +27,28 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base inste
                                         When the window ends with every reported check finished and a required
                                         name never seen, a `WARN: ... never reported` line comes before the
                                         TIMEOUT line (a misspelled name waits out --max); the verdict is the last line.
+                                        Reviews and comments: once no check is pending (and on the window's last
+                                        poll, and at MERGED or CLOSED) it also reads the PR's reviews
+                                        (`gh api .../pulls/N/reviews`), inline review comments (`.../pulls/N/comments`)
+                                        and PR comments (`.../issues/N/comments`). New means after the cutoff: the
+                                        later of the head commit's committer date and the time in --ack FILE (what
+                                        TEMPO already read, written by `ack`). A changes request submitted before the
+                                        cutoff that still stands is not new: TIMEOUT green then ends
+                                        `; changes still requested by <login> (before <time>)`. TEMPO's own comments do
+                                        not count: a body holding `<!-- qa-evidence ` (the QA comment, 3.12.2) or
+                                        `<!-- agent-reply -->` (every other comment TEMPO posts), or a one-line slash
+                                        command such as `/code-review`. RED wins over REVIEW and COMMENTS (the CI round's
+                                        `collect` reads them too); REVIEW and COMMENTS win over TIMEOUT. At MERGED or
+                                        CLOSED, a `REVIEW-OPEN: <what is open>` line comes before the verdict when a
+                                        changes request still stands or comments since the cutoff were never read, and
+                                        `WARN: reviews not read: <gh error>` when they could not be read.
+                                        --known-red FILE lists checks (one name per line) that fail on the base too:
+                                        such a check failing here makes no RED, and TIMEOUT green then ends
+                                        `; red on the base too: <check>, ...`. A missing FILE lists none.
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
                                         foreground under the 110 s cap instead.
-  collect --pr N --out FILE [--lines N] [--artifact NAME]
+  collect --pr N --out FILE [--lines N] [--artifact NAME] [--ack FILE]
                                         write the evidence of the red checks to FILE: the last --lines lines
                                         (default 80) of `gh run view --log-failed` per failed job, and the
                                         CRITICAL and HIGH findings of the review JSON in the artifact NAME
@@ -34,11 +56,18 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base inste
                                         link when it has one; else runs on the PR head, then the newest
                                         pull_request_target run (recorded on the base, not the head) whose
                                         title is the PR's. Prints
-                                        `CI: FILE  FAILED: <n>  BLOCKING: <n>  NO-EVIDENCE: <checks or NIL>  CANCELLED: <n>`.
+                                        `CI: FILE  FAILED: <n>  BLOCKING: <n>  NO-EVIDENCE: <checks or NIL>  CANCELLED: <n>
+                                        REVIEW: <logins requesting changes, or NIL>  COMMENTS: <n>|UNKNOWN  UNTIL: <time>|NIL`
+                                        (one line). FILE also gets a section with every review and comment watch counts
+                                        (cutoff and --ack as in watch), each with its author, time, place and body (its
+                                        last --lines lines). UNTIL is the newest time read: pass it to `ack` once each
+                                        one is handled.
                                         A job that cancelled its own run after a failed step (a fail-fast step)
                                         still gives that step's log, read through the job's steps. A job cancelled
                                         with no failed step of its own counts under CANCELLED, not NO-EVIDENCE,
                                         unless no check in the round failed on its own (a runner died).
+  ack --file FILE --until TIME          record that the reviews and comments up to TIME (collect's UNTIL) are handled:
+                                        writes TIME to FILE unless FILE already holds a later one. Prints `ACK: <time>`.
   approvals --base BRANCH              how many approving reviews a PR into BRANCH needs, from the branch's rulesets
                                         (`gh api repos/{owner}/{repo}/rules/branches/BRANCH`, readable by anyone who
                                         can read the repo) and its classic protection (needs admin). Prints one line:
@@ -57,6 +86,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -80,7 +110,7 @@ def gh(cwd, *args, ok=(0,)):
 
 
 def pr_view(cwd, pr):
-    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title"))
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision"))
 
 
 def pr_checks(cwd, pr):
@@ -141,21 +171,176 @@ def waiting(checks):
     return "green (every check passed; the PR is not merged yet)"
 
 
-def watch(cwd, pr, poll, max_s, require=()):
+OURS = ("<!-- qa-evidence ", "<!-- agent-reply -->")  # the QA comment (tempo_evidence.py) and every other TEMPO comment
+HEAD_DATES = {}
+
+
+def ours(body):
+    """A comment TEMPO posted: it carries one of its markers, or it is a one-line slash command (`/code-review`)."""
+    b = (body or "").strip()
+    return any(m in b for m in OURS) or (b.startswith("/") and "\n" not in b and len(b) < 80)
+
+
+def utc(t):
+    """An ISO time as `YYYY-MM-DDTHH:MM:SSZ` in UTC, so times compare as strings; '' when unreadable."""
+    try:
+        d = datetime.fromisoformat(str(t or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def gh_list(cwd, path):
+    """Every item of a paginated REST list: `gh api --paginate` prints one JSON array per page, back to back."""
+    out, items, dec, i = gh(cwd, "api", path, "--paginate").strip(), [], json.JSONDecoder(), 0
+    while i < len(out):
+        obj, i = dec.raw_decode(out, i)
+        items += obj if isinstance(obj, list) else [obj]
+        while i < len(out) and out[i].isspace():
+            i += 1
+    return items
+
+
+def read_ack(path):
+    try:
+        return utc(Path(path).read_text(encoding="utf-8").strip()) if path else ""
+    except OSError:
+        return ""
+
+
+def cutoff(cwd, head, ack=None):
+    """New means after this: the later of the head commit's committer date (a rebase or a fix commit moves it) and
+    the time TEMPO last recorded with `ack`."""
+    oid = head.get("headRefOid") or ""
+    if oid not in HEAD_DATES:
+        data = json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/commits/{oid}") or "{}") if oid else {}
+        HEAD_DATES[oid] = utc(((data.get("commit") or {}).get("committer") or {}).get("date"))
+    return max(HEAD_DATES[oid], read_ack(ack))
+
+
+def login(x):
+    return (x.get("user") or {}).get("login") or (x.get("author") or {}).get("login") or "?"
+
+
+def pr_feedback(cwd, pr, head, ack=None):
+    """What the PR's reviewers said since the cutoff: {cutoff, changes, stale, items, until}.
+
+    changes: who requests changes in a review submitted after the cutoff (their latest decisive review);
+    stale: who still requests changes from before it; items: review bodies, inline comments and PR comments
+    after it, TEMPO's own left out, oldest first."""
+    since = cutoff(cwd, head, ack)
+    reviews = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/reviews")
+    inline = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/comments")
+    comments = gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr}/comments")
+    latest = {}
+    for r in sorted(reviews, key=lambda r: utc(r.get("submitted_at"))):
+        if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[login(r)] = r
+    changes = [u for u, r in latest.items() if r["state"] == "CHANGES_REQUESTED" and utc(r.get("submitted_at")) > since]
+    stale = [u for u, r in latest.items() if r["state"] == "CHANGES_REQUESTED" and u not in changes]
+    if head.get("reviewDecision") == "CHANGES_REQUESTED" and not changes and not stale:
+        stale = ["(reviewDecision)"]  # GitHub says so though no review read says who: say it anyway
+    items = []
+    for r in reviews:
+        if r.get("state") in ("COMMENTED", "CHANGES_REQUESTED") and (r.get("body") or "").strip() and not ours(r.get("body")):
+            items.append({"kind": f"review ({r['state']})", "author": login(r), "when": utc(r.get("submitted_at")),
+                          "where": (r.get("commit_id") or "")[:10], "body": r["body"]})
+    for c in inline:
+        if not ours(c.get("body")):
+            line = c.get("line") or c.get("original_line") or "?"
+            items.append({"kind": "inline comment", "author": login(c), "when": utc(c.get("updated_at") or c.get("created_at")),
+                          "where": f"{c.get('path') or '?'}:{line}", "body": c.get("body") or ""})
+    for c in comments:
+        if not ours(c.get("body")):
+            items.append({"kind": "comment", "author": login(c), "when": utc(c.get("updated_at") or c.get("created_at")),
+                          "where": c.get("html_url") or "", "body": c.get("body") or ""})
+    items = sorted((i for i in items if i["when"] > since), key=lambda i: i["when"])
+    until = max([i["when"] for i in items] + [utc(latest[u].get("submitted_at")) for u in changes] or [""])
+    return {"cutoff": since or "the first commit", "changes": changes, "stale": stale, "items": items, "until": until}
+
+
+def by_author(items):
+    n = {}
+    for i in items:
+        n[i["author"]] = n.get(i["author"], 0) + 1
+    return ", ".join(f"{a} {k}" for a, k in n.items())
+
+
+def stale_note(fb):
+    return f"changes still requested by {', '.join(fb['stale'])} (before {fb['cutoff']})" if fb["stale"] else ""
+
+
+def review_verdict(fb):
+    """(KIND, text) when a review since the cutoff requests changes or new comments came, else None."""
+    new = f"{len(fb['items'])} new since {fb['cutoff']} ({by_author(fb['items'])})" if fb["items"] else ""
+    if fb["changes"]:
+        return "REVIEW", f"CHANGES_REQUESTED by {', '.join(fb['changes'])}" + (f"; {new.replace(' new', ' new comments', 1)}" if new else "")
+    if new:
+        return "COMMENTS", new
+    return None
+
+
+def open_review(fb):
+    """What is still open at a merge or a close: a standing changes request or comments never read."""
+    v = review_verdict(fb)
+    parts = [f"{v[0]}: {v[1]}"] if v else []
+    return "; ".join(parts + ([stale_note(fb)] if fb["stale"] else []))
+
+
+def read_names(path):
+    """Check names from a file, one per line; none when there is no file."""
+    try:
+        return [n.strip() for n in Path(path).read_text(encoding="utf-8").splitlines() if n.strip()] if path else []
+    except OSError:
+        return []
+
+
+def known_red_pass(checks, known):
+    """The checks with each known-red one that failed read as passed, and the names of those."""
+    hit = [c.get("name") for c in checks if c.get("name") in known and c.get("bucket") in ("fail", "cancel")]
+    return [{**c, "bucket": "pass"} if c.get("name") in hit else c for c in checks], hit
+
+
+def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
     end, answered, fails, reported = time.time() + max_s, False, 0, None
-    require = required_names(require)
+    require, known = required_names(require), read_names(known_red)
     while True:
+        last = time.time() + poll > end
         try:
             reported = pr_checks(cwd, pr)
-            checks = with_required(reported, require)
-            v = verdict(pr_view(cwd, pr), checks)
+            checks, base_red = known_red_pass(with_required(reported, require), known)
+            head = pr_view(cwd, pr)
+            v = verdict(head, checks)
             state, answered = waiting(checks), True
+            if base_red and state.startswith("green"):
+                state += f"; red on the base too: {', '.join(base_red)}"
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             v, state = None, f"pending (gh did not answer: {e})"  # a network blip is not a verdict
             err, fails = e, fails + 1
+        else:
+            ended = v and v[0] in ("MERGED", "CLOSED")
+            settled = checks and not any(c.get("bucket") == "pending" for c in checks)
+            if ended or (not v and (settled or last)):  # what the reviewers said, once the checks have had theirs
+                try:
+                    fb = pr_feedback(cwd, pr, head, ack)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                    if ended:
+                        print(f"WARN: reviews not read: {e}")
+                    else:  # unread reviews are not green
+                        state = f"pending (reviews not read: {e})"
+                else:
+                    if ended:
+                        if open_review(fb):
+                            print(f"REVIEW-OPEN: {open_review(fb)}")
+                    else:
+                        v = review_verdict(fb)
+                        if not v and fb["stale"] and state.startswith("green"):
+                            state += "; " + stale_note(fb)
         if v:
             print(f"{v[0]}: {v[1]}"); return 0
-        if time.time() + poll > end:
+        if last:
             missing = missing_required(reported or [], require)
             if missing:  # a hint only: the verdict still counts the name as pending
                 print(f"WARN: every other check has finished but {', '.join(missing)} never reported; is the name right? "
@@ -226,7 +411,23 @@ def failed_step_log(cwd, job):
     return "\n".join(marked + (["..."] if marked else []) + text), bad[0].get("name")
 
 
-def collect(cwd, pr, out, lines, artifact):
+def feedback_md(fb, lines):
+    """The round file's section on what the reviewers said since the cutoff."""
+    md = [f"## PR reviews and comments since {fb['cutoff']}"]
+    if fb["changes"]:
+        md.append(f"- Changes requested by: {', '.join(fb['changes'])}")
+    if fb["stale"]:
+        md.append(f"- Still requesting changes from before the cutoff: {', '.join(fb['stale'])}")
+    for i in fb["items"]:
+        md.append(f"### {i['kind']} by {i['author']} at {i['when']} {i['where']}".rstrip())
+        body = i["body"].strip().splitlines()
+        md += ["```", *body[-lines:], "```"] if body else ["- (empty)"]
+    if not (fb["changes"] or fb["stale"] or fb["items"]):
+        md.append("- NIL")
+    return md
+
+
+def collect(cwd, pr, out, lines, artifact, ack=None):
     head = pr_view(cwd, pr)
     checks = pr_checks(cwd, pr)
     failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
@@ -285,10 +486,29 @@ def collect(cwd, pr, out, lines, artifact):
         no_evidence = [n for n in no_evidence if artifact not in n]
     if len(cancelled) + len(no_evidence) == len(failed) and not blocking:  # nothing failed on its own: a runner died
         no_evidence, cancelled = no_evidence + cancelled, []
+    md.append("")
+    try:
+        fb = pr_feedback(cwd, pr, head, ack)
+        md += feedback_md(fb, lines)
+        review = f"  REVIEW: {', '.join(fb['changes']) or 'NIL'}  COMMENTS: {len(fb['items'])}  UNTIL: {fb['until'] or 'NIL'}"
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        md += ["## PR reviews and comments", f"- not read: {e}"]
+        review = "  REVIEW: UNKNOWN  COMMENTS: UNKNOWN  UNTIL: NIL"
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text("\n".join(md).rstrip() + "\n", encoding="utf-8")
     print(f"CI: {out}  FAILED: {len(failed)}  BLOCKING: {len(blocking)}  NO-EVIDENCE: {', '.join(no_evidence) or 'NIL'}"
-          f"  CANCELLED: {len(cancelled)}")
+          f"  CANCELLED: {len(cancelled)}{review}")
+    return 0
+
+
+def ack_until(path, until):
+    t = utc(until)
+    if not t:
+        raise ValueError(f"--until {until!r} is not an ISO time")
+    t = max(t, read_ack(path))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(t + "\n", encoding="utf-8")
+    print(f"ACK: {t}")
     return 0
 
 
@@ -328,14 +548,19 @@ def main(argv=None):
     s = sp.add_parser("approvals")
     s.add_argument("--base", required=True)
     s.add_argument("--repo", default=".")
+    s = sp.add_parser("ack")
+    s.add_argument("--file", required=True)
+    s.add_argument("--until", required=True)
     for name in ("watch", "collect"):
         s = sp.add_parser(name)
         s.add_argument("--pr", required=True)
         s.add_argument("--repo", default=".")
+        s.add_argument("--ack", default=None)
         if name == "watch":
             s.add_argument("--poll", type=float, default=60)
             s.add_argument("--max", type=float, default=3600)
             s.add_argument("--require", action="append", default=[])
+            s.add_argument("--known-red", default=None)
         else:
             s.add_argument("--out", required=True)
             s.add_argument("--lines", type=int, default=80)
@@ -344,9 +569,11 @@ def main(argv=None):
     try:
         if a.cmd == "approvals":
             return approvals(a.repo, a.base)
+        if a.cmd == "ack":
+            return ack_until(a.file, a.until)
         if a.cmd == "watch":
-            return watch(a.repo, a.pr, a.poll, a.max, a.require)
-        return collect(a.repo, a.pr, a.out, a.lines, a.artifact)
+            return watch(a.repo, a.pr, a.poll, a.max, a.require, a.ack, a.known_red)
+        return collect(a.repo, a.pr, a.out, a.lines, a.artifact, a.ack)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         print(f"ERROR: {e}"); return 1
 
