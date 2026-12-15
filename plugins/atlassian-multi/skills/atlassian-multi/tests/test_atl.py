@@ -144,13 +144,15 @@ class AtlTest(unittest.TestCase):
         self.cfg = Path(self.tmp.name) / "cfg" / "accounts.json"
         self.env = {**os.environ, "ATL_CONFIG": str(self.cfg)}
         self.env.pop("ATL_ACCOUNT", None)
+        self.cwd = Path(self.tmp.name) / "cwd"  # no .atlassian.json above it
+        self.cwd.mkdir()
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def atl(self, *args, stdin="", ok=True, env=None):
-        r = subprocess.run([sys.executable, str(ATL), *args], input=stdin, capture_output=True, text=True,
-                           env=env or self.env, timeout=30)
+    def atl(self, *args, stdin="", ok=True, env=None, cwd=None, script=None):
+        r = subprocess.run([sys.executable, str(script or ATL), *args], input=stdin, capture_output=True, text=True,
+                           env=env or self.env, timeout=30, cwd=str(cwd or self.cwd))
         if ok and r.returncode != 0:
             self.fail(f"atl {' '.join(args)} failed ({r.returncode}):\n{r.stderr}")
         if not ok and r.returncode == 0:
@@ -211,13 +213,13 @@ class AtlTest(unittest.TestCase):
     def test_commands_that_name_nothing_fail(self):
         self.add_both()
         r = self.atl("jira", "search", "assignee = currentUser()", ok=False)
-        self.assertIn("--project", r.stderr)  # -p is required
+        self.assertIn("name a project (-p KEY)", r.stderr)
         r = self.atl("jira", "projects", ok=False)
         self.assertIn("no account named; pass -a <alias>", r.stderr)
         r = self.atl("conf", "get", "42", ok=False)
         self.assertIn("give a page URL or --space KEY, or pass -a <alias>", r.stderr)
         r = self.atl("conf", "search", "--text", "x", ok=False)
-        self.assertIn("--space", r.stderr)
+        self.assertIn("name a space (--space KEY)", r.stderr)
         r = self.atl("api", "GET", "/rest/api/2/myself", ok=False)
         self.assertIn("no account named", r.stderr)
 
@@ -411,6 +413,287 @@ class AtlTest(unittest.TestCase):
         r = self.atl("-a", "work", "api", "GET", "/rest/api/2/nope", ok=False)
         self.assertIn("HTTP 404 [work]", r.stderr)
         self.assertIn("another account", r.stderr)
+
+    # ---------------------------------------------------------------- project file (#163)
+
+    def project_file(self, data, where=None):
+        f = Path(where or self.cwd) / ".atlassian.json"
+        f.write_text(json.dumps(data))
+        return f
+
+    def test_no_project_file_keeps_current_behaviour(self):
+        self.add_both()
+        r = self.atl("jira", "search", ok=False)
+        self.assertIn("name a project (-p KEY), or set jira.project", r.stderr)
+        self.assertEqual(self.atl("config", "show").stdout.split(" found")[0], "no .atlassian.json")
+
+    def test_project_default_applies_and_says_where_it_came_from(self):
+        self.add_both()
+        f = self.project_file({"jira": {"project": "DB"}, "confluence": {"space": "ENG"}})
+        r = self.atl("jira", "search")
+        self.assertIn(f"using project DB from {f.resolve()}", r.stderr)
+        self.assertIn("# client:", r.stdout)
+        self.assertIn('project = "DB"', r.stdout)
+        r = self.atl("conf", "search", "--text", "deploy")
+        self.assertIn("using space ENG from", r.stderr)
+        self.assertIn('space = "ENG"', r.stdout)
+
+    def test_explicit_project_overrides_the_file(self):
+        self.add_both()
+        self.project_file({"jira": {"project": "DB"}})
+        r = self.atl("jira", "search", "-p", "WRK")
+        self.assertNotIn("using project", r.stderr)
+        self.assertIn('project = "WRK"', r.stdout)
+        r = self.atl("jira", "create", "-p", "WRK", "-s", "x")
+        self.assertIn("WRK-99", r.stdout)
+
+    def test_create_uses_the_default_project_and_explicit_key_wins_elsewhere(self):
+        self.add_both()
+        self.project_file({"jira": {"project": "DB"}})
+        r = self.atl("jira", "create", "-s", "hello")
+        self.assertIn("DB-99", r.stdout)
+        self.assertIn("[client]", r.stdout)
+        self.assertNotIn("using project", self.atl("jira", "get", "WRK-1").stderr)  # an issue key needs no default
+
+    def test_project_file_found_by_walking_up(self):
+        self.add_both()
+        self.project_file({"jira": {"project": "WRK"}})
+        deep = self.cwd / "a" / "b"
+        deep.mkdir(parents=True)
+        r = self.atl("jira", "search", cwd=deep)
+        self.assertIn("using project WRK", r.stderr)
+        self.assertIn("work", self.atl("accounts", "which", cwd=deep).stdout)
+        self.assertIn("jira.project:     WRK", self.atl("config", "show", cwd=deep).stdout)
+        self.assertEqual(json.loads(self.atl("config", "show", "--json", cwd=deep).stdout)["project"], "WRK")
+
+    def test_unknown_project_in_the_file_refuses(self):
+        self.add_both()
+        self.project_file({"jira": {"project": "NOPE"}})
+        r = self.atl("jira", "search", ok=False)
+        self.assertIn("project NOPE is not on any account", r.stderr)
+
+    def test_project_on_several_accounts_refuses(self):
+        self.add_both()
+        self.atl("accounts", "edit", "client", "--projects", "DB,WRK")
+        self.project_file({"jira": {"project": "WRK"}})
+        r = self.atl("jira", "search", ok=False)
+        self.assertIn("exist on several accounts", r.stderr)
+
+    def test_account_mismatch_refuses_and_a_match_works(self):
+        self.add_both()
+        self.project_file({"account": "work", "jira": {"project": "DB"}})
+        r = self.atl("jira", "search", ok=False)
+        self.assertIn("sets account 'work'", r.stderr)
+        self.project_file({"account": "client", "jira": {"project": "DB"}})
+        self.atl("jira", "search")
+
+    def test_bad_project_file_refuses(self):
+        self.add_both()
+        (self.cwd / ".atlassian.json").write_text("{not json")
+        self.assertIn("is not valid JSON", self.atl("jira", "search", ok=False).stderr)
+
+    # ---------------------------------------------------------------- init, doctor, shim (#164)
+
+    def shim_env(self, extra_path=None):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir(exist_ok=True)
+        binp = home / ".local" / "bin"
+        env = {**self.env, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+               "PATH": os.pathsep.join(filter(None, [extra_path, "/usr/bin", "/bin"])), "SHELL": "/bin/zsh"}
+        env.pop("ATL_BIN_DIR", None)
+        env.pop("LOCALAPPDATA", None)
+        return env, home, binp
+
+    def fake_plugin(self, home, version, marker):
+        d = home / ".claude" / "plugins" / "cache" / "mkt" / "atlassian-multi" / version / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True)
+        (d / "atl.py").write_text(f"import sys\nprint('fake {marker}', *sys.argv[1:])\n")
+        return d / "atl.py"
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_init_writes_an_idempotent_shim_that_resolves_the_newest_version(self):
+        env, home, binp = self.shim_env()
+        self.fake_plugin(home, "0.9.0", "old")
+        r = self.atl("init", "--no-accounts", env=env)
+        self.assertIn(f"shim installed: {binp / 'atl'}", r.stdout)
+        self.assertTrue(os.access(binp / "atl", os.X_OK))
+        before = (binp / "atl").read_text()
+        self.assertIn("shim unchanged", self.atl("init", "--no-accounts", env=env).stdout)
+        self.assertEqual((binp / "atl").read_text(), before)
+        run = lambda *a: subprocess.run([str(binp / "atl"), *a], capture_output=True, text=True, env=env)
+        self.assertEqual(run("hi").stdout.strip(), "fake old hi")
+        self.fake_plugin(home, "0.10.0", "new")  # 0.10 > 0.9 as a version, not as text
+        self.assertEqual(run("hi").stdout.strip(), "fake new hi")  # no re-init needed after an update
+        self.assertEqual(self.atl("init", "--no-accounts", env=env).stdout.count("fake"), 0)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_init_warns_when_the_folder_is_not_on_path_and_names_the_line(self):
+        env, home, binp = self.shim_env()
+        out = self.atl("init", "--no-accounts", env=env).stdout
+        self.assertIn(f"{binp} is not on your PATH", out)
+        self.assertIn("""echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc""", out)
+        fish = self.atl("init", "--no-accounts", env={**env, "SHELL": "/usr/bin/fish"}).stdout
+        self.assertIn(f"fish_add_path {binp}", fish)
+        env2 = {**env, "PATH": f"{binp}{os.pathsep}{env['PATH']}"}
+        self.assertNotIn("not on your PATH", self.atl("init", "--no-accounts", env=env2).stdout)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_init_will_not_overwrite_a_foreign_atl(self):
+        env, home, binp = self.shim_env()
+        binp.mkdir(parents=True)
+        (binp / "atl").write_text("#!/bin/sh\necho mine\n")
+        self.assertIn("is not an atl shim", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        self.assertEqual((binp / "atl").read_text(), "#!/bin/sh\necho mine\n")
+        self.atl("init", "--no-accounts", "--force", env=env)
+        self.assertIn("atl-shim", (binp / "atl").read_text())
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_shim_says_so_when_the_plugin_is_not_installed(self):
+        env, home, binp = self.shim_env()
+        self.atl("init", "--no-accounts", env=env)
+        (home / ".claude").mkdir(exist_ok=True)
+        text = (binp / "atl").read_text().replace(repr(str(ATL.resolve())), "None")  # as if run from an uninstalled copy
+        (binp / "atl").write_text(text)
+        r = subprocess.run([str(binp / "atl"), "--version"], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("atlassian-multi is not installed", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_shim_marker_must_be_exact_and_symlinks_are_handled(self):
+        env, home, binp = self.shim_env()
+        binp.mkdir(parents=True)
+        f = binp / "atl"
+        f.write_text("#!/bin/sh\n# mentions atl-shim in passing\necho mine\n")  # a substring is not the marker
+        self.assertIn("is not an atl shim", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        f.unlink()
+        f.symlink_to(home / "gone" / "atl.py")  # dangling
+        self.assertIn("is a symlink to", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        self.assertTrue(f.is_symlink())
+        f.unlink()
+        f.symlink_to(ATL)  # the old README `ln -s`
+        out = self.atl("init", "--no-accounts", env=env).stdout
+        self.assertIn("migrating the old symlink", out)
+        self.assertFalse(f.is_symlink())
+        self.assertTrue(ATL.exists())  # the target was not written through
+        self.assertIn("python3", ATL.read_text()[:30])
+        d = binp / "atl"
+        d.unlink()
+        d.mkdir()
+        for extra in ([], ["--force"]):
+            r = self.atl("init", "--no-accounts", *extra, env=env, ok=False)
+            self.assertIn("is a directory", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_malformed_project_files_refuse_cleanly(self):
+        self.add_both()
+        for bad in ({"jira": {"project": ["DB"]}}, {"jira": {"project": 5}}, {"confluence": {"space": {}}},
+                    {"account": 3}):
+            self.project_file(bad)
+            r = self.atl("jira", "search", ok=False)
+            self.assertIn("must be a string", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        (self.cwd / ".atlassian.json").write_text("[]")
+        self.assertIn("must hold a JSON object", self.atl("jira", "search", ok=False).stderr)
+        repo = self.cwd / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".atlassian.json").write_text("[]")
+        r = self.atl("init", "--no-shim", "--project", "DB", cwd=repo, ok=False)
+        self.assertIn("is not an atl project file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_doctor_verifies_what_is_on_path_and_quotes_fish_paths(self):
+        env, home, binp = self.shim_env()
+        foreign = home / "foreign"
+        foreign.mkdir()
+        (foreign / "atl").write_text("#!/bin/sh\necho other\n")
+        (foreign / "atl").chmod(0o755)
+        self.fake_plugin(home, "1.0.0", "p")
+        r = self.atl("doctor", env={**env, "PATH": f"{foreign}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("NOT an atlassian-multi atl", r.stdout)
+        self.assertIn("a foreign `atl` is on PATH", r.stdout)
+        launcher = self.atl("doctor", env={**env, "PATH": f"{ATL.parents[3] / 'bin'}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("the plugin's bin launcher", launcher.stdout)
+        spaced = {**env, "ATL_BIN_DIR": str(home / "my bin"), "SHELL": "/usr/bin/fish"}
+        self.assertIn(f"fish_add_path '{home / 'my bin'}'", self.atl("init", "--no-accounts", env=spaced).stdout)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_doctor_accepts_the_legacy_symlink_and_reports_an_unreadable_atl(self):
+        env, home, binp = self.shim_env()
+        legacy = home / "legacy"
+        legacy.mkdir()
+        (legacy / "atl").symlink_to(ATL)
+        r = self.atl("doctor", env={**env, "PATH": f"{legacy}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("legacy symlink", r.stdout)
+        self.assertIn("run `atl init` to migrate", r.stdout)
+        self.assertNotIn("foreign", r.stdout)
+        locked = home / "locked"
+        locked.mkdir()
+        (locked / "atl").write_text("#!/bin/sh\n")
+        (locked / "atl").chmod(0o111)
+        if os.access(locked / "atl", os.R_OK):
+            self.skipTest("running as a user that reads anything")
+        r = self.atl("doctor", env={**env, "PATH": f"{locked}{os.pathsep}{env['PATH']}"}, ok=False)
+        self.assertIn("cannot be read", r.stdout)
+        self.assertIn("unreadable", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_init_only_migrates_symlinks_to_a_plugin_atl_py(self):
+        env, home, binp = self.shim_env()
+        binp.mkdir(parents=True)
+        other = home / "x" / "atl.py"
+        other.parent.mkdir()
+        other.write_text("print(1)\n")
+        (binp / "atl").symlink_to(other)
+        self.assertIn("is a symlink to", self.atl("init", "--no-accounts", env=env, ok=False).stderr)
+        self.assertTrue((binp / "atl").is_symlink())
+        self.assertEqual(other.read_text(), "print(1)\n")
+
+    @unittest.skipIf(os.name == "nt", "posix shim")
+    def test_doctor_reports_path_version_and_accounts(self):
+        env, home, binp = self.shim_env()
+        r = self.atl("doctor", env=env, ok=False)
+        self.assertIn("on PATH:   NO", r.stdout)
+        self.assertIn("no accounts", r.stdout)
+        self.atl("init", "--no-accounts", env=env)
+        self.fake_plugin(home, "1.2.3", "p")
+        r = self.atl("doctor", env=env, ok=False)  # still not on PATH
+        self.assertIn("plugin version 1.2.3", r.stdout)
+        self.assertIn("is not on PATH; add it with", r.stdout)
+        self.atl("accounts", "add", "work", "--site", self.work.url, "--email", "me@work.com", "--token-stdin",
+                 stdin="work-token\n", env=env)
+        env2 = {**env, "PATH": f"{binp}{os.pathsep}{env['PATH']}"}
+        r = self.atl("doctor", env=env2)
+        self.assertIn("account:   work", r.stdout)
+        self.assertIn("jira ok", r.stdout)
+        self.assertIn("(the atl shim, resolves to plugin version 1.2.3)", r.stdout)
+        self.assertIn("problems:  none", r.stdout)
+        self.assertIn("problems:", self.atl("init", "--check", env=env2).stdout)
+
+    def test_plugin_bin_launcher_runs_this_plugins_atl(self):
+        launcher = ATL.parents[3] / "bin" / "atl"
+        self.assertTrue(os.access(launcher, os.X_OK))
+        r = subprocess.run([str(launcher), "--version"], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "atl 0.1.0")
+
+    def test_init_writes_the_project_file_at_the_repo_root(self):
+        self.add_both()
+        repo = self.cwd / "repo"
+        (repo / "sub").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "DB-5-start", str(repo)], check=True)
+        env, _, _ = self.shim_env()
+        env["ATL_CONFIG"] = str(self.cfg)
+        r = self.atl("init", "--no-shim", "--project", "db", "--space", "docs", cwd=repo / "sub", env=env)
+        self.assertIn("wrote", r.stdout)
+        data = json.loads((repo / ".atlassian.json").read_text())
+        self.assertEqual(data, {"jira": {"project": "DB"}, "confluence": {"space": "DOCS"}})
+        self.assertNotIn("token", json.dumps(data))
+        self.assertIn("not on any account", self.atl("init", "--no-shim", "--project", "NOPE", cwd=repo, env=env, ok=False).stderr)
+        (repo / ".atlassian.json").unlink()
+        self.assertIn("atl init --project DB", self.atl("init", "--no-shim", cwd=repo, env=env).stdout)  # inferred from the branch
 
 
 if __name__ == "__main__":
