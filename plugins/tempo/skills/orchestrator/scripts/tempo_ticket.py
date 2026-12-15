@@ -13,7 +13,8 @@ Usage: tempo_ticket.py <command> <tempo-root> <KEY> [args]
   set   <root> KEY L-nn [--state S] [--task ID] [--pr URL] [--owner WHO] [--text T]
   link  <root> KEY --task ID [--title T]        (record that a task works on the key; a no-op when it is listed)
   show  <root> KEY [--json]                     (done and left; exit 3 and NIL when there is no ledger)
-  cards <root> KEY [--event pr|merged]          (READY, HOLD or MOVED per card; READY: every item of the card is DONE, and
+  cards <root> KEY [--event pr|merged] [--card CARD ...]          (READY, HOLD or MOVED per card; READY: every item of the card is DONE and it has some,
+                                                a card with no item holds, --card names one the ledger may lack, and
                                                 for the ticket itself every item of the ledger)
   moved <root> KEY --card CARD --event pr|merged   (record that the sync moved that card, so it moves once)
 KIND: STORY, CRITERION, DEPENDENCY, STEP. State: OPEN, PARTLY, DONE, BLOCKED, ELSEWHERE (owned by someone else).
@@ -177,6 +178,7 @@ def main(argv=None):
             s.add_argument("--json", action="store_true")
         if name == "cards":
             s.add_argument("--event", choices=EVENTS)
+            s.add_argument("--card", action="append", default=[])
         if name == "moved":
             s.add_argument("--card", required=True); s.add_argument("--event", required=True, choices=EVENTS)
     a = p.parse_args(argv)
@@ -201,11 +203,16 @@ def main(argv=None):
             else:
                 print("\n".join(summary(key, led)))
             return 0
-        for c, its in cards(led, key).items():
+        by_card = cards(led, key)
+        for extra in a.card:  # a card the caller names that no item mentions: it has nothing to be done, so it holds
+            by_card.setdefault(extra, [])
+        for c, its in by_card.items():
             left = [i for i in its if i["state"] != "DONE"]
             moved = {m["event"] for m in led["moves"] if m["card"] == c}
             if a.event and a.event in moved:
                 print(f"MOVED: {c} already moved on {a.event}")
+            elif not its:
+                print(f"HOLD: {c} no items in the ledger for it")
             elif left:
                 print(f"HOLD: {c} {len(left)} item(s) not done: " + ", ".join(i["id"] for i in left))
             else:

@@ -131,6 +131,23 @@ class Cards(Base):
         self.assertEqual((self.root / "tickets" / "AV-1" / "ledger.md").read_text().count("AV-2 | pr |"), 1)
 
 
+class NoItems(Base):
+    def test_an_empty_ledger_holds_the_ticket(self):
+        self.tk("init", "--title", "x")
+        self.assertIn("HOLD: AV-1 no items", self.tk("cards"))
+        self.assertNotIn("READY", self.tk("cards"))
+
+    def test_a_child_card_no_item_names_is_reported_and_held(self):
+        self.ledger()
+        out = self.tk("cards", "--card", "AV-9")
+        self.assertIn("HOLD: AV-9 no items", out)
+        self.assertNotIn("READY: AV-9", out)
+
+    def test_a_named_card_the_ledger_has_is_not_listed_twice(self):
+        self.ledger()
+        self.assertEqual(self.tk("cards", "--card", "AV-2").count("AV-2 "), 1)
+
+
 class Claim(Base):
     def claim(self, *extra):
         return self.run_script("tempo_state.py", "claim", self.root, "--id", "AV-1", *extra, code=0)
