@@ -16,7 +16,7 @@ Usage: tempo_ticket.py <command> <tempo-root> <KEY> [args]
   cards <root> KEY [--event pr|merged] [--card CARD ...]          (READY, HOLD or MOVED per card; READY: every item of the card is DONE and it has some,
                                                 a card with no item holds, --card names one the ledger may lack, and
                                                 for the ticket itself every item of the ledger)
-  moved <root> KEY --card CARD --event pr|merged   (record that the sync moved that card, so it moves once)
+  moved <root> KEY --card CARD --event pr|merged   (record that the sync moved that card, so it moves once; refused unless the card is READY)
 KIND: STORY, CRITERION, DEPENDENCY, STEP. State: OPEN, PARTLY, DONE, BLOCKED, ELSEWHERE (owned by someone else).
 An item with no card belongs to the ticket itself; the ticket's own card is the key. Only DONE counts as done.
 Exit 0 ok, 1 error, 3 no ledger or a ledger that exists.
@@ -142,6 +142,14 @@ def cards(led, key):
     return out
 
 
+def not_done(led, key, card):
+    """The items that keep a card from READY; None when the card has no item at all (it holds as well)."""
+    its = cards(led, key).get(card)
+    if not its:
+        return None
+    return [i for i in its if i["state"] != "DONE"]
+
+
 def summary(key, led):
     items = led["items"]
     done = [i for i in items if i["state"] == "DONE"]
@@ -183,6 +191,9 @@ def main(argv=None):
             s.add_argument("--card", required=True); s.add_argument("--event", required=True, choices=EVENTS)
     a = p.parse_args(argv)
     key = a.key
+    c = getattr(a, "card", None)
+    if a.cmd in ("cards", "moved") and any(not n.strip() for n in (c if isinstance(c, list) else [c] if c is not None else [])):
+        sys.exit("tempo_ticket: a card name is blank")
 
     if a.cmd == "init":
         def f(led):
@@ -262,6 +273,10 @@ def main(argv=None):
     if a.cmd == "moved":
         def f(led):
             led = need(led)
+            left = not_done(led, key, a.card)
+            if left is None or left:
+                why = "no items in the ledger for it" if left is None else "items not done: " + ", ".join(i["id"] for i in left)
+                sys.exit(f"tempo_ticket: {a.card} is not READY ({why}); nothing recorded")
             if not any(m["card"] == a.card and m["event"] == a.event for m in led["moves"]):
                 led["moves"].append({"card": a.card, "event": a.event, "at": now()})
             return led, f"{a.card} {a.event}"

@@ -148,6 +148,29 @@ class NoItems(Base):
         self.assertEqual(self.tk("cards", "--card", "AV-2").count("AV-2 "), 1)
 
 
+class Moved(Base):
+    def fail(self, *args):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ticket.py"), *map(str, args)], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        return r.stderr
+
+    def test_moved_refuses_a_card_with_no_items_or_not_ready(self):
+        self.ledger()
+        self.assertIn("no items", self.fail("moved", self.root, "AV-1", "--card", "AV-9", "--event", "pr"))
+        self.assertIn("not READY", self.fail("moved", self.root, "AV-1", "--card", "AV-3", "--event", "pr"))
+        self.assertNotIn("AV-3 | pr |", (self.root / "tickets" / "AV-1" / "ledger.md").read_text())
+
+    def test_moved_takes_a_ready_card(self):
+        self.ledger()
+        self.tk("set", "L-03", "--state", "DONE")
+        self.assertIn("MOVED: AV-3 pr", self.tk("moved", "--card", "AV-3", "--event", "pr"))
+
+    def test_blank_card_names_are_refused(self):
+        self.ledger()
+        self.assertIn("blank", self.fail("cards", self.root, "AV-1", "--card", " "))
+        self.assertIn("blank", self.fail("moved", self.root, "AV-1", "--card", " ", "--event", "pr"))
+
+
 class Claim(Base):
     def claim(self, *extra):
         return self.run_script("tempo_state.py", "claim", self.root, "--id", "AV-1", *extra, code=0)
