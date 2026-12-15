@@ -74,10 +74,14 @@ Commands:
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
-  sync    start|pr|merged --text REQUEST assign the request's ticket and move it to the status that tracker's
+  sync    start|pr|merged --text REQUEST [--task DIR] [--check]
+                                         assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
                                          via gh and its Projects board). Prints ASSIGNED:/MOVED:/WARN:/SYNC: OFF
-                                         lines and exits 0 whatever the tracker answers
+                                         lines and exits 0 whatever the tracker answers. --task records in the
+                                         task's state that the sync ran (a RECORDED: line): tempo_state.py
+                                         refuses BUILD, SLICES and REPOS without a due start sync recorded.
+                                         --check writes nothing anywhere: SYNC: DUE or SYNC: OFF
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
                                          file that set it (default|workspace|config|local|unset), the source
@@ -369,8 +373,9 @@ def github_move(cwd, number, project, status):
           "--single-select-option-id", opt["id"]], cwd)
 
 
-def sync_ticket(cfg, cwd, event, text):
-    """Print what was done. Never raises: a tracker that refuses never stops a task."""
+def sync_ticket(cfg, cwd, event, text, check=False):
+    """Print what was done. Never raises: a tracker that refuses never stops a task.
+    check: write nothing to the tracker, only say whether the event is due (SYNC: DUE) or off (SYNC: OFF)."""
     key, tr = find_ticket(cfg, text)
     if not key:
         return ["SYNC: OFF (no ticket in the request)"]
@@ -378,6 +383,8 @@ def sync_ticket(cfg, cwd, event, text):
     status = sync.get(event)
     if not sync or not (status or (event == "start" and sync.get("assign"))):
         return [f"SYNC: OFF ({tr['type']} {key}: nothing set for {event})"]
+    if check:
+        return [f"SYNC: DUE ({tr['type']} {key}: {event})"]
     out = []
     if tr["type"] == "jira":
         atl = atl_script()
@@ -405,6 +412,20 @@ def sync_ticket(cfg, cwd, event, text):
                 hint = " (gh needs the project scope: gh auth refresh -s project)" if "scope" in str(e) else ""
                 out.append(f"WARN: moving {key} to {status} failed: {e}{hint}")
     return out
+
+
+STATE_SCRIPT = CONFIG_DIR.parent / "orchestrator" / "scripts" / "tempo_state.py"
+
+
+def record_sync(task, event, lines):
+    """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
+    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1)."""
+    r = subprocess.run([sys.executable, str(STATE_SCRIPT), "synced", str(task), event, "--result", "; ".join(lines)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode:
+        why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
+        return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
+    return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
 
 
 # ---------- discovery and merge ----------
@@ -1562,6 +1583,8 @@ def main(argv=None):
     du = add("dupes"); du.add_argument("--ticket", required=True)
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
+    sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
+    sy.add_argument("--check", action="store_true", help="write nothing: print SYNC: DUE when the event would sync, else SYNC: OFF")
     ks = add("keys"); ks.add_argument("prefixes", nargs="*", help="only these keys or sections, e.g. limits pr.draft")
     ks.add_argument("--format", choices=["tsv", "json"], default="tsv")
     rc = add("record"); rc.add_argument("keys", nargs="+")
@@ -1847,7 +1870,10 @@ def main(argv=None):
             print(f"TICKET: {key}\nTRACKER: {tr['type']}" if key else "TICKET: NONE"); return 0
 
         if a.cmd == "sync":
-            print("\n".join(sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text))); return 0
+            out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            if a.task and not a.check:
+                out.append(record_sync(a.task, a.event, out))
+            print("\n".join(out)); return 0
 
         if a.cmd == "repos":
             if not info.get("workspace"):

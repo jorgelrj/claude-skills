@@ -29,6 +29,13 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   ABORTED task needs --status (RUNNING reopens it). --critical on
                                                   or off past TRIAGE needs --gate with Jorge's answer, which the state
                                                   keeps)
+            (a task with no parent enters BUILD, SLICES or REPOS from an earlier stage, in FULL mode, only once
+             the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
+             Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
+             1.9.1)
+  synced    <dir> start|pr|merged [--result TEXT]
+                                                 (record that the ticket sync for the event ran, with what it
+                                                  printed. tempo_config.py sync --task runs it; shown in state.md §1)
   watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
                                                  (wait on a background agent: prints STALL when F, events.jsonl and
                                                   every tempo_run run of the task were quiet --idle seconds (default
@@ -122,6 +129,8 @@ STAGES = ["TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC",
           "PLANNED", "SLICES", "BUILD", "INTEGRATE", "REVIEW", "QA", "SHIP", "CI-WAIT", "REPOS", "JOINT-QA", "DONE"]
 # Stages where code is built: --explain (orchestrator 3.6.1) must be answered before a FULL task enters one.
 BUILT_STAGES = {"BUILD", "SLICES", "REPOS", "INTEGRATE", "REVIEW", "QA", "SHIP", "CI-WAIT", "JOINT-QA"}
+# The stages a task with no parent starts building in: the ticket sync `start` runs before it enters one (1.9.1).
+START_STAGES = {"BUILD", "SLICES", "REPOS"}
 STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE"]
 ENDED = ("DONE", "FAILED", "ABORTED")
 RESULTS = ["PASS", "FAIL", "BLOCKED"]
@@ -212,7 +221,8 @@ def render(s):
         f"Base branch: {s['base_branch']} at {s['base_commit']}",
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
-    ] + ([f"Pull request: {s['pr']}"] if s.get("pr") else []))
+    ] + ([f"Pull request: {s['pr']}"] if s.get("pr") else [])
+      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"])
     section(3, "Stage log", [log_line(e) for e in s["log"]] +
             [f"{g['at']} | {g['stage']} | GATE {g['gate']} | Jorge: {g['answer']}" for g in s.get("gates", [])] +
@@ -231,6 +241,31 @@ def render(s):
     section(9, "Child tasks", [f"{k} | {v['folder']} | {'DROPPED' if v.get('dropped') else v.get('stage') or 'TBD'} | {v.get('status') or 'TBD'} | {v.get('pr') or 'NIL'}"
                                + child_time(v) for k, v in s["children"].items()])
     return "\n".join(L).rstrip() + "\n"
+
+
+def start_sync_missing(d, st, target, mode):
+    """The refusal when a task with no parent moves from a stage before the build into BUILD, SLICES or REPOS
+    while its ticket's start sync is due and not recorded (orchestrator 1.9.1); else None. A task coming back
+    from DONE or a later stage is not checked: it built before, and a start sync now would move its ticket back."""
+    if (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
+            or st["stage"] == "DONE" or "start" in (st.get("synced") or {})):
+        return None
+    d = Path(d).resolve()
+    root = d.parent.parent  # the task folder is <repo or workspace>/.tempo/<task-id>
+    if d.parent.name != ".tempo":
+        return None
+    try:
+        out = tempo_procs.cfg(root, "sync", "start", "--text", st["title"], "--check")
+    except Exception as e:  # no config tool here, or a config that does not resolve: the sync could not run either
+        why = (getattr(e, "stderr", None) or getattr(e, "stdout", None) or str(e) or type(e).__name__).strip().splitlines()
+        print(f"WARNING: the ticket sync start was not checked: {(why or [type(e).__name__])[-1][:200]}", file=sys.stderr)
+        return None
+    if not out.startswith("SYNC: DUE"):
+        return None
+    title = st["title"].replace('"', '\\"')
+    return (f"tempo_state: the ticket sync `start` has not run for {st['task']} ({out.strip()}). Run "
+            f"`<cfg> sync start --repo {root.as_posix()} --text \"{title}\" --task {d.as_posix()}` "
+            f"(orchestrator 1.9.1), then move to {target} again")
 
 
 def child_time(v):
@@ -491,6 +526,8 @@ def main(argv=None):
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
+    sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
+    sy.add_argument("--result", help="what the sync printed")
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
     ad = sp.add_parser("adopt"); ad.add_argument("dir")
     a = p.parse_args(argv)
@@ -556,6 +593,9 @@ def main(argv=None):
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
+        miss = a.stage and start_sync_missing(d, st, a.stage, a.mode or st.get("mode", "FULL"))
+        if miss:
+            sys.exit(miss)
         if a.pr and (not st["log"] or st["log"][-1][-3] != "SHIP"):  # only a FOLD logs SHIP (3.12): the PR is its record
             st["log"].append([st.get("stage_since") or st["started"], now(), "SHIP", "pr.md", "PASS"])
             st["stage_since"] = now()
@@ -622,6 +662,9 @@ def main(argv=None):
         if a.to in BUILT_STAGES and st.get("explain") and st.get("mode", "FULL") == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
                      f"Jorge's own reply before stage {a.to}")
+        miss = a.to and start_sync_missing(d, st, a.to, st.get("mode", "FULL"))
+        if miss:
+            sys.exit(miss)
         if a.to:
             st["stage"] = a.to
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
@@ -744,6 +787,8 @@ def main(argv=None):
             st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None,
                                       **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
         tracker(d, st)
+    elif a.cmd == "synced":
+        st.setdefault("synced", {})[a.event] = {"at": now(), "result": a.result}
     elif a.cmd == "tracker":
         tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
     elif a.cmd == "show":

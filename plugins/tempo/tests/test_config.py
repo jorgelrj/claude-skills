@@ -158,6 +158,10 @@ class Config(unittest.TestCase):
         self.assertIn("atlassian-multi is not installed", self.cfg("sync", "start", "--text", "POD-3"))  # CLAUDE_CONFIG_DIR is empty
         self.assertEqual(self.cfg("sync", "pr", "--text", "#215"),
                          "WARN: 215 not moved: sync.project names no GitHub Projects board\n")
+        self.assertEqual(self.cfg("sync", "start", "--text", "POD-3", "--check"), "SYNC: DUE (jira POD-3: start)\n")  # #155
+        self.assertEqual(self.cfg("sync", "pr", "--text", "POD-3", "--check"), "SYNC: OFF (jira POD-3: nothing set for pr)\n")
+        out = self.cfg("sync", "start", "--text", "nothing here", "--task", self.repo / ".tempo" / "T-009")
+        self.assertIn("SYNC: OFF (no ticket in the request)\nWARN: the start sync ran but was not recorded", out)  # no state.json
         self.write(OLD + TRACKERS.replace("task:\n", ""))
         self.assertIn("trackers replaces tracker and ticket_pattern", self.cfg("check", code=1))
 

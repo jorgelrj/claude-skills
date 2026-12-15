@@ -655,5 +655,107 @@ class Claim(Base):
                 shutil.rmtree(f)
 
 
+def _config_runs():
+    """None when tempo_config.py can run here (as tempo_procs.cfg runs it), else why not."""
+    if shutil.which("uv"):
+        return None
+    try:
+        import jsonschema, yaml  # noqa: F401
+    except ImportError as e:
+        return f"the ticket sync tests did not run: uv is not installed and {e.name} cannot be imported"
+    return None
+
+
+NO_CONFIG = _config_runs()
+CONFIG_SCRIPT = SCRIPTS.parents[1] / "config" / "scripts" / "tempo_config.py"
+SYNC_CONFIG = """\
+version: 1
+task:
+  trackers:
+    - type: jira
+      ticket_pattern: "\\\\b(POD-\\\\d+)\\\\b"
+      sync: {assign: true, start: In Progress}
+"""
+
+
+@unittest.skipIf(NO_CONFIG, NO_CONFIG)
+class TicketSync(Base):
+    """#155: a FULL run went from init to triage without the ticket sync start, and nothing stopped it."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        (self.repo / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / ".tempo" / "config.yaml").write_text(SYNC_CONFIG)
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude")  # no atlassian-multi: the sync writes nowhere
+
+    def init(self, *extra, title="POD-7: Tidy up"):
+        self.state("init", "--task", "POD-7", "--flow", "FEATURE", "--title", title, "--base-branch", "main",
+                   "--base-commit", "abc", *extra)
+
+    def sync(self, *extra):
+        how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+        r = subprocess.run([*how, str(CONFIG_SCRIPT), "--repo", str(self.repo), "sync", "start", "--text",
+                            self.json()["title"], *extra], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def refused(self, *args):
+        r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        return r.stderr
+
+    def test_build_slices_and_repos_need_the_start_sync_recorded(self):
+        self.init()
+        for args in (("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD"), ("set", "--stage", "SLICES"),
+                     ("set", "--stage", "REPOS")):
+            with self.subTest(args=args):
+                err = self.refused(*args)
+                self.assertIn("the ticket sync `start` has not run for POD-7", err)
+                self.assertIn(f"sync start --repo {self.repo.as_posix()} --text \"POD-7: Tidy up\" --task", err)
+        st = self.json()
+        self.assertEqual((st["stage"], st["log"]), ("TRIAGE", []))  # a refused log writes nothing
+        self.assertEqual(self.sync("--check"), "SYNC: DUE (jira POD-7: start)\n")
+        self.assertNotIn("synced", self.json())  # --check records nothing
+        out = self.sync("--task", str(self.d))
+        self.assertIn("WARN: POD-7 not synced: atlassian-multi is not installed", out)  # it ran: a WARN never stops the task
+        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}/state.json", out)
+        self.assertIn("atlassian-multi is not installed", self.json()["synced"]["start"]["result"])
+        self.assertIn("- Ticket sync: start at ", (self.d / "state.md").read_text())
+        self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
+        self.assertEqual(self.json()["stage"], "BUILD")
+
+    def test_a_planned_task_syncs_before_build(self):
+        self.init("--mode", "PLAN-ONLY")
+        self.state("log", "HANDOFF", "plan.md", "PASS", "--to", "PLANNED")  # plan-only never syncs
+        self.assertIn("the ticket sync `start` has not run", self.refused("set", "--mode", "FULL", "--stage", "BUILD"))
+        self.assertEqual(self.json()["mode"], "PLAN-ONLY")
+        self.sync("--task", str(self.d))
+        self.state("set", "--mode", "FULL", "--stage", "BUILD")
+
+    def test_tasks_that_never_sync_are_not_stopped(self):
+        cases = {"a child": dict(extra=("--parent", "/x/.tempo/POD-7"), title="POD-7: Tidy up"),
+                 "no ticket in the request": dict(extra=(), title="Tidy up the scan")}
+        for name, case in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.d, ignore_errors=True)
+                self.init(*case["extra"], title=case["title"])
+                self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
+        with self.subTest("no sync in the config"):
+            shutil.rmtree(self.d)
+            (self.repo / ".tempo" / "config.yaml").write_text("version: 1\n")
+            self.init()
+            self.state("set", "--stage", "SLICES")
+
+    def test_a_task_back_from_done_or_a_later_stage_is_not_stopped(self):
+        self.init()
+        (self.d / "state.json").write_text(json.dumps({**self.json(), "stage": "REVIEW"}))  # built before 1.9.1 existed
+        self.state("set", "--stage", "BUILD")
+        self.state("set", "--stage", "DONE")
+        self.state("set", "--status", "RUNNING", "--stage", "BUILD")  # 3.10.7 reopens: a start sync would move the ticket back
+        self.assertNotIn("synced", self.json())
+
+
 if __name__ == "__main__":
     unittest.main()
