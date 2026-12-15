@@ -806,8 +806,30 @@ class SeveralPrs(Base):
         self.assertIn(f"Pull request (also): {self.LIB} | repo o/lib | base release | OPEN", md)
         self.assertIn(f"Follow-up F-1 [OPEN] after {self.LIB} merges: move the lib pin", md)
         listed = self.state("pr", "list")
-        self.assertIn(f"PR: {self.LIB}  REPO: o/lib  NUMBER: 3  BASE: release  CHECKOUT: /work/lib  KEY: o-lib-3  STATE: OPEN", listed)
+        self.assertIn(f"PR: {self.LIB}  MAIN: no  REPO: o/lib  NUMBER: 3  BASE: release  CHECKOUT: /work/lib  KEY: o-lib-3  STATE: OPEN", listed)
         self.state("pr", "add", "https://github.com/o/app/pull/10", "--depends-on", "https://github.com/o/none/pull/1", code=1)
+
+    def test_the_main_pr_is_flagged_so_the_order_of_set_and_add_never_matters(self):
+        # issue 170 review: `pr add` on an empty list, then `set --pr`, renamed the extra PR into the main one
+        self.init()
+        self.state("pr", "add", self.LIB, "--base", "release")
+        self.state("set", "--pr", self.MAIN)
+        s = self.json()
+        self.assertEqual(s["pr"], self.MAIN)
+        self.assertEqual(sorted((e["url"], e["main"]) for e in s["prs"]), sorted([(self.MAIN, True), (self.LIB, False)]))
+        self.assertEqual([e["base"] for e in s["prs"] if e["url"] == self.LIB], ["release"])
+        self.assertIn(f"Pull request: {self.MAIN}", (self.d / "state.md").read_text())
+        self.assertIn(f"Pull request (also): {self.LIB}", (self.d / "state.md").read_text())
+        self.assertTrue(self.state("pr", "list").splitlines()[0].startswith(f"PR: {self.MAIN}  MAIN: yes"))
+        self.state("set", "--pr", "7")  # a bare number or #7 names the same main PR: no rename, no second entry
+        self.state("set", "--pr", "#7")
+        s = self.json()
+        self.assertEqual((s["pr"], len(s["prs"])), (self.MAIN, 2))
+        # the other order, and an extra that becomes the main one
+        self.state("set", "--pr", self.LIB)
+        s = self.json()
+        self.assertEqual((s["pr"], [e["url"] for e in s["prs"] if e["main"]]), (self.LIB, [self.LIB]))
+        self.assertEqual(len(s["prs"]), 2)
 
     def test_a_followup_is_ready_once_its_pr_merged_and_blocks_done_until_then(self):
         self.init()
@@ -844,7 +866,7 @@ class SeveralPrs(Base):
         self.d.mkdir(parents=True)
         (self.d / "state.json").write_text(json.dumps(OLD_STATE))
         out = self.state("pr", "list")
-        self.assertIn("PR: https://example.test/pull/342  REPO: NIL  NUMBER: 342  BASE: develop", out)
+        self.assertIn("PR: https://example.test/pull/342  MAIN: yes  REPO: NIL  NUMBER: 342  BASE: develop", out)
         self.assertEqual(self.state("followup", "list").strip(), "FOLLOWUP: NIL")
         self.state("pr", "add", "https://github.com/o/lib/pull/3")
         s = self.json()

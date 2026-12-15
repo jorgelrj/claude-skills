@@ -150,7 +150,7 @@ class Eligibility(Base):
         self.prs["https://x/pull/2"] = "OPEN"
         self.write_prs()
         s = json.loads((d / "state.json").read_text())
-        s["prs"] = [{"url": "https://x/pull/1"}, {"url": "https://x/pull/2"}]
+        s["prs"] = [{"url": "https://x/pull/1", "main": True}, {"url": "https://x/pull/2"}]
         (d / "state.json").write_text(json.dumps(s))
         ok, why = self.verdicts()["T-001"]
         self.assertFalse(ok)

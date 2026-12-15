@@ -466,7 +466,7 @@ class Settle(StubBase):
         self.two_prs()
         self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "fail"}, {"name": "build", "bucket": "pass"}])
         self.put("checks-3.exit", "1")
-        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "conclusion": "failure"}, {"name": "test", "conclusion": "success"}]})
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "completed", "conclusion": "failure"}, {"name": "test", "status": "completed", "conclusion": "success"}]})
         out = self.settle("--poll", "0.1", "--max", "5", prs=(("7", "."), ("3", "lib")))
         self.assertIn("RED 3 lint: PRE-EXISTING (fails on main)", out)
         self.assertIn("RED 3 test: NEW (passes on main)", out)
@@ -482,6 +482,38 @@ class Settle(StubBase):
         out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
         self.assertIn("RED 3 ai-review: UNKNOWN (could not read main:", out)
         self.assertTrue(out.splitlines()[-1].endswith("0 new, 0 pre-existing, 1 unknown"))
+
+    def test_a_base_check_still_running_or_missing_is_unknown_not_new(self):
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}, {"name": "test", "bucket": "fail"}, {"name": "unit", "bucket": "fail"}])
+        self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "in_progress", "conclusion": None},
+                                                         {"name": "test", "status": "completed", "conclusion": None}]})
+        self.put("base-main-status.json", {"statuses": []})
+        out = self.settle("--poll", "0.1", "--max", "5", prs=(("3", "lib"),))
+        self.assertIn("RED 3 lint: UNKNOWN (still running on main)", out)
+        self.assertIn("RED 3 test: UNKNOWN (still running on main)", out)
+        self.assertIn("RED 3 unit: UNKNOWN (main has no check named unit, so it cannot be compared)", out)
+        self.assertTrue(out.splitlines()[-1].endswith("0 new, 0 pre-existing, 3 unknown"))
+
+    def test_a_pr_with_no_checks_is_waited_on_for_the_grace_period_only(self):
+        self.two_prs()
+        self.put("checks-3.json", [])
+        out = self.settle("--poll", "0.1", "--max", "5", "--grace", "0.5", prs=(("3", "lib"),))
+        self.assertIn("red 0  none configured", out)
+        self.assertEqual(out.splitlines()[-1], "SETTLED: 1 PRs, none pending; red: 0 new, 0 pre-existing, 0 unknown")
+        out = self.settle("--poll", "0.1", "--max", "0.3", "--grace", "60", prs=(("3", "lib"),))  # inside the grace the wait goes on
+        self.assertEqual(out.splitlines()[-1], "TIMEOUT: pending 3: (no checks reported yet)")
+
+    def test_the_base_is_looked_up_in_the_prs_own_repository(self):
+        # issue 170 review: a dependency PR with no checkout was compared against the folder gh ran in
+        self.two_prs()
+        self.put("checks-3.json", [{"name": "lint", "bucket": "fail"}]); self.put("checks-3.exit", "1")
+        self.put("base-main-runs.json", {"check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]})
+        self.settle("--poll", "0.1", "--max", "5", prs=(("3", "."),))  # the folder is the main repo's
+        calls = (self.tmp / "calls.txt").read_text()
+        self.assertIn("api repos/o/lib/commits/main/check-runs", calls)
+        self.assertNotIn("{owner}", calls)
 
     def test_a_merged_pr_is_not_waited_on(self):
         self.two_prs()

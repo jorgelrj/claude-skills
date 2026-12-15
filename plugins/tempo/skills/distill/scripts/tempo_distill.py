@@ -163,7 +163,7 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
             if err:
                 return "KEPT", f"PR state unknown ({err})"
             if state == "MERGED":
-                for e in (s.get("prs") or [])[1:]:  # the task's other PRs (orchestrator 3.12.3) ship with it
+                for e in [e for e in (s.get("prs") or []) if not e.get("main")]:  # the task's other PRs (orchestrator 3.12.3) ship with it
                     st2, err2 = pr_state(repo, e["url"])
                     if err2:
                         return "KEPT", f"PR state unknown ({err2})"

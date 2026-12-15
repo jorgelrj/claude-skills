@@ -212,22 +212,30 @@ def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
     """One entry of `prs`: where the PR is (repo, number), what it targets, and what must merge before it."""
     m = PR_URL.match(str(url).strip())
     repo, number = (m.group(1), int(m.group(2))) if m else (None, int(re.search(r"(\d+)\s*$", str(url)).group(1)) if re.search(r"(\d+)\s*$", str(url)) else None)
-    return {"url": str(url), "repo": repo, "number": number, "key": f"{repo.replace('/', '-')}-{number}" if repo else f"pr-{number}",
+    return {"url": str(url), "main": False, "repo": repo, "number": number, "key": f"{repo.replace('/', '-')}-{number}" if repo else f"pr-{number}",
             "base": base, "checkout": checkout, "depends_on": list(depends_on), "state": state}
 
 
 def migrate(s):
     """A state.json written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
     if "prs" not in s:
-        s["prs"] = [pr_entry(s["pr"], base=s.get("base_branch"))] if isinstance(s.get("pr"), str) and s["pr"] else []
+        s["prs"] = [{**pr_entry(s["pr"], base=s.get("base_branch")), "main": True}] if isinstance(s.get("pr"), str) and s["pr"] else []
+    if s["prs"] and not any(e.get("main") for e in s["prs"]) and s.get("pr"):  # a list written before the main flag
+        for e in s["prs"]:
+            e["main"] = e["url"] == s["pr"]
     s.setdefault("followups", [])
     return s
 
 
+def main_pr(s):
+    return next((e for e in s["prs"] if e.get("main")), None)
+
+
 def find_pr(s, url):
-    """The entry for URL; a bare number matches one entry only."""
+    """The entry for URL; `12` and `#12` match the one entry with that number (none when two PRs share it)."""
     u = str(url).strip()
-    hit = [e for e in s["prs"] if e["url"] == u or (u.isdigit() and str(e.get("number")) == u)]
+    n = u.lstrip("#")
+    hit = [e for e in s["prs"] if e["url"] == u or (n.isdigit() and str(e.get("number")) == n)]
     return hit[0] if len(hit) == 1 else None
 
 
@@ -278,7 +286,7 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"Pull request: {s['pr']}"] if s.get("pr") else [])
-      + [pr_line(e) for e in s.get("prs", [])[1:]]
+      + [pr_line(e) for e in s.get("prs", []) if not e.get("main")]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"])
@@ -696,18 +704,21 @@ def main(argv=None):
             v = getattr(a, k)
             if v is not None:
                 st[k] = v
-        if a.pr:  # the main PR is the first entry of prs; a new URL (a renamed branch) replaces it
-            first = st["prs"][0] if st["prs"] else None
-            if not first or first["url"] != a.pr:
-                new = pr_entry(a.pr, base=(first or {}).get("base") or st["base_branch"], checkout=(first or {}).get("checkout"))
-                dupe = find_pr(st, a.pr)
+        if a.pr:  # the main PR is the entry flagged main, whatever order PRs were added in; a new URL (a renamed branch) replaces it
+            first, dupe = main_pr(st), find_pr(st, a.pr)
+            if not (first and dupe is first):
                 if dupe:  # already listed as an extra: it becomes the main one
                     st["prs"].remove(dupe)
                     new = dupe
-                if first and not dupe:
-                    st["prs"][0] = new
+                    if first:
+                        first["main"] = False
                 else:
-                    st["prs"].insert(0, new)
+                    new = pr_entry(a.pr, base=(first or {}).get("base") or st["base_branch"], checkout=(first or {}).get("checkout"))
+                    if first:
+                        st["prs"].remove(first)
+                new["main"] = True
+                st["prs"].insert(0, new)
+            st["pr"] = main_pr(st)["url"]  # the `pr` field holds the entry's URL: `12` and `#12` never replace a full link
         if a.task_branch: st["task_branch"] = a.task_branch
         if a.base_commit: st["base_commit"] = a.base_commit
         if a.review_limit is not None: st["counters"]["review_limit"] = a.review_limit
@@ -892,8 +903,8 @@ def main(argv=None):
         tracker(d, st)
     elif a.cmd == "pr":
         if a.action == "list":
-            for e in st["prs"]:
-                print(f"PR: {e['url']}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
+            for e in sorted(st["prs"], key=lambda x: not x.get("main")):
+                print(f"PR: {e['url']}  MAIN: {'yes' if e.get('main') else 'no'}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
                       f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
             if not st["prs"]:
                 print("PR: NIL")
@@ -914,8 +925,6 @@ def main(argv=None):
             else:
                 e = pr_entry(a.url, base=a.base, checkout=a.checkout, depends_on=[find_pr(st, u)["url"] for u in a.depends_on])
                 st["prs"].append(e)
-                if not st.get("pr"):
-                    st["pr"] = e["url"]
         else:
             if not e:
                 sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")

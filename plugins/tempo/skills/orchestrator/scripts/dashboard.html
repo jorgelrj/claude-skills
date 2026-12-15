@@ -277,7 +277,7 @@ function prLink(u) {
   return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${m ? 'PR #' + m[1] : 'PR'}</a>` : `<span class="dim">${esc(u)}</span>`;
 }
 function morePrs(s) {  // the task's other PRs (state.json prs, past the main one), and the follow-ups still open
-  const more = (s.prs || []).slice(1).map(e => prLink(e.url) + (e.state && e.state !== 'OPEN' ? `<span class="dim"> ${esc(e.state.toLowerCase())}</span>` : ''));
+  const more = (s.prs || []).filter(e => !e.main).map(e => prLink(e.url) + (e.state && e.state !== 'OPEN' ? `<span class="dim"> ${esc(e.state.toLowerCase())}</span>` : ''));
   const open = (s.followups || []).filter(f => f.status === 'OPEN').length;
   return more.join('') + (open ? chip('warn', open + ' follow-up' + (open > 1 ? 's' : '') + ' open') : '');
 }
