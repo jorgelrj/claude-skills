@@ -226,8 +226,26 @@ out({"type": "result", "is_error": False, "num_turns": 5, "total_cost_usd": 1.25
 '''
 
 GH = r'''#!PY
-import json, sys
+import json, os, sys, time
 a = sys.argv[1:]
+d = os.environ.get("FAKE")
+if d:
+    open(os.path.join(d, "gh-calls.txt"), "a").write(json.dumps(a) + "\n")
+    f = os.path.join(d, "gh.json")
+    if os.path.exists(f):  # {"down": bool, "sleep": s, "prs": {url: {"state": S, "checks": [bucket, ...] | null}}}
+        s = json.load(open(f))
+        time.sleep(s.get("sleep", 0))
+        if s.get("down"):
+            sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
+        pr = s.get("prs", {}).get(a[2], {})
+        if a[:2] == ["pr", "view"]:
+            print(json.dumps({"state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
+        if a[:2] == ["pr", "checks"]:
+            if pr.get("checks") is None:
+                sys.stderr.write("no checks reported on the 'x' branch\n"); sys.exit(1)
+            b = pr["checks"]
+            print(json.dumps([{"bucket": x} for x in b]))
+            sys.exit(1 if "fail" in b else 8 if "pending" in b else 0)
 if a[:2] == ["pr", "view"]:
     print(json.dumps({"state": "MERGED", "isDraft": False, "mergeStateStatus": "CLEAN", "headRefOid": "abc",
                       "url": "https://github.com/o/r/pull/7", "title": "t", "reviewDecision": "", "baseRefName": "main"}))
@@ -1479,6 +1497,107 @@ class Tmux(Base):
         self.assertEqual(sent, [["tempo-fleet-PD-8", "-l", "/tempo:resume T-001 yes"], ["tempo-fleet-PD-8", "Enter"]])
         self.fleet("stop", "PD-8")
         self.assertEqual(json.loads((self.fake / "tmux.json").read_text())["sessions"], {})
+
+
+class PrStatus(Base):
+    """#188: status KEY and status --wait give each PR's state and a one-word CI verdict, so the caller never runs gh."""
+
+    def gh(self, **fields):
+        (self.fake / "gh.json").write_text(json.dumps(fields))
+
+    def gh_calls(self):
+        p = self.fake / "gh-calls.txt"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def done(self, *prs, key="K-1"):
+        d = self.task(key)
+        for u in prs:
+            self.state("set", d, "--pr", u)
+        self.state("set", d, "--stage", "DONE")
+        self.record(key=key, status="DONE", task="T-001", task_dir=str(d))
+        return d
+
+    def test_the_done_line_of_wait_is_followed_by_the_prs_state_and_ci(self):
+        u = "https://github.com/o/r/pull/7"
+        self.gh(prs={u: {"state": "MERGED"}})
+        self.done(u)
+        lines = self.fleet("status", "--wait", "K-1").splitlines()
+        self.assertTrue(lines[0].startswith("K-1  DONE  T-001"), lines)
+        self.assertIn(u, lines[0])  # the worker's line keeps its format
+        self.assertEqual(lines[1], f"  PR: {u}  state MERGED  ci -")
+        self.assertEqual(self.gh_calls(), [["pr", "view", u, "--json", "state"]])  # a merged PR's checks are not read
+
+    def test_an_open_prs_checks_give_one_word(self):
+        urls = {w: f"https://github.com/o/r/pull/{i}" for i, w in enumerate(("green", "pending", "red", "none", "mixed"))}
+        self.gh(prs={urls["green"]: {"state": "OPEN", "checks": ["pass", "skipping"]},
+                     urls["pending"]: {"state": "OPEN", "checks": ["pass", "pending"]},
+                     urls["red"]: {"state": "OPEN", "checks": ["pass", "fail"]},
+                     urls["none"]: {"state": "OPEN", "checks": None},
+                     urls["mixed"]: {"state": "OPEN", "checks": ["cancel", "pending"]}})
+        got = {w: tempo_fleet.pr_look(u)["ci"] for w, u in urls.items()}
+        self.assertEqual(got, {"green": "green", "pending": "pending", "red": "red", "none": "none", "mixed": "red"})
+        self.assertEqual(tempo_fleet.pr_look(urls["green"])["state"], "OPEN")
+
+    def test_a_workspace_task_gives_one_line_per_pr(self):
+        ws = self.tmp / "ws"
+        p = ws / ".tempo" / "W-1"
+        kids = {}
+        for name, n in (("lib", 5), ("app", 6)):
+            c = self.tmp / name / ".tempo" / "W-1"
+            c.mkdir(parents=True)
+            (c / "state.json").write_text(json.dumps({"task": "W-1", "flow": "FEATURE", "stage": "DONE",
+                                                      "pr": f"https://github.com/o/{name}/pull/{n}", "prs": []}))
+            kids[name] = {"folder": str(c)}
+        p.mkdir(parents=True)
+        (p / "state.json").write_text(json.dumps({"task": "W-1", "flow": "WORKSPACE", "stage": "DONE", "fleet": "WS",
+                                                  "prs": [], "children": kids}))
+        self.gh(prs={"https://github.com/o/lib/pull/5": {"state": "MERGED"},
+                     "https://github.com/o/app/pull/6": {"state": "OPEN", "checks": ["pending"]}})
+        self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
+        lines = self.fleet("status", "--wait", "WS").splitlines()
+        self.assertEqual(lines[1:], ["  PR: https://github.com/o/lib/pull/5  state MERGED  ci -",
+                                     "  PR: https://github.com/o/app/pull/6  state OPEN  ci pending"])
+        data = json.loads(self.fleet("status", "WS", "--json"))
+        self.assertEqual(data["pr_status"], [
+            {"url": "https://github.com/o/lib/pull/5", "state": "MERGED", "ci": "-"},
+            {"url": "https://github.com/o/app/pull/6", "state": "OPEN", "ci": "pending"}])
+        self.assertIn("  PR: https://github.com/o/app/pull/6  state OPEN  ci pending", self.fleet("status", "WS"))
+
+    def test_a_task_with_several_prs_of_its_own_lists_each(self):
+        a, b = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"
+        st = {"pr": a, "prs": [{"url": a}, {"url": b}]}
+        self.assertEqual(tempo_fleet.prs_all(st), [a, b])
+
+    def test_gh_failing_gives_a_question_mark_and_status_still_works(self):
+        u = "https://github.com/o/r/pull/7"
+        self.gh(down=True)
+        self.done(u)
+        lines = self.fleet("status", "--wait", "K-1").splitlines()
+        self.assertTrue(lines[0].startswith("K-1  DONE"))
+        self.assertEqual(lines[1], f"  PR: {u}  state ?  ci ?")
+        self.assertEqual(json.loads(self.fleet("status", "K-1", "--json"))["pr_status"],
+                         [{"url": u, "state": "?", "ci": "?"}])
+
+    def test_a_slow_gh_times_out(self):
+        self.gh(sleep=5, prs={})
+        with mock.patch.object(tempo_fleet, "GH_TIMEOUT", 0.5):
+            t = time.time()
+            got = tempo_fleet.pr_status({"pr": "https://github.com/o/r/pull/7", "prs": [{"url": "https://github.com/o/r/pull/8"}]})
+            self.assertLess(time.time() - t, 3)  # in parallel, each call cut at the timeout
+        self.assertEqual([(x["state"], x["ci"]) for x in got], [("?", "?"), ("?", "?")])
+
+    def test_no_gh_on_path_gives_a_question_mark_without_a_call(self):
+        with mock.patch.object(tempo_fleet.shutil, "which", return_value=None):
+            self.assertEqual(tempo_fleet.pr_look("https://github.com/o/r/pull/7"),
+                             {"url": "https://github.com/o/r/pull/7", "state": "?", "ci": "?"})
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_no_pr_no_gh_call(self):
+        self.done()
+        lines = self.fleet("status", "--wait", "K-1").splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertEqual(json.loads(self.fleet("status", "K-1", "--json"))["pr_status"], [])
+        self.assertEqual(self.gh_calls(), [])
 
 
 class Wiring(Base):
