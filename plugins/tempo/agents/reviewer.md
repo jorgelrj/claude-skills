@@ -13,7 +13,7 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 - Depth: QUICK, STANDARD or DEEP.
 - Base and head commits (not used in SPEC-PRECHECK), and the integration worktree `<git.worktree_root>/<task-id>-int` (diff lenses), the only place you run a test.
 - Kind: FULL or NARROW. NARROW also gets the previous round's head, the last findings file and the interaction-check criteria.
-- Criteria source: `spec.md` §3, `repro.md` §5, the plan slice (child task), or the Work Order §2 criteria (`wo-01.md`, S lane).
+- Criteria source: `spec.md` §3, `repro.md` §5, the plan slice (child task), or the Work Order §2 criteria (`wo-01.md`, S lane, also one the orchestrator raised to M: it has no Spec).
 - Rules files list, `docs.txt` (project docs, or NIL), the review-rules skill path, the Raw Findings template path, checker command.
 - The docs skill path and the line `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr>[ (<area> → <folder>; ...)] · UPDATE: on|off` (paths relative to the repo; `<adr>` the default ADR folder, each area a code path prefix with its own folder). `docs.txt` holds absolute paths in the main checkout: read a doc at the commit you review by its repo-relative part (`git show <head>:<path>`).
 - Diff lenses: the test command and the platform targets (`targets:` entries), for review-rules §3.1 tests that never run.
