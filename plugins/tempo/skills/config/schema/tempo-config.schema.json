@@ -502,7 +502,17 @@
             "properties": {"role": {"type": "string"}, "user": {"type": "string"}, "password": {"type": "string"}}
           }
         },
-        "seed": {"$ref": "#/$defs/command", "description": "Creates the data and accounts QA needs; run once after the surfaces are up."}
+        "seed": {"$ref": "#/$defs/command", "description": "Creates the data and accounts QA needs; run once after the surfaces are up."},
+        "limitations": {
+          "type": "array",
+          "description": "What QA on this machine cannot reach: an outside service with no sandbox, an account nobody holds, a device. The architect writes a criterion that needs one as Live: NONE (external: <name>: ...); QA marks a LIVE one BLOCKED KNOWN-LIMIT <name>.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "why"],
+            "properties": {"name": {"type": "string", "minLength": 1}, "why": {"type": "string", "minLength": 1}}
+          }
+        }
       }
     },
     "repoFile": {

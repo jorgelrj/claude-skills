@@ -11,6 +11,8 @@ A QA Report also gets rules METHOD, EVIDENCE, MISSING and RESULT: each criterion
 and a Method, a PASS cites its own qa/ file (qa/AC-n.* or qa/design/AC-n-*) that exists next to
 the report, a + DESIGN line cites a qa/design/AC-n- file, Criteria results holds at least one
 criterion line, and a PASS Result has no FAIL or BLOCKED criterion.
+A QA Report also gets rule REPRO: a FAIL on a LIVE method (not + DESIGN) says how often it failed from fresh
+state, `Reproduced: 2/2`, or `Reproduced: 1/2 INTERMITTENT` when the runs differed (qa 2.6).
 A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Card next to it has a
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
@@ -47,6 +49,7 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
                            re.IGNORECASE)
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
+QA_REPRO_RE = re.compile(r"\bReproduced:\s*(\d+)\s*/\s*(\d+)(\s+INTERMITTENT\b)?")
 FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
 FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
@@ -232,6 +235,9 @@ def check_qa(lines, folder, add):
         tag = q.group(1)
         if q.group(2) != "PASS":
             not_pass.append(tag)
+            method = line.split("Method:", 1)[1].split(". ", 1)[0]
+            if q.group(2) == "FAIL" and method.strip().startswith("LIVE-") and "DESIGN" not in method:
+                check_repro(i, tag, line, add)
             continue
         e = QA_EVIDENCE_RE.search(line)
         paths = [p.rstrip(".") for p in QA_PATH_RE.findall(e.group(1))] if e else []
@@ -252,6 +258,20 @@ def check_qa(lines, folder, add):
     not_pass += check_done_when(lines, folder, crit_line, add)
     if result_pass and result_pass[1] and not_pass:
         add(result_pass[0], "RESULT", f"Result is PASS but {', '.join(not_pass)} are not")
+
+
+def check_repro(i, tag, line, add):
+    """A live FAIL was run again from fresh state before it counted (qa 2.6)."""
+    r = QA_REPRO_RE.search(line)
+    if not r:
+        add(i, "REPRO", f"{tag} is a LIVE FAIL with no 'Reproduced: 2/2' or 'Reproduced: 1/2 INTERMITTENT': "
+            "run it again from fresh state before it counts (qa 2.6)")
+        return
+    failed, runs = int(r.group(1)), int(r.group(2))
+    if runs < 2 or failed < 1 or failed > runs:
+        add(i, "REPRO", f"{tag}: 'Reproduced: {failed}/{runs}' needs at least 2 runs and at least 1 failure")
+    elif failed < runs and not r.group(3):
+        add(i, "REPRO", f"{tag}: failed {failed} of {runs} runs, so the line says 'Reproduced: {failed}/{runs} INTERMITTENT'")
 
 
 def check_done_when(lines, folder, crit_line, add):

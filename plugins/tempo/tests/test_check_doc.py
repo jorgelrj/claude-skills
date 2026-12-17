@@ -1,5 +1,5 @@
 """Tests for check_doc.py's QA Report rules: METHOD (result and Method on each criterion line),
-EVIDENCE (a PASS cites its own qa/ file that exists next to the report), MISSING, RESULT and DONEWHEN.
+EVIDENCE (a PASS cites its own qa/ file that exists next to the report), MISSING, RESULT, REPRO and DONEWHEN.
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
@@ -139,6 +139,34 @@ class QaRules(unittest.TestCase):
     def test_no_criterion_line_fails(self):
         f = self.check("NIL")
         self.assertTrue(any("MISSING" in x for x in f), f)
+
+    def repro(self, line, method="LIVE-API"):
+        f = self.check(f"- AC-1: FAIL. Method: {method}. Steps: curl. Observed: 500. "
+                       f"Evidence: qa/AC-1.run1.http.txt. Supporting: NIL{line}", result="FAIL")
+        return [x for x in f if "REPRO" in x]
+
+    def test_live_fail_needs_its_reproduction(self):
+        self.assertTrue(self.repro(""))
+        self.assertEqual(self.repro(". Reproduced: 2/2"), [])
+        self.assertEqual(self.repro(". Reproduced: 1/2 INTERMITTENT"), [])
+        self.assertEqual(self.repro(". Reproduced: 2/3 INTERMITTENT"), [])
+
+    def test_mixed_runs_say_intermittent(self):
+        self.assertTrue(any("INTERMITTENT" in x for x in self.repro(". Reproduced: 1/2")))
+
+    def test_one_run_or_no_failure_is_not_a_reproduction(self):
+        self.assertTrue(self.repro(". Reproduced: 1/1"))
+        self.assertTrue(self.repro(". Reproduced: 0/2 INTERMITTENT"))
+
+    def test_test_and_design_fails_need_no_rerun(self):
+        self.assertEqual(self.repro("", method="TEST (additive)"), [])
+        self.assertEqual(self.repro("", method="LIVE-WEB + DESIGN"), [])
+
+    def test_blocked_flaky_and_known_limit_need_no_count(self):
+        for why in ("FLAKY: the list order varies between runs", "KNOWN-LIMIT payments-sandbox", "MOCKED: billing"):
+            f = self.check(f"- AC-1: BLOCKED. Method: LIVE-WEB. Steps: open /pay. Observed: {why}. "
+                           "Evidence: NIL. Supporting: NIL", result="FAIL")
+            self.assertEqual(f, [], why)
 
 
 

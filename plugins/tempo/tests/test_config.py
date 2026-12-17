@@ -439,6 +439,21 @@ class Config(unittest.TestCase):
         self.write(OLD + "qa:\n  live: false\n")
         self.assertEqual(self.qa(), {"live": False, "surfaces": [], "accounts": [], "seed": None})
 
+    def test_qa_limitations_print_only_when_set(self):
+        self.write(OLD + QA)
+        self.assertNotIn("limitations", self.qa())  # the defaults print what they printed before
+        lims = "  limitations:\n    - {name: payments-sandbox, why: no sandbox account on dev machines}\n"
+        self.write(OLD + QA + lims)
+        self.assertNotIn("WARN", self.cfg("check"))
+        self.assertEqual(self.qa()["limitations"], [{"name": "payments-sandbox", "why": "no sandbox account on dev machines"}])
+        self.write(OLD + "qa:\n" + lims)  # no surface: NIL, and the limits still reach the architect
+        err = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), "qa"],
+                             capture_output=True, text=True, env=self.env).stderr
+        self.assertIn("NIL", err)
+        self.assertIn("LIMIT: payments-sandbox: no sandbox account on dev machines", err)
+        self.write(OLD + "qa:\n  limitations:\n    - {name: payments-sandbox}\n")
+        self.assertIn("why", self.cfg("check", code=1))
+
     def test_an_unset_qa_secret_warns_and_other_unset_vars_still_fail(self):
         self.env.pop("TEMPO_TEST_UNSET", None)
         self.write(OLD + 'qa:\n  live: false\n  accounts:\n    - {role: admin, user: a@x.io, password: "${env:TEMPO_TEST_UNSET}"}\n')

@@ -31,8 +31,9 @@ Commands:
                                          gates.full_bars: ci, test_one prints commands.test_local when it is set
   qa      [--paths P ...]                print, as JSON, the qa.surfaces QA starts for the changed paths (and
                                          the earlier surfaces they need) in start order, env exported, plus
-                                         accounts and seed. No surfaces: commands.run_app as one `app`
-                                         surface; neither and qa.live true: NIL and exit 1
+                                         accounts and seed, and qa.limitations when set. No surfaces:
+                                         commands.run_app as one `app` surface; neither and qa.live true:
+                                         NIL and exit 1
   targets [--paths P ...] [--ref REF] [--full] [--critical] [--final] [--fix] [--scoped-only] [--verify]
                                          print the platform test runs for the changed paths: scoped to the
                                          tests those paths touch or mirror when a target has scoped_command.
@@ -1882,7 +1883,10 @@ def main(argv=None):
             if not surfaces and (cfg.get("commands") or {}).get("run_app"):
                 surfaces = [{"name": "app", "kind": "cli", "start": cfg["commands"]["run_app"]}]  # configs from before qa:
             if live and not surfaces:
-                print("NIL: no qa.surfaces and no commands.run_app: QA cannot run the product", file=sys.stderr); return 1
+                print("NIL: no qa.surfaces and no commands.run_app: QA cannot run the product", file=sys.stderr)
+                for lim in q.get("limitations") or []:
+                    print(f"LIMIT: {lim['name']}: {lim['why']}", file=sys.stderr)
+                return 1
             want = {s["name"] for s in surfaces if a.paths is None or not s.get("paths")
                     or any(_matches(f, pat) for f in a.paths for pat in s["paths"])}
             for s in reversed(surfaces):  # needs point backwards (lint), so one reverse pass pulls them all in
@@ -1891,8 +1895,11 @@ def main(argv=None):
             env = env_prefix(cfg.get("env"))
             out = [{**s, **{k: env + s[k] for k in ("start", "stop", "health", "screenshot") if s.get(k)}}
                    for s in surfaces if s["name"] in want]
-            print(json.dumps({"live": live, "surfaces": out, "accounts": q.get("accounts") or [],
-                              "seed": env + q["seed"] if q.get("seed") else None}, indent=2, ensure_ascii=False)); return 0
+            res = {"live": live, "surfaces": out, "accounts": q.get("accounts") or [],
+                   "seed": env + q["seed"] if q.get("seed") else None}
+            if q.get("limitations"):  # only when set: a config without them prints what it printed before
+                res["limitations"] = q["limitations"]
+            print(json.dumps(res, indent=2, ensure_ascii=False)); return 0
 
         if a.cmd == "targets":
             files = None

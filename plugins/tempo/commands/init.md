@@ -161,6 +161,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `qa.surfaces` | qa | infer | 5.9 |
 | `qa.accounts` | qa | infer | 5.9; real values in config.local.yaml |
 | `qa.seed` | qa | infer | 5.9 |
+| `qa.limitations` | qa | default | empty; add an entry, with why, once a service, account or device proves unreachable from this machine (config 2.8.6) |
 | `docs.paths` | docs | infer | 5.7.1 |
 | `docs.exclude` | docs | infer | 5.7.1 |
 | `docs.index` | docs | default | |
