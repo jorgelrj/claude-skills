@@ -87,21 +87,21 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 - Out of scope: other cross-order effects. The full review covers them.
 
 ### 3.5 Criteria check
-For each criterion, in its own words:
-1. Follow it to the code where the behaviour happens, not where it is declared. A function no caller reaches, a flag nothing reads, a route no screen opens: not met.
-2. Read limiting words as written: only, always, never, every, except, at most, within. Copy text the criterion quotes (a label, a message, a key) and compare it with the code character by character: case, punctuation and spaces count.
-3. A criterion with several conditions (a trigger and a result, two fields, two screens) is split into its parts, and judged by its weakest part.
-4. Judge what the code does, not what a comment, name or commit message says it does.
-5. A test proves the criterion only when its assertion fails if the criterion breaks. A test that mocks or stubs the piece the criterion is about, or asserts only that a call happened, proves nothing for it.
+Take the criteria one at a time, each as written:
+1. Comments, names, commit messages and the work report are claims about the code. Only the code's behaviour is evidence.
+2. Trace the criterion from an entry point (a screen, a route, a job, a command) to the line that produces its behaviour at run time. Code that no entry point reaches meets nothing: an uncalled function, a flag no branch reads, a screen with no route to it.
+3. Proof by test needs a test that would turn red if the criterion broke. One that replaces the unit under check with a mock or stub, or only asserts that a call was made, proves nothing for this criterion.
+4. When a criterion joins conditions (a trigger and its result, two fields, two screens), check each condition by itself; the criterion is met only when every one is.
+5. Narrowing words (only, always, never, every, except, at most, within) are part of the criterion. Where it quotes text (a label, a message, a key), the code holds that exact string: case, punctuation and spacing included.
 6. Difficulty never lowers a criterion. A placeholder, a stub, a TODO, a hard-coded value where the criterion needs a computed or real one, or a part of the criterion moved to a later task, is not met, whatever the report's deviations say.
 A criterion that fails one of these is a candidate: HIGH when the criterion is not met at all, MEDIUM when one part or one path is not.
 
 ### 3.6 READING
-The request is what Jorge asked; the criteria are a reading of it. Code that meets a wrong reading passes every other check.
-1. Before you open the Spec, the Work Order or the repro report, read the Task Card §1 request verbatim, and §5 Assumptions. Write in your §1 `Reading:` line, in one sentence each, what the request alone asks, and what the diff does.
-2. IF they differ, or the diff rules out another reading of the request that a reader could defend and no assumption, decision or answer of Jorge's settled, THEN raise a candidate tagged READING (Problem line starts `READING:`), HIGH, citing the request's words and the code's path:line.
+The criteria are one interpretation of what Jorge asked. When that interpretation is off, the code can satisfy every criterion and still miss the request, and no other lens notices.
+1. Start from the Task Card: its §1 request as Jorge wrote it, and its §5 Assumptions, before the Spec, the Work Order or the repro report. Fill your §1 `Reading:` line with two short statements: `Wanted:` your interpretation of the request taken by itself, and `Delivered:` the behaviour this diff ships.
+2. IF the two disagree, or the diff shuts out a second sensible interpretation of the request that nothing on record settled (no assumption, decision or answer of Jorge's), THEN raise a candidate tagged READING (Problem line starts `READING:`), HIGH, citing the request's words and the code's path:line.
 3. A reading an assumption in Task Card §5 or Spec §1, a decision in `decisions.md` or an answer of Jorge's already chose is no READING finding: the diff follows it.
-4. Where you judge in the branch's favour (a word the request leaves open, a criterion read loosely, a silent part of the request), do not decide it quietly: write it in §4 Set aside. The orchestrator rules on each line (orchestrator 3.10.4).
+4. Every benefit of the doubt you give the branch (an open word taken its way, a criterion read generously, a gap the request says nothing about) goes on a §4 Set aside line, never into a silent pass. The orchestrator rules on each line (orchestrator 3.10.4).
 
 ## 4 Rules for every reviewer
 

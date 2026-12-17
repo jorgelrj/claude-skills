@@ -85,8 +85,10 @@ class ReviewDisciplineTest(unittest.TestCase):
         rules = self.read("skills/review-rules/SKILL.md")
         for heading in ("### 3.5 Criteria check", "### 3.6 READING"):
             self.assertIn(heading, rules)
-        self.assertIn("character by character", rules)
-        self.assertIn("mocks or stubs the piece the criterion is about", rules)
+        self.assertIn("that exact string", rules)
+        self.assertIn("replaces the unit under check with a mock or stub", rules)
+        self.assertIn("`Wanted:`", rules)
+        self.assertIn("`Delivered:`", rules)
         reviewer = self.read("agents/reviewer.md")
         self.assertIn("`FILES: <files you read>/<files in the diff>`", reviewer)
         self.assertIn("EMPTY DIFF", reviewer)
@@ -113,6 +115,21 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("never COSTLY", self.read("agents/architect.md"))
         self.assertIn("2.11 Costly readings", self.read("skills/triage-rubric/SKILL.md"))
         self.assertIn("| COSTLY |", self.read("skills/artifact-templates/templates/escalation.md").replace("| COSTLY | ASK", "| COSTLY |"))
+
+    def test_costly_stop_in_every_lane_and_on_resume(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        rows = {l.split("|")[1].strip(): l for l in orch.splitlines() if l.startswith("| GATE-")}
+        for gate in ("GATE-SPEC", "GATE-PLAN"):
+            row = next(v for k, v in rows.items() if k.startswith(gate + ",") and "autopilot" not in k)
+            self.assertIn("a D-n is COSTLY (4.5.1)", row.split("|")[1], gate)
+        self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in verifier check 2 means either form", orch)
+        resume = self.read("commands/resume.md").splitlines()
+        answer = next(l for l in resume if l.startswith("   - IF an answer is given above"))
+        bare = next(l for l in resume if l.startswith("   - IF no answer is given and the open stop is a COSTLY stop"))
+        self.assertIn("--explain off", answer)  # a GATE-SPEC answer that carried the explanation clears it
+        self.assertNotIn("copy the answer", bare)  # a bare resume has no answer to copy
+        self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
+        self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
 
     def test_anchors_and_builder_scope(self):
         self.assertIn("4.4 Anchors you saw", self.read("agents/architect.md"))

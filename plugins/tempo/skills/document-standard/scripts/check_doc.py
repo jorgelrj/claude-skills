@@ -17,8 +17,8 @@ each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner
 has no FAIL or BLOCKED step.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
-A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line names what the request asks and what
-the diff does, and is there for the SPEC lens and for CORRECTNESS at QUICK or SLICE depth; each `## 4 Set aside`
+A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
+request beside the behaviour the diff ships, and is there for the SPEC lens and for CORRECTNESS at QUICK or SLICE depth; each `## 4 Set aside`
 line is in the three-part form. A raw findings file written before §4 existed passes without it (ADDED_LATER).
 Task Card §5, Spec §1 and PR Summary §2 get rule ASSUMPTION: an assumption that starts the three-part form
 (`<chosen> — instead of <other> — if wrong: <what changes>`) finishes it; the older one-part form passes.
@@ -195,13 +195,13 @@ def check_raw(found, add):
     reading = [(i, r) for i, r in reading if r]
     for i, r in reading:
         v = r.group(1).strip()
-        if not NIL_RE.match(v) and not (re.search(r"Request asks:\s*\S", v) and re.search(r"Diff does:\s*\S", v)):
-            add(i, "READING", "the Reading line reads '- Reading: Request asks: <the request alone, one sentence>. "
-                "Diff does: <what the diff does, one sentence>.'")
+        if not NIL_RE.match(v) and not (re.search(r"Wanted:\s*\S", v) and re.search(r"Delivered:\s*\S", v)):
+            add(i, "READING", "the Reading line reads '- Reading: Wanted: <your interpretation of the request>. "
+                "Delivered: <the behaviour this diff ships>.'")
         elif NIL_RE.match(v) and owed and aside:
             add(i, "READING", f"the {lens.group(1)} lens at this depth reads the request against the diff: fill the Reading line")
     if owed and aside and not reading:  # a file written before §4 and the Reading line existed is not held to them
-        add(scope["line"], "READING", f"the {lens.group(1)} lens at this depth needs a '- Reading: Request asks: ... Diff does: ...' line in §1")
+        add(scope["line"], "READING", f"the {lens.group(1)} lens at this depth needs a '- Reading: Wanted: ... Delivered: ...' line in §1")
     for i, x in body_lines(aside) if aside else []:
         t = x.strip()
         if not t.startswith(("- ", "* ")) or NIL_RE.match(t[2:].strip()):

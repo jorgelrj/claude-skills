@@ -401,7 +401,7 @@ def check_text(text, name="doc.md"):
 class RawFindingsRules(unittest.TestCase):
     """READING and SETASIDE (review-rules §3.6, raw-findings §4); a raw file from before them still passes."""
 
-    READ = "- Reading: Request asks: the export lists every member. Diff does: the export lists active members only."
+    READ = "- Reading: Wanted: the export lists every member. Delivered: the export lists active members only."
 
     def test_an_old_raw_findings_file_still_passes(self):
         self.assertEqual(check_text(RAW_OLD), [])
@@ -418,7 +418,7 @@ class RawFindingsRules(unittest.TestCase):
         f = check_text(RAW_NEW.format(reading="", aside="- NIL"))
         self.assertTrue(any("READING" in x and "needs a '- Reading:" in x for x in f), f)
         f = check_text(RAW_NEW.format(reading="- Reading: the diff does what was asked", aside="- NIL"))
-        self.assertTrue(any("READING" in x and "Request asks:" in x for x in f), f)
+        self.assertTrue(any("READING" in x and "Wanted:" in x for x in f), f)
         narrow = RAW_NEW.format(reading="- Reading: NIL", aside="- NIL").replace("Kind: FULL", "Kind: NARROW")
         self.assertEqual(check_text(narrow), [])  # a NARROW round does not read the request again
 
@@ -459,6 +459,13 @@ class AssumptionRules(unittest.TestCase):
         self.assertEqual(check_text(old), [])  # a Spec from before the Derived line
         pr = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "pr-summary.md").read_text(encoding="utf-8"))
         self.assertTrue(any("ASSUMPTION" in x for x in check_text(pr.replace("## 2 Assumptions\n- x", "## 2 Assumptions\n- a — instead of b"))))
+
+    def test_a_costly_reading_taken_without_words(self):
+        # orchestrator 4.5.1 COSTLY: a bare resume turns the COSTLY D-n into a tagged three-part assumption.
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        taken = spec.replace("- Assumption: x", "- Assumption: admins only export — instead of every member — if wrong: "
+                                                "AC-3 and the role check change. (COSTLY ACCESS, taken without words)")
+        self.assertEqual(check_text(taken), [])
 
 
 class CostlyRules(unittest.TestCase):

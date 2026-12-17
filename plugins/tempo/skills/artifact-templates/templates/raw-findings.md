@@ -7,7 +7,7 @@ DOCS (review-rules §3.3, only when docs.update is on): MEDIUM = a Spec §10 ite
 - Lens: {{CORRECTNESS | SECURITY | SPEC | SPEC-PRECHECK}}
 - Diff: {{base hash}}..{{head hash}}
 - Depth: {{QUICK | STANDARD | DEEP}}. Kind: {{FULL | NARROW}}
-- Reading: {{SPEC lens, and CORRECTNESS at QUICK or SLICE depth: "Request asks: <the Task Card §1 request alone, one sentence>. Diff does: <what the diff does, one sentence>." Other lenses: NIL}}
+- Reading: {{SPEC lens, and CORRECTNESS at QUICK or SLICE depth: "Wanted: <your interpretation of the Task Card §1 request, taken by itself>. Delivered: <the behaviour this diff ships>." Other lenses: NIL}}
 
 ## 2 Candidate findings
 ### C-1: {{HIGH | MEDIUM | LOW}} · `{{path:line}}`
