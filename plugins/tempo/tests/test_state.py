@@ -883,3 +883,82 @@ class SeveralPrs(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportFlows(Base):
+    """/tempo:qa (flow QA) and /tempo:investigate (flow INV) report and build nothing (orchestrator 12, 13)."""
+
+    def init_flow(self, flow, *extra):
+        return self.state("init", "--task", "QA-AV-1", "--flow", flow, "--title", "QA of PR 7", "--base-branch", "main",
+                          "--base-commit", "abc", *extra)
+
+    def test_qa_starts_at_qa_and_reaches_only_done(self):
+        out = self.init_flow("QA", "--task-branch", "feat/AV-1", "--qa-limit", "1")
+        self.assertIn("STAGE: QA", out)
+        s = self.json()
+        self.assertEqual((s["stage"], s["next"]), ("QA", "Run QA"))
+        for stage in ("BUILD", "TRIAGE", "SHIP", "CI-WAIT"):
+            self.state("set", "--stage", stage, code=1)
+        err = subprocess.run(self.cmd("log", "QA", "qa-r1.md", "FAIL", "--to", "REVIEW"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(err.returncode, 1)
+        self.assertIn("flow QA reports and builds nothing", err.stderr)
+        out = self.state("log", "QA", "qa-r1.md", "FAIL")
+        self.assertNotIn("LOOP-LIMIT", out)  # a standalone QA's FAIL is its report, never a loop to stop
+        self.assertEqual(self.json()["counters"]["qa"], 1)
+        self.state("set", "--stage", "DONE")
+        self.assertEqual((self.json()["stage"], self.json()["status"]), ("DONE", "DONE"))
+
+    def test_inv_starts_at_investigate_and_reaches_only_done(self):
+        self.init_flow("INV")
+        self.assertEqual(self.json()["stage"], "INVESTIGATE")
+        self.state("set", "--stage", "SPEC", code=1)
+        self.state("log", "INVESTIGATE", "investigation.md", "PASS")
+        self.state("set", "--stage", "DONE")
+        self.assertIn("Flow: INV", (self.d / "state.md").read_text())
+
+    def test_report_flows_take_no_build_options(self):
+        for extra in (("--draft",), ("--pr-base", "x"), ("--from", "INV-1"), ("--explain",), ("--mode", "PLAN-ONLY")):
+            r = subprocess.run(self.cmd("init", "--task", "Q", "--flow", "QA", "--title", "t", "--base-branch", "main",
+                                        "--base-commit", "abc", *extra), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertFalse((self.d / "state.json").exists())
+
+
+class RunOptions(Base):
+    """--base, --draft and --from on feature, bug and plan (orchestrator 1.0.5, 1.0.6, 1.0.8)."""
+
+    def test_init_stores_the_pr_base_the_draft_and_the_investigation(self):
+        self.state("init", "--task", "T-001", "--flow", "BUG", "--title", "t", "--base-branch", "feat/AV-1",
+                   "--base-commit", "abc", "--pr-base", "feat/AV-1", "--draft", "--from", "INV-AV-1")
+        s = self.json()
+        self.assertEqual((s["base_branch"], s["pr_base"], s["draft"], s["from"]), ("feat/AV-1", "feat/AV-1", True, "INV-AV-1"))
+        md = (self.d / "state.md").read_text()
+        for line in ("- Base branch: feat/AV-1 at abc", "- PR base: feat/AV-1", "- Draft PR: yes", "- From: INV-AV-1"):
+            self.assertIn(line, md)
+
+    def test_a_plain_task_shows_none_of_them(self):
+        self.init()
+        s, md = self.json(), (self.d / "state.md").read_text()
+        self.assertFalse({"pr_base", "draft", "from"} & set(s))
+        self.assertNotIn("PR base:", md)
+        self.assertNotIn("Draft PR:", md)
+
+    def test_a_draft_run_never_enters_ci_wait(self):
+        self.init("--draft", "--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        r = subprocess.run(self.cmd("set", "--pr", "https://github.com/o/r/pull/7", "--stage", "CI-WAIT"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("draft", r.stderr)
+        self.assertEqual(self.json()["stage"], "SHIP")
+        r = subprocess.run(self.cmd("log", "SHIP", "pr.md", "PASS", "--to", "CI-WAIT"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        # Jorge marked it ready and wants it watched: the draft goes off, then CI-WAIT is allowed
+        self.state("set", "--draft", "off", "--stage", "CI-WAIT")
+        self.assertEqual(self.json()["stage"], "CI-WAIT")
+        self.assertFalse(self.json()["draft"])
+
+    def test_set_records_an_investigation_taken_later(self):
+        self.init()
+        self.state("set", "--from", "INV-AV-1")
+        self.assertIn("- From: INV-AV-1", (self.d / "state.md").read_text())
