@@ -33,7 +33,7 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 /tempo:docs build    # write the project docs and ADRs from the code, after your yes
 ```
 
-`/tempo:docs build` asks only what the code cannot answer, cites a path for every claim, writes `TO BE COMPLETED` instead of guessing, and never commits. After that, every task keeps the docs current as part of its own diff. See [project-docs.md](docs/project-docs.md).
+`/tempo:docs build` asks only what the code cannot answer, cites a path for every claim, writes `TO BE COMPLETED` instead of guessing, and never commits. The docs go to `.tempo/docs`, on your machine and out of git, unless you set `docs.home` to a tracked folder. After that, every task delivers the docs its own change made stale: in its PR for a tracked home, at the merge for a local one. See [project-docs.md](docs/project-docs.md).
 
 ## Choose where to start
 
