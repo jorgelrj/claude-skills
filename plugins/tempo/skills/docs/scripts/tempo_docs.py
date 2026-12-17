@@ -197,7 +197,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     --workspace (no --sha): the stamp's sha is 000000000000 (the
                                                     floor in each repo is the stamp date's) and every doc is acked
                                                     at each repo's HEAD
-  ack --doc <doc> [--doc ...] [--sha S] [--docs-file F] [--workspace W]
+  ack --doc <doc> [--doc ...] [--sha S] [--docs-file F] [--workspace W [--worktree <repo>=<path> ...]]
       ACK <doc> <n paths>                           per doc (its key: the path from the home): records in
                                                     <home>/.acks.json the git object id at S (default HEAD) of
                                                     every live path it cites (a blob or tree id; GONE: S does not
@@ -209,10 +209,14 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     "<id>"}}}}, sorted keys, 2-space indent, newline style kept;
                                                     tracked with a tracked home, untracked with a local one.
                                                     --workspace: acks at each repo's HEAD, sha "" and "repos":
-                                                    {"<repo folder>": "<its HEAD sha12>"}
+                                                    {"<repo folder>": "<its HEAD sha12>"}. --worktree <repo
+                                                    folder>=<worktree path> (repeatable, with --workspace): that
+                                                    repo's citations are read in the worktree holding the task's
+                                                    work, at its HEAD (sha and object ids), as status --since
+                                                    <repo>=<commit>@<worktree> judges them
       ACKS: <n>
-  stage --task-dir D [--doc <doc> ...] [--new] [--ack <doc> ...] [--delete <doc> ...] [--workspace W]
-        [--layer repo|package|workspace]
+  stage --task-dir D [--doc <doc> ...] [--new] [--ack <doc> ...] [--delete <doc> ...] [--workspace W
+        [--worktree <repo>=<path> ...]] [--layer repo|package|workspace]
       A task never edits a LOCAL home: it stages its doc changes in D/docs and they land at merge (apply). <doc>:
       a doc of the home, given from the home, from the repo or absolute; it is keyed by its path from the home.
       STAGED <abs path of D/docs/new/<doc>>         --doc: the first time, the live doc is copied to
@@ -225,7 +229,9 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     staged before is dropped; the live doc is kept as its base)
       --doc and --ack (re)record the doc's baseline in D/docs/stage.json ({"version": 1, "docs": {"<doc>": an ack
       entry at HEAD of --repo, citations read from the staged copy}}): status --task-dir judges it from there.
-      Staging a doc again only refreshes its baseline: the copy, edited or not, is kept.
+      Staging a doc again only refreshes its baseline: the copy, edited or not, is kept. With --workspace, a repo
+      whose task work sits in a worktree takes --worktree <repo folder>=<worktree path> (repeatable): its baseline
+      is that worktree's HEAD, the one status --since <repo>=<commit>@<worktree> compares against.
       --layer: each docs layer stages in its own folder of D, so a package doc and a root doc of one name never
       share a copy: docs/ for the repo's home (the default), docs-package/ for a package's own home,
       docs-workspace/ for the workspace layer (the default with --workspace; a workspace task stages there in the
@@ -372,6 +378,14 @@ class Ctx:
         self.adrs = list(dict.fromkeys(self.inner("--adr", x, True) for x in a.adr or ())) or [self.home / "adr"]
         self.adr = self.adrs[0]
         self.index = self.home / "index.md"
+        for x in getattr(a, "worktree", None) or ():  # a repo whose task work sits in a worktree: read it there
+            if not self.workspace:
+                raise Fail("--worktree <repo>=<path> works with --workspace")
+            name, eq, path = x.partition("=")
+            folder = (self.repo / name.strip("/")).resolve()
+            if not eq or not path or not (folder / ".git").exists() or git(path, "rev-parse", "--git-dir") is None:
+                raise Fail(f"--worktree {x}: pass <repo folder>=<worktree path>, the folder a repo of {self.repo}")
+            self.redirect[rel(self.repo, folder)] = Path(path).resolve()
 
     def toplevel_rel(self, value):
         """A relative --home given with --repo a package: the package's folder when it exists there, else the
@@ -2283,6 +2297,7 @@ def main(argv=None):
     s.add_argument("--sha")
     s.add_argument("--docs-file")
     s.add_argument("--workspace")
+    s.add_argument("--worktree", action="append")
     s.set_defaults(fn=cmd_ack)
     s = sub.add_parser("stage", parents=[common])
     s.add_argument("--task-dir", required=True)
@@ -2291,6 +2306,7 @@ def main(argv=None):
     s.add_argument("--ack", action="append")
     s.add_argument("--delete", action="append")
     s.add_argument("--workspace")
+    s.add_argument("--worktree", action="append")
     s.add_argument("--layer", choices=tuple(LAYERS))
     s.set_defaults(fn=cmd_stage)
     s = sub.add_parser("staged", parents=[common])

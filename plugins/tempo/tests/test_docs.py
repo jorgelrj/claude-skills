@@ -1487,6 +1487,23 @@ class Review2Workspace(Repo):
         out = run("status", "--since", f"api={base}@{wt}")
         self.assertIn("STALE contracts.md <- api/x.ts (1 commits) TASK", out)
         self.assertEqual(out[-1], "TASK-DOCS: 1 EARLIER: 0")
+        task = (self.tmp / "parent").resolve()  # the task re-stages its edited copy: the baseline is the worktree's
+        stage = lambda *a: run("stage", "--task-dir", str(task), "--home", str(ws / ".tempo" / "docs"), *a)
+        stage("--doc", "contracts.md")
+        (task / "docs-workspace" / "new" / "contracts.md").write_text("`api/x.ts` is the contract, as the task made it.\n")
+        stage("--doc", "contracts.md")  # at the main checkout: the task's commit is not in it
+        since = ("--since", f"api={base}@{wt}", "--task-dir", str(task))
+        self.assertIn("STALE contracts.md <- api/x.ts (1 commits) TASK", run("status", *since))
+        stage("--doc", "contracts.md", "--worktree", f"api={wt}")
+        self.assertEqual(run("status", *since)[-2:], ["DOCS: OK", "TASK-DOCS: 0 EARLIER: 0"])
+        sha = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        self.assertEqual(json.loads((task / "docs-workspace" / "stage.json").read_text())["docs"]["contracts.md"]
+                         ["repos"], {"api": sha.strip()[:12]})
+        self.assertEqual(run("ack", "--doc", "contracts.md", "--worktree", f"api={wt}"), ["ACK contracts.md 1", "ACKS: 1"])
+        self.assertEqual(run("status", "--since", f"api={base}@{wt}")[-1], "TASK-DOCS: 0 EARLIER: 0")
+        bad = subprocess.run([sys.executable, str(SCRIPT), "ack", "--doc", "contracts.md", "--worktree", "nope=/x",
+                              "--workspace", str(ws)], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
 
 
 class Templates(unittest.TestCase):
