@@ -79,7 +79,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `skills/review-rules/SKILL.md` | Which rules files apply, review depth, and the lenses; a starter `REVIEW.md`. |
 | `skills/document-standard/SKILL.md` | The shape every handoff document follows, and `check_doc.py`. |
 | `skills/artifact-templates/SKILL.md` | One template per handoff document. |
-| `skills/docs/SKILL.md` | The project's docs and ADRs: layout, writing rules, `/tempo:docs`, and when a task updates them; `tempo_docs.py`. |
+| `skills/docs/SKILL.md` | The project's docs and ADRs: local and tracked homes, layout, writing rules, `/tempo:docs`, when a task updates them and how it delivers them; `tempo_docs.py`. |
 | `skills/distill/SKILL.md` | Saved rules in `.tempo/rules.md`, and clearing finished session folders; `tempo_distill.py`. |
 
 ## Scripts
@@ -104,7 +104,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_os.py` | the calls that differ between macOS, Linux and native Windows |
 | `config/scripts/tempo_config.py` | checks, merges and renders the config: names, commands, bars, targets, QA surfaces, setup, docs, tickets, sync |
 | `document-standard/scripts/check_doc.py` | the structure check of handoff documents |
-| `docs/scripts/tempo_docs.py` | stale, gone and broken docs, moves, ADR numbers and index, the docs stamp |
+| `docs/scripts/tempo_docs.py` | stale, gone and broken docs (and which a task caused), moves, ADR numbers and index, the docs stamp and acks, a local home's staged docs and their apply at the merge |
 | `distill/scripts/tempo_distill.py` | `.tempo/rules.md` (`rules edit N` rewrites one in place), each session's corrections and `## Learned` lines, and which session folders may be archived or deleted |
 
 ## Layout

@@ -29,6 +29,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 | DEEP | L | correctness, security, spec | diff, touched files, callers, tests, data flow from input to storage |
 | SLICE | a slice of a split task | correctness, with the criteria and READING checks (2.4) | diff, touched files, direct callers |
 | ORDER | M, L (each order) | order (3.4) | the order's diff and touched files |
+| DOCS-DELIVERY | every lane, UPDATE on (each doc the task made stale) | docs delivery (3.7) | the doc, its stale paths and their diff |
 
 2.2 Security lens at QUICK and STANDARD (pattern tasks included). Add it when the task is Critical (Task Card §3, orchestrator 3.1), or when the diff touches an entry point's authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency. SLICE depth never adds it: the parent's review runs it (orchestrator 9.6).
 
@@ -37,7 +38,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
   - 2.1.2 Each reviews only the fix diff `<previous head>..<head>`, at STANDARD depth, plus the interaction-check criteria in the Spec.
   - 2.1.3 A problem outside the fix diff that the fix did not cause is out of scope for the round. Earlier full rounds covered that code.
 
-2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1, `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr>[ (<area> → <folder>; ...)] · UPDATE: on|off`) says UPDATE on, lane S QUICK included: it is cheap. Home INACTIVE: (c) does not apply. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
+2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1, `DOCS HOME: <home> (ACTIVE|INACTIVE, LOCAL|TRACKED) · ADR: <adr>[ (<area> → <folder>; ...)] · UPDATE: on|off`) says UPDATE on, lane S QUICK included: it is cheap. Home INACTIVE: (c) does not apply. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
 
 2.4 Criteria check (3.5) and READING (3.6). The SPEC reviewer runs both. Where no SPEC reviewer runs (QUICK, SLICE), the CORRECTNESS reviewer runs them on the criteria it was given (Work Order §2, `repro.md` §5, the plan slice). A NARROW round runs the criteria check on the criteria its fix diff touches, and no READING: the FULL round read the request. ORDER runs the criteria check on its order's §2 (3.4).
 
@@ -69,7 +70,7 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 - Nothing outside the Spec's scope changed. Check Spec §7 Out of scope.
 - The diff follows `CLAUDE.md`, `REVIEW.md` and the rule-stating project docs (1.6). Cite the rule's file and line for each finding.
 - The Work Reports' DEVIATIONS sections are justified.
-- DOCS (2.3 says who runs it). Tag each finding DOCS and cite the doc's path:line and the code's path:line:
+- DOCS (2.3 says who runs it). Tag each finding DOCS and cite the doc's path:line and the code's path:line. LOCAL home (docs skill §1.6): the task's doc changes are not in the diff; read them with `<docs> staged --task-dir <dir> --diff`, and judge (b), (d) and (e) on those staged copies (cite the doc by its path relative to the home):
   - (a) The diff changes what a doc in `docs.txt` describes (docs skill §7.1), and the doc still describes the old behaviour: LOW; MEDIUM when the doc states a rule agents follow (conventions, design system). Never an ADR: an Accepted ADR is not edited (docs skill §3.3), so code that contradicts one is (c) only.
   - (b) A Spec §10 item or a Work Order DOCS line not done: MEDIUM.
   - (c) Home ACTIVE only. A decision in the diff that docs skill §7.2 says warrants an ADR, with none; or code that contradicts an Accepted ADR with no ADR superseding it: MEDIUM, fixed by a superseding ADR. Home INACTIVE: no finding; such a decision or contradiction is at most a `pr.md` §10 line.
@@ -102,6 +103,12 @@ The criteria are one interpretation of what Jorge asked. When that interpretatio
 2. IF the two disagree, or the diff shuts out a second sensible interpretation of the request that nothing on record settled (no assumption, decision or answer of Jorge's), THEN raise a candidate tagged READING (Problem line starts `READING:`), HIGH, citing the request's words and the code's path:line.
 3. A reading an assumption in Task Card §5 or Spec §1, a decision in `decisions.md` or an answer of Jorge's already chose is no READING finding: the diff follows it.
 4. Every benefit of the doubt you give the branch (an open word taken its way, a criterion read generously, a gap the request says nothing about) goes on a §4 Set aside line, never into a silent pass. The orchestrator rules on each line (orchestrator 3.10.4).
+
+### 3.7 DOCS-DELIVERY (one project doc, after the docs sweep and at SHIP)
+1. The orchestrator's docs delivery step (docs skill §7.7) sends each doc that `<docs> status --since <base>` marks ` TASK` (this task's diff made it STALE or GONE) to one reviewer, at most 8 at once. Read-only: it writes no file and raises no finding.
+2. It reads the doc, then `git diff <base>..<head> -- <the stale paths>`. A LOCAL home's doc is read at its staged copy when the task staged it, else live; the diff holds none of it.
+3. It replies per proposal `FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` (at most 8, `MORE: <n>` beyond), the finished text in the doc's voice, or exactly `DOCS: no updates required` and one clause why. The owning builder applies the blocks verbatim. TRACKED home: the delivered docs and those with no update needed are acknowledged (`<docs> ack`); LOCAL home: a changed staged copy counts from its last `stage` (re-staged after the commit), and a doc with no update needed gets `<docs> stage --ack`.
+4. It never proposes to delete the doc of a feature that still exists, never edits an Accepted ADR (a superseding `new ADR:` block instead), and never writes what the code at the head does not show.
 
 ## 4 Rules for every reviewer
 
