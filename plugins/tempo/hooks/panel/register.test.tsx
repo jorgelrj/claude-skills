@@ -37,7 +37,7 @@ const PRS = { asked: 1, answered: 1, prs: [{ url: 'https://github.com/o/a/pull/7
 const RUN = { command: 'tempo-panel', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 // Stands for the engine: the scripts are there, no dashboard runs, and tempo_dash.py answers from canned JSON.
-function engine(on: On, runs: string[][], status: (string | undefined)[], scripts = true, list: () => unknown = () => LIST, sent: string[] = []): MockClock {
+function engine(on: On, runs: string[][], status: (string | undefined)[], scripts = true, list: () => unknown = () => LIST, sent: string[] = [], env: Record<string, string> = {}): MockClock {
   const clock = mock.clock(on, { now: 1_000_000 })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__tempo__${e.name}` } }))
@@ -51,7 +51,7 @@ function engine(on: On, runs: string[][], status: (string | undefined)[], script
     return { value: { isSent: true, channel: 'terminal_bell' } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('env.get', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: env[e.name] }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '1' } }))
   on('fs.stat', (_, e) => (scripts || !String(e.path).endsWith('tempo_dash.py')
     ? { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }
@@ -70,6 +70,16 @@ test('a session no person sits at gets nothing', async ($, on) => {
   const status: (string | undefined)[] = []
   engine(on, runs, status)
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  expect(runs).toEqual([])
+  expect(status).toEqual([])
+})
+
+test('a fleet worker (interactive, TEMPO_FLEET set) gets nothing', async ($, on) => {
+  const runs: string[][] = []
+  const status: (string | undefined)[] = []
+  const clock = engine(on, runs, status, true, () => LIST, [], { TEMPO_FLEET: 'K-1' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
   expect(runs).toEqual([])
   expect(status).toEqual([])
 })

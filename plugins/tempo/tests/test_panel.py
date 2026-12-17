@@ -39,6 +39,10 @@ class Packaging(unittest.TestCase):
         self.assertNotIn("$.prompt.submit", src)
         self.assertNotIn("$.command.run(", src)
         self.assertIn("if (!e.isInteractive) return started", src)
+        # hc and tmux fleet workers are interactive: the TEMPO_FLEET marker the fleet sets keeps the panel off there
+        self.assertIn("if (await $.env.get('TEMPO_FLEET')) return started", src)
+        fleet = (SCRIPTS / "tempo_fleet.py").read_text(encoding="utf-8")
+        self.assertIn('"TEMPO_FLEET"', fleet)
 
 
 class Contract(unittest.TestCase):

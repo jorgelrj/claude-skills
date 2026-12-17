@@ -163,7 +163,9 @@ async function showPrs($: Shell) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    if (!e.isInteractive) return started // `claude -p` and fleet workers: no pane, no polling
+    if (!e.isInteractive) return started // `claude -p`: no pane, no polling
+    // hc and tmux fleet workers are interactive sessions no person sits at; the fleet sets TEMPO_FLEET in them
+    if (await $.env.get('TEMPO_FLEET')) return started
     run.script = `${$.plugin.root}/skills/orchestrator/scripts/tempo_dash.py`
     try {
       await $.fs.stat(run.script)

@@ -84,7 +84,7 @@ A watcher can poll `/api/tasks` for `WAITING-ON-JORGE`, or match the `TEMPO WAIT
 
 ## TEMPO panel
 
-The panel is a Claude Code mod that ships inside the tempo plugin (`hooks/panel/`). It works only in an interactive session; in `claude -p` and in fleet workers it does nothing, and it stays quiet when the tempo scripts are missing.
+The panel is a Claude Code mod that ships inside the tempo plugin (`hooks/panel/`). It works only in an interactive session; in `claude -p` and in fleet workers (the fleet sets `TEMPO_FLEET` in their environment) it does nothing, and it stays quiet when the tempo scripts are missing.
 
 - **Status line.** Always on in an interactive session: for example `TEMPO 1 needs you (T-3) · 2 running`.
 - **`/tempo-panel [task-id]`.** Opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view for one task, and an Open PRs tab. It never opens on its own.
