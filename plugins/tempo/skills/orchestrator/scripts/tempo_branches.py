@@ -446,40 +446,82 @@ def ignored_files(path):
     return found
 
 
+def submodule_git_dirs(modules):
+    """Every submodule git dir under `modules` (a worktree's <git-dir>/modules), nested ones included, as
+    (name, dir, readable): a dir with HEAD and objects/ is one (its own modules/ is walked for nested ones); a name may
+    hold slashes, so other dirs are walked into. A dir that holds a HEAD file but no objects/ is not readable."""
+    found = []
+
+    def walk(d, name):
+        try:
+            kids = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
+        except OSError:
+            found.append((name or ".", d, False))
+            return
+        if (d / "HEAD").is_file():
+            found.append((name, d, (d / "objects").is_dir()))
+            if (d / "modules").is_dir():
+                walk_names(d / "modules", name + "/")
+            return
+        for c in kids:
+            walk(c, f"{name}/{c.name}")
+
+    def walk_names(d, pre):
+        try:
+            kids = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
+        except OSError:
+            found.append((pre.rstrip("/") or ".", d, False))
+            return
+        for c in kids:
+            walk(c, pre + c.name)
+
+    walk_names(modules, "")
+    return found
+
+
 def unsaved_submodule_commits(repo, path):
     """The commits in worktree `path`'s submodules that would exist nowhere once the worktree is removed with --force:
     a linked worktree keeps its submodules' git dirs under its own git dir (<git-dir>/modules/<name>), and --force
-    deletes them. A submodule's HEAD, each of its local branches and its stash are safe only when one of the
+    deletes them. Every git dir found there counts, a deinitialized submodule's and one `git submodule foreach` cannot
+    list included. A submodule's HEAD, each of its local branches and its stash are safe only when one of the
     submodule's remote-tracking refs contains them (they are on its remote), or a ref in the main checkout's store of
-    that submodule (<common-dir>/modules/<name>) does. Returns `<submodule> <sha> (<ref>)` lines; a submodule git cannot
-    read counts as unsaved."""
+    that submodule (<common-dir>/modules/<name>) does. Returns `<name> <sha> (<ref>)` lines; a submodule git dir git
+    cannot read, or a worktree whose git dir git cannot name, counts as unsaved."""
     common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False).stdout.strip()
-    own = git(path, "rev-parse", "--absolute-git-dir", check=False).stdout.strip()
+    r = git(path, "rev-parse", "--absolute-git-dir", check=False)
+    own = r.stdout.strip() if r.returncode == 0 else ""
+    if not own:
+        return [f"{path} (git cannot name its git dir)"]
+    modules = Path(own, "modules")
+    if not modules.is_dir():
+        return []
     lost = []
-    for d in submodule_paths(path):
-        rel = Path(os.path.relpath(d, path)).as_posix()
-        gd = git(d, "rev-parse", "--absolute-git-dir", check=False)
-        refs = git(d, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/stash", check=False)
-        if gd.returncode != 0 or refs.returncode != 0:
-            lost.append(f"{rel} (git cannot read it)")
+    for name, gd, readable in submodule_git_dirs(modules):
+
+        def sub(*args):
+            return subprocess.run(["git", f"--git-dir={gd}", *args], capture_output=True, text=True)
+
+        refs = sub("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/stash") if readable else None
+        if refs is None or refs.returncode != 0:
+            lost.append(f"{name} (git cannot read it)")
             continue
-        store = None
-        mod = Path(gd.stdout.strip())
-        if own and common and mod.is_relative_to(Path(own, "modules")):
-            cand = Path(common, "modules", mod.relative_to(Path(own, "modules")))
-            store = cand if cand.is_dir() else None
+        cand = Path(common, "modules", gd.relative_to(modules)) if common else None
+        store = cand if cand is not None and cand.is_dir() else None
+        head = sub("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
         tips = {}  # commit -> the refs that hold it, HEAD first
-        for tip, ref in [(sha(d, "HEAD"), "HEAD")] + [tuple(x.split(" ", 1)) for x in refs.stdout.splitlines() if x]:
+        pairs = [(head.stdout.strip() if head.returncode == 0 else None, "HEAD")]
+        pairs += [tuple(x.split(" ", 1)) for x in refs.stdout.splitlines() if x]
+        for tip, ref in pairs:
             if tip:
                 tips.setdefault(tip, []).append(short(ref))
         for tip, names in tips.items():
-            if git(d, "for-each-ref", "--count=1", "--contains", tip, "refs/remotes", check=False).stdout.strip():
+            if sub("for-each-ref", "--count=1", "--contains", tip, "refs/remotes").stdout.strip():
                 continue
             if store and subprocess.run(
                     ["git", f"--git-dir={store}", "for-each-ref", "--count=1", "--contains", tip,
                      "refs/heads", "refs/remotes", "refs/tags"], capture_output=True, text=True).stdout.strip():
                 continue
-            lost.append(f"{rel} {tip[:10]} ({', '.join(names)})")
+            lost.append(f"{name} {tip[:10]} ({', '.join(names)})")
     return lost
 
 

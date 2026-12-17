@@ -356,7 +356,7 @@ class Start(Base):
         self.assertIn("--explain", self.fleet("start", "K-1", "--repo", self.repo, "--", "--explain", "add x", code=1))
         self.assertIn("always runs --auto", self.fleet("start", "K-1", "--repo", self.repo, "--", "--no-auto x", code=1))
         self.assertIn("no such fleet worker", self.fleet("start", "K-1", "--repo", self.repo, "--after", "Z-9", "--", "x", code=1))
-        self.assertIn("not a git repo", self.fleet("start", "K-1", "--repo", self.tmp, "--", "x", code=1))
+        self.assertIn("neither a git repo nor a TEMPO workspace root", self.fleet("start", "K-1", "--repo", self.tmp, "--", "x", code=1))
         self.task("OTHER", tid="K-1")
         self.assertIn("resume it with /tempo:resume K-1", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
         self.assertEqual(tempo_fleet.records(), [])
@@ -374,6 +374,18 @@ class Start(Base):
         rec = tempo_fleet.load("PD-1")
         self.assertEqual((rec["backend"], rec["terminal"], rec["cap"]), ("hc", "t1", 3))
         self.assertIn("PD-1 is already in the fleet", self.fleet("start", "PD-1", "--repo", self.repo, "--", "x", code=1))
+
+    def test_a_workspace_root_is_accepted_and_its_workers_run_there(self):
+        # a TEMPO workspace root is no git repo (orchestrator 1.1.2); its workers run workspace tasks in it
+        ws = self.tmp / "ws"
+        (ws / ".tempo").mkdir(parents=True)
+        (ws / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: ../repo}\n")
+        out = self.fleet("start", "WS-1", "--repo", ws, "--", "add a thing in both repos")
+        self.assertIn("WS-1  RUNNING", out)
+        (t,) = self.hc()["terms"].values()
+        self.assertEqual(t["cwd"], str(ws))
+        rec = tempo_fleet.load("WS-1")
+        self.assertEqual((rec["repo"], rec["cwd"]), (str(ws), str(ws)))
 
 
 class Hc(Base):
@@ -742,6 +754,45 @@ class Headless(Base):
         self.assertTrue(msg.startswith("/tempo:resume T-001 ci-verdict: "), msg)
         self.assertIn("MERGED: https://github.com/o/r/pull/7", msg)
 
+
+    def test_ci_wait_watches_every_open_pr_with_its_own_checkout_and_files(self):
+        # orchestrator 3.12.1 step 0: one watch per OPEN PR, the main PR's files in ci/, every other PR's in ci/<KEY>/
+        fake_ci = self.tmp / "fake_ci.py"
+        fake_ci.write_text(
+            "import json, os, sys, time\n"
+            "a = sys.argv[1:]\n"
+            "open(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a').write(json.dumps(a) + '\\n')\n"
+            "if a[a.index('--pr') + 1] == '3':\n"
+            "    print('RED: lint failed'); sys.exit(0)\n"
+            "time.sleep(60); print('TIMEOUT: pending')\n")
+        lib = self.tmp / "lib"
+        lib.mkdir()
+        d = self.task("K-1")
+        self.state("pr", d, "add", "https://github.com/o/lib/pull/3", "--checkout", lib)
+        self.state("pr", d, "add", "https://github.com/o/lib/pull/4", "--checkout", lib)
+        self.state("pr", d, "merged", "https://github.com/o/lib/pull/4")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        st = json.loads((d / "state.json").read_text())
+        st["prs"].reverse()  # the main PR need not come first (a list another writer ordered)
+        self.assertNotEqual(st["prs"][0]["url"], "https://github.com/o/r/pull/7")
+        rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
+        woken = []
+        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
+                mock.patch.object(tempo_fleet, "wake", lambda r, words=None: woken.append(words)):
+            started = time.time()
+            self.assertEqual(tempo_fleet.ci_step(rec, st), 0)
+        self.assertLess(time.time() - started, 30)  # the main PR's watch was stopped, not waited out
+        self.assertEqual(woken, ["ci-verdict: PR https://github.com/o/lib/pull/3: RED: lint failed"])
+        calls = {c[c.index("--pr") + 1]: c for c in
+                 (json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines())}
+        self.assertEqual(sorted(calls), ["3", "7"])  # the merged PR 4 is not watched
+        flag = lambda c, f: c[c.index(f) + 1]
+        self.assertEqual(flag(calls["7"], "--repo"), str(self.repo))
+        self.assertEqual(flag(calls["7"], "--ack"), str(d / "ci" / "reviews-read.txt"))
+        self.assertEqual(flag(calls["7"], "--known-red"), str(d / "ci" / "known-red.txt"))
+        self.assertEqual(flag(calls["3"], "--repo"), str(lib))
+        self.assertEqual(flag(calls["3"], "--ack"), str(d / "ci" / "o-lib-3" / "reviews-read.txt"))
+        self.assertEqual(flag(calls["3"], "--known-red"), str(d / "ci" / "o-lib-3" / "known-red.txt"))
 
     def test_a_finished_run_is_read_once_so_denials_are_not_counted_twice(self):
         p = tempo_fleet.log_path("K-1", "jsonl")

@@ -70,7 +70,7 @@ MAX_RULE = 200
 MAX_RULES = 40
 HEADER = ("# TEMPO rules\n"
           "Written by tempo_distill.py. Rules Jorge gave for every later task, one per line.\n"
-          "The orchestrator reads this file at the start of every run. Edit it with `rules add` and `rules drop`.\n\n")
+          "The orchestrator reads this file at the start of every run. Edit it with `rules add`, `rules edit` and `rules drop`.\n\n")
 SOURCE_GLOBS = ("decisions.md", "esc-*.md", "task.md", "pr.md")
 # What a reviewer, CI or QA sent back: read as corrections, a pattern of which may become a rule (with Jorge's yes).
 CORRECTION_GLOBS = ("findings-ext-*.md", "review/findings-ext-*.md", "findings-ci-*.md", "review/findings-ci-*.md",

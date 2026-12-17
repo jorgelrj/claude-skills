@@ -26,7 +26,7 @@ add a CSV download to the reports page
 3. On your yes, each item starts as a worker. Each runs on autopilot (`--auto` is always added; `--explain` is refused, since a worker cannot stop to explain).
 4. You get a notification when a worker waits on you, stalls or ends.
 
-`--repo DIR` starts the workers in another checkout. `--backend hc|tmux|headless` forces one backend for the batch.
+`--repo DIR` starts the workers in another checkout, or in a TEMPO workspace root (a folder with `.tempo/workspace.yaml`, not itself a git repo): the workers then run workspace tasks there, with the workspace's config. `--backend hc|tmux|headless` forces one backend for the batch.
 
 ## Where a worker runs
 
@@ -83,7 +83,7 @@ When the account hits its usage limit, a worker waits for the reset and resumes 
 
 ## CI-WAIT
 
-An hc or tmux worker runs its own CI watch, as any task does; the fleet only stops counting it toward the cap. A headless worker ends its run at CI-WAIT (`fleet.ci_detach`, on by default): the fleet runs `tempo_ci.py watch` on its PR and resumes it with `ci-verdict: <lines>` when a verdict comes.
+An hc or tmux worker runs its own CI watch, as any task does; the fleet only stops counting it toward the cap. A headless worker ends its run at CI-WAIT (`fleet.ci_detach`, on by default): the fleet runs `tempo_ci.py watch` on each of its OPEN PRs at once, each with that PR's checkout and its own ack and known-red files (the main PR's in `<dir>/ci/`, every other PR's in `<dir>/ci/<KEY>/`, as orchestrator 3.12.1 step 0 says), and resumes it with `ci-verdict: <lines>` when the first verdict comes (`ci-verdict: PR <url>: <lines>` with several PRs). The other watches stop then, and start again at the next CI-WAIT.
 
 ## Permission mode
 

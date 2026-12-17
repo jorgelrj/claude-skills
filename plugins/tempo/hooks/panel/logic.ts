@@ -148,21 +148,41 @@ export function seenOf(tasks: PanelTask[]): Record<string, Seen> {
 }
 
 // Notifications for changes seen while watching: none on the first read, none for a task seen for the first time, and
-// no "waits on you" for a task this session runs (its own chat already asks).
+// no "waits on you" for a task this session runs (its own chat already asks). A workspace parent's session runs its
+// children too. One child stop gives one note: a parent that moved to NEEDS YOU only because of a child (tempo_dash.py's
+// reason "child X: ...") gives none when the child gave its own, or when this session runs that parent.
 export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], owned: ReadonlySet<string>): Note[] {
   if (!prev) return []
   const out: Note[] = []
+  const byTag = new Map(tasks.map(t => [t.tag, t]))
+  const isMine = (t: PanelTask): boolean => {
+    if (owned.has(trim(t.dir))) return true
+    const up = t.parent ? byTag.get(t.parent) : undefined
+    return up ? owned.has(trim(up.dir)) : false
+  }
+  // Parents a child already spoke for in this pass, by a note or by its owning session's own chat.
+  const spoken = new Set<string>()
+  const later: PanelTask[] = []
   for (const t of tasks) {
     const was = prev[t.tag]
     if (!was || (was.status === t.status && was.section === t.section && was.reason === t.reason)) continue
-    const mine = owned.has(trim(t.dir))
+    const mine = isMine(t)
     if (t.status === 'WAITING-ON-JORGE' && was.status !== t.status) {
       if (!mine) out.push({ key: t.tag, text: `${t.task} waits on you: ${t.reason}` })
+      if (t.parent) spoken.add(t.parent)
     } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED'].includes(t.status)) {
       out.push({ key: t.tag, text: `${t.task} ${t.status.toLowerCase()}: ${t.reason}` })
     } else if (t.section === 'needs' && was.section !== 'needs' && !(mine && t.status === 'WAITING-ON-JORGE')) {
-      out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+      if (t.reason.startsWith('child ')) later.push(t)
+      else {
+        out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+        if (t.parent) spoken.add(t.parent)
+      }
     }
+  }
+  for (const t of later) {
+    if (spoken.has(t.tag) || isMine(t)) continue
+    out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
   }
   return out
 }

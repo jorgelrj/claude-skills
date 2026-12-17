@@ -466,6 +466,7 @@ class Rules(Base):
         self.assertEqual(out.strip(), "1. Use pnpm, not npm.")
         text = (self.root / "rules.md").read_text()
         self.assertTrue(text.startswith("# TEMPO rules\n"))
+        self.assertIn("Edit it with `rules add`, `rules edit` and `rules drop`.", text)  # every way it is edited
 
     def test_edit_corrects_a_rule_in_place(self):
         self.run_cli("rules", "add", "--text", "Run the API tests with `make test`.", "--from", "AV-1")

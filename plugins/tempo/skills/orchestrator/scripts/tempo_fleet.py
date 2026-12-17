@@ -33,6 +33,8 @@ Usage: tempo_fleet.py <command> ...
                        --after waits until each named worker's task reached CI-WAIT or DONE with a PR (PLANNED for a
                        plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
                        --after K) also tells the worker that K's branch and PR are not merged yet.
+                       --repo is a git checkout or a TEMPO workspace root (.tempo/workspace.yaml, no git repo):
+                       the worker runs in it (or in --cwd), and its config resolves there.
                        Exit 0 queued or running, 1 refused (the reason on stderr).
   status [KEY] [--json] [--wait] [--max S]
                        one line per worker: status, task, stage, backend and session, minutes, turns, USD, PR, and
@@ -922,32 +924,82 @@ def wake_after_limit(rec):
     return wake(rec)
 
 
+def ci_watches(rec, st):
+    """The OPEN PRs of the task as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number, checkout,
+    files dir). The main PR keeps <dir>/ci/, every other PR uses <dir>/ci/<KEY>/. A state.json written before `prs`
+    reads as its one `pr`; a list written before the main flag takes `pr` as the main one."""
+    d = Path(rec["task_dir"])
+    prs = [dict(e) for e in st.get("prs") or [] if isinstance(e, dict) and e.get("url")]
+    if not prs and isinstance(st.get("pr"), str) and st["pr"]:
+        prs = [{"url": st["pr"], "main": True}]
+    if not any(e.get("main") for e in prs):
+        for e in prs:
+            e["main"] = e["url"] == st.get("pr")
+    out = []
+    for e in sorted(prs, key=lambda x: not x.get("main")):
+        m = re.search(r"/pull/(\d+)", e["url"])
+        if (e.get("state") or "OPEN") != "OPEN" or not m:
+            continue
+        files = d / "ci" if e.get("main") else d / "ci" / str(e.get("key") or f"pr-{m.group(1)}")
+        out.append((e["url"], m.group(1), e.get("checkout") or rec["cwd"], files))
+    return out
+
+
 def ci_step(rec, st):
-    """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch the PR here and
-    resume the worker with the verdict."""
-    prs = [p for p in st.get("prs") or [] if p.get("state", "OPEN") == "OPEN" and p.get("url")]
-    url = prs[0]["url"] if prs else st.get("pr")
-    m = re.search(r"/pull/(\d+)", url or "")
-    if not m:
+    """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch every OPEN PR here, all
+    at once and each with its own checkout and files (orchestrator 3.12.1 step 0), and resume the worker with the first
+    verdict. The other watches stop then; the next CI-WAIT starts them all again."""
+    watches = ci_watches(rec, st)
+    if not watches:
         rec = update(rec["key"], status="STALLED", reason="CI-WAIT with no open PR in state.json") or rec
         tell(rec, "STALLED", rec["reason"])
         return None
-    d = Path(rec["task_dir"])
-    checkout = (prs[0].get("checkout") if prs else None) or rec["cwd"]
-    cmd = [sys.executable, str(CI_PY), "watch", "--pr", m.group(1), "--repo", checkout,
-           "--ack", str(d / "ci" / "reviews-read.txt"), "--known-red", str(d / "ci" / "known-red.txt")]
-    for name in rec.get("required_checks") or []:
-        cmd += ["--require", name]
-    if os.environ.get("TEMPO_FLEET_CI_MAX"):
-        cmd += ["--max", os.environ["TEMPO_FLEET_CI_MAX"], "--poll", "1"]
-    update(rec["key"], status="CI-WAIT", reason=f"fleet watches PR {m.group(1)}")
-    r = run(cmd, timeout=None)
-    lines = [x for x in r.stdout.splitlines() if x.strip()]
-    verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {r.returncode}"
-    log(rec["key"], f"CI watch: {verdict}")
-    if verdict.startswith("TIMEOUT: pending"):
-        return 0
-    words = "ci-verdict: " + " | ".join(lines[-3:] if len(lines) > 1 else [verdict])
+    running = []
+    for url, number, checkout, files in watches:
+        cmd = [sys.executable, str(CI_PY), "watch", "--pr", number, "--repo", checkout,
+               "--ack", str(files / "reviews-read.txt"), "--known-red", str(files / "known-red.txt")]
+        for name in rec.get("required_checks") or []:
+            cmd += ["--require", name]
+        if os.environ.get("TEMPO_FLEET_CI_MAX"):
+            cmd += ["--max", os.environ["TEMPO_FLEET_CI_MAX"], "--poll", "1"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                    text=True)
+        except OSError as e:
+            proc = None
+            log(rec["key"], f"CI watch of PR {number} did not start: {e}")
+        running.append((url, number, proc))
+    update(rec["key"], status="CI-WAIT", reason="fleet watches PR " + ", ".join(n for _, n, _ in running))
+    found = None
+    left = [w for w in running if w[2] is not None]
+    if len(left) < len(running):
+        url, number, _ = next(w for w in running if w[2] is None)
+        found = (url, number, [f"ERROR: tempo_ci watch of PR {number} did not start"])
+    while left and not found:
+        for w in list(left):
+            url, number, proc = w
+            if proc.poll() is None:
+                continue
+            left.remove(w)
+            lines = [x for x in (proc.stdout.read() if proc.stdout else "").splitlines() if x.strip()]
+            verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {proc.returncode}"
+            log(rec["key"], f"CI watch of PR {number}: {verdict}")
+            if not verdict.startswith("TIMEOUT: pending"):
+                found = (url, number, lines or [verdict])
+                break
+        if left and not found:
+            time.sleep(0.5)
+    for _, _, proc in running:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    if not found:
+        return 0  # every watch timed out pending: watch again
+    url, _, lines = found
+    words = "ci-verdict: " + (f"PR {url}: " if len(watches) > 1 else "") + " | ".join(lines[-3:])
     wake(rec, words)
     return 0
 
@@ -1191,8 +1243,10 @@ def cmd_start(a):
         sys.exit(f"tempo_fleet: {key} is already in the fleet ({old['status']}); `status {key}`, or `stop {key}` first")
     repo = Path(a.repo).expanduser().resolve()
     r = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"])
-    if r.returncode != 0:
-        sys.exit(f"tempo_fleet: {repo} is not a git repo")
+    # a TEMPO workspace root is no git repo (orchestrator 1.1.2): its workers run workspace tasks there, and its config
+    # resolves through .tempo/workspace.yaml
+    if r.returncode != 0 and not (repo / ".tempo" / "workspace.yaml").is_file():
+        sys.exit(f"tempo_fleet: {repo} is neither a git repo nor a TEMPO workspace root (.tempo/workspace.yaml)")
     cwd = Path(a.cwd).expanduser().resolve() if a.cwd else repo
     if not shutil.which("claude"):
         sys.exit("tempo_fleet: claude is not on PATH")

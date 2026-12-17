@@ -81,6 +81,20 @@ test('notifications: never on the first read or for a new task; no waiting note 
   expect(notes(seenOf(tasks), tasks, new Set())).toEqual([])
 })
 
+test('notifications: one child stop gives one note, and none in the session that runs its workspace parent', () => {
+  const tasks = toTasks(body())
+  const before = seenOf(tasks)
+  before['p00000000001'] = { status: 'RUNNING', section: 'running', reason: 'REPOS' }
+  before['c00000000001'] = { status: 'RUNNING', section: 'running', reason: 'SPEC' }
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['C-1 waits on you: waiting on you: esc-1.md'])
+  expect(notes(before, tasks, new Set(['/ws/.tempo/W-1']))).toEqual([])
+  expect(notes(before, tasks, new Set(['/app/.tempo/C-1']))).toEqual([])
+  // A child seen for the first time gives no note of its own, so the parent speaks for it, except to its own session.
+  delete before['c00000000001']
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['W-1 needs you: child app: waiting on you: esc-1.md'])
+  expect(notes(before, tasks, new Set(['/ws/.tempo/W-1']))).toEqual([])
+})
+
 test('actions only fill the prompt', () => {
   const tasks = toTasks(body())
   expect(resumeFill(tasks[1]!)).toBe('/tempo:resume C-1 ')

@@ -622,6 +622,27 @@ class FinishSubmodules(unittest.TestCase):
         self.assertIn(f"libs/sub {tip[:10]} (side)", o)
         self.assertTrue(self.wt.is_dir())
 
+    def test_an_unpushed_commit_in_a_deinitialized_submodule_keeps_the_worktree(self):
+        # `git submodule foreach` no longer lists it, but its git dir (and the commit) still sits in the worktree's
+        # own git dir, and --force would delete it
+        _, tip = self.commit_in_sub()
+        self.git(self.wt, "commit", "-q", "-am", "bump sub")
+        self.git(self.wt, "submodule", "deinit", "-q", "-f", "libs/sub")
+        self.assertEqual(self.git(self.wt, "submodule", "foreach", "--quiet", "pwd"), "")
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (1 submodule commits are on no remote and not in the main checkout: "
+                      f"libs/sub {tip[:10]} (HEAD, work))", o)
+        self.assertTrue(self.wt.is_dir())
+
+    def test_a_submodule_git_dir_git_cannot_read_keeps_the_worktree(self):
+        own = Path(self.git(self.wt, "rev-parse", "--absolute-git-dir"))
+        (own / "modules" / "libs" / "gone").mkdir(parents=True)
+        (own / "modules" / "libs" / "gone" / "HEAD").write_text("ref: refs/heads/main\n")
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (1 submodule commits are on no remote and not in the main checkout: "
+                      f"libs/gone (git cannot read it))", o)
+        self.assertTrue(self.wt.is_dir())
+
     def test_a_submodule_commit_on_its_remote_lets_the_worktree_go(self):
         s, _ = self.commit_in_sub()
         self.git(s, "push", "-q", "origin", "work")

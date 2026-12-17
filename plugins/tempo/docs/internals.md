@@ -117,14 +117,14 @@ hooks/                       guard_push.py, guard_spawn.py, guard_write.py, chec
 hooks/panel/                 the TEMPO panel mod: register.tsx, logic.ts and their tests (docs/dashboard.md)
 types/index.d.ts             the mod API types, named by plugin.json `types`
 skills/                      the skills above, with their scripts, templates and schema
-tests/                       one test file per script or hook, plus checks on the agent files and these docs
+tests/                       one test file per script or hook (test_run.py also covers guard_spawn.py, tempo_base.py and tempo_baseline.py; test_reorient.py covers check_update.py), plus checks on the agent files and these docs
 docs/                        these pages; docs/assets/ holds the diagrams
 CHANGELOG.md                 what changed in each version
 ```
 
 ## Tests
 
-Run them as [install.md](install.md#run-the-tests) says. Each script and hook has its own test file (`test_state.py`, `test_run.py`, `test_procs.py`, `test_config.py`, `test_dash.py`, `test_ci.py`, `test_branches.py`, `test_evidence.py`, `test_report.py`, `test_ticket.py`, `test_docs.py`, `test_distill.py`, `test_check_doc.py`, `test_os.py`, `test_guard_push.py`, `test_guard_write.py`, `test_inv.py`, `test_fleet.py`, `test_reorient.py`). `test_panel.py` runs `claude plugin validate plugins/tempo` and `claude plugin test plugins/tempo` (the panel's TypeScript tests) when the claude CLI is installed. `test_agents.py` checks rules every agent file shares. `test_docs_reference.py` checks that every command has a row in [commands.md](commands.md) and every agent and skill a row on this page.
+Run them as [install.md](install.md#run-the-tests) says. Most scripts and hooks have their own test file; `test_run.py` also covers `guard_spawn.py`, `tempo_base.py` and `tempo_baseline.py`, and `test_reorient.py` covers `check_update.py` beside `reorient.py` (`test_state.py`, `test_run.py`, `test_procs.py`, `test_config.py`, `test_dash.py`, `test_ci.py`, `test_branches.py`, `test_evidence.py`, `test_report.py`, `test_ticket.py`, `test_docs.py`, `test_distill.py`, `test_check_doc.py`, `test_os.py`, `test_guard_push.py`, `test_guard_write.py`, `test_inv.py`, `test_fleet.py`, `test_reorient.py`). `test_panel.py` runs `claude plugin validate plugins/tempo` and `claude plugin test plugins/tempo` (the panel's TypeScript tests) when the claude CLI is installed. `test_agents.py` checks rules every agent file shares. `test_docs_reference.py` checks that every command has a row in [commands.md](commands.md) and every agent and skill a row on this page.
 
 ## Why the document standard is plain
 
