@@ -230,6 +230,18 @@ class LedgerTrigger(unittest.TestCase):
         self.assertIn("one item per child card (`STORY`, `--card <child key>`)", rule)
         self.assertIn("A Story whose children are Sub-tasks gets a ledger", rule)
 
+    def test_a_child_already_done_starts_done_and_is_never_moved_back(self):
+        self.assertIn("one already done or closed `--state DONE`", self.rule())
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        sync = next(l for l in text.splitlines() if "1.10.2.2 Cards." in l)
+        self.assertIn("a child that was done before the task started is never moved back", sync)
+
+    def test_a_task_on_a_child_card_uses_its_parents_ledger(self):
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
+        self.assertIn("`<ticket> show .tempo <PARENT>` finds a ledger", rule)
+        self.assertIn("`<ticket> cards .tempo <PARENT> --event <event> --card <KEY>`", rule)
+
 
 if __name__ == "__main__":
     unittest.main()

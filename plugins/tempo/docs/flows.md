@@ -166,7 +166,7 @@ Neither builds, pushes or opens a PR, and neither skips to another stage. A `/te
 
 ## Tickets across several tasks
 
-A large ticket can take several tasks. The ledger, `.tempo/tickets/<KEY>/ledger.md`, holds one line per child card (a child story, Sub-task or sub-issue), criterion, dependency and non-code step, each with its state and the task and PR that cover it. It is built before triage when the ticket has child cards or a second task starts on the key. Every task on the key reads it and writes back what it covered. Tracker sync moves a card only when every item on it is done. `/tempo:ticket <KEY>` shows what is left.
+A large ticket can take several tasks. The ledger, `.tempo/tickets/<KEY>/ledger.md`, holds one line per child card (a child story, Sub-task or sub-issue), criterion, dependency and non-code step, each with its state and the task and PR that cover it. It is built before triage when the ticket has child cards or a second task starts on the key. Every task on the key reads it and writes back what it covered; a task on one child card (a single Sub-task, say) uses its parent's ledger. Children already done when the ledger is built start as done. Tracker sync moves a card only when every item on it is done. `/tempo:ticket <KEY>` shows what is left.
 
 ## One task, several PRs
 
