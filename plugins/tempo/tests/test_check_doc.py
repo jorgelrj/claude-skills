@@ -367,5 +367,139 @@ class DocsSections(unittest.TestCase):
                 self.assertTrue(any(f"missing section '## {heading}'" in x for x in f), f)
 
 
+
+INVESTIGATION = """\
+# Investigation: INV-AV-1
+Inputs: AV-1 · Base: main at abc123 · Issued by: investigator
+
+## 1 Decision
+- Whether the export needs a new endpoint. Jorge decides.
+
+## 2 Questions
+{questions}
+
+## 3 Known
+- NIL
+
+## 4 Out of scope
+- NIL
+
+## 5 Answers
+{answers}
+
+## 6 Impact
+- Scope: NIL
+- Lane: S
+- Criteria: NIL
+
+## 7 Questions for people
+- NIL
+"""
+
+
+class InvestigationRules(unittest.TestCase):
+    """/tempo:investigate: closed questions, each answered once, a FACT a reader can re-check (rule ANSWERS)."""
+
+    def check(self, questions, answers):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "investigation.md"
+            p.write_text(INVESTIGATION.format(questions=questions, answers=answers), encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return findings
+
+    def test_answered_questions_pass(self):
+        self.assertEqual(self.check("- Q-1: Does it export CSV?\n- Q-2: Who may call it?\n- Q-3: Is it paged?",
+                                    "- Q-1: FACT. Yes. Evidence: src/api/export.py:12\n"
+                                    "- Q-2: INFERENCE. Admins, from the route guard. Evidence: Q-1's handler and the guard list\n"
+                                    "- Q-3: NOT FOUND. No paging. Evidence: searched `rg -n page src/api`"), [])
+
+    def test_a_question_left_unanswered_or_answered_twice_fails(self):
+        f = self.check("- Q-1: Does it export?\n- Q-2: Who calls it?", "- Q-1: FACT. Yes. Evidence: a.py:1\n- Q-1: FACT. Yes. Evidence: a.py:2")
+        self.assertTrue(any("Q-2 has no answer" in x for x in f), f)
+        self.assertTrue(any("Q-1 is answered twice" in x for x in f), f)
+
+    def test_a_fact_needs_a_path_line_or_a_command(self):
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: the export module")
+        self.assertTrue(any("cites no path:line" in x for x in f), f)
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: NIL")
+        self.assertTrue(any("has no Evidence" in x for x in f), f)
+
+    def test_the_answer_kind_and_the_question_count(self):
+        f = self.check("- Q-1: Does it export?", "- Q-1: PROBABLY. Yes. Evidence: a.py:1")
+        self.assertTrue(any("answer line must read" in x for x in f), f)
+        f = self.check("\n".join(f"- Q-{n}: q{n}?" for n in range(1, 8)),
+                       "\n".join(f"- Q-{n}: NOT FOUND. No. Evidence: searched src" for n in range(1, 8)))
+        self.assertTrue(any("7 questions: at most 6" in x for x in f), f)
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: a.py:1\n- Q-9: FACT. Yes. Evidence: a.py:1")
+        self.assertTrue(any("Q-9 answers a question" in x for x in f), f)
+        f = self.check("NIL", "NIL")
+        self.assertTrue(any("Questions holds no" in x for x in f), f)
+
+
+CRITERIA = """\
+# QA Criteria: QA-AV-1
+Inputs: https://github.com/o/r/pull/7 · Issued by: orchestrator (/tempo:qa)
+
+## 1 Target
+- PR: https://github.com/o/r/pull/7
+- Branch: feat/AV-1 at abc123, base main
+- Author: someone
+
+## 2 Source
+- PR body. The test plan lists two checks.
+
+## 3 Criteria
+{criteria}
+
+## 4 Focus
+- NIL
+
+## 5 Approval
+- WAITING
+"""
+
+
+class StandaloneQa(unittest.TestCase):
+    """/tempo:qa: the criteria list Jorge approves, and a report whose failures go to the PR author."""
+
+    def check(self, name, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "qa").mkdir()
+            (Path(tmp) / "qa" / "AC-1.http.txt").write_text("HTTP/1.1 200 OK\n")
+            p = Path(tmp) / name
+            p.write_text(text, encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return findings
+
+    def test_criteria_need_a_live_line(self):
+        ok = "- [AC-1] The export returns CSV. Live: API GET /export\n- [AC-2] The header is bold. Live: NONE (cosmetic: style only)"
+        self.assertEqual(self.check("criteria.md", CRITERIA.format(criteria=ok)), [])
+        f = self.check("criteria.md", CRITERIA.format(criteria="- [AC-1] The export returns CSV."))
+        self.assertTrue(any("CRITERIA" in x and "Live:" in x for x in f), f)
+        f = self.check("criteria.md", CRITERIA.format(criteria="NIL"))
+        self.assertTrue(any("holds no '- [AC-n]" in x for x in f), f)
+
+    def standalone(self, failure, result="FAIL"):
+        line = ("- AC-1: PASS. Method: LIVE-API. Steps: curl. Observed: 200. Evidence: qa/AC-1.http.txt. Supporting: NIL\n"
+                "- AC-2: FAIL. Method: LIVE-API. Steps: curl. Observed: 500. Evidence: qa/AC-2.http.txt. Supporting: NIL")
+        text = QA.format(line=line, result=result)
+        text = text.replace("Inputs: spec.md, integration.md", "Inputs: criteria.md").replace(
+            "- Criteria source: spec.md §3", "- Criteria source: criteria.md §3").replace(
+            "- Integrate at abc123, bars FULL: PASS. NIL", "- NOT RUN: no test maps to the change").replace(
+            "## 5 Failures returned to build\n- NIL", f"## 5 Failures returned to build\n{failure}")
+        return self.check("qa-r1.md", text)
+
+    def test_a_standalone_report_sends_failures_to_the_pr_author(self):
+        self.assertEqual(self.standalone("- AC-2 to PR author: 500 on export, qa/AC-2.http.txt"), [])
+        f = self.standalone("- AC-2 to WO-01: 500 on export")
+        self.assertTrue(any("STANDALONE" in x for x in f), f)
+
+    def test_a_task_report_may_still_name_its_order(self):
+        line = "- AC-1: FAIL. Method: LIVE-API. Steps: curl. Observed: 500. Evidence: qa/AC-1.http.txt. Supporting: NIL"
+        text = QA.format(line=line, result="FAIL").replace("## 5 Failures returned to build\n- NIL",
+                                                           "## 5 Failures returned to build\n- AC-1 to WO-01: 500")
+        self.assertEqual(self.check("qa-r1.md", text), [])
+
+
 if __name__ == "__main__":
     unittest.main()

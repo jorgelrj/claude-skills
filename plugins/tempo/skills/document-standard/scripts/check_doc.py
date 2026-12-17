@@ -15,6 +15,13 @@ A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Car
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step.
+A QA Report whose Criteria source is `criteria.md` (STANDALONE, /tempo:qa) also gets rule STANDALONE: no failure
+in Failures returned to build names a Work Order (there is none; it goes to the PR author).
+A QA Criteria document (/tempo:qa) gets rule CRITERIA: Criteria holds at least one `- [AC-n]` line, each with a
+`Live:` part.
+An Investigation gets rule ANSWERS: Questions holds 1 to 6 `- Q-n:` lines, each answered once in Answers as
+`- Q-n: FACT|INFERENCE|NOT FOUND. <answer>. Evidence: <...>`, a FACT citing a path:line or a `command`, and no
+answer for a question Questions lacks.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
 """
@@ -150,6 +157,10 @@ def check_file(path, templates):
         check_qa(lines, os.path.dirname(os.path.abspath(path)), add)
     if norm(m.group(1)) == "findings":
         check_findings(lines, add)
+    if norm(m.group(1)) == "qa criteria":
+        check_criteria(lines, add)
+    if norm(m.group(1)) == "investigation":
+        check_investigation(lines, add)
     return findings, False
 
 
@@ -205,6 +216,86 @@ def check_findings(lines, add):
             add(at, "BLOCKING", f"{tag} says Blocking: yes but 'Can't wait:' gives no reason it cannot be a follow-up")
 
 
+def sections(lines):
+    """[(lineno, section title in lower case or None, line)] outside fenced code, for the lines under a ## heading."""
+    out, section, in_fence = [], None, False
+    for i, line in enumerate(lines, start=1):
+        if line.startswith("```"):
+            in_fence = not in_fence
+        if in_fence:
+            continue
+        if line.startswith("## "):
+            s = SECTION_RE.match(line)
+            section = norm(s.group(2)) if s else None
+            continue
+        out.append((i, section, line))
+    return out
+
+
+def check_criteria(lines, add):
+    """QA Criteria: the list Jorge approves before a standalone QA; each criterion says how deep QA checks it."""
+    head, crit = None, 0
+    for i, line in enumerate(lines, start=1):
+        if SECTION_RE.match(line) and norm(SECTION_RE.match(line).group(2)) == "criteria":
+            head = i
+    for i, section, line in sections(lines):
+        if section != "criteria":
+            continue
+        a = AC_DEF_RE.match(line)
+        if not a:
+            continue
+        crit += 1
+        if not re.search(r"\bLive:\s*\S", line):
+            add(i, "CRITERIA", f"{a.group(1)} has no 'Live:' part (triage-rubric 3.11: a surface and steps, or NONE (<class>: ...))")
+    if head and not crit:
+        add(head, "CRITERIA", "Criteria holds no '- [AC-n] ...' line")
+
+
+QUESTION_RE = re.compile(r"^\s*-\s+(Q-\d+):\s*\S")
+ANSWER_RE = re.compile(r"^\s*-\s+(Q-\d+):\s+(FACT|INFERENCE|NOT FOUND)\.\s+(.*)$")
+FACT_CITE_RE = re.compile(r"[\w.-]+\.[A-Za-z0-9]+:\d+|`[^`]+`")
+
+
+def check_investigation(lines, add):
+    """Investigation: closed numbered questions, each answered once, a FACT with something a reader can re-check."""
+    asked, answered, head = {}, {}, {}
+    for i, line in enumerate(lines, start=1):
+        s = SECTION_RE.match(line)
+        if s:
+            head[norm(s.group(2))] = i
+    for i, section, line in sections(lines):
+        if section == "questions":
+            q = QUESTION_RE.match(line)
+            if q:
+                if q.group(1) in asked:
+                    add(i, "ANSWERS", f"{q.group(1)} is asked twice")
+                asked.setdefault(q.group(1), i)
+        elif section == "answers" and re.match(r"^\s*-\s+Q-\d+", line):
+            a = ANSWER_RE.match(line)
+            if not a:
+                add(i, "ANSWERS", "answer line must read '- Q-n: FACT|INFERENCE|NOT FOUND. <answer>. Evidence: <...>'")
+                continue
+            tag, kind, rest = a.groups()
+            if tag in answered:
+                add(i, "ANSWERS", f"{tag} is answered twice")
+            answered.setdefault(tag, i)
+            ev = re.search(r"Evidence:\s*(.*)$", rest)
+            if not ev or NIL_RE.match(ev.group(1).strip()):
+                add(i, "ANSWERS", f"{tag} has no Evidence: (FACT: path:line or a `command`; NOT FOUND: what was searched)")
+            elif kind == "FACT" and not FACT_CITE_RE.search(ev.group(1)):
+                add(i, "ANSWERS", f"{tag} is FACT but its Evidence cites no path:line and no `command`")
+    if "questions" in head and not asked:
+        add(head["questions"], "ANSWERS", "Questions holds no '- Q-n:' line")
+    if len(asked) > 6:
+        add(head.get("questions", 1), "ANSWERS", f"{len(asked)} questions: at most 6; split the rest into another investigation")
+    for tag, i in asked.items():
+        if tag not in answered:
+            add(head.get("answers", i), "ANSWERS", f"{tag} has no answer in Answers (NOT FOUND is an answer)")
+    for tag, i in answered.items():
+        if tag not in asked:
+            add(i, "ANSWERS", f"{tag} answers a question Questions does not ask")
+
+
 def check_qa(lines, folder, add):
     """QA Report: each criterion line names a result and a Method, and a PASS cites its own saved qa/ file."""
     section, in_fence, crit_line, results, not_pass, result_pass = None, False, None, 0, [], None
@@ -249,6 +340,12 @@ def check_qa(lines, folder, add):
             add(i, "EVIDENCE", f"{tag} is PASS + DESIGN but cites no saved qa/design/{tag}-* file")
     if crit_line is not None and results == 0:
         add(crit_line, "MISSING", "Criteria results holds no '- AC-n:' criterion line")
+    standalone = any(section == "scope" and re.match(r"\s*-\s+Criteria source:.*\bcriteria\.md\b", line)
+                     for _, section, line in sections(lines))
+    if standalone:
+        for i, section, line in sections(lines):
+            if section == "failures returned to build" and re.search(r"\bWO-\d+", line):
+                add(i, "STANDALONE", "a standalone QA has no Work Orders: a failure goes to the PR author")
     not_pass += check_done_when(lines, folder, crit_line, add)
     if result_pass and result_pass[1] and not_pass:
         add(result_pass[0], "RESULT", f"Result is PASS but {', '.join(not_pass)} are not")
