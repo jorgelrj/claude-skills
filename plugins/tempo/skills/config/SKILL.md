@@ -111,6 +111,14 @@ git:
     language: en      # commits stay English; everything else is pt-BR
 ```
 
+2.11 Fleet. `fleet:` and `limits.max_parallel_tasks` (default 3) are read by `tempo_fleet.py` (orchestrator 0.21, `/tempo:fleet`) from the repo a worker starts in, when it starts; most belong in `config.local.yaml`, since they describe this machine. `limits.max_parallel_tasks` counts fleet workers across every repo on the machine; a worker waiting on a question, on CI or on a usage limit does not hold a slot.
+  - 2.11.1 `backend` (default `auto`): `hc` (a herdr terminal, chosen when `hc server status` answers), else `tmux`, else `headless` (`claude -p`). Set it to force one.
+  - 2.11.2 `permission_mode` (default `bypassPermissions`): every worker runs every tool without a prompt, so nothing stops a worker for a permission while you are away. The risk: a worker can run any command a session could, in its checkout and outside it. TEMPO's guard hooks (`guard_push`, `guard_spawn`, `guard_write`) still apply, and the task still never merges, pushes only its task branch and opens a draft PR by default. Set `acceptEdits` or `default` to keep the prompts: an hc or tmux worker then waits BLOCKED for you in its session, and a headless worker is denied the tool.
+  - 2.11.3 `models` and `effort` map a lane (`S`, `M`, `L`) to `--model` and `--effort`. A lane not listed uses the account's default, so nothing is lowered until you choose to.
+  - 2.11.4 `keep_plugins`: a worker runs with every plugin you enabled turned off except tempo and these, the default output style, no claude.ai connectors and no advisor tool.
+  - 2.11.5 Usage limits: a worker waits for the reset and resumes by itself, up to `limit_retries` times (default 4), unless the reset is more than `limit_max_hours` away (default 6); a limit with no reset time waits `limit_wait_minutes`. `on_limit` is a shell command run at each limit (with `TEMPO_FLEET_KEY` and `TEMPO_FLEET_RESETS_AT`); exit 0 resumes at once.
+  - 2.11.6 `ci_detach` (default true): a headless worker ends its run at CI-WAIT and the fleet watches the PR (orchestrator 3.12.1 step 1.1). `max_usd` is `--max-budget-usd` per headless run. `stall_minutes` (45), `poll_seconds` (30) and `notify` (true) tune the supervisor.
+
 ## 3 The script
 
 3.1 Call it as `<cfg>`, defined as:
