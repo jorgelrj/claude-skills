@@ -8,7 +8,8 @@ setsid, disown, a trailing `&`, or the Bash tool's run_in_background escapes eve
 teardown. In a TEMPO session (the session's Claude Code process has registered a task
 that is still open, see tempo_procs.py) this hook denies such a command with a reason
 that gives the exact `tempo_procs.py start` line instead. Commands through
-tempo_procs.py or tempo_run.py pass, and so does a command with TEMPO_ALLOW_DETACH=1
+tempo_procs.py, tempo_run.py or tempo_fleet.py (the fleet's workers and its `status --wait` notifier) pass,
+and so does a command with TEMPO_ALLOW_DETACH=1
 in it (something Jorge asked for outside the task).
 
 It also denies pkill, killall and a kill fed by pgrep. They stop processes by name anywhere on the machine,
@@ -238,7 +239,7 @@ def main():
         if not kills and not rm:
             if not (bg or detaches(command)):
                 return 0
-            if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
+            if re.search(r"tempo_procs\.py|tempo_run\.py|tempo_fleet\.py|TEMPO_ALLOW_DETACH=1", command):
                 return 0
             # The stall watcher (orchestrator 2.7.0), the CI watcher (3.12.1) and the end-of-run `settle` (3.12.3) run as background Bash commands; only when one is the whole command.
             if bg and not detaches(command) and WATCH.fullmatch(command.strip()):

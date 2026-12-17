@@ -25,7 +25,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   --from: the investigation task this one builds on (1.0.8).
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
-                                                  they report and never build, orchestrator 12 and 13)
+                                                  they report and never build, orchestrator 12 and 13.
+                                                  Under a tempo_fleet.py worker, $TEMPO_FLEET is kept as `fleet`:
+                                                  the fleet finds the worker's task folder by it)
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
@@ -1031,6 +1033,7 @@ def main(argv=None):
         if a.pr_base: st["pr_base"] = a.pr_base
         if a.draft: st["draft"] = True
         if a.from_task: st["from"] = a.from_task
+        if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
         save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}"); return 0
 
     if a.cmd == "adopt":
