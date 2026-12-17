@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" role="img" aria-labelledby="t d">
+<title id="t">TEMPO stages</title>
+<desc id="d">A feature task runs Triage, Explore, Spec, Work Orders, parallel Build, Integrate, Review, QA, PR and an optional CI-WAIT. Explore and Spec run in the M and L lanes only. A bug task goes from Triage to Investigate when it comes from user feedback, or straight to Reproduce for a known bug, then Root cause, and joins at Work Orders. The run stops for you at gates: CLARIFY after Triage, SPEC after the Spec, the optional EXPLAIN before Work Orders, PLAN after Work Orders in a plan-only run, and PR at the end. Review findings and QA failures loop back to Build.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}.box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.2}.opt{fill:#ffffff;stroke:#57606a;stroke-width:1.2;stroke-dasharray:5 3}.name{font-size:13px;font-weight:600}.sub{font-size:10.5px;fill:#57606a}.flow{stroke:#57606a;stroke-width:1.4;fill:none}.loop{stroke:#0969da;stroke-width:1.4;fill:none}.gate{fill:#fff8c5;stroke:#9a6700;stroke-width:1.2}.gtext{font-size:11px;font-weight:600;fill:#7d4e00}.tie{stroke:#9a6700;stroke-width:1;stroke-dasharray:3 3}.lab{font-size:11px;font-weight:600;fill:#57606a;letter-spacing:.06em}.note{font-size:10.5px;fill:#0969da}.small{font-size:11px;fill:#57606a}</style>
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0969da"/></marker></defs>
+<rect x="0" y="0" width="1000" height="420" rx="10" fill="#ffffff"/>
+<text class="lab" x="26" y="110">FEATURE</text>
+<line class="tie" x1="116.0" y1="90" x2="116.0" y2="139.0"/>
+<line class="tie" x1="308.0" y1="90" x2="308.0" y2="139.0"/>
+<line class="tie" x1="308.0" y1="56" x2="308.0" y2="139.0"/>
+<line class="tie" x1="404.0" y1="90" x2="404.0" y2="139.0"/>
+<line class="tie" x1="884.0" y1="90" x2="884.0" y2="139.0"/>
+<rect class="gate" x="79.0" y="70" width="74" height="20" rx="10"/>
+<text class="gtext" x="116.0" y="84" text-anchor="middle">CLARIFY</text>
+<circle cx="116.0" cy="145.0" r="4" fill="#9a6700"/>
+<rect class="gate" x="280.0" y="70" width="56" height="20" rx="10"/>
+<text class="gtext" x="308.0" y="84" text-anchor="middle">SPEC</text>
+<circle cx="308.0" cy="145.0" r="4" fill="#9a6700"/>
+<rect class="gate" x="252.0" y="36" width="112" height="20" rx="10"/>
+<text class="gtext" x="308.0" y="50" text-anchor="middle">EXPLAIN (opt-in)</text>
+<circle cx="308.0" cy="145.0" r="4" fill="#9a6700"/>
+<rect class="gate" x="386.0" y="70" width="112" height="20" rx="10"/>
+<text class="gtext" x="442.0" y="84" text-anchor="middle">PLAN (plan-only)</text>
+<circle cx="404.0" cy="145.0" r="4" fill="#9a6700"/>
+<rect class="gate" x="832.0" y="70" width="104" height="20" rx="10"/>
+<text class="gtext" x="884.0" y="84" text-anchor="middle">PR: you merge</text>
+<circle cx="884.0" cy="145.0" r="4" fill="#9a6700"/>
+<line class="flow" x1="110" y1="145.0" x2="121" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="206" y1="145.0" x2="217" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="302" y1="145.0" x2="313" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="398" y1="145.0" x2="409" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="494" y1="145.0" x2="505" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="590" y1="145.0" x2="601" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="686" y1="145.0" x2="697" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="782" y1="145.0" x2="793" y2="145.0" marker-end="url(#ar)"/>
+<line class="flow" x1="878" y1="145.0" x2="889" y2="145.0" marker-end="url(#ar)"/>
+<rect class="box" x="26" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="68.0" y="141" text-anchor="middle">Triage</text>
+<text class="sub" x="68.0" y="157" text-anchor="middle">every task</text>
+<rect class="opt" x="122" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="164.0" y="141" text-anchor="middle">Explore</text>
+<text class="sub" x="164.0" y="157" text-anchor="middle">M, L lanes</text>
+<rect class="opt" x="218" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="260.0" y="141" text-anchor="middle">Spec</text>
+<text class="sub" x="260.0" y="157" text-anchor="middle">M, L lanes</text>
+<rect class="box" x="314" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="356.0" y="141" text-anchor="middle">Work Orders</text>
+<text class="sub" x="356.0" y="157" text-anchor="middle">handoff</text>
+<rect class="box" x="416" y="114" width="84" height="50" rx="6"/>
+<rect class="box" x="413" y="117" width="84" height="50" rx="6"/>
+<rect class="box" x="410" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="452.0" y="141" text-anchor="middle">Build</text>
+<text class="sub" x="452.0" y="157" text-anchor="middle">in parallel</text>
+<rect class="box" x="506" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="548.0" y="141" text-anchor="middle">Integrate</text>
+<text class="sub" x="548.0" y="157" text-anchor="middle">bars</text>
+<rect class="box" x="602" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="644.0" y="141" text-anchor="middle">Review</text>
+<text class="sub" x="644.0" y="157" text-anchor="middle">lenses</text>
+<rect class="box" x="698" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="740.0" y="141" text-anchor="middle">QA</text>
+<text class="sub" x="740.0" y="157" text-anchor="middle">live product</text>
+<rect class="box" x="794" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="836.0" y="141" text-anchor="middle">PR</text>
+<text class="sub" x="836.0" y="157" text-anchor="middle">pushed</text>
+<rect class="opt" x="890" y="120" width="84" height="50" rx="6"/>
+<text class="name" x="932.0" y="141" text-anchor="middle">CI-WAIT</text>
+<text class="sub" x="932.0" y="157" text-anchor="middle">optional</text>
+<path class="loop" d="M644.0,170 V205 H452.0 V172" marker-end="url(#ab)"/>
+<text class="note" x="548.0" y="200" text-anchor="middle">review findings: fix round</text>
+<path class="loop" d="M740.0,170 V232 H452.0 V172" marker-end="url(#ab)"/>
+<text class="note" x="596.0" y="227" text-anchor="middle">a criterion fails: back to Build</text>
+<text class="lab" x="26" y="290">BUG</text>
+<path class="flow" d="M68.0,170 V299" marker-end="url(#ar)"/>
+<path class="flow" d="M68.0,260 H164.0 V299" marker-end="url(#ar)"/>
+<text class="small" x="76.0" y="254">known bug</text>
+<line class="flow" x1="110" y1="325.0" x2="121" y2="325.0" marker-end="url(#ar)"/>
+<line class="flow" x1="206" y1="325.0" x2="217" y2="325.0" marker-end="url(#ar)"/>
+<rect class="opt" x="26" y="300" width="84" height="50" rx="6"/>
+<text class="name" x="68.0" y="321" text-anchor="middle">Investigate</text>
+<text class="sub" x="68.0" y="337" text-anchor="middle">feedback only</text>
+<rect class="box" x="122" y="300" width="84" height="50" rx="6"/>
+<text class="name" x="164.0" y="321" text-anchor="middle">Reproduce</text>
+<text class="sub" x="164.0" y="337" text-anchor="middle">failing test</text>
+<rect class="box" x="218" y="300" width="84" height="50" rx="6"/>
+<text class="name" x="260.0" y="321" text-anchor="middle">Root cause</text>
+<text class="sub" x="260.0" y="337" text-anchor="middle">criteria</text>
+<path class="flow" d="M302,325.0 H356.0 V172" marker-end="url(#ar)"/>
+<rect class="gate" x="26" y="379" width="30" height="16" rx="8"/>
+<text class="small" x="64" y="392">stops for you (autopilot answers CLARIFY, SPEC and PLAN when it can; never EXPLAIN or PR)</text>
+<rect class="opt" x="600" y="379" width="30" height="16" rx="4"/>
+<text class="small" x="638" y="392">runs only in some lanes or flows</text>
+</svg>

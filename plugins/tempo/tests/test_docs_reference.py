@@ -1,0 +1,153 @@
+"""Tests for the plugin's own docs: every command has a row in docs/commands.md, every agent and
+skill a row in docs/internals.md, no row names one that is gone, local links and anchors resolve,
+and the diagrams carry their accessible title and description and load nothing from outside.
+
+Run: python3 -m unittest discover -s <plugin>/tests -v
+"""
+import os
+import re
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+REPO = PLUGIN.parents[1]
+DOCS = PLUGIN / "docs"
+
+LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+
+
+def table_rows(path):
+    """The first cell of every table row (header and separator rows dropped)."""
+    cells = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|") or re.match(r"^\|[\s:|-]+\|$", line):
+            continue
+        cells.append(line.split("|")[1].strip())
+    return cells
+
+
+def slug(heading):
+    """GitHub's anchor for a heading: lower case, punctuation dropped, spaces to hyphens."""
+    text = re.sub(r"`", "", heading.strip().lower())
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+def anchors(path):
+    found = set()
+    in_code = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("```"):
+            in_code = not in_code
+        elif not in_code and re.match(r"^#{1,6} ", line):
+            found.add(slug(line.lstrip("#")))
+    return found
+
+
+def links(path):
+    text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)
+    text = re.sub(r"`[^`\n]*`", "", text)
+    for m in LINK.finditer(text):
+        yield m.group(1)
+
+
+def markdown_files(root):
+    """Every .md file under root, without git internals, worktrees, caches or dependencies."""
+    for top, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
+        yield from (Path(top) / f for f in files if f.endswith(".md"))
+
+
+class ReferenceRowsTest(unittest.TestCase):
+    def test_every_command_has_a_row(self):
+        rows = table_rows(DOCS / "commands.md")
+        named = {m.group(1) for c in rows for m in [re.match(r"^`/tempo:([a-z-]+)[ `]", c)] if m}
+        commands = {p.stem for p in (PLUGIN / "commands").glob("*.md")}
+        self.assertEqual(sorted(commands - named), [], "commands with no row in docs/commands.md")
+        self.assertEqual(sorted(named - commands), [], "rows in docs/commands.md for commands that do not exist")
+
+    def test_every_agent_and_skill_has_a_row(self):
+        rows = set(table_rows(DOCS / "internals.md"))
+        agents = {f"`agents/{p.name}`" for p in (PLUGIN / "agents").glob("*.md")}
+        skills = {f"`skills/{p.parent.name}/SKILL.md`" for p in (PLUGIN / "skills").glob("*/SKILL.md")}
+        self.assertEqual(sorted((agents | skills) - rows), [], "agents or skills with no row in docs/internals.md")
+        listed = {r for r in rows if re.match(r"^`(agents/[^`]+\.md|skills/[^`]+/SKILL\.md)`$", r)}
+        self.assertEqual(sorted(listed - agents - skills), [], "rows in docs/internals.md for files that do not exist")
+
+
+class LinksTest(unittest.TestCase):
+    def pages(self):
+        return [PLUGIN / "README.md", PLUGIN / "CHANGELOG.md", *sorted(DOCS.glob("*.md"))]
+
+    def test_local_links_and_anchors_resolve(self):
+        broken = []
+        for page in self.pages():
+            for target in links(page):
+                if re.match(r"^[a-z]+:", target):
+                    continue
+                path, _, anchor = target.partition("#")
+                dest = (page.parent / path).resolve() if path else page
+                if not dest.exists():
+                    broken.append(f"{page.relative_to(PLUGIN)}: {target}")
+                elif anchor and dest.suffix == ".md" and anchor not in anchors(dest):
+                    broken.append(f"{page.relative_to(PLUGIN)}: {target} (no such heading)")
+        self.assertEqual(broken, [])
+
+    def test_no_link_into_a_readme_heading_that_is_gone(self):
+        """A link anywhere in the repo to a README anchor must still find its heading."""
+        broken = []
+        for page in markdown_files(REPO):
+            for target in links(page):
+                path, _, anchor = target.partition("#")
+                if not anchor or not path.endswith("README.md") or re.match(r"^[a-z]+:", path):
+                    continue
+                dest = (page.parent / path).resolve()
+                if dest.exists() and anchor not in anchors(dest):
+                    broken.append(f"{page.relative_to(REPO)}: {target}")
+        self.assertEqual(broken, [])
+
+    def test_slug(self):
+        self.assertEqual(slug("One task, several PRs"), "one-task-several-prs")
+        self.assertEqual(slug("Evidence on the PR"), "evidence-on-the-pr")
+        self.assertEqual(slug("`/tempo:report` keeps data (0.42.3, #165)"), "temporeport-keeps-data-0423-165")
+
+
+class DiagramsTest(unittest.TestCase):
+    def test_each_diagram_is_accessible_and_self_contained(self):
+        svgs = sorted((DOCS / "assets").glob("*.svg"))
+        self.assertEqual([p.name for p in svgs], ["stages.svg", "workspace.svg"])
+        for p in svgs:
+            text = p.read_text(encoding="utf-8")
+            self.assertRegex(text, r'<svg[^>]*role="img"', p.name)
+            self.assertRegex(text, r'<svg[^>]*aria-labelledby="t d"', p.name)
+            self.assertRegex(text, r'<title id="t">[^<]+</title>', p.name)
+            self.assertRegex(text, r'<desc id="d">[^<]{40,}</desc>', p.name)
+            self.assertNotRegex(text, r"<image|<script|@import|@font-face|url\((?!#)", p.name)
+            outside = [u for u in re.findall(r"https?://[^\"' )]+", text) if u != "http://www.w3.org/2000/svg"]
+            self.assertEqual(outside, [], p.name)
+
+    def test_each_diagram_is_shown_somewhere(self):
+        shown = " ".join(p.read_text(encoding="utf-8") for p in [PLUGIN / "README.md", *DOCS.glob("*.md")])
+        for p in (DOCS / "assets").glob("*.svg"):
+            self.assertIn(f"assets/{p.name}", shown, p.name)
+
+
+class ChangelogTest(unittest.TestCase):
+    def test_unreleased_first_then_versions_newest_first(self):
+        heads = [l[3:] for l in (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").splitlines() if l.startswith("## ")]
+        self.assertNotIn("Unreleased", heads[1:], "Unreleased is the first entry")
+        versions = []
+        for h in heads[1:] if heads[0] == "Unreleased" else heads:
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", h)
+            self.assertIsNotNone(m, h)
+            versions.append(tuple(int(x) for x in m.groups()))
+        self.assertEqual(versions, sorted(versions, reverse=True))
+
+    def test_readme_holds_no_version_notes(self):
+        text = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?m)^#+ .*\(\d+\.\d+\.\d+")
+        self.assertLessEqual(len(text.splitlines()), 220)
+
+
+if __name__ == "__main__":
+    unittest.main()
