@@ -353,7 +353,9 @@ def check_criteria(lines, add):
 
 QUESTION_RE = re.compile(r"^\s*-\s+(Q-\d+):\s*\S")
 ANSWER_RE = re.compile(r"^\s*-\s+(Q-\d+):\s+(FACT|INFERENCE|NOT FOUND)\.\s+(.*)$")
-FACT_CITE_RE = re.compile(r"[\w.-]+\.[A-Za-z0-9]+:\d+|`[^`]+`")
+# path:line as tempo_inv.py CITED reads it: repo-relative or absolute, with or without an extension (Makefile:3);
+# the file name needs a non-digit, so a time (10:30) is not a citation
+FACT_CITE_RE = re.compile(r"(?<![\w/.:@+-])/?(?:[\w.@+-]+/)*[\w.@+-]*[A-Za-z_][\w.@+-]*:\d+|`[^`]+`")
 
 
 def check_investigation(lines, add):

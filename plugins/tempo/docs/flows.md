@@ -128,7 +128,7 @@ Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.
 
 ## Draft runs
 
-`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in `state.json` (`draft`, `pr_base`) and shown in `state.md` §1.
+`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in `state.json` (`draft`, `pr_base`) and shown in `state.md` §1.
 
 ## PR adjustments
 

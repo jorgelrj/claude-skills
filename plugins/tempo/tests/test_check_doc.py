@@ -611,6 +611,12 @@ class InvestigationRules(unittest.TestCase):
         f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: NIL")
         self.assertTrue(any("has no Evidence" in x for x in f), f)
 
+    def test_a_fact_may_cite_an_extensionless_or_absolute_path(self):
+        for ev in ("Makefile:3", "src/Makefile:3", "/tmp/w/AV-1-base-read/Dockerfile:7", "src/auth.py:12"):
+            self.assertEqual(self.check("- Q-1: Does it build?", f"- Q-1: FACT. Yes. Evidence: {ev}"), [], ev)
+        f = self.check("- Q-1: When does it run?", "- Q-1: FACT. Nightly. Evidence: at 10:30")
+        self.assertTrue(any("cites no path:line" in x for x in f), f)
+
     def test_the_answer_kind_and_the_question_count(self):
         f = self.check("- Q-1: Does it export?", "- Q-1: PROBABLY. Yes. Evidence: a.py:1")
         self.assertTrue(any("answer line must read" in x for x in f), f)

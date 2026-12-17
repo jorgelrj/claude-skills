@@ -1299,6 +1299,17 @@ class ReportFlows(Base):
         self.state("set", "--stage", "DONE")
         self.assertIn("Flow: INV", (self.d / "state.md").read_text())
 
+    def test_inv_keeps_the_base_commit_it_was_read_at(self):
+        self.init_flow("INV")
+        r = subprocess.run(self.cmd("set", "--base-commit", "def"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("flow INV keeps the base commit", r.stderr)
+        self.state("log", "INVESTIGATE", "investigation.md", "PASS")
+        self.state("set", "--stage", "DONE")
+        self.state("set", "--base-commit", "def", code=1)
+        self.assertEqual(self.json()["base_commit"], "abc")
+        self.state("set", "--base-commit", "abc")  # the same commit is no move
+
     def test_report_flows_take_no_build_options(self):
         for extra in (("--draft",), ("--pr-base", "x"), ("--from", "INV-1"), ("--explain",), ("--mode", "PLAN-ONLY")):
             r = subprocess.run(self.cmd("init", "--task", "Q", "--flow", "QA", "--title", "t", "--base-branch", "main",
@@ -1340,6 +1351,18 @@ class RunOptions(Base):
         self.state("set", "--draft", "off", "--stage", "CI-WAIT")
         self.assertEqual(self.json()["stage"], "CI-WAIT")
         self.assertFalse(self.json()["draft"])
+
+    def test_draft_is_not_for_a_workspace_or_a_child_task(self):
+        for extra in (("--flow", "WORKSPACE"), ("--flow", "FEATURE", "--parent", "../W-1")):
+            r = subprocess.run(self.cmd("init", "--task", "T-001", "--title", "t", "--base-branch", "main",
+                                        "--base-commit", "abc", "--draft", *extra), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn("not for a workspace task", r.stderr)
+            self.assertFalse((self.d / "state.json").exists())
+        self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", "../W-1")
+        self.state("set", "--draft", "on", code=1)
+        self.assertNotIn("draft", self.json())
 
     def test_set_records_an_investigation_taken_later(self):
         self.init()

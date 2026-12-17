@@ -21,7 +21,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--pr-base B] [--draft] [--from ID]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
                                                   in state.md §1; unset, SHIP uses the config's pr.base. --draft: the
-                                                  PR opens as a draft and the task never enters CI-WAIT (1.0.6).
+                                                  PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
+                                                  a WORKSPACE flow or with --parent.
                                                   --from: the investigation task this one builds on (1.0.8).
                                                   Flow QA (/tempo:qa) starts at stage QA and flow INV
                                                   (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
@@ -46,6 +47,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
              1.9.1)
+            (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
+             13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
   pr        <dir> add URL [--base B] [--checkout DIR] [--depends-on URL]... | merged URL | closed URL | list
                                                  (the task's pull requests, in one repo or several: `state.json` `prs`,
                                                   each with repo, number, base branch, the local checkout the CI script
@@ -393,6 +396,10 @@ def flow_refuses(st, target):
         return None
     return (f"tempo_state: flow {st['flow']} reports and builds nothing: its stages are {' and '.join(sorted(allowed))}, "
             f"not {target} (orchestrator 12, 13)")
+
+
+WORKSPACE_DRAFT = ("tempo_state: --draft is not for a workspace task or its children: each child PR opens draft "
+                   "and 6.8 marks it ready after the joint QA and audit (orchestrator 1.0.6, 6.6.7)")
 
 
 def draft_refuses(st, draft_arg):
@@ -1049,6 +1056,8 @@ def main(argv=None):
         st["next"] = f"Run {st['stage']}"
         if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
             sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
+        if a.draft and (a.parent or a.flow == "WORKSPACE"):
+            sys.exit(WORKSPACE_DRAFT)
         if a.explain: st["explain"] = True
         if a.pr_base: st["pr_base"] = a.pr_base
         if a.draft: st["draft"] = True
@@ -1078,6 +1087,12 @@ def main(argv=None):
         refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
         if refused:
             sys.exit(refused)
+        if a.draft == "on" and (st.get("parent") or st.get("flow") == "WORKSPACE"):
+            sys.exit(WORKSPACE_DRAFT)
+        if a.base_commit and st.get("flow") == "INV" and a.base_commit != st.get("base_commit"):
+            sys.exit(f"tempo_state: flow INV keeps the base commit it was read at ({st.get('base_commit')}): `--from` "
+                     "checks its answers against it (tempo_inv.py check), so a new base needs a new investigation "
+                     "(orchestrator 13, resume 4.0.1)")
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:

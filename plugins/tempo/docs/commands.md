@@ -44,7 +44,7 @@ The plugin also adds a mod command, not a markdown command, in interactive sessi
 | `--lane S\|M\|L` | Runs that lane whatever triage says. |
 | `--plan-only` | On `/tempo:feature` and `/tempo:bug`: stop at the plan, as `/tempo:plan` does. Build it later with `/tempo:resume <task-id> build`. |
 | `--base <branch>` | This run builds on `<branch>` instead of `git.base_branch`, and its PR targets it. The run stops when `origin/<branch>` does not exist. When the branch is another open PR's head, the PR body gets a "Depends on" line. Not for a workspace task. |
-| `--draft` | The PR opens as a draft, CI-WAIT is skipped, and the run ends at GATE-PR, on autopilot too. TEMPO never marks it ready; you do. |
+| `--draft` | The PR opens as a draft, CI-WAIT is skipped, and the run ends at GATE-PR, on autopilot too. TEMPO never marks it ready; you do. Not for a workspace task: its child PRs already open as drafts. |
 | `--onto <task-id>` | On `/tempo:feature` and `/tempo:bug`: change the open PR of an earlier task instead of starting a new one ([flows.md](flows.md#pr-adjustments)). Refused for a merged or closed PR, with uncommitted edits, with a diverged local branch, and with `--base` or `--draft`. |
 | `--from <inv-id>` | Build on a `/tempo:investigate` task: its answers go to triage, the scouts and the architect. An answer whose cited file changed, moved or was deleted since the investigation is marked stale and checked again. Without `--from`, an investigation of the same ticket is only mentioned. |
 

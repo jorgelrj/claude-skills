@@ -95,6 +95,10 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 - `--from <inv-id>`: the stale check flags an answer whose cited file was renamed, moved or deleted, and checks absolute-path and extensionless citations (`Makefile:12`).
 - Fleet: hc workers read the nested status `hc get --json` returns. A dialog shows BLOCKED, a long working turn is no longer marked STALLED, and a usage limit is no longer read off the screen of a working session. A headless run is read from its final summary event; a limit is spotted from the rate-limit event, a 429 or the limit message.
 - The compact hook names orchestrator §12 for a `/tempo:qa` task and §13 for a `/tempo:investigate` task, not the feature flow's QA section or the bug flow's Investigate section.
+- `/tempo:resume` of a `/tempo:investigate` task no longer moves its base commit to the new HEAD, which hid stale answers from `--from`. Resume skips the base sync for flow INV as it does for QA, and `tempo_state.py set` refuses `--base-commit` on flow INV.
+- `--draft` is ignored for a workspace task, whose child PRs already open draft and are marked ready at 6.8 after the joint QA and audit. Before, every child got `draft` and 6.8 then marked them ready and could not enter CI-WAIT. `tempo_state.py` refuses `--draft` on a WORKSPACE flow or with `--parent`.
+- check_doc accepts a FACT that cites an extensionless or absolute path:line (`Makefile:3`), as the investigator prompt and `tempo_inv.py` do. A time such as `10:30` is still no citation.
+- `/tempo:qa` no longer takes itself, an earlier `/tempo:qa` or an investigation of the same head branch as the task that owns the PR (orchestrator 12.6.1): flows QA and INV are left out.
 - `test_ci.py`: the one-blip watch test no longer fails when the clock has not moved between the start and the first look.
 
 ## Several PRs per task (0.43.1, #170, #171)
