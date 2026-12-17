@@ -56,7 +56,7 @@ The task id is the ticket key when the request names one (`AV-5696`), else `T-NN
 
 | Command | Does |
 |---|---|
-| `tempo_state.py reviews <dir> --head H [--repo R] [--order-check] [--record]` | The review audit: did every lens the task owes run on a head that covers H? Prints `MISSING:`, `UNREVIEWED:` and `NOTE:` lines and `REVIEWS: OK`, `FAIL` or `ACCEPTED`; exit 1 on FAIL. Writes only with `--record`. |
+| `tempo_state.py reviews <dir> --head H [--repo R] [--order-check] [--record] [--accepts DIR]` | The review audit: did every lens the task owes run on a head that covers H? Prints `MISSING:`, `UNREVIEWED:` and `NOTE:` lines and `REVIEWS: OK`, `FAIL` or `ACCEPTED`; exit 1 on FAIL. ACCEPTED counts a check-6 accept of H in the task's folder, in each `--accepts` folder, or in its workspace parent. Writes only with `--record`. |
 | `tempo_state.py decide <dir> --accept-audit 6 --hash <head> --gate <your answer>` | Records your acceptance of a missing review lens, for that head only. |
 | `tempo_state.py decide <dir> KIND --question Q --choice C --why W --instead-of <other> --if-wrong <what changes>` | Records an autopilot decision in the three-part form. A COSTLY decision is refused. |
 | `tempo_state.py pr <dir> refresh` | Asks GitHub once per open PR and records MERGED or CLOSED. |

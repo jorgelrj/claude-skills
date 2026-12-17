@@ -96,7 +96,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   H the head's test blob; check 6, the reviews, with H the head
                                                   commit. A later audit passes that check at that hash only, so a
                                                   new head is checked again)
-  reviews   <dir> --head H [--repo R] [--order-check] [--record]
+  reviews   <dir> --head H [--repo R] [--order-check] [--record] [--accepts DIR ...]
                                                  (the review audit, verifier AUDIT check 6: whether every review
                                                   lens the task owes ran, and whether the newest reviewed head
                                                   covers H. Owed lenses come from the lane, pattern, Critical and
@@ -107,7 +107,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   under an agent id this machine's subagent metadata knows.
                                                   --order-check: M and L tasks that are not pattern tasks also owe
                                                   review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
-                                                  lines, then REVIEWS: OK|ACCEPTED|FAIL; exit 1 on FAIL. Read-only
+                                                  lines, then REVIEWS: OK|ACCEPTED|FAIL; exit 1 on FAIL. ACCEPTED:
+                                                  a check-6 accept of H in this folder, in each --accepts folder, or
+                                                  in the workspace parent its --parent names (a workspace AUDIT
+                                                  records accepts on the parent, orchestrator 6.8). Read-only
                                                   unless --record, which keeps the result in state.json
                                                   `review_audit` (the dashboard's chip) and events.jsonl)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED [--to STAGE] [--next TEXT]
@@ -667,7 +670,30 @@ def changes(repo, a, b, path):
     return [x for x in out.splitlines() if x[:1] in "+-" and not x.startswith(("+++", "---"))]
 
 
-def review_audit(d, st, head, repo, order_check):
+def accept_sources(d, st, extra=()):
+    """(folder, state) pairs whose check-6 accepts count for this task: its own, each `--accepts` folder, and a
+    workspace parent (`--parent` folder) when it resolves. A workspace AUDIT (orchestrator 6.8) records the accepts on
+    the parent, while check 6 runs on each child's folder."""
+    out, seen = [(Path(d), st)], {Path(d).resolve()}
+    cands = [Path(x) for x in extra]
+    if st.get("parent"):
+        par = Path(st["parent"])
+        cands += [par] if par.is_absolute() else [par, Path(d).resolve().parent.parent / par]
+    for c in cands:
+        try:
+            if c.resolve() in seen or not (c / "state.json").is_file():
+                continue
+            other = json.loads((c / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if c not in [Path(x) for x in extra] and other.get("flow") != "WORKSPACE":
+            continue  # only a workspace parent's accepts count by the --parent link (a split parent ships itself)
+        seen.add(c.resolve())
+        out.append((c, other))
+    return out
+
+
+def review_audit(d, st, head, repo, order_check, accepts_from=()):
     """(result, missing, unreviewed, notes). result is OK, FAIL or ACCEPTED."""
     d = Path(d)
     missing, notes = [], []
@@ -815,11 +841,14 @@ def review_audit(d, st, head, repo, order_check):
             notes.append(f"newest reviewed head: {rhead[:12]} ({tag})")
     result = "FAIL" if missing or unreviewed else "OK"
     if result == "FAIL":
-        acc = [n for n, e in enumerate(st.get("audit_accepts") or [], 1)
-               if e.get("check") == "6" and full_head.startswith(str(e.get("hash")).lower())]
-        if acc:
-            result = "ACCEPTED"
-            notes.append(f"accepted by Jorge: A-{acc[-1]} in decisions.md")
+        for src, sst in accept_sources(d, st, accepts_from):
+            acc = [n for n, e in enumerate(sst.get("audit_accepts") or [], 1)
+                   if e.get("check") == "6" and full_head.startswith(str(e.get("hash")).lower())]
+            if acc:
+                result = "ACCEPTED"
+                where = "decisions.md" if src == Path(d) else f"{(src / 'decisions.md').as_posix()}"
+                notes.append(f"accepted by Jorge: A-{acc[-1]} in {where}")
+                break
     return result, missing, unreviewed, notes
 
 
@@ -993,6 +1022,8 @@ def main(argv=None):
     rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
     rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
     rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
+    rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
+                    help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
     a = p.parse_args(argv)
     d = Path(a.dir)
     if a.cmd == "claim":
@@ -1007,7 +1038,7 @@ def main(argv=None):
                   else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init)")
         return 0
     if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no lock, no event, no write
-        result, missing, unreviewed, notes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check)
+        result, missing, unreviewed, notes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
         print_audit(result, missing, unreviewed, notes)
         return 1 if result == "FAIL" else 0
     if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
@@ -1241,6 +1272,9 @@ def main(argv=None):
         if a.clear:
             st["waiting"], st["status"] = None, "RUNNING"
         elif a.file:
+            if st.get("status") != "WAITING-ON-JORGE" or st.get("waiting") != a.file:
+                # a new question (or the same file asked again after an answer): the fleet tells them apart by it
+                st["wait_seq"] = int(st.get("wait_seq") or 0) + 1
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
             sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
@@ -1407,7 +1441,7 @@ def main(argv=None):
     elif a.cmd == "tracker":
         tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
     elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for state.md and the dashboard
-        result, missing, unreviewed, notes = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check)
+        result, missing, unreviewed, notes = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
         st["review_audit"] = {"at": now(), "head": a.head, "result": result, "missing": missing, "unreviewed": unreviewed}
         print_audit(result, missing, unreviewed, notes)
         note = None

@@ -35,7 +35,7 @@ The backend is picked at start and recorded per worker. `fleet.backend` or `--ba
 | Backend | Chosen when | The session | Attach |
 |---|---|---|---|
 | herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>` | `hc attach <terminal>` |
-| tmux | `tmux` is on PATH | an interactive `claude` session in `tempo-fleet-<KEY>` | `tmux attach -t tempo-fleet-<KEY>` |
+| tmux | `tmux` is on PATH | an interactive `claude` session in `tempo-fleet-<KEY>` (a key with a `.` gets a short hash after it, so no two keys share a session) | `tmux attach -t <session>` (`status KEY` prints it) |
 | headless | neither | `claude -p --output-format stream-json`, which ends when the run stops | `claude --resume <session id>` |
 
 `/tempo:fleet status <KEY>` prints the attach line for that worker.
@@ -71,9 +71,9 @@ At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, cou
 
 An answer goes into the live session as `/tempo:resume <task> <answer>`, so it is recorded in the task's escalation file like any answer. On a headless worker it starts a new run. A worker that stops for you stays put: an hc or tmux session stays live and waits for the answer; a headless one exits and is resumed with it.
 
-After you answer, the worker keeps running. It is not reported as waiting again until it asks a different question.
+After you answer, the worker keeps running. It is not reported as waiting again until it asks a new question, which includes the same gate asked again after your answer (say GATE-SPEC on `spec.md` once the change you asked for is in): each `tempo_state.py wait` numbers its question.
 
-`resume` without words never continues a task that waits on you: a bare `/tempo:resume` would take a COSTLY stop's recommendations as your go-ahead. If you already answered (say a usage limit cut that run short and the worker stalled), the fleet sends your answer again; otherwise it refuses and shows the question. A stopped, failed or DONE task you resume keeps its old status in `state.json` until the new session's resume writes it, so the fleet keeps watching that session instead of taking the old status for its end.
+`resume` without words never continues a task that waits on you: a bare `/tempo:resume` would take a COSTLY stop's recommendations as your go-ahead. If you already answered (say a usage limit cut that run short and the worker stalled), the fleet sends your answer again; otherwise it refuses and shows the question. A stopped, failed or DONE task you resume keeps its old status in `state.json` until the new session's resume writes it, so the fleet keeps watching that session instead of taking the old status for its end. `resume` on a worker that waits out a usage limit ends the wait now, and your words go with it. A worker whose session ended before its task folder existed starts again from its request, with your words after it.
 
 `stop` ends only sessions the fleet started (it checks the labels first, and for headless the session id on the process's command line) and marks the task ABORTED through `tempo_state.py`. A queued worker is just dropped.
 

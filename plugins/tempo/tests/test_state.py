@@ -514,7 +514,8 @@ class OldState(Base):
         self.state("tracker")
         self.state("set", "--pr", "https://example.test/pull/343", "--stage", "DONE")
         st = self.json()
-        self.assertEqual(set(st) - {"prs", "followups"}, set(OLD_STATE))  # the schema is the one 0.21.0 wrote, plus the PR list (#170)
+        # the schema is the one 0.21.0 wrote, plus the PR list (#170) and the wait's number (the fleet's re-asked gate)
+        self.assertEqual(set(st) - {"prs", "followups", "wait_seq"}, set(OLD_STATE))
         self.assertEqual(set(st["counters"]), set(OLD_STATE["counters"]))
         self.assertEqual((st["status"], st["next"], st["agents"], st["counters"]["review"], st["counters"]["qa"]),
                          ("DONE", None, {}, 4, 1))
@@ -546,6 +547,18 @@ class Waiting(Base):
         r = subprocess.run(self.cmd("wait", ""), capture_output=True, text=True, env=self.env)  # an empty $ESC
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("needs a file", r.stderr)
+
+    def test_each_new_wait_is_numbered_and_a_repeated_wait_is_not(self):
+        self.init()
+        self.state("wait", "plan.md")
+        self.assertEqual(self.json()["wait_seq"], 1)
+        self.state("wait", "plan.md")  # the same open question, written again: the same number
+        self.assertEqual(self.json()["wait_seq"], 1)
+        self.state("wait", "--clear")
+        self.state("wait", "plan.md")  # asked again after an answer: a new question for the fleet
+        self.assertEqual(self.json()["wait_seq"], 2)
+        self.state("wait", "esc-1.md")
+        self.assertEqual(self.json()["wait_seq"], 3)
 
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")
@@ -1187,6 +1200,41 @@ Inputs: review files · Issued by: {by}
         self.state("set", "--lane", "L")
         self.full_round(1, lenses=("correctness",))
         self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_workspace_childs_audit_passes_a_head_the_parent_accepted(self):
+        # A workspace AUDIT (orchestrator 6.8) records the accepts on the parent; check 6 runs on each child.
+        child = self.d
+        self.full_round(1, lenses=("correctness",))
+        ws = self.tmp / "ws" / ".tempo" / "W-1"
+        self.d = ws
+        self.state("init", "--task", "W-1", "--flow", "WORKSPACE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "NIL")
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted")
+        self.d = child
+        self.assertIn("REVIEWS: FAIL", self.audit(code=1))  # no link to the parent: its accept does not count
+        out = self.audit("--accepts", ws)
+        self.assertIn("REVIEWS: ACCEPTED", out)
+        self.assertIn(f"A-1 in {(ws / 'decisions.md').as_posix()}", out)
+        st = self.json()
+        st["parent"] = str(ws)  # init --parent <workspace task folder>
+        (child / "state.json").write_text(json.dumps(st))
+        self.assertIn("REVIEWS: ACCEPTED", self.audit())
+        (self.repo / "app.py").write_text("x = 9\n")
+        self.assertIn("REVIEWS: FAIL", self.audit("--accepts", ws, head=self.commit("new head"), code=1))
+
+    def test_a_split_parents_accept_does_not_pass_a_slice_by_the_parent_link(self):
+        child = self.d
+        self.full_round(1, lenses=("correctness",))
+        par = self.tmp / "repo" / ".tempo" / "P-1"
+        self.d = par
+        self.state("init", "--task", "P-1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", self.base)
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted")
+        self.d = child
+        st = self.json()
+        st["parent"] = str(par)
+        (child / "state.json").write_text(json.dumps(st))
+        self.assertIn("REVIEWS: FAIL", self.audit(code=1))
 
     def test_a_workspace_parent_owes_no_review(self):
         d = self.tmp / "repo" / ".tempo" / "W-1"

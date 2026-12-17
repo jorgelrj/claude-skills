@@ -626,6 +626,81 @@ class Hc(Base):
         self.assertIsNone(tempo_fleet.limit_until())
 
 
+    def test_a_session_that_ended_before_the_task_folder_existed_starts_again_from_its_request(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "exited",
+            "status": "done", "turn": 1, "screen": ""}}}))
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
+        self.assertIsNone(tempo_fleet.tick(rec))
+        self.assertIn("before the task folder existed", tempo_fleet.load("K-1")["reason"])
+        rec = tempo_fleet.wake(tempo_fleet.load("K-1"))  # a bare resume
+        self.assertEqual(rec["status"], "RELAUNCH")
+        tempo_fleet.tick(rec)
+        argv = self.hc()["terms"]["t2"]["argv"]
+        self.assertIn("/tempo:feature --auto add a thing", argv)
+        self.assertNotIn("continue", argv)
+        # With words: the request again, the words after it.
+        self.set_hc("t2", state="exited")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        tempo_fleet.tick(tempo_fleet.wake(tempo_fleet.load("K-1"), "use the v2 endpoint"))
+        self.assertIn("/tempo:feature --auto add a thing use the v2 endpoint", self.hc()["terms"]["t3"]["argv"])
+
+    def test_a_live_session_before_the_task_folder_existed_is_nudged_in_place(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 1, "screen": ""}}}))
+        rec = self.record(terminal="t1", status="STALLED")
+        tempo_fleet.wake(rec)
+        self.assertEqual(self.hc()["sent"], [["t1", "continue"]])
+
+    def test_the_same_gate_asked_again_after_an_answer_is_reported_again(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 3, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "plan.md").write_text("# Plan\n")
+        self.state("wait", d, "plan.md")
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
+        tempo_fleet.tick(rec)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        self.fleet("answer", "K-1", "--", "change the endpoint name")
+        # Within one turn the session takes the answer, reworks the plan and asks GATE-PLAN again.
+        self.state("wait", d, "--clear")
+        self.state("wait", d, "plan.md")
+        for _ in range(2):
+            tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING")
+        self.assertIn("plan.md", rec["reason"])
+        self.eventually(lambda: self.notes().count("TEMPO WAITING") == 2)
+
+    def test_resume_with_words_on_a_limit_sends_the_words(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 4, "screen": ""}}}))
+        d = self.task("K-1")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="LIMIT", limit_until=time.time() + 3600,
+                    reason="usage limit; resumes at 15:00")
+        self.fleet("resume", "K-1", "--", "skip the flaky test")
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 skip the flaky test"]])
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNone(rec.get("limit_until"))
+        self.assertNotEqual(rec["status"], "LIMIT")
+
+    def test_two_keys_never_share_a_terminal_name(self):
+        for impl, limit in ((tempo_fleet.Hc, 32), (tempo_fleet.Tmux, None)):
+            names = [impl.term_name(k) for k in ("AV-1.2", "AV-1-2", "av-1-2", "ab", "AB", "A" * 30 + "-1",
+                                                  "A" * 30 + "-2", "a.b", "a-b")]
+            self.assertEqual(len(set(names)), len(names), (impl, names))
+            for n in names:
+                self.assertTrue(n.startswith("tempo-fleet-"))
+                if limit:
+                    self.assertLessEqual(len(n), limit)
+                    self.assertRegex(n, r"^[a-z0-9_-]+$")
+        self.assertEqual(tempo_fleet.Hc.term_name("av-1-2"), "tempo-fleet-av-1-2")
+        self.assertEqual(tempo_fleet.Tmux.term_name("PD-8"), "tempo-fleet-PD-8")
+
+
 class Screen(unittest.TestCase):
     def test_limit_lines_and_reset_times(self):
         self.assertEqual(tempo_fleet.screen_limit("all good\n> "), (False, None))

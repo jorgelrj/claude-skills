@@ -64,6 +64,7 @@ answer or resume runs at once, even over the cap.
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -268,10 +269,12 @@ def waiting_line(rec, st):
 
 
 def asked(st):
-    """The question state.json waits on (stage and file), else None."""
+    """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
+    raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
+    from the one answered."""
     if not st or st.get("status") != "WAITING-ON-JORGE":
         return None
-    return f"{st.get('stage')}|{st.get('waiting') or ''}"
+    return f"{st.get('stage')}|{st.get('waiting') or ''}|{st.get('wait_seq') or 0}"
 
 
 def quiet_since(rec):
@@ -415,6 +418,18 @@ def worker_env(rec, headless):
 
 # ---------------------------------------------------------------- backends
 
+def term_name(key, lower=False, limit=None):
+    """tempo-fleet-<key> as a terminal or tmux session name. A key the name cannot hold as it is (a '.', upper case
+    for hc, or too long) gets a short hash of the key, so two keys never share a name (AV-1.2 and AV-1-2, ab and AB)."""
+    safe = re.sub(r"[^a-z0-9_-]" if lower else r"[^A-Za-z0-9_-]", "-", key.lower() if lower else key)
+    name = "tempo-fleet-" + safe
+    if safe == key and (limit is None or len(name) <= limit):
+        return name
+    tag = "-" + hashlib.sha1(key.encode()).hexdigest()[:8]
+    room = (limit - len(tag)) if limit else len(name)
+    return name[:room] + tag
+
+
 class NotOurs(Exception):
     pass
 
@@ -431,7 +446,7 @@ class Hc:
 
     @staticmethod
     def term_name(key):
-        return ("tempo-fleet-" + re.sub(r"[^a-z0-9_-]", "-", key.lower()))[:32]
+        return term_name(key, lower=True, limit=32)  # hc run --name: 1-32 of a-z 0-9 - _
 
     def launch(self, rec, argv, env):
         name = self.term_name(rec["key"])
@@ -519,7 +534,7 @@ class Tmux:
 
     @staticmethod
     def term_name(key):
-        return "tempo-fleet-" + re.sub(r"[^A-Za-z0-9_-]", "-", key)
+        return term_name(key)
 
     def launch(self, rec, argv, env):
         name = self.term_name(rec["key"])
@@ -894,8 +909,12 @@ def wake(rec, words=None):
     answered = asked(task_state(rec)) if words else None
     if rec.get("task"):
         message = f"/tempo:resume {rec['task']}" + (f" {words}" if words else "")
+        relaunch = message
     else:
-        message = words or ("continue" if rec["backend"] != "headless" else None)
+        # No task folder yet: a live session still holds the request, so a nudge does; a new session has nothing
+        # but its first message, so it gets the request again (with the words after it).
+        message = words or "continue"
+        relaunch = first_message(rec) + (f" {words}" if words else "")
     if rec["backend"] in ("hc", "tmux") and rec.get("terminal"):
         b = backend_of(rec)
         try:
@@ -907,7 +926,7 @@ def wake(rec, words=None):
                               notified=None, answered=answered, answer=words) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
-    return update(rec["key"], status="RELAUNCH", pending=message, limit_until=None, notified=None, wake=True,
+    return update(rec["key"], status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
                   answered=answered, answer=words) or rec
 
 
@@ -1405,8 +1424,8 @@ def cmd_resume(a):
     words = " ".join(a.words).strip() or None
     if rec["status"] == "QUEUED":
         sys.exit(f"tempo_fleet: {a.key} is queued: {rec.get('reason')}")
-    if rec["status"] == "LIMIT":
-        rec = update(a.key, limit_until=now(), wake=True) or rec
+    if rec["status"] == "LIMIT" and not words:
+        rec = update(a.key, limit_until=now(), wake=True) or rec  # the supervisor wakes it (wake_after_limit)
     elif rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words:
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; nothing to resume")
     else:

@@ -65,7 +65,7 @@ Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions aut
 - A lens counts as run only when its `review/<lens>-<round>.md` exists and an `agent start` with a known subagent id wrote it.
 - The newest reviewed head must cover H. After a rebase no reviewed head is H's ancestor, so the newest round counts, compared from where it left the base. A rebase, a doc-only change, or a CI round that changed only tests, test helpers, fixtures or CI configuration still passes, with a `NOTE:` line. Production code changed since is `UNREVIEWED`.
 
-A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
+A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). In a workspace task the accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
 
 
 ## QA
