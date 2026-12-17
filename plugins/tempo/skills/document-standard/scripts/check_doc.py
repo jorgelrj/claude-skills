@@ -11,10 +11,14 @@ A QA Report also gets rules METHOD, EVIDENCE, MISSING and RESULT: each criterion
 and a Method, a PASS cites its own qa/ file (qa/AC-n.* or qa/design/AC-n-*) that exists next to
 the report, a + DESIGN line cites a qa/design/AC-n- file, Criteria results holds at least one
 criterion line, and a PASS Result has no FAIL or BLOCKED criterion.
+A QA Report also gets rule REPRO: a FAIL on a LIVE method (not + DESIGN) says how often it failed from fresh
+state, `Reproduced: 2/2`, or `Reproduced: 1/2 INTERMITTENT` when the runs differed (qa 2.6).
 A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Card next to it has a
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step.
+A Work Report, Integration Report or QA Report MAY end with an unnumbered `## Learned` section (before
+`## Changes`), as its template shows; distill collects its lines.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
 A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
@@ -40,6 +44,7 @@ TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templat
 TITLE_RE = re.compile(r"^#\s+([^:#]+?)\s*:")
 SECTION_RE = re.compile(r"^##\s+(\d{1,2})\s+(.+?)\s*$")
 CHANGES_RE = re.compile(r"^##\s+Changes\s*$", re.IGNORECASE)
+LEARNED_RE = re.compile(r"^##\s+Learned\s*$", re.IGNORECASE)
 LEGACY_RE = re.compile(r"^[A-Z][A-Z ]+[A-Z]\s{2,}.*\bAMDT\s+\d+")
 PLACEHOLDER_RE = re.compile(r"\{\{[^}]*\}\}")
 AC_DEF_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]")
@@ -54,6 +59,7 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
                            re.IGNORECASE)
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
+QA_REPRO_RE = re.compile(r"\bReproduced:\s*(\d+)\s*/\s*(\d+)(\s+INTERMITTENT\b)?")
 FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
 FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
@@ -87,7 +93,8 @@ def load_templates():
         if not m:
             continue
         sections = [(int(s.group(1)), s.group(2)) for s in map(SECTION_RE.match, lines) if s]
-        types[norm(m.group(1))] = {"template": name, "sections": sections}
+        types[norm(m.group(1))] = {"template": name, "sections": sections,
+                                   "learned": any(LEARNED_RE.match(x) for x in lines)}
     return types
 
 
@@ -127,7 +134,8 @@ def check_file(path, templates):
         s = SECTION_RE.match(line)
         if s or CHANGES_RE.match(line) or line.startswith("## "):
             current = {"num": int(s.group(1)) if s else None, "title": s.group(2) if s else line[3:].strip(),
-                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line))}
+                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line)),
+                       "learned": bool(spec.get("learned") and LEARNED_RE.match(line))}
             found.append(current)
         elif current:
             current["body"].append(line)
@@ -136,10 +144,11 @@ def check_file(path, templates):
 
     expected = spec["sections"]
     later = ADDED_LATER.get(norm(m.group(1)), set())
-    numbered = [f for f in found if not f["changes"]]
+    numbered = [f for f in found if not f["changes"] and not f["learned"]]
     for f in numbered:
         if f["num"] is None or (f["num"], norm(f["title"])) not in {(n, norm(t)) for n, t in expected}:
-            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'")
+            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'"
+                + (", '## Learned'" if spec.get("learned") else ""))
     got = [(f["num"], norm(f["title"])) for f in numbered]
     for n, t in expected:
         if (n, norm(t)) not in got and (n, norm(t)) not in later:
@@ -150,6 +159,11 @@ def check_file(path, templates):
     changes = [f for f in found if f["changes"]]
     if changes and found[-1] is not changes[-1]:
         add(changes[-1]["line"], "SECTION", "'## Changes' must be the last section")
+    learned = [f for f in found if f["learned"]]
+    if len(learned) > 1:
+        add(learned[1]["line"], "SECTION", "'## Learned' appears more than once")
+    elif learned and any(f["line"] > learned[0]["line"] for f in numbered):
+        add(learned[0]["line"], "SECTION", "'## Learned' goes after the numbered sections")
 
     for f in found:
         if not any(b.strip() for b in f["body"]):
@@ -318,6 +332,9 @@ def check_qa(lines, folder, add):
         tag = q.group(1)
         if q.group(2) != "PASS":
             not_pass.append(tag)
+            method = line.split("Method:", 1)[1].split(". ", 1)[0]
+            if q.group(2) == "FAIL" and method.strip().startswith("LIVE-") and "DESIGN" not in method:
+                check_repro(i, tag, line, add)
             continue
         e = QA_EVIDENCE_RE.search(line)
         paths = [p.rstrip(".") for p in QA_PATH_RE.findall(e.group(1))] if e else []
@@ -338,6 +355,20 @@ def check_qa(lines, folder, add):
     not_pass += check_done_when(lines, folder, crit_line, add)
     if result_pass and result_pass[1] and not_pass:
         add(result_pass[0], "RESULT", f"Result is PASS but {', '.join(not_pass)} are not")
+
+
+def check_repro(i, tag, line, add):
+    """A live FAIL was run again from fresh state before it counted (qa 2.6)."""
+    r = QA_REPRO_RE.search(line)
+    if not r:
+        add(i, "REPRO", f"{tag} is a LIVE FAIL with no 'Reproduced: 2/2' or 'Reproduced: 1/2 INTERMITTENT': "
+            "run it again from fresh state before it counts (qa 2.6)")
+        return
+    failed, runs = int(r.group(1)), int(r.group(2))
+    if runs < 2 or failed < 1 or failed > runs:
+        add(i, "REPRO", f"{tag}: 'Reproduced: {failed}/{runs}' needs at least 2 runs and at least 1 failure")
+    elif failed < runs and not r.group(3):
+        add(i, "REPRO", f"{tag}: failed {failed} of {runs} runs, so the line says 'Reproduced: {failed}/{runs} INTERMITTENT'")
 
 
 def check_done_when(lines, folder, crit_line, add):

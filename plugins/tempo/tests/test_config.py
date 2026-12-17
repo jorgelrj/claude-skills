@@ -439,6 +439,21 @@ class Config(unittest.TestCase):
         self.write(OLD + "qa:\n  live: false\n")
         self.assertEqual(self.qa(), {"live": False, "surfaces": [], "accounts": [], "seed": None})
 
+    def test_qa_limitations_print_only_when_set(self):
+        self.write(OLD + QA)
+        self.assertNotIn("limitations", self.qa())  # the defaults print what they printed before
+        lims = "  limitations:\n    - {name: payments-sandbox, why: no sandbox account on dev machines}\n"
+        self.write(OLD + QA + lims)
+        self.assertNotIn("WARN", self.cfg("check"))
+        self.assertEqual(self.qa()["limitations"], [{"name": "payments-sandbox", "why": "no sandbox account on dev machines"}])
+        self.write(OLD + "qa:\n" + lims)  # no surface: NIL, and the limits still reach the architect
+        err = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), "qa"],
+                             capture_output=True, text=True, env=self.env).stderr
+        self.assertIn("NIL", err)
+        self.assertIn("LIMIT: payments-sandbox: no sandbox account on dev machines", err)
+        self.write(OLD + "qa:\n  limitations:\n    - {name: payments-sandbox}\n")
+        self.assertIn("why", self.cfg("check", code=1))
+
     def test_an_unset_qa_secret_warns_and_other_unset_vars_still_fail(self):
         self.env.pop("TEMPO_TEST_UNSET", None)
         self.write(OLD + 'qa:\n  live: false\n  accounts:\n    - {role: admin, user: a@x.io, password: "${env:TEMPO_TEST_UNSET}"}\n')
@@ -1008,6 +1023,39 @@ class Config(unittest.TestCase):
         subprocess.run(["sh", "-ec", steps], check=True, cwd=self.repo, env=self.env)
         self.assertFalse((wt / "app" / ".fvm").is_symlink())
         self.assertEqual(sorted(p.name for p in (self.repo / "app" / ".fvm").iterdir()), ["flutter_sdk"])
+
+    def test_setup_fills_a_sparse_worktree_and_its_submodules(self):
+        git = lambda *a, cwd=self.repo: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                                                        "-c", "protocol.file.allow=always", *a], cwd=cwd, check=True,
+                                                       capture_output=True, text=True)
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        git("init", "-q", cwd=sub)
+        (sub / "lib.txt").write_text("sub\n")
+        git("add", "lib.txt", cwd=sub)
+        git("commit", "-q", "-m", "sub", cwd=sub)
+        (self.repo / "other").mkdir()
+        (self.repo / "other" / "x.txt").write_text("x\n")
+        git("add", "app", "other", ".gitignore")
+        git("submodule", "add", "-q", str(sub), "libs/sub")
+        git("commit", "-q", "-m", "base")
+        self.assertNotIn("sparse-checkout", self.cfg("check"))
+        self.assertNotIn("sparse-checkout", self.cfg("setup", "--worktree", self.tmp / "wt0"))
+        git("sparse-checkout", "set", "app")
+        self.assertFalse((self.repo / "other" / "x.txt").exists())
+        self.assertIn("WARN: the checkout uses sparse-checkout", self.cfg("check"))
+        wt = self.tmp / "wt"
+        git("worktree", "add", "-q", "--detach", str(wt), "HEAD")
+        steps = self.cfg("setup", "--worktree", wt).splitlines()
+        sparse = next(i for i, l in enumerate(steps) if "sparse-checkout disable" in l)
+        subs = next(i for i, l in enumerate(steps) if "submodule update --init --recursive" in l)
+        self.assertIn("info/exclude", steps[0])  # the exclude line stays first
+        self.assertLess(0, sparse)
+        self.assertLess(sparse, subs)
+        env = {**self.env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+        subprocess.run(["sh", "-ec", "\n".join(steps)], check=True, cwd=self.repo, env=env, capture_output=True)
+        self.assertEqual((wt / "other" / "x.txt").read_text(), "x\n")
+        self.assertEqual((wt / "libs" / "sub" / "lib.txt").read_text(), "sub\n")
 
     def test_setup_and_teardown_print_forward_slash_paths_for_windows_paths(self):
         # On native Windows the repo and worktree are WindowsPaths; Git Bash wants C:/... in the script, not C:\...

@@ -1,0 +1,160 @@
+"""Tests for hooks/reorient.py, the SessionStart `compact` hook, and for how it sits beside check_update.py.
+
+Run: python3 -m unittest discover -s <plugin>/tests -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+HOOK = PLUGIN / "hooks" / "reorient.py"
+UPDATE = PLUGIN / "hooks" / "check_update.py"
+sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
+import tempo_procs  # noqa: E402
+
+
+class Reorient(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        self.cache = self.tmp / "cache"  # an empty session registry: the hook falls back to the checkout
+
+    def task(self, tid, stage, status="RUNNING", root=None, **extra):
+        d = (root or self.repo) / ".tempo" / tid
+        d.mkdir(parents=True)
+        (d / "state.json").write_text(json.dumps({"task": tid, "stage": stage, "status": status, "mode": "FULL",
+                                                  "next": None, "waiting": None, **extra}))
+        return d
+
+    def run_hook(self, cwd=None, source="compact", cache=None):
+        env = {**os.environ, "TEMPO_CACHE": str(cache or self.cache)}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": source, "cwd": str(cwd or self.repo)})
+        r = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def context(self, out):
+        data = json.loads(out)
+        self.assertEqual(set(data), {"hookSpecificOutput"})
+        self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        return data["hookSpecificOutput"]["additionalContext"]
+
+    def test_no_task_is_silent(self):
+        self.assertEqual(self.run_hook(), "")
+        (self.repo / ".tempo").mkdir()
+        self.assertEqual(self.run_hook(), "")
+
+    def test_running_task_at_review_names_its_section(self):
+        d = self.task("T-001", "REVIEW", next="REVIEW round 2")
+        text = self.context(self.run_hook())
+        self.assertIn("T-001", text)
+        self.assertIn("stage REVIEW", text)
+        self.assertIn("§3.10", text)
+        self.assertIn("§2 and §4", text)
+        self.assertIn(str((d / "state.md").as_posix()), text)
+        self.assertIn("Next action: REVIEW round 2", text)
+        self.assertIn("skills/orchestrator/SKILL.md", text)
+
+    def test_ended_tasks_get_no_note(self):
+        self.task("T-001", "DONE", "DONE")
+        self.task("T-002", "BUILD", "ABORTED")
+        self.task("T-003", "QA", "FAILED")
+        self.assertEqual(self.run_hook(), "")
+
+    def test_waiting_task_names_its_question(self):
+        self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
+        text = self.context(self.run_hook())
+        self.assertIn("§3.6, §3.6.1, §4.5", text)
+        self.assertIn("waits on Jorge", text)
+        self.assertIn("esc-1.md", text)
+
+    def test_found_from_a_subfolder_and_a_workspace_above(self):
+        self.task("T-001", "CI-WAIT")
+        self.task("W-1", "JOINT-QA", root=self.tmp)
+        text = self.context(self.run_hook(cwd=self.repo / "src"))
+        self.assertIn("§3.12.1", text)
+        self.assertIn("§6.7", text)
+        self.assertLess(text.index("T-001"), text.index("W-1"))  # nearest first
+
+    def test_only_on_compact(self):
+        self.task("T-001", "BUILD")
+        self.assertEqual(self.run_hook(source="startup"), "")
+        self.assertIn("§3.8", self.context(self.run_hook(source="compact")))
+
+    def test_session_registry_wins_over_the_checkout(self):
+        owner = tempo_procs.find_owner()
+        if not owner:
+            self.skipTest("no Claude Code process above the test run")
+        mine = self.task("T-009", "QA", root=self.tmp / "other")
+        self.task("T-001", "BUILD")
+        sessions = self.cache / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / f"{owner}.json").write_text(json.dumps([str(mine)]))
+        text = self.context(self.run_hook())
+        self.assertIn("T-009", text)
+        self.assertNotIn("T-001", text)
+
+    def test_bad_input_and_broken_state_print_nothing(self):
+        d = self.repo / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        (d / "state.json").write_text("{not json")
+        r = subprocess.run([sys.executable, str(HOOK)], input="garbage", capture_output=True, text=True,
+                           cwd=self.repo, env={**os.environ, "TEMPO_CACHE": str(self.cache)})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_fast(self):
+        for n in range(20):
+            self.task(f"T-{n:03d}", "BUILD")
+        t = time.monotonic()
+        self.run_hook()
+        self.assertLess(time.monotonic() - t, 2.0)  # well under the 5 s hook timeout, interpreter start included
+
+
+class BesideCheckUpdate(unittest.TestCase):
+    """check_update.py has no matcher, so it fires on compact too: both hooks' outputs reach Claude Code together."""
+
+    def test_hooks_json_keeps_both_entries(self):
+        starts = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]["SessionStart"]
+        plain = [e for e in starts if "matcher" not in e]
+        compact = [e for e in starts if e.get("matcher") == "compact"]
+        self.assertEqual(len(plain), 1)
+        self.assertIn("check_update.py", plain[0]["hooks"][0]["command"])
+        self.assertEqual(len(compact), 1)
+        self.assertIn("hooks/reorient.py", compact[0]["hooks"][0]["command"])
+        self.assertLessEqual(compact[0]["hooks"][0]["timeout"], 10)
+
+    def test_outputs_combine_without_clashing(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        (d / "state.json").write_text(json.dumps({"task": "T-001", "stage": "QA", "status": "RUNNING"}))
+        env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache")}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "cwd": str(tmp)})
+        ours = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env).stdout
+        # check_update with a newer version published: run its main() with the fetch stubbed, no network
+        code = ("import json, sys, runpy, urllib.request, io\n"
+                "class R(io.BytesIO):\n"
+                "    def __enter__(self): return self\n"
+                "    def __exit__(self, *a): return False\n"
+                "urllib.request.urlopen = lambda *a, **k: R(json.dumps({'version': '999.0.0'}).encode())\n"
+                f"runpy.run_path({str(UPDATE)!r}, run_name='__main__')\n")
+        theirs = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout
+        a, b = json.loads(ours), json.loads(theirs)  # each prints exactly one JSON object
+        self.assertIn("systemMessage", b)
+        self.assertFalse(set(a) & set(b), "the two hooks set the same top-level key")
+        self.assertNotIn("hookSpecificOutput", b)
+        self.assertNotIn("continue", a)
+        self.assertNotIn("decision", a)
+
+
+if __name__ == "__main__":
+    unittest.main()

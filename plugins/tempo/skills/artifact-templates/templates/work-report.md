@@ -25,3 +25,6 @@ Issued by: builder
 
 ## 7 Commits
 - {{hash}} {{subject}}
+
+## Learned
+- {{optional: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools); leave the section out when there is none}}

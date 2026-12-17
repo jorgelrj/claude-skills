@@ -183,6 +183,9 @@ def sections(text):
         if m:
             cur = out.setdefault(int(m.group(1)), [])
             continue
+        if line.startswith("## "):
+            cur = None  # an unnumbered section (## Learned, ## Changes) belongs to no numbered one
+            continue
         if cur is None or line.startswith("#"):
             continue
         if line.startswith("- "):

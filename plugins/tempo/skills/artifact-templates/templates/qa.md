@@ -10,9 +10,10 @@ Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 - Devices and browsers: {{emulator or simulator id and OS, browser and version, viewport}}
 - Data: {{seed and accounts used}}
 - Design reference: {{design/ files and prototype commit, or NIL}}
+- Mocked: {{each stand-in as `<service>: <what stands in>`, or NIL}}
 
 ## 3 Criteria results
-- {{AC tag}}: {{PASS | FAIL | BLOCKED}}. Method: {{LIVE-API | LIVE-WEB | LIVE-MOBILE | LIVE-CLI | TEST (<class>)}}{{ + DESIGN | + DESIGN-FLOW}}. Steps: {{exact curl or UI steps}}. Observed: {{status and body excerpt, or what the screen showed}}. Evidence: {{qa/... paths}}. Supporting: {{test name, or NIL}}
+- {{AC tag}}: {{PASS | FAIL | BLOCKED}}. Method: {{LIVE-API | LIVE-WEB | LIVE-MOBILE | LIVE-CLI | TEST (<class>)}}{{ + DESIGN | + DESIGN-FLOW}}. Steps: {{exact curl or UI steps}}. Observed: {{status and body excerpt, or what the screen showed}}. Evidence: {{qa/... paths}}. Supporting: {{test name, or NIL}}{{; a LIVE FAIL adds `. Reproduced: 2/2` or `. Reproduced: 1/2 INTERMITTENT`; a BLOCKED one names `FLAKY: <what varies>`, `MOCKED: <service>` or `KNOWN-LIMIT <name>` when that is why}}
 - DW-{{n}}: {{PASS | FAIL | BLOCKED | STAGE}}. By: {{AC tags that prove it | the later stage that does it}}. Observed: {{what shows the step was done, or what is missing}}
 
 ## 4 Regression check
@@ -26,3 +27,6 @@ Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 
 ## 7 Docs
 - `{{doc path}}`: {{what was wrong in a doc QA followed (command fails, step missing) and what worked}}, or NIL
+
+## Learned
+- {{optional: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools); leave the section out when there is none}}
