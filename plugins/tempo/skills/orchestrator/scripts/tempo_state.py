@@ -15,12 +15,21 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                               whose claiming Claude session no longer runs is taken over. --more: when KEY
                                               already holds a task, claim KEY-2, KEY-3 ... instead, another
                                               task on the same ticket, linked to its ledger, tempo_ticket.py)
-  init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE --title T --base-branch B --base-commit H
+  init      <dir> --task ID --flow FEATURE|BUG|WORKSPACE|QA|INV --title T --base-branch B --base-commit H
             [--task-branch NAME] [--mode FULL|PLAN-ONLY] [--parent DIR] [--review-limit N] [--qa-limit N]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
+            [--pr-base B] [--draft] [--from ID]
+                                                 (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
+                                                  in state.md §1; unset, SHIP uses the config's pr.base. --draft: the
+                                                  PR opens as a draft and the task never enters CI-WAIT (1.0.6).
+                                                  --from: the investigation task this one builds on (1.0.8).
+                                                  Flow QA (/tempo:qa) starts at stage QA and flow INV
+                                                  (/tempo:investigate) at INVESTIGATE; each moves only to DONE:
+                                                  they report and never build, orchestrator 12 and 13)
   set       <dir> [--lane L] [--stage S] [--status S] [--next TEXT] [--mode M] [--title T]
             [--task-branch B] [--base-commit H] [--pr URL] [--review-limit N] [--review-extensions N] [--ci-limit N]
             [--autopilot on|off] [--critical on|off [--gate ANSWER]] [--pattern on|off] [--review-hold off]
+            [--draft on|off] [--from ID]
             [--explain on|off]                   (on while --explain waits for Jorge's answer: a FULL task cannot
                                                   enter BUILD or a later stage until it is off, orchestrator 3.6.1)
                                                  (DONE clears the agents still listed in flight, and the next
@@ -169,6 +178,8 @@ STAGES = ["TRIAGE", "EXPLORE", "INVESTIGATE", "REPRODUCE", "ROOT-CAUSE", "SPEC",
 BUILT_STAGES = {"BUILD", "SLICES", "REPOS", "INTEGRATE", "REVIEW", "QA", "SHIP", "CI-WAIT", "JOINT-QA"}
 # The stages a task with no parent starts building in: the ticket sync `start` runs before it enters one (1.9.1).
 START_STAGES = {"BUILD", "SLICES", "REPOS"}
+# Flows that report and build nothing (orchestrator 12, 13): the stage they start in, and the only stages they reach.
+REPORT_FLOWS = {"QA": ("QA", {"QA", "DONE"}), "INV": ("INVESTIGATE", {"INVESTIGATE", "DONE"})}
 STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE"]
 ENDED = ("DONE", "FAILED", "ABORTED")
 RESULTS = ["PASS", "FAIL", "BLOCKED"]
@@ -315,7 +326,10 @@ def render(s):
         f"Base branch: {s['base_branch']} at {s['base_commit']}",
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
-    ] + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
+    ] + ([f"PR base: {s['pr_base']}"] if s.get("pr_base") else [])
+      + (["Draft PR: yes (no CI-WAIT; GATE-PR waits on Jorge)"] if s.get("draft") else [])
+      + ([f"From: {s['from']}"] if s.get("from") else [])
+      + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
@@ -363,6 +377,24 @@ def start_sync_missing(d, st, target, mode):
     return (f"tempo_state: the ticket sync `start` has not run for {st['task']} ({out.strip()}). Run "
             f"`<cfg> sync start --repo {q(root.as_posix())} --text {q(st['title'])} --task {q(d.as_posix())}` "
             f"(orchestrator 1.9.1), then move to {target} again")
+
+
+def flow_refuses(st, target):
+    """The refusal when a report-only flow (QA, INV) would move to a stage it never reaches; else None."""
+    allowed = REPORT_FLOWS.get(st.get("flow"), (None, None))[1]
+    if not target or allowed is None or target in allowed:
+        return None
+    return (f"tempo_state: flow {st['flow']} reports and builds nothing: its stages are {' and '.join(sorted(allowed))}, "
+            f"not {target} (orchestrator 12, 13)")
+
+
+def draft_refuses(st, draft_arg):
+    """The refusal when a draft run would enter CI-WAIT (orchestrator 1.0.6: it ends at GATE-PR); else None."""
+    on = st.get("draft") if draft_arg is None else draft_arg == "on"
+    if not on:
+        return None
+    return ("tempo_state: this run's PR is a draft (--draft): it skips CI-WAIT and waits at GATE-PR (orchestrator 1.0.6, "
+            "3.10.6.1.1). Turn it off with `set --draft off` once Jorge marks the PR ready")
 
 
 def child_time(v):
@@ -450,7 +482,8 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
               review_limit=3, qa_limit=3, review_extensions=1, autopilot=False, ci_limit=0):
     s = {"version": 1, "task": task, "flow": flow, "lane": None, "mode": mode, "title": title,
             "started": now(), "stage_since": now(), "base_branch": base_branch, "base_commit": base_commit,
-            "task_branch": task_branch, "parent": parent, "pr": None, "prs": [], "followups": [], "stage": "TRIAGE", "status": "RUNNING",
+            "task_branch": task_branch, "parent": parent, "pr": None, "prs": [], "followups": [],
+            "stage": REPORT_FLOWS.get(flow, ("TRIAGE",))[0], "status": "RUNNING",
             "log": [], "counters": {"review": 0, "review_limit": review_limit, "review_extensions": review_extensions,
                          "qa": 0, "qa_limit": qa_limit, "reissue": 0},
             "work_orders": {}, "waiting": None, "next": None, "agents": {}, "children": {},
@@ -860,7 +893,10 @@ def main(argv=None):
     i = sp.add_parser("init"); i.add_argument("dir")
     for a in ("--task", "--title", "--base-branch", "--base-commit"):
         i.add_argument(a, required=True)
-    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE"])
+    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
+    i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
@@ -879,6 +915,8 @@ def main(argv=None):
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
     wa.add_argument("--agent", help="the agent id `agent start` listed: DONE when `agent done` takes it off")
@@ -974,9 +1012,14 @@ def main(argv=None):
         d.mkdir(parents=True, exist_ok=True)
         st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
-        st["next"] = "Run TRIAGE"
+        st["next"] = f"Run {st['stage']}"
+        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
         if a.explain: st["explain"] = True
-        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE"); return 0
+        if a.pr_base: st["pr_base"] = a.pr_base
+        if a.draft: st["draft"] = True
+        if a.from_task: st["from"] = a.from_task
+        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}"); return 0
 
     if a.cmd == "adopt":
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
@@ -997,6 +1040,9 @@ def main(argv=None):
         miss = a.stage and start_sync_missing(d, st, a.stage, a.mode or st.get("mode", "FULL"))
         if miss:
             sys.exit(miss)
+        refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
+        if refused:
+            sys.exit(refused)
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:
@@ -1035,6 +1081,8 @@ def main(argv=None):
         if a.critical: st["critical"] = a.critical == "on"
         if a.pattern: st["pattern"] = a.pattern == "on"
         if a.explain: st["explain"] = a.explain == "on"
+        if a.draft: st["draft"] = a.draft == "on"
+        if a.from_task: st["from"] = a.from_task
         if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
                      f"Jorge's own reply before stage {a.stage}")
@@ -1086,6 +1134,9 @@ def main(argv=None):
         miss = a.to and start_sync_missing(d, st, a.to, st.get("mode", "FULL"))
         if miss:
             sys.exit(miss)
+        refused = flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
+        if refused:
+            sys.exit(refused)
         if a.to:
             st["stage"] = a.to
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
@@ -1096,7 +1147,8 @@ def main(argv=None):
         if m and a.stage in (("JOINT-QA",) if m.group(2) else ("QA", "CI-WAIT")):  # nothing bumps qa (3.11, 6.7): the report counts, a CI round's too (3.12.1)
             c = st["counters"]
             c["qa"] = max(c["qa"], int(m.group(3)))
-            if a.stage in ("QA", "JOINT-QA") and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]:  # 3.11, 6.7: QA stops at the limit
+            if (a.stage in ("QA", "JOINT-QA") and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
+                    and st.get("flow") not in REPORT_FLOWS):  # a /tempo:qa FAIL is its report, not a loop to stop  # 3.11, 6.7: QA stops at the limit
                 note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
     elif a.cmd == "bump":
         c = st["counters"]

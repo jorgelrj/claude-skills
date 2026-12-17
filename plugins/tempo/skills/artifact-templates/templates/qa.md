@@ -1,9 +1,9 @@
 # QA Report: {{task-id}} / R{{round}}
-Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
+Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}} · Issued by: qa
 
 ## 1 Scope
 - Branch: {{branch}} at {{commit hash}} (tree {{tree hash}}){{; JOINT mode: one such line per repo, prefixed `<repo>:`}}
-- Criteria source: {{spec.md §3 | repro.md §5 | plan slice | wo-01.md §2}}
+- Criteria source: {{spec.md §3 | repro.md §5 | plan slice | wo-01.md §2 | criteria.md §3 (STANDALONE)}}
 
 ## 2 Environment
 - Stack started: {{each `<procs>` label, its command and its ready line}}
@@ -17,10 +17,10 @@ Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 - DW-{{n}}: {{PASS | FAIL | BLOCKED | STAGE}}. By: {{AC tags that prove it | the later stage that does it}}. Observed: {{what shows the step was done, or what is missing}}
 
 ## 4 Regression check
-- Integrate at {{head}}, bars {{FULL | NARROW | LOCAL}}: {{result}}. {{Commands run for commits after that head, or NIL}}
+- Integrate at {{head}}, bars {{FULL | NARROW | LOCAL}}: {{result}}. {{Commands run for commits after that head, or NIL}}{{; STANDALONE mode: the test-one runs on the packages the PR changes, or `NOT RUN: <why>`}}
 
 ## 5 Failures returned to build
-- {{AC tag}} to WO-{{nn}}: {{evidence}}. NIL if none.
+- {{AC tag}} to {{WO-nn | PR author (STANDALONE)}}: {{evidence}}. NIL if none.
 
 ## 6 Result
 {{PASS | FAIL}}. PASS only when every criterion is PASS with its saved evidence file and every Done-when step is PASS or STAGE.

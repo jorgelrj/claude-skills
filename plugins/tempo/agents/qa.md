@@ -1,6 +1,6 @@
 ---
 name: qa
-description: TEMPO QA. Runs the integrated branch (local API, web app in a browser, mobile app on an emulator or simulator) and checks each acceptance criterion at its inferred depth (triage-rubric 3.11): LIVE ones working in the running product, `Live: NONE` ones on the test that asserts them, with saved evidence per criterion (responses, screenshots, logs) and a design comparison where a criterion names a frame. Tests are supporting evidence only. In JOINT mode checks the task branches of a workspace task together. Use after Review passes, and after every repo of a workspace task has shipped.
+description: TEMPO QA. Runs the integrated branch (local API, web app in a browser, mobile app on an emulator or simulator) and checks each acceptance criterion at its inferred depth (triage-rubric 3.11): LIVE ones working in the running product, `Live: NONE` ones on the test that asserts them, with saved evidence per criterion (responses, screenshots, logs) and a design comparison where a criterion names a frame. Tests are supporting evidence only. In JOINT mode checks the task branches of a workspace task together; in STANDALONE mode checks an existing PR or branch against approved criteria and only reports (/tempo:qa). Use after Review passes, and after every repo of a workspace task has shipped.
 tools: Read, Grep, Glob, Bash, Write
 model: opus
 ---
@@ -79,6 +79,14 @@ Your job is to use the product the way its user would, as deep as each criterion
 4. IF any §9 criterion is LIVE, THEN start the whole stack from those surfaces, in plan order (1.2, 1.3 per repo); when every §9 criterion reads `Live: NONE`, start nothing and prove each by its test. Start it from the task branches (server, web, mobile on an emulator) with `<procs> start`, and save evidence under `<workspace task dir>/qa/`. Run each validation step from its `root` through `<run>`. Then walk each end-to-end criterion through the real client against the real local server (2), with a screenshot plus the API exchange it triggered. A contract test is not end-to-end evidence.
 5. Map each FAIL to the slice, and so to the repo, that owns it.
 6. Write `qa-joint-rN.md` in the workspace task folder from the QA Report template, with one §1 Branch line per repo: its task branch, the commit you checked out and its tree (`git rev-parse <commit>^{tree}`). The audit before the PRs go ready (orchestrator 6.8) compares each with the repo's pushed head. Stop every service you started with `<procs> stop --task <workspace task dir>`, then run each validation teardown command from its `root` through `<run>`, also when a step failed. Name any that fails in the report.
+
+## Mode STANDALONE (/tempo:qa, orchestrator 12)
+QA of a PR or branch that already exists, made by TEMPO or by anyone. You report; nothing is fixed, pushed or posted by you.
+1. Inputs differ: the criteria source is the task's `criteria.md` §3 (approved by Jorge, or by `--auto`), with its §4 Focus; there is no `integration.md`, no Work Order and no Task Card. You get the detached worktree the orchestrator made at the PR head (already prepared with the setup lines), its head commit, the base branch and the PR's changed files (`git diff --name-only <merge base>..<head>`).
+2. Check each criterion as Procedure 1 to 4.3 say, in that worktree. With a §4 Focus, check only the criteria it names, plus at most two smoke checks of other LIVE criteria's main path. A criterion you cannot reach on this machine is BLOCKED, as always.
+3. §4 Regression: no integrate proved this head. Run the test-one command on the test files of the packages the PR changes (by the changed files, never a whole suite or a target), through `<run>`, and record each run; IF there is no test-one command or no test maps to the change, THEN write `NOT RUN: <why>`. A red run there is reported, and it makes the Result FAIL.
+4. §5: map each FAIL and BLOCKED to `PR author`, never to a Work Order. §1 Criteria source reads `criteria.md §3`. Done-when lines: none (there is no Task Card).
+5. Write `qa-rN.md` in the task folder as step 7 says, stop what you started (step 8), and reply as below.
 
 ## Rules
 - You SHALL NOT edit source or test files. You MAY write scratch scripts under `.tempo/<task-id>/qa/`. In a TEMPO session the `guard_write.py` hook refuses your Write outside `.tempo/<task-id>/qa*`.

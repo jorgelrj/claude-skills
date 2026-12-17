@@ -28,7 +28,9 @@ the branch is gone or at that same commit, and no worktree has it checked out.
 
 `finish` is the end of a task: its own worktrees, local branches and remote branches, and nothing else. The task is
 a task folder <checkout>/.tempo/<task-id> (anything else is refused) and the slices it lists in that .tempo/;
-it works in that checkout, which must share --repo's git directory. It fetches first. Then:
+it works in that checkout, which must share --repo's git directory. It fetches first. A task of flow QA or INV
+(/tempo:qa, /tempo:investigate) made no branch: its task_branch is the branch it read, printed as KEPT, and only
+its worktrees are ended. Then:
   worktrees  one is the task's only when it sits directly in --worktree-root (git.worktree_root, default
              .tempo/worktrees, relative to that checkout) and its folder name is a task id, or a task id and `-`,
              for the task or a slice (the longest id in .tempo/ wins, so another task's `T-1-2-wo-01` is not
@@ -290,6 +292,7 @@ def fill(pattern, task):
     name = task.split("/", 1)[1] if "/" in task else task
     return pattern.replace("{branch}", task).replace("{name}", name)
 LOCAL_PREFIX = "tempo/"
+NOT_OWNER_FLOWS = ("QA", "INV")  # flows that never make a branch: their task_branch is someone else's
 
 
 def slice_branches(root, s):
@@ -768,10 +771,14 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
     base = base_ref(repo, remote, base_name)
     merge_tree = git_version(repo) >= MERGE_TREE_MIN
     keep = {base_name, remote_default(repo, remote) if has_remote else None} - {None}
-    task_branches = list(dict.fromkeys(s["task_branch"] for _, s in tasks if s.get("task_branch")))
+    # a /tempo:qa or /tempo:investigate task records a branch it looked at, never one it made: the PR author's head
+    # (a fork's name can even match an unrelated branch on the remote). Its tips still let a detached worktree go.
+    seen = list(dict.fromkeys(s["task_branch"] for _, s in tasks if s.get("task_branch")))
+    owned = [(i, s) for i, s in tasks if s.get("flow") not in NOT_OWNER_FLOWS]
+    task_branches = list(dict.fromkeys(s["task_branch"] for _, s in owned if s.get("task_branch")))
     have = local_branches(repo)
     work = {}  # task branch -> its work-order and repro branches
-    for _, s in tasks:
+    for _, s in owned:
         t = s.get("task_branch")
         if not t:
             continue
@@ -781,7 +788,10 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
         work[t] = [n for n in dict.fromkeys(names) if n not in task_branches]
     branches = set(task_branches) | {n for ns in work.values() for n in ns}
     print(f"# {' '.join(i for i, _ in tasks)}")
-    tips = [t for b in task_branches for t in task_tips(repo, b)]
+    for i, s in tasks:
+        if s.get("flow") in NOT_OWNER_FLOWS and s.get("task_branch") and s["task_branch"] not in task_branches:
+            print(f"KEPT {s['task_branch']} (flow {s['flow']} of {i}: a branch it looked at, not one TEMPO made)")
+    tips = [t for b in seen for t in task_tips(repo, b)]
     freed = finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry)
     if worktrees_only:
         return
@@ -814,13 +824,13 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
                 git(repo, "branch", "-D", n)
                 print(f"DELETED {n} {tip[:10]} ({why})")
     prs = {}
-    for _, s in tasks:
+    for _, s in owned:
         b = s.get("task_branch")
         if b and b not in prs:
             pr = s.get("pr") if isinstance(s.get("pr"), (str, int)) else None
             prs[b] = gh_prs(repo, b, pr) if has_remote else ([], None)
     content = Content(repo, remote, base, base_name, merge_tree, task_branches, prs)
-    parent = tasks[0][1].get("task_branch")
+    parent = tasks[0][1].get("task_branch") if tasks[0][1].get("flow") not in NOT_OWNER_FLOWS else None
     # task branches, slices first and the parent last: the local branch, then its copy on the remote
     for b in reversed(task_branches):
         found, err = prs[b]

@@ -179,3 +179,53 @@ class FrontmatterTest(unittest.TestCase):
         fm = frontmatter("---\nname: x\nmodel: opus\neffort: lowest\npermissionMode: plan\n---\nbody\n")
         self.assertIn("permissionMode", set(fm) & PLUGIN_IGNORED)
         self.assertNotIn(fm["effort"], EFFORTS)
+
+
+COMMANDS = PLUGIN / "commands"
+
+
+def cmd_frontmatter(text):
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    return dict(re.findall(r"^([\w-]+):\s*(.*)$", m.group(1), re.M)) if m else {}
+
+
+class EntryPointsTest(unittest.TestCase):
+    """Per-run --base, --draft, --onto and --from, /tempo:qa and /tempo:investigate (orchestrator 1.0.5 to 1.0.8, 12, 13)."""
+
+    def test_feature_bug_and_plan_take_the_run_flags(self):
+        for name, flags in (("feature", ("--base <branch>", "--draft", "--onto <task-id>", "--from <inv-id>")),
+                            ("bug", ("--base <branch>", "--draft", "--onto <task-id>", "--from <inv-id>")),
+                            ("plan", ("--base <branch>", "--draft", "--from <inv-id>"))):
+            text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
+            hint = cmd_frontmatter(text)["argument-hint"]
+            for flag in flags:
+                self.assertIn(f"[{flag}]", hint, name)
+            for section in ("1.0.5", "1.0.6", "1.0.8") + (("1.0.7",) if "--onto" in hint else ()):
+                self.assertIn(f"orchestrator {section}", text, (name, section))
+        self.assertNotIn("--onto", (COMMANDS / "plan.md").read_text(encoding="utf-8"))  # a plan has no PR to adjust
+
+    def test_report_only_commands_point_at_their_orchestrator_section(self):
+        for name, section in (("qa", "section 12"), ("investigate", "section 13")):
+            text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
+            fm = cmd_frontmatter(text)
+            self.assertTrue(fm.get("description") and fm.get("argument-hint"), name)
+            self.assertIn(section, text, name)
+        orch = ORCHESTRATOR.read_text(encoding="utf-8")
+        for heading in ("## 12 Standalone QA (`/tempo:qa`)", "## 13 Standalone investigation (`/tempo:investigate`)"):
+            self.assertIn(heading, orch)
+        for rule in ("1.0.5 Base", "1.0.6 Draft", "1.0.7 PR adjustment", "1.0.8 From an investigation", "0.21 Investigation script"):
+            self.assertIn("\n" + rule, orch)
+        self.assertIn("| GATE-CRITERIA |", orch)
+
+    def test_the_investigator_is_read_only_and_has_both_modes(self):
+        text = (AGENTS / "investigator.md").read_text(encoding="utf-8")
+        self.assertNotIn("Edit", frontmatter_tools(text))
+        self.assertIn("## Mode QUESTIONS", text)
+        for doc in ("hypotheses.md", "investigation.md"):
+            self.assertIn(f"`.tempo/<task-id>/{doc}`", text)
+
+    def test_qa_has_a_standalone_mode_that_maps_failures_to_the_pr_author(self):
+        text = (AGENTS / "qa.md").read_text(encoding="utf-8")
+        sec = text[text.index("## Mode STANDALONE"):text.index("## Rules")]
+        for part in ("criteria.md", "`PR author`", "NOT RUN: <why>", "never to a Work Order"):
+            self.assertIn(part, sec)

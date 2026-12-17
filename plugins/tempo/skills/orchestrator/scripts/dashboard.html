@@ -310,14 +310,16 @@ function verdicts(t) {
   });
   const bumped = +(s.counters || {}).review || 0;
   if (bumped > Math.max(0, ...R.keys())) round(bumped);
-  const todo = columnOf(t) !== 'done' && s.mode !== 'PLAN-ONLY' && s.flow !== 'WORKSPACE';
+  // /tempo:qa (flow QA) and /tempo:investigate (flow INV) review nothing and open no PR: DONE without a PR is finished.
+  const open = columnOf(t) !== 'done', reportOnly = s.flow === 'QA' || s.flow === 'INV';
+  const todo = open && s.mode !== 'PLAN-ONLY' && s.flow !== 'WORKSPACE' && !reportOnly;
   if (!R.size && todo) round(1);
   const rounds = [...R.values()].sort((a, b) => a.n - b.n), last = rounds[rounds.length - 1];
   if (last && running && s.stage === 'REVIEW') last.run = true;
   const qa = Object.keys(results).map(k => /^qa(?:-joint)?-r(\d+)\.md$/.exec(k)).filter(Boolean)
     .map(m => ({n: +m[1], verdict: results[m[0]]})).sort((a, b) => a.n - b.n);
   return {int: pick(results, 'integration.md', null), intRun: running && s.stage === 'INTEGRATE', rounds, qa,
-          qaRun: running && (s.stage === 'QA' || s.stage === 'JOINT-QA'), todo};
+          qaRun: running && (s.stage === 'QA' || s.stage === 'JOINT-QA'), todo, qaTodo: todo || (open && s.flow === 'QA')};
 }
 function verdictRows(t) {
   const v = verdicts(t), row = (k, chips) => `<div class="vr"><span class="vl">${k}</span>${chips}</div>`;
@@ -327,7 +329,7 @@ function verdictRows(t) {
     h += row('R' + r.n, r.lenses.map(l => chip(l.run ? 'run' : l.verdict ? vClass(l.verdict) : 'plain', l.name, l.verdict || (l.run ? 'in progress' : 'written'))).join('') +
       (r.verdict ? chip(vClass(r.verdict), r.verdict) : r.run ? chip('run', 'reviewing') : chip('off', r.lenses.length ? 'no verdict' : 'not started')));
   }
-  if (v.qa.length || v.qaRun || v.todo) {
+  if (v.qa.length || v.qaRun || v.qaTodo) {
     h += row('QA', v.qa.map(q => chip(vClass(q.verdict), 'r' + q.n + ' ' + q.verdict)).join('') +
       (v.qaRun ? chip('run', 'running', t.qa_progress) : v.qa.length ? '' : chip('off', 'not started')));
   }

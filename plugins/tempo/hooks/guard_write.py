@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEMPO guard: the judging agents write only their own documents.
 
-PreToolUse hook for Write and Edit. The reviewer, verifier and QA have the Write tool for their
+PreToolUse hook for Write and Edit. The reviewer, verifier, QA and investigator have the Write tool for their
 reports, and their rules say they never edit source; nothing enforced it. In a TEMPO session (see
 guard_spawn.py) this hook denies a Write or Edit by one of the roles in ALLOWED to any path outside
 its globs. The globs are matched against the part of the path after `.tempo/<task id>/` (any task
@@ -29,6 +29,7 @@ ALLOWED = {
     "verifier": ["findings*"],
     "qa": ["qa*"],
     "scout": [],
+    "investigator": ["hypotheses.md", "investigation.md"],  # read-only: it answers, it never fixes (orchestrator 3.3, 13)
 }
 
 

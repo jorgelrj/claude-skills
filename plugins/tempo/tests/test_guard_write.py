@@ -45,6 +45,14 @@ class Denied(unittest.TestCase):
         for agent, rel in bad:
             self.assertEqual(self.no(agent, rel), agent.split(":")[1], (agent, rel))
 
+    def test_the_investigator_writes_only_its_two_documents(self):
+        """/tempo:investigate is read-only (orchestrator 13): the investigator answers, it never fixes."""
+        for rel in (".tempo/INV-AV-1/investigation.md", ".tempo/T-002/hypotheses.md"):
+            self.assertIsNone(self.no("tempo:investigator", rel), rel)
+        for rel in ("src/app.py", ".tempo/INV-AV-1/spec.md", ".tempo/INV-AV-1/explore/x.md", "investigation.md",
+                    ".tempo/T-002/qa/hypotheses.md"):
+            self.assertEqual(self.no("tempo:investigator", rel), "investigator", rel)
+
     def test_relative_path_reads_from_cwd(self):
         self.assertIsNone(guard.denied("tempo:qa", ".tempo/T-001/qa-r1.md", str(self.repo)))
         self.assertEqual(guard.denied("tempo:qa", "lib/a.dart", str(self.repo)), "qa")

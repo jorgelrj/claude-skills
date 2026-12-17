@@ -295,6 +295,28 @@ class Finish(unittest.TestCase):
         self.assertEqual(self.remote(), ["main"])
         self.assertEqual(sorted(log.read_text().split()), sorted([str(self.wt["wo"]), str(self.wt["int"])]))
 
+    def test_qa_and_inv_tasks_never_delete_the_branch_they_looked_at(self):
+        """/tempo:qa records the PR author's head as task_branch (orchestrator 12.4): it is not TEMPO's to delete,
+        even when that PR closed with its content in the base and the branch matches the work-order globs."""
+        tempo = self.repo / ".tempo"
+        self.git(self.repo, "branch", "feat/PD-1-s2-wo-01", "feat/PD-1-s2")
+        head = self.git(self.repo, "rev-parse", "feat/PD-1-s2")
+        for flow, tid in (("QA", "QA-PD-1"), ("INV", "INV-PD-1")):
+            (tempo / tid).mkdir()
+            (tempo / tid / "state.json").write_text(json.dumps(
+                {"flow": flow, "stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}))
+        qa_wt = tempo / "worktrees" / "QA-PD-1"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(qa_wt), head)
+        for tid in ("QA-PD-1", "INV-PD-1"):
+            o = self.finish("--wo-pattern", "{branch}-wo-*", task=tempo / tid)
+            self.assertIn(f"KEPT feat/PD-1-s2 (flow {tid.split('-')[0]} of {tid}: a branch it looked at, not one TEMPO made)", o)
+            self.assertNotIn("DELETED", o)
+            self.assertNotIn("WOULD-DELETE", o)
+        self.assertFalse(qa_wt.exists())   # its own detached worktree still goes: the head is in the branch it read
+        self.assertIn("feat/PD-1-s2", self.local())
+        self.assertIn("feat/PD-1-s2-wo-01", self.local())
+        self.assertIn("feat/PD-1-s2", self.remote())
+
     def test_work_not_in_base_is_kept(self):
         self.commit("c.txt", "never shipped", cwd=self.wt["wo"])
         o = self.finish()

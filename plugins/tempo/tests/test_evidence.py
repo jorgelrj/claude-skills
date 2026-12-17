@@ -309,6 +309,45 @@ class Render(Base):
         self.assertIn("ERROR: qa-r2.md is FAIL", out)
         self.assertFalse(self.out.exists())
 
+    def test_a_standalone_report_is_posted_whatever_its_result(self):
+        """/tempo:qa (orchestrator 12.10): a FAIL is the report Jorge asked to post, marked as a report only."""
+        fail = REPORT.replace("- AC-3: PASS. Method: TEST (refactor)", "- AC-3: FAIL. Method: TEST (refactor)").replace(
+            "## 6 Result\nPASS.", "## 6 Result\nFAIL.")
+        (self.task / "qa-r2.md").write_text(fail)
+        code, out = self.render("--standalone", "--task-branch", "feat/someone-else")
+        self.assertEqual(code, 0, out)
+        body = self.out.read_text()
+        self.assertIn("## QA report: FAIL, 2 of 3 criteria pass (round 2)", body)
+        self.assertIn("Report only: nothing was changed on this branch.", body)
+        self.assertIn("### AC-3: FAIL", body)
+        self.assertIn("`feat/someone-else`", body)
+        self.assertNotIn("T-004", body)
+        for secret in SECRETS:
+            self.assertNotIn(secret, body)
+        (self.task / "qa-r2.md").write_text(REPORT)
+        self.render("--standalone")
+        self.assertIn("## QA report: PASS, 3 of 3 criteria pass (round 2)", self.out.read_text())
+
+    def test_a_standalone_report_has_its_own_marker(self):
+        """/tempo:qa --post must not find the owning task's QA comment, or an earlier /tempo:qa, at the same head."""
+        def first_line():
+            return self.out.read_text().splitlines()[0]
+        self.assertEqual(self.render("--task-branch", "feat/PD-9-login")[0], 0)
+        task_marker = first_line()
+        self.assertEqual(self.render("--standalone", "--task-branch", "feat/PD-9-login")[0], 0)
+        qa_marker = first_line()
+        self.assertRegex(qa_marker, r"^<!-- qa-evidence [0-9a-f]{16} -->$")
+        self.assertNotEqual(task_marker, qa_marker)
+        self.render("--standalone", "--task-branch", "feat/PD-9-login")
+        self.assertEqual(first_line(), qa_marker)   # the same QA rendered again stays idempotent
+        second = self.repo / ".tempo" / "QA-PD-9-2"
+        shutil.copytree(self.task, second)
+        code, out = self.run_script("render", "--repo", str(self.repo), "--task", str(second), "--report",
+                                    str(second / "qa-r2.md"), "--criteria", str(second / "spec.md"), "--task-branch",
+                                    "feat/PD-9-login", "--out", str(second / "qa" / "c.md"), "--standalone")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn((second / "qa" / "c.md").read_text().splitlines()[0], (task_marker, qa_marker))
+
     def test_missing_file(self):
         (self.task / "qa" / "AC-2.console.txt").unlink()
         code, out = self.render()
@@ -654,6 +693,23 @@ class Post(Base):
 
 
 class Units(unittest.TestCase):
+    def test_marker_keys_a_standalone_report_by_its_qa_id(self):
+        rep = {"round": 1, "head": "abc1234def"}
+        m = tempo_evidence.marker
+        self.assertEqual(m(rep, "feat/x", False), m(rep, "feat/x", False))
+        self.assertEqual(m(rep, "feat/x", False, "QA-AV-12"), m(rep, "feat/x", False, "QA-AV-12"))
+        self.assertEqual(len({m(rep, "feat/x", False), m(rep, "feat/x", True), m(rep, "feat/x", False, "QA-AV-12"),
+                              m(rep, "feat/x", False, "QA-AV-12-2")}), 4)
+
+    def test_qa_and_inv_ids_are_leaks(self):
+        leaks = tempo_evidence.leaks
+        for text in ("QA of QA-AV-12 found AC-2 failing", "see QA-AV-12-2", "see INV-AV-12", "INV-PD-9-3 said so",
+                     "see QA-215", "see INV-215-2.", "see INV-gh-7", "see qa QA-gh-7-3"):
+            self.assertEqual(len(leaks(text)), 1, text)
+            self.assertIn("local QA or investigation id", leaks(text)[0])
+        for text in ("invoice INV-2024-001", "the QA-joint report", "ticket AV-12", "QA: PASS"):
+            self.assertEqual(leaks(text), [], text)
+
     def test_fields_keep_their_order(self):
         f = tempo_evidence.fields("Method: LIVE-API. Steps: curl x. Observed: 200. Evidence: qa/AC-1.http.txt. Supporting: NIL")
         self.assertEqual(f, {"Method": "LIVE-API", "Steps": "curl x", "Observed": "200",

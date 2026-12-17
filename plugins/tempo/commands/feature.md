@@ -1,6 +1,6 @@
 ---
 description: Run the TEMPO feature flow (Triage → Explore → Spec → Work Orders → parallel Build → Integrate → Review → QA → PR) for a request.
-argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--plan-only] <what you want built>
+argument-hint: [--auto] [--explain | --no-explain] [--offline] [--quick | --lane S|M|L] [--plan-only] [--base <branch>] [--draft] [--onto <task-id>] [--from <inv-id>] <what you want built>
 ---
 
 Run the TEMPO feature flow for this request:
@@ -16,6 +16,10 @@ $ARGUMENTS
 3.0.1 IF the request carries `--auto` (or `--autopilot`), THEN run on autopilot (orchestrator 1.0.2 and 4.5): take your own recommendation at every gate and escalation, log each one in `decisions.md`, and stop only for the stops orchestrator 4.5.1 keeps. `--no-auto` turns off `task.autopilot` from config for this task.
 3.0.1.1 IF the request carries `--explain`, THEN before anything is built, stop and tell me in plain words what we're building, how, why this way, and whether the app already has it somewhere (orchestrator 1.0.4 and 3.6.1). It stops on autopilot too. `task.explain: true` in config turns it on for every task; `--no-explain` turns it off for this one.
 3.0.2 Before anything reads code, the orchestrator fetches the base branch and fast-forwards it (orchestrator 1.3.0). IF it cannot, THEN it stops and tells me why. `--offline` uses the local base as it is.
+3.0.3 IF the request carries `--base <branch>`, THEN this run builds on `<branch>` instead of the config's base branch, and its PR targets that branch (orchestrator 1.0.5); the base sync stops when `origin/<branch>` does not exist. Use it to stack on another open change's branch.
+3.0.4 IF the request carries `--draft`, THEN the PR opens as a draft and the run ends at GATE-PR, without CI-WAIT (orchestrator 1.0.6). I mark it ready myself.
+3.0.5 IF the request carries `--onto <task-id>`, THEN it is not a new task: it is an adjustment to that task's open PR, built on its branch, reviewed on its own delta, with every criterion the PR already met re-checked so none regresses (orchestrator 1.0.7). A PR that is merged or closed is refused: start a new task instead.
+3.0.6 IF the request carries `--from <inv-id>`, THEN the answers of that `/tempo:investigate` task feed triage, Explore and the Spec, and answers whose files changed since are re-checked (orchestrator 1.0.8). Without it no investigation is used; one for the same ticket is only offered.
 3.1 IF the request above is empty, THEN ask me what to build and stop.
 4. IF neither `.tempo/config.yaml` nor a workspace file applies, THEN tell me once that `/tempo:init` can write one, and continue with the defaults.
 5. Start with §1 of the orchestrator skill, then TRIAGE.
