@@ -26,6 +26,7 @@ Severity: as in the Raw Findings template. Confirmed = the verifier read the cod
 
 ## 5 Left open
 - F-{{n}}: {{reason it is not fixed in this PR}}
+- SET ASIDE ({{lens}}): {{each raw findings §4 line, unchanged, for the orchestrator to rule on; then its ruling appended: "Ruling: KEEP" or "Ruling: UNDO, <the fix>"}}
 
 ## 6 Result
 - {{PASS | FAIL}}. PASS means no confirmed HIGH or MEDIUM finding remains outside §5 (a `Blocking: no` DOCS MEDIUM left open there goes to the docs sweep).

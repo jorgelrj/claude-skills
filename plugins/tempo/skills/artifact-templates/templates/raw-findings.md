@@ -7,6 +7,7 @@ DOCS (review-rules §3.3, only when docs.update is on): MEDIUM = a Spec §10 ite
 - Lens: {{CORRECTNESS | SECURITY | SPEC | SPEC-PRECHECK}}
 - Diff: {{base hash}}..{{head hash}}
 - Depth: {{QUICK | STANDARD | DEEP}}. Kind: {{FULL | NARROW}}
+- Reading: {{SPEC lens, and CORRECTNESS at QUICK or SLICE depth: "Request asks: <the Task Card §1 request alone, one sentence>. Diff does: <what the diff does, one sentence>." Other lenses: NIL}}
 
 ## 2 Candidate findings
 ### C-1: {{HIGH | MEDIUM | LOW}} · `{{path:line}}`
@@ -16,3 +17,6 @@ DOCS (review-rules §3.3, only when docs.update is on): MEDIUM = a Spec §10 ite
 
 ## 3 Checked and clean
 - {{What this lens checked and found no issue in}}
+
+## 4 Set aside
+- {{Each place you judged in the branch's favour, for the orchestrator to rule on: "<AC-n or the request's words>: read as <the reading taken> — instead of <the stricter reading> — if wrong: <what changes>". Or NIL}}

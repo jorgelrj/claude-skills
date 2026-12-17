@@ -4,6 +4,7 @@ Issued by: builder
 ## 1 Summary
 - Result: {{PASS | FAIL | BLOCKED}}
 - {{What changed, one line}}
+- Out of scope, not done: {{each improvement you saw outside the order's criteria and steps, with its path, or NIL}}
 
 ## 2 Files changed
 - `{{path}}`: {{what changed}}

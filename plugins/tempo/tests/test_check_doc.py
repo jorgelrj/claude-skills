@@ -3,6 +3,7 @@ EVIDENCE (a PASS cites its own qa/ file that exists next to the report), MISSING
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import re
 import sys
 import tempfile
 import unittest
@@ -365,6 +366,132 @@ class DocsSections(unittest.TestCase):
                 self.assertTrue(sep, heading)
                 f = self.check(head + "\n")
                 self.assertTrue(any(f"missing section '## {heading}'" in x for x in f), f)
+
+
+RAW_OLD = """\
+# Raw Findings: T-3 / SPEC / R1
+Inputs: integration.md, spec.md · Issued by: reviewer
+
+## 1 Scope
+- Lens: SPEC
+- Diff: abc123..def456
+- Depth: STANDARD. Kind: FULL
+
+## 2 Candidate findings
+- NIL
+
+## 3 Checked and clean
+- AC-1 to AC-3 map to code and tests
+"""
+
+RAW_NEW = RAW_OLD.replace("- Depth: STANDARD. Kind: FULL\n", "- Depth: STANDARD. Kind: FULL\n{reading}\n") + """
+## 4 Set aside
+{aside}
+"""
+
+
+def check_text(text, name="doc.md"):
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / name
+        p.write_text(text, encoding="utf-8")
+        findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+    return findings
+
+
+class RawFindingsRules(unittest.TestCase):
+    """READING and SETASIDE (review-rules §3.6, raw-findings §4); a raw file from before them still passes."""
+
+    READ = "- Reading: Request asks: the export lists every member. Diff does: the export lists active members only."
+
+    def test_an_old_raw_findings_file_still_passes(self):
+        self.assertEqual(check_text(RAW_OLD), [])
+
+    def test_the_new_form_passes(self):
+        text = RAW_NEW.format(reading=self.READ, aside="- AC-2: read as 'members' meaning active members — instead of "
+                              "every member, suspended included — if wrong: suspended members are missing from the file")
+        self.assertEqual(check_text(text), [])
+        self.assertEqual(check_text(RAW_NEW.format(reading=self.READ, aside="- NIL")), [])
+
+    def test_the_spec_lens_needs_its_reading(self):
+        f = check_text(RAW_NEW.format(reading="- Reading: NIL", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "fill the Reading line" in x for x in f), f)
+        f = check_text(RAW_NEW.format(reading="", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "needs a '- Reading:" in x for x in f), f)
+        f = check_text(RAW_NEW.format(reading="- Reading: the diff does what was asked", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "Request asks:" in x for x in f), f)
+        narrow = RAW_NEW.format(reading="- Reading: NIL", aside="- NIL").replace("Kind: FULL", "Kind: NARROW")
+        self.assertEqual(check_text(narrow), [])  # a NARROW round does not read the request again
+
+    def test_correctness_owes_the_reading_only_at_quick_or_slice(self):
+        text = RAW_NEW.format(reading="- Reading: NIL", aside="- NIL").replace("Lens: SPEC", "Lens: CORRECTNESS")
+        self.assertEqual(check_text(text), [])
+        f = check_text(text.replace("Depth: STANDARD", "Depth: QUICK"))
+        self.assertTrue(any("READING" in x for x in f), f)
+
+    def test_a_set_aside_line_needs_the_three_parts(self):
+        f = check_text(RAW_NEW.format(reading=self.READ, aside="- AC-2: I read it loosely"))
+        self.assertTrue(any("SETASIDE" in x for x in f), f)
+
+
+class AssumptionRules(unittest.TestCase):
+    """ASSUMPTION: the three-part form, once started, is finished; the older one-part form passes."""
+
+    def card(self, line):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "task.md").read_text(encoding="utf-8"))
+        head, sep, tail = text.partition("## 5 Assumptions\n")
+        rest = tail.split("\n", 1)[1]
+        return head + sep + line + "\n" + rest
+
+    def test_old_and_new_forms_pass_and_a_half_form_fails(self):
+        self.assertEqual(check_text(self.card("- The export runs from the members screen.")), [])
+        self.assertEqual(check_text(self.card("- Use the Save label instead of Store because the screen says Save.")), [])
+        self.assertEqual(check_text(self.card("- Export active members — instead of every member — if wrong: "
+                                              "suspended members go missing")), [])
+        f = check_text(self.card("- Export active members — instead of every member"))
+        self.assertTrue(any("ASSUMPTION" in x for x in f), f)
+
+    def test_spec_and_pr_summary_assumptions(self):
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        self.assertEqual(check_text(spec), [])
+        bad = spec.replace("- Assumption: x", "- Assumption: active members -- instead of all of them")
+        self.assertTrue(any("ASSUMPTION" in x for x in check_text(bad)))
+        old = spec.replace("- Assumption: x", "- Assumption: the export stays CSV.").replace("- Derived: x\n", "")
+        self.assertEqual(check_text(old), [])  # a Spec from before the Derived line
+        pr = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "pr-summary.md").read_text(encoding="utf-8"))
+        self.assertTrue(any("ASSUMPTION" in x for x in check_text(pr.replace("## 2 Assumptions\n- x", "## 2 Assumptions\n- a — instead of b"))))
+
+
+class CostlyRules(unittest.TestCase):
+    """COSTLY: on a D-n or Q-n question with a recommendation, one of three classes, at most 3 per document."""
+
+    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. "
+          "COSTLY: ACCESS: two readings, no source decides, and a wrong one exposes member data.")
+
+    def spec(self, lines):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. x", "\n".join(lines))
+
+    def test_a_well_formed_marker_passes(self):
+        self.assertEqual(check_text(self.spec([self.OK.format(n=1)])), [])
+
+    def test_a_bad_class_or_no_recommendation_fails(self):
+        for bad in (self.OK.format(n=1).replace("ACCESS", "MONEY"),
+                    self.OK.format(n=1).replace("Recommended: a, because the role table says so.", "Recommended: NIL."),
+                    "- Assumption: the export is admin only. COSTLY: ACCESS"):
+            with self.subTest(line=bad):
+                f = check_text(self.spec([bad]))
+                self.assertTrue(any("COSTLY" in x for x in f), f)
+
+    def test_at_most_three(self):
+        self.assertEqual(check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3)])), [])
+        f = check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3, 4)]))
+        self.assertTrue(any("at most 3" in x for x in f), f)
+
+    def test_a_task_card_question_may_carry_it(self):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "task.md").read_text(encoding="utf-8"))
+        text = re.sub(r"^- Q-x:.*$", "- Q-1: Delete or archive old rows? Options: (a) archive (b) delete. Recommended: a, "
+                      "because nothing reads them. COSTLY: DATA: a delete cannot be undone.", text, flags=re.M)
+        self.assertEqual(check_text(text), [])
 
 
 if __name__ == "__main__":
