@@ -85,6 +85,14 @@ test('where the panel is off, /tempo:panel runs its markdown command instead of 
   expect(runs).toEqual([])
 })
 
+test('/tempo:panel takes <project>/<id> and says when an id names no task', async ($, on) => {
+  const clock = engine(on, [], [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect((await $.command.run({ ...RUN, args: 'app/C-1' })).text).toBe('TEMPO panel opened.')
+  expect((await $.command.run({ ...RUN, args: 'nope/C-1' })).text).toBe('TEMPO panel opened. No listed TEMPO task nope/C-1; showing the list.')
+})
+
 test('a fleet worker (interactive, TEMPO_FLEET set) gets nothing', async ($, on) => {
   const runs: string[][] = []
   const status: (string | undefined)[] = []

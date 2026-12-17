@@ -7,6 +7,7 @@ import {
   notes,
   resumeFill,
   seenOf,
+  findTasks,
   label,
   statusText,
   toPrs,
@@ -130,6 +131,20 @@ test('the tool text lists by section and details one task', () => {
   expect(describe(tasks, meta, 'X-9')).toContain('No listed TEMPO task X-9')
   expect(describe([], { ...meta, isMissing: true })).toContain('tempo_dash.py was not found')
   expect(describe([], { ...meta, at: 0 })).toContain('no read yet')
+})
+
+test('a task is found by <project>/<id>, and a bare id two projects share names both', () => {
+  const tasks = toTasks(body())
+  const twin = { ...tasks[3]!, tag: 'e00000000001', checkout: 'other', dir: '/other/.tempo/T-3' }
+  const both = [...tasks, twin]
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
+  expect(findTasks(both, 'other/T-3').map(t => t.tag)).toEqual(['e00000000001'])
+  expect(findTasks(both, 'r/T-3').map(t => t.tag)).toEqual(['d00000000001'])
+  expect(findTasks(both, 'T-3').length).toBe(2)
+  expect(describe(both, meta, 'T-3')).toBe('T-3 is in several projects: r/T-3, other/T-3. Name one as <project>/<id>.')
+  expect(describe(both, meta, 'other/T-3').split('\n')[0]).toContain('other/T-3 ')
+  expect(describe(both, meta, 'nope/T-3')).toContain('Listed: ws/W-1, app/C-1, r/T-2, r/T-3, other/T-3.')
+  expect(describe(tasks, meta, 'W-1')).toContain('Children: app/C-1 ')
 })
 
 test('open PRs keep the merge order the script gave', () => {

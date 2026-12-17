@@ -133,6 +133,19 @@ export function label(t: Pick<PanelTask, 'task' | 'checkout'>): string {
   return t.checkout ? `${t.checkout}/${t.task}` : t.task
 }
 
+// The tasks an id names: `<checkout>/<id>` (the label) names one task, a bare id or tag every task that carries it, so a
+// T-NNN that two projects share comes back twice and the caller says so instead of picking one.
+export function findTasks(tasks: PanelTask[], id: string): PanelTask[] {
+  const want = id.trim()
+  if (!want) return []
+  if (want.includes('/')) return tasks.filter(x => label(x) === want)
+  return tasks.filter(x => x.task === want || x.tag === want)
+}
+
+export function several(id: string, found: PanelTask[]): string {
+  return `${id} is in several projects: ${found.map(label).join(', ')}. Name one as <project>/<id>.`
+}
+
 // The status line: what needs you and what runs; nothing when neither. Claude Code already shows the plugin's name in
 // front of it, so it does not repeat TEMPO.
 export function statusText(tasks: PanelTask[]): string | undefined {
@@ -231,8 +244,10 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
   if (!meta.at) return `TEMPO panel: no read yet${meta.error ? ' (' + meta.error + ')' : ''}.`
   const age = meta.error ? ` The last read failed: ${meta.error}.` : ''
   if (id) {
-    const t = tasks.find(x => x.task === id || x.tag === id)
-    if (!t) return `No listed TEMPO task ${id}. Listed: ${tasks.map(x => x.task).join(', ') || 'none'}.${age}`
+    const found = findTasks(tasks, id)
+    if (found.length > 1) return several(id, found) + age
+    const t = found[0]
+    if (!t) return `No listed TEMPO task ${id}. Listed: ${tasks.map(label).join(', ') || 'none'}.${age}`
     const out = [
       line(t),
       `Folder: ${t.dir}`,
@@ -244,7 +259,7 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     if (t.issues.length) out.push(`Issues: ${t.issues.join('; ')}`)
     for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
     const kids = childrenOf(tasks, t.tag)
-    if (kids.length) out.push('Children: ' + kids.map(k => `${k.task} ${k.stage}/${k.status}`).join(', '))
+    if (kids.length) out.push('Children: ' + kids.map(k => `${label(k)} ${k.stage}/${k.status}`).join(', '))
     out.push(`Resume with /tempo:resume ${t.task} [answer]`)
     return out.join('\n') + age
   }

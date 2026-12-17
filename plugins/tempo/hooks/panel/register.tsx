@@ -16,12 +16,14 @@ import {
   canResume,
   childrenOf,
   describe,
+  findTasks,
   fit,
   label,
   followUpFill,
   notes,
   resumeFill,
   seenOf,
+  several,
   statusText,
   toPrs,
   toTasks,
@@ -201,17 +203,21 @@ export const register: Register = on => {
   // /tempo:panel is commands/panel.md, so it is named like every other TEMPO command (a mod's own command cannot hold a
   // colon). Where the panel runs, this answers it without `next`: the pane opens and no prompt reaches the model. Where it
   // does not (`claude -p`, a fleet worker, the scripts missing), the command's markdown runs and says why.
+  // The markdown cannot be started by the model (disable-model-invocation), so it only ever runs through this hook.
   on('command.run', { command: 'tempo:panel' }, async ($, e, next) => {
     if (!run.isOn) return next(e)
     const id = String(e.args ?? '').trim()
+    let note = ''
     if (id) {
-      const t = (await read($, tasksAtom)).find(x => x.task === id || x.tag === id)
-      await update($, selectedAtom, () => (t ? t.tag : null))
+      const found = findTasks(await read($, tasksAtom), id)
+      if (found.length > 1) note = ' ' + several(id, found)
+      else if (!found.length) note = ` No listed TEMPO task ${id}; showing the list.`
+      await update($, selectedAtom, () => (found.length === 1 && found[0] ? found[0].tag : null))
     }
     await $.ui.open({ id: PANE, title: TITLE, focus: true })
     poke($)
-    return { text: 'TEMPO panel opened.' }
-  })
+    return { text: 'TEMPO panel opened.' + note }
+  }).catch(() => ({ text: 'TEMPO panel: the pane could not open here. /tempo:dash shows the same tasks in the browser.' }))
 
   on('tool.run', { tool: 'mcp__tempo__tasks' }, async ($, e) => {
     if (run.isOn && !(await read($, metaAtom)).at) await refresh($)
