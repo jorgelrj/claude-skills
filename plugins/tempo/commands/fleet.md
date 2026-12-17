@@ -10,6 +10,7 @@ TEMPO fleet: $ARGUMENTS
    - `<fleet>` is `python3 <orch>/scripts/tempo_fleet.py` (orchestrator 0.22). Standard library only, plus `hc` or `tmux` when present. Its docstring lists every subcommand.
    - `<cfg>` is `uv run --quiet <orch>/../config/scripts/tempo_config.py` when `uv` is on PATH, else `python3 <orch>/../config/scripts/tempo_config.py` (orchestrator 0.7).
    - Write each one out in full in every command. Never keep one in a shell variable: zsh does not split it into words, and the `guard_spawn.py` hook denies it (orchestrator 0.5.1).
+   - After a compaction, re-read only this command. TEMPO's reminder may list the workers' tasks and point at the orchestrator: those tasks run in the workers' sessions, so leave them alone and do not load it.
 2. Control words. IF the words above start with one of these, THEN run it, show me what it printed, and stop here:
    - `status [KEY]`: `<fleet> status [KEY]`. With a KEY that waits on a question, also show me the question, options and recommendation from the file its `TEMPO WAITING:` line names.
    - `answer KEY <text>`: `<fleet> answer KEY -- <text>`. It types `/tempo:resume <task> <text>` into the worker's session, or starts a new run with it.
