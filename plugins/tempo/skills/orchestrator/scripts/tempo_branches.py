@@ -38,7 +38,9 @@ it works in that checkout, which must share --repo's git directory. It fetches f
              KEPT and named. One is removed only when it is not locked and `git status` lists nothing (ignored
              files, such as setup's links, do not count, but each is named on an IGNORED line). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
-             file written after the check; its reason is printed. A task worktree whose folder is gone is removed
+             file written after the check; its reason is printed. Git refuses every worktree with initialized
+             submodules (setup fills them), so such a worktree is checked again after teardown, its submodules
+             included, and removed with --force only when that check is clean. A task worktree whose folder is gone is removed
              by its path alone: never a repo-wide `git worktree prune`.
   work-order and repro branches (the state's and the patterns'): prune's rules against their task branch, or
              their content is in the base (below). A pushed one is kept.
@@ -426,6 +428,19 @@ def ignored_files(path):
     return [rel for rel in r.stdout.splitlines() if rel and not Path(path, rel.rstrip("/")).is_symlink()]
 
 
+def worktree_status(path):
+    """`git status --porcelain` of worktree `path`, every untracked file and every submodule change listed (a
+    submodule's own config may set ignore=all). Ignored files are not listed."""
+    return git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", check=False)
+
+
+def has_submodules(path):
+    """True when worktree `path` has initialized submodules: their git dirs sit in the worktree's own git dir under
+    modules/, and git then refuses `git worktree remove` without --force."""
+    r = git(path, "rev-parse", "--absolute-git-dir", check=False)
+    return r.returncode == 0 and Path(r.stdout.strip(), "modules").is_dir()
+
+
 def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry):
     """Remove the task's own clean worktrees: directly under wroot (git.worktree_root) and named for one of ids.
     Returns the branches they held. A worktree anywhere else that holds one of the task's branches is kept."""
@@ -463,7 +478,7 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
                 print(f"REMOVED {path} ({what}; folder already gone)")
             freed.add(w["branch"])
             continue
-        st = git(path, "status", "--porcelain", "--untracked-files=all", check=False)  # ignored files not listed
+        st = worktree_status(path)  # ignored files not listed
         if st.returncode != 0:
             print(f"KEPT {path} (git status failed: {st.stderr.strip()[:120]})")
             continue
@@ -481,6 +496,22 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
         why = run_teardown(repo, cfg, path)
         if why:
             print(f"KEPT {path} ({why})")
+            continue
+        if has_submodules(path):
+            # git refuses any worktree whose submodules were initialized, clean or not, and only --force gets past
+            # that, which also skips git's own clean check. So check again here, after teardown, submodules included.
+            st = worktree_status(path)
+            if st.returncode != 0 or st.stdout.strip():
+                print(f"KEPT {path} (has submodules, and after teardown "
+                      + (f"git status failed: {st.stderr.strip()[:120]})" if st.returncode != 0 else
+                         f"{len(st.stdout.splitlines())} uncommitted or untracked paths)"))
+                continue
+            r = git(repo, "worktree", "remove", "--force", path, check=False)
+            if r.returncode != 0:
+                print(f"KEPT {path} (git worktree remove refused: {' '.join(r.stderr.split())[:200]})")
+                continue
+            print(f"REMOVED {path} ({what}; with its submodules, clean after teardown)")
+            freed.add(w["branch"])
             continue
         # no --force: git removes a worktree whose only extra files are ignored (setup's links), and refuses one
         # that gained a modified or untracked file after the check above (during teardown, say)

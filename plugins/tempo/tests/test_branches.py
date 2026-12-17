@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 import json
 import re
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -506,6 +507,92 @@ class Finish(unittest.TestCase):
         self.assertIn("git is older than 2.38, so the landed check cannot run", o)
         self.assertNotIn("WOULD-DELETE origin/", o)
 
+
+
+class FinishSubmodules(unittest.TestCase):
+    """A repo with a submodule: `<cfg> setup` fills it in the task's worktree, and git then refuses a plain
+    `git worktree remove` of that worktree. finish removes it all the same, and only when it is clean."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin" / "gh").write_text(GH_PRS)
+        (self.tmp / "bin" / "gh").chmod(0o755)
+        (self.tmp / "prs.json").write_text("[]")
+        self.env = {**os.environ, "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+        sub, self.repo, origin = self.tmp / "sub", self.tmp / "repo", self.tmp / "origin.git"
+        self.git(self.tmp, "init", "-q", "-b", "main", str(sub))
+        (sub / "lib.txt").write_text("sub\n")
+        self.git(sub, "add", "lib.txt")
+        self.git(sub, "commit", "-q", "-m", "sub")
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(origin))
+        self.git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")
+        self.git(self.repo, "submodule", "add", "-q", str(sub), "libs/sub")
+        self.git(self.repo, "commit", "-q", "-m", "base")
+        self.git(self.repo, "remote", "add", "origin", str(origin))
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "branch", "feat/PD-9")  # its content is in origin/main
+        (self.repo / ".tempo" / "T-009").mkdir(parents=True)
+        (self.repo / ".tempo" / "T-009" / "state.json").write_text(json.dumps(
+            {"stage": "DONE", "task_branch": "feat/PD-9", "base_branch": "main"}))
+        self.wt = self.repo / ".tempo" / "worktrees" / "T-009-int"
+        self.git(self.repo, "worktree", "add", "-q", str(self.wt), "feat/PD-9")
+        self.cfg = f"{sys.executable} {SCRIPTS.parent.parent / 'config' / 'scripts' / 'tempo_config.py'}"
+        setup = subprocess.run([*shlex.split(self.cfg), "--repo", str(self.repo), "setup", "--worktree", str(self.wt)],
+                               capture_output=True, text=True, env=self.env)
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        self.assertIn("submodule update --init --recursive", setup.stdout)
+        subprocess.run(["bash", "-ec", setup.stdout], check=True, cwd=self.repo, env=self.env, capture_output=True)
+        self.assertEqual((self.wt / "libs" / "sub" / "lib.txt").read_text(), "sub\n")
+        plain = subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", str(self.wt)], capture_output=True,
+                               text=True, env=self.env)
+        self.assertNotEqual(plain.returncode, 0)  # what finish works around: git refuses it, clean as it is
+        self.assertIn("submodules", plain.stderr)
+
+    def git(self, cwd, *a):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                              capture_output=True, text=True, env=self.env).stdout.strip()
+
+    def finish(self, *extra):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "finish", "--repo", str(self.repo),
+                            "--task", str(self.repo / ".tempo" / "T-009"), "--cfg", self.cfg, *extra],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout + r.stderr
+
+    def test_a_clean_worktree_with_filled_submodules_is_removed(self):
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
+        self.assertFalse(self.wt.exists())
+        self.assertNotIn(str(self.wt), self.git(self.repo, "worktree", "list"))
+
+    def test_a_change_inside_a_submodule_keeps_the_worktree(self):
+        (self.wt / "libs" / "sub" / "new.txt").write_text("precious")
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (1 uncommitted or untracked paths)", o)
+        self.assertEqual((self.wt / "libs" / "sub" / "new.txt").read_text(), "precious")
+
+    def test_a_submodule_set_to_ignore_all_still_counts(self):
+        self.git(self.wt, "config", "-f", ".gitmodules", "submodule.libs/sub.ignore", "all")
+        self.git(self.wt, "commit", "-q", "-am", "ignore all")  # the task branch moves: keep it in origin/main
+        self.git(self.repo, "push", "-q", "origin", "feat/PD-9:main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        (self.wt / "libs" / "sub" / "lib.txt").write_text("edited")
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (1 uncommitted or untracked paths)", o)
+        self.assertTrue(self.wt.is_dir())
+
+    def test_a_file_written_into_a_submodule_during_teardown_keeps_the_worktree(self):
+        stub = self.tmp / "cfg.py"
+        stub.write_text("import sys\nw = sys.argv[sys.argv.index('--worktree') + 1]\n"
+                        "print(f'echo precious > {w}/libs/sub/late.txt')\n")
+        self.cfg = f"{sys.executable} {stub}"
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (has submodules, and after teardown 1 uncommitted or untracked paths)", o)
+        self.assertEqual((self.wt / "libs" / "sub" / "late.txt").read_text().strip(), "precious")
 
 
 class Prune(unittest.TestCase):
