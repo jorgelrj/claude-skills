@@ -90,10 +90,15 @@ LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\ttur
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
             "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
             "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True}
-# The last lines of a session's screen when the account hit its usage limit. Only the tail is read, and only while
-# the session is not working, so a task that talks about limits does not trip it.
-LIMIT_RE = re.compile(r"(?i)(hit your (usage )?limit|usage limit reached|limit will reset|limit reached\b.*reset|"
-                      r"out of (extra )?usage|\blimit\b[^\n]{0,40}\bresets?\b)")
+# Claude Code's usage-limit banner ("You've hit your limit · resets 3:30pm (UTC)", "Claude usage limit reached.",
+# "5-hour limit reached ∙ resets 3pm", "Your limit will reset at 5pm"). A line counts only when the banner starts it
+# (after the UI's glyphs) and the line is short, and only the last lines of an idle session are read, so a task, a
+# spec or a diff that talks about limits and resets does not trip it.
+LIMIT_LINE_RE = re.compile(r"(?i)^(?:claude (?:ai )?usage limit reached|usage limit reached|"
+                           r"you(?:'|\u2019)?ve hit your (?:usage |session |weekly |opus |sonnet )?limit|"
+                           r"(?:5-hour|weekly|session|opus|sonnet)(?: usage)? limit reached|"
+                           r"you(?:'|\u2019)?re out of (?:extra )?usage|(?:your )?limit will reset)\b")
+LIMIT_LINE_MAX = 120
 RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?"
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
@@ -651,7 +656,7 @@ def read_run_log(rec):
 
     A `claude -p` run ends with one summary event; the run is read from where it began (log_offset). The account
     refused the run when a rate-limit event says so, when the API answered 429, or when the summary's text reads
-    like the limit message a live session shows (LIMIT_RE, the same test as the screen)."""
+    like the limit banner a live session shows (limit_line, the same test as the screen)."""
     out = {"limit": False, "resets_at": None, "usd": None, "turns": 0, "denied": 0, "error": None}
     try:
         with open(log_path(rec["key"], "jsonl"), encoding="utf-8", errors="replace") as f:
@@ -678,17 +683,29 @@ def read_run_log(rec):
     if summary.get("is_error"):
         said = summary.get("result") if isinstance(summary.get("result"), str) else ""
         out["error"] = (said.strip()[:300] or str(summary.get("subtype") or "error"))
-        if summary.get("api_error_status") == 429 or LIMIT_RE.search(said):
+        if summary.get("api_error_status") == 429 or limit_line(said) is not None:
             out["limit"] = True
     return out
 
 
+def limit_line(text):
+    """The index of the last line of `text` that is Claude Code's usage-limit banner, or None."""
+    lines = text.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        line = re.sub(r"^[\W_]+", "", lines[i]).strip()
+        if line and len(line) <= LIMIT_LINE_MAX and LIMIT_LINE_RE.match(line):
+            return i
+    return None
+
+
 def screen_limit(text):
-    """(hit, reset epoch or None) from the last lines of a session's screen."""
-    tail = "\n".join([x for x in text.splitlines() if x.strip()][-8:])
-    if not LIMIT_RE.search(tail):
+    """(hit, reset epoch or None) from the last lines of a session's screen. The reset time is read from the banner
+    line and the lines after it only."""
+    tail = [x for x in text.splitlines() if x.strip()][-8:]
+    at = limit_line("\n".join(tail))
+    if at is None:
         return False, None
-    m = RESET_RE.search(tail)
+    m = RESET_RE.search("\n".join(tail[at:]))
     if not m:
         return True, None
     day, hour, minute, ampm, tz = m.groups()
@@ -1054,6 +1071,11 @@ def session_step(rec):
         if hasattr(b, "wait") and b.wait(rec, poll_seconds(rec)):
             return 0  # the turn ended (or the wait checked in): look again at once
         return poll_seconds(rec)
+    # CI-WAIT first: the worker sits idle while its own watcher runs, and its screen is task text, not a limit.
+    if st and st.get("stage") == "CI-WAIT":
+        if rec["status"] != "CI-WAIT":
+            update(rec["key"], status="CI-WAIT", reason=st.get("next"))
+        return poll_seconds(rec)
     screen = b.read(rec, 40)
     hit, reset = screen_limit(screen)
     if hit:
@@ -1062,10 +1084,6 @@ def session_step(rec):
         line = [x for x in screen.splitlines() if "TEMPO WAITING:" in x][-1].strip()
         rec = update(rec["key"], status="WAITING", reason=line) or rec
         tell(rec, "WAITING", line)
-        return poll_seconds(rec)
-    if st and st.get("stage") == "CI-WAIT":
-        if rec["status"] != "CI-WAIT":
-            update(rec["key"], status="CI-WAIT", reason=st.get("next"))
         return poll_seconds(rec)
     stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
     if now() - quiet_since(rec) > stall:

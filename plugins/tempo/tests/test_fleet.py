@@ -593,6 +593,26 @@ class Hc(Base):
         self.assertNotIn("CI-WAIT", tempo_fleet.SLOT)
         self.assertEqual(rec["runs"], [])
 
+    def test_an_idle_ci_wait_session_whose_screen_talks_about_limits_is_no_usage_limit(self):
+        screen = ("⏺ CI-WAIT: watching PR 7. Spec D-2: per-user limit, counter resets at 0:00 UTC.\n"
+                  "⏺ The export retries when the API rate limit resets.\n> ")
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 9, "screen": screen}}}))
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        tempo_fleet.tick(self.record(terminal="t1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "CI-WAIT")
+        self.assertEqual(rec.get("limits_hit") or 0, 0)
+        self.assertIsNone(tempo_fleet.limit_until())
+        self.assertEqual(self.hc()["sent"], [])
+        # even a real banner on a CI-WAIT screen does not stop the fleet: the watcher runs, nothing is typed in
+        self.set_hc("t1", screen="You've hit your limit · resets 3pm (UTC)\n")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "CI-WAIT")
+        self.assertIsNone(tempo_fleet.limit_until())
+
 
 class Screen(unittest.TestCase):
     def test_limit_lines_and_reset_times(self):
@@ -610,6 +630,24 @@ class Screen(unittest.TestCase):
         hit, at = tempo_fleet.screen_limit("Your limit will reset at 5pm")
         self.assertTrue(hit)
         self.assertEqual(dt.datetime.fromtimestamp(at).astimezone().hour, 17)
+
+    def test_task_text_about_limits_and_resets_is_not_a_limit(self):
+        for text in ("⏺ Done. The export now retries when the API rate limit resets (Retry-After).\n> ",
+                     "⏺ CI-WAIT: watching PR 42. Spec D-2: per-user limit, counter resets at 0:00 UTC.\n> ",
+                     "⏺ Spec §1 D-3: the upload limit reached; reset by admin\n> ",
+                     "+ // when the limit is hit the window resets at 0\n> ",
+                     "⏺ Usage limit reached handling: " + "the client backs off and retries later " * 4 + "\n> "):
+            self.assertEqual(tempo_fleet.screen_limit(text), (False, None), text)
+
+    def test_the_banner_counts_behind_the_ui_glyphs_and_its_reset_is_read_from_it(self):
+        import datetime as dt
+        hit, at = tempo_fleet.screen_limit("⏺ counter resets at 9am\n  ⎿  You\u2019ve hit your limit · resets 3pm (UTC)\n> ")
+        self.assertTrue(hit)
+        self.assertEqual(dt.datetime.fromtimestamp(at, dt.timezone.utc).hour, 15)  # not the 9am in the task text
+        self.assertTrue(tempo_fleet.screen_limit("5-hour limit reached ∙ resets 3pm")[0])
+        self.assertTrue(tempo_fleet.screen_limit("Weekly limit reached ∙ resets Oct 9, 10am")[0])
+        self.assertTrue(tempo_fleet.screen_limit("You're out of extra usage · resets 4pm")[0])
+        self.assertEqual(tempo_fleet.screen_limit("Claude AI usage limit reached|1700000000"), (True, None))
 
 
 class RunLog(Base):
