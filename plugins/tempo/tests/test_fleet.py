@@ -209,13 +209,20 @@ class Base(unittest.TestCase):
         tempo_fleet.Headless.proc = None
 
     def kill_supervisors(self):
+        """End this test's supervisors and workers, and only those. A record keeps the pid of a run that ended long
+        ago; on a busy machine that pid soon names another process group (another test run's supervisor, or one of
+        yours), so each pid is checked against its command line before its group is killed."""
         for r in tempo_fleet.records():
-            for pid in (r.get("supervisor_pid"), r.get("pid")):
-                if pid:
-                    try:
-                        os.killpg(int(pid), 9)
-                    except (OSError, ValueError):
-                        pass
+            mine = []
+            if r.get("supervisor_pid") and tempo_fleet.sup_alive(r):
+                mine.append(r["supervisor_pid"])
+            if r.get("pid") and r.get("session_id") and tempo_fleet.Headless.ours(r):
+                mine.append(r["pid"])
+            for pid in mine:
+                try:
+                    os.killpg(int(pid), 9)
+                except (OSError, ValueError):
+                    pass
 
     def fleet(self, *args, code=0):
         r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), *map(str, args)], capture_output=True, text=True,
@@ -398,6 +405,60 @@ class Hc(Base):
         self.assertEqual((cells[1], cells[2], cells[7], cells[13]), ("PD-2", "T-001", "DONE", "https://github.com/o/r/pull/3"))
         self.eventually(lambda: "T-001 DONE: https://github.com/o/r/pull/3" in self.notes())
 
+    def test_an_answered_question_is_not_reported_again_while_the_resume_catches_up(self):
+        # The resume typed into the session syncs the base before it clears the wait: state.json still shows the
+        # question for a while. That must not flip the worker back to WAITING, notify you again or take a second answer.
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "done", "turn": 3, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
+        tempo_fleet.tick(rec)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        self.assertEqual(self.notes().count("TEMPO WAITING"), 1)
+        tempo_fleet.wake(tempo_fleet.load("K-1"), "take a")  # what `answer` does
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 take a"]])
+        for status in ("working", "idle"):  # the session works on the resume, then sits between turns
+            self.set_hc("t1", status=status)
+            tempo_fleet.tick(tempo_fleet.load("K-1"))
+            self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING", status)
+        self.assertEqual(self.notes().count("TEMPO WAITING"), 1)
+        self.fleet("answer", "K-1", "--", "again", code=1)  # not waiting: no second answer goes in
+        self.assertEqual(len(self.hc()["sent"]), 1)
+        # A new question (another file) is reported as usual.
+        (d / "esc-2.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-2.md")
+        self.set_hc("t1", status="done")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING")
+        self.assertIn("esc-2.md", rec["reason"])
+        self.assertIsNone(rec.get("answered"))
+        self.assertEqual(self.notes().count("TEMPO WAITING"), 2)
+        # Once the wait clears, the marker goes, so the same file asked again later counts again.
+        tempo_fleet.wake(rec, "take b")
+        self.state("wait", d, "--clear")
+        self.set_hc("t1", status="idle")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertIsNone(tempo_fleet.load("K-1").get("answered"))
+
+    def test_an_answer_that_starts_a_new_session_is_not_reported_again_either(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(status="WAITING", task="T-001", task_dir=str(d))
+        rec = tempo_fleet.wake(rec, "take a")  # no live session: the answer relaunches
+        self.assertEqual(rec["status"], "RELAUNCH")
+        tempo_fleet.tick(rec)
+        self.assertIn("/tempo:resume T-001 take a", self.hc()["terms"]["t2"]["argv"])
+        self.set_hc("t2", status="idle")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
+        self.assertNotIn("TEMPO WAITING", self.notes())
+
     def test_a_terminal_without_this_runs_labels_is_never_typed_into_or_ended(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "someone-else"}, "state": "live",
@@ -502,6 +563,43 @@ class Screen(unittest.TestCase):
         hit, at = tempo_fleet.screen_limit("Your limit will reset at 5pm")
         self.assertTrue(hit)
         self.assertEqual(dt.datetime.fromtimestamp(at).astimezone().hour, 17)
+
+
+class RunLog(Base):
+    def log(self, *events, offset_events=()):
+        p = tempo_fleet.log_path("K-1", "jsonl")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        before = "".join(json.dumps(e) + "\n" for e in offset_events)
+        p.write_text(before + "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in events))
+        return {"key": "K-1", "log_offset": len(before.encode())}
+
+    def test_the_run_summary_gives_turns_cost_denials_and_error(self):
+        old = [{"type": "result", "num_turns": 50, "total_cost_usd": 9.0, "permission_denials": [{}, {}]}]
+        rec = self.log({"type": "system"}, "not json", [1, 2],
+                       {"type": "result", "is_error": True, "subtype": "error_during_execution", "result": "boom",
+                        "num_turns": 3, "total_cost_usd": 0.5, "permission_denials": [{"tool_name": "Bash"}]},
+                       offset_events=old)
+        self.assertEqual(tempo_fleet.read_run_log(rec), {"limit": False, "resets_at": None, "usd": 0.5, "turns": 3,
+                                                         "denied": 1, "error": "boom"})
+        self.assertEqual(tempo_fleet.read_run_log({"key": "nope"})["turns"], 0)
+
+    def test_a_refused_run_is_a_limit_and_a_turn_or_cost_cap_is_not(self):
+        rec = self.log({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1}},
+                       {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1700000000}},
+                       {"type": "result", "is_error": True, "result": "x"})
+        got = tempo_fleet.read_run_log(rec)
+        self.assertEqual((got["limit"], got["resets_at"]), (True, 1700000000))
+        rec = self.log({"type": "result", "is_error": True, "api_error_status": 429, "result": "x"})
+        self.assertTrue(tempo_fleet.read_run_log(rec)["limit"])
+        rec = self.log({"type": "result", "is_error": True, "result": "You've hit your limit · resets 3pm"})
+        self.assertTrue(tempo_fleet.read_run_log(rec)["limit"])
+        rec = self.log({"type": "result", "is_error": True, "subtype": "error_max_turns",
+                        "result": "Reached the max turns limit"})
+        got = tempo_fleet.read_run_log(rec)
+        self.assertFalse(got["limit"])
+        self.assertEqual(got["error"], "Reached the max turns limit")
+        rec = self.log({"type": "result", "is_error": True, "subtype": "error_max_budget_usd"})
+        self.assertEqual(tempo_fleet.read_run_log(rec)["error"], "error_max_budget_usd")
 
 
 class Headless(Base):

@@ -258,6 +258,13 @@ def waiting_line(rec, st):
     return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
 
 
+def asked(st):
+    """The question state.json waits on (stage and file), else None."""
+    if not st or st.get("status") != "WAITING-ON-JORGE":
+        return None
+    return f"{st.get('stage')}|{st.get('waiting') or ''}"
+
+
 def quiet_since(rec):
     """The newest write to the task's state or history, else the launch."""
     times = [rec.get("launched") or rec["created"], rec.get("last_working") or 0]
@@ -633,37 +640,39 @@ def choose_backend(forced="auto"):
 # ---------------------------------------------------------------- stream-json (headless)
 
 def read_run_log(rec):
-    """What the newest headless run's stream-json says: limit reset, cost, turns, denials, error."""
+    """What the newest headless run's stream-json says: limit reset, cost, turns, denials, error.
+
+    A `claude -p` run ends with one summary event; the run is read from where it began (log_offset). The account
+    refused the run when a rate-limit event says so, when the API answered 429, or when the summary's text reads
+    like the limit message a live session shows (LIMIT_RE, the same test as the screen)."""
     out = {"limit": False, "resets_at": None, "usd": None, "turns": 0, "denied": 0, "error": None}
-    p = log_path(rec["key"], "jsonl")
     try:
-        with open(p, encoding="utf-8", errors="replace") as f:
+        with open(log_path(rec["key"], "jsonl"), encoding="utf-8", errors="replace") as f:
             f.seek(rec.get("log_offset") or 0)
-            lines = f.read().splitlines()
+            events = []
+            for raw in f:
+                try:
+                    events.append(json.loads(raw))
+                except ValueError:
+                    pass
     except OSError:
         return out
-    for line in lines:
-        try:
-            o = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(o, dict):
-            continue
-        if o.get("type") == "rate_limit_event":
-            info = o.get("rate_limit_info") or {}
-            if info.get("status") == "rejected":
-                out["limit"] = True
-                out["resets_at"] = info.get("resetsAt") or out["resets_at"]
-        elif o.get("type") == "result":
-            if o.get("total_cost_usd") is not None:
-                out["usd"] = o["total_cost_usd"]
-            out["turns"] += o.get("num_turns") or 0
-            out["denied"] += len(o.get("permission_denials") or [])
-            if o.get("is_error"):
-                text = f"{o.get('result') or ''} {' '.join(map(str, o.get('errors') or []))}"
-                out["error"] = text.strip()[:300] or o.get("subtype") or "error"
-                if o.get("api_error_status") == 429 or ("limit" in text.lower() and not str(o.get("subtype", "")).startswith("error_max")):
-                    out["limit"] = True
+    events = [e for e in events if isinstance(e, dict)]
+    refused = [e.get("rate_limit_info") or {} for e in events if e.get("type") == "rate_limit_event"]
+    refused = [i for i in refused if i.get("status") == "rejected"]
+    if refused:
+        out["limit"], out["resets_at"] = True, next((i["resetsAt"] for i in reversed(refused) if i.get("resetsAt")), None)
+    summary = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    if summary is None:
+        return out
+    out["usd"] = summary.get("total_cost_usd")
+    out["turns"] = int(summary.get("num_turns") or 0)
+    out["denied"] = len(summary.get("permission_denials") or [])
+    if summary.get("is_error"):
+        said = summary.get("result") if isinstance(summary.get("result"), str) else ""
+        out["error"] = (said.strip()[:300] or str(summary.get("subtype") or "error"))
+        if summary.get("api_error_status") == 429 or LIMIT_RE.search(said):
+            out["limit"] = True
     return out
 
 
@@ -838,6 +847,9 @@ def handle_limit(rec, resets_at):
 def wake(rec, words=None):
     """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run."""
     rec = load(rec["key"]) or rec
+    # The session's resume clears the wait only after its base sync: until then state.json still shows the
+    # question this answer is for. Remember which one, so it is neither reported nor answered twice.
+    answered = asked(task_state(rec)) if words else None
     if rec.get("task"):
         message = f"/tempo:resume {rec['task']}" + (f" {words}" if words else "")
     else:
@@ -850,10 +862,11 @@ def wake(rec, words=None):
                 b.send(rec, message)
                 log(rec["key"], f"sent: {message[:200]}")
                 return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
-                              notified=None) or rec
+                              notified=None, answered=answered) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
-    return update(rec["key"], status="RELAUNCH", pending=message, limit_until=None, notified=None, wake=True) or rec
+    return update(rec["key"], status="RELAUNCH", pending=message, limit_until=None, notified=None, wake=True,
+                  answered=answered) or rec
 
 
 def ci_step(rec, st):
@@ -950,6 +963,9 @@ def session_step(rec):
         tell(rec, "STALLED", str(e))
         return None
     st = task_state(rec)
+    question = asked(st)
+    if rec.get("answered") and rec["answered"] != question:
+        rec = update(rec["key"], answered=None) or rec  # the answered question is gone: a new one counts again
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
@@ -975,7 +991,7 @@ def session_step(rec):
         rec = update(rec["key"], status="STALLED", reason=f"the session ended {where}") or rec
         tell(rec, "STALLED", rec["reason"])
         return None
-    if st and st.get("status") == "WAITING-ON-JORGE":
+    if question and rec.get("answered") != question:
         line = waiting_line(rec, st) or "a question"
         rec = update(rec["key"], status="WAITING", reason=line) or rec
         tell(rec, "WAITING", line)
