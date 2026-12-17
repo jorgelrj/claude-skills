@@ -5,7 +5,7 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
-## Unreleased
+## /tempo:fleet loads only the triage rubric, not the whole orchestrator (0.46.4)
 
 - **`/tempo:fleet` no longer loads the whole orchestrator (#187).** Its step 1 loaded the full stage machine (sections 1 to 13) only for its paths, in a session that never builds, reviews or ships anything itself. It now loads only the triage rubric and writes out what it uses: `<orch>` (found from the rubric's folder), `<fleet>` (0.22), `<cfg>` (0.7) and the no-shell-variable rule (0.5.1). No fleet path needs the stage machine: each worker drives its task in its own session, and `--onto`, the one entry that would, is refused. Orchestrator 0.22 says to keep fleet step 1 in step with those lines. A test checks that fleet step 1 matches orchestrator 0.7 and 0.22 word for word. After a compaction, the fleet session re-reads only its command, though TEMPO's reminder may list its workers' tasks.
 
