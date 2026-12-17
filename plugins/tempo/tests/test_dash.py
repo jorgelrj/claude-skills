@@ -634,6 +634,15 @@ class LivePrs(Base):
         lines = tempo_dash.prs_lines(tempo_dash.prs_body([str(self.root)]))
         self.assertEqual(lines, ["  o/app#4  T-1  MERGED  green 2  pending 0  red 0  (recorded OPEN: /tempo:cleanup records it)",
                                  "PRS: 1 open, 1 answered by GitHub"])
+        # GitHub said MERGED: once that look is stale it is not asked about again, nor counted open, though
+        # state.json still records it OPEN (only /tempo:cleanup writes that)
+        cache = json.loads(tempo_dash.LIVE_FILE.read_text())
+        for u in cache:
+            cache[u].update(at=cache[u]["at"] - 200, error="gh: HTTP 502")
+        tempo_dash.LIVE_FILE.write_text(json.dumps(cache))
+        calls = len(self.calls)
+        body = tempo_dash.prs_body([str(self.root)], hours=0)
+        self.assertEqual((body["prs"], body["asked"], len(self.calls)), ([], 0, calls))
 
 
 class ReviewAudit(Base):

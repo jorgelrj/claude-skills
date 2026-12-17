@@ -466,12 +466,15 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     return [out[k] for k in sorted(out)]
 
 
-def merge_order(found):
+def merge_order(found, cache=None):
     """The open PRs of the listed tasks: grouped by repo, each group in merge order (a PR after those it depends on), with
-    `depth` 1 + its deepest dependency in the same repo, else 0. Children's PRs come from their own task."""
+    `depth` 1 + its deepest dependency in the same repo, else 0. Children's PRs come from their own task. A PR that
+    GitHub's last good look (the cache) says merged or closed is left out, though state.json still records it OPEN
+    (still_open): asking gh about it again would tell nothing new."""
+    cache = live_cache() if cache is None else cache
     rows, seen = [], set()
     for t in found:
-        for e in open_prs(t["state"]):
+        for e in still_open(t["state"], cache):
             if e["url"] in seen:
                 continue
             seen.add(e["url"])

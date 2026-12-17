@@ -22,8 +22,8 @@ Each task is judged once, in `tempo_dash.py`, so the page, `list`, the panel and
 
 | Section | A task goes here when |
 |---|---|
-| NEEDS YOU | it waits on you; or it ended, but its criteria are not all met, a follow-up is ready, or one of its PRs has red CI, a conflict, has fallen behind its base, or has changes requested. A workspace parent moves here when a child does. |
-| RUNNING | it runs |
+| NEEDS YOU | it waits on you; it FAILED or was ABORTED (a worker ended with `/tempo:fleet stop` included; the reason reads `failed:` or `aborted:` and the task's next step); it is RUNNING but no live session holds it (`session gone: resume it`); or it ended, but its criteria are not all met, a follow-up is ready, or one of its PRs has red CI, a conflict, has fallen behind its base, or has changes requested. A workspace parent moves here when a child does. |
+| RUNNING | it runs, and the session that held it is not known to be gone |
 | DONE | it ended and nothing above holds. A `/tempo:qa` or `/tempo:investigate` run with no PR counts as finished; a feature or bug task that ended without a PR gets a note, not a stop. |
 
 | Chip | Reads |
@@ -41,7 +41,7 @@ A task stays listed past `--hours` while any of its PRs is not recorded MERGED o
 The Open PRs strip, and `tempo_dash.py prs`, show the open PRs of the listed tasks, grouped by repo and in `depends_on` merge order, with what GitHub says now: CI, mergeability, review.
 
 - gh runs only when something asks: the page, the panel, or `tempo_dash.py prs` (`/tempo:dash prs`) from a terminal. The strip asks only while a listed task has an open PR and the tab is visible.
-- Only open PRs are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
+- Only PRs that are neither recorded MERGED or CLOSED in `state.json` nor seen merged or closed by GitHub's last good answer are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
 - It only reads. `tempo_state.py pr <dir> refresh` (run by `/tempo:cleanup`) is what records a PR as MERGED or CLOSED in the task's state.
 
 ## Start and stop

@@ -51,8 +51,10 @@ Usage: tempo_fleet.py <command> ...
                        relaunch refuses words. A worker waiting on a question takes them as the answer;
                        without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
                        go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
-                       A PR that waits on you at pr.md (green and waiting on its merge, a --draft or HIGH-risk
-                       GATE-PR) is no question: a bare resume picks it up.
+                       A workspace child's stop (in the child's folder) is such a question, and so is a --draft or
+                       HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer it. A green PR that waits on your
+                       merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
+                       worker the fleet watches there too).
   stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
                        ABORTED through tempo_state.py. A queued worker is just dropped.
   repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
@@ -61,7 +63,7 @@ Usage: tempo_fleet.py <command> ...
 Exit 0 ok, 1 error.
 
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
-(a question for you, or a PR that waits on your merge, approval or ready), BLOCKED (a dialog or permission prompt
+(a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
 in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
 asking; a run that ends inside a CI round stalls too), LIMIT (waits for the usage limit to reset, then resumes by
 itself), CI-WAIT (the task waits on its PR's checks, or a headless worker's green PR on your merge, which the fleet
@@ -288,18 +290,27 @@ def task_state(rec):
 
 
 def waiting_line(rec, st):
-    if not st or not st.get("waiting"):
-        return None
-    return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
+    """The `TEMPO WAITING:` line of the task's open stop, or of each workspace child that waits (child_waits), one
+    per line; None when nothing waits."""
+    if st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting"):
+        return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
+    lines = [f"TEMPO WAITING: {cs.get('task')} {cs.get('stage')} {(folder / cs['waiting']).as_posix()}"
+             for folder, cs in child_waits(st) if cs.get("waiting")]
+    return "\n".join(lines) or None
 
 
 def asked(st):
     """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
     raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
-    from the one answered."""
-    if not st or st.get("status") != "WAITING-ON-JORGE":
+    from the one answered. A workspace parent that does not wait itself asks what its waiting children ask: a child's
+    stop stays in the child's folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches the parent."""
+    if not st:
         return None
-    return f"{st.get('stage')}|{st.get('waiting') or ''}|{st.get('wait_seq') or 0}"
+    if st.get("status") == "WAITING-ON-JORGE":
+        return f"{st.get('stage')}|{st.get('waiting') or ''}|{st.get('wait_seq') or 0}"
+    kids = [f"{folder}|{cs.get('stage')}|{cs.get('waiting') or ''}|{cs.get('wait_seq') or 0}"
+            for folder, cs in child_waits(st)]
+    return ("children|" + ";".join(kids)) if kids else None
 
 
 def quiet_since(rec):
@@ -339,9 +350,25 @@ def pr_of(st):
 
 
 def pr_wait(st):
-    """state.json waits on Jorge at pr.md: a PR that waits on his merge, approval or ready (orchestrator 3.12.1 step
-    2.3, a --draft or HIGH-risk GATE-PR). That is no question: a bare `/tempo:resume` picks it up."""
-    return bool(st and st.get("status") == "WAITING-ON-JORGE" and Path(st.get("waiting") or "").name == "pr.md")
+    """state.json waits on Jorge at pr.md in CI-WAIT: a green PR that waits on his merge or approval (orchestrator
+    3.12.1 step 2.3). That is no question: a bare `/tempo:resume` picks it up (resume 4.2). A pr.md wait outside
+    CI-WAIT is a draft or HIGH-risk GATE-PR (gate_wait): a question, which only his words answer."""
+    return bool(st and st.get("status") == "WAITING-ON-JORGE" and st.get("stage") == "CI-WAIT"
+                and Path(st.get("waiting") or "").name == "pr.md")
+
+
+def gate_wait(st):
+    """The GATE-PR of a --draft run (orchestrator 1.0.6) or of a HIGH known risk (3.10.6.1.1 step 6.1.1): pr.md
+    outside CI-WAIT. Only Jorge's words answer it (resume step 5): a bare resume shows the gate again."""
+    return bool(st and st.get("status") == "WAITING-ON-JORGE" and st.get("stage") != "CI-WAIT"
+                and Path(st.get("waiting") or "").name == "pr.md")
+
+
+def child_waits(st):
+    """(folder, state) of each workspace child that waits on Jorge with a question. A child's green PR waiting on its
+    merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
+    return [(folder, cs) for folder, cs in child_states(st)
+            if cs.get("status") == "WAITING-ON-JORGE" and not pr_wait(cs)]
 
 
 def watch_parked(st):
@@ -355,7 +382,7 @@ def watch_parked(st):
 def ci_parked(st):
     """The task waits only on its PRs' CI: watch_parked, and for a workspace parent every child in CI-WAIT is either
     parked at its watch too or still waits for 6.8 to mark its PR ready (none is inside a round)."""
-    if not watch_parked(st):
+    if not watch_parked(st) or child_waits(st):  # a child that stops for Jorge (CI-STUCK, ...) waits on him, not CI
         return False
     for _, cs in child_states(st):
         if (cs.get("stage") == "CI-WAIT" and cs.get("status") == "RUNNING" and not watch_parked(cs)
@@ -835,9 +862,10 @@ def launch(rec, message=None):
     message = message or first_message(rec)
     try:
         got = b.launch(rec, worker_argv(rec, message, headless), worker_env(rec, headless))
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         log(rec["key"], f"launch failed: {e}")
-        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}") or rec
+        # no session runs: an old run's terminal or pid is not this run's (session_step and wake start a new one)
+        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None) or rec
         tell(rec, "STALLED", f"launch failed: {e}")
         return rec
     with Locked(rec["key"]):
@@ -947,6 +975,21 @@ def resumed_unseen(rec, st):
         return False
 
 
+def words_unseen(rec):
+    """Words given with the last wake (an answer, `resume KEY <words>`) that no session has acted on: neither the
+    task's state.json nor its events.jsonl was written since. A usage limit that refused that run must not drop them."""
+    since, d = rec.get("answer_at"), rec.get("task_dir")
+    if not rec.get("answer") or not since or not d:
+        return False
+    for name in ("state.json", "events.jsonl"):
+        try:
+            if os.path.getmtime(Path(d) / name) > since:
+                return False
+        except OSError:
+            pass
+    return True
+
+
 def finish(rec, st):
     status = st["status"] if st["status"] in TASK_ENDED else "DONE"
     rec = update(rec["key"], resumed_from=None, resumed_at=None) or rec
@@ -1019,11 +1062,13 @@ def wake(rec, words=None, only_from=None, by_you=False):
                 b.send(rec, message)
                 log(rec["key"], f"sent: {message[:200]}")
                 return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
-                              notified=None, answered=answered, answer=words, by_you=None, limit_wake=None) or rec
+                              notified=None, answered=answered, answer=words, answer_at=now() if words else None,
+                              by_you=None, limit_wake=None) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
-                  answered=answered, answer=words, by_you=bool(by_you) or None, limit_wake=None)
+                  answered=answered, answer=words, answer_at=now() if words else None, by_you=bool(by_you) or None,
+                  limit_wake=None)
     if only_from is None:
         return update(rec["key"], **fields) or rec
     with Locked(rec["key"]):
@@ -1037,12 +1082,19 @@ def wake(rec, words=None, only_from=None, by_you=False):
 
 
 def wait_text(rec, st):
-    """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question, or
-    the PR that waits on Jorge's merge, approval or ready (no question: a bare resume picks it up)."""
+    """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
+    waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
+    waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
     if pr_wait(st):
-        return (f"PR {pr_of(st) or '(see pr.md)'} waits on you (a merge, an approval or marking it ready), not on a "
-                f"question: {st.get('next') or 'GATE-PR'}; `resume {rec['key']}` picks it up")
-    return waiting_line(rec, st) or st.get("next") or "a question"
+        watched = ("the fleet watches it, so its merge, a red, a review or a comment resumes the task; "
+                   if merge_watch(rec, st) else "")
+        return (f"PR {pr_of(st) or '(see pr.md)'} waits on you (a merge or an approval), not on a question: "
+                f"{st.get('next') or 'CI-WAIT: green, waiting on merge'}; {watched}`resume {rec['key']}` picks it up")
+    if gate_wait(st):
+        return (f"{waiting_line(rec, st)}: GATE-PR: PR {pr_of(st) or '(see pr.md)'} is a draft that waits on your "
+                f"word (a --draft run or a HIGH known risk): `answer {rec['key']} <words>` once you marked it ready "
+                f"(say so, and whether to watch it); a change to it is /tempo:feature --onto {st.get('task')} <change>")
+    return "; ".join((waiting_line(rec, st) or "").splitlines()) or st.get("next") or "a question"
 
 
 def stop_for_jorge(rec, st, ended=False, again=False):
@@ -1096,6 +1148,8 @@ def wake_after_limit(rec):
     q = asked(st)
     try:
         if q and rec.get("answered") == q and rec.get("answer"):
+            return wake(rec, rec["answer"], by_you=rec.get("by_you"))
+        if not q and words_unseen(rec):  # e.g. a stopped task resumed with words, refused before its resume wrote
             return wake(rec, rec["answer"], by_you=rec.get("by_you"))
         if merge_watch(rec, st):
             return park_at_merge(rec, st)
@@ -1255,8 +1309,12 @@ def tick(rec):
                     if rec.get("reason") != why:
                         update(rec["key"], reason=why)
                     return poll_seconds(rec)
-                rec = update_if(rec["key"], {"LIMIT"}, status="STARTING") or rec
-        rec = wake_after_limit(rec)
+                cur = update_if(rec["key"], {"LIMIT"}, status="STARTING")
+        else:
+            cur = update_if(rec["key"], {"LIMIT"})
+        if cur is None:  # a stop, or your words, came in since this step loaded the record: the next tick has it
+            return poll_seconds(rec)
+        rec = wake_after_limit(cur)
         if rec["status"] == "WAITING" and rec["backend"] == "headless":
             return None  # an answer starts the next run
         return poll_seconds(rec)
@@ -1284,7 +1342,11 @@ def headless_step(rec):
     else:  # this run's log was read when it ended (e.g. it stopped at CI-WAIT): count nothing twice
         info = {"limit": False, "resets_at": None, "error": None}
     st = task_state(rec)
-    if st and st.get("status") in TASK_ENDED:
+    # A stopped or failed task you resumed keeps its old status until the new run's resume writes it: a run that
+    # ended before then (a usage limit, an early error) did not end the task. A DONE task's bare resume writes
+    # nothing (resume 5.3): its run's end is the end.
+    unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
+    if st and st.get("status") in TASK_ENDED and not (unseen and (info["limit"] or st["status"] != "DONE")):
         return finish(rec, st)
     if merge_watch(rec, st):  # green, waits on Jorge's merge: the fleet watches the PR, no run waits for an answer
         park_at_merge(rec, st)
@@ -1312,6 +1374,11 @@ def headless_step(rec):
 
 def session_step(rec):
     b = backend_of(rec)
+    if not rec.get("terminal"):  # its launch failed: no session to watch; `resume KEY` starts one
+        if rec["status"] != "STALLED":
+            rec = update(rec["key"], status="STALLED", reason="no session: its launch did not start one") or rec
+            tell(rec, "STALLED", rec["reason"])
+        return None
     try:
         p = b.probe(rec)
     except NotOurs as e:
@@ -1331,7 +1398,8 @@ def session_step(rec):
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
         rec = update(rec["key"], runs=runs) or rec
-    if st and st.get("status") in TASK_ENDED and not (p.get("alive") and resumed_unseen(rec, st)):
+    unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
+    if st and st.get("status") in TASK_ENDED and not unseen:
         return finish(rec, st)
     if not p.get("alive"):
         screen = ""
@@ -1340,6 +1408,8 @@ def session_step(rec):
         except NotOurs:
             pass
         hit, reset = screen_limit(screen)
+        if unseen and not hit and st["status"] == "DONE":
+            return finish(rec, st)  # a DONE task's bare resume writes nothing (resume 5.3)
         rec = end_run(rec)
         # A stop for Jorge outranks a usage limit: the task waits on him, not on the reset.
         if unanswered(rec, st):
@@ -1375,16 +1445,18 @@ def session_step(rec):
     if rec.get("limit_wake"):  # the dialog that held the reset's resume is gone: type it in now
         wake_after_limit(rec)
         return poll_seconds(rec)
-    # CI-WAIT first: the worker sits idle while its own watcher runs, and its screen is task text, not a limit. Only
-    # at the watch: inside a CI round (the stage stays CI-WAIT, 3.12.1 step 5) an idle session hit a limit or stalled.
+    # A limit banner first, at the CI watch too (screen_limit reads only the banner's own short line at the screen's
+    # end, so task text about limits does not count). Then CI-WAIT: the worker sits idle while its own watcher runs,
+    # and that is no stall. Only at the watch: inside a CI round (the stage stays CI-WAIT, 3.12.1 step 5) an idle
+    # session stalled.
+    screen = b.read(rec, 40)
+    hit, reset = screen_limit(screen)
+    if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
+        return handle_limit(rec, reset)
     if ci_parked(st):
         if rec["status"] != "CI-WAIT":
             update(rec["key"], status="CI-WAIT", reason=st.get("next"))
         return poll_seconds(rec)
-    screen = b.read(rec, 40)
-    hit, reset = screen_limit(screen)
-    if hit:
-        return handle_limit(rec, reset)
     if st is None and "TEMPO WAITING:" in screen:
         line = [x for x in screen.splitlines() if "TEMPO WAITING:" in x][-1].strip()
         rec = update(rec["key"], status="WAITING", reason=line) or rec
@@ -1645,7 +1717,9 @@ def cmd_resume(a):
     if rec["status"] == "LIMIT" and not words:
         # the supervisor wakes it (wake_after_limit) at once, even over the cap: you asked for it
         rec = update(a.key, limit_until=now(), wake=True, by_you=True) or rec
-    elif rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words:
+    elif (rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words
+          and not (rec["status"] == "CI-WAIT" and merge_watch(rec, task_state(rec)))):
+        # (a headless worker's green PR that waits on your merge is watched at CI-WAIT: a bare resume picks it up now)
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; nothing to resume")
     elif rec["status"] in ("RELAUNCH", "STARTING"):
         # its new run is about to start (or starting) with its first message or words already given (an answer, a
@@ -1660,14 +1734,14 @@ def cmd_resume(a):
         st = task_state(rec)
         q = asked(st)
         if q and not words and not pr_wait(st):
-            # Never resume a task that waits on Jorge bare: resume step 5 would take a COSTLY stop's
-            # recommendations as his go-ahead. Resend the answer he already gave, else ask him again. A PR that
-            # waits on his merge, approval or ready (pr.md) is no question: the orchestrator's own message says a
-            # bare /tempo:resume picks it up.
+            # Never resume a task that waits on Jorge bare (itself, or a workspace child of it): resume step 5 would
+            # take a COSTLY stop's recommendations as his go-ahead. Resend the answer he already gave, else ask him
+            # again. A green PR that waits on his merge or approval (pr.md at CI-WAIT) is no question: the
+            # orchestrator's own message says a bare /tempo:resume picks it up. A draft or HIGH-risk GATE-PR is one.
             if rec.get("answered") == q and rec.get("answer"):
                 words = rec["answer"]
             else:
-                sys.exit(f"tempo_fleet: {a.key} waits on you: {waiting_line(rec, st) or st.get('next') or 'a question'}"
+                sys.exit(f"tempo_fleet: {a.key} waits on you: {wait_text(rec, st)}"
                          f"; give your answer: answer {a.key} -- <words> (or resume {a.key} <words>)")
         # A task that ended (ABORTED, FAILED, DONE) keeps that status until the new session's resume writes the
         # state: remember it, so the supervisor does not take the old status for the new session's end.
