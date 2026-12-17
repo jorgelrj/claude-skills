@@ -53,6 +53,7 @@ Count production files only. Test files, fixtures, docs, locale resources (`*.ar
 3.3 The bug flow uses the same sizes. A bug is S when the root cause is likely in one file. The Reproduce step is never skipped, in any size.
 3.4 Review depth follows the lane: S = QUICK, M = STANDARD, L = DEEP.
 3.5 Re-size after Explore. IF the Context Map marks 3 production files or fewer as CHANGE, with no schema, design or dependency change, THEN the lane drops to S. IF it marks more than 8, or a schema or design change, THEN it rises to L. The orchestrator records the change with `set --lane`.
+3.5.1 An S lane skips Explore, so 3.5 never runs for it. The orchestrator raises it to M after HANDOFF when the Work Orders' IN lists more than 3 production files, or a schema, design or dependency change (orchestrator 3.7). It never lowers a lane there.
 3.6 Lane override. IF Jorge's request carries `--lane S|M|L` or `--quick`, THEN that lane wins over 3.1 to 3.5. `--quick` is lane S. Record the override in §3.3.
 3.7 A workspace task is not sized by its repo count. Each slice is sized on its own repo's change. "Work across several repos" is never by itself a reason for L.
 3.7.1 A large single-repo task is split at Handoff into stacked slices of 1 to 3 Work Orders when it passes `limits.split_orders` orders or `limits.split_criteria` criteria (orchestrator §9). Size it L as usual; do not shrink a task to avoid the split.

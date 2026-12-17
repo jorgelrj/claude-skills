@@ -62,7 +62,10 @@ Commands:
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
   setup   --worktree PATH                print the shell steps that prepare a new worktree: first add the
                                          worktree.link and worktree.copy paths to the repo's info/exclude, so
-                                         git add -A in a worktree never stages them, then copy, link, setup
+                                         git add -A in a worktree never stages them; then, when the checkout
+                                         is sparse, sparse-checkout disable, and when it has .gitmodules,
+                                         submodule update --init --recursive; then copy, link, setup.
+                                         check WARNs on a sparse checkout
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
@@ -1237,10 +1240,25 @@ def _sh(path):
     return shlex.quote(path.as_posix())
 
 
+def sparse_checkout(repo):
+    """True when the checkout uses sparse-checkout: a worktree added from it starts sparse too."""
+    r = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", "core.sparseCheckout"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
 def setup_steps(cfg, repo, wt):
-    """The shell lines that make worktree wt of repo usable: exclude, copy, link, then the setup commands."""
+    """The shell lines that make worktree wt of repo usable: exclude, the full tree (sparse-checkout off, submodules),
+    copy, link, then the setup commands."""
     w = cfg.get("worktree") or {}
     steps = []
+    full_tree = []
+    if sparse_checkout(repo):
+        # A builder or QA in a sparse worktree misses files outside the cone: a test, a caller, a fixture.
+        full_tree.append(f"git -C {_sh(wt)} sparse-checkout disable")
+    if Path(repo, ".gitmodules").is_file():
+        # git worktree add leaves submodule folders empty; the build and the tests need them filled.
+        full_tree.append(f"git -C {_sh(wt)} submodule update --init --recursive")
     if keep_out(cfg):
         # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
         # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
@@ -1248,6 +1266,7 @@ def setup_steps(cfg, repo, wt):
         steps.append(f"x=\"$(git -C {_sh(wt)} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
                      f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
                      f"printf '%s\\n' \"$p\" >> \"$x\"; done")
+    steps += full_tree
     for f in w.get("copy", []):
         # A rerun refreshes the copy: a folder's contents go into the folder (`cp -R src dst` onto an existing
         # folder nests src inside it), a file is overwritten, and a link left there (say from worktree.link) goes
@@ -1773,6 +1792,9 @@ def main(argv=None):
             if " " in (info.get("repo") or ""):
                 info["warnings"].append(f"repo path '{info['repo']}' contains a space: melos splits it on Windows; "
                                         "a checkout path without spaces avoids that")
+            if info.get("repo") and sparse_checkout(info["repo"]):
+                info["warnings"].append("the checkout uses sparse-checkout: `setup` turns it off in every TEMPO worktree, "
+                                        "so builders and QA see every file; a large repo's worktree takes longer to add")
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
             print("PASS: " + ", ".join(info["files"])); return 0

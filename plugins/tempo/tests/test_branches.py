@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -243,6 +244,28 @@ class Finish(unittest.TestCase):
 
     def remote(self):
         return sorted(self.git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
+
+    def test_finish_names_the_ignored_files_a_worktree_takes_with_it(self):
+        """keel port: git worktree remove deletes ignored files without asking, so finish names them first."""
+        with open(self.repo / ".git" / "info" / "exclude", "a") as f:
+            f.write("build/\n.env.local\nsdk\n")
+        (self.wt["int"] / "build").mkdir()
+        (self.wt["int"] / "build" / "app.bin").write_text("x")
+        (self.wt["int"] / ".env.local").write_text("TOKEN=1")
+        (self.wt["int"] / "sdk").symlink_to(self.tmp)  # a link setup made: nothing is lost with it
+        dry = self.finish("--dry-run")
+        line = next(l for l in dry.splitlines() if l.startswith(f"IGNORED {self.wt['int']} "))
+        self.assertEqual(line, f"IGNORED {self.wt['int']} (3 git-ignored paths go with it: .env.local, build/, node_modules/)")
+        self.assertLess(dry.index(line), dry.index(f"WOULD-REMOVE {self.wt['int']} "))
+        self.assertNotIn(f"IGNORED {self.wt['wo']}", dry)  # nothing ignored there
+        for n in range(10):
+            (self.wt["int"] / "build" / f"f{n}").write_text("x")
+            (self.wt["int"] / f"node_modules{n}").mkdir()
+        with open(self.repo / ".git" / "info" / "exclude", "a") as f:
+            f.write("node_modules*\n")
+        o = self.finish()
+        self.assertRegex(o, rf"IGNORED {re.escape(str(self.wt['int']))} \(13 git-ignored paths go with it: (?:[^,]+, ){{7}}[^,]+, and 5 more\)")
+        self.assertIn(f"REMOVED {self.wt['int']} (feat/PD-1)", o)
 
     def test_squash_merged_split_is_cleaned_up(self):
         log = self.tmp / "teardown.log"

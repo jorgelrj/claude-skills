@@ -1024,6 +1024,39 @@ class Config(unittest.TestCase):
         self.assertFalse((wt / "app" / ".fvm").is_symlink())
         self.assertEqual(sorted(p.name for p in (self.repo / "app" / ".fvm").iterdir()), ["flutter_sdk"])
 
+    def test_setup_fills_a_sparse_worktree_and_its_submodules(self):
+        git = lambda *a, cwd=self.repo: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                                                        "-c", "protocol.file.allow=always", *a], cwd=cwd, check=True,
+                                                       capture_output=True, text=True)
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        git("init", "-q", cwd=sub)
+        (sub / "lib.txt").write_text("sub\n")
+        git("add", "lib.txt", cwd=sub)
+        git("commit", "-q", "-m", "sub", cwd=sub)
+        (self.repo / "other").mkdir()
+        (self.repo / "other" / "x.txt").write_text("x\n")
+        git("add", "app", "other", ".gitignore")
+        git("submodule", "add", "-q", str(sub), "libs/sub")
+        git("commit", "-q", "-m", "base")
+        self.assertNotIn("sparse-checkout", self.cfg("check"))
+        self.assertNotIn("sparse-checkout", self.cfg("setup", "--worktree", self.tmp / "wt0"))
+        git("sparse-checkout", "set", "app")
+        self.assertFalse((self.repo / "other" / "x.txt").exists())
+        self.assertIn("WARN: the checkout uses sparse-checkout", self.cfg("check"))
+        wt = self.tmp / "wt"
+        git("worktree", "add", "-q", "--detach", str(wt), "HEAD")
+        steps = self.cfg("setup", "--worktree", wt).splitlines()
+        sparse = next(i for i, l in enumerate(steps) if "sparse-checkout disable" in l)
+        subs = next(i for i, l in enumerate(steps) if "submodule update --init --recursive" in l)
+        self.assertIn("info/exclude", steps[0])  # the exclude line stays first
+        self.assertLess(0, sparse)
+        self.assertLess(sparse, subs)
+        env = {**self.env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+        subprocess.run(["sh", "-ec", "\n".join(steps)], check=True, cwd=self.repo, env=env, capture_output=True)
+        self.assertEqual((wt / "other" / "x.txt").read_text(), "x\n")
+        self.assertEqual((wt / "libs" / "sub" / "lib.txt").read_text(), "sub\n")
+
     def test_setup_and_teardown_print_forward_slash_paths_for_windows_paths(self):
         # On native Windows the repo and worktree are WindowsPaths; Git Bash wants C:/... in the script, not C:\...
         helper = self.tmp / "win_paths.py"

@@ -36,7 +36,7 @@ it works in that checkout, which must share --repo's git directory. It fetches f
              branches: two checkouts can share an absolute root and a task id. Never the main checkout, never
              another task's. A worktree that fails any of this but holds a task branch or bears a task id is
              KEPT and named. One is removed only when it is not locked and `git status` lists nothing (ignored
-             files, such as setup's links, do not count). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
+             files, such as setup's links, do not count, but each is named on an IGNORED line). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
              file written after the check; its reason is printed. A task worktree whose folder is gone is removed
              by its path alone: never a repo-wide `git worktree prune`.
@@ -86,7 +86,9 @@ Usage: tempo_branches.py <command> [args]
 Prints one line per branch: DELETED <branch> <sha> (<why>), WOULD-DELETE (--dry-run) or
 KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <remote>/<branch>.
 finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
-lines as <remote>/<branch>.
+lines as <remote>/<branch>. Before the REMOVED or WOULD-REMOVE line of a worktree that holds git-ignored files (a build
+folder, an .env, a QA tool install; links left out), an IGNORED <worktree> (<n> git-ignored paths go with it: ...) line
+names them: git deletes them with the worktree.
 Exit 0 ok, 1 error.
 """
 import argparse
@@ -412,6 +414,18 @@ def run_teardown(repo, cfg, path):
     return None
 
 
+IGNORED_SHOWN = 8
+
+
+def ignored_files(path):
+    """The git-ignored paths in worktree `path` that `git worktree remove` deletes with it: whole ignored folders as one
+    `dir/` entry. Links are left out (setup's links: the files stay where they point), and so is anything git cannot list."""
+    r = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
+    if r.returncode != 0:
+        return []
+    return [rel for rel in r.stdout.splitlines() if rel and not Path(path, rel.rstrip("/")).is_symlink()]
+
+
 def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry):
     """Remove the task's own clean worktrees: directly under wroot (git.worktree_root) and named for one of ids.
     Returns the branches they held. A worktree anywhere else that holds one of the task's branches is kept."""
@@ -456,6 +470,10 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
         if st.stdout.strip():
             print(f"KEPT {path} ({len(st.stdout.splitlines())} uncommitted or untracked paths)")
             continue
+        lost = ignored_files(path)
+        if lost:
+            more = f", and {len(lost) - IGNORED_SHOWN} more" if len(lost) > IGNORED_SHOWN else ""
+            print(f"IGNORED {path} ({len(lost)} git-ignored paths go with it: {', '.join(lost[:IGNORED_SHOWN])}{more})")
         if dry:
             print(f"WOULD-REMOVE {path} ({what})")
             freed.add(w["branch"])
