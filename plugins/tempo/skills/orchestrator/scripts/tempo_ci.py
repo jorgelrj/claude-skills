@@ -102,6 +102,17 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                                                                    protection could not be read
                                         A required code-owner review counts as one.
                                         TEMPO's reviewers never approve on GitHub, so n above 0 means the PR waits on Jorge.
+  snapshot --pr URL [--repo DIR] [--pr URL2 [--repo DIR2]]... [--json]
+                                        one look at each PR, no wait and no write: `gh pr view` and `gh pr checks`, a few PRs
+                                        at a time. Read by tempo_dash.py (the dashboard's Open PRs strip, `tempo_dash.py prs`)
+                                        and `tempo_state.py pr <dir> refresh`. Prints per PR one line
+                                          PR <url>: <state>[ draft]  merge <mergeStateStatus>  review <reviewDecision|NONE>  green <g>  pending <p>  red <r>
+                                          UNVERIFIED <url>: <gh error>          gh did not answer for that PR
+                                        and last `SNAPSHOT: asked <n>  answered <m>`. --json prints instead one object:
+                                        {"at", "asked", "answered", "prs": {url: {state, isDraft, mergeStateStatus, reviewDecision,
+                                        baseRefName, headRefOid, checks: {pass, fail, pending, skipping}, red: [names], error}}};
+                                        an entry gh did not answer holds only `error`. answered 0 with asked above 0 is a failure
+                                        of gh itself (auth, network), not a PR state. --repo pairs with --pr as in settle.
 Exit 0 ok, 1 gh failed or usage error.
 """
 import argparse
@@ -456,6 +467,45 @@ def settle(targets, poll, max_s, grace=120):
     return 0
 
 
+def snapshot_one(cwd, pr):
+    """One PR's state, mergeability, review decision and check buckets, or {"error": why}. Never waits, never writes."""
+    try:
+        head = json.loads(gh(cwd, "pr", "view", str(pr), "--json",
+                             "state,isDraft,mergeStateStatus,reviewDecision,baseRefName,headRefOid,url"))
+        checks = pr_checks(cwd, pr) if head.get("state") == "OPEN" else []
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        return {"error": str(e) or type(e).__name__}
+    count = {b: sum(1 for c in checks if c.get("bucket") == b) for b in ("pass", "fail", "pending", "skipping")}
+    count["fail"] += sum(1 for c in checks if c.get("bucket") == "cancel")
+    return {"state": head.get("state"), "isDraft": bool(head.get("isDraft")), "mergeStateStatus": head.get("mergeStateStatus"),
+            "reviewDecision": head.get("reviewDecision") or None, "baseRefName": head.get("baseRefName"),
+            "headRefOid": head.get("headRefOid"), "checks": count,
+            "red": [c.get("name") or "?" for c in checks if c.get("bucket") in ("fail", "cancel")], "error": None}
+
+
+def snapshot(targets, workers=4):
+    """{"at", "asked", "answered", "prs": {pr: entry}} for targets [(cwd, pr)]: one look each, a few at a time."""
+    from concurrent.futures import ThreadPoolExecutor
+    targets = list(dict.fromkeys((str(c) if c else None, str(p)) for c, p in targets))
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(targets) or 1))) as pool:
+        got = list(pool.map(lambda t: snapshot_one(t[0], t[1]), targets))
+    prs = {p: e for (_, p), e in zip(targets, got)}
+    return {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "asked": len(prs),
+            "answered": sum(1 for e in prs.values() if not e.get("error")), "prs": prs}
+
+
+def snapshot_lines(snap):
+    out = []
+    for url, e in snap["prs"].items():
+        if e.get("error"):
+            out.append(f"UNVERIFIED {url}: {e['error']}")
+            continue
+        c = e["checks"]
+        out.append(f"PR {url}: {e['state']}{' draft' if e['isDraft'] else ''}  merge {e.get('mergeStateStatus') or 'UNKNOWN'}  "
+                   f"review {e.get('reviewDecision') or 'NONE'}  green {c['pass'] + c['skipping']}  pending {c['pending']}  red {c['fail']}")
+    return out + [f"SNAPSHOT: asked {snap['asked']}  answered {snap['answered']}"]
+
+
 def review_findings(data):
     """CRITICAL and HIGH findings from a review JSON: a list, or an object with a findings list."""
     items = data.get("findings", []) if isinstance(data, dict) else data
@@ -660,6 +710,10 @@ def main(argv=None):
     s.add_argument("--poll", type=float, default=60)
     s.add_argument("--max", type=float, default=3600)
     s.add_argument("--grace", type=float, default=120)
+    s = sp.add_parser("snapshot")
+    s.add_argument("--pr", action="append", required=True)
+    s.add_argument("--repo", action="append", default=[])
+    s.add_argument("--json", action="store_true")
     s = sp.add_parser("ack")
     s.add_argument("--file", required=True)
     s.add_argument("--until", required=True)
@@ -681,6 +735,13 @@ def main(argv=None):
     try:
         if a.cmd == "approvals":
             return approvals(a.repo, a.base)
+        if a.cmd == "snapshot":
+            repos = a.repo or [None]
+            if len(repos) not in (1, len(a.pr)):
+                raise ValueError("snapshot: give one --repo, or one per --pr")
+            snap = snapshot(list(zip(repos * len(a.pr) if len(repos) == 1 else repos, a.pr)))
+            print(json.dumps(snap, ensure_ascii=False) if a.json else "\n".join(snapshot_lines(snap)))
+            return 0
         if a.cmd == "settle":
             repos = a.repo or ["."]
             if len(repos) not in (1, len(a.pr)):
