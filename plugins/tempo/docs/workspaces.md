@@ -13,7 +13,7 @@ A workspace is a folder that holds several git repos and has `.tempo/workspace.y
 - `defaults:` takes the same keys as a repo's `config.yaml` and applies to every repo.
 - `toolchains:` names an env, commands and worktree steps that several repos share.
 - `repos:` lists each repo with its `path`, an optional `toolchain`, and `depends_on` for repos whose change builds on another's.
-- `docs:` lists docs shared by every repo. TEMPO's own cross-repo docs live in `<workspace>/.tempo/docs` (`/tempo:docs` at the workspace root offers to write them); each repo keeps its own docs home, and agents read the workspace index first ([project-docs.md](project-docs.md#monorepos-and-workspaces)). A workspace task stages its changes to the workspace docs and applies them once every child PR merged.
+- `docs:` lists docs shared by every repo. TEMPO's own cross-repo docs live in `<workspace>/.tempo/docs` (`/tempo:docs` at the workspace root offers to write them); each repo keeps its own docs home, and agents read the workspace index first ([project-docs.md](project-docs.md#monorepos-and-workspaces)). A workspace task checks the workspace docs its change made stale too, stages their edits in the workspace task folder, and applies them once every child PR merged (`/tempo:cleanup` does it when the task ended first). In a monorepo repo of the workspace, a package with its own `.tempo/` adds a package layer on top.
 - `validation.steps` and `validation.teardown` are what joint QA runs from the workspace folder (a `docker compose up -d`, say).
 
 Each repo can still keep its own `.tempo/config.yaml`, which wins over the workspace file. Set `limits.max_parallel_children` in the workspace root's `.tempo/config.local.yaml`.
