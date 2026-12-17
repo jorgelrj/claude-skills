@@ -73,6 +73,8 @@ An answer goes into the live session as `/tempo:resume <task> <answer>`, so it i
 
 After you answer, the worker keeps running. It is not reported as waiting again until it asks a different question.
 
+`resume` without words never continues a task that waits on you: a bare `/tempo:resume` would take a COSTLY stop's recommendations as your go-ahead. If you already answered (say a usage limit cut that run short and the worker stalled), the fleet sends your answer again; otherwise it refuses and shows the question. A stopped, failed or DONE task you resume keeps its old status in `state.json` until the new session's resume writes it, so the fleet keeps watching that session instead of taking the old status for its end.
+
 `stop` ends only sessions the fleet started (it checks the labels first, and for headless the session id on the process's command line) and marks the task ABORTED through `tempo_state.py`. A queued worker is just dropped.
 
 ## Usage limits

@@ -924,6 +924,46 @@ class Stop(Base):
         self.assertIn("K-1  RUNNING", self.fleet("status"))
         self.assertIn("REPAIR: nothing orphaned", self.fleet("repair"))
 
+    def test_a_bare_resume_of_a_task_waiting_on_you_resends_your_answer_or_refuses(self):
+        # The answer went in, then a usage limit past the cap stalled the worker before the session recorded it.
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 4, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation: COSTLY\n")
+        self.state("wait", d, "esc-1.md")
+        q = tempo_fleet.asked(json.loads((d / "state.json").read_text()))
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="STALLED",
+                    reason="usage limit resets at X, past the 6 h cap", answered=q, answer="take option b")
+        self.fleet("resume", "K-1")
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 take option b"]])
+        # No answer on record: a bare resume is refused, nothing is typed in.
+        self.fleet("stop", "K-1")
+        self.state("set", d, "--status", "RUNNING")
+        self.state("wait", d, "esc-1.md")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="a question")
+        out = self.fleet("resume", "K-1", code=1)
+        self.assertIn("waits on you", out)
+        self.assertIn("esc-1.md", out)
+        self.assertEqual(len(self.hc()["sent"]), 1)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+
+    def test_a_resumed_stopped_session_is_watched_until_its_resume_writes_the_state(self):
+        self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
+        d = self.task("PD-7")
+        self.assertIn("STOP: PD-7 ABORTED", self.fleet("stop", "PD-7"))
+        self.assertIn("PD-7  RUNNING", self.fleet("resume", "PD-7"))
+        time.sleep(2)  # several polls: the old ABORTED in state.json is not the new session's end
+        rec = tempo_fleet.load("PD-7")
+        self.assertEqual(rec["status"], "RUNNING", (tempo_fleet.log_path("PD-7").read_text()))
+        self.assertTrue(tempo_fleet.sup_alive(rec))
+        self.assertEqual((tempo_fleet.home() / "ledger.tsv").read_text().count("ABORTED"), 1)
+        time.sleep(0.05)
+        self.state("set", d, "--status", "RUNNING")  # resume step 5.2
+        self.state("set", d, "--pr", "https://github.com/o/r/pull/3")
+        self.state("set", d, "--stage", "DONE")
+        self.until("PD-7", {"DONE"})
+
 
 class Tmux(Base):
     def test_tmux_session_is_labelled_answered_and_ended(self):
@@ -969,6 +1009,10 @@ class Wiring(Base):
                                env={**self.env, "TEMPO_OWNER": "4242"})
             return r.stdout
         self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_fleet.py status --wait PD-1"), "")
+        self.assertEqual(hook(f"python3 '{SCRIPTS}/tempo_fleet.py' status --wait PD-1"), "")
+        # only when the notifier is the whole command: a server started next to it is still caught
+        self.assertIn("deny", hook(f"npm run dev & python3 {SCRIPTS}/tempo_fleet.py status"))
+        self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_fleet.py status; sleep 999"))
         self.assertIn("deny", hook("sleep 999"))
 
     def test_fleet_command_and_config_are_wired(self):

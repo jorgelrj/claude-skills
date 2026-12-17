@@ -131,6 +131,36 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
         self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
 
+    def test_autopilot_decisions_are_written_in_three_parts(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        line = next(l for l in orch.splitlines() if l.startswith("4.5.3 Record every accepted stop."))
+        self.assertIn('--instead-of "<the best option not taken>" --if-wrong "<what changes', line)
+
+    def test_a_resume_passes_the_investigation_on(self):
+        """state.json keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
+        resume = self.read("commands/resume.md")
+        step = next(l for l in resume.splitlines() if l.startswith("4.0.1.1 From an investigation."))
+        self.assertIn("`From: <inv-id>`", step)
+        self.assertIn("<inv> check .tempo/<inv-id>", step)
+        self.assertIn("investigation.md", step)
+
+    def test_every_pr_base_of_a_base_run_is_the_state_pr_base(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
+            line = next(l for l in orch.splitlines() if needle in l)
+            self.assertIn("the PR base in `state.md` §1 when the run set `--base`", line, needle)
+
+    def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
+        """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again
+        at HANDOFF, as on an S lane, so the COSTLY stop is not lost on an M or L bug."""
+        arch = self.read("agents/architect.md")
+        self.assertIn("1.0.2 S lane or bug flow, costly ambiguity.", arch)
+        self.assertIn("S lane or bug flow with a COSTLY question (1.0.2)", arch)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertIn("- S lane or bug flow, costly ambiguity.", orch)
+        self.assertIn("(S lane and bug flow, which have no SPEC: at HANDOFF 3.7;", orch)
+        self.assertIn("S lane and bug flow: HANDOFF 1.0.2", self.read("skills/triage-rubric/SKILL.md"))
+
     def test_a_workspace_plan_marks_costly_decisions_for_gate_plan(self):
         """A workspace task runs PLAN, not SPEC: triage's COSTLY questions are judged again there, and the marker
         lands in plan.md §7, where `decide` and resume look for it at GATE-PLAN."""

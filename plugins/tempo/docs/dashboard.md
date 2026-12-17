@@ -76,7 +76,7 @@ From a terminal:
 
 | Command | Prints |
 |---|---|
-| `tempo_dash.py list [--json] [--hours N] [--lite]` | the tasks by section, with their reason. `/tempo:resume` with no id uses it; `--lite` skips the document reads. |
+| `tempo_dash.py list [--json] [--hours N] [--lite]` | the tasks by section, with their reason. `/tempo:resume` with no id uses it; `--lite` skips what costs a scan (the folder's file list, the processes, the agents' models); it still reads the documents that hold verdicts, the QA criteria and the open question. |
 | `tempo_dash.py prs [--json]` | the open PRs, as the strip shows them |
 | `tempo_ci.py snapshot --pr URL [--repo DIR]... [--json]` | one read-only look at each PR: state, draft, merge state, review decision and check buckets, or `UNVERIFIED` with gh's error |
 

@@ -9,7 +9,7 @@ TEMPO fleet: $ARGUMENTS
 2. Control words. IF the words above start with one of these, THEN run it, show me what it printed, and stop here:
    - `status [KEY]`: `<fleet> status [KEY]`. With a KEY that waits on a question, also show me the question, options and recommendation from the file its `TEMPO WAITING:` line names.
    - `answer KEY <text>`: `<fleet> answer KEY -- <text>`. It types `/tempo:resume <task> <text>` into the worker's session, or starts a new run with it.
-   - `resume KEY [words]`: `<fleet> resume KEY -- [words]`.
+   - `resume KEY [words]`: `<fleet> resume KEY -- [words]`. Without words it never resumes a task that waits on me bare: it resends the answer I already gave, else it refuses and prints the question.
    - `stop KEY` or `stop --all`: `<fleet> stop KEY` (or `--all`). It ends only sessions the fleet started and marks each task ABORTED.
    - `repair`: `<fleet> repair`.
 3. Otherwise the words are a batch: one ticket key or request per line (or separated by `;`). IF it is empty, THEN ask me for the batch and stop. The repo is `--repo` when given, else the current checkout (a workspace root, a folder with `.tempo/workspace.yaml` that is no git repo, works too: `<fleet> start` accepts it and the workers run workspace tasks there).

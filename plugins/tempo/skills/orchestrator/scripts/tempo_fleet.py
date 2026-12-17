@@ -45,7 +45,9 @@ Usage: tempo_fleet.py <command> ...
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
-                       Words go to `/tempo:resume <task> <words>`. A worker waiting on a question takes them as the answer.
+                       Words go to `/tempo:resume <task> <words>`. A worker waiting on a question takes them as the answer;
+                       without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
+                       go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
   stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
                        ABORTED through tempo_state.py. A queued worker is just dropped.
   repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
@@ -827,8 +829,22 @@ def _queued(rec, why):
     return poll_seconds(rec)
 
 
+def resumed_unseen(rec, st):
+    """`resume` woke a task that had ended, and the new session has not written its state yet: the ended status in
+    state.json is the old one, not this session's end."""
+    since = rec.get("resumed_at")
+    if not rec.get("resumed_from") or not since or st.get("status") != rec["resumed_from"]:
+        return False
+    d = task_dir(rec)
+    try:
+        return d is not None and os.path.getmtime(d / "state.json") <= since
+    except OSError:
+        return False
+
+
 def finish(rec, st):
     status = st["status"] if st["status"] in TASK_ENDED else "DONE"
+    rec = update(rec["key"], resumed_from=None, resumed_at=None) or rec
     rec = end_run(rec)
     if status == "DONE" and rec["backend"] in ("hc", "tmux"):
         try:
@@ -1082,7 +1098,7 @@ def session_step(rec):
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
         rec = update(rec["key"], runs=runs) or rec
-    if st and st.get("status") in TASK_ENDED:
+    if st and st.get("status") in TASK_ENDED and not (p.get("alive") and resumed_unseen(rec, st)):
         return finish(rec, st)
     if not p.get("alive"):
         screen = ""
@@ -1394,8 +1410,22 @@ def cmd_resume(a):
     elif rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words:
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; nothing to resume")
     else:
+        st = task_state(rec)
+        q = asked(st)
+        if q and not words:
+            # Never resume a task that waits on Jorge bare: resume step 5 would take a COSTLY stop's
+            # recommendations as his go-ahead. Resend the answer he already gave, else ask him again.
+            if rec.get("answered") == q and rec.get("answer"):
+                words = rec["answer"]
+            else:
+                sys.exit(f"tempo_fleet: {a.key} waits on you: {waiting_line(rec, st) or st.get('next') or 'a question'}"
+                         f"; give your answer: answer {a.key} -- <words> (or resume {a.key} <words>)")
+        # A task that ended (ABORTED, FAILED, DONE) keeps that status until the new session's resume writes the
+        # state: remember it, so the supervisor does not take the old status for the new session's end.
+        ended = st.get("status") if st and st.get("status") in TASK_ENDED else None
         try:
-            rec = update(a.key, limit_retries_used=0, ended=None) or rec
+            rec = update(a.key, limit_retries_used=0, ended=None, resumed_from=ended,
+                         resumed_at=now() if ended else None) or rec
             rec = wake(rec, words)
         except (RuntimeError, NotOurs) as e:
             sys.exit(f"tempo_fleet: {e}")
