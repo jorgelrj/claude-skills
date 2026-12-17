@@ -21,7 +21,7 @@ Tracked docs are read as the base commit holds them; uncommitted ones get a one-
 The docs TEMPO writes (an index, architecture, conventions, ADRs ...) live in one folder, the docs home. There are two kinds.
 
 - **Local (the default): `.tempo/docs` at the git toplevel.** It stays on your machine: `.tempo/` is kept out of git through `.git/info/exclude`, so no commit, branch or PR ever carries it. Use it when TEMPO is your own tool and the project cannot hold its docs or config.
-- **Tracked: any folder git tracks**, set with `docs.home: docs` (or any other path). The docs ride in each task's branch and PR, reviewed like code, as before 0.45.0.
+- **Tracked: any folder git tracks**, set with `docs.home: docs` (or any other path). The docs ride in each task's branch and PR, reviewed like code, as before 0.46.0.
 
 A repo with a `docs/` home that an older TEMPO built keeps working: with no `docs.home` set, TEMPO sees the stamp in `docs/index.md` and uses `docs/` as a tracked home. `/tempo:docs` then offers, once per run, to move it into `.tempo/docs`. The move copies the files, leaves the `git rm --cached` of `docs/` staged for you to commit, and lists every tracked file that still names the old path (it never rewrites those). Commit that staged deletion before you start tasks: until then TEMPO still sees the tracked `docs/index.md`, and tasks read the tracked docs. Say no and set `docs.home: docs` to stop the offer.
 

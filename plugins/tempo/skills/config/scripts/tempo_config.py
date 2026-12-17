@@ -90,7 +90,7 @@ Commands:
                                          of an ACTIVE workspace layer come first in files, an ACTIVE package
                                          layer's last (json and the plain list). docs.home defaults to .tempo/docs
                                          at the git toplevel; when no block sets it and docs/index.md holds the
-                                         /tempo:docs stamp or building line (a home from before 0.45.0), the
+                                         /tempo:docs stamp or building line (a home from before 0.46.0), the
                                          home is docs and legacy_home is true. --ref: the repo's files and the
                                          home's stamp come from commit C, never the working tree, except a
                                          LOCAL home's, always read from the disk; a workspace root that is not a
@@ -169,7 +169,7 @@ DOC_SUFFIXES = {".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"}
 DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".dart_tool", ".idea", ".gradle", ".venv", "venv", "__pycache__"}
 DEFAULT_INDEX = ["index.md", "README.md"]
 DEFAULT_HOME = ".tempo/docs"  # /tempo:docs writes here (local: git keeps no copy); docs.adr defaults to <home>/adr
-LEGACY_HOME = "docs"  # the default before 0.45.0: still the home when no block sets one and docs/index.md is TEMPO's
+LEGACY_HOME = "docs"  # the default before 0.46.0: still the home when no block sets one and docs/index.md is TEMPO's
 REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
 HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
 BUILDING_MARK = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")  # a build in progress: the home is not active yet
@@ -874,7 +874,7 @@ def index_is_tempo(index):
 
 
 def legacy_home(repo, ref=None):
-    """True when <repo>/docs is a TEMPO docs home from before 0.45.0 (its index.md holds the stamp or the building
+    """True when <repo>/docs is a TEMPO docs home from before 0.46.0 (its index.md holds the stamp or the building
     line): with no docs.home set, it stays the home. With ref, the index.md of that commit."""
     if not ref:
         return index_is_tempo(Path(repo) / LEGACY_HOME / "index.md")
@@ -1734,7 +1734,7 @@ def key_rows(cfg, info, prefixes=()):
         same = old == value or (key in info.get("_followed", ()) and
                                 (old == get_path(cfg, key) or rec.get("source") == "default"))
         if key == "docs.home" and rec.get("source") == "default" and "home" not in (cfg.get("docs") or {}).get("explicit", []):
-            same = True  # the built-in default moved (docs -> .tempo/docs in 0.45.0): still the default
+            same = True  # the built-in default moved (docs -> .tempo/docs in 0.46.0): still the default
         if not rec:
             flag = "UNRECORDED"
         elif not same:

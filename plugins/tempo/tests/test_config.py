@@ -571,7 +571,7 @@ class Config(unittest.TestCase):
         docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
         out = docs()
         self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"], out["files"]),
-                         (".tempo/docs", ".tempo/docs/adr", False, True, []))  # 0.45.0: a local home by default
+                         (".tempo/docs", ".tempo/docs/adr", False, True, []))  # 0.46.0: a local home by default
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], ".tempo/docs/adr")
         for f in ("README.md", "docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md",
                   "decisions/0001-d.md", "src/a.py"):

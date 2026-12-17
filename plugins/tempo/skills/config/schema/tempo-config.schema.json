@@ -909,7 +909,7 @@
         "home": {
           "type": "string",
           "minLength": 1,
-          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: .tempo/docs at the git toplevel, a LOCAL home (under .tempo/ or gitignored: git keeps no copy, a task stages its doc edits and they land at merge); docs when this is unset and docs/index.md holds the tempo-docs stamp or building line (a home from before 0.45.0). A tracked folder (e.g. docs) is a TRACKED home: doc edits are committed with the code. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp and no building line. Per repo: not in a workspace file's top-level docs."
+          "description": "The docs home /tempo:docs writes, repo-relative, not the repo root. Default: .tempo/docs at the git toplevel, a LOCAL home (under .tempo/ or gitignored: git keeps no copy, a task stages its doc edits and they land at merge); docs when this is unset and docs/index.md holds the tempo-docs stamp or building line (a home from before 0.46.0). A tracked folder (e.g. docs) is a TRACKED home: doc edits are committed with the code. Its doc files are in the doc list when set here or when its index.md holds the tempo-docs stamp and no building line. Per repo: not in a workspace file's top-level docs."
         },
         "adr": {
           "oneOf": [
