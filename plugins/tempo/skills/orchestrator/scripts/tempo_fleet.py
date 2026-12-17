@@ -1387,15 +1387,16 @@ def session_step(rec):
         return _session_step(rec)
     except Unreachable as e:  # the session may still run: never read a failed probe as its end; look again later
         log(rec["key"], f"backend did not answer: {e}")
-        # A backend that stays down must not hide a stall: past the stall time the worker is STALLED and Jorge is
-        # told, and the supervisor keeps looking, so a backend that answers again picks the worker up.
+        # A backend that stays down must not hide a stall: past the stall time a working worker is STALLED and
+        # Jorge is told, and the supervisor keeps looking, so a backend that answers again picks the worker up.
+        # Only a worker that should be working (a slot holder) can stall: one stopped for Jorge (WAITING), parked at
+        # CI-WAIT or waiting on a usage limit is quiet by design and stays put, its reason and answer flow intact.
         rec = load(rec["key"]) or rec
         stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
-        if now() - quiet_since(rec) > stall:
+        if rec["status"] in SLOT and now() - quiet_since(rec) > stall:
             why = (f"quiet for {int(stall // 60)} min and the {rec['backend']} backend does not answer; "
                    f"the session may still run: {backend_of(rec).attach(rec)}")
-            if (rec["status"], rec.get("reason")) != ("STALLED", why):
-                rec = update(rec["key"], status="STALLED", reason=why) or rec
+            rec = update(rec["key"], status="STALLED", reason=why) or rec
             tell(rec, "STALLED", why)
         return poll_seconds(rec)
 

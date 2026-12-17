@@ -1233,6 +1233,39 @@ class SessionEdges(Base):
         self.assertEqual((tempo_fleet.load("K-1")["status"], tempo_fleet.load("K-1")["reason"]), ("RUNNING", None))
 
 
+    def _backend_down_for_hours(self, d):
+        old = time.time() - 4 * 3600
+        for name in ("state.json", "events.jsonl"):
+            if (d / name).exists():
+                os.utime(d / name, (old, old))
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
+        return old
+
+    def test_an_hc_server_that_stays_down_leaves_a_worker_stopped_for_you_waiting(self):
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        old = self._backend_down_for_hours(d)
+        why = "TEMPO WAITING: T-001 GATE-SPEC esc-1.md"
+        self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": old}], last_working=old,
+                    launched=old, status="WAITING", reason=why)
+        for _ in range(2):
+            self.assertIsNotNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["reason"]), ("WAITING", why))
+        self.assertNotIn("does not answer", self.notes())
+
+    def test_an_hc_server_that_stays_down_leaves_a_ci_wait_worker_parked(self):
+        d = self.task("K-1")
+        old = self._backend_down_for_hours(d)
+        self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": old}], last_working=old,
+                    launched=old, status="CI-WAIT", reason="CI-WAIT: watch PR 7")
+        self.assertIsNotNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["reason"]), ("CI-WAIT", "CI-WAIT: watch PR 7"))
+        self.assertNotIn("does not answer", self.notes())
+
+
 class Tmux(Base):
     def test_tmux_session_is_labelled_answered_and_ended(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
