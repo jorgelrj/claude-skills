@@ -353,6 +353,23 @@ class Stub(StubBase):
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(json.loads(tempo_ci.gh(str(self.tmp), "pr", "view"))["title"], "caf\u00e9 \ufffd")
 
+    def test_a_gh_error_names_the_cause_not_the_hint(self):
+        # #192: with a bad token the last line was gh's hint, and the HTTP 401 was lost
+        from unittest import mock
+        gh = self.tmp / "bin" / "gh"
+        with mock.patch.dict(os.environ, self.env):
+            gh.write_text("#!/bin/sh\necho 'HTTP 401: Bad credentials (https://api.github.com/graphql)' >&2\n"
+                          "echo 'Try authenticating with:  gh auth login -h github.com' >&2\nexit 1\n")
+            with self.assertRaisesRegex(RuntimeError, r"^gh pr view: HTTP 401: Bad credentials \(https://api.github.com/graphql\)$"):
+                tempo_ci.pr_view(str(self.tmp), "7")
+            gh.write_text("#!/bin/sh\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\n"
+                          "echo 'Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.' >&2\nexit 4\n")
+            with self.assertRaisesRegex(RuntimeError, "^gh pr view: To get started with GitHub CLI"):  # only hints: the first
+                tempo_ci.pr_view(str(self.tmp), "7")
+        self.assertEqual(tempo_ci.gh_cause("\nerror connecting to api.github.com\ncheck your internet connection\n"),
+                         "error connecting to api.github.com")
+        self.assertIsNone(tempo_ci.gh_cause(""))
+
     def test_pr_checks_tells_no_checks_from_a_gh_failure(self):
         # #191: exit 1 with nothing on stdout is gh's generic failure too (bad token, HTTP 5xx, rate limit), not "no checks"
         from unittest import mock

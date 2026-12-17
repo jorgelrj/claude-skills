@@ -142,9 +142,22 @@ def gh_run(cwd, *args, timeout=120):
     return r.returncode, r.stdout or "", r.stderr or ""
 
 
+GH_HINT = re.compile(r"(?i)^(try authenticating|to get started|alternatively|to authenticate|to re-?authenticate)|gh auth (login|refresh)")
+
+
+def gh_cause(text):
+    """The line of gh's error output that says what went wrong: one starting with HTTP (`HTTP 401: Bad credentials`),
+    else the first non-empty line that is not one of gh's hints (`Try authenticating with:  gh auth login`), else the
+    first non-empty line. None when there is none (#192: the last line was gh's hint, and the cause was lost)."""
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    return (next((x for x in lines if x.startswith("HTTP")), None)
+            or next((x for x in lines if not GH_HINT.search(x)), None)
+            or (lines[0] if lines else None))
+
+
 def gh_error(args, code, out, err):
-    lines = (err or out).strip().splitlines()
-    return RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {lines[-1] if lines else f'exit {code}'}")
+    cause = gh_cause(err) or gh_cause(out) or f"exit {code}"
+    return RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {cause}")
 
 
 def gh(cwd, *args, ok=(0,), timeout=120):
