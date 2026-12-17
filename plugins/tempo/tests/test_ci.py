@@ -311,7 +311,7 @@ class Stub(StubBase):
 
     def test_watch_survives_gh_that_does_not_answer(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n")
-        self.assertIn("TIMEOUT: pending (gh did not answer", self.ci("watch", "--poll", "0.1", "--max", "0.1"))  # one blip
+        self.assertIn("TIMEOUT: pending (gh did not answer", self.ci("watch", "--poll", "0.1", "--max", "0.05"))  # one blip: --max under --poll, so the first look is the last
         self.assertIn("ERROR: gh did not answer in the window: gh pr view: connection refused",
                       self.ci("watch", "--poll", "0.05", "--max", "0.3"))
 

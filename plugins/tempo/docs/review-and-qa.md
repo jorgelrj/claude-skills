@@ -30,6 +30,14 @@ Security joins at QUICK and STANDARD when the task is Critical, or the diff touc
 
 Rules come from the base branch, never the task branch, so a change cannot rewrite its own rules: `CLAUDE.md` (root and every touched directory), `REVIEW.md`, `AGENTS.md`, rule-stating project docs, and `.tempo/rules.md`. A starter `REVIEW.md` is in `skills/review-rules/templates/`.
 
+### What each reviewer reads first
+
+- **Reading the request.** The SPEC reviewer, and the CORRECTNESS reviewer at QUICK or SLICE depth, read the Task Card's request (`task.md` §1) and its assumptions before the criteria, and write one line: `- Reading: Wanted: <their interpretation of the request>. Delivered: <the behaviour this diff ships>.` When the two differ, that is a READING finding. It goes to the architect (AMEND), or to OUT-OF-ORDER-DECISION or BEHAVIOUR-CHANGE when only you can say which reading you meant. It never takes the small-fix path.
+- **The criteria check** (review-rules §3.5). Follow each criterion to where its behaviour happens, not to where it is named. Read limiting words and quoted text literally. Split a criterion with several conditions and judge it by its weakest part. A test that mocks the piece being judged proves nothing. A placeholder or a hard-coded value does not meet a criterion: difficulty never lowers a criterion, a rule the architect and the builder follow too.
+- **Set aside.** Where a reviewer judged in the branch's favour on a reading that could go either way, it writes the line in raw-findings §4, in the three-part form. The verifier copies these into the findings as `SET ASIDE` lines, and the orchestrator rules on each: `KEEP` ships it as an assumption in the PR body; `UNDO` makes it a fix in the same round. It judges by the request's words, not by the cost of the fix.
+- **No empty review.** Before the reviewers start, the orchestrator checks that the diff is not empty (`git diff --shortstat`). A reviewer that replies `EMPTY DIFF`, or `FILES: 0/<n>` (it read none of the diff's files), is started again once; a second such reply stops the round.
+- **Facts, not verdicts.** Reviewer, verifier and QA prompts carry facts only: never a verdict, an expected result, or a list of things to ignore (orchestrator 5.2.4).
+
 ### The verifier
 
 Reviewers write candidate findings only. The verifier checks each against the code, drops false positives, merges duplicates, ranks the rest HIGH, MEDIUM or LOW, and assigns each to the Work Order that owns the file. Every confirmed finding has a failure scenario and a `Blocking:` line: HIGH blocks, LOW does not, and a MEDIUM blocks when it breaks a criterion or is a defect in a changed line. The verifier is skipped only when reviewers found nothing.
@@ -46,7 +54,19 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### The audit before the PR
 
-Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions autopilot took that should have stopped, QA on the pushed head, the reproduction test, docs. A mismatch is the AUDIT escalation.
+Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head, the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
+
+### The review audit (check 6)
+
+`tempo_state.py reviews <dir> --head H` checks that every review lens the task owes actually ran, and on a head that covers the PR's head:
+
+- The owed lenses come from the lane, the pattern flag, Critical and the slice flag as they are now: turning Critical on mid-task adds security.
+- Only the newest FULL round with every owed lens clears a missing lens. A NARROW, CI or QA round must have its own lenses, but never clears one a FULL round missed.
+- A lens counts as run only when its `review/<lens>-<round>.md` exists and an `agent start` with a known subagent id wrote it.
+- The newest reviewed head must cover H. A rebase, a doc-only change, or a CI round that changed only tests, test helpers, fixtures or CI configuration still passes, with a `NOTE:` line. Production code changed since is `UNREVIEWED`.
+
+A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
+
 
 ## QA
 
@@ -57,6 +77,21 @@ Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions aut
 - **A BLOCKED criterion stops the PR.** QA failures go back to Build; past `limits.qa_rounds` you decide (another round, or drop the criteria). A QA failure is never shipped as a known risk.
 - **Fix rounds** re-check the touched criteria at their depth, plus a smoke pass of the other LIVE ones, before each push.
 - QA reuses the integrator's clean run on the same head for regression only, never as proof of a LIVE criterion.
+- **A failure is reproduced before it counts.** A live FAIL is run again from fresh state: `Reproduced: 2/2`. A product failure seen in only some runs is `FAIL ... INTERMITTENT` and still goes to Build. A test harness that cannot give a stable run is `BLOCKED FLAKY`, handled like a local-environment block, not a product bug.
+- **Clean data.** QA resets the data between criteria that need a clean state.
+- **Mocks are named.** Mocked services are listed in the report's §2. A criterion whose outcome is the mocked exchange itself is `BLOCKED MOCKED`: a mock cannot prove it.
+- **Known limits.** `qa.limitations` in config lists what QA on this machine cannot reach (a payment provider, a device). The architect writes a criterion that needs one as `Live: NONE (external: <limit>)`. A LIVE criterion that hits one is `BLOCKED KNOWN-LIMIT` and goes back to the architect, not to you.
+- **Error paths.** Each LIVE outcome that can fail for its user gets an error-path criterion (triage-rubric 3.11.5).
+
+### Standalone QA
+
+`/tempo:qa <PR or branch>` runs the same QA on any PR, TEMPO's or anyone's, and reports. It never fixes, pushes or marks a PR ready.
+
+- **Where.** A detached worktree of the PR's head, prepared with the config's worktree setup. It skips the base sync.
+- **Criteria.** From the TEMPO task that owns the PR, else the ticket, else the PR body, else your words or a criteria file. Words you give next to a higher source become the report's focus, not criteria. The list is written to `criteria.md` and shown to you (GATE-CRITERIA) unless `--auto`.
+- **Regression.** The tests of the packages the PR changes run once; when no test maps to the change, §4 says `NOT RUN: <why>`.
+- **Failures** go to the PR author, never to a Work Order.
+- **Posting.** Only with `--post`: its own comment, redacted like every QA comment, and it may be a FAIL report, headed "report only". A comment that would name a local `T-NNN`, `QA-<KEY>` or `INV-<KEY>` id is refused before posting.
 
 ### Evidence on the PR
 

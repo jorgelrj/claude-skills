@@ -63,6 +63,19 @@ class Reorient(unittest.TestCase):
         self.assertIn("Next action: REVIEW round 2", text)
         self.assertIn("skills/orchestrator/SKILL.md", text)
 
+    def test_report_only_flows_name_their_own_sections(self):
+        """A /tempo:qa task sits at stage QA and a /tempo:investigate task at INVESTIGATE, but they run under
+        orchestrator 12 and 13, not the feature flow's 3.11 and the bug flow's 3.3."""
+        self.task("QA-AV-1", "QA", flow="QA")
+        self.task("INV-AV-2", "INVESTIGATE", flow="INV")
+        self.task("T-003", "QA", flow="FEATURE")
+        lines = {l.split(" ")[1]: l for l in self.context(self.run_hook()).splitlines() if l.startswith("- ")}
+        self.assertIn("§12 and §2", lines["QA-AV-1"])
+        self.assertNotIn("§3.11", lines["QA-AV-1"])
+        self.assertIn("§13 and §2", lines["INV-AV-2"])
+        self.assertNotIn("§3.3", lines["INV-AV-2"])
+        self.assertIn("§3.11 and §2", lines["T-003"])
+
     def test_ended_tasks_get_no_note(self):
         self.task("T-001", "DONE", "DONE")
         self.task("T-002", "BUILD", "ABORTED")

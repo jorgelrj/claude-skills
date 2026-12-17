@@ -6,7 +6,7 @@ of reusable skills, named `jorgelrj-skills`.
 | Plugin | What it does |
 |---|---|
 | [atlassian-multi](plugins/atlassian-multi/skills/atlassian-multi) | Jira + Confluence Cloud across several Atlassian accounts, routed by project so nothing hits the wrong site |
-| [tempo](plugins/tempo) | Takes a feature request or bug report to an open pull request: triage, spec, parallel builders, review and live QA, stopping only where you are needed |
+| [tempo](plugins/tempo) | Takes a feature request or bug report to an open pull request: triage, spec, parallel builders, review and live QA, stopping only where you are needed. Also runs several tasks at once as a fleet of sessions, QAs anyone's PR, and shows what needs you in a panel beside the chat |
 
 ## Install
 

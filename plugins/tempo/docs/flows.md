@@ -48,6 +48,7 @@ Triage sizes the task from the request; Explore re-sizes it from the files it ac
 
 - A pattern task, an M feature that copies a sibling feature, skips the per-order check and reviews at a lighter depth. QA still checks every criterion.
 - Locale and generated files do not count toward the size.
+- An S lane rises to M on evidence. After Handoff (and after each amend of its orders), when the orders hold more than 3 production files, or change a schema on real data, add a screen or flow design, or add a dependency, the lane becomes M: M's review depth, order check and time estimate. It does not go back for Explore or Spec, so its criteria stay the Work Order's. You get one line, `Lane S → M: <reason>`, kept in `.tempo/<task-id>/lane.md` until Ship copies it into the PR summary. A lane you set yourself (`--quick`, `--lane`) stays, with a note.
 - A task past `limits.split_orders` Work Orders (default 4) or `limits.split_criteria` criteria (default 30) is cut into stacked slices of 1 to 3 orders. Each slice builds and gets a short review; slice n builds while slice n-1 is in review. One QA and one PR at the end.
 
 ## Where you are needed
@@ -62,7 +63,8 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | GATE-SPEC | lane L, or lane M with open decisions | approve the Spec, or say what to change |
 | GATE-EXPLAIN (optional) | only with `--explain` or `task.explain: true`, before Handoff | read the plain-words explanation, then say yes or what to change |
 | GATE-PLAN | a plan-only run, and every workspace task after its plan | approve the plan; build it later with `/tempo:resume <task-id> build` |
-| GATE-PR | the PR is open, QA passed on the pushed head, and the audit passed | review the PR and the decisions TEMPO took, and merge it yourself |
+| GATE-CRITERIA | `/tempo:qa`, before QA runs, unless `--auto` | approve the criteria list in `criteria.md`, or say what to change |
+| GATE-PR | the PR is open, QA passed on the pushed head, and the audit passed | review the PR and the decisions TEMPO took, and merge it yourself. A `--draft` run ends here with the PR still a draft and no CI-WAIT: you mark it ready. |
 
 ### Escalations
 
@@ -78,7 +80,8 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | CI-STUCK | CI-WAIT ran out of rounds, or the PR cannot move without a person | fix or merge, raise the CI round limit, or end the task |
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
 | REPRO-TEST | the reproduction test changed in a way the guard cannot judge | accept its current content, or treat the change as a finding |
-| AUDIT | the read-only audit before GATE-PR found the run off its rules | let TEMPO go back, or accept the branch as it is |
+| COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
+| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6) | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |
 
 TEMPO has one approver by design: you answer every gate and escalation, merge, and run distill, sweep and config. Deploys and operations after merge, design and user-facing copy have no TEMPO agent; you or the named sources own them.
@@ -95,12 +98,60 @@ It still stops for:
 
 - a clarify question triage marks NEEDS-JORGE (the outcome is missing, or the code offers nothing to recommend);
 - NO-REPRO, BEHAVIOUR-CHANGE, OUT-OF-ORDER-DECISION and HARD-TO-UNDO;
+- a COSTLY decision, and GATE-SPEC or GATE-PLAN while the Spec or plan holds one;
 - MISSING-SOURCE, including a missing secret or test account a live check needs. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
 - a second fix chain, CI-STUCK, CHILD-STOPPED, REPRO-TEST, AUDIT, a QA loop limit, an integrate that is red at the round limit, and any open decision with no recommended option;
 - GATE-EXPLAIN, when you asked for it;
 - GATE-PR: you always review and merge. A HIGH known risk opens the PR as draft and waits on you.
 
 `/tempo:plan --auto` still stops at the plan, and remembers autopilot for `/tempo:resume <task-id> build`. Autopilot never widens what TEMPO may do: it never merges, never pushes to the base branch, and never force-pushes except the leased push of its own task branch.
+
+## COSTLY decisions
+
+Most open decisions have a cheap wrong answer: autopilot takes the recommendation and you see it at the PR. A few do not. A decision is marked `COSTLY: DATA|ACCESS|CONTRACT` only when all three hold:
+
+1. the request has two defensible readings;
+2. no source (the ticket, the docs, the code) decides between them;
+3. the wrong one is expensive to undo: it loses or corrupts data, grants or removes access, or breaks a contract another repo relies on.
+
+At most 3 per task, in Spec §1, `plan.md` or an S-lane `wo-01.md`. Triage flags costly readings first (rubric 2.11); on autopilot it turns them into tagged assumptions that the architect judges again after Explore.
+
+| | What happens |
+|---|---|
+| Any lane, on autopilot too | the run stops before BUILD; `decide` refuses the decision and, while the Spec or plan holds one, the gate that carries it |
+| L and M | it rides on GATE-SPEC, so you get one stop |
+| Workspace | it rides on GATE-PLAN |
+| `/tempo:resume <id>` with no words | each recommendation is taken as an assumption tagged `(COSTLY <class>, taken without words)`, and the Spec or plan is approved |
+| First seen after BUILD started | an assumption, no stop |
+
+Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.md`, `spec.md`, `decisions.md` and the PR body: `<chosen> — instead of <other reading> — if wrong: <what changes>`. Criteria the architect drafted, rather than found in the request, are marked `(derived)`.
+
+## Draft runs
+
+`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in `state.json` (`draft`, `pr_base`) and shown in `state.md` §1.
+
+## PR adjustments
+
+`/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes the open PR of an earlier task instead of starting a new task. It runs as a review round on that PR's branch (orchestrator 3.10.7), with your change as its one finding. A new or changed criterion goes through the architect; every criterion the PR already met is re-checked by the QA retest and smoke pass so it does not regress. After the push, one line goes under "PR adjustments" in the PR body.
+
+| Refused when | Why |
+|---|---|
+| the PR is merged or closed | there is nothing to adjust: start a new task |
+| another session runs that task | two writers on one branch |
+| you have uncommitted edits on its branch | it stops and asks; your unpushed commits join the change |
+| the local branch has diverged from the PR | it stops and says so |
+| with `--base` or `--draft` | the PR already has its base and its draft state |
+
+`/tempo:resume <task-id> <what to change>` on a DONE task still works for review comments that arrived after the task ended.
+
+## Report-only flows
+
+| Flow | Command | Stages | You |
+|---|---|---|---|
+| QA | `/tempo:qa` | QA → DONE, with GATE-CRITERIA first unless `--auto` | approve the criteria; decide what to do with a FAIL (it goes to the PR author, not to a build) |
+| INV | `/tempo:investigate` | INVESTIGATE → DONE | read the answers; pass `--from <inv-id>` to a later task to build on them |
+
+Neither builds, pushes or opens a PR, and neither skips to another stage. A `/tempo:qa` FAIL raises no loop limit. Both are linked on the ticket's ledger when one exists. On the dashboard, a finished one with no PR counts as done.
 
 ## Explain before building
 

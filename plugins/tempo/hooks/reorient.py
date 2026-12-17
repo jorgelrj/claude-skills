@@ -33,6 +33,8 @@ SECTIONS = {
     "BUILD": ["3.8"], "INTEGRATE": ["3.9"], "REVIEW": ["3.10"], "QA": ["3.11"], "SHIP": ["3.12"],
     "CI-WAIT": ["3.12.1"], "REPOS": ["6.6"], "JOINT-QA": ["6.7"],
 }
+# Report-only flows run under their own sections, whatever the stage name (/tempo:qa, /tempo:investigate).
+FLOW_SECTIONS = {"QA": ["12"], "INV": ["13"]}
 MAX_TASKS = 5
 
 
@@ -69,7 +71,7 @@ def checkout_tasks(cwd):
 
 
 def sections(s):
-    secs = list(SECTIONS.get(s.get("stage"), []))
+    secs = list(FLOW_SECTIONS.get(s.get("flow")) or SECTIONS.get(s.get("stage"), []))
     if s.get("explain") and s.get("stage") in ("SPEC", "HANDOFF", "TRIAGE", "EXPLORE", "ROOT-CAUSE"):
         secs.append("3.6.1")
     if s.get("mode") == "PLAN-ONLY" and "3.13" not in secs:

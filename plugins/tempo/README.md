@@ -2,7 +2,7 @@
 
 Task Execution & Multi-agent Pipeline Orchestrator. A Claude Code plugin that takes a feature request or a bug report to an open pull request through fixed stages, each run by an agent with a fresh context. Agents hand work to each other only through structured markdown documents, and the run stops for you only where your word is needed.
 
-[Install](docs/install.md) · [Commands](docs/commands.md) · [Flows](docs/flows.md) · [Config](docs/config.md) · [Review and QA](docs/review-and-qa.md) · [Safety](docs/safety.md) · [Changelog](CHANGELOG.md)
+[Install](docs/install.md) · [Commands](docs/commands.md) · [Flows](docs/flows.md) · [Config](docs/config.md) · [Review and QA](docs/review-and-qa.md) · [Fleet](docs/fleet.md) · [Safety](docs/safety.md) · [Changelog](CHANGELOG.md)
 
 ## What changes when you use it
 
@@ -45,6 +45,11 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | Something to think through before building | `/tempo:plan <request>`, then `/tempo:resume <task-id> build` |
 | A small, clear change | `/tempo:feature --quick <request>` |
 | A change across several repos | any of the above, from a [workspace](docs/workspaces.md) folder |
+| Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
+| Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
+| A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |
+| Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on any task command |
+| Several tickets to run at once | `/tempo:fleet <one per line>`: one session each, on autopilot ([fleet.md](docs/fleet.md)) |
 
 Triage sizes each task into a lane, and the lane decides which stages run:
 
@@ -63,7 +68,7 @@ Security review joins any lane when the change touches auth, external input, sec
 3. In your repo, run `/tempo:init`, then `/tempo:docs build`.
 4. Start a small task: `/tempo:feature --quick <something clear>`.
 5. Answer its stops, read the PR, and merge it yourself.
-6. Optional: `/tempo:dash` opens a local page of every running task.
+6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo-panel` shows the same beside the chat: what needs you, what runs, and the open PRs' CI and review state.
 
 Details, updates and loading from a checkout: [install.md](docs/install.md).
 
@@ -75,9 +80,10 @@ Details, updates and loading from a checkout: [install.md](docs/install.md).
 | SPEC | lane L, or lane M with open decisions: approve the Spec |
 | EXPLAIN (optional) | only with `--explain`: a plain-words account of what will be built, before it is |
 | PLAN | a plan-only run, or a workspace task: approve the plan |
+| CRITERIA | `/tempo:qa` without `--auto`: approve the criteria it will check |
 | PR | always: review the PR and the decisions TEMPO took, and merge |
 
-Escalations stop it too: a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
+Escalations stop it too, on autopilot as well for the ones that need you: a COSTLY decision (a wrong reading that would cost data, access or a cross-repo contract), a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
 
 ## What a task leaves
 
@@ -108,7 +114,7 @@ When tasks pile up, `/tempo:cleanup` removes finished worktrees and branches, `/
 
 ## Review and QA are different checks
 
-Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. The QA report goes on the PR as a comment, with the screenshots attached. With CI-WAIT on, TEMPO also watches the PR's checks and review comments and fixes what they report. See [review-and-qa.md](docs/review-and-qa.md).
+Review reads the diff: one reviewer per lens (correctness, security, spec and conventions), then a verifier that drops false positives and ranks the rest. QA uses the product: it starts the app and checks each acceptance criterion as a user would, with a screenshot or a saved response as proof. A change can pass review and fail QA. A review lens that did not run blocks the PR until a full review round runs it, and a live QA failure is run twice from fresh state before it counts. The QA report goes on the PR as a comment, with the screenshots attached. With CI-WAIT on, TEMPO also watches the PR's checks and review comments and fixes what they report. See [review-and-qa.md](docs/review-and-qa.md).
 
 ## Several repos
 
@@ -122,6 +128,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 - **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`.
 - **Cost.** A task runs many agents, several on Opus. An L task can take an hour or more of agent time.
 - **Draft PRs.** PRs open as draft by default (`pr.draft: true`). Keep it on a repo that auto-merges ready PRs.
+- **Fleet workers.** `/tempo:fleet` runs its sessions with `--permission-mode bypassPermissions` by default; the guard hooks stay on. See [fleet.md](docs/fleet.md#permission-mode).
 
 ## Docs
 
@@ -134,7 +141,8 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 | [config.md](docs/config.md) | setting up or tuning `.tempo/config.yaml` |
 | [project-docs.md](docs/project-docs.md) | setting up the project's docs and ADRs |
 | [review-and-qa.md](docs/review-and-qa.md) | you want to know what checks a change, and CI-WAIT |
-| [dashboard.md](docs/dashboard.md) | watching several tasks at once |
+| [dashboard.md](docs/dashboard.md) | watching several tasks at once, in the browser or the `/tempo-panel` pane |
+| [fleet.md](docs/fleet.md) | running several tasks at once, each in its own session |
 | [safety.md](docs/safety.md) | before installing: hooks, network, cleanup |
 | [internals.md](docs/internals.md) | changing TEMPO: agents, skills, scripts, state, tests |
 | [CHANGELOG.md](CHANGELOG.md) | what changed in each version, and why |

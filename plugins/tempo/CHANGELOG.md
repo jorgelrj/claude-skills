@@ -5,9 +5,95 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
-## Unreleased
+## Fleet, panel, review audit, standalone QA and docs (0.44.0)
 
-- **Docs.** The README is now a short landing page. What it held moved to `docs/` (commands, flows, workspaces, config, project docs, review and QA, dashboard, safety, internals, install) and the version notes to this file. Two diagrams, `docs/assets/stages.svg` and `docs/assets/workspace.svg`, show the stages and a workspace task. Old `README.md#...` anchors no longer resolve. `tests/test_docs_reference.py` fails when a command has no row in `docs/commands.md`, or an agent or skill has none in `docs/internals.md`.
+**Ideas ported from keel-ai, rebuilt in TEMPO's own terms.** Several runs showed the same gaps: a review lens that never ran still reached GATE-PR, a costly misreading of the request was settled on autopilot, QA called a flaky failure real, a compacted session lost its place in the stage machine, a finished task's PR went red with nobody looking, and running more than one task meant juggling sessions by hand. No keel-ai code or text was copied.
+
+### Docs
+
+- **Docs.** The README is now a short landing page. What it held moved to `docs/` (commands, flows, workspaces, config, project docs, review and QA, dashboard, fleet, safety, internals, install), and the version notes moved to this file. Two diagrams, `docs/assets/stages.svg` and `docs/assets/workspace.svg`, show the stages and a workspace task. Old `README.md#...` anchors no longer resolve. `tests/test_docs_reference.py` fails when a command has no row in `docs/commands.md`, or an agent or skill has none in `docs/internals.md`.
+
+### Review discipline
+
+- **Review audit.** `tempo_state.py reviews <dir> --head H [--repo R] [--order-check] [--record]` checks that every review lens your task owes actually ran. The owed lenses come from the lane, the pattern flag, Critical and the slice flag as they are now, so turning Critical on mid-task adds security.
+  - Only a FULL round with every owed lens clears a missing lens. A NARROW, CI or QA round does not.
+  - A lens counts as run only when its `review/<lens>-<round>.md` exists and an `agent start` with a known subagent id wrote it.
+  - The newest reviewed head must cover the PR head. A rebase or a doc-only change since then still passes.
+  - `--record` keeps the result in `state.json` `review_audit` (shown in state.md §4 and sent to the dashboard) and logs an event.
+- **AUDIT check 6.** The verifier's AUDIT before GATE-PR now fails on a missing lens (`MISMATCH: 6`), on autopilot too. Option (a) is a FULL review round. Option (b) is `decide --accept-audit 6 --hash <head>`, which passes that head only.
+- **Reading the request.** The SPEC reviewer, and the CORRECTNESS reviewer at QUICK or SLICE depth, now read the Task Card request verbatim before the criteria. They write `- Reading: Wanted: <your interpretation of the request>. Delivered: <the behaviour this diff ships>.` and raise a READING finding when the two differ. A READING finding goes to architect AMEND, or to OUT-OF-ORDER-DECISION or BEHAVIOUR-CHANGE when only you can say which reading you meant. It never takes the small-fix path.
+- **Criteria check** (review-rules §3.5): follow each criterion to where its behaviour happens; read limiting words and quoted text literally; split a multi-condition criterion and judge it by its weakest part; a test that mocks the piece being judged proves nothing; a placeholder or hard-coded value is not met. "Difficulty never lowers a criterion" is now also in the architect and builder.
+- **Set aside.** Reviewers list where they judged in the branch's favour in a new raw-findings §4. The orchestrator rules on each line: KEEP ships as a PR assumption, UNDO becomes a fix.
+- **Empty diffs and primed prompts.** The orchestrator checks `git diff --shortstat` before review and restarts a reviewer that replies `EMPTY DIFF` or `FILES: 0/<n>`. New rule 5.2.4: reviewer, verifier and QA prompts carry facts, never verdicts or lists of things to ignore.
+- **COSTLY stops.** A decision whose wrong reading costs data, access or a cross-repo contract is marked `COSTLY: DATA|ACCESS|CONTRACT`, only when the request has two defensible readings, no source decides between them, and the wrong one is expensive to undo.
+  - At most 3 per task. They go in Spec §1, `plan.md` or an S-lane `wo-01.md`.
+  - A COSTLY decision stops in every lane, on autopilot too, and `decide` refuses it. In L and M lanes it rides on GATE-SPEC, and in workspace tasks on GATE-PLAN; on autopilot `decide` refuses that gate while spec.md or plan.md holds a COSTLY D-n.
+  - A bare `/tempo:resume <id>` takes each COSTLY recommendation as an assumption tagged `(COSTLY <class>, taken without words)` and approves the Spec or plan.
+  - An ambiguity first seen after BUILD started is an assumption, with no stop. Triage flags costly readings (rubric 2.11).
+- **Three-part assumptions.** Assumptions now read "<chosen> — instead of <other reading> — if wrong: <what changes>" in task.md, spec.md, pr.md and decisions.md (`decide --instead-of … --if-wrong …`). The older one-part form still passes check_doc. Criteria the architect drafted are marked `(derived)` in the Spec and the PR.
+- **Invented anchors.** A path, endpoint or field goes into a Task Card, Spec or Work Order only when it was seen in the ticket, a named source or the code.
+- **Builder.** It rereads the criteria and assumptions its order serves before the first edit. Improvements outside its order go into the report's new `Out of scope, not done:` line, not into the code.
+- **check_doc.** New rules READING, SETASIDE, ASSUMPTION and COSTLY. Raw-findings §4 may be missing from files written before it existed.
+
+### Hardening
+
+- **Compaction safety.** A new SessionStart hook with matcher `compact` (`hooks/reorient.py`). After the conversation is compacted it adds one note per open TEMPO task: its stage and status, the orchestrator sections to re-read (the stage's own, plus §2 and §4), its `state.md` and its next action. The update check still runs too; the two outputs never set the same key. Orchestrator 7.5.
+- **QA hardening.**
+  - A live FAIL is re-run from fresh state before it counts (`Reproduced: 2/2`; check_doc rule REPRO).
+  - A product failure seen in only some runs is `FAIL ... INTERMITTENT` and goes to BUILD.
+  - A test harness that cannot give a stable run is `BLOCKED FLAKY`.
+  - QA resets the data between criteria that need a clean state.
+  - Mocked services are listed in §2. A criterion whose outcome is the mocked exchange is `BLOCKED MOCKED`.
+  - New config key `qa.limitations` (`[{name, why}]`): what QA on this machine cannot reach. Criteria that need one are written `Live: NONE (external: ...)`. A LIVE one is `BLOCKED KNOWN-LIMIT` and goes back to the architect, not to you.
+  - Triage-rubric 3.11.5: each LIVE outcome that can fail for its user gets an error-path criterion.
+- **The S lane rises to M on evidence.** After HANDOFF or AMEND, orders that hold more than 3 production files, or a schema, design or dependency change, raise the lane to M. You get one line, kept in `.tempo/<task-id>/lane.md` until SHIP copies it into the PR summary. The task keeps its Work Order criteria for review and QA (it has no Spec). A lane you set yourself stays.
+- **Full worktrees.** `tempo_config setup` turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it. `check` warns on a sparse checkout.
+- **Cleanup names what it deletes.** `tempo_branches finish` (and `/tempo:cleanup`) prints `IGNORED <worktree>` with the git-ignored files (build folders, `.env` files, also inside submodules) that are deleted with the worktree.
+- **Distill learns from corrections.** `list` names each session's CORRECTIONS (external and CI findings, CI rounds, failed QA rounds) and its LEARNED lines. Work Report, Integration Report and QA Report have an optional `## Learned` section. New `rules edit N` rewrites a rule in place. Distill proposes every candidate at once and corrects an existing rule instead of adding a near-duplicate. Every rule still needs your yes.
+- **Agent frontmatter is checked.** `test_agents.py` fails on a key Claude Code does not apply to plugin agents. Plugin agents do honour `effort:` (measured on Claude Code 2.1.351), but no agent's effort was lowered: that needs a replay of past tasks first ([internals](docs/internals.md#agent-effort)).
+
+### Entry points
+
+- **Per-run base and draft.** `/tempo:feature`, `/tempo:bug` and `/tempo:plan` take `--base <branch>`. That run builds on `<branch>` instead of `git.base_branch`, and its PR targets that branch. The run stops when `origin/<branch>` does not exist. When the branch is another open PR's head, the PR body gets a "Depends on" line. They also take `--draft`: the PR opens as a draft, CI-WAIT is skipped and GATE-PR waits for you (the same path as a HIGH known risk). TEMPO never marks it ready. Both are kept in state.json (`pr_base`, `draft`) and shown in state.md §1.
+- **PR adjustments.** `/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes an open PR of an earlier task instead of starting a new one. It runs as a review round on that PR's branch (orchestrator 3.10.7). Every criterion the PR already met is re-checked so it does not regress. Each adjustment is logged under "PR adjustments" in the PR body. It is refused for a merged or closed PR, for uncommitted edits, and for a local branch that has diverged from the PR.
+- **New `/tempo:qa`.** Report-only QA of any PR or branch, in the running product, in a detached worktree. Criteria come from the TEMPO task that owns the PR, else the ticket, else the PR body, else your words. You approve the list first (GATE-CRITERIA) unless you pass `--auto`. Failures go to the PR author and nothing is fixed. It posts on the PR only with `--post`; the post is redacted, is its own comment, and can be a FAIL report, marked "report only". New flow QA, task id `QA-<KEY>`, linked on the ticket ledger.
+- **New `/tempo:investigate`.** Read-only answers to up to six closed questions about the code. Each answer is FACT (path:line or a command), INFERENCE or NOT FOUND, and questions only people can answer are listed with who can. It writes `.tempo/INV-<KEY>/investigation.md`. A later `/tempo:feature|bug|plan --from <inv-id>` builds on it. Answers about files that changed, moved or were deleted since the investigation are marked stale and checked again. With no `--from`, an investigation of the same ticket is only mentioned.
+- The investigator agent no longer has Edit. The write guard lets it write only `hypotheses.md` and `investigation.md`.
+- New checker rules: ANSWERS (investigation), CRITERIA (the /tempo:qa criteria list), STANDALONE (a standalone QA report names no Work Order).
+- New script `tempo_inv.py` (find, check). New templates `qa-criteria.md` and `investigation.md`.
+
+### Dashboard and panel
+
+- **See what needs you.** Every task now has a section (needs you, running, done) and a one-line reason, in the dashboard, in `tempo_dash.py list` and in the panel. A finished task can still need you: its criteria are not met, a follow-up is ready, or its PR has red CI, a conflict, has fallen behind its base, or has changes requested.
+- Criteria met x/y comes from the newest QA report's §3. A finished QA or investigation run with no PR counts as finished, with no review round owed.
+- A task stays listed past `--hours` while one of its PRs is not recorded MERGED or CLOSED. A missing state counts as open. Task folders whose `state.json` cannot be read are listed as unreadable, not dropped.
+- New `tempo_dash.py list [--json] [--hours N] [--lite]` lists the tasks in the terminal. `/tempo:resume` with no id uses it.
+- **Open PRs.** The page's Open PRs strip and `tempo_dash.py prs` show the open PRs of the listed tasks, grouped by repo, in `depends_on` merge order, with what GitHub says now (CI, mergeability, review). gh runs only when the page or the panel asks, only for open PRs, at most once per PR every 120 s, and only to read. A look marked "unverified" means gh failed, or nobody has asked in the last 10 minutes.
+- New `tempo_ci.py snapshot`: one look at each PR, no waiting. New `tempo_state.py pr <dir> refresh`: records PRs that merged or closed on GitHub. `/tempo:cleanup` runs it.
+- **Review not run.** The chip reads the review audit TEMPO recorded for the task (`state.json` `review_audit`). The dashboard never runs the audit itself. A FAIL shows each lens that did not run and the files changed since the newest reviewed head; an OK or accepted audit shows nothing.
+- **TEMPO panel, inside the plugin.** In an interactive Claude Code session, `/tempo-panel [task-id]` opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view and an Open PRs tab. The status line counts what needs you and what runs. You get notifications only for changes seen while the panel watches: never for a task it sees for the first time, and no "waits on you" for the task this session runs. The model can call a read-only `tasks` tool. Its actions only fill the prompt (Resume, Follow-up) or copy a path; nothing runs until you send it. It does nothing in `claude -p` or fleet workers, and stays quiet when the tempo scripts are missing.
+
+### Fleet
+
+- **`/tempo:fleet` and `tempo_fleet.py`.** You can run several TEMPO tasks at once, one Claude Code session each, from one batch you approve once. `/tempo:fleet` triages the batch with the rubric, asks every NEEDS-JORGE question in one message, and launches on your yes. Each worker runs on autopilot (`--auto`); `--explain` is refused. The session runs in a herdr terminal (`hc`) when herdr's server answers, else in tmux, else as headless `claude -p` (`fleet.backend` forces one).
+- Workers are controlled, not just waited on. A worker waiting on a question is seen from its state.json, and your answer goes into its live session as `/tempo:resume <task> <answer>` (headless: a new run). It is sent once: the worker stays RUNNING while its resume catches up, and you are not notified again until it asks a new question. A usage limit is waited out and the worker resumes by itself (`fleet.limit_retries`, `limit_max_hours`, optional `fleet.on_limit`). A session showing a dialog is reported BLOCKED, and a quiet one STALLED.
+- Workers queue past `limits.max_parallel_tasks` (default 3, counted across every repo on the machine), behind `--after`/`--stack-on`, and behind the shared usage limit. The queue always states its reason.
+- `stop` ends only sessions the fleet started and marks the task ABORTED. `repair` takes over workers whose supervisor died.
+- `ledger.tsv` in `~/.cache/tempo/fleet/` keeps minutes, turns, USD (headless only, when the run reports it), limits, denied permissions (counted once), PR and status for each worker. You get an OS notification when a worker waits on you, stalls or ends.
+- Workers default to `--permission-mode bypassPermissions`; TEMPO's guard hooks stay on. `fleet.permission_mode` keeps prompts ([fleet.md](docs/fleet.md#permission-mode)).
+- Config: new `limits.max_parallel_tasks` and a `fleet:` block (`backend`, `permission_mode`, `models`/`effort` per lane, `keep_plugins`, `ci_detach`, `limit_retries`, `limit_max_hours`, `limit_wait_minutes`, `on_limit`, `max_usd`, `stall_minutes`, `poll_seconds`, `notify`).
+- `state.json` gains `fleet: <KEY>` for a task a fleet worker started. Orchestrator 0.22 names the script; 3.12.1 step 1.1: a headless fleet worker leaves the CI watch to the fleet, which resumes it with `ci-verdict:` (resume 4.2.0). guard_spawn allows `tempo_fleet.py` in the background.
+
+### Fixed
+
+- The review audit no longer fails a task after a CI round whose fix changed only test files, test helpers or fixtures, or CI configuration: the rounds orchestrator 3.12.1 step 5 does not review. A NOTE line lists those paths instead. Production code changed after the newest reviewed head is still UNREVIEWED.
+- `/tempo:cleanup` and SHIP's finish now remove the worktree of a repo with submodules once nothing in it changed, and never delete submodule commits made in a task worktree: such a worktree is removed with `--force` only when every commit its submodules hold (HEAD, local branches, stash) is on the submodule's remote or in the main checkout's copy. Otherwise it is KEPT, and the commits are named.
+- `/tempo:cleanup` never deletes the branch a `/tempo:qa` or `/tempo:investigate` task looked at, such as the PR author's head branch. It is listed as kept, and only that task's own worktree is removed.
+- `/tempo:qa --post` posts its own comment. Before, it could take the owning task's QA comment, or an earlier `/tempo:qa` of the same head, for its report and never post. A QA comment that names a local `QA-<KEY>` or `INV-<KEY>` id (also from GitHub issue numbers and lowercase keys) is caught before posting, like a `T-NNN` id.
+- `--from <inv-id>`: the stale check flags an answer whose cited file was renamed, moved or deleted, and checks absolute-path and extensionless citations (`Makefile:12`).
+- Fleet: hc workers read the nested status `hc get --json` returns. A dialog shows BLOCKED, a long working turn is no longer marked STALLED, and a usage limit is no longer read off the screen of a working session. A headless run is read from its final summary event; a limit is spotted from the rate-limit event, a 429 or the limit message.
+- The compact hook names orchestrator §12 for a `/tempo:qa` task and §13 for a `/tempo:investigate` task, not the feature flow's QA section or the bug flow's Investigate section.
+- `test_ci.py`: the one-blip watch test no longer fails when the clock has not moved between the start and the first look.
 
 ## Several PRs per task (0.43.1, #170, #171)
 

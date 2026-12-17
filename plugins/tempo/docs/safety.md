@@ -12,6 +12,7 @@ Read this before you install TEMPO on a machine or a repo you care about. It lis
 - It deletes a remote branch only inside `tempo_branches.py finish`: the task's own task and slice branches, once their PR merged or closed with the content in the base, with a lease on the PR's head. Any other remote delete is HARD-TO-UNDO and asks you.
 - It never commits its own files: `.tempo/` is in `.git/info/exclude`.
 - It never switches your checkout. When your checkout is on another branch, agents read a separate worktree of the base.
+- It never marks a `--draft` run's PR ready, and `/tempo:qa` never fixes, pushes or marks a PR ready: it only reports, and posts only with `--post`.
 - It never puts a local `T-NNN` id, a `.tempo/` path or a work-order name in a branch, commit, PR, issue or tracker.
 
 Protect the base branch on the forge too (no direct pushes, no force pushes, PRs required). The hooks below guard against mistakes; they are not a security boundary.
@@ -23,10 +24,13 @@ Protect the base branch on the forge too (no direct pushes, no force pushes, PRs
 | Hook | Event | What it does |
 |---|---|---|
 | `guard_push.py` | before Bash | Always: denies a push whose destination is under `tempo/`. In a TEMPO session also: a push to a base branch, a force push other than `--force-with-lease`, any remote branch delete, `gh pr merge`, a `tempo/` source pushed under another name, and a push it cannot fully read (`$VAR` or a backtick in a word, `xargs`). TEMPO writes its own pushes out literally. |
-| `guard_spawn.py` | before Bash | In a TEMPO session: denies detached starts (`nohup`, `setsid`, `disown`, a trailing `&`, `run_in_background`) and names the `tempo_procs.py start` line instead; denies `pkill`, `killall` and kills fed by `pgrep`, which hit other tasks on the same machine; denies an `rm` through an unguarded shell variable, and says to write `"${F:?}"` or the literal path. |
-| `guard_write.py` | before Write and Edit | In a TEMPO session: the reviewer writes only under `review/`, the verifier only `findings*`, QA only `qa*`, and the scout nothing. Builders, the architect, the other agents and the main session are not limited. A file written through Bash is not caught. |
+| `guard_spawn.py` | before Bash | In a TEMPO session: denies detached starts (`nohup`, `setsid`, `disown`, a trailing `&`, `run_in_background`) and names the `tempo_procs.py start` line instead (TEMPO's own watchers, such as `tempo_ci.py watch` and `tempo_fleet.py`, may run in the background); denies `pkill`, `killall` and kills fed by `pgrep`, which hit other tasks on the same machine; denies an `rm` through an unguarded shell variable, and says to write `"${F:?}"` or the literal path. |
+| `guard_write.py` | before Write and Edit | In a TEMPO session: the reviewer writes only under `review/`, the verifier only `findings*`, QA only `qa*`, the investigator only `hypotheses.md` and `investigation.md` (it has no Edit tool either), and the scout nothing. Builders, the architect, the other agents and the main session are not limited. A file written through Bash is not caught. |
 | `check_update.py` | session start | Fetches TEMPO's `plugin.json` from GitHub main (2-second cap) and says when a newer version is out, with the update commands. Offline or on any error it prints nothing. |
+| `reorient.py` | session start, after a compaction (matcher `compact`) | Adds one note per open TEMPO task of this session (else of `.tempo/` in the working folder and the folders above it): its stage and status, the orchestrator sections to re-read (the stage's own, plus §2 and §4), its `state.md` and its next action. Writes nothing; it sets `additionalContext`, while `check_update.py` sets `systemMessage`, so the two never clash. |
 | `tempo_procs.py session-end` | session end | Stops what the closed session's tasks started. |
+
+`hooks.json` also loads the TEMPO panel (`"modules": ["./panel/register.tsx"]`), in interactive sessions only. It reads tasks through `tempo_dash.py list` and `prs`, or the dashboard's `/api/tasks`; its actions only fill the prompt or copy a path ([dashboard.md](dashboard.md#tempo-panel)). The guard hooks are unchanged by it.
 
 The guards fail open by choice: an error inside a hook lets the command through, so a broken hook never blocks every Bash command. `kill <pid>` stays allowed. When you want one blocked command through, add `TEMPO_ALLOW_KILL=1`, `TEMPO_ALLOW_RM=1` or `TEMPO_ALLOW_DETACH=1` to it.
 
@@ -36,7 +40,7 @@ The guards fail open by choice: an error inside a hook lets the command through,
 - `gh` calls the forge for PRs, checks, reviews, comments and issues, as the signed-in account (yours). Tracker sync, when you turn it on, writes to GitHub issues or Jira as your account.
 - `/tempo:report` files an issue on the public TEMPO repo only when you run it, and shows you the final text first. Its context is safe by default: plugin version, OS, python, the task's local id, flow, lane, stage and status, with paths written as `<repo>`, `<home>`, `<plugin>`. On a public target it blocks a body that still holds an absolute path, an email, a ticket key or your remote's org, repo or host name. The task's documents are copied to `~/.cache/tempo/reports/` and stay on your machine.
 - The QA comment on your PR carries redacted excerpts and screenshots (see [review-and-qa.md](review-and-qa.md#evidence-on-the-pr)).
-- The dashboard listens on `127.0.0.1` only ([dashboard.md](dashboard.md)).
+- The dashboard listens on `127.0.0.1` only ([dashboard.md](dashboard.md)). It and the panel call `gh` only to read open PRs, only when a page or the panel asks, at most once per PR every 120 seconds.
 
 ## Processes and teardown
 
@@ -57,3 +61,4 @@ Each builder works in its own git worktree under `git.worktree_root` (default `.
 - **Draft PRs.** PRs open as draft by default (`pr.draft: true`). Keep that on a repo that auto-merges a ready PR once its checks pass, or a PR could merge before you read it.
 - **Cost.** Each task runs many agents, several on Opus (architect, reviewers, verifier, QA). An L task can take an hour or more of agent time.
 - **Local data.** Everything a task writes stays in `.tempo/` in your repo and in `~/.cache/tempo/`.
+- **Fleet workers skip permission prompts.** `/tempo:fleet` starts each worker with `--permission-mode bypassPermissions` by default, so a worker can run any tool and command a session could, in its checkout and outside it, with nobody watching. The guard hooks above still apply, and the task still never merges, pushes only its task branch and opens a draft PR by default. Set `fleet.permission_mode: acceptEdits` or `default` to keep the prompts ([fleet.md](fleet.md#permission-mode)).
