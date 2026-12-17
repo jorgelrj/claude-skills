@@ -40,7 +40,9 @@ it works in that checkout, which must share --repo's git directory. It fetches f
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
              file written after the check; its reason is printed. Git refuses every worktree with initialized
              submodules (setup fills them), so such a worktree is checked again after teardown, its submodules
-             included, and removed with --force only when that check is clean. A task worktree whose folder is gone is removed
+             included, and removed with --force only when that check is clean and every commit its submodules
+             hold (HEAD, local branches, stash) is on the submodule's remote or in the main checkout's copy of
+             it: --force deletes the worktree's own submodule git dirs. Otherwise it is KEPT and those commits named. A task worktree whose folder is gone is removed
              by its path alone: never a repo-wide `git worktree prune`.
   work-order and repro branches (the state's and the patterns'): prune's rules against their task branch, or
              their content is in the base (below). A pushed one is kept.
@@ -89,13 +91,14 @@ Prints one line per branch: DELETED <branch> <sha> (<why>), WOULD-DELETE (--dry-
 KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <remote>/<branch>.
 finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
 lines as <remote>/<branch>. Before the REMOVED or WOULD-REMOVE line of a worktree that holds git-ignored files (a build
-folder, an .env, a QA tool install; links left out), an IGNORED <worktree> (<n> git-ignored paths go with it: ...) line
+folder, an .env, a QA tool install, inside its submodules too; links left out), an IGNORED <worktree> (<n> git-ignored paths go with it: ...) line
 names them: git deletes them with the worktree.
 Exit 0 ok, 1 error.
 """
 import argparse
 import fnmatch
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -419,13 +422,62 @@ def run_teardown(repo, cfg, path):
 IGNORED_SHOWN = 8
 
 
+def submodule_paths(path):
+    """The absolute paths of worktree `path`'s initialized submodules, nested ones included. Empty when it has none or
+    git cannot list them."""
+    r = git(path, "submodule", "foreach", "--recursive", "--quiet", "pwd", check=False)
+    return [line for line in r.stdout.splitlines() if line] if r.returncode == 0 else []
+
+
 def ignored_files(path):
-    """The git-ignored paths in worktree `path` that `git worktree remove` deletes with it: whole ignored folders as one
-    `dir/` entry. Links are left out (setup's links: the files stay where they point), and so is anything git cannot list."""
-    r = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
-    if r.returncode != 0:
-        return []
-    return [rel for rel in r.stdout.splitlines() if rel and not Path(path, rel.rstrip("/")).is_symlink()]
+    """The git-ignored paths in worktree `path` that `git worktree remove` deletes with it, those inside its
+    submodules included (as `<submodule>/<path>`): whole ignored folders as one `dir/` entry. Links are left out
+    (setup's links: the files stay where they point), and so is anything git cannot list."""
+    found = []
+    for d in [path, *submodule_paths(path)]:
+        r = git(d, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
+        if r.returncode != 0:
+            continue
+        pre = Path(os.path.relpath(d, path)).as_posix() + "/" if d != path else ""
+        found += [pre + rel for rel in r.stdout.splitlines() if rel and not Path(d, rel.rstrip("/")).is_symlink()]
+    return found
+
+
+def unsaved_submodule_commits(repo, path):
+    """The commits in worktree `path`'s submodules that would exist nowhere once the worktree is removed with --force:
+    a linked worktree keeps its submodules' git dirs under its own git dir (<git-dir>/modules/<name>), and --force
+    deletes them. A submodule's HEAD, each of its local branches and its stash are safe only when one of the
+    submodule's remote-tracking refs contains them (they are on its remote), or a ref in the main checkout's store of
+    that submodule (<common-dir>/modules/<name>) does. Returns `<submodule> <sha> (<ref>)` lines; a submodule git cannot
+    read counts as unsaved."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False).stdout.strip()
+    own = git(path, "rev-parse", "--absolute-git-dir", check=False).stdout.strip()
+    lost = []
+    for d in submodule_paths(path):
+        rel = Path(os.path.relpath(d, path)).as_posix()
+        gd = git(d, "rev-parse", "--absolute-git-dir", check=False)
+        refs = git(d, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/stash", check=False)
+        if gd.returncode != 0 or refs.returncode != 0:
+            lost.append(f"{rel} (git cannot read it)")
+            continue
+        store = None
+        mod = Path(gd.stdout.strip())
+        if own and common and mod.is_relative_to(Path(own, "modules")):
+            cand = Path(common, "modules", mod.relative_to(Path(own, "modules")))
+            store = cand if cand.is_dir() else None
+        tips = {}  # commit -> the refs that hold it, HEAD first
+        for tip, ref in [(sha(d, "HEAD"), "HEAD")] + [tuple(x.split(" ", 1)) for x in refs.stdout.splitlines() if x]:
+            if tip:
+                tips.setdefault(tip, []).append(short(ref))
+        for tip, names in tips.items():
+            if git(d, "for-each-ref", "--count=1", "--contains", tip, "refs/remotes", check=False).stdout.strip():
+                continue
+            if store and subprocess.run(
+                    ["git", f"--git-dir={store}", "for-each-ref", "--count=1", "--contains", tip,
+                     "refs/heads", "refs/remotes", "refs/tags"], capture_output=True, text=True).stdout.strip():
+                continue
+            lost.append(f"{rel} {tip[:10]} ({', '.join(names)})")
+    return lost
 
 
 def worktree_status(path):
@@ -485,6 +537,14 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
         if st.stdout.strip():
             print(f"KEPT {path} ({len(st.stdout.splitlines())} uncommitted or untracked paths)")
             continue
+        if has_submodules(path):
+            # --force (below) deletes the worktree's own submodule git dirs: a commit made there and never pushed
+            # would then exist nowhere, even when the task branch that points at it is kept
+            unsaved = unsaved_submodule_commits(repo, path)
+            if unsaved:
+                print(f"KEPT {path} ({len(unsaved)} submodule commits are on no remote and not in the main "
+                      f"checkout: {', '.join(unsaved[:IGNORED_SHOWN])})")
+                continue
         lost = ignored_files(path)
         if lost:
             more = f", and {len(lost) - IGNORED_SHOWN} more" if len(lost) > IGNORED_SHOWN else ""
@@ -501,6 +561,11 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
             # git refuses any worktree whose submodules were initialized, clean or not, and only --force gets past
             # that, which also skips git's own clean check. So check again here, after teardown, submodules included.
             st = worktree_status(path)
+            unsaved = unsaved_submodule_commits(repo, path) if st.returncode == 0 and not st.stdout.strip() else []
+            if unsaved:
+                print(f"KEPT {path} (after teardown, {len(unsaved)} submodule commits are on no remote and not in "
+                      f"the main checkout: {', '.join(unsaved[:IGNORED_SHOWN])})")
+                continue
             if st.returncode != 0 or st.stdout.strip():
                 print(f"KEPT {path} (has submodules, and after teardown "
                       + (f"git status failed: {st.stderr.strip()[:120]})" if st.returncode != 0 else

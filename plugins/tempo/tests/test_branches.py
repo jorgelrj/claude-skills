@@ -569,6 +569,63 @@ class FinishSubmodules(unittest.TestCase):
         self.assertFalse(self.wt.exists())
         self.assertNotIn(str(self.wt), self.git(self.repo, "worktree", "list"))
 
+    def commit_in_sub(self, branch="work"):
+        s = self.wt / "libs" / "sub"
+        self.git(s, "checkout", "-q", "-b", branch)
+        (s / "lib.txt").write_text("only copy\n")
+        self.git(s, "commit", "-q", "-am", "sub work")
+        return s, self.git(s, "rev-parse", "HEAD")
+
+    def test_an_unpushed_submodule_commit_keeps_the_worktree(self):
+        s, tip = self.commit_in_sub()
+        self.git(self.wt, "commit", "-q", "-am", "bump sub")  # the worktree is clean again
+        o = self.finish()
+        self.assertIn(f"KEPT {self.wt} (1 submodule commits are on no remote and not in the main checkout: "
+                      f"libs/sub {tip[:10]} (HEAD, work))", o)
+        self.assertTrue(self.wt.is_dir())
+        self.assertEqual(self.git(s, "cat-file", "-t", tip), "commit")
+        self.assertIn("KEPT feat/PD-9", o)
+
+    def test_dry_run_names_the_unpushed_submodule_commit(self):
+        _, tip = self.commit_in_sub()
+        self.git(self.wt, "commit", "-q", "-am", "bump sub")
+        o = self.finish("--dry-run")
+        self.assertIn(f"libs/sub {tip[:10]} (HEAD, work)", o)
+        self.assertNotIn(f"WOULD-REMOVE {self.wt}", o)
+
+    def test_an_unpushed_submodule_branch_off_head_keeps_the_worktree(self):
+        s, tip = self.commit_in_sub("side")
+        self.git(s, "checkout", "-q", "--detach", "HEAD~1")  # HEAD is back on the recorded commit; side is not
+        o = self.finish()
+        self.assertIn(f"libs/sub {tip[:10]} (side)", o)
+        self.assertTrue(self.wt.is_dir())
+
+    def test_a_submodule_commit_on_its_remote_lets_the_worktree_go(self):
+        s, _ = self.commit_in_sub()
+        self.git(s, "push", "-q", "origin", "work")
+        self.git(self.wt, "commit", "-q", "-am", "bump sub")
+        self.git(self.repo, "push", "-q", "origin", "feat/PD-9:main")  # the task branch's content is in the base
+        self.git(self.repo, "fetch", "-q", "origin")
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
+        self.assertFalse(self.wt.exists())
+
+    def test_a_submodule_commit_in_the_main_checkouts_copy_lets_the_worktree_go(self):
+        s, _ = self.commit_in_sub()
+        self.git(self.repo / "libs" / "sub", "fetch", "-q", str(s), "work:refs/heads/kept")  # .git/modules/libs/sub
+        self.git(self.wt, "commit", "-q", "-am", "bump sub")
+        o = self.finish()
+        self.assertIn(f"REMOVED {self.wt} (feat/PD-9; with its submodules, clean after teardown)", o)
+
+    def test_ignored_files_inside_a_submodule_are_named(self):
+        s = self.wt / "libs" / "sub"
+        Path(self.git(s, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")).write_text("build/\n")
+        (s / "build").mkdir()
+        (s / "build" / "out.bin").write_text("x")
+        o = self.finish()
+        self.assertIn(f"IGNORED {self.wt} (1 git-ignored paths go with it: libs/sub/build/)", o)
+        self.assertFalse(self.wt.exists())
+
     def test_a_change_inside_a_submodule_keeps_the_worktree(self):
         (self.wt / "libs" / "sub" / "new.txt").write_text("precious")
         o = self.finish()
