@@ -12,6 +12,7 @@ fleet env). A headless "worker" drives the real tempo_state.py, so the task fold
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1657,7 +1658,21 @@ class Wiring(Base):
         cmd = (PLUGIN / "commands" / "fleet.md").read_text()
         for want in ("tempo_fleet.py", "--wait", "NEEDS-JORGE", "--explain", "bypassPermissions", "answer"):
             self.assertIn(want, cmd)
+        # #187: the fleet session loads only the rubric, not the whole stage machine, and names its own paths
+        self.assertNotIn("Load the TEMPO `orchestrator` skill", cmd)
+        self.assertIn("Load the TEMPO `triage-rubric` skill", cmd)
+        self.assertIn("/../orchestrator", cmd)
         orch = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        # fleet step 1 copies orchestrator 0.7, 0.22 and 0.5.1: each definition must match word for word
+        cfg = re.search(r"^0\.7 Config script: `<cfg>` is (`[^`]+`) when `uv` is on PATH, else (`[^`]+`)", orch, re.M)
+        fleet = re.search(r"^0\.22 Fleet script: `<fleet>` is (`[^`]+`)", orch, re.M)
+        self.assertTrue(cfg and fleet, "orchestrator 0.7 or 0.22 changed shape: update fleet step 1 and this test")
+        self.assertIn(f"`<cfg>` is {cfg[1]} when `uv` is on PATH, else {cfg[2]}", cmd)
+        self.assertIn(f"`<fleet>` is {fleet[1]}", cmd)
+        rule = "Never keep one in a shell variable"
+        self.assertRegex(orch, r"(?m)^0\.5\.1 .*" + rule)
+        self.assertIn(rule, cmd)
+        self.assertIn("guard_spawn.py", cmd)
         self.assertIn("0.22 Fleet script", orch)
         self.assertIn("TEMPO_FLEET_CI", orch)
         self.assertIn("ci-verdict:", (PLUGIN / "commands" / "resume.md").read_text())
