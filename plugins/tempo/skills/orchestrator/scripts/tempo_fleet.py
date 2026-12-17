@@ -45,7 +45,14 @@ Usage: tempo_fleet.py <command> ...
                        one line per worker: status, task, stage, backend and session, minutes, turns, USD, PR, and
                        the reason or next step. With KEY: the detail, the open question (`TEMPO WAITING:` line) and
                        how to attach. --wait (with KEY) blocks until the worker needs you or ended, then prints its
-                       line: run it as a background command, one per worker, to be told. A record whose supervisor
+                       line: run it as a background command, one per worker, to be told.
+                       With KEY (--wait or not), each of the task's PRs (a workspace task's: each child's) gets a
+                       line under the worker's, read now with gh:
+                         PR: <url>  state OPEN|MERGED|CLOSED|?  ci green|pending|red|none|-|?
+                       ci is the PR's checks in one word (red once any failed, pending while any runs; `-` for a
+                       MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. --json with KEY
+                       adds them as "pr_status": [{"url", "state", "ci"}]. No PR, no gh call. Read these instead
+                       of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
@@ -96,6 +103,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_ci  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 
@@ -355,6 +363,67 @@ def pr_of(st):
         return None
     own = st.get("pr") or next((p.get("url") for p in st.get("prs") or [] if isinstance(p, dict) and p.get("url")), None)
     return own or next((p for p in (pr_of(cs) for _, cs in child_states(st)) if p), None)
+
+
+def prs_all(st):
+    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each workspace child's."""
+    if not st:
+        return []
+    urls = [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
+    for _, cs in child_states(st):
+        urls += prs_all(cs)
+    return list(dict.fromkeys(u for u in urls if u))
+
+
+GH_TIMEOUT = 10  # seconds per gh call in `status`: a slow or offline gh gives `?`, never a hung notifier
+
+
+def ci_word(checks):
+    """One word for a PR's checks (`gh pr checks --json bucket`): red once any failed or was cancelled, else pending
+    while any runs, else green; none when the PR has no checks."""
+    buckets = [c.get("bucket") for c in checks if isinstance(c, dict)]
+    if not buckets:
+        return "none"
+    if any(b in ("fail", "cancel") for b in buckets):
+        return "red"
+    return "pending" if "pending" in buckets else "green"
+
+
+def pr_look(url):
+    """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
+    MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
+    for a MERGED or CLOSED one (not read), `?` when it could not be read."""
+    out = {"url": url, "state": "?", "ci": "?"}
+    if not shutil.which("gh"):
+        return out
+    gone = (OSError, RuntimeError, ValueError, AttributeError, subprocess.TimeoutExpired)
+    try:
+        out["state"] = str(tempo_ci.pr_view(None, url, timeout=GH_TIMEOUT).get("state") or "?")
+    except gone:
+        return out
+    if out["state"] in ("MERGED", "CLOSED"):
+        out["ci"] = "-"
+    elif out["state"] == "OPEN":
+        try:
+            out["ci"] = ci_word(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT))
+        except gone:
+            pass
+    return out
+
+
+def pr_status(st):
+    """pr_look of each of the task's PRs (prs_all), a few at a time; [] and no gh call when it has none."""
+    urls = prs_all(st)
+    if not urls:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+        return list(pool.map(pr_look, urls))
+
+
+def pr_lines(looks):
+    """One `  PR: <url>  state <STATE>  ci <word>` line per PR, under the worker's line."""
+    return [f"  PR: {x['url']}  state {x['state']}  ci {x['ci']}" for x in looks]
 
 
 def pr_wait(st):
@@ -1808,13 +1877,18 @@ def cmd_status(a):
             if rec is None:
                 sys.exit(f"tempo_fleet: no worker {a.key}")
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
-                print(line_of(rec))
                 st = task_state(rec)
+                print(line_of(rec, st))
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
+                for x in pr_lines(pr_status(st)):
+                    print(x)
                 return 0
             if deadline and now() > deadline:
-                print(line_of(rec))
+                st = task_state(rec)
+                print(line_of(rec, st))
+                for x in pr_lines(pr_status(st)):
+                    print(x)
                 return 0
             time.sleep(min(15.0, poll_seconds(rec)))
     if a.key:
@@ -1822,10 +1896,13 @@ def cmd_status(a):
         if rec is None:
             sys.exit(f"tempo_fleet: no worker {a.key}")
         st = task_state(rec)
+        looks = pr_status(st)
         if a.json:
-            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st)}, indent=1))
+            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st), "pr_status": looks}, indent=1))
             return 0
         print(line_of(rec, st))
+        for x in pr_lines(looks):
+            print(x)
         print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
         print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {backend_of(rec).attach(rec)}")
         print(f"  request: {rec['request'][:300]}")
