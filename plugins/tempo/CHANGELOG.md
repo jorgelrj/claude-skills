@@ -5,6 +5,14 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Fleet workers skip GATE-EXPLAIN, open in Herdr, re-arm their notifiers (0.46.1)
+
+Fixes from a real `/tempo:fleet` run (#178, #179, #183, #184).
+
+- **No fleet worker stops at GATE-EXPLAIN.** `task.explain: true` in config turned GATE-EXPLAIN on for every worker, on autopilot too, and only the `--explain` flag was refused. `fleet start` now adds `--no-explain` to every worker.
+- **hc workers show in the Herdr window.** A worker on the hc backend opens as a space named after its key (`herdr-app do space.new`) and its terminal carries the usual `tempo-fleet` labels, so status, answer and stop work the same. If the window does not answer, the worker runs as a background terminal (`hc run --bg`). Ending a worker closes its space only when the worker's terminal is the only one in it. If a space may have started but cannot be found again, the worker is not started a second time. `start` and `status KEY` say where to see the worker.
+- **Notifiers are armed again after answer and resume.** A notifier fires once. After `fleet answer`, the session did not arm it again, so two workers ended unreported. `start`, `answer` and `resume` now end with a `NOTIFY:` line, the exact `status --wait <KEY>` command to run in the background, and `/tempo:fleet` runs it each time.
+
 ## Local docs home, docs delivered with each task, monorepo and workspace docs (0.46.0)
 
 Jorge's decisions of 2026-12-17. A task ended by saying "<n> project docs look stale. `/tempo:docs update` refreshes them." even when its own diff had made them stale, and STALE was mechanical: a doc the task read and found right stayed STALE until the next stamp. Most of Jorge's projects cannot carry TEMPO's docs or config in git. In a monorepo the docs sat in each package folder. keel-ai's auto-ship treats the docs a change makes wrong as part of the delivery; TEMPO now does too.

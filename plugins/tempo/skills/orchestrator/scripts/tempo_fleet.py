@@ -8,9 +8,11 @@ it, except `stop`, which marks the task ABORTED through tempo_state.py.
 
 Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
 first that works):
-  hc        a herdr terminal (`hc run --bg`), labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id>. The session
-            stays live: its status comes from `hc get`, `hc wait` returns when a turn ends, its screen comes from
-            `hc read`, and answers go in with `hc send`.
+  hc        a herdr terminal, labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id> (`hc label`). When the Herdr
+            window answers, it is a space named <KEY> in that window (`herdr-app do space.new`); else a background
+            terminal (`hc run --bg`), seen with `hc attach <terminal>`. The session stays live: its status comes
+            from `hc get`, `hc wait` returns when a turn ends, its screen comes from `hc read`, and answers go in
+            with `hc send`. Ending it closes its space too.
   tmux      a detached tmux session named tempo-fleet-<key>, with the same two labels as session options.
   headless  `claude -p --output-format stream-json`, its log under the registry. The process ends when the run
             stops; an answer or a resume starts a new one with `/tempo:resume <task> ...`.
@@ -30,7 +32,9 @@ Usage: tempo_fleet.py <command> ...
                        queue a worker. KEY is the ticket key or a short name (letters, digits, . _ -), unique in the
                        registry while its worker is live. The request may not carry --explain (a fleet worker runs
                        on autopilot and cannot stop to explain; run that task by hand), --no-auto, or --onto (it
-                       starts no task the fleet can follow). --auto is always added.
+                       starts no task the fleet can follow). --auto and --no-explain are always added (--no-explain
+                       overrides config `task.explain`, so no worker stops at GATE-EXPLAIN). It prints the worker's
+                       line, where to see its session, and the notifier to run in the background.
                        --after waits until each named worker's task reached CI-WAIT or DONE with a PR (a workspace
                        task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
                        --after K) also tells the worker that K's branch and PR are not merged yet.
@@ -45,6 +49,8 @@ Usage: tempo_fleet.py <command> ...
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
+                       Its last line (and resume's) is `NOTIFY: run in the background now: <status --wait KEY>`:
+                       the notifier that fired for the question is spent, so arm it again.
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
                        Words go to `/tempo:resume <task> <words>`. A live hc or tmux session gets them typed in; a
                        headless worker that is running takes none (refused: wait for it or stop it), and one at
@@ -458,7 +464,7 @@ def worker_settings(keep):
 def first_message(rec):
     if rec.get("task"):
         return f"/tempo:resume {rec['task']}"
-    parts = [FLOWS[rec["flow"]], "--auto"]
+    parts = [FLOWS[rec["flow"]], "--auto", "--no-explain"]  # config task.explain would stop it (1.0.4)
     if rec.get("lane") and rec["flow"] != "plan":
         parts += ["--lane", rec["lane"]]
     if rec.get("plan_only") and rec["flow"] != "plan":
@@ -552,10 +558,23 @@ class Hc:
         return term_name(key, lower=True, limit=32)  # hc run --name: 1-32 of a-z 0-9 - _
 
     def launch(self, rec, argv, env):
+        argv = ["env", *[f"{k}={v}" for k, v in env.items()], *argv]
+        labels = [f"tempo-fleet={rec['key']}", f"tempo-fleet-run={rec['run_id']}"]
+        got, why = self.open_space(rec, argv, labels)
+        if got:
+            return got
+        sid = None
+        if why:
+            log(rec["key"], f"no Herdr space ({why}): a background terminal instead")
+            # a space that was made may have started claude with this session id: never run a second one on it
+            if "--session-id" in argv:
+                sid = str(uuid.uuid4())
+                argv = list(argv)
+                argv[argv.index("--session-id") + 1] = sid
         name = self.term_name(rec["key"])
         cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"],
-               "--label", f"tempo-fleet={rec['key']}", "--label", f"tempo-fleet-run={rec['run_id']}",
-               "--no-parent", "--no-notify", "--outlive-parent", "--", "env", *[f"{k}={v}" for k, v in env.items()], *argv]
+               *[x for lb in labels for x in ("--label", lb)],
+               "--no-parent", "--no-notify", "--outlive-parent", "--", *argv]
         r = run(cmd, timeout=60)
         if r.returncode != 0:
             raise RuntimeError(f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}")
@@ -563,7 +582,56 @@ class Hc:
             address = json.loads(r.stdout)["address"]
         except (ValueError, KeyError, TypeError):
             raise RuntimeError(f"hc run printed no address: {r.stdout.strip()[:300]}")
-        return {"terminal": address, "name": name}
+        got = {"terminal": address, "name": name, "space": None}
+        if sid:
+            got["session_id"] = sid
+        return got
+
+    def open_space(self, rec, argv, labels):
+        """The worker as a space named <KEY> in the Herdr window, its terminal labelled as `hc run` would label it.
+        (got, None) when it opened; (None, why) when the window did not answer or the terminal could not be labelled.
+        A space it made that way is closed, since a worker without its labels is one the fleet would never touch
+        again. RuntimeError when such a space may run and cannot be found: a background terminal next to it would be
+        a second copy of the worker."""
+        app = shutil.which("herdr-app")
+        if not app:
+            return None, None
+        before = herdr_spaces()
+        if before is None:
+            return None, "herdr-app ls did not answer"
+        # argv only, never `task`: Claude shows a `task` as its first message and never runs it
+        spec = {"name": rec["key"], "folder": rec["cwd"], "argv": argv, "focus": False}
+        r = run([app, "do", "space.new", json.dumps(spec)], timeout=60)
+        space = terminal = None
+        if r.returncode == 0:
+            try:
+                out = json.loads(r.stdout)
+                space, terminal = (_ref(out.get(k)) for k in ("space", "terminal"))
+            except (ValueError, AttributeError):
+                pass
+        if terminal:
+            lr = run(["hc", "label", terminal, *labels], timeout=30)
+            if lr.returncode == 0:
+                return {"terminal": terminal, "name": rec["key"], "space": space}, None
+            why = f"hc label {terminal} failed: {(lr.stderr or lr.stdout).strip()[:200]}"
+        elif r.returncode != 0:
+            why = f"herdr-app space.new: {(r.stderr or r.stdout).strip()[:200]}"
+        else:
+            why = f"herdr-app space.new printed no terminal: {r.stdout.strip()[:200]}"
+        if space:
+            close_space(space)
+            return None, why
+        # space.new may have made the space anyway (a timeout): close the spaces named KEY that are new since then
+        after = herdr_spaces()
+        if after is None:
+            raise RuntimeError(f"{why}; could not list the Herdr spaces again to close one it may have made, so no "
+                               f"second copy starts: look for a space named {rec['key']} in the Herdr window")
+        new = [i for i, (n, _) in after.items() if i not in before and n == rec["key"]]
+        for i in new:
+            close_space(i)
+        if not new and terminal:
+            run(["hc", "kill", terminal], timeout=60)
+        return None, why
 
     def info(self, rec):
         """`hc get` of the worker's terminal, None when it is gone. NotOurs when its labels are not this run's."""
@@ -617,15 +685,59 @@ class Hc:
         return r.returncode == 0 or now() - start >= 1
 
     def end(self, rec):
-        info = self.info(rec)
-        if info is None:
-            return
-        if info.get("state") == "live":
-            run(["hc", "kill", rec["terminal"]], timeout=60)
-        run(["hc", "rm", rec["terminal"]], timeout=30)
+        info = self.info(rec)  # NotOurs: neither the terminal nor its space is touched
+        # The space the fleet opened for this run's terminal is closed only while that terminal is all it holds:
+        # closing a space ends every terminal in it, and the user may have opened a tab there.
+        space = rec.get("space")
+        close = bool(space) and space_holds_only(space, rec.get("terminal"))
+        if info is not None:
+            if info.get("state") == "live":
+                run(["hc", "kill", rec["terminal"]], timeout=60)
+            run(["hc", "rm", rec["terminal"]], timeout=30)
+        if close:
+            close_space(space)
 
     def attach(self, rec):
+        if rec.get("space"):
+            return f'Herdr space "{rec.get("name") or rec["key"]}" (or hc attach {rec.get("terminal")})'
         return f"hc attach {rec.get('terminal')}"
+
+
+def _ref(v):
+    """An id in herdr-app's output: a string, or an object carrying it."""
+    if isinstance(v, dict):
+        v = v.get("id") or v.get("terminal") or v.get("address")
+    return v if isinstance(v, str) and v else None
+
+
+def herdr_spaces():
+    """{space id: (name, [its terminals])} from `herdr-app ls`, None when it does not answer."""
+    app = shutil.which("herdr-app")
+    if not app:
+        return None
+    r = run([app, "ls"], timeout=30)
+    if r.returncode != 0:
+        return None
+    try:
+        return {sp["id"]: (sp.get("name"), [t.get("terminal") for tab in sp.get("tabs") or []
+                                            for t in tab.get("terminals") or []])
+                for sp in json.loads(r.stdout).get("spaces") or []}
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def space_holds_only(space, terminal):
+    """True when the space is open and holds no terminal but this one (or none)."""
+    spaces = herdr_spaces()
+    if not spaces or space not in spaces:
+        return False
+    return set(spaces[space][1]) <= {terminal}
+
+
+def close_space(space):
+    app = shutil.which("herdr-app")
+    if app:
+        run([app, "do", "space.close", json.dumps({"id": space, "confirmed": True})], timeout=60)
 
 
 class Tmux:
@@ -875,14 +987,16 @@ def launch(rec, message=None):
     except (RuntimeError, OSError) as e:
         log(rec["key"], f"launch failed: {e}")
         # no session runs: an old run's terminal or pid is not this run's (session_step and wake start a new one)
-        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None) or rec
+        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None, space=None) or rec
         tell(rec, "STALLED", f"launch failed: {e}")
         return rec
     with Locked(rec["key"]):
         cur = load(rec["key"]) or rec
+        session = got.get("session_id") or session  # the backend may have needed a new one (Hc.launch)
         cur["runs"] = (cur.get("runs") or []) + [{"start": now(), "backend": rec["backend"], "terminal": got["terminal"],
                                                   "session_id": session, "message": message[:300]}]
-        cur.update(launched=now(), by_you=None, **{k: v for k, v in got.items() if k in ("terminal", "pid", "log_offset", "name")})
+        cur.update(launched=now(), by_you=None, **{k: v for k, v in got.items()
+                                                   if k in ("terminal", "pid", "log_offset", "name", "space", "session_id")})
         if cur.get("status") == "STARTING":
             cur.update(status="RUNNING", reason=None, pending=None)
         else:  # an answer came in while the session started (wake recorded a RELAUNCH): keep it, the next tick runs it
@@ -1601,7 +1715,7 @@ def cmd_start(a):
         sys.exit("tempo_fleet: --onto adjusts an existing task's PR and starts no task the fleet can follow. "
                  "Run it by hand with /tempo:feature --onto <task-id> <change>, or give the words to the fleet "
                  "worker that drives that task (answer or resume KEY <words>).")
-    request = " ".join(w for w in words if w not in ("--auto", "--autopilot"))
+    request = " ".join(w for w in words if w not in ("--auto", "--autopilot", "--no-explain"))
     old = load(key)
     if old and old.get("status") not in ENDED:
         sys.exit(f"tempo_fleet: {key} is already in the fleet ({old['status']}); `status {key}`, or `stop {key}` first")
@@ -1659,8 +1773,19 @@ def cmd_start(a):
         if cur.get("status") != "STARTING" and cur.get("reason") != "starting":
             break
         time.sleep(0.1)
-    print(line_of(load(key)))
+    rec = load(key)
+    print(line_of(rec))
+    if rec.get("terminal") or rec.get("pid"):
+        print(f"  see it: {backend_of(rec).attach(rec)}")
+    print(rearm_line(key))
     return 0
+
+
+def rearm_line(key):
+    """The notifier to run as a background command: printed last by start, answer and resume, because the one that
+    fired for the question is spent and nothing else would tell you when the worker stops again."""
+    cmd = shlex.join(["python3", str(Path(__file__).resolve()), "status", "--wait", key])
+    return f"NOTIFY: run in the background now: {cmd}"
 
 
 def line_of(rec, st=None):
@@ -1743,6 +1868,7 @@ def cmd_answer(a):
     except (RuntimeError, NotOurs) as e:
         sys.exit(f"tempo_fleet: {e}")
     print(line_of(load(a.key)))
+    print(rearm_line(a.key))
     return 0
 
 
@@ -1796,6 +1922,7 @@ def cmd_resume(a):
     except RuntimeError as e:
         sys.exit(f"tempo_fleet: {e}")
     print(line_of(load(a.key)))
+    print(rearm_line(a.key))
     return 0
 
 
