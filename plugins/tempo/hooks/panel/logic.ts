@@ -69,6 +69,7 @@ export function toTasks(body: unknown): PanelTask[] {
       tag: str(t.tag),
       task: str(t.task),
       dir: str(t.dir),
+      repo: repoOf(str(t.dir)),
       checkout: str(t.checkout),
       title: str(s.title),
       stage: str(s.stage),
@@ -208,7 +209,27 @@ export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], own
   return out
 }
 
-// What the Resume and Follow-up actions put in the prompt box. Nothing runs until the person sends it.
+// The checkout (or workspace root) that holds a task: the folder above its `.tempo/<id>`.
+export function repoOf(dir: string): string {
+  const d = trim(dir)
+  const m = /^(.*)\/\.tempo\/[^/]+$/.exec(d)
+  return m?.[1] ?? d.split('/').slice(0, -2).join('/')
+}
+
+// Whether the task belongs to the session's repo, compared by real path (the caller resolves both). /tempo:resume
+// reads `.tempo/<id>` in the session's own repo, and a T-NNN id repeats across repos, so an action filled for another
+// repo's task would resume a different task. An unknown session repo ('') matches nothing.
+export function isHere(t: Pick<PanelTask, 'repo'>, here: string): boolean {
+  return !!here && !!t.repo && trim(t.repo) === trim(here)
+}
+
+// Where to run an action on another repo's task, instead of filling it.
+export function runIn(t: Pick<PanelTask, 'repo'>, fill: string): string {
+  return `open a session in ${t.repo} and run ${fill.trim()}`
+}
+
+// What the Resume and Follow-up actions put in the prompt box, for a task of the session's repo only (isHere).
+// Nothing runs until the person sends it.
 export function resumeFill(t: PanelTask): string {
   return `/tempo:resume ${t.task} `
 }
@@ -339,7 +360,8 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
     const kids = childrenOf(tasks, t.tag)
     if (kids.length) out.push('Children: ' + kids.map(k => `${label(k)} ${k.stage}/${k.status}`).join(', '))
-    out.push(`Resume with /tempo:resume ${t.task} [answer]`)
+    const fill = `/tempo:resume ${t.task} [answer]`
+    out.push(isHere(t, meta.here) ? `Resume with ${fill}` : `To resume it, ${runIn(t, fill)}`)
     return out.join('\n') + age
   }
   const out: string[] = []

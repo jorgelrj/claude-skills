@@ -136,6 +136,17 @@ class ReviewDisciplineTest(unittest.TestCase):
         line = next(l for l in orch.splitlines() if l.startswith("4.5.3 Record every accepted stop."))
         self.assertIn('--instead-of "<the best option not taken>" --if-wrong "<what changes', line)
 
+    def test_a_resume_never_resumes_another_repos_task(self):
+        """A T-NNN id repeats across repos (#180): /tempo:resume takes <project>/<id> or a task folder, and refuses one
+        that is not the session's repo, saying where it lives, instead of reading .tempo/<id> here."""
+        resume = self.read("commands/resume.md")
+        self.assertIn("<task-id | project/task-id | task folder>", resume.split("\n---", 1)[0])
+        step = next(l for l in resume.splitlines() if l.startswith("2.0 Which repo."))
+        for needle in ("`<project>/<id>`", "`.tempo/<id>`", "git rev-parse --show-toplevel", "real path",
+                       "resume nothing", "open a session in <that folder> and run `/tempo:resume <id>`"):
+            self.assertIn(needle, step)
+        self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Read `.tempo/<task-id>/state.md`"))
+
     def test_a_resume_passes_the_investigation_on(self):
         """state.json keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
         resume = self.read("commands/resume.md")

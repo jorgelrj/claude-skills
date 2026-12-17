@@ -11,7 +11,10 @@ import {
   since,
   whatTone,
   notes,
+  isHere,
+  repoOf,
   resumeFill,
+  runIn,
   seenOf,
   findTasks,
   label,
@@ -127,9 +130,32 @@ test('actions only fill the prompt', () => {
   expect(followUpFill(tasks[3]!)).toBe('/tempo:resume T-3 fix PR #7: CI red; criteria not met: AC-2 FAIL. ')
 })
 
+test("a task's repo is the folder that holds its .tempo/", () => {
+  const tasks = toTasks(body())
+  expect(tasks.map(t => t.repo)).toEqual(['/ws', '/app', '/r', '/r'])
+  expect(repoOf('/a/b/.tempo/T-1/')).toBe('/a/b')
+  expect(repoOf('/a/b/.tempo/T-1')).toBe('/a/b')
+})
+
+test("an action fills the prompt only for a task of the session's repo; another repo's says where to run it", () => {
+  const tasks = toTasks(body())
+  const c1 = tasks[1]!
+  expect(isHere(c1, '/app')).toBe(true)
+  expect(isHere(c1, '/app/')).toBe(true)
+  expect(isHere(c1, '/r')).toBe(false)
+  expect(isHere(c1, '/ap')).toBe(false)
+  expect(isHere(c1, '')).toBe(false) // the session's repo unknown: never fill
+  expect(runIn(c1, resumeFill(c1))).toBe('open a session in /app and run /tempo:resume C-1')
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/app' }
+  expect(describe(tasks, meta, 'app/C-1')).toContain('\nResume with /tempo:resume C-1 [answer]')
+  const away = describe(tasks, { ...meta, here: '/r' }, 'app/C-1')
+  expect(away).not.toContain('Resume with')
+  expect(away).toContain('\nTo resume it, open a session in /app and run /tempo:resume C-1 [answer]')
+})
+
 test('the tool text lists by section and details one task', () => {
   const tasks = toTasks(body())
-  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '' }
   const all = describe(tasks, meta)
   expect(all.split('\n')[0]).toBe('NEEDS YOU')
   expect(all).toContain('  - app/C-1 SPEC/WAITING-ON-JORGE')
@@ -143,7 +169,7 @@ test('a task is found by <project>/<id>, and a bare id two projects share names 
   const tasks = toTasks(body())
   const twin = { ...tasks[3]!, tag: 'e00000000001', checkout: 'other', dir: '/other/.tempo/T-3' }
   const both = [...tasks, twin]
-  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '' }
   expect(findTasks(both, 'other/T-3').map(t => t.tag)).toEqual(['e00000000001'])
   expect(findTasks(both, 'r/T-3').map(t => t.tag)).toEqual(['d00000000001'])
   expect(findTasks(both, 'T-3').length).toBe(2)

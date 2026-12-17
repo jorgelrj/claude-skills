@@ -754,6 +754,23 @@ def run_js(code):
         shutil.rmtree(d, ignore_errors=True)
 
 
+class PageResume(unittest.TestCase):
+    def test_the_resume_line_names_the_project_and_where_to_run_it(self):
+        """The page lists every repo's tasks and a T-NNN id repeats across repos (#180): its /tempo:resume line names
+        the task as <project>/<id> and the folder to run it in, never a bare id."""
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        self.assertNotIn("/tempo:resume ${esc(t.task)}", page)
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        out = run_js(js + "\nvar RESULT = JSON.stringify([resumeCmd({task: 'T-7', checkout: 'app', dir: '/x/app/.tempo/T-7/'}), "
+                     "resumeCmd({task: 'T-7', checkout: '<b>', dir: ''})])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        full, bare = json.loads(out)
+        self.assertEqual(full, '<code class="cmd">/tempo:resume app/T-7</code> <span class="dim">in a session in</span> '
+                               '<span class="mono">/x/app</span>')
+        self.assertEqual(bare, '<code class="cmd">/tempo:resume &lt;b&gt;/T-7</code>')
+
+
 class PagePrs(unittest.TestCase):
     def test_open_prs_strip_and_chips(self):
         page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")

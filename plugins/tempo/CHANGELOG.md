@@ -5,6 +5,10 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Unreleased
+
+- **An action on a task never resumes another repo's task (#180).** A `T-NNN` id is numbered per repo, and `/tempo:resume <id>` reads the session's own `.tempo/<id>`. The panel's Resume and Follow-up filled a bare id for every repo's task, so from another repo they resumed a different task with the same id. They now fill the prompt only for a task of the session's repo (git's top of the session's folder, compared by real path). For another repo's task the pane and the `tasks` tool say "open a session in `<folder>` and run `/tempo:resume T-007`", with Copy its folder. `/tempo:resume` also takes `<project>/<id>` and a task folder, and refuses one from another repo, naming where it lives, without resuming anything. The dashboard's resume line now reads `/tempo:resume <project>/<id>` and names the folder to run it in. Fleet answers were already safe: they go to the worker's own session, in the task's repo.
+
 ## Fleet workers skip GATE-EXPLAIN, open in Herdr, re-arm their notifiers (0.46.1)
 
 Fixes from a real `/tempo:fleet` run (#178, #179, #183, #184).

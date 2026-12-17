@@ -198,6 +198,13 @@ function pick(map, key, fallback) { return Object.prototype.hasOwnProperty.call(
 function safeUrl(u) { return /^https?:\/\/[^\s]+$/i.test(String(u || '')) ? String(u) : null; }
 const st = t => t.state || {};
 const norm = p => String(p || '').replace(/\/+$/, '');
+// What to run to resume a task. The page lists every repo's tasks, a T-NNN id repeats across repos, and /tempo:resume
+// reads the session's own repo: so the line names <project>/<id> and the folder to run it in (the one above .tempo/).
+function resumeCmd(t) {
+  const repo = norm(t.dir).replace(/\/\.tempo\/[^/]+$/, '');
+  return `<code class="cmd">/tempo:resume ${esc(t.checkout ? t.checkout + '/' + t.task : t.task)}</code>` +
+    (repo && repo !== norm(t.dir) ? ` <span class="dim">in a session in</span> <span class="mono">${esc(repo)}</span>` : '');
+}
 
 // UTC offset in minutes of an ISO time ("…-03:00"); the browser's own when there is none.
 function offsetOf(iso) {
@@ -428,7 +435,7 @@ function renderCard(t, n, ctx) {
     (fly.length ? `<div class="ln">${fly.length} agent${fly.length > 1 ? 's' : ''} · <span class="mono">${esc(fly[fly.length - 1].label)}</span></div>` : '') +
     (run ? `<div class="ln">test: <span class="mono">${esc(run.label)}</span>${run.state === 'running' ? '' : ' ' + chip('warn', run.state)}</div>` : '') +
     (t.qa_progress && !fin && (s.stage === 'QA' || s.stage === 'JOINT-QA') ? `<div class="ln dim">${esc(t.qa_progress)}</div>` : '') +
-    (waiting ? `${lines ? `<pre class="wt">${esc(lines)}</pre>` : ''}<div><code class="cmd">/tempo:resume ${esc(t.task)}</code></div>` : '') +
+    (waiting ? `${lines ? `<pre class="wt">${esc(lines)}</pre>` : ''}<div>${resumeCmd(t)}</div>` : '') +
     (kidRows ? `<div class="kids">${kidRows}</div>` : '') +
     `<div class="meta">${fin ? '' : `${esc(s.stage)} ${clock(s.stage_since, null, ctx)} · `}total ${total(t, ctx)}</div></div>`;
 }
@@ -501,7 +508,7 @@ function renderSide(t, n, file, ctx) {
     p.alive ? clock(p.started * 1000, null, ctx) : p.stopped ? clock(p.started * 1000, p.stopped * 1000, ctx) : '–', mono(p.log || '–')));  // not a link: the server never serves process logs, they hold command lines
 
   const wait = (waiting || s.waiting ? (s.waiting ? `<p>${fb(s.waiting, 'w')}</p>` : '') + (t.waiting_text ? `<pre class="wt">${esc(t.waiting_text)}</pre>` : '') +
-    `<p>Answer with <code class="cmd">/tempo:resume ${esc(t.task)}</code></p>` : '') + (s.next ? `<p><span class="dim">Next:</span> ${esc(s.next)}</p>` : '');
+    `<p>Answer with ${resumeCmd(t)}</p>` : '') + (s.next ? `<p><span class="dim">Next:</span> ${esc(s.next)}</p>` : '');
 
   const decisions = (s.decisions || []).map(d => `<div class="dec"><div>${chip('plain', d.kind)} ${esc(d.question)}</div>` +
     `<div>→ ${esc(d.choice)}</div><div class="dim">${esc(d.why)}</div></div>`).join('');

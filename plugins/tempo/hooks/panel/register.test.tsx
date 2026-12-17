@@ -50,7 +50,12 @@ function engine(on: On, runs: string[][], status: (string | undefined)[], script
     sent.push(e.text)
     return { value: { isSent: true, channel: 'terminal_bell' } }
   })
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let root = '/'
+  on('session.start', (_, e) => {
+    root = e.cwd
+    return { cwd: e.cwd }
+  })
+  on('session.root', () => ({ value: root }))
   on('env.get', (_, e) => ({ value: env[e.name] }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '1' } }))
   on('fs.stat', (_, e) => (scripts || !String(e.path).endsWith('tempo_dash.py')
@@ -124,7 +129,9 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
     filled.push(e.text)
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // The session runs below the top of app's checkout: the repo is git's answer, not the folder name
+  on('vcs.detect', () => ({ vcs: 'git', root: '/app', mainRoot: '/app', revision: null, branch: 'main', defaultBranch: 'main', remote: null }))
+  await $.session.start({ cwd: '/app/sub', surface: 'terminal', isInteractive: true })
   await $.command.run(RUN)
   await clock.settle()
   expect(runs[0]).toEqual(['list', '--json', '--lite'])
@@ -152,6 +159,34 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
   }
 })
 
+test("another repo's task fills nothing: the pane says where to run it and copies that folder", async ($, on) => {
+  const filled: string[] = []
+  const copied: string[] = []
+  const clock = engine(on, [], [])
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true } }
+  })
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'resume:c00000000001' })).toBeUndefined()
+  await ui.press({ key: 'where:c00000000001' })
+  expect(copied).toEqual(['/app'])
+  await ui.press({ key: 'tc00000000001' })
+  expect(await ui.find({ key: 'resume' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open a session in/ }))?.text).toContain('open a session in /app and run /tempo:resume C-1')
+  await ui.press({ key: 'copy-repo' })
+  expect(copied).toEqual(['/app', '/app'])
+  expect(filled).toEqual([])
+  await ui.unmount()
+})
+
 test('a task opened from the PRs list stops the GitHub refresh', async ($, on) => {
   const runs: string[][] = []
   let body: unknown = LIST
@@ -176,12 +211,14 @@ test('a task opened from the PRs list stops the GitHub refresh', async ($, on) =
 test('the read-only tool answers from the same read', async ($, on) => {
   const runs: string[][] = []
   const clock = engine(on, runs, [])
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
   await clock.settle()
   const all = await $.tool.call({ tool: 'mcp__tempo__tasks' })
   expect(String(all.result)).toContain('NEEDS YOU\n- app/C-1 SPEC/WAITING-ON-JORGE')
   const one = await $.tool.call({ tool: 'mcp__tempo__tasks', task: 'C-1' })
   expect(String(one.result)).toContain('Resume with /tempo:resume C-1')
+  const away = await $.tool.call({ tool: 'mcp__tempo__tasks', task: 'r/T-2' })
+  expect(String(away.result)).toContain('To resume it, open a session in /r and run /tempo:resume T-2')
 })
 
 test('notifies a change seen while watching, never a task seen for the first time', async ($, on) => {
