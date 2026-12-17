@@ -3,7 +3,8 @@
 //
 // It reads only: `tempo_dash.py list --json --lite` every 20 s (or the dashboard's /api/tasks when one runs), and
 // `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
-// script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it.
+// script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it. They fill it only
+// for a task whose .tempo/ is in the session's folder (a workspace child: its parent's); else the pane says where to run it.
 // It does nothing in a session no person sits at (`claude -p`, a fleet worker), and stays quiet when the tempo
 // scripts are missing (it registers no tool then). /tempo:panel is commands/panel.md, answered here (see command.run).
 
@@ -25,9 +26,12 @@ import {
   since,
   whatTone,
   label,
+  driver,
   followUpFill,
+  isHere,
   notes,
   resumeFill,
+  runIn,
   seenOf,
   several,
   statusText,
@@ -42,11 +46,11 @@ const TITLE = 'TEMPO'
 const TICK_MS = 20_000
 const PRS_MS = 180_000
 
-const tasksAtom = atom({ plugin: 'tempo', key: 'tasks' } as const, [], { shape: 'tasks-1' })
+const tasksAtom = atom({ plugin: 'tempo', key: 'tasks' } as const, [], { shape: 'tasks-2' })
 const metaAtom = atom(
   { plugin: 'tempo', key: 'meta' } as const,
-  { at: 0, error: '', isMissing: false, source: '' },
-  { shape: 'meta-1' },
+  { at: 0, error: '', isMissing: false, source: '', here: '' },
+  { shape: 'meta-2' },
 )
 const selectedAtom = atom({ plugin: 'tempo', key: 'selected' } as const, null)
 const viewAtom = atom({ plugin: 'tempo', key: 'view' } as const, 'tasks')
@@ -89,6 +93,35 @@ async function owned($: Shell): Promise<Set<string>> {
   }
 }
 
+// A folder as a real path, so a link or a second spelling of one checkout compares equal; the path as given when it
+// cannot be resolved.
+const realPaths = new Map<string, string>()
+async function real($: Shell, path: string): Promise<string> {
+  const known = realPaths.get(path)
+  if (known !== undefined) return known
+  let out = path.replace(/\/+$/, '')
+  try {
+    const st = await $.fs.stat(path, { resolve: true })
+    if (st.realPath) out = st.realPath.replace(/\/+$/, '')
+  } catch {
+    // missing or refused: keep the path as given
+  }
+  realPaths.set(path, out)
+  return out
+}
+
+// The session's folder, as a real path: where /tempo:resume reads `.tempo/<id>`. Not git's top folder, since a task
+// claimed in a subfolder lives there. Read at each refresh, since /cd or a worktree move changes it. '' when unknown,
+// and then no action fills the prompt.
+async function sessionFolder($: Shell): Promise<string> {
+  try {
+    const root = await $.session.root()
+    return root ? await real($, root) : ''
+  } catch {
+    return ''
+  }
+}
+
 // The dashboard's /api/tasks when its server runs (one read for every session), else null.
 async function fromDashboard($: Shell): Promise<unknown | null> {
   try {
@@ -118,13 +151,15 @@ async function refresh($: Shell) {
       source = 'cli'
     }
     const tasks = toTasks(body)
+    for (const t of tasks) if (t.repo) t.repo = await real($, t.repo)
+    const here = await sessionFolder($)
     const now = Math.floor((await $.clock.now()) / 1000)
     for (const n of notes(prev, tasks, await owned($))) {
       void $.ui.notify(n.text, { title: TITLE, key: `tempo-${n.key}` }).catch(() => undefined)
     }
     prev = seenOf(tasks)
     await update($, tasksAtom, () => tasks)
-    await update($, metaAtom, () => ({ at: now, error: '', isMissing: false, source }))
+    await update($, metaAtom, () => ({ at: now, error: '', isMissing: false, source, here }))
     $.ui.status(statusText(tasks))
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
@@ -280,6 +315,10 @@ export const register: Register = on => {
       const pad = '  '.repeat(depth) + (depth ? '↳ ' : '')
       const pr = x.prs.find(p => p.trouble.length) ?? x.prs[0]
       const isStuck = x.section === 'needs' && depth === 0
+      const canFollow = x.status === 'DONE' && x.prs.length > 0
+      const d = driver(x, tasks)
+      const isAway = !isHere(d, meta.here)
+      const isFollowAway = !isHere(x, meta.here) // a follow-up stays on the task itself
       return (
         <Box key={`i${x.tag}`} flexDirection="column">
           <Button key={`t${x.tag}`} label={`${label(x)}, ${l.word}`} plain onPress={() => open(x.tag)}>
@@ -303,14 +342,19 @@ export const register: Register = on => {
           </Button>
           {isStuck && (canResume(x) || pr) ? (
             <Box flexDirection="row" gap={1} paddingLeft={3}>
-              {canResume(x) ? (
-                <Button key={`resume:${x.tag}`} onPress={() => fill(resumeFill(x))}>
+              {canResume(x) && !isAway ? (
+                <Button key={`resume:${x.tag}`} onPress={() => fill(resumeFill(x, tasks))}>
                   Resume
                 </Button>
               ) : null}
-              {x.status === 'DONE' && x.prs.length > 0 ? (
+              {canFollow && !isFollowAway ? (
                 <Button key={`follow:${x.tag}`} onPress={() => fill(followUpFill(x))}>
                   Follow-up
+                </Button>
+              ) : null}
+              {(canResume(x) && isAway) || (canFollow && isFollowAway) ? (
+                <Button key={`where:${x.tag}`} label={`Copy ${canResume(x) && isAway ? d.repo : x.repo}`} onPress={press => $.ui.copy({ text: canResume(x) && isAway ? d.repo : x.repo, surface: press.surface })}>
+                  Copy its folder
                 </Button>
               ) : null}
               {pr ? <Link href={pr.url} label="Open PR" /> : null}
@@ -342,18 +386,21 @@ export const register: Register = on => {
       // Where there is something concrete to fix, the follow-up is the way on.
       const isFix = canFollow && (t.unmet.length > 0 || t.prs.some(p => p.trouble.length > 0))
       const age = since(t.stageSince, now)
+      const d = driver(t, tasks)
+      const isAway = !isHere(d, meta.here)
+      const isFollowAway = !isHere(t, meta.here) // a follow-up stays on the task itself
       return (
         <Box flexDirection="column">
           <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
             <Button key="back" hotkey="b" onPress={() => open(null)}>
               ← Back
             </Button>
-            {canResume(t) ? (
-              <Button key="resume" hotkey="r" variant={isFix ? undefined : 'primary'} onPress={() => fill(resumeFill(t))}>
+            {canResume(t) && !isAway ? (
+              <Button key="resume" hotkey="r" variant={isFix ? undefined : 'primary'} onPress={() => fill(resumeFill(t, tasks))}>
                 Resume
               </Button>
             ) : null}
-            {canFollow ? (
+            {canFollow && !isFollowAway ? (
               <Button key="follow" hotkey="f" variant={isFix ? 'primary' : undefined} onPress={() => fill(followUpFill(t))}>
                 Follow-up
               </Button>
@@ -361,6 +408,11 @@ export const register: Register = on => {
             <Button key="copy" hotkey="c" onPress={press => $.ui.copy({ text: t.waiting ? `${t.dir}/${t.waiting.split('/').pop()}` : t.dir, surface: press.surface })}>
               Copy path
             </Button>
+            {(canResume(t) && isAway) || (canFollow && isFollowAway) ? (
+              <Button key="copy-repo" hotkey="o" onPress={press => $.ui.copy({ text: canResume(t) && isAway ? d.repo : t.repo, surface: press.surface })}>
+                Copy its folder
+              </Button>
+            ) : null}
           </Box>
           <Text wrap="wrap">
             <Text weight="bold">{label(t)}</Text> {t.title || 'No title'}
@@ -387,6 +439,8 @@ export const register: Register = on => {
             })}
             {t.waiting ? field('Waiting', t.waiting.split('/').pop() ?? t.waiting, 'warning') : null}
             {t.next ? field('Next', t.next) : null}
+            {isAway && canResume(t) ? field('Resume', runIn(d, resumeFill(t, tasks)), isFix ? undefined : 'suggestion') : null}
+            {isFollowAway && canFollow ? field('Follow-up', runIn(t, followUpFill(t)), isFix ? 'suggestion' : undefined) : null}
           </Box>
           <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
             {t.waitingText ? (
@@ -409,6 +463,7 @@ export const register: Register = on => {
               DETAILS
             </Text>
             {field('Folder', t.dir)}
+            {isAway && canResume(t) ? field('Run in', `${d.repo} (not this session's folder)`) : null}
             {t.checkout ? field('Project', t.checkout) : null}
           </Box>
         </Box>
