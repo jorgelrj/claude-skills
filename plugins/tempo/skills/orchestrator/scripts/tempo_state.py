@@ -666,9 +666,11 @@ def known_agent(aid, cache={}):
 
 def remember_agents(st, ids):
     """Keep in state.json `agents_seen` each id the subagent metadata names now (agent start and done, and
-    `reviews --record`): the audit trusts the record once the metadata is cleaned up."""
+    `reviews --record`): the audit trusts the record once the metadata is cleaned up. An older reviewer event's id
+    carries its lens after a space (`<agent id> <lens>`): the agent id is its first word, as the metadata names it."""
     seen = set(st.get("agents_seen") or [])
-    new = {str(i) for i in ids if str(i) not in seen and known_agent(i)}
+    words = {str(i).split()[0] for i in ids if str(i).strip()}
+    new = {i for i in words if i not in seen and known_agent(i)}
     if new:
         st["agents_seen"] = sorted(seen | new)
 

@@ -1109,6 +1109,16 @@ Inputs: review files · Issued by: {by}
         (self.d / "state.json").write_text(json.dumps(st))
         out = self.audit("--order-check")
         self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
+        # `--record` keeps their agent ids (the id's first word, as the metadata names it): the audit still passes
+        # once Claude Code prunes that metadata
+        self.audit("--order-check", "--record")
+        self.assertEqual(self.json()["agents_seen"], ["acorrectnessr1", "ao1", "aspecr1"])
+        sub = self.projects / "p" / "s" / "subagents"
+        for f in sub.glob("agent-*.meta.json"):
+            f.unlink()
+        (sub / "agent-other.meta.json").write_text("{}")
+        out = self.audit("--order-check")
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
 
     def test_reviews_record_remembers_the_agents_it_saw(self):
         self.full_round(1)

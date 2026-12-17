@@ -1208,6 +1208,30 @@ class SessionEdges(Base):
         (self.fake / "hc.json").write_text(json.dumps(s))
         self.assertIsNone(tempo_fleet.Hc().info({"terminal": "t9", "key": "K-1", "run_id": "run1"}))  # not_found: gone
 
+    def test_an_hc_server_that_stays_down_still_stalls_the_worker_and_tells_you(self):
+        d = self.task("K-1")
+        old = time.time() - 4 * 3600
+        for name in ("state.json", "events.jsonl"):
+            if (d / name).exists():
+                os.utime(d / name, (old, old))
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": old}], last_working=old,
+                          launched=old)
+        for _ in range(3):
+            self.assertIsNotNone(tempo_fleet.tick(tempo_fleet.load("K-1")))  # it keeps looking
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "STALLED")
+        self.assertIn("does not answer", rec["reason"])
+        self.assertIn("hc attach t1", rec["reason"])
+        self.assertFalse(rec["runs"][-1].get("end"))  # not read as the session's end
+        self.assertEqual(self.notes().count("does not answer"), 1)  # told once, not on every poll
+        # the server answers again and the session works: the worker runs again
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "working", "turn": 4, "screen": ""}}}))
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertEqual((tempo_fleet.load("K-1")["status"], tempo_fleet.load("K-1")["reason"]), ("RUNNING", None))
+
 
 class Tmux(Base):
     def test_tmux_session_is_labelled_answered_and_ended(self):
