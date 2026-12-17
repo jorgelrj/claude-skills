@@ -9,10 +9,12 @@ asks for the open PRs (their last look is kept in <cache>/pr-live.json). A proce
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
 
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
-  list     [--json] [--hours N] [--lite]   the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
+  list     [--json] [--hours N] [--lite] [--only-roots]
+           the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
            workspace's children under their parent, then one UNREADABLE line per task folder whose state.json cannot
            be read. --json prints the body of /api/tasks. --lite leaves out what costs a scan (agent models, files,
            processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
+           --only-roots lists only the --root folders' tasks (and their children), not every registered one.
   prs      [--json]                        the open PRs of the listed tasks in merge order (depends_on), with what GitHub
            says now: the body of /api/prs. The only command that calls gh (tempo_ci.py snapshot), cached 120 s.
   start    start the server detached from this shell, or find the one already running.
@@ -282,9 +284,10 @@ def open_prs(st):
 
 
 def still_open(st, cache):
-    """open_prs less those GitHub's last look (one gh answered) says merged or closed: the record lags until
-    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes."""
-    return [e for e in open_prs(st) if not ((cache.get(e["url"]) or {}).get("state") in CLOSED and not cache[e["url"]].get("error"))]
+    """open_prs less those GitHub's last good answer says merged or closed: the record lags until
+    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
+    not answer keeps that answer's fields (live), so its `error` does not bring the PR back."""
+    return [e for e in open_prs(st) if (cache.get(e["url"]) or {}).get("state") not in CLOSED]
 
 
 def live_cache():
@@ -426,10 +429,11 @@ def task(d, st, mtime, lite=False, cache=None):
     return out
 
 
-def tasks(roots, hours, lite=False, unreadable=None):
+def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     """The tasks to show. A folder whose state.json exists but cannot be read goes to `unreadable` (a list the caller
-    passes) as {dir, why}, never into the list and never breaking it."""
-    queue = [(c, False) for c in tempo_procs.registry().values()]
+    passes) as {dir, why}, never into the list and never breaking it. registered=False leaves out the machine's
+    registry: only the roots' tasks (and their children)."""
+    queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
     out, bad, cache = {}, {}, live_cache()
@@ -510,10 +514,10 @@ def prs_body(roots, hours=24):
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
 
 
-def tasks_body(roots, hours, lite=False):
+def tasks_body(roots, hours, lite=False, registered=True):
     """The body of /api/tasks and `list --json`."""
     bad = []
-    found = tasks(roots, hours, lite, bad)
+    found = tasks(roots, hours, lite, bad, registered)
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
             "tasks": found, "unreadable": bad}
 
@@ -699,10 +703,14 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="list, prs: print JSON")
     p.add_argument("--hours", type=float, default=24, help="list, prs: also tasks changed in the last N hours (0: all)")
     p.add_argument("--lite", action="store_true", help="list: leave out agent models, files and processes")
+    p.add_argument("--only-roots", action="store_true",
+                   help="list: only the --root folders' tasks, not the other registered ones on this machine")
     a = p.parse_args(argv)
+    if a.only_roots and not a.root:
+        sys.exit("tempo_dash: --only-roots needs --root")
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
-        body = tasks_body(roots, a.hours, a.lite) if a.cmd == "list" else prs_body(roots, a.hours)
+        body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
         print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(list_lines(body) if a.cmd == "list" else prs_lines(body)))
         return 0
     if a.cmd == "start":

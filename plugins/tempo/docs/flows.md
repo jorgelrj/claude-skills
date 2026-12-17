@@ -132,7 +132,7 @@ Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.
 
 ## PR adjustments
 
-`/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes the open PR of an earlier task instead of starting a new task. It runs as a review round on that PR's branch (orchestrator 3.10.7), with your change as its one finding. A new or changed criterion goes through the architect; every criterion the PR already met is re-checked by the QA retest and smoke pass so it does not regress. After the push, one line goes under "PR adjustments" in the PR body. A draft PR waiting at GATE-PR, or a green PR waiting on its merge, can be adjusted too: the task goes back to that wait afterwards. A task stopped on a question (an escalation) shows that question first.
+`/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes the open PR of an earlier task instead of starting a new task. It runs as a review round on that PR's branch (orchestrator 3.10.7), with your change as its one finding. A new or changed criterion goes through the architect; every criterion the PR already met is re-checked by the QA retest and smoke pass so it does not regress. After the push, one line goes under "PR adjustments" in the PR body. A draft PR waiting at GATE-PR, or a green PR waiting on its merge, can be adjusted too: the task goes back to that wait afterwards. A task stopped on a question (an escalation) shows that question first. A task in CI-WAIT whose watcher runs in another session, or in a fleet worker, is refused: give the change there, or end that session or worker first, so two sessions never run CI rounds on one branch.
 
 | Refused when | Why |
 |---|---|

@@ -45,7 +45,9 @@ Usage: tempo_fleet.py <command> ...
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
-                       Words go to `/tempo:resume <task> <words>`. A worker waiting on a question takes them as the answer;
+                       Words go to `/tempo:resume <task> <words>`. A live hc or tmux session gets them typed in; a
+                       headless worker that is running takes none (refused: wait for it or stop it), and one at
+                       CI-WAIT stops its watch and starts a new run with them. A worker about to relaunch refuses. A worker waiting on a question takes them as the answer;
                        without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
                        go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
   stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
@@ -901,8 +903,10 @@ def handle_limit(rec, resets_at):
     return max(0.0, min(until - now(), poll_seconds(rec)))
 
 
-def wake(rec, words=None):
-    """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run."""
+def wake(rec, words=None, only_from=None):
+    """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run.
+    only_from: a set of statuses; the relaunch is recorded only while the record still has one of them (checked under
+    its lock), so a wake that comes late never replaces one already recorded (e.g. Jorge's words)."""
     rec = load(rec["key"]) or rec
     # The session's resume clears the wait only after its base sync: until then state.json still shows the
     # question this answer is for. Remember which one, so it is neither reported nor answered twice.
@@ -926,8 +930,18 @@ def wake(rec, words=None):
                               notified=None, answered=answered, answer=words) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
-    return update(rec["key"], status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
-                  answered=answered, answer=words) or rec
+    fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
+                  answered=answered, answer=words)
+    if only_from is None:
+        return update(rec["key"], **fields) or rec
+    with Locked(rec["key"]):
+        cur = load(rec["key"])
+        if cur is None or cur.get("status") not in only_from:
+            return cur or rec
+        cur.update(fields)
+        cur["updated"] = now()
+        _save(cur)
+        return cur
 
 
 def stop_for_jorge(rec, st, ended=False):
@@ -1010,7 +1024,15 @@ def ci_step(rec, st):
     if len(left) < len(running):
         url, number, _ = next(w for w in running if w[2] is None)
         found = (url, number, [f"ERROR: tempo_ci watch of PR {number} did not start"])
+    interrupted = False
     while left and not found:
+        cur = load(rec["key"])
+        if cur is None or cur.get("stop") or cur.get("status") != "CI-WAIT":
+            # `resume KEY <words>` (or stop) took the worker over while it waited: its words win, and the next
+            # CI-WAIT watches again and sees the same verdict
+            interrupted = True
+            log(rec["key"], f"CI watch interrupted: worker is {cur.get('status') if cur else 'gone'}")
+            break
         for w in list(left):
             url, number, proc = w
             if proc.poll() is None:
@@ -1031,11 +1053,12 @@ def ci_step(rec, st):
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    if not found:
-        return 0  # every watch timed out pending: watch again
+    if interrupted or not found:
+        return 0  # interrupted: the next tick carries out the resume; else every watch timed out pending: watch again
     url, _, lines = found
     words = "ci-verdict: " + (f"PR {url}: " if len(watches) > 1 else "") + " | ".join(lines[-3:])
-    wake(rec, words)
+    # Only while the worker still waits on CI: a `resume KEY <words>` that came in meanwhile is not overwritten.
+    wake(rec, words, only_from={"CI-WAIT"})
     return 0
 
 
@@ -1428,6 +1451,14 @@ def cmd_resume(a):
         rec = update(a.key, limit_until=now(), wake=True) or rec  # the supervisor wakes it (wake_after_limit)
     elif rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words:
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; nothing to resume")
+    elif rec["status"] == "RELAUNCH":
+        # its new run is about to start with words already given (an answer, a verdict): new words would replace them
+        sys.exit(f"tempo_fleet: {a.key} is starting a new run with: {rec.get('pending')}; "
+                 f"give your words once it runs")
+    elif rec["status"] in ("RUNNING", "STARTING") and rec.get("backend") == "headless":
+        # a headless run takes no input: a new run now would work in the same checkout next to this one
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']} headless and takes no input while it runs; "
+                 f"wait until it stops (status {a.key} --wait), or stop it, then resume {a.key} <words>")
     else:
         st = task_state(rec)
         q = asked(st)

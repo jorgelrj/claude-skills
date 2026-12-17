@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -853,7 +854,7 @@ class Headless(Base):
         rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
         woken = []
         with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
-                mock.patch.object(tempo_fleet, "wake", lambda r, words=None: woken.append(words)):
+                mock.patch.object(tempo_fleet, "wake", lambda r, words=None, only_from=None: woken.append(words)):
             started = time.time()
             self.assertEqual(tempo_fleet.ci_step(rec, st), 0)
         self.assertLess(time.time() - started, 30)  # the main PR's watch was stopped, not waited out
@@ -868,6 +869,54 @@ class Headless(Base):
         self.assertEqual(flag(calls["3"], "--repo"), str(lib))
         self.assertEqual(flag(calls["3"], "--ack"), str(d / "ci" / "o-lib-3" / "reviews-read.txt"))
         self.assertEqual(flag(calls["3"], "--known-red"), str(d / "ci" / "o-lib-3" / "known-red.txt"))
+
+    def slow_red_ci(self, delay):
+        fake_ci = self.tmp / "slow_ci.py"
+        fake_ci.write_text(f"import time\ntime.sleep({delay}); print('RED: lint failed')\n")
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        st = json.loads((d / "state.json").read_text())
+        rec = self.record(backend="headless", status="CI-WAIT", task="T-001", task_dir=str(d),
+                          runs=[{"start": 1, "end": 2}])
+        return fake_ci, rec, st
+
+    def test_words_given_at_ci_wait_stop_the_watch_and_are_never_replaced_by_its_verdict(self):
+        fake_ci, rec, st = self.slow_red_ci(3)
+        t = threading.Timer(0.5, lambda: tempo_fleet.wake(tempo_fleet.load("K-1"), "use the staging DB"))
+        t.start()
+        with mock.patch.object(tempo_fleet, "CI_PY", fake_ci):
+            started = time.time()
+            self.assertEqual(tempo_fleet.ci_step(rec, st), 0)
+        t.join()
+        self.assertLess(time.time() - started, 2.5)  # the watch stopped for the resume, no verdict waited for
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001 use the staging DB"))
+
+    def test_a_verdict_that_comes_after_your_words_does_not_replace_them(self):
+        fake_ci, rec, st = self.slow_red_ci(0)
+        tempo_fleet.wake(rec, "use the staging DB")  # recorded between the watch's last look and its verdict
+        tempo_fleet.wake(rec, "ci-verdict: RED: lint failed", only_from={"CI-WAIT"})
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["pending"], "/tempo:resume T-001 use the staging DB")
+        tempo_fleet.update("K-1", status="CI-WAIT", pending=None)
+        tempo_fleet.wake(rec, "ci-verdict: RED: lint failed", only_from={"CI-WAIT"})
+        self.assertEqual(tempo_fleet.load("K-1")["pending"], "/tempo:resume T-001 ci-verdict: RED: lint failed")
+
+    def test_resume_with_words_never_starts_a_second_headless_run_or_replaces_pending_words(self):
+        d = self.task("K-1")
+        for status in ("RUNNING", "STARTING"):
+            self.record(backend="headless", status=status, task="T-001", task_dir=str(d), pid=None,
+                        runs=[{"start": time.time()}])
+            out = self.fleet("resume", "K-1", "--", "also add a test", code=1)
+            self.assertIn("takes no input while it runs", out)
+            rec = tempo_fleet.load("K-1")
+            self.assertEqual((rec["status"], rec.get("pending")), (status, None))
+        self.record(backend="headless", status="RELAUNCH", task="T-001", task_dir=str(d),
+                    pending="/tempo:resume T-001 take a")
+        self.assertIn("starting a new run with: /tempo:resume T-001 take a",
+                      self.fleet("resume", "K-1", "--", "also add a test", code=1))
+        self.assertEqual(tempo_fleet.load("K-1")["pending"], "/tempo:resume T-001 take a")
+        self.assertEqual(self.calls(), [])
 
     def test_a_finished_run_is_read_once_so_denials_are_not_counted_twice(self):
         p = tempo_fleet.log_path("K-1", "jsonl")
@@ -1027,7 +1076,9 @@ class Stop(Base):
         self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
         d = self.task("PD-7")
         self.assertIn("STOP: PD-7 ABORTED", self.fleet("stop", "PD-7"))
-        self.assertIn("PD-7  RUNNING", self.fleet("resume", "PD-7"))
+        # the supervisor may not have launched the new run yet when resume prints: RELAUNCH, then STARTING
+        self.assertRegex(self.fleet("resume", "PD-7"), r"PD-7  (RELAUNCH|STARTING|RUNNING)")
+        self.until("PD-7", {"RUNNING"})
         time.sleep(2)  # several polls: the old ABORTED in state.json is not the new session's end
         rec = tempo_fleet.load("PD-7")
         self.assertEqual(rec["status"], "RUNNING", (tempo_fleet.log_path("PD-7").read_text()))

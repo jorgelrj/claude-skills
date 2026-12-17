@@ -467,8 +467,19 @@ class Visibility(Base):
         # GitHub's last look said merged: the record lags, the list does not (and nothing is written)
         tempo_dash.LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tempo_dash.LIVE_FILE.write_text(json.dumps({URL.format(2): {"state": "MERGED", "at": time.time(), "error": None},
-                                                    URL.format(1): {"state": "MERGED", "at": time.time(), "error": "HTTP 502"}}))
+                                                    URL.format(1): {"state": "OPEN", "at": time.time(), "error": None}}))
         self.assertEqual({t["task"] for t in tempo_dash.tasks([str(self.root)], 24)}, {"NO-STATE", "OPEN"})
+        # a later look gh did not answer keeps the last good answer (live): MERGED stays merged, and a look that
+        # never had a good answer leaves the PR open
+        old(make_task(tempo / "ERR", status="DONE", stage="DONE", prs=[{"url": URL.format(8), "state": "OPEN"}]))
+        tempo_dash.LIVE_FILE.write_text(json.dumps({
+            URL.format(2): {"state": "MERGED", "at": time.time(), "ok_at": time.time() - 600, "error": "gh: network"},
+            URL.format(1): {"state": "MERGED", "at": time.time(), "ok_at": time.time() - 600, "error": "HTTP 502"},
+            URL.format(8): {"at": time.time(), "error": "gh: auth"}}))
+        self.assertEqual({t["task"] for t in tempo_dash.tasks([str(self.root)], 24)}, {"ERR", "OPEN"})
+        st = {"prs": [{"url": URL.format(3), "state": "OPEN"}]}
+        failed = {URL.format(3): {"state": "MERGED", "error": "gh: network", "ok_at": 1}}
+        self.assertEqual(tempo_dash.still_open(st, failed), [])
 
     def test_a_qa_or_investigation_run_without_a_pr_is_finished(self):
         tempo = self.root / ".tempo"
@@ -535,6 +546,21 @@ class Visibility(Base):
         full = json.loads(script("tempo_dash.py", "list", "--json", "--root", self.root, cache=cache).stdout)
         self.assertIn("notes.md", full["tasks"][0]["files"])
         self.assertFalse((cache / "pr-live.json").exists())  # list never calls gh
+
+    def test_only_roots_leaves_out_the_tasks_other_repos_registered(self):
+        make_task(self.root / ".tempo" / "T-1", title="here")
+        other = make_task(self.tmp / "elsewhere" / ".tempo" / "T-1", status="WAITING-ON-JORGE", waiting="esc-1.md",
+                          title="there")
+        cache = self.tmp / "cache"
+        (cache / "tasks").mkdir(parents=True)
+        (cache / "tasks" / "other.json").write_text(json.dumps({"dir": str(other), "task": "T-1"}))
+        dirs = lambda *a: [t["dir"] for t in json.loads(script("tempo_dash.py", "list", "--json", "--hours", "0", *a,
+                                                                 "--root", self.root, cache=cache).stdout)["tasks"]]
+        self.assertEqual(sorted(dirs()), sorted([str(other), str(self.root / ".tempo" / "T-1")]))
+        self.assertEqual(dirs("--only-roots"), [str(self.root / ".tempo" / "T-1")])
+        r = script("tempo_dash.py", "list", "--only-roots", cache=cache)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--only-roots needs --root", r.stderr)
 
 
 class LivePrs(Base):

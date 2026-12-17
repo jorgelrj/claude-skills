@@ -34,7 +34,7 @@ Each task is judged once, in `tempo_dash.py`, so the page, `list`, the panel and
 | review not run | the review audit TEMPO recorded for the task (`state.json` `review_audit`, written by `tempo_state.py reviews <dir> --head H --record`). A FAIL shows each lens that did not run and the files changed since the newest reviewed head; an OK or accepted audit shows nothing. The dashboard never runs the audit itself. |
 | done with issues | a finished task with one of the problems above; its card gets a warning border |
 
-A task stays listed past `--hours` while any of its PRs is not recorded MERGED or CLOSED (a PR with no recorded state counts as open). It drops off once GitHub's last good answer says merged or closed. Task folders whose `state.json` cannot be read are listed as unreadable, not dropped.
+A task stays listed past `--hours` while any of its PRs is not recorded MERGED or CLOSED (a PR with no recorded state counts as open). It drops off once GitHub's last good answer says merged or closed, and stays off when a later look fails. Task folders whose `state.json` cannot be read are listed as unreadable, not dropped.
 
 ## Open PRs
 
@@ -76,7 +76,7 @@ From a terminal:
 
 | Command | Prints |
 |---|---|
-| `tempo_dash.py list [--json] [--hours N] [--lite]` | the tasks by section, with their reason. `/tempo:resume` with no id uses it; `--lite` skips what costs a scan (the folder's file list, the processes, the agents' models); it still reads the documents that hold verdicts, the QA criteria and the open question. |
+| `tempo_dash.py list [--json] [--hours N] [--lite] [--only-roots]` | the tasks by section, with their reason. `--only-roots` lists only the `--root` folders' tasks, not every one registered on the machine: `/tempo:resume` with no id uses it that way, so a task from another repo is never offered; `--lite` skips what costs a scan (the folder's file list, the processes, the agents' models); it still reads the documents that hold verdicts, the QA criteria and the open question. |
 | `tempo_dash.py prs [--json]` | the open PRs, as the strip shows them |
 | `tempo_ci.py snapshot --pr URL [--repo DIR]... [--json]` | one read-only look at each PR: state, draft, merge state, review decision and check buckets, or `UNVERIFIED` with gh's error |
 
