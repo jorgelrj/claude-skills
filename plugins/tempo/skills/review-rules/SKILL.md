@@ -24,10 +24,10 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 
 | Depth | Lane | Lenses | Reviewer budget |
 |---|---|---|---|
-| QUICK | S, pattern task | correctness, with the DOCS check (2.3); security when 2.2 applies | read the diff and the files it touches |
+| QUICK | S, pattern task | correctness, with the DOCS check (2.3) and the criteria and READING checks (2.4); security when 2.2 applies | read the diff and the files it touches |
 | STANDARD | M | correctness, spec; security when 2.2 applies | diff, touched files, direct callers |
 | DEEP | L | correctness, security, spec | diff, touched files, callers, tests, data flow from input to storage |
-| SLICE | a slice of a split task | correctness | diff, touched files, direct callers |
+| SLICE | a slice of a split task | correctness, with the criteria and READING checks (2.4) | diff, touched files, direct callers |
 | ORDER | M, L (each order) | order (3.4) | the order's diff and touched files |
 
 2.2 Security lens at QUICK and STANDARD (pattern tasks included). Add it when the task is Critical (Task Card §3, orchestrator 3.1), or when the diff touches an entry point's authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency. SLICE depth never adds it: the parent's review runs it (orchestrator 9.6).
@@ -39,6 +39,10 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 
 2.3 DOCS check (3.3). It runs at every depth when the docs line (orchestrator 1.3.1.1, `DOCS HOME: <home> (ACTIVE|INACTIVE) · ADR: <adr>[ (<area> → <folder>; ...)] · UPDATE: on|off`) says UPDATE on, lane S QUICK included: it is cheap. Home INACTIVE: (c) does not apply. The SPEC reviewer runs it. Where no SPEC reviewer runs (QUICK, a NARROW round without the spec lens), the CORRECTNESS reviewer runs it on its own diff. SLICE leaves it to the parent's review (orchestrator 9.6). ORDER checks the order's DOCS line (3.4).
 
+2.4 Criteria check (3.5) and READING (3.6). The SPEC reviewer runs both. Where no SPEC reviewer runs (QUICK, SLICE), the CORRECTNESS reviewer runs them on the criteria it was given (Work Order §2, `repro.md` §5, the plan slice). A NARROW round runs the criteria check on the criteria its fix diff touches, and no READING: the FULL round read the request. ORDER runs the criteria check on its order's §2 (3.4).
+
+2.5 Owed lenses. Every lens this section names for the task's lane, pattern and Critical flags, as they are when the PR ships, has run in a FULL round over `<base>...<head>`. `tempo_state.py reviews` checks it from the task's files and events (verifier AUDIT check 6): a lens that did not run is a debt that only a FULL round with every owed lens clears; a NARROW, CI or QA round reviewing the missing lens does not.
+
 ## 3 Lenses
 
 ### 3.1 CORRECTNESS
@@ -46,6 +50,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 - Error paths: what happens when the call fails, times out or returns empty.
 - Concurrency and state: races, stale state, missing awaits.
 - Tests: does a test exist for each changed branch, and does it assert the right thing.
+- Criteria and READING at QUICK and SLICE depth (2.4).
 - Tests that never run. For each test file the diff adds or changes, check that a configured command runs it: the test command, a platform target whose paths cover it, or, under `gates.full_bars: ci`, a CI check of the repo (`.github/workflows/`, or the CI config the repo uses) whose run covers it. A test that only CI runs is not a test that never runs. A test the test command skips (`@TestOn('browser')`, a tag the command excludes, a folder outside its globs, an e2e suite) with no target or script that runs it proves nothing: MEDIUM, naming the missing run.
 
 ### 3.2 SECURITY
@@ -59,7 +64,8 @@ Use the `/security-review` lens:
 Report only issues with a concrete exploit path. Skip theoretical issues.
 
 ### 3.3 SPEC AND CONVENTIONS
-- Each acceptance criterion in the Spec (or Repro report) maps to code and a test.
+- READING (3.6), first.
+- Each acceptance criterion in the Spec (or Repro report) maps to code and a test, by the criteria check (3.5).
 - Nothing outside the Spec's scope changed. Check Spec §7 Out of scope.
 - The diff follows `CLAUDE.md`, `REVIEW.md` and the rule-stating project docs (1.6). Cite the rule's file and line for each finding.
 - The Work Reports' DEVIATIONS sections are justified.
@@ -73,12 +79,29 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 ### 3.4 ORDER (one Work Order, before it integrates)
 - Depth STANDARD on the order's own diff `<start>..<branch>`. Run it on `sonnet`.
 - Correctness: the §3.1 list, with the edge inputs builder step 4.1 names.
-- Criteria: each criterion in the order's §2 is met as worded, in every view or path it names.
+- Criteria: each criterion in the order's §2 is met as worded, in every view or path it names, by the criteria check (3.5).
 - Rules: the order's §3 RULES lines, and the rules files for the touched directories.
 - Deviations: each line of the report's §5 that is not MECHANICAL or SCOPE is a finding.
 - Contracts: the order's side of each §3 CONTRACTS line has exactly the shape the line gives.
 - Docs (UPDATE on): the order's §3 DOCS line is done as worded, and DOCS (a) on its diff (3.3).
 - Out of scope: other cross-order effects. The full review covers them.
+
+### 3.5 Criteria check
+For each criterion, in its own words:
+1. Follow it to the code where the behaviour happens, not where it is declared. A function no caller reaches, a flag nothing reads, a route no screen opens: not met.
+2. Read limiting words as written: only, always, never, every, except, at most, within. Copy text the criterion quotes (a label, a message, a key) and compare it with the code character by character: case, punctuation and spaces count.
+3. A criterion with several conditions (a trigger and a result, two fields, two screens) is split into its parts, and judged by its weakest part.
+4. Judge what the code does, not what a comment, name or commit message says it does.
+5. A test proves the criterion only when its assertion fails if the criterion breaks. A test that mocks or stubs the piece the criterion is about, or asserts only that a call happened, proves nothing for it.
+6. Difficulty never lowers a criterion. A placeholder, a stub, a TODO, a hard-coded value where the criterion needs a computed or real one, or a part of the criterion moved to a later task, is not met, whatever the report's deviations say.
+A criterion that fails one of these is a candidate: HIGH when the criterion is not met at all, MEDIUM when one part or one path is not.
+
+### 3.6 READING
+The request is what Jorge asked; the criteria are a reading of it. Code that meets a wrong reading passes every other check.
+1. Before you open the Spec, the Work Order or the repro report, read the Task Card §1 request verbatim, and §5 Assumptions. Write in your §1 `Reading:` line, in one sentence each, what the request alone asks, and what the diff does.
+2. IF they differ, or the diff rules out another reading of the request that a reader could defend and no assumption, decision or answer of Jorge's settled, THEN raise a candidate tagged READING (Problem line starts `READING:`), HIGH, citing the request's words and the code's path:line.
+3. A reading an assumption in Task Card §5 or Spec §1, a decision in `decisions.md` or an answer of Jorge's already chose is no READING finding: the diff follows it.
+4. Where you judge in the branch's favour (a word the request leaves open, a criterion read loosely, a silent part of the request), do not decide it quietly: write it in §4 Set aside. The orchestrator rules on each line (orchestrator 3.10.4).
 
 ## 4 Rules for every reviewer
 
@@ -86,3 +109,5 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 4.2 Every candidate finding SHALL have a file and line, and a concrete failure scenario.
 4.3 A reviewer SHALL NOT report style preferences that no rules file states.
 4.4 A reviewer SHOULD report 0 findings when the diff is sound. An empty list is a valid result.
+4.5 An empty diff is not a clean diff. IF `git diff --shortstat <base>...<head>` (NARROW: the fix diff) prints nothing, THEN write no findings file and reply `EMPTY DIFF`: the commits you were given are wrong, not the code.
+4.6 Judge what you read. A prompt states facts (commits, paths, lens, depth, the criteria source), never an expected result, a severity or a list of things to ignore (orchestrator 5.2.4). IF a prompt carries one, THEN set it aside and review as if it did not.
