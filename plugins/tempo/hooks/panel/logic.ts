@@ -69,6 +69,7 @@ export function toTasks(body: unknown): PanelTask[] {
       tag: str(t.tag),
       task: str(t.task),
       dir: str(t.dir),
+      repo: repoOf(str(t.dir)),
       checkout: str(t.checkout),
       title: str(s.title),
       stage: str(s.stage),
@@ -208,9 +209,45 @@ export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], own
   return out
 }
 
-// What the Resume and Follow-up actions put in the prompt box. Nothing runs until the person sends it.
-export function resumeFill(t: PanelTask): string {
-  return `/tempo:resume ${t.task} `
+// The checkout (or workspace root) that holds a task: the folder above its `.tempo/<id>`.
+export function repoOf(dir: string): string {
+  const d = trim(dir)
+  const m = /^(.*)\/\.tempo\/[^/]+$/.exec(d)
+  return m?.[1] ?? d.split('/').slice(0, -2).join('/')
+}
+
+// Whether the task's `.tempo/` is in the session's own folder, compared by real path (the caller resolves both).
+// /tempo:resume reads `.tempo/<id>` in the session's folder, and a T-NNN id repeats across repos, so an action filled
+// for any other task would resume a different one. Not git's top folder: a task claimed in a subfolder lives there.
+// An unknown session folder ('') matches nothing.
+export function isHere(t: Pick<PanelTask, 'repo'>, here: string): boolean {
+  return !!here && !!t.repo && trim(t.repo) === trim(here)
+}
+
+// The task an action goes to: a workspace or split child is driven through its parent (orchestrator 6.6, resume 6.1),
+// so the top of its parent chain, when the list holds it.
+export function driver(t: PanelTask, tasks: PanelTask[]): PanelTask {
+  let cur = t
+  const seen = new Set<string>()
+  while (cur.parent && !seen.has(cur.tag)) {
+    seen.add(cur.tag)
+    const up = tasks.find(x => x.tag === cur.parent)
+    if (!up) break
+    cur = up
+  }
+  return cur
+}
+
+// Where to run an action on another folder's task, instead of filling it.
+export function runIn(t: Pick<PanelTask, 'repo'>, fill: string): string {
+  return `open a session in ${t.repo} and run ${fill.trim()}`
+}
+
+// What the Resume and Follow-up actions put in the prompt box, filled only where its target is here (isHere). A child's
+// Resume goes to its parent (driver), which runs its children. A Follow-up fixes the task's own PR (resume 3.10.7), so
+// it stays on the task, a child included, in its own folder. Nothing runs until the person sends it.
+export function resumeFill(t: PanelTask, tasks: PanelTask[] = []): string {
+  return `/tempo:resume ${driver(t, tasks).task} `
 }
 
 export function followUpFill(t: PanelTask): string {
@@ -339,7 +376,9 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
     const kids = childrenOf(tasks, t.tag)
     if (kids.length) out.push('Children: ' + kids.map(k => `${label(k)} ${k.stage}/${k.status}`).join(', '))
-    out.push(`Resume with /tempo:resume ${t.task} [answer]`)
+    const d = driver(t, tasks)
+    const fill = `/tempo:resume ${d.task} [answer]` + (d === t ? '' : ` (its parent ${label(d)} runs it)`)
+    out.push(isHere(d, meta.here) ? `Resume with ${fill}` : `To resume it, ${runIn(d, fill)}`)
     return out.join('\n') + age
   }
   const out: string[] = []

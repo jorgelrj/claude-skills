@@ -754,6 +754,28 @@ def run_js(code):
         shutil.rmtree(d, ignore_errors=True)
 
 
+class PageResume(unittest.TestCase):
+    def test_the_resume_line_names_the_task_folder_and_where_to_run_it(self):
+        """The page lists every repo's tasks, a T-NNN id repeats across repos, and two checkouts can share a folder name
+        (#180): its /tempo:resume line names the task folder, which cannot be ambiguous, and the folder to run it in."""
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        self.assertNotIn("/tempo:resume ${esc(t.task)}", page)
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        out = run_js(js + "\nvar RESULT = JSON.stringify([resumeCmd({task: 'T-7', checkout: 'app', dir: '/x/app/.tempo/T-7/'}), "
+                     "resumeCmd({task: 'T-7', checkout: 'app', dir: '/x/<b>/.tempo/T-7'}), resumeCmd({task: 'T-7', checkout: 'app', dir: ''}), "
+                     "resumeCmd({tag: 'c', task: 'C-1', dir: '/app/.tempo/C-1'}, {parentOf: new Map([['c', {tag: 'p', task: 'W-1', dir: '/ws/.tempo/W-1'}]])})])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        full, hostile, bare, child = json.loads(out)
+        self.assertEqual(full, '<code class="cmd">/tempo:resume /x/app/.tempo/T-7</code> <span class="dim">in a session in</span> '
+                               '<span class="mono">/x/app</span>')
+        self.assertNotIn("<b>", hostile)
+        self.assertEqual(bare, '<code class="cmd">/tempo:resume T-7</code>')
+        # a workspace child is driven through its parent (resume 6.1)
+        self.assertEqual(child, '<code class="cmd">/tempo:resume /ws/.tempo/W-1</code> <span class="dim">in a session in</span> '
+                                '<span class="mono">/ws</span> <span class="dim">(its parent W-1 runs it)</span>')
+
+
 class PagePrs(unittest.TestCase):
     def test_open_prs_strip_and_chips(self):
         page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")

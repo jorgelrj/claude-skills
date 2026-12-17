@@ -11,7 +11,11 @@ import {
   since,
   whatTone,
   notes,
+  driver,
+  isHere,
+  repoOf,
   resumeFill,
+  runIn,
   seenOf,
   findTasks,
   label,
@@ -127,9 +131,47 @@ test('actions only fill the prompt', () => {
   expect(followUpFill(tasks[3]!)).toBe('/tempo:resume T-3 fix PR #7: CI red; criteria not met: AC-2 FAIL. ')
 })
 
+test("a task's repo is the folder that holds its .tempo/", () => {
+  const tasks = toTasks(body())
+  expect(tasks.map(t => t.repo)).toEqual(['/ws', '/app', '/r', '/r'])
+  expect(repoOf('/a/b/.tempo/T-1/')).toBe('/a/b')
+  expect(repoOf('/a/b/.tempo/T-1')).toBe('/a/b')
+})
+
+test("an action fills the prompt only for a task whose .tempo/ is in the session's folder; another's says where to run it", () => {
+  const tasks = toTasks(body())
+  const t2 = tasks[2]!
+  expect(isHere(t2, '/r')).toBe(true)
+  expect(isHere(t2, '/r/')).toBe(true)
+  expect(isHere(t2, '/app')).toBe(false)
+  expect(isHere(t2, '/')).toBe(false) // a folder above is not here: resume reads .tempo/ in the session's folder
+  expect(isHere({ repo: '/r/sub' }, '/r')).toBe(false) // nor a folder below
+  expect(isHere(t2, '')).toBe(false) // the session's folder unknown: never fill
+  expect(runIn(t2, resumeFill(t2, tasks))).toBe('open a session in /r and run /tempo:resume T-2')
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/r' }
+  expect(describe(tasks, meta, 'r/T-2')).toContain('\nResume with /tempo:resume T-2 [answer]')
+  const away = describe(tasks, { ...meta, here: '/app' }, 'r/T-2')
+  expect(away).not.toContain('Resume with')
+  expect(away).toContain('\nTo resume it, open a session in /r and run /tempo:resume T-2 [answer]')
+})
+
+test("a workspace child's actions go through its parent, which runs its children (resume 6.1)", () => {
+  const tasks = toTasks(body())
+  const c1 = tasks[1]!
+  expect(driver(c1, tasks).task).toBe('W-1')
+  expect(driver(tasks[2]!, tasks).task).toBe('T-2')
+  expect(resumeFill(c1, tasks)).toBe('/tempo:resume W-1 ')
+  const done = { ...c1, status: 'DONE', prs: [{ url: URL7, number: '7', trouble: ['CI red'], liveState: 'OPEN', unverified: false }] }
+  // a follow-up fixes the child's own PR, in the child's folder (resume 3.10.7 needs the PR; the parent has none)
+  expect(followUpFill(done)).toBe('/tempo:resume C-1 fix PR #7: CI red. ')
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/ws' }
+  expect(describe(tasks, meta, 'app/C-1')).toContain('\nResume with /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')
+  expect(describe(tasks, { ...meta, here: '/app' }, 'app/C-1')).toContain('\nTo resume it, open a session in /ws and run /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')
+})
+
 test('the tool text lists by section and details one task', () => {
   const tasks = toTasks(body())
-  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '' }
   const all = describe(tasks, meta)
   expect(all.split('\n')[0]).toBe('NEEDS YOU')
   expect(all).toContain('  - app/C-1 SPEC/WAITING-ON-JORGE')
@@ -143,7 +185,7 @@ test('a task is found by <project>/<id>, and a bare id two projects share names 
   const tasks = toTasks(body())
   const twin = { ...tasks[3]!, tag: 'e00000000001', checkout: 'other', dir: '/other/.tempo/T-3' }
   const both = [...tasks, twin]
-  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '' }
   expect(findTasks(both, 'other/T-3').map(t => t.tag)).toEqual(['e00000000001'])
   expect(findTasks(both, 'r/T-3').map(t => t.tag)).toEqual(['d00000000001'])
   expect(findTasks(both, 'T-3').length).toBe(2)

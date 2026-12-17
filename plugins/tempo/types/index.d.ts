@@ -15,6 +15,8 @@ export type PanelTask = {
   tag: string
   task: string
   dir: string
+  // the folder holding the task's .tempo/<id>, as a real path once the panel resolved it
+  repo: string
   checkout: string
   title: string
   stage: string
@@ -42,6 +44,8 @@ export type PanelMeta = {
   // tempo_dash.py was not found next to this plugin
   isMissing: boolean
   source: 'cli' | 'dashboard' | ''
+  // the session's folder, where /tempo:resume reads .tempo/<id>, as a real path; '' until read
+  here: string
 }
 
 export type PanelPrRow = {
