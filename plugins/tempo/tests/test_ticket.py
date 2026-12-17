@@ -212,5 +212,24 @@ class Claim(Base):
         self.assertIn("TASK: T-001", self.run_script("tempo_state.py", "claim", self.root))
 
 
+class LedgerTrigger(unittest.TestCase):
+    """Orchestrator 1.6.4.1 builds a ledger for any ticket with child cards, not only child stories (#193)."""
+
+    def rule(self):
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if "1.6.4.1 Build it once" in l)
+        return line
+
+    def test_the_trigger_is_any_child_card(self):
+        rule = self.rule()
+        self.assertIn("the ticket has child cards or this is a second task on the key", rule)
+        self.assertNotIn("has child stories", rule)
+
+    def test_a_story_with_sub_tasks_gets_one_story_item_per_sub_task(self):
+        rule = self.rule()
+        self.assertIn("one item per child card (`STORY`, `--card <child key>`)", rule)
+        self.assertIn("A Story whose children are Sub-tasks gets a ledger", rule)
+
+
 if __name__ == "__main__":
     unittest.main()

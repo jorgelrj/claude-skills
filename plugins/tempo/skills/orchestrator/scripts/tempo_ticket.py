@@ -2,9 +2,9 @@
 """TEMPO ticket ledger: the scope of one ticket across every task that works on it (#162).
 
 A large ticket takes several TEMPO runs. Each run tracks its own scope; nothing tracked the ticket's. The ledger is
-`<tempo-root>/tickets/<KEY>/ledger.md`: one line per child story, acceptance criterion, dependency and non-code step,
-each with its state, its owner and the task and PR that cover it. Every task on the key reads it and updates it,
-and the ticket sync moves a child card to code review only when every item of that card is DONE.
+`<tempo-root>/tickets/<KEY>/ledger.md`: one line per child card (story, Sub-task or sub-issue), acceptance criterion,
+dependency and non-code step, each with its state, its owner and the task and PR that cover it. Every task on the key
+reads it and updates it, and the ticket sync moves a child card to code review only when every item of that card is DONE.
 This script is the only writer of the file, which follows the `ledger.md` template.
 
 Usage: tempo_ticket.py <command> <tempo-root> <KEY> [args]
