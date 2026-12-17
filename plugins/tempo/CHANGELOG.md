@@ -5,9 +5,7 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
-## Unreleased
-
-### The TEMPO panel looks like keel-ai's Ships panel
+## The panel looks like keel-ai's Ships panel (0.45.0)
 
 Jorge asked on 2026-12-17 for the panel to look as close as possible to keel-ai's Ships panel. Mostly the look changed: what the panel reads and what its actions do stay the same (they only fill the prompt or copy). One addition: Refresh (`u`) on the Open PRs tab asks at once instead of waiting up to 3 minutes; `tempo_dash.py prs` still asks GitHub about a PR at most once every 120 s.
 
