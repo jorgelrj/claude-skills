@@ -1030,6 +1030,27 @@ Inputs: review files · Issued by: {by}
         self.assertIn("UNREVIEWED: app.py", out)
         self.assertIn(f"NOTE: newest reviewed head: {self.head[:12]} (r1)", out)
 
+    def test_a_ci_round_that_touches_no_production_code_owes_no_review(self):
+        """Orchestrator 3.12.1 step 5 reviews a CI fix diff only when it touches production code."""
+        self.full_round(1)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n")
+        (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+        flaky = self.commit("ci: fix flaky test")
+        out = self.audit(head=flaky, code=1)  # no CI round: a test change after the review is unreviewed
+        self.assertIn("UNREVIEWED: .github/workflows/ci.yml tests/test_app.py", out)
+        (self.d / "findings-ci-1.md").write_text("# Findings: T-001 / ci1\n")
+        out = self.audit(head=flaky)
+        self.assertIn("NOTE: not production code, changed in CI rounds (ci1) that owe no review: "
+                      ".github/workflows/ci.yml tests/test_app.py", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK")
+        (self.repo / "app.py").write_text("x = 4\n")  # production code in the same round still owes its NARROW review
+        code = self.commit("fix: the real cause")
+        out = self.audit(head=code, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertNotIn("tests/test_app.py", out.split("UNREVIEWED:")[1].splitlines()[0])
+
     def test_a_rebase_onto_a_new_base_is_not_unreviewed(self):
         self.full_round(1)
         self.git("checkout", "-q", "-b", "task")

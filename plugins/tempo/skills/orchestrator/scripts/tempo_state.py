@@ -551,6 +551,13 @@ LENSES = ("correctness", "security", "spec")
 ROUND_FILE = re.compile(r"^findings-(?:r(\d+)|ci-(\d+)-review|qa-(\d+))\.md$")
 DIFF_LINE = re.compile(r"^\s*-\s*Diff:\s*`?([0-9a-fA-F]{4,64})`?\s*\.\.\.?\s*`?([0-9a-fA-F]{4,64})`?", re.M)
 NO_CODE = re.compile(r"(\.(md|markdown|txt|rst|png|jpe?g|gif|svg|webp)$|(^|/)LICENSE[^/]*$)", re.IGNORECASE)
+# Not production code: test files (tempo_config.py TEST_GLOBS), what a test folder holds (helpers, fixtures,
+# snapshots) and CI configuration. A CI round whose fix diff touches only these runs no review (orchestrator 3.12.1 step 5).
+NOT_PRODUCTION = re.compile(
+    r"((^|/)[^/]*(_test\.[^/]+|\.test\.[^/]+|\.spec\.[^/]+|Test\.(java|kt))$|(^|/)test_[^/]*\.py$"
+    r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
+    r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
+    r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
 SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(Path.home() / ".claude" / "projects")
 
 
@@ -716,6 +723,12 @@ def review_audit(d, st, head, repo, order_check):
                     code = []
             except Exception:
                 notes.append("doc-only test by file type only (tempo_config.py bars did not run)")
+        ci = sorted(int(m.group(1)) for f in d.glob("findings-ci-*.md") if (m := re.match(r"^findings-ci-(\d+)\.md$", f.name)))
+        if code and ci:  # a CI round reviews only a fix diff that touches production code (orchestrator 3.12.1 step 5)
+            skipped = [p for p in code if NOT_PRODUCTION.search(p)]
+            code = [p for p in code if not NOT_PRODUCTION.search(p)]
+            if skipped:
+                notes.append(f"not production code, changed in CI rounds ({', '.join(f'ci{n}' for n in ci)}) that owe no review: {' '.join(skipped)}")
         if code:
             unreviewed = code
             notes.append(f"newest reviewed head: {rhead[:12]} ({tag})")
