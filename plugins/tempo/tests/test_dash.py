@@ -611,25 +611,44 @@ class LivePrs(Base):
 
 
 class ReviewAudit(Base):
-    def test_the_chip_reads_the_audit_only_when_tempo_state_has_it(self):
-        d = make_task(self.root / ".tempo" / "T-1", stage="QA")
-        seen = []
+    """The chip reads the audit `tempo_state.py reviews <dir> --head H --record` keeps in state.json (`review_audit`:
+    at, head, result OK|ACCEPTED|FAIL, missing, unreviewed). It never runs the command: that needs --head and git, and
+    exits 1 on the very FAIL the chip shows."""
+
+    def audit(self, **a):
+        return {"at": "2026-12-17T10:00:00+01:00", "head": "abc123", "result": "FAIL", "missing": [], "unreviewed": [], **a}
+
+    def test_the_chip_reads_the_recorded_audit_and_never_runs_it(self):
+        make_task(self.root / ".tempo" / "NONE", stage="QA")
+        make_task(self.root / ".tempo" / "FAIL", stage="QA", review_audit=self.audit(
+            missing=["r1 security (no review file)", "r2 correctness (no agent start wrote it)"]))
+        make_task(self.root / ".tempo" / "HEAD", stage="SHIP", review_audit=self.audit(
+            unreviewed=["src/a.py", "src/b.py", "src/c.py", "src/d.py"]))
+        make_task(self.root / ".tempo" / "OK", stage="QA", review_audit=self.audit(result="OK"))
+        make_task(self.root / ".tempo" / "ACC", stage="QA", review_audit=self.audit(result="ACCEPTED", missing=["r1 spec (no review file)"]))
+        ran = []
 
         def run(args, **kw):
-            seen.append(args)
-            return subprocess.CompletedProcess(args, 0, "MISSING: r1 security\nREVIEWS: MISSING\n", "")
+            ran.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
         with mock.patch.object(tempo_dash.subprocess, "run", run):
-            tempo_dash.REVIEWS.clear()
-            with mock.patch.object(tempo_dash, "REVIEWS_CMD", [False]):
-                self.assertNotIn("reviews_missing", tempo_dash.tasks([str(self.root)], 24, audit=True)[0])
-            with mock.patch.object(tempo_dash, "REVIEWS_CMD", [True]):
-                t = tempo_dash.tasks([str(self.root)], 24, audit=True)[0]
-                self.assertEqual(t["reviews_missing"], ["r1 security"])
-                self.assertIn({"text": "review not run: r1 security", "needs": False}, t["issues"])
-                self.assertNotIn("reviews_missing", tempo_dash.tasks([str(self.root)], 24)[0])  # list and the panel never run it
-        seen = [a for a in seen if "reviews" in a]
-        self.assertEqual(len(seen), 1)  # once per state.json change
-        self.assertEqual(seen[0][2:], ["reviews", str(d)])
+            for lite in (False, True):  # the page, `list` and the panel all show it: it is a state.json read
+                got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24, lite)}
+                self.assertNotIn("reviews_missing", got["NONE"])
+                self.assertEqual(got["FAIL"]["reviews_missing"], ["r1 security (no review file)", "r2 correctness (no agent start wrote it)"])
+                self.assertIn({"text": "review not run: r1 security (no review file)", "needs": False}, got["FAIL"]["issues"])
+                self.assertEqual(got["HEAD"]["reviews_missing"],
+                                 ["4 files changed since the newest reviewed head (src/a.py, src/b.py, src/c.py, ...)"])
+                self.assertEqual((got["OK"]["reviews_missing"], got["ACC"]["reviews_missing"]), ([], []))
+                self.assertFalse([i for i in got["ACC"]["issues"] if i["text"].startswith("review not run")])
+        self.assertFalse([a for a in ran if "reviews" in a])
+
+    def test_a_malformed_audit_breaks_nothing(self):
+        make_task(self.root / ".tempo" / "T-1", stage="QA", review_audit="FAIL")
+        make_task(self.root / ".tempo" / "T-2", stage="QA", review_audit={"result": "FAIL", "missing": None})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24)}
+        self.assertNotIn("reviews_missing", got["T-1"])
+        self.assertEqual(got["T-2"]["reviews_missing"], [])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")

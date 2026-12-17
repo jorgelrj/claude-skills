@@ -70,7 +70,6 @@ CLOSED = ("MERGED", "CLOSED")
 LIVE_TTL = 120  # seconds a PR's GitHub look is reused
 LIVE_FILE = tempo_procs.HOME_CACHE / "pr-live.json"
 LIVE_LOCK = threading.Lock()
-REVIEWS, REVIEWS_CMD = {}, [False]  # (task folder, state.json mtime) -> lenses owed; whether tempo_state.py has `reviews`
 
 
 def text(p, root=None, tail=False, cap=512 * 1024):
@@ -382,23 +381,25 @@ def judge(st, alive, crit, looks, reviews=None):
     return "running", str(stage or status or "unknown stage"), issues
 
 
-def review_debt(d, st):
-    """The review lenses owed (`MISSING:` lines of `tempo_state.py reviews`), when that command exists; else None. Run only
-    by the detached server, whose process has no Claude session above it: tempo_state.py registers its caller's session."""
-    if st.get("stage") not in ("QA", "SHIP", "CI-WAIT", "DONE", "JOINT-QA") or not REVIEWS_CMD[0]:
+def review_debt(st):
+    """What the task's recorded review audit says is owed, or None when no audit is recorded. `tempo_state.py reviews
+    <dir> --head H --record` keeps it in state.json as `review_audit` {at, head, result, missing, unreviewed}; the dashboard
+    only reads it, never runs the audit (it needs the head and git, and its plain form exits 1 on the FAIL it reports).
+    An OK or ACCEPTED audit owes nothing: []."""
+    a = st.get("review_audit")
+    if not isinstance(a, dict):
         return None
-    key = (str(d), (d / "state.json").stat().st_mtime)
-    if key not in REVIEWS:
-        try:
-            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "reviews", str(d)], capture_output=True, text=True,
-                               timeout=20, stdin=subprocess.DEVNULL, env={**os.environ, "TEMPO_OWNER": "0"})
-            REVIEWS[key] = [x.split(":", 1)[1].strip() for x in r.stdout.splitlines() if x.startswith("MISSING:")] if r.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired):
-            REVIEWS[key] = None
-    return REVIEWS[key]
+    if str(a.get("result") or "").upper() != "FAIL":
+        return []
+    owed = [str(m) for m in a.get("missing") or [] if str(m).strip()]
+    files = [str(f) for f in a.get("unreviewed") or [] if str(f).strip()]
+    if files:
+        owed.append(f"{len(files)} file{'s' if len(files) > 1 else ''} changed since the newest reviewed head ({', '.join(files[:3])}"
+                    + (", ..." if len(files) > 3 else "") + ")")
+    return owed
 
 
-def task(d, st, mtime, lite=False, audit=False, cache=None):
+def task(d, st, mtime, lite=False, cache=None):
     evs = events(d)
     w = st.get("waiting")
     wf = (inside(d, w) or inside(d, Path(w).name)) if w else None  # a bare name, or a path that ends in it
@@ -411,7 +412,7 @@ def task(d, st, mtime, lite=False, audit=False, cache=None):
     cache = live_cache() if cache is None else cache
     looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
     crit = criteria(d)
-    debt = review_debt(d, st) if audit else None
+    debt = review_debt(st)
     section, reason, issues = judge(st, alive, crit, looks, debt)
     out = {"tag": tempo_procs.tag(d), "task": d.name, "dir": str(d), "checkout": d.parent.parent.name,
            "mtime": mtime, "alive": alive, "state": st,
@@ -425,7 +426,7 @@ def task(d, st, mtime, lite=False, audit=False, cache=None):
     return out
 
 
-def tasks(roots, hours, lite=False, audit=False, unreadable=None):
+def tasks(roots, hours, lite=False, unreadable=None):
     """The tasks to show. A folder whose state.json exists but cannot be read goes to `unreadable` (a list the caller
     passes) as {dir, why}, never into the list and never breaking it."""
     queue = [(c, False) for c in tempo_procs.registry().values()]
@@ -445,7 +446,7 @@ def tasks(roots, hours, lite=False, audit=False, unreadable=None):
                 continue
             mtime = (d / "state.json").stat().st_mtime
             if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
-                out[str(d)] = task(d, st, mtime, lite, audit, cache)
+                out[str(d)] = task(d, st, mtime, lite, cache)
                 queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
@@ -509,10 +510,10 @@ def prs_body(roots, hours=24):
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
 
 
-def tasks_body(roots, hours, lite=False, audit=False):
+def tasks_body(roots, hours, lite=False):
     """The body of /api/tasks and `list --json`."""
     bad = []
-    found = tasks(roots, hours, lite, audit, bad)
+    found = tasks(roots, hours, lite, bad)
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
             "tasks": found, "unreadable": bad}
 
@@ -605,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
         hours = q.get("hours", ["24"])[0]
         hours = float(hours) if hours.replace(".", "", 1).isdigit() else 24
         if u.path == "/api/tasks":
-            body = tasks_body(self.server.roots, hours, audit=True)
+            body = tasks_body(self.server.roots, hours)
             self.server.tags.update((t["tag"], t["dir"]) for t in body["tasks"])
             return self.reply(200, json.dumps(body, ensure_ascii=False), "application/json")
         if u.path == "/api/prs":
@@ -630,10 +631,6 @@ def server(port, roots, hosts=()):
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.roots, srv.tags = [str(Path(r).resolve()) for r in roots], {}  # tags: the folders /api/file may read
     srv.hosts = {h.lower() for h in hosts}  # opt-in names a proxy forwards, e.g. tailscale serve
-    try:  # the review audit, when tempo_state.py has it (TEMPO 0.45.0 and later)
-        REVIEWS_CMD[0] = bool(re.search(r"add_parser\(\s*[\"']reviews[\"']", (HERE / "tempo_state.py").read_text(encoding="utf-8")))
-    except OSError:
-        REVIEWS_CMD[0] = False
     return srv
 
 
