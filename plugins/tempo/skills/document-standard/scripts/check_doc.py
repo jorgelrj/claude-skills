@@ -17,6 +17,8 @@ A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Car
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step.
+A Work Report, Integration Report or QA Report MAY end with an unnumbered `## Learned` section (before
+`## Changes`), as its template shows; distill collects its lines.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
 """
@@ -35,6 +37,7 @@ TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templat
 TITLE_RE = re.compile(r"^#\s+([^:#]+?)\s*:")
 SECTION_RE = re.compile(r"^##\s+(\d{1,2})\s+(.+?)\s*$")
 CHANGES_RE = re.compile(r"^##\s+Changes\s*$", re.IGNORECASE)
+LEARNED_RE = re.compile(r"^##\s+Learned\s*$", re.IGNORECASE)
 LEGACY_RE = re.compile(r"^[A-Z][A-Z ]+[A-Z]\s{2,}.*\bAMDT\s+\d+")
 PLACEHOLDER_RE = re.compile(r"\{\{[^}]*\}\}")
 AC_DEF_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]")
@@ -74,7 +77,8 @@ def load_templates():
         if not m:
             continue
         sections = [(int(s.group(1)), s.group(2)) for s in map(SECTION_RE.match, lines) if s]
-        types[norm(m.group(1))] = {"template": name, "sections": sections}
+        types[norm(m.group(1))] = {"template": name, "sections": sections,
+                                   "learned": any(LEARNED_RE.match(x) for x in lines)}
     return types
 
 
@@ -114,7 +118,8 @@ def check_file(path, templates):
         s = SECTION_RE.match(line)
         if s or CHANGES_RE.match(line) or line.startswith("## "):
             current = {"num": int(s.group(1)) if s else None, "title": s.group(2) if s else line[3:].strip(),
-                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line))}
+                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line)),
+                       "learned": bool(spec.get("learned") and LEARNED_RE.match(line))}
             found.append(current)
         elif current:
             current["body"].append(line)
@@ -122,10 +127,11 @@ def check_file(path, templates):
             add(i, "PLACEHOLDER", f"leftover template placeholder {PLACEHOLDER_RE.search(line).group(0)}")
 
     expected = spec["sections"]
-    numbered = [f for f in found if not f["changes"]]
+    numbered = [f for f in found if not f["changes"] and not f["learned"]]
     for f in numbered:
         if f["num"] is None or (f["num"], norm(f["title"])) not in {(n, norm(t)) for n, t in expected}:
-            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'")
+            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'"
+                + (", '## Learned'" if spec.get("learned") else ""))
     got = [(f["num"], norm(f["title"])) for f in numbered]
     for n, t in expected:
         if (n, norm(t)) not in got:
@@ -136,6 +142,11 @@ def check_file(path, templates):
     changes = [f for f in found if f["changes"]]
     if changes and found[-1] is not changes[-1]:
         add(changes[-1]["line"], "SECTION", "'## Changes' must be the last section")
+    learned = [f for f in found if f["learned"]]
+    if len(learned) > 1:
+        add(learned[1]["line"], "SECTION", "'## Learned' appears more than once")
+    elif learned and any(f["line"] > learned[0]["line"] for f in numbered):
+        add(learned[0]["line"], "SECTION", "'## Learned' goes after the numbered sections")
 
     for f in found:
         if not any(b.strip() for b in f["body"]):

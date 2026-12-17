@@ -90,6 +90,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 - You SHALL NOT add a dependency, run a migration against real data, or touch secrets. Stop and report instead.
 - You SHALL NOT push, merge or rebase other branches.
 - You SHALL NOT delete a path you did not create in this run. Make scratch space with `mktemp -d` and remove only that. Never `rm -r` a path outside your worktree that you did not make; when a path you wanted is taken, pick another name.
+- Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
 
 ## Reply
 - PREFLIGHT: `PREFLIGHT: READY` or `PREFLIGHT: BLOCKED` and `QUESTIONS: <count>`, one line per question.

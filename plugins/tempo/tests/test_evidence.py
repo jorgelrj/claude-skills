@@ -706,5 +706,12 @@ class Units(unittest.TestCase):
         self.assertIsNotNone(d(("x" * 4095 + "é").encode()))
 
 
+class Sections(unittest.TestCase):
+    def test_an_unnumbered_section_ends_the_numbered_one(self):
+        """## Learned after §7 Docs (the QA template's optional section) is not read as more §7 bullets."""
+        s = tempo_evidence.sections("# QA Report: T-1 / R1\n## 7 Docs\n- NIL\n## Learned\n- pnpm dev needs PORT\n")
+        self.assertEqual(s, {7: ["NIL"]})
+
+
 if __name__ == "__main__":
     unittest.main()

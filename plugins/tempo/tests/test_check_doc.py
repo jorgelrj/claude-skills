@@ -371,6 +371,33 @@ class IntegrationRules(unittest.TestCase):
             self.assertEqual(findings, [])
 
 
+class LearnedSection(unittest.TestCase):
+    """An optional, unnumbered ## Learned at the end of a Work Report, Integration Report or QA Report."""
+
+    def check(self, text, name="integration.md"):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / name
+            p.write_text(text, encoding="utf-8")
+            return check_doc.check_file(str(p), check_doc.load_templates())[0]
+
+    def test_learned_at_the_end_passes_and_is_optional(self):
+        self.assertEqual(self.check(INTEGRATION_NONE), [])
+        self.assertEqual(self.check(INTEGRATION_NONE.rstrip("\n") + "\n\n## Learned\n- `pnpm build` needs NODE_OPTIONS=--max-old-space-size=4096 here.\n"), [])
+
+    def test_learned_twice_early_or_empty_fails(self):
+        two = INTEGRATION_NONE + "\n## Learned\n- a\n\n## Learned\n- b\n"
+        self.assertTrue(any("more than once" in f for f in self.check(two)))
+        early = INTEGRATION_NONE.replace("## 4 Verification", "## Learned\n- a\n\n## 4 Verification")
+        self.assertTrue(any("after the numbered sections" in f for f in self.check(early)))
+        self.assertTrue(any("EMPTY" in f for f in self.check(INTEGRATION_NONE + "\n## Learned\n\n")))
+
+    def test_only_templates_that_have_it_allow_it(self):
+        spec = check_doc.load_templates()["findings"]
+        self.assertFalse(spec["learned"])
+        for kind in ("work report", "integration report", "qa report"):
+            self.assertTrue(check_doc.load_templates()[kind]["learned"], kind)
+
+
 class DocsSections(unittest.TestCase):
     """The docs sections are template sections: a filled template passes, one without the section fails."""
 

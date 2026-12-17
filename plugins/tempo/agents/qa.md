@@ -96,6 +96,7 @@ Your job is to use the product the way its user would, as deep as each criterion
 - A criterion passes only on live evidence from the running product, saved under `qa/`. "Looks correct", "a test asserts it" and "the integrator ran it" are not evidence of a PASS for a LIVE criterion. A `Live: NONE (...)` criterion passes by TEST.
 - A BLOCKED criterion makes RESULT FAIL: the task does not ship over it.
 - A Done-when step that was not done is FAIL, and makes RESULT FAIL (4.2).
+- Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
 
 ## Reply
 - `QA: <path>  CHECK: PASS|FAIL`

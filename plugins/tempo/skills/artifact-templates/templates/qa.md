@@ -27,3 +27,6 @@ Inputs: {{spec.md | repro.md}}, integration.md · Issued by: qa
 
 ## 7 Docs
 - `{{doc path}}`: {{what was wrong in a doc QA followed (command fails, step missing) and what worked}}, or NIL
+
+## Learned
+- {{optional: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools); leave the section out when there is none}}
