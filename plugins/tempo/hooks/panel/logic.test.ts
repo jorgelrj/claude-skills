@@ -163,12 +163,14 @@ test('open PRs keep the merge order the script gave', () => {
 })
 
 test('look: an icon, a word and a tone per state, after the Ships panel', () => {
-  expect(look({ status: 'RUNNING', section: 'running' })).toEqual({ icon: '●', word: 'running', tone: 'suggestion' })
-  expect(look({ status: 'RUNNING', section: 'needs' }).word).toBe('stalled')
-  expect(look({ status: 'WAITING-ON-JORGE', section: 'needs' }).icon).toBe('■')
-  expect(look({ status: 'FAILED', section: 'needs' }).tone).toBe('error')
-  expect(look({ status: 'DONE', section: 'done' }).icon).toBe('✔')
-  expect(look({ status: 'DONE', section: 'needs' }).icon).toBe('!')
+  expect(look({ status: 'RUNNING', section: 'running', reason: 'BUILD' })).toEqual({ icon: '●', word: 'running', tone: 'suggestion' })
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume it' }).word).toBe('stalled')
+  // a workspace parent still runs; one of its children waits on Jorge
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'child api: waiting on you: esc-1.md' })).toEqual({ icon: '●', word: 'a child needs you', tone: 'warning' })
+  expect(look({ status: 'WAITING-ON-JORGE', section: 'needs', reason: '' }).icon).toBe('■')
+  expect(look({ status: 'FAILED', section: 'needs', reason: '' }).tone).toBe('error')
+  expect(look({ status: 'DONE', section: 'done', reason: '' }).icon).toBe('✔')
+  expect(look({ status: 'DONE', section: 'needs', reason: '' }).icon).toBe('!')
 })
 
 test('since reads tempo_state.py local times', () => {
@@ -186,6 +188,10 @@ test('factOf: stage and time while running, the PR once done, else the state', (
   const pr = { url: URL7, number: '7', trouble: ['CI red'], liveState: 'OPEN', unverified: false }
   expect(factOf({ ...base, status: 'DONE', section: 'needs', prs: [pr] }, now)).toEqual({ text: 'PR #7 · CI red', tone: 'error' })
   expect(factOf({ ...base, status: 'DONE', section: 'done', prs: [] }, now)).toEqual({ text: 'done', tone: undefined })
+  // under NEEDS YOU for an unmet criterion, a fine PR would hide why: the state's word shows instead
+  const fine = { ...pr, trouble: [], liveState: 'MERGED' }
+  expect(factOf({ ...base, status: 'DONE', section: 'needs', reason: 'done, with criteria 5/6: AC-3', prs: [fine] }, now)).toEqual({ text: 'done, with work left', tone: 'error' })
+  expect(factOf({ ...base, status: 'DONE', section: 'done', prs: [fine] }, now)).toEqual({ text: 'PR #7 · merged', tone: 'success' })
   expect(noteOf({ ...base, reason: 'BUILD' })).toBe('')
   expect(noteOf({ ...base, section: 'needs', reason: 'waiting on you: esc-1.md' })).toBe('waiting on you: esc-1.md')
 })

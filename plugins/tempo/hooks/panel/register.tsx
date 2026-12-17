@@ -381,7 +381,7 @@ export const register: Register = on => {
               return (
                 <Box key={`pr${p.url}`} flexDirection="column">
                   {field('PR', <Link href={p.url} label={`#${p.number}`} />)}
-                  {field('Status', f.text + (p.unverified ? ' (as last recorded; GitHub not asked)' : ''), f.tone)}
+                  {field('Status', f.text.replace(/\?$/, '') + (p.unverified ? ' (as last recorded; GitHub not asked)' : ''), f.tone)}
                 </Box>
               )
             })}
@@ -416,7 +416,7 @@ export const register: Register = on => {
     }
 
     const needs = topLevel(tasks, 'needs').length
-    const shown = SECTIONS.reduce((n, [key]) => n + topLevel(tasks, key).length, 0)
+    const shown = tasks.length // every row the list draws, children included, as Ships counts every ship
     const troubled = prs.rows.filter(r => r.trouble.length > 0 || whatTone(r.what, r.trouble) === 'error').length
     const tabs = (
       <Box flexDirection="column">

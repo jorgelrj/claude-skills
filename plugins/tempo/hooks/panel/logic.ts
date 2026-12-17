@@ -234,12 +234,16 @@ export function fit(text: string, width: number): string {
 export type Tone = 'suggestion' | 'warning' | 'success' | 'error'
 export type Fact = { text: string; tone: Tone | undefined }
 
-// A task's icon, word and color. A RUNNING task that tempo_dash.py moved to NEEDS YOU stopped answering; a DONE one
-// there has something left (a PR in trouble, an unmet criterion): `!`, as Ships marks a delivered ship that is stuck.
-export function look(t: Pick<PanelTask, 'status' | 'section'>): { icon: string; word: string; tone: Tone } {
+// A task's icon, word and color. A RUNNING task under NEEDS YOU is a workspace parent one of whose children needs you
+// (tempo_dash.py's reason "child X: ..."), else one whose session is gone; a DONE one there has something left (a PR in
+// trouble, an unmet criterion, a follow-up ready): `!`, as Ships marks a delivered ship that is stuck.
+export function look(t: Pick<PanelTask, 'status' | 'section' | 'reason'>): { icon: string; word: string; tone: Tone } {
   switch (t.status) {
     case 'RUNNING':
-      return t.section === 'needs' ? { icon: '◌', word: 'stalled', tone: 'warning' } : { icon: '●', word: 'running', tone: 'suggestion' }
+      if (t.section !== 'needs') return { icon: '●', word: 'running', tone: 'suggestion' }
+      return t.reason.startsWith('child ')
+        ? { icon: '●', word: 'a child needs you', tone: 'warning' }
+        : { icon: '◌', word: 'stalled', tone: 'warning' }
     case 'WAITING-ON-JORGE':
       return { icon: '■', word: 'waits on you', tone: 'warning' }
     case 'FAILED':
@@ -282,14 +286,16 @@ export function whatTone(what: string, trouble: string[]): Tone | undefined {
   return undefined
 }
 
-// The fact at the right of a task's row: the stage and its time while it runs, the first PR with trouble (or the
-// first PR) once done, else the state's word. A DONE row under DONE stays dim, as Ships leaves its finished rows.
+// The fact at the right of a task's row: the stage and its time while it runs; once done, the first PR with trouble,
+// else (under DONE) the first PR; else the state's word. A DONE task under NEEDS YOU whose PRs are fine is there for
+// another reason (criteria, a follow-up), so its PR would hide it. A DONE row under DONE stays dim, as Ships leaves its
+// finished rows.
 export function factOf(t: PanelTask, now: number): Fact {
   const l = look(t)
   if (t.status === 'RUNNING' && t.section !== 'needs') {
     return { text: [t.stage, since(t.stageSince, now)].filter(Boolean).join(' · '), tone: undefined }
   }
-  const pr = t.prs.find(p => p.trouble.length) ?? t.prs[0]
+  const pr = t.prs.find(p => p.trouble.length) ?? (t.section === 'done' ? t.prs[0] : undefined)
   if (t.status === 'DONE' && pr) {
     const f = prFact(pr)
     return { text: `PR #${pr.number} · ${f.text}`, tone: f.tone }
