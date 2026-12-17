@@ -107,7 +107,7 @@ The criteria are one interpretation of what Jorge asked. When that interpretatio
 ### 3.7 DOCS-DELIVERY (one project doc, after the docs sweep and at SHIP)
 1. The orchestrator's docs delivery step (docs skill §7.7) sends each doc that `<docs> status --since <base>` marks ` TASK` (this task's diff made it STALE or GONE) to one reviewer, at most 8 at once. Read-only: it writes no file and raises no finding.
 2. It reads the doc, then `git diff <base>..<head> -- <the stale paths>`. A LOCAL home's doc is read at its staged copy when the task staged it, else live; the diff holds none of it.
-3. It replies per proposal `FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` (at most 8, `MORE: <n>` beyond), the finished text in the doc's voice, or exactly `DOCS: no updates required` and one clause why. The owning builder applies the blocks verbatim; a doc with no update needed is acknowledged (`<docs> ack`, or `<docs> stage --ack` for a LOCAL home).
+3. It replies per proposal `FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` (at most 8, `MORE: <n>` beyond), the finished text in the doc's voice, or exactly `DOCS: no updates required` and one clause why. The owning builder applies the blocks verbatim. TRACKED home: the delivered docs and those with no update needed are acknowledged (`<docs> ack`); LOCAL home: a changed staged copy counts, and a doc with no update needed gets `<docs> stage --ack`.
 4. It never proposes to delete the doc of a feature that still exists, never edits an Accepted ADR (a superseding `new ADR:` block instead), and never writes what the code at the head does not show.
 
 ## 4 Rules for every reviewer
