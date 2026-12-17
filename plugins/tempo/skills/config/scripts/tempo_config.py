@@ -10,7 +10,11 @@ Files, later wins:
   2. <workspace>/.tempo/workspace.yaml  defaults:      (found by walking up)
   3. the toolchain named by the merged settings      (workspace toolchains:)
   4. <workspace>/.tempo/workspace.yaml  repos.<name>:  (matched by path)
-  5. <repo>/.tempo/config.yaml
+  5. <repo>/.tempo/config.yaml           <repo> is always the git toplevel
+  5b. <package>/.tempo/config.yaml      a monorepo package's own, when --repo (or the working dir) is inside
+                                      it: the nearest folder below the toplevel holding .tempo/config.yaml or
+                                      .tempo/docs. Its docs: paths and excludes are relative to the package; its
+                                      docs.home and docs.adr too (they resolve to toplevel-relative folders)
   6. <repo>/.tempo/config.local.yaml  this machine's own overrides (git-ignored; a linked worktree without one
                                       uses the main checkout's), e.g. limits.max_parallel_builders: 1
 
@@ -71,16 +75,20 @@ Commands:
   repos                                  list workspace repos in dependency order
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
                                          docs.home and the ADR folders when the home is active or set), index
-                                         files first. json: rules, files (absolute), home and adr (repo-relative;
-                                         adr the default folder), adr_areas ([{area, adr}], longest prefix first),
-                                         home_active and update; home_abs (absolute), home_local (true for a
-                                         LOCAL home: under .tempo/ or gitignored, so git keeps no copy; in a
-                                         linked worktree that does not hold it, home_abs is the main
-                                         checkout's), scope (--repo's path inside its git repo: "" at the top,
-                                         "packages/api" for a package of a monorepo), legacy_home and layers
-                                         ([{role: workspace|repo, home_abs, active}]: the workspace's
-                                         <root>/.tempo/docs first when the repo is in a workspace and that
-                                         folder exists, then the repo's home). docs.home defaults to .tempo/docs
+                                         files first. json: rules, files (absolute), home and adr (relative to
+                                         the git toplevel: the config's repo is always the toplevel; adr the
+                                         default folder), adr_areas ([{area, adr}], longest prefix first),
+                                         home_active and update; home_abs and adr_abs (absolute), home_local
+                                         (true for a LOCAL home: under .tempo/ or gitignored and holding no
+                                         tracked file, so git keeps no copy; in a linked worktree that does not
+                                         hold it, home_abs is the main checkout's), scope (--repo's path inside
+                                         its git repo: "" at the top, "packages/api" for a package of a
+                                         monorepo), legacy_home and layers ([{role: workspace|repo|package,
+                                         home_abs, active}], root first: the workspace's <root>/.tempo/docs when
+                                         the repo is in a workspace and that folder exists, the repo's home,
+                                         then the package's own <package>/.tempo/docs when it exists). The docs
+                                         of an ACTIVE workspace layer come first in files, an ACTIVE package
+                                         layer's last (json and the plain list). docs.home defaults to .tempo/docs
                                          at the git toplevel; when no block sets it and docs/index.md holds the
                                          /tempo:docs stamp or building line (a home from before 0.45.0), the
                                          home is docs and legacy_home is true. --ref: the repo's files and the
@@ -651,6 +659,21 @@ def resolve(repo_arg):
             info["warnings"].append(f"{lpath} is the legacy format; run `tempo_config.py migrate {lpath} > {rpath}`")
             for u in unmapped:
                 info["warnings"].append(f"{lpath}: unmapped line kept out of the config: {u}")
+    package = find_package(start, repo) if repo else None
+    if package:
+        info["package"] = str(package)
+        ppath = package / REPO_FILE
+        if ppath.is_file():  # a package of a monorepo with its own config: read over the toplevel's
+            pc = load_yaml(ppath)
+            errors += validate(pc, ppath)
+            pc.pop("version", None)
+            if isinstance(pc.get("docs"), dict):
+                pc["docs"] = package_docs(pc["docs"], package.relative_to(repo).as_posix())
+            labeled.append(("config", copy.deepcopy(pc)))
+            if pc.get("docs"):
+                doc_layers.append((package, pc.pop("docs")))
+            layers_after_tc.append(pc)
+            info["files"].append(str(ppath))
     # the workspace root (no git repo) has its own machine file: the parent reads limits.max_parallel_children there
     mpath = local_file(repo) if repo else ws_root and (ws_root / LOCAL_FILE).is_file() and ws_root / LOCAL_FILE
     if mpath:
@@ -869,6 +892,34 @@ def default_home(docs, home, legacy):
         docs["adr"] = f"{home}/adr"
 
 
+def find_package(start, repo):
+    """The package of a monorepo the run is in: the nearest folder from start up to (not including) the toplevel
+    that holds its own .tempo/config.yaml or .tempo/docs; None when there is none."""
+    start, repo = Path(start).resolve(), Path(repo).resolve()
+    if not start.is_relative_to(repo):
+        return None
+    for d in [start, *start.parents]:
+        if d == repo:
+            return None
+        if (d / REPO_FILE).is_file() or (d / DEFAULT_HOME).is_dir():
+            return d
+
+
+def package_docs(block, prefix):
+    """A package config's docs block with home and adr (and the adr map's keys) made relative to the toplevel; its
+    paths and excludes stay relative to the package (the block's root)."""
+    out = dict(block)
+    join = lambda v: posixpath.normpath(f"{prefix}/{v}") if isinstance(v, str) and v.strip() else v
+    if isinstance(out.get("home"), str):
+        out["home"] = join(out["home"])
+    adr = out.get("adr")
+    if isinstance(adr, str):
+        out["adr"] = join(adr)
+    elif isinstance(adr, dict):
+        out["adr"] = {(k if k == "*" else join(k)): join(v) for k, v in adr.items()}
+    return out
+
+
 def main_checkout(repo):
     """The main checkout of a linked worktree, else None."""
     try:
@@ -881,11 +932,14 @@ def main_checkout(repo):
 
 
 def is_local_folder(repo, rel):
-    """True for a repo-relative docs folder git does not track: under .tempo/, or gitignored."""
-    if ".tempo" in Path(rel).parts:
-        return True
+    """True for a repo-relative docs folder git does not track: under .tempo/, or gitignored, and holding no tracked
+    file (a committed .tempo/docs is a TRACKED home)."""
     try:
-        return subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--", rel], capture_output=True).returncode == 0
+        if ".tempo" not in Path(rel).parts and subprocess.run(
+                ["git", "-C", str(repo), "check-ignore", "-q", "--", rel], capture_output=True).returncode != 0:
+            return False
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--", rel], capture_output=True)
+        return not (r.returncode == 0 and r.stdout.strip(b"\0"))
     except FileNotFoundError:
         return False
 
@@ -2121,22 +2175,29 @@ def main(argv=None):
                     p = Path(src["root"]) / pat
                     if not pat.startswith("re:") and not any(ch in pat for ch in "*?[") and not (tree.is_file(p) or tree.is_dir(p)):
                         sys.stderr.write(f"WARN: docs path not found{' in ' + a.ref if a.ref else ''}: {p}\n")
+            home, adr = (docs.get("home"), docs.get("adr")) if repo else (None, None)
+            place, local = home_place(repo, home) if home else (None, False)
+            active = bool(home) and home_active(repo, home, a.ref)
+            layers = []  # root first: the workspace's, the repo's, then the package's own .tempo/docs
+            ws = Path(info["workspace"]) / DEFAULT_HOME if info.get("workspace") else None
+            if ws and ws.is_dir():
+                layers.append({"role": "workspace", "home_abs": str(ws), "active": home_active(ws.parent.parent, DEFAULT_HOME)})
+            if home:
+                layers.append({"role": "repo", "home_abs": str(place), "active": active})
+            pkg = Path(info["package"]) / DEFAULT_HOME if info.get("package") else None
+            if pkg and pkg.is_dir() and pkg.resolve() != (place.resolve() if place else None):
+                layers.append({"role": "package", "home_abs": str(pkg), "active": home_active(pkg.parent.parent, DEFAULT_HOME)})
+            extra = lambda role: [f.resolve() for l in layers if l["role"] == role and l["active"]
+                                  for f in _walk_docs(Path(l["home_abs"]))]
+            files = list(dict.fromkeys(extra("workspace") + files + extra("package")))  # an ACTIVE layer's docs too
             if a.format == "json":
-                home, adr = (docs.get("home"), docs.get("adr")) if repo else (None, None)
-                place, local = home_place(repo, home) if home else (None, False)
-                active = bool(home) and home_active(repo, home, a.ref)
                 start = Path(a.repo or ".").resolve()
                 scope = start.relative_to(Path(repo)).as_posix() if repo and start.is_relative_to(Path(repo)) else ""
-                layers = []
-                ws = Path(info["workspace"]) / DEFAULT_HOME if info.get("workspace") else None
-                if ws and ws.is_dir():
-                    layers.append({"role": "workspace", "home_abs": str(ws), "active": home_active(ws.parent.parent, DEFAULT_HOME)})
-                if home:
-                    layers.append({"role": "repo", "home_abs": str(place), "active": active})
                 print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": home, "adr": adr,
                                   "adr_areas": docs.get("adr_areas", []) if repo else [],
                                   "home_active": active, "update": docs.get("update", True),
                                   "home_abs": str(place) if place else None, "home_local": local,
+                                  "adr_abs": str(home_place(repo, adr)[0]) if adr else None,
                                   "scope": "" if scope == "." else scope, "legacy_home": bool(docs.get("legacy_home")),
                                   "layers": layers}, indent=2, ensure_ascii=False))
             else:

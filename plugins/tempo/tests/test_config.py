@@ -731,6 +731,42 @@ class Config(unittest.TestCase):
         self.assertEqual(out["layers"], [{"role": "workspace", "home_abs": str(self.tmp / ".tempo" / "docs"), "active": True},
                                          {"role": "repo", "home_abs": str(self.repo / ".tempo" / "docs"), "active": False}])
 
+    def test_a_package_s_own_tempo_folder_layers_over_the_toplevel_s(self):
+        stamp = "<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n"
+        pkg = self.repo / "packages" / "api"
+        (pkg / ".tempo" / "docs").mkdir(parents=True)
+        (pkg / ".tempo" / "config.yaml").write_text("version: 1\ngit: {base_branch: release}\ndocs: {paths: [README.md]}\n")
+        (pkg / "README.md").write_text("x")
+        (pkg / ".tempo" / "docs" / "index.md").write_text(stamp)
+        (self.repo / ".tempo" / "docs").mkdir(parents=True)
+        (self.repo / ".tempo" / "docs" / "index.md").write_text(stamp)
+        (self.tmp / ".tempo" / "docs").mkdir(parents=True)
+        (self.tmp / ".tempo" / "docs" / "shared.md").write_text(stamp)
+        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
+        run = lambda *a, repo=pkg: subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), *a],
+                                                  capture_output=True, text=True, env=self.env, check=True).stdout
+        self.assertEqual(json.loads(run("resolve", repo=self.repo))["config"]["git"]["base_branch"], "develop")
+        self.assertEqual(json.loads(run("resolve"))["config"]["git"]["base_branch"], "release")  # the package's own
+        out = json.loads(run("docs", "--format", "json"))
+        self.assertEqual([(l["role"], l["home_abs"], l["active"]) for l in out["layers"]],
+                         [("workspace", str(self.tmp / ".tempo" / "docs"), False),
+                          ("repo", str(self.repo / ".tempo" / "docs"), True),
+                          ("package", str(pkg / ".tempo" / "docs"), True)])
+        self.assertEqual((out["scope"], out["adr_abs"]), ("packages/api", str(self.repo / ".tempo" / "docs" / "adr")))
+        self.assertEqual(out["files"], [str(pkg / "README.md"), str(self.repo / ".tempo" / "docs" / "index.md"),
+                                        str(pkg / ".tempo" / "docs" / "index.md")])  # docs: paths from the package
+        (self.tmp / ".tempo" / "docs" / "index.md").write_text(stamp)  # the workspace layer turns ACTIVE: listed first
+        self.assertEqual(run("docs").splitlines()[:2], [str(self.tmp / ".tempo" / "docs" / "index.md"),
+                                                        str(self.tmp / ".tempo" / "docs" / "shared.md")])
+        (pkg / ".tempo" / "config.yaml").write_text("version: 1\ndocs: {home: notes}\n")
+        self.assertEqual(json.loads(run("docs", "--format", "json"))["home"], "packages/api/notes")
+
+    def test_a_committed_tempo_docs_is_a_tracked_home(self):
+        (self.repo / ".tempo" / "docs").mkdir(parents=True)
+        (self.repo / ".tempo" / "docs" / "index.md").write_text("x")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-f", ".tempo/docs/index.md"], check=True)
+        self.assertFalse(json.loads(self.cfg("docs", "--format", "json"))["home_local"])
+
     def test_workspace_excludes_match_the_whole_path_from_their_root(self):
         for f in ("docs/index.md", "docs/old/migration.md", "docs/README.md", "docs/sub/README.md"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
