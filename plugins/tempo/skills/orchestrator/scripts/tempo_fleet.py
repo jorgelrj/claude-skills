@@ -29,7 +29,8 @@ Usage: tempo_fleet.py <command> ...
         [--backend auto|hc|tmux|headless] [--cwd DIR] -- <request>
                        queue a worker. KEY is the ticket key or a short name (letters, digits, . _ -), unique in the
                        registry while its worker is live. The request may not carry --explain (a fleet worker runs
-                       on autopilot and cannot stop to explain; run that task by hand). --auto is always added.
+                       on autopilot and cannot stop to explain; run that task by hand), --no-auto, or --onto (it
+                       starts no task the fleet can follow). --auto is always added.
                        --after waits until each named worker's task reached CI-WAIT or DONE with a PR (a workspace
                        task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
                        --after K) also tells the worker that K's branch and PR are not merged yet.
@@ -118,6 +119,7 @@ LIMIT_LINE_MAX = 120
 RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?"
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
+DONE_GRACE = 60.0  # seconds an idle session that was resumed on a DONE task gets before it counts as DONE again
 # §7 Next action of a task that only waits on its PRs' CI (orchestrator 3.12.1 step 1, 1.1, and a workspace parent's
 # 6.8.1 line). A CI round keeps the stage CI-WAIT but writes `CI round <N>: ...` (3.12.1 step 2.7), so it never matches.
 WATCH_NEXT_RE = re.compile(r"^CI-WAIT: (?:watch PR|the fleet watches|children watch their PRs)")
@@ -526,6 +528,11 @@ def term_name(key, lower=False, limit=None):
     return name[:room] + tag
 
 
+class Unreachable(RuntimeError):
+    """The terminal backend did not answer (an hc server that fails or times out for a moment): the session may still
+    run. Never read as the session's end."""
+
+
 class NotOurs(Exception):
     pass
 
@@ -562,7 +569,10 @@ class Hc:
         """`hc get` of the worker's terminal, None when it is gone. NotOurs when its labels are not this run's."""
         r = run(["hc", "get", rec["terminal"], "--json"], timeout=30)
         if r.returncode != 0:
-            return None
+            if '"not_found"' in (r.stderr or "") + (r.stdout or ""):
+                return None  # hc knows no such terminal: the session is gone
+            raise Unreachable(f"hc get {rec['terminal']} failed (exit {r.returncode}): "
+                              f"{(r.stderr or r.stdout).strip()[:200]}")
         try:
             info = json.loads(r.stdout)
         except ValueError:
@@ -997,7 +1007,7 @@ def finish(rec, st):
     if status == "DONE" and rec["backend"] in ("hc", "tmux"):
         try:
             backend_of(rec).end(rec)  # the conversation stays: claude --resume <session id>
-        except NotOurs as e:
+        except (NotOurs, Unreachable) as e:
             log(rec["key"], f"left the session alone: {e}")
     rec = update(rec["key"], status=status, reason=st.get("next") if status != "DONE" else None, ended=now()) or rec
     ledger(rec, status)
@@ -1093,7 +1103,7 @@ def wait_text(rec, st):
     if gate_wait(st):
         return (f"{waiting_line(rec, st)}: GATE-PR: PR {pr_of(st) or '(see pr.md)'} is a draft that waits on your "
                 f"word (a --draft run or a HIGH known risk): `answer {rec['key']} <words>` once you marked it ready "
-                f"(say so, and whether to watch it); a change to it is /tempo:feature --onto {st.get('task')} <change>")
+                f"(say so, and whether to watch it); a change to it is /tempo:feature --onto {st.get('task')} <change>, run by hand (not a fleet item)")
     return "; ".join((waiting_line(rec, st) or "").splitlines()) or st.get("next") or "a question"
 
 
@@ -1373,6 +1383,14 @@ def headless_step(rec):
 
 
 def session_step(rec):
+    try:
+        return _session_step(rec)
+    except Unreachable as e:  # the session may still run: never read a failed probe as its end; look again later
+        log(rec["key"], f"backend did not answer: {e}")
+        return poll_seconds(rec)
+
+
+def _session_step(rec):
     b = backend_of(rec)
     if not rec.get("terminal"):  # its launch failed: no session to watch; `resume KEY` starts one
         if rec["status"] != "STALLED":
@@ -1453,6 +1471,11 @@ def session_step(rec):
     hit, reset = screen_limit(screen)
     if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
         return handle_limit(rec, reset)
+    stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
+    if unseen and st["status"] == "DONE" and now() - quiet_since(rec) > min(stall, DONE_GRACE):
+        # A DONE task's bare resume writes nothing (resume 5.3): the session said so and sits idle, so the task is
+        # DONE again, as when that session ends. The grace lets the typed resume start its turn first.
+        return finish(rec, st)
     if ci_parked(st):
         if rec["status"] != "CI-WAIT":
             update(rec["key"], status="CI-WAIT", reason=st.get("next"))
@@ -1462,7 +1485,6 @@ def session_step(rec):
         rec = update(rec["key"], status="WAITING", reason=line) or rec
         tell(rec, "WAITING", line)
         return poll_seconds(rec)
-    stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
     if now() - quiet_since(rec) > stall:
         where = f"at {st['stage']}" if st else "before the task folder existed"
         why = f"quiet for {int(stall // 60)} min {where}: {b.attach(rec)}"
@@ -1562,6 +1584,12 @@ def cmd_start(a):
                  "Run that task by hand with /tempo:feature --explain.")
     if "--no-auto" in words:
         sys.exit("tempo_fleet: a fleet worker always runs --auto")
+    if any(w == "--onto" or w.startswith("--onto=") for w in words):
+        # orchestrator 1.0.7 claims and inits no task: no state.json would ever carry this worker's key, so the
+        # fleet could not follow it, and the adjusted task is another session's (or worker's) to drive
+        sys.exit("tempo_fleet: --onto adjusts an existing task's PR and starts no task the fleet can follow. "
+                 "Run it by hand with /tempo:feature --onto <task-id> <change>, or give the words to the fleet "
+                 "worker that drives that task (answer or resume KEY <words>).")
     request = " ".join(w for w in words if w not in ("--auto", "--autopilot"))
     old = load(key)
     if old and old.get("status") not in ENDED:
@@ -1784,6 +1812,9 @@ def stop_one(key):
             backend_of(rec).end(rec)
         except NotOurs as e:
             note = f"; left the session alone: {e}"
+        except Unreachable as e:
+            note = (f"; could not end the session, it may still run: {e}; end it yourself "
+                    f"({backend_of(rec).attach(rec)}, then exit)")
     st = task_state(rec)
     if st and st.get("status") not in TASK_ENDED:
         r = run([sys.executable, str(STATE_PY), "set", rec["task_dir"], "--status", "ABORTED",

@@ -172,6 +172,7 @@ export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], own
       if (t.parent) spoken.add(t.parent)
     } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED'].includes(t.status)) {
       out.push({ key: t.tag, text: `${t.task} ${t.status.toLowerCase()}: ${t.reason}` })
+      if (t.parent) spoken.add(t.parent)
     } else if (t.section === 'needs' && was.section !== 'needs' && !(mine && t.status === 'WAITING-ON-JORGE')) {
       if (t.reason.startsWith('child ')) later.push(t)
       else {

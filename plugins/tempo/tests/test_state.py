@@ -1076,6 +1076,40 @@ Inputs: review files · Issued by: {by}
         st = json.loads((self.d / "state.json").read_text())
         self.assertEqual(st["agents_seen"], ["acorrectnessr1", "aspecr1"])
 
+    def test_a_reviewer_start_needs_its_review_file_as_output(self):
+        r = subprocess.run(self.cmd("agent", "start", "a1", "--label", "reviewer-correctness-r1", "--output",
+                                    "/private/tmp/x/tasks/a1.output"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("review file", r.stderr)
+
+    def test_a_task_that_recorded_the_live_output_file_is_read_by_its_labels(self):
+        # Before 2.7 named the review file, a run recorded the Agent tool's live output file: its label (and for a
+        # lens label with no lens, the last word of the id) says which review the agent wrote.
+        (self.d / "review").mkdir(exist_ok=True)
+        events = []
+        for lens in ("correctness", "spec"):
+            f = self.d / "review" / f"{lens}-r1.md"
+            f.write_text(f"# Raw Findings: T-001 / {lens.upper()} / r1\n")
+            self.tick(f)
+            aid = f"a{lens}r1"
+            (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text("{}")
+            events.append({"ev": "agent", "action": "start", "id": f"{aid} {lens}", "label": "reviewer--r1",
+                           "output": f"/private/tmp/c/tasks/{aid} {lens}.output"})
+        f = self.d / "review" / "order-01.md"
+        f.write_text("# Order check\n")
+        (self.projects / "p" / "s" / "subagents" / "agent-ao1.meta.json").write_text("{}")
+        events.append({"ev": "agent", "action": "start", "id": "ao1", "label": "reviewer-order-01",
+                       "output": "/private/tmp/c/tasks/ao1.output"})
+        with open(self.d / "events.jsonl", "a", encoding="utf-8") as fh:
+            for e in events:
+                fh.write(json.dumps(e) + "\n")
+        self.findings("findings-r1")
+        st = self.json()
+        st["work_orders"] = {"WO-01": {"status": "DONE"}}
+        (self.d / "state.json").write_text(json.dumps(st))
+        out = self.audit("--order-check")
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
+
     def test_reviews_record_remembers_the_agents_it_saw(self):
         self.full_round(1)
         self.audit("--record")
@@ -1320,6 +1354,22 @@ class Costly(Base):
         r = self.decide("LOOP-LIMIT", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_decide_refuses_a_costly_task_card_question(self):
+        self.init("--autopilot")
+        (self.d / "task.md").write_text(
+            "## 6 Questions for Jorge\n"
+            "- Q-1: Delete old rows on migrate? Options: (a) keep (b) delete. Recommended: a, because safe. "
+            "COSTLY: DATA: rows are stored\n"
+            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+        r = self.decide("GATE-CLARIFY", "--question", "Q-1: Delete old rows on migrate?", "--choice", "(a) keep",
+                        "--why", "safe", "--from", "task.md")
+        self.assertEqual((r.returncode, "Q-1 in task.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-CLARIFY", "--question", "Delete old rows on migrate?", "--choice", "(a) keep",
+                        "--why", "safe", "--from", "task.md")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        r = self.decide("GATE-CLARIFY", "--question", "Q-2: Which label?", "--choice", "(a)", "--why", "w", "--from", "task.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_decide_refuses_a_costly_escalation(self):
         self.init("--autopilot")
         (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
@@ -1424,6 +1474,34 @@ class RunOptions(Base):
         self.state("set", "--draft", "off", "--stage", "CI-WAIT")
         self.assertEqual(self.json()["stage"], "CI-WAIT")
         self.assertFalse(self.json()["draft"])
+
+    def test_a_draft_gate_pr_waits_on_jorge_and_never_ends_done_under_the_wait(self):
+        self.init("--draft", "--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1")
+        self.state("wait", "pr.md")  # GATE-PR (orchestrator 1.0.6, 3.12 last step)
+        for args in (("--stage", "DONE"), ("--pr", "https://github.com/o/r/pull/1", "--stage", "DONE"), ("--status", "DONE")):
+            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("GATE-PR", r.stderr)
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("SHIP", "WAITING-ON-JORGE", "pr.md"))
+        # Jorge's words end it (resume step 5): the wait clears first, and DONE leaves no wait behind
+        self.state("wait", "--clear")
+        self.state("set", "--stage", "DONE")
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
+
+    def test_a_green_pr_that_waited_on_its_merge_ends_done_with_no_wait_left(self):
+        self.init("--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
+        self.state("wait", "pr.md")  # 3.12.1 step 2.3: green, waits on the merge
+        self.state("set", "--stage", "DONE")  # MERGED:
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
+        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, "waits on nothing" in r.stderr), (1, True), r.stderr)
 
     def test_draft_is_not_for_a_workspace_or_a_child_task(self):
         for extra in (("--flow", "WORKSPACE"), ("--flow", "FEATURE", "--parent", "../W-1")):

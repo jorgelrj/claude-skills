@@ -43,6 +43,8 @@ def term(t):
     return s["terms"][t]
 if a[:2] == ["server", "status"]:
     sys.exit(1 if s.get("down") else 0)
+if s.get("flaky") and a[0] in ("get", "read", "send", "wait", "kill", "rm"):  # the server fails for a moment
+    sys.stderr.write(json.dumps({"error": {"kind": "io", "message": "server busy"}})); sys.exit(1)
 if a[0] == "run":
     i, opts, labels = 1, {}, {}
     while i < len(a) and a[i] != "--":
@@ -359,6 +361,7 @@ class Start(Base):
     def test_start_refuses_explain_unknown_dependencies_and_a_running_task(self):
         self.assertIn("--explain", self.fleet("start", "K-1", "--repo", self.repo, "--", "--explain", "add x", code=1))
         self.assertIn("always runs --auto", self.fleet("start", "K-1", "--repo", self.repo, "--", "--no-auto x", code=1))
+        self.assertIn("--onto adjusts an existing task", self.fleet("start", "K-1", "--repo", self.repo, "--", "--onto T-7 rename it", code=1))
         self.assertIn("no such fleet worker", self.fleet("start", "K-1", "--repo", self.repo, "--after", "Z-9", "--", "x", code=1))
         self.assertIn("neither a git repo nor a TEMPO workspace root", self.fleet("start", "K-1", "--repo", self.tmp, "--", "x", code=1))
         self.task("OTHER", tid="K-1")
@@ -1150,6 +1153,60 @@ class Stop(Base):
         self.state("set", d, "--pr", "https://github.com/o/r/pull/3")
         self.state("set", d, "--stage", "DONE")
         self.until("PD-7", {"DONE"})
+
+
+class SessionEdges(Base):
+    def done_task(self):
+        d = self.task("K-1")
+        self.state("set", d, "--pr", "https://github.com/o/r/pull/7")
+        self.state("set", d, "--stage", "DONE")
+        for name in ("state.json", "events.jsonl"):
+            os.utime(d / name, (time.time() - 120,) * 2)
+        return d
+
+    def test_a_bare_resume_of_a_done_task_in_a_live_session_is_done_again(self):
+        # resume 5.3: the session says the task is done, writes nothing and sits idle; it never stalls
+        d = self.done_task()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 4, "screen": "T-001 is DONE"}}}))
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), resumed_from="DONE", resumed_at=time.time() - 10,
+                          last_working=time.time() - 5, fleet={**tempo_fleet.DEFAULTS, "stall_minutes": 45})
+        with mock.patch.object(tempo_fleet, "DONE_GRACE", 1.0):
+            self.assertIsNone(tempo_fleet.tick(rec))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
+        self.assertNotIn("t1", self.hc()["terms"])
+
+    def test_a_typed_resume_gets_a_grace_before_its_turn_starts(self):
+        d = self.done_task()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 4, "screen": ""}}}))
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), resumed_from="DONE", resumed_at=time.time() - 1,
+                          last_working=time.time())
+        self.assertIsNotNone(tempo_fleet.tick(rec))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
+
+    def test_an_hc_server_that_fails_for_a_moment_is_not_the_sessions_end(self):
+        d = self.task("K-1")
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "working", "turn": 4, "screen": ""}}}))
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": time.time() - 60}])
+        self.assertIsNotNone(tempo_fleet.tick(rec))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "RUNNING")
+        self.assertFalse(rec["runs"][-1].get("end"))
+        with self.assertRaises(tempo_fleet.Unreachable):
+            tempo_fleet.wake(rec, "words")  # never a second session next to one that may still run
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
+        out = self.fleet("stop", "K-1")
+        self.assertIn("could not end the session, it may still run", out)
+        self.assertIn("hc attach t1", out)
+        s = self.hc()
+        s["flaky"] = False
+        (self.fake / "hc.json").write_text(json.dumps(s))
+        self.assertIsNone(tempo_fleet.Hc().info({"terminal": "t9", "key": "K-1", "run_id": "run1"}))  # not_found: gone
 
 
 class Tmux(Base):

@@ -211,7 +211,7 @@ SMALL_ASKS = ("1.2.1", "1.2.2", "1.4", "3.8 step 2")
 STOP_KINDS = {"GATE-EXPLAIN", "NO-REPRO", "BEHAVIOUR-CHANGE", "OUT-OF-ORDER-DECISION", "HARD-TO-UNDO", "MISSING-SOURCE", "GATE-PR", "CI-STUCK", "CHILD-STOPPED", "REPRO-TEST", "AUDIT", "ASK", "COSTLY"}
 # A decision marked COSTLY (orchestrator 4.5.1, architect SPEC 3.3): a D-n line of the --from file that carries the marker,
 # or an esc file whose §2 Kind is COSTLY. Autopilot never takes it: the wrong reading costs data, access or a contract.
-COSTLY_LINE = re.compile(r"^\s*[-*]\s*(D-\d+)\b.*\bCOSTLY:", re.M)
+COSTLY_LINE = re.compile(r"^\s*[-*]\s*((?:D|Q)-\d+)\b.*\bCOSTLY:", re.M)
 COSTLY_WORD = re.compile(r"\bCOSTLY\b")
 MISSING_SOURCE = re.compile(
     r"not (found|available|accessible|visible|reachable)|\b40[134]\b|no access|access denied|"
@@ -578,7 +578,7 @@ GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
 
 def costly_source(d, question, source, kind=""):
     """Why a decision is COSTLY (orchestrator 4.5.1), or None. Reads the --from file in the task folder when it is one:
-    a D-n the question names whose line there carries `COSTLY:`, a COSTLY line that holds the question's words, or an
+    a D-n (or a Task Card §6 Q-n) the question names whose line there carries `COSTLY:`, a COSTLY line that holds the question's words, or an
     esc file whose §2 Kind is COSTLY. A GATE-SPEC or GATE-PLAN also reads its own `spec.md` or `plan.md`, whatever
     --from says: a COSTLY D-n there makes the gate the COSTLY stop (orchestrator 4.1), so autopilot takes none of its
     decisions (4.5.2)."""
@@ -596,7 +596,7 @@ def costly_source(d, question, source, kind=""):
             return f"{f.name} is a COSTLY escalation"
     elif text:
         marked = {m.group(1): m.group(0) for m in COSTLY_LINE.finditer(text)}
-        named = set(re.findall(r"\bD-\d+\b", question or "")) & set(marked)
+        named = set(re.findall(r"\b[DQ]-\d+\b", question or "")) & set(marked)  # a Task Card Q-n too (4.5.2)
         if named:
             return f"{', '.join(sorted(named))} in {f.name} is marked COSTLY"
         q = " ".join((question or "").split()).lower()
@@ -604,7 +604,7 @@ def costly_source(d, question, source, kind=""):
             return f"the question is a COSTLY line of {f.name}"
     gate = GATE_FILES.get(kind.upper())
     if gate:
-        marked = [m.group(1) for m in COSTLY_LINE.finditer(read(Path(d) / gate))]
+        marked = [m.group(1) for m in COSTLY_LINE.finditer(read(Path(d) / gate)) if m.group(1).startswith("D-")]
         if marked:
             return (f"a {kind.upper()} while {', '.join(sorted(set(marked), key=lambda x: int(x[2:])))} in {gate} "
                     "is marked COSTLY (the gate carries the COSTLY stop)")
@@ -725,6 +725,24 @@ def accept_sources(d, st, extra=()):
     return out
 
 
+def review_name(e):
+    """The review file name (`correctness-r2`, `order-01`) an `agent start` event wrote, or None. The output path
+    `review/<name>.md` says it (orchestrator 2.7). A task started before 2.7 named it recorded the Agent tool's live
+    output file instead: then the label says it (`reviewer-<name>`), and a label with an empty lens
+    (`reviewer--r2`) takes the lens from the last word of the id (`<agent id> correctness`)."""
+    m = re.search(r"(?:^|/)review/([^/]+)\.md$", str(e.get("output") or ""))
+    if m:
+        return m.group(1)
+    m = re.match(r"^reviewer-(.*)$", str(e.get("label") or ""))
+    if not m:
+        return None
+    name, words = m.group(1), str(e.get("id") or "").split()
+    if name.startswith("-"):
+        lens = words[-1].lower() if len(words) > 1 else ""
+        return f"{lens}{name}" if lens in LENSES else None
+    return name if re.match(r"^(?:(?:correctness|security|spec)-(?:r|ci|qa)\d+|order-\d+)$", name) else None
+
+
 def review_audit(d, st, head, repo, order_check, accepts_from=()):
     """(result, missing, unreviewed, notes). result is OK, FAIL or ACCEPTED."""
     d = Path(d)
@@ -744,9 +762,10 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             e = json.loads(x)
         except ValueError:
             continue
-        m = re.search(r"(?:^|/)(review/[^/]+\.md)$", str(e.get("output") or ""))
-        if e.get("ev") == "agent" and e.get("action") == "start" and m:
-            starts.setdefault(m.group(1), []).append(str(e.get("id")))
+        if e.get("ev") == "agent" and e.get("action") == "start":
+            name = review_name(e)
+            if name:
+                starts.setdefault(f"review/{name}.md", []).append(str(e.get("id")))
     unverified = []
 
     def ran(name):
@@ -757,7 +776,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         if not ids:
             return "no agent start wrote it"
         recorded = set(st.get("agents_seen") or [])
-        seen = [True if i in recorded else known_agent(i) for i in ids]
+        seen = [True if i in recorded or i.split()[0] in recorded else known_agent(i.split()[0]) for i in ids]
         if any(s is None for s in seen):
             unverified.append(name)
             return ""
@@ -1157,6 +1176,11 @@ def main(argv=None):
             sys.exit(f"tempo_state: flow INV keeps the base commit it was read at ({st.get('base_commit')}): `--from` "
                      "checks its answers against it (tempo_inv.py check), so a new base needs a new investigation "
                      "(orchestrator 13, resume 4.0.1)")
+        if ((a.stage == "DONE" or a.status == "DONE") and st.get("status") == "WAITING-ON-JORGE"
+                and st.get("waiting") == "pr.md" and st["stage"] != "CI-WAIT"):
+            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md: a --draft run or a HIGH known risk, "
+                     "orchestrator 1.0.6, 3.10.6.1.1): it stays WAITING-ON-JORGE until his words end it. On them "
+                     "(resume step 5) run `wait --clear` first, then --stage DONE or --draft off and CI-WAIT")
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:
@@ -1205,6 +1229,7 @@ def main(argv=None):
             st["counters"].pop("review_open", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
+            st["waiting"] = None  # an ended task waits on nothing (a green PR's merge wait, 3.12.1 step 2.3)
             if a.next is None:
                 st["next"] = None  # a finished task has no next action; one given with this command stays
         if st["status"] in ENDED:
@@ -1369,6 +1394,11 @@ def main(argv=None):
                 sys.exit(f"tempo_state: agent start: '{hole[0]}' has an unfilled part (a lens, a number). "
                          "Pass the agent's real label and output path, e.g. --label scout-CODE-PATHS "
                          "--output .tempo/T-001/explore/CODE-PATHS.md")
+            if a.label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", a.output):
+                sys.exit(f"tempo_state: agent start: a reviewer's --output is the review file it writes "
+                         f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{a.output}': the review audit "
+                         "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
+                         "to `watch --file` (orchestrator 2.7.0)")
             st["agents"][a.id] = {"label": a.label, "output": a.output, "prompt": a.prompt, "started": now()}
             n = st["counters"].get("review_open")
             if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", a.output):

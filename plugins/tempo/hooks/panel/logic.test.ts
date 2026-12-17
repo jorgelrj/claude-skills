@@ -95,6 +95,19 @@ test('notifications: one child stop gives one note, and none in the session that
   expect(notes(before, tasks, new Set(['/ws/.tempo/W-1']))).toEqual([])
 })
 
+test('notifications: a child that fails gives one note, not a second one for its workspace parent', () => {
+  const raw = body()
+  const child = raw.tasks[1] as { reason: string; state: Record<string, unknown> }
+  child.reason = 'failed: X'
+  child.state = { ...child.state, status: 'FAILED', waiting: null }
+  ;(raw.tasks[0] as { reason: string }).reason = 'child app: failed: X'
+  const tasks = toTasks(raw)
+  const before = seenOf(tasks)
+  before['p00000000001'] = { status: 'RUNNING', section: 'running', reason: 'REPOS' }
+  before['c00000000001'] = { status: 'RUNNING', section: 'running', reason: 'SPEC' }
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['C-1 failed: failed: X'])
+})
+
 test('actions only fill the prompt', () => {
   const tasks = toTasks(body())
   expect(resumeFill(tasks[1]!)).toBe('/tempo:resume C-1 ')

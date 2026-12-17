@@ -101,6 +101,13 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 - check_doc accepts a FACT that cites an extensionless or absolute path:line (`Makefile:3`), as the investigator prompt and `tempo_inv.py` do. A time such as `10:30` is still no citation.
 - `/tempo:qa` no longer takes itself, an earlier `/tempo:qa` or an investigation of the same head branch as the task that owns the PR (orchestrator 12.6.1): flows QA and INV are left out.
 - `test_ci.py`: the one-blip watch test no longer fails when the clock has not moved between the start and the first look.
+- A `--draft` or HIGH-known-risk run no longer ends DONE at GATE-PR with its wait still on. SHIP's last step now stops there WAITING-ON-JORGE on `pr.md` until your words end it (resume step 5), and `tempo_state.py set` refuses `--stage DONE` while that wait stands. Any DONE now clears the task's wait.
+- The review audit reads tasks that recorded the Agent tool's live output file as a reviewer's `--output`: the label (`reviewer-<name>`, or `reviewer--r<N>` with the lens as the id's last word) says which review it wrote. Orchestrator 2.7 now says the output is the artifact the agent writes, and `agent start` refuses a `reviewer-` label whose output is not a `review/` file.
+- `--onto` holds the CI watch of a green PR waiting on its merge (`pr.md` at CI-WAIT) as it does for a task RUNNING in CI-WAIT: a fleet worker or another session that still watches it stops the adjustment. Before, a headless fleet worker's watch and the `--onto` session could both run CI rounds on one branch.
+- `decide` refuses a GATE-CLARIFY question that the Task Card marks `COSTLY:` (`Q-n ... COSTLY:`), and verifier AUDIT check 1 fails such a line: it becomes an assumption, never a decision (orchestrator 4.5.2).
+- `/tempo:fleet` refuses `--onto` in a batch item: it starts no task the fleet can follow, so its worker always ended STALLED.
+- Fleet: a bare `resume` of a DONE task in a live hc or tmux session is DONE again once the session sits idle for a minute, instead of STALLED. An `hc get` that fails with anything but `not_found` is no longer read as the session's end: the supervisor looks again later, and `stop` says the session may still run.
+- Panel: a workspace child that ends FAILED, ABORTED or DONE gives one notification, not a second one for its parent.
 
 ## Several PRs per task (0.43.1, #170, #171)
 
