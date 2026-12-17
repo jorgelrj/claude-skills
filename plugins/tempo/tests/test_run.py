@@ -855,6 +855,118 @@ class Guard(Base):
         for cmd in allow:
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
+    def session(self):
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        task.mkdir(parents=True)
+        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        (self.tmp / "cache" / "sessions").mkdir(parents=True)
+        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
+        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+
+    def var_denied(self, cmd, **env):
+        out = self.hook(cmd, **env)
+        return bool(out) and "does not split a variable" in json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_a_variable_run_as_a_command_is_denied_when_it_names_a_tempo_script_or_in_a_tempo_session(self):
+        # zsh does not split $C into words, so `C="uv run ..."; $C check` looks for a program named "uv run ..." (#176).
+        # The orchestrator's first <cfg> call runs before any task is registered: a TEMPO script in the value is enough.
+        issue = 'C="uv run --quiet /p/skills/config/scripts/tempo_config.py"; cd /r; $C ticket --repo /r'
+        tempo = (issue, 'S="python3 /p/tempo_state.py"\n$S show .tempo/T-001', 'R="python3 /p/tempo_run.py --task /t"; $R --in /w -- npm test',
+                 'declare -r C="uv run /p/tempo_config.py"; $C check')
+        other = ('C="uv run x.py"; $C check', "C='uv run x.py'; ${C} check", 'C="uv run x.py" && "$C" check',
+                 'export C="uv run x.py"; $C check', 'C="uv run x.py"; cd /r && $C check',
+                 'C="uv run x.py"; for r in a b; do $C check $r; done', 'C="uv run x.py"; out=$($C check); echo $out',
+                 'C="uv run x.py"; echo hi | $C check', 'C="uv run x.py"; if $C check; then echo ok; fi',
+                 'C="uv run x.py"; time $C check', 'C="uv run x.py"; X=1 $C check', 'C=uv\\ run; $C x.py',
+                 # the reviewer's shapes (#185): wrappers, groups, backticks, ANSI-C quotes, flags before the assignment, a trailing space
+                 'C="uv run x"; sudo $C check', 'C="uv run x"; ( $C check )', 'C="uv run x"; { $C check; }', 'C="uv run x"; ! $C check',
+                 'C="uv run x"; exec $C', 'C="uv run x"; echo y | xargs $C', 'C="uv run x"; env $C check', 'C="uv run x"; command $C check',
+                 'typeset C="uv run x"; $C', 'declare -r C="uv run x"; $C', 'local -r C="uv run x"; $C', 'C="uv run x"; `$C check`',
+                 "C=$'uv run x'; $C", 'C="uv "; $C run', 'GIT="git -C /tmp"; $GIT status', 'P="/usr/bin/python3 /p/x.py"; $P')
+        for cmd in tempo:
+            self.assertTrue(self.var_denied(cmd), cmd)
+        for cmd in other:  # outside a TEMPO session only a TEMPO script is denied: under bash the rest would work
+            self.assertEqual(self.hook(cmd), "", cmd)
+        out = json.loads(self.hook(issue))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("uv run --quiet /p/skills/config/scripts/tempo_config.py ticket --repo /r", out)  # the call written out in full
+        self.assertNotIn("() {", out)  # no function: `git() { git -C /tmp "$@"; }` would call itself forever
+        self.session()
+        for cmd in tempo + other:
+            self.assertTrue(self.var_denied(cmd, TEMPO_OWNER="4242"), cmd)
+        self.assertNotIn("() {", self.hook('GIT="git -C /tmp"; $GIT status', TEMPO_OWNER="4242"))
+
+    def test_a_variable_that_is_one_word_or_not_the_command_passes_in_a_tempo_session(self):
+        self.session()
+        tool = self.tmp / "My Tools" / "tool"
+        tool.parent.mkdir()
+        tool.write_text("")
+        allow = ("uv run --quiet /p/tempo_config.py check --repo /r",
+                 # the rewrites the orchestrator (0.5.1) and the reason give
+                 'cfg() { uv run --quiet /p/tempo_config.py "$@"; }; cfg check', 'C="uv run x.py"; ${=C} check',
+                 'C="uv run x.py"; eval "$C check"', 'C="uv run /p/tempo_config.py"; eval $C check',
+                 # a variable that is not the command: an argument, a single word, one this command did not set
+                 'R="python3 /p/tempo_run.py --task /t"; echo $R', "T=/abs/.tempo/T-001; python3 /p/tempo_state.py show $T",
+                 "PY=/usr/bin/python3; $PY x.py", "$EDITOR notes.md", 'C="uv run x.py"\nC=uv\n$C x.py',
+                 'C="uv run x.py" env | grep C', 'git commit -m "C=\\"a b\\"; $C x"', f'P="{tool}"; "$P" -v',
+                 "python3 /p/tempo_state.py watch .tempo/T-001 --file /o",
+                 # the reviewer's shapes (#185): spaces only inside an expansion, a path with a space, re-bound names, case patterns
+                 'PY="$(command -v python3)"; $PY -V', 'PY="`command -v python3`"; $PY -V', 'PY=$(command -v python3); $PY -V',
+                 'JAVA="$(/usr/libexec/java_home -v 17)/bin/java"; $JAVA -version',
+                 'TOOL="$(git rev-parse --show-toplevel)/bin/tool"; "$TOOL" --help',
+                 'NODE="${NVM_DIR:-$HOME/.nvm}/versions/node/v20/bin/node"; $NODE -v',
+                 'BIN="$HOME/Library/Application Support/foo/bin/foo"; "$BIN" --version', 'B=~/"sp ace"/t; "$B"',
+                 'A="x y"; while read -r A; do $A; done < f', 'A="x y"; read A; $A', 'A="x y"; for A in ls pwd; do $A; done',
+                 'f() { local A="x y"; local A; $A; }', 'X="a b"; case "$1" in\n  $X) echo;;\nesac',
+                 'X="a b"; case $1 in a) echo a;; esac',
+                 'cat <<EOF\nC="uv run x"\n$C check\nEOF', "cat <<'EOF' > s.sh\nC=\"uv run x\"\n$C check\nEOF\nbash s.sh",
+                 'C="uv run x"; echo "$C check"', "C=\"uv run x\"; echo '$C check'", 'C="uv run x"; # $C check',
+                 'arr=(uv run x); "${arr[@]}" check', 'C="uv run x"; "${C[@]}" check', 'C="uv run x"; ${C:-ls} check',
+                 'set -- uv run; "$@" x', "C=\"uv run x\"; env C=\"$C\" sh -c '$C check'", 'C="uv run x"; bash -c "$C check"',
+                 'C="uv run x"; sudo -u root ls', 'C="a b"; printf "%s\\n" $C | xargs echo', 'f() { local c="ls -l"; echo $c; }; f',
+                 'PATH="/opt/my tools/bin:$PATH" uv run x', 'MSG="hello world"; echo $MSG', 'C="ls -l"; [[ -n $C ]] && echo y',
+                 'C="a b"; : $C', 'OPTS="-l -a"; ls $OPTS', 'CMD="ls -l"; watch -n1 $CMD', 'C="uv run x"; X=$C; echo $X',
+                 'export A="x y" B=1; env | grep A', 'local x="a b"', 'X="a b"; [ "$X" ]',
+                 "git commit -m \"$(cat <<'EOF'\nfix: C=\"a b\"; $C x\n\nIt's done\nEOF\n)\"")
+        for cmd in allow:
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+        self.assertEqual(self.hook("python3 /p/tempo_state.py watch .tempo/T-001 --file /o", bg=True, TEMPO_OWNER="4242"), "")
+
+    def test_a_case_body_and_an_exported_or_absolute_value_are_still_checked(self):
+        """Second review of #185: only a case pattern is skipped, never the branch body; `export C` keeps C's value; an
+        absolute uv does not make a TEMPO call look like a path; the reason shows the value as the shell stores it."""
+        tempo = ('C="uv run /p/tempo_config.py"; case "$1" in a) $C check;; esac',
+                 'C="uv run /p/tempo_config.py"\ncase "$1" in\n  a)\n    $C check\n    ;;\n  b) ls;;\nesac',
+                 'C="uv run /p/tempo_config.py"; case $1 in (a) ls;; b|c) $C check;; esac',
+                 'C="uv run /p/tempo_config.py"; export C; $C check', 'C="uv run /p/tempo_config.py"; readonly C; $C check',
+                 'C="/opt/homebrew/bin/uv run tempo_config.py"; $C check', '"C=/opt/my tools/uv run tempo_state.py"; true',
+                 "C=$'uv run /p/tempo_config.py'; $C check", 'C="uv run /p/tempo_config.py"; exec $C')
+        for cmd in tempo[:6] + tempo[7:]:
+            self.assertTrue(self.var_denied(cmd), cmd)
+        self.assertEqual(self.hook(tempo[6]), "")  # a quoted word, not an assignment
+        reason = json.loads(self.hook(tempo[7]))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("(uv run /p/tempo_config.py)", reason)
+        self.assertIn("uv run /p/tempo_config.py check. ", reason)
+        reason = json.loads(self.hook(tempo[8]))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("instead: uv run /p/tempo_config.py. ", reason)
+        reason = json.loads(self.hook('C="python3 $P/tempo_state.py"; $C show d'))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("python3 $P/tempo_state.py show d", reason)  # an expansion stays as written
+        self.session()
+        for cmd in ('X="a b"; case "$1" in\n  $X) echo;;\nesac', 'X="a b"; case $1 in a) echo a;; esac',
+                    'f() { local C="uv run x"; local C; $C; }', 'f() { typeset C="uv run x"; typeset C; $C; }'):
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+        self.assertTrue(self.var_denied('X="a b"; case "$1" in\n  y) $X;;\nesac', TEMPO_OWNER="4242"))
+
+    def test_the_variable_check_cannot_switch_off_the_other_guards(self):
+        """var_command fails open on its own: an error in it still leaves the kill guard to answer."""
+        self.session()
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import guard_spawn\n"
+                "def boom(c): raise RuntimeError('boom')\n"
+                "guard_spawn.var_command = boom; sys.exit(guard_spawn.main())")
+        r = subprocess.run([sys.executable, "-c", code, str(PLUGIN / "hooks")], capture_output=True, text=True,
+                           input=json.dumps({"tool_input": {"command": "pkill -f x"}}), env={**self.env, "TEMPO_OWNER": "4242"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pkill and killall", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

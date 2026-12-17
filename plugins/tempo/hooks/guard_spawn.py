@@ -25,7 +25,14 @@ prompt ("Dangerous rm operation on possibly-empty variable path"), which reaches
 the agent, and on 2026-11-30 a QA agent's run stopped on it again and again (issue #132).
 The hook runs first and its deny reason tells the agent how to rewrite it, so Jorge never sees it.
 
-Outside TEMPO sessions it does nothing. Any error in the hook lets the command through.
+It also denies running a shell variable that this same command set to several words:
+`C="uv run --quiet .../tempo_config.py"; $C check`. zsh does not split a variable into words, so the call fails
+with "no such file or directory"; the orchestrator kept doing it despite its SKILL's rule (issue #176), often in its
+first config call, before any task is registered. So a value that names a TEMPO script (tempo_*.py) is denied in
+every session; any other value only in a TEMPO session, since under bash the command works. The reason says to
+write the command out in full. `${=C}`, `eval` and a variable used as an argument pass.
+
+Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -60,6 +67,7 @@ def detaches(command):
 # keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
 # A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
 # when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
+ASSIGN = re.compile(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=")
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc"}
 WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
             "setsid", "ionice", "pkexec", "runuser", "xargs"}
@@ -87,10 +95,11 @@ def _blank_heredocs(text):
     return "\n".join(out)
 
 
-def _commands(text):
-    """Split a shell text into simple commands, each a list of raw words (quotes kept)."""
+def _commands(text, closed=None):
+    """Split a shell text into simple commands, each a list of raw words (quotes kept). With a set as `closed`, adds
+    the index of each command that ended at a ) with no ( before it: a case pattern (`a)`, `$X)`)."""
     cmds, words, word, i, n = [], [], "", 0, len(text)
-    quote = None
+    quote, depth = None, 0
 
     def flush_word():
         nonlocal word
@@ -134,13 +143,21 @@ def _commands(text):
         elif c in " \t":
             flush_word()
         elif c in ";&|\n()`":
+            before = len(cmds)
             flush_cmd()
+            if c == "(":
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            elif c == ")" and closed is not None and len(cmds) > before:
+                closed.add(before)
         elif c == "$" and i + 1 < n and text[i + 1] == "'":
             quote = "$'"
             word += "$'"
             i += 1
         elif c == "$" and i + 1 < n and text[i + 1] == "(":
             flush_cmd()
+            depth += 1
             i += 1
         else:
             word += c
@@ -164,11 +181,12 @@ def _risky(word, expanded=False):
     return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
 
 
-def _check(words, depth, expanded=False):
+def _head(words):
+    """The index of the word a simple command runs: past keywords, VAR=x assignments and wrappers with their options."""
     i, n = 0, len(words)
     while i < n:
         w = words[i]
-        if w in KEYWORDS or re.match(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=", w):
+        if w in KEYWORDS or ASSIGN.match(w):
             i += 1
             continue
         if w in WRAPPERS:
@@ -178,6 +196,11 @@ def _check(words, depth, expanded=False):
                 i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
             continue
         break
+    return i
+
+
+def _check(words, depth, expanded=False):
+    i, n = _head(words), len(words)
     if i >= n:
         return None
     name = os.path.basename(words[i].lstrip("\\"))
@@ -229,15 +252,179 @@ def unguarded_rm(command, depth=0, expanded=False):
     return None
 
 
+DECLARE = {"export", "local", "typeset", "declare", "readonly"}
+RUNS_VAR = re.compile(r'"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?')
+TEMPO_SCRIPT = re.compile(r"tempo_[a-z_]+\.py")
+NAME = re.compile(r"[A-Za-z_]\w*")
+
+
+def _end(text, i, opener, closer):
+    """The index just past the closer that matches the opener at text[i] (nesting counted)."""
+    depth = 0
+    while i < len(text):
+        if text[i] == opener:
+            depth += 1
+        elif text[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return i
+
+
+def _shape(raw, keep=False):
+    """An assignment's value as the shell stores it, quotes removed and every expansion ($(...), `...`, ${...},
+    $NAME) replaced by one NUL: a space inside an expansion is not a space in the value. With keep, the expansions
+    stay as written: the value to show in a message."""
+    out, i, n, quote = [], 0, len(raw), None
+    while i < n:
+        c = raw[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                out.append(c)
+        elif quote == "$'":
+            if c == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 1
+            elif c == "'":
+                quote = None
+            else:
+                out.append(c)
+        elif c == "\\" and i + 1 < n:
+            out.append(raw[i + 1])
+            i += 1
+        elif c == '"':
+            quote = None if quote == '"' else '"'
+        elif c == "'" and quote is None:
+            quote = "'"
+        elif c == "$" and raw[i + 1:i + 2] == "'" and quote is None:
+            quote = "$'"
+            i += 1
+        elif c == "$" and raw[i + 1:i + 2] == "(":
+            k = _end(raw, i + 1, "(", ")")
+            out.append(raw[i:k] if keep else "\0")
+            i = k
+            continue
+        elif c == "$" and raw[i + 1:i + 2] == "{":
+            k = _end(raw, i + 1, "{", "}")
+            out.append(raw[i:k] if keep else "\0")
+            i = k
+            continue
+        elif c == "$" and i + 1 < n and (raw[i + 1].isalnum() or raw[i + 1] in "_@*#?$!-"):
+            m = NAME.match(raw, i + 1)
+            k = m.end() if m else i + 2
+            out.append(raw[i:k] if keep else "\0")
+            i = k
+            continue
+        elif c == "`":
+            k = raw.find("`", i + 1)
+            k = n if k < 0 else k + 1
+            out.append(raw[i:k] if keep else "\0")
+            i = k
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _several_words(value):
+    """True when the value reads as a command line (`uv run x.py`, `git -C /tmp`, `uv `), not as one path that holds a
+    space (`$HOME/Library/Application Support/x`, `/Applications/My App/x`)."""
+    if not re.search(r"\s", value):
+        return False
+    if TEMPO_SCRIPT.search(value):
+        return True
+    if "\0" not in value and os.path.exists(value):
+        return False
+    words = value.split()
+    return "/" not in words[0] or any(w.startswith(("-", "/")) for w in words[1:])
+
+
+def var_command(command):
+    """(name, value, rest) when a simple command runs a variable this command set to several words, else None.
+
+    `C="uv run x.py"; $C check` works in bash but not in zsh, which does not split a variable into words (#176).
+    Only a variable set in this same command counts (shell state does not outlive a Bash call), and only where it is
+    the command run: `echo $C`, `${=C}` and `eval "$C ..."` pass, and so do the patterns of a case block (its
+    branch bodies are checked). A value
+    counts as several words only by a space outside its expansions, and only when it does not read as one path
+    (a first word without a slash, or a later word that starts with - or /); a value that names a TEMPO script
+    always counts. `for NAME in`, `read NAME` and a bare `local`, `typeset` or `declare NAME` set the variable again,
+    so the earlier value no longer counts."""
+    seen, in_case, closed = {}, False, set()
+    for k, words in enumerate(_commands(_blank_heredocs(command), closed)):
+        if words[0] in DECLARE:
+            rest = [w for w in words[1:] if not w.startswith("-")]
+            if not all(ASSIGN.match(w) for w in rest):
+                if words[0] in ("local", "typeset", "declare"):  # export C and readonly C keep C's value
+                    for w in rest:
+                        seen.pop(w.split("=", 1)[0].rstrip("+"), None)
+                continue
+            assigns = rest
+        else:
+            assigns = words
+        if all(ASSIGN.match(w) for w in assigns):
+            for w in assigns:
+                name, raw = w.split("=", 1)
+                seen[name.split("[", 1)[0].rstrip("+")] = (_shape(raw), raw)
+            continue
+        i = _head(words)
+        if i >= len(words):
+            continue
+        head = words[i]
+        if head == "case":
+            in_case = True
+        elif head == "esac":
+            in_case = False
+        elif head == "for" and i + 1 < len(words):
+            seen.pop(words[i + 1], None)
+        elif head == "read":
+            for w in words[i + 1:]:
+                if NAME.fullmatch(w):
+                    seen.pop(w, None)
+        if in_case and k in closed:  # `  $X) ...;;` is a pattern, not a command; the branch body after it is
+            continue
+        m = RUNS_VAR.fullmatch(head)
+        name = m and (m.group(1) or m.group(2))
+        if name in seen and _several_words(seen[name][0]):
+            return name, _shape(seen[name][1], keep=True), " ".join(words[i + 1:])
+    return None
+
+
+def _var_reason(hit):
+    name, value, rest = hit
+    return (f"TEMPO guard: `${name}` runs the shell variable {name}, which holds several words ({value}). zsh does not "
+            f"split a variable into words, so it looks for one program named \"{value}\" and fails. Write the command "
+            f"out in full in each call instead: {' '.join(value.split() + rest.split())}. Do not ask the user.")
+
+
+def _deny(reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}))
+
+
 def main():
     try:
         data = json.load(sys.stdin)
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
+    except Exception:
+        return 0
+    try:  # fails open on its own: an error here must not switch off the guards below
+        var = var_command(command)
+    except Exception:
+        var = None
+    if var and TEMPO_SCRIPT.search(var[1]):  # a TEMPO script: denied in every session, as <cfg> runs before any task registers
+        _deny(_var_reason(var))
+        return 0
+    try:
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
         rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
-        if not kills and not rm:
+        if not kills and not rm and not var:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -273,6 +460,9 @@ def main():
                 "Do not ask the user."
             ),
         }}))
+        return 0
+    if var:
+        _deny(_var_reason(var))
         return 0
     if kills:
         print(json.dumps({"hookSpecificOutput": {
