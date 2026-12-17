@@ -312,7 +312,8 @@ class Stub(StubBase):
     def test_watch_survives_gh_that_does_not_answer(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n")
         self.assertIn("TIMEOUT: pending (gh did not answer", self.ci("watch", "--poll", "0.1", "--max", "0.05"))  # one blip: --max under --poll, so the first look is the last
-        self.assertIn("ERROR: gh did not answer in the window: gh pr view: connection refused",
+        # #191: the checks call is the first to fail; it used to read the failure as "no checks" and go on
+        self.assertIn("ERROR: gh did not answer in the window: gh pr checks: connection refused",
                       self.ci("watch", "--poll", "0.05", "--max", "0.3"))
 
     def test_watch_waits_for_a_required_check_that_has_not_reported(self):
@@ -351,6 +352,20 @@ class Stub(StubBase):
         (self.tmp / "bin" / "gh").write_bytes(b"#!/bin/sh\nprintf '{\"title\": \"caf\\303\\251 \\377\"}'\n")
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(json.loads(tempo_ci.gh(str(self.tmp), "pr", "view"))["title"], "caf\u00e9 \ufffd")
+
+    def test_pr_checks_tells_no_checks_from_a_gh_failure(self):
+        # #191: exit 1 with nothing on stdout is gh's generic failure too (bad token, HTTP 5xx, rate limit), not "no checks"
+        from unittest import mock
+        gh = self.tmp / "bin" / "gh"
+        with mock.patch.dict(os.environ, self.env):
+            gh.write_text("#!/bin/sh\necho 'HTTP 401: Bad credentials (https://api.github.com/graphql)' >&2\nexit 1\n")
+            with self.assertRaisesRegex(RuntimeError, "gh pr checks: HTTP 401: Bad credentials"):
+                tempo_ci.pr_checks(str(self.tmp), "7")
+            self.assertIn("error", tempo_ci.snapshot_one(str(self.tmp), "7"))
+            gh.write_text("#!/bin/sh\necho \"no checks reported on the 'feat' branch\" >&2\nexit 1\n")
+            self.assertEqual(tempo_ci.pr_checks(str(self.tmp), "7"), [])
+            gh.write_text("#!/bin/sh\necho '[{\"name\": \"ci\", \"bucket\": \"fail\"}]'\nexit 0\n")
+            self.assertEqual(tempo_ci.pr_checks(str(self.tmp), "7"), [{"name": "ci", "bucket": "fail"}])
 
     def test_collect_writes_log_tails_and_blocking_findings(self):
         self.put("checks.json", [

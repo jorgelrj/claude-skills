@@ -232,7 +232,8 @@ d = os.environ.get("FAKE")
 if d:
     open(os.path.join(d, "gh-calls.txt"), "a").write(json.dumps(a) + "\n")
     f = os.path.join(d, "gh.json")
-    if os.path.exists(f):  # {"down": bool, "sleep": s, "prs": {url: {"state": S, "checks": [bucket, ...] | null}}}
+    if os.path.exists(f):  # {"down": bool, "sleep": s, "prs": {url: {"state": S, "checks": [bucket, ...] | null,
+        #                                                          "checks_error": stderr}}}
         s = json.load(open(f))
         time.sleep(s.get("sleep", 0))
         if s.get("down"):
@@ -241,11 +242,12 @@ if d:
         if a[:2] == ["pr", "view"]:
             print(json.dumps({"state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
         if a[:2] == ["pr", "checks"]:
+            if pr.get("checks_error"):  # gh's generic failure: exit 1, nothing on stdout
+                sys.stderr.write(pr["checks_error"] + "\n"); sys.exit(1)
             if pr.get("checks") is None:
                 sys.stderr.write("no checks reported on the 'x' branch\n"); sys.exit(1)
-            b = pr["checks"]
-            print(json.dumps([{"bucket": x} for x in b]))
-            sys.exit(1 if "fail" in b else 8 if "pending" in b else 0)
+            print(json.dumps([{"bucket": x} for x in pr["checks"]]))  # with --json gh exits 0 whatever the checks say
+            sys.exit(0)
 if a[:2] == ["pr", "view"]:
     print(json.dumps({"state": "MERGED", "isDraft": False, "mergeStateStatus": "CLEAN", "headRefOid": "abc",
                       "url": "https://github.com/o/r/pull/7", "title": "t", "reviewDecision": "", "baseRefName": "main"}))
@@ -1525,7 +1527,7 @@ class PrStatus(Base):
         self.assertTrue(lines[0].startswith("K-1  DONE  T-001"), lines)
         self.assertIn(u, lines[0])  # the worker's line keeps its format
         self.assertEqual(lines[1], f"  PR: {u}  state MERGED  ci -")
-        self.assertEqual(self.gh_calls(), [["pr", "view", u, "--json", "state"]])  # a merged PR's checks are not read
+        self.assertEqual([c[:3] for c in self.gh_calls()], [["pr", "view", u]])  # a merged PR's checks are not read
 
     def test_an_open_prs_checks_give_one_word(self):
         urls = {w: f"https://github.com/o/r/pull/{i}" for i, w in enumerate(("green", "pending", "red", "none", "mixed"))}
@@ -1577,6 +1579,26 @@ class PrStatus(Base):
         self.assertEqual(lines[1], f"  PR: {u}  state ?  ci ?")
         self.assertEqual(json.loads(self.fleet("status", "K-1", "--json"))["pr_status"],
                          [{"url": u, "state": "?", "ci": "?"}])
+
+    def test_a_checks_call_that_fails_is_unknown_not_no_ci(self):
+        u = "https://github.com/o/r/pull/7"
+        for err in ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "HTTP 502: Bad Gateway",
+                    "API rate limit exceeded"):
+            self.gh(prs={u: {"state": "OPEN", "checks_error": err}})
+            self.assertEqual(tempo_fleet.pr_look(u), {"url": u, "state": "OPEN", "ci": "?"}, err)
+
+    def test_a_waiting_worker_shows_the_question_before_its_prs(self):
+        u = "https://github.com/o/r/pull/7"
+        self.gh(prs={u: {"state": "OPEN", "checks": ["pass"]}})
+        d = self.task("K-1")
+        self.state("set", d, "--pr", u)
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(status="WAITING", task="T-001", task_dir=str(d))
+        lines = self.fleet("status", "--wait", "K-1").splitlines()
+        self.assertTrue(lines[0].startswith("K-1  WAITING  T-001"), lines)
+        self.assertTrue(lines[1].startswith("TEMPO WAITING: T-001"), lines)  # the line you act on stays second
+        self.assertEqual(lines[2:], [f"  PR: {u}  state OPEN  ci green"])
 
     def test_a_slow_gh_times_out(self):
         self.gh(sleep=5, prs={})

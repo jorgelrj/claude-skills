@@ -103,6 +103,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_ci  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 
@@ -389,30 +390,24 @@ def ci_word(checks):
 
 
 def pr_look(url):
-    """{"url", "state", "ci"} of one PR, read now with gh. state: OPEN, MERGED, CLOSED, or `?` when gh is missing,
-    fails or times out. ci: green, pending, red or none for an OPEN PR, `-` for a MERGED or CLOSED one (not read),
-    `?` when it could not be read."""
+    """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
+    MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
+    for a MERGED or CLOSED one (not read), `?` when it could not be read."""
     out = {"url": url, "state": "?", "ci": "?"}
     if not shutil.which("gh"):
         return out
-    r = run(["gh", "pr", "view", url, "--json", "state"], timeout=GH_TIMEOUT)
-    if r.returncode == 0:
-        try:
-            out["state"] = str(json.loads(r.stdout or "").get("state") or "?")
-        except (ValueError, AttributeError):
-            pass
+    gone = (OSError, RuntimeError, ValueError, AttributeError, subprocess.TimeoutExpired)
+    try:
+        out["state"] = str(tempo_ci.pr_view(None, url, timeout=GH_TIMEOUT).get("state") or "?")
+    except gone:
+        return out
     if out["state"] in ("MERGED", "CLOSED"):
         out["ci"] = "-"
     elif out["state"] == "OPEN":
-        # exit 1: a check failed, 8: checks pending; both still print the JSON. No checks yet: an error, no JSON.
-        r = run(["gh", "pr", "checks", url, "--json", "bucket"], timeout=GH_TIMEOUT)
-        if r.returncode in (0, 1, 8):
-            try:
-                out["ci"] = ci_word(json.loads(r.stdout or "[]"))
-            except ValueError:
-                pass
-        elif "no checks" in ((r.stderr or "") + (r.stdout or "")).lower():
-            out["ci"] = "none"
+        try:
+            out["ci"] = ci_word(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT))
+        except gone:
+            pass
     return out
 
 
@@ -1884,10 +1879,10 @@ def cmd_status(a):
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
                 st = task_state(rec)
                 print(line_of(rec, st))
-                for x in pr_lines(pr_status(st)):
-                    print(x)
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
+                for x in pr_lines(pr_status(st)):
+                    print(x)
                 return 0
             if deadline and now() > deadline:
                 st = task_state(rec)

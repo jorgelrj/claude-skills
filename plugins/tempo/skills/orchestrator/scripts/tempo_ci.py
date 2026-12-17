@@ -134,30 +134,45 @@ BLOCKING = ("CRITICAL", "HIGH")
 RUN_LINK = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
 
 
-def gh(cwd, *args, ok=(0,)):
+def gh_run(cwd, *args, timeout=120):
+    """(exit code, stdout, stderr) of one gh call. Raises OSError (no gh) or subprocess.TimeoutExpired."""
     # gh writes UTF-8 whatever the console code page says; a stream it left empty can come back as None (Windows)
     r = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=120, stdin=subprocess.DEVNULL)
-    out, err = r.stdout or "", r.stderr or ""
-    if r.returncode not in ok:
-        lines = (err or out).strip().splitlines()
-        raise RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {lines[-1] if lines else f'exit {r.returncode}'}")
+                       timeout=timeout, stdin=subprocess.DEVNULL)
+    return r.returncode, r.stdout or "", r.stderr or ""
+
+
+def gh_error(args, code, out, err):
+    lines = (err or out).strip().splitlines()
+    return RuntimeError(f"gh {args[0]} {args[1] if len(args) > 1 else ''}: {lines[-1] if lines else f'exit {code}'}")
+
+
+def gh(cwd, *args, ok=(0,), timeout=120):
+    code, out, err = gh_run(cwd, *args, timeout=timeout)
+    if code not in ok:
+        raise gh_error(args, code, out, err)
     return out
 
 
-def pr_view(cwd, pr):
-    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision,baseRefName"))
+def pr_view(cwd, pr, timeout=120):
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision,baseRefName",
+                         timeout=timeout))
 
 
-def pr_checks(cwd, pr):
-    # exit 1: a check failed, 8: checks pending; both still print the JSON. No checks yet is an error with no JSON.
-    try:
-        out = gh(cwd, "pr", "checks", str(pr), "--json", "name,state,bucket,link,workflow", ok=(0, 1, 8))
-    except RuntimeError as e:
-        if "no checks" in str(e).lower():
-            return []
-        raise
-    return json.loads(out or "[]")
+def pr_checks(cwd, pr, timeout=120):
+    """The PR's checks: [] when gh says it has none ("no checks reported on the '<branch>' branch", exit 1). Any other
+    failure raises, even exit 1 with nothing printed (bad credentials, an HTTP 5xx, a rate limit): that is no answer,
+    not "no checks". gh with --json exits 0 whatever the checks say; JSON on stdout under exit 1 or 8 (gh without
+    --json: a check failed, checks pending) is still read."""
+    args = ("pr", "checks", str(pr), "--json", "name,state,bucket,link,workflow")
+    code, out, err = gh_run(cwd, *args, timeout=timeout)
+    if code in (0, 1, 8) and out.strip():
+        return json.loads(out)
+    if "no checks" in err.lower():
+        return []
+    if code == 0:
+        return []
+    raise gh_error(args, code, out, err)
 
 
 def required_names(values):
