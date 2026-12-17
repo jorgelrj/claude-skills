@@ -1516,6 +1516,11 @@ class Wiring(Base):
         cmd = (PLUGIN / "commands" / "fleet.md").read_text()
         for want in ("tempo_fleet.py", "--wait", "NEEDS-JORGE", "--explain", "bypassPermissions", "answer"):
             self.assertIn(want, cmd)
+        # #187: the fleet session loads only the rubric, not the whole stage machine, and names its own paths
+        self.assertNotIn("Load the TEMPO `orchestrator` skill", cmd)
+        self.assertIn("Load the TEMPO `triage-rubric` skill", cmd)
+        for want in ("/../orchestrator", "scripts/tempo_fleet.py", "config/scripts/tempo_config.py", "0.5.1"):
+            self.assertIn(want, cmd)
         orch = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
         self.assertIn("0.22 Fleet script", orch)
         self.assertIn("TEMPO_FLEET_CI", orch)

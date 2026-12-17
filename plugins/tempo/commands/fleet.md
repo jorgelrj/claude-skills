@@ -5,7 +5,11 @@ argument-hint: <tickets or requests, one per line> [--repo DIR] [--backend hc|tm
 
 TEMPO fleet: $ARGUMENTS
 
-1. Load the TEMPO `orchestrator` skill (listed as `tempo:orchestrator` when installed as a plugin) for its paths (section 0). `<fleet>` is `python3 <orch>/scripts/tempo_fleet.py` (0.22). Load `<orch>/../triage-rubric/SKILL.md` too.
+1. Load the TEMPO `triage-rubric` skill (listed as `tempo:triage-rubric` when installed as a plugin). Do not load the `orchestrator` skill: this session never drives a task, each worker does in its own session, and step 4 refuses `--onto`, the one entry that would. The paths you need:
+   - `<orch>` is the rubric's skill directory with `/../orchestrator` after it. Resolve it to an absolute path once.
+   - `<fleet>` is `python3 <orch>/scripts/tempo_fleet.py` (orchestrator 0.22). Standard library only, plus `hc` or `tmux` when present. Its docstring lists every subcommand.
+   - `<cfg>` is `uv run --quiet <orch>/../config/scripts/tempo_config.py` when `uv` is on PATH, else `python3 <orch>/../config/scripts/tempo_config.py` (orchestrator 0.7).
+   - Write each one out in full in every command. Never keep one in a shell variable: zsh does not split it into words, and the `guard_spawn.py` hook denies it (orchestrator 0.5.1).
 2. Control words. IF the words above start with one of these, THEN run it, show me what it printed, and stop here:
    - `status [KEY]`: `<fleet> status [KEY]`. With a KEY that waits on a question, also show me the question, options and recommendation from the file its `TEMPO WAITING:` line names.
    - `answer KEY <text>`: `<fleet> answer KEY -- <text>`. It types `/tempo:resume <task> <text>` into the worker's session, or starts a new run with it.
