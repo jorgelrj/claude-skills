@@ -8,7 +8,7 @@
 // scripts are missing (it registers no tool then). /tempo:panel is commands/panel.md, answered here (see command.run).
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { PanelMeta, PanelTask } from '../../types'
 import {
@@ -16,8 +16,14 @@ import {
   canResume,
   childrenOf,
   describe,
+  factOf,
   findTasks,
   fit,
+  look,
+  noteOf,
+  prFact,
+  since,
+  whatTone,
   label,
   followUpFill,
   notes,
@@ -29,7 +35,7 @@ import {
   toTasks,
   topLevel,
 } from './logic'
-import type { Seen } from './logic'
+import type { Fact, Seen, Tone } from './logic'
 
 const PANE = 'tempo'
 const TITLE = 'TEMPO'
@@ -227,8 +233,8 @@ export const register: Register = on => {
   }).catch(() => ({ result: 'TEMPO panel: the tasks could not be read; run /tempo:resume with no id to list them.' }))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const width = Math.max(20, e.props.bodyColumns)
+    const ui = $.ui.resolve(e)
+    const { Box, Text, Button, Link } = ui
     const [tasks, meta, selected, view, prs] = await Promise.all([
       read($, tasksAtom),
       read($, metaAtom),
@@ -236,99 +242,265 @@ export const register: Register = on => {
       read($, viewAtom),
       read($, prsAtom),
     ])
+    const now = await $.clock.now()
 
     if (meta.isMissing) {
       return <Text dimColor>The tempo scripts were not found next to this plugin, so no task can be listed.</Text>
     }
 
-    const open = (tag: string | null) => update($, selectedAtom, () => tag)
+    const toTop = () => $.ui.scroll({ in: PANE, to: 'start' }).catch(() => undefined)
+    const open = async (tag: string | null) => {
+      await update($, selectedAtom, () => tag)
+      await toTop()
+    }
     const fill = (text: string) => $.prompt.fill({ text, mode: 'replace' })
     const t = selected ? tasks.find(x => x.tag === selected) : undefined
 
+    // One line: who and what at the left, cut where it must be; the fact at the right, always whole.
+    const line = (head: RenderChildren, title: string, fact: Fact) => (
+      <Box flexDirection="row" justifyContent="space-between">
+        <Box flexGrow={1} flexShrink={1}>
+          <Text wrap="truncate-end">
+            {head}
+            {title ? <Text dimColor> {title}</Text> : null}
+          </Text>
+        </Box>
+        <Box flexShrink={0} marginLeft={2}>
+          <Text color={fact.tone} dimColor={fact.tone === undefined}>
+            {fact.text}
+          </Text>
+        </Box>
+      </Box>
+    )
+
+    const taskItem = (x: PanelTask, depth: number) => {
+      const l = look(x)
+      const isDone = x.section === 'done'
+      const note = noteOf(x)
+      const pad = '  '.repeat(depth) + (depth ? '↳ ' : '')
+      const pr = x.prs.find(p => p.trouble.length) ?? x.prs[0]
+      const isStuck = x.section === 'needs' && depth === 0
+      return (
+        <Box key={`i${x.tag}`} flexDirection="column">
+          <Button key={`t${x.tag}`} label={`${label(x)}, ${l.word}`} plain onPress={() => open(x.tag)}>
+            <Box flexDirection="column">
+              {line(
+                <Text>
+                  {pad}
+                  <Text color={l.tone}>{l.icon}</Text> <Text weight={isDone ? undefined : 'bold'}>{label(x)}</Text>
+                </Text>,
+                x.title,
+                factOf(x, now),
+              )}
+              {note ? (
+                <Text dimColor wrap="truncate-end">
+                  {pad}
+                  {'  '}
+                  {note}
+                </Text>
+              ) : null}
+            </Box>
+          </Button>
+          {isStuck && (canResume(x) || pr) ? (
+            <Box flexDirection="row" gap={1} paddingLeft={3}>
+              {canResume(x) ? (
+                <Button key={`resume:${x.tag}`} onPress={() => fill(resumeFill(x))}>
+                  Resume
+                </Button>
+              ) : null}
+              {x.status === 'DONE' && x.prs.length > 0 ? (
+                <Button key={`follow:${x.tag}`} onPress={() => fill(followUpFill(x))}>
+                  Follow-up
+                </Button>
+              ) : null}
+              {pr ? <Link href={pr.url} label="Open PR" /> : null}
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+
+    const field = (name: string, value: string | RenderChildren, tone?: Tone) => (
+      <Box flexDirection="row">
+        <Box width={10} flexShrink={0}>
+          <Text dimColor>{name}</Text>
+        </Box>
+        {typeof value === 'string' ? (
+          <Text wrap="wrap" color={tone}>
+            {value}
+          </Text>
+        ) : (
+          value
+        )}
+      </Box>
+    )
+
     if (t) {
       const kids = childrenOf(tasks, t.tag)
-      const rows: string[] = [
-        `${t.stage}/${t.status} · ${t.reason}`,
-        `${t.flow || '?'} · lane ${t.lane || '?'} · autopilot ${t.autopilot ? 'on' : 'off'} · ${t.checkout}`,
-      ]
-      if (t.next) rows.push(`Next: ${t.next}`)
-      if (t.criteria) rows.push(`Criteria met ${t.criteria}` + (t.unmet.length ? `; not met: ${t.unmet.join(', ')}` : ''))
-      for (const i of t.issues) rows.push(`Issue: ${i}`)
-      for (const p of t.prs) {
-        rows.push(`PR #${p.number}${p.liveState ? ' ' + p.liveState.toLowerCase() : ''}${p.trouble.length ? ': ' + p.trouble.join(', ') : ''}${p.unverified ? ' (unverified)' : ''}`)
-      }
+      const l = look(t)
+      const canFollow = t.status === 'DONE' && t.prs.length > 0
+      // Where there is something concrete to fix, the follow-up is the way on.
+      const isFix = canFollow && (t.unmet.length > 0 || t.prs.some(p => p.trouble.length > 0))
+      const age = since(t.stageSince, now)
       return (
         <Box flexDirection="column">
-          <Text bold>{fit(`${label(t)} ${t.title}`, width)}</Text>
-          <Box flexDirection="row">
-            <Button key="back" hotkey="b" onPress={() => open(null)}>Back</Button>
-            {canResume(t) && <Button key="resume" hotkey="r" onPress={() => fill(resumeFill(t))}>Resume</Button>}
-            {t.status === 'DONE' && t.prs.length > 0 && (
-              <Button key="follow" hotkey="f" onPress={() => fill(followUpFill(t))}>Follow-up</Button>
-            )}
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
+            <Button key="back" hotkey="b" onPress={() => open(null)}>
+              ← Back
+            </Button>
+            {canResume(t) ? (
+              <Button key="resume" hotkey="r" variant={isFix ? undefined : 'primary'} onPress={() => fill(resumeFill(t))}>
+                Resume
+              </Button>
+            ) : null}
+            {canFollow ? (
+              <Button key="follow" hotkey="f" variant={isFix ? 'primary' : undefined} onPress={() => fill(followUpFill(t))}>
+                Follow-up
+              </Button>
+            ) : null}
             <Button key="copy" hotkey="c" onPress={press => $.ui.copy({ text: t.waiting ? `${t.dir}/${t.waiting.split('/').pop()}` : t.dir, surface: press.surface })}>
               Copy path
             </Button>
           </Box>
-          <Box flexDirection="column" overflowY="scroll">
-            {rows.map((r, n) => <Text key={`r${n}`}>{fit(r, width * 3)}</Text>)}
-            {t.waitingText ? <Text dimColor>{t.waitingText}</Text> : null}
-            {kids.map(k => (
-              <Button key={`k${k.tag}`} plain onPress={() => open(k.tag)}>
-                {fit(`↳ ${label(k)} ${k.stage}/${k.status} ${k.reason}`, width)}
-              </Button>
+          <Text wrap="wrap">
+            <Text weight="bold">{label(t)}</Text> {t.title || 'No title'}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {[t.flow, t.lane && `lane ${t.lane}`, `autopilot ${t.autopilot ? 'on' : 'off'}`, t.stage && `${t.stage}${age ? ' for ' + age : ''}`].filter(Boolean).join(' · ')}
+          </Text>
+          <Box flexDirection="column" marginY={1}>
+            {field('State', `${l.word}: ${t.reason}`, l.tone)}
+            {t.criteria
+              ? field('Criteria', `${t.criteria.replace('/', ' of ')} met${t.unmet.length ? ' · not met: ' + t.unmet.join(', ') : ''}`, t.unmet.length ? 'warning' : undefined)
+              : null}
+            {t.issues.map((i, n) => (
+              <Box key={`issue${n}`}>{field(n ? '' : 'Issues', i, 'warning')}</Box>
             ))}
+            {t.prs.map(p => {
+              const f = prFact(p)
+              return (
+                <Box key={`pr${p.url}`} flexDirection="column">
+                  {field('PR', <Link href={p.url} label={`#${p.number}`} />)}
+                  {field('Status', f.text + (p.unverified ? ' (as last recorded; GitHub not asked)' : ''), f.tone)}
+                </Box>
+              )
+            })}
+            {t.waiting ? field('Waiting', t.waiting.split('/').pop() ?? t.waiting, 'warning') : null}
+            {t.next ? field('Next', t.next) : null}
+          </Box>
+          <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
+            {t.waitingText ? (
+              <Box flexDirection="column" marginBottom={1}>
+                <Text dimColor weight="bold">
+                  WAITING ON YOU
+                </Text>
+                <Text wrap="wrap">{t.waitingText}</Text>
+              </Box>
+            ) : null}
+            {kids.length ? (
+              <Box flexDirection="column" marginBottom={1}>
+                <Text dimColor weight="bold">
+                  {`CHILDREN · ${kids.length}`}
+                </Text>
+                {kids.map(k => taskItem(k, 0))}
+              </Box>
+            ) : null}
+            <Text dimColor weight="bold">
+              DETAILS
+            </Text>
+            {field('Folder', t.dir)}
+            {t.checkout ? field('Project', t.checkout) : null}
           </Box>
         </Box>
       )
     }
 
+    const needs = topLevel(tasks, 'needs').length
+    const shown = SECTIONS.reduce((n, [key]) => n + topLevel(tasks, key).length, 0)
+    const troubled = prs.rows.filter(r => r.trouble.length > 0 || whatTone(r.what, r.trouble) === 'error').length
     const tabs = (
-      <Box flexDirection="row">
-        <Button key="tab-tasks" hotkey="t" {...(view !== 'tasks' ? { plain: true as const } : {})} onPress={() => update($, viewAtom, () => 'tasks')}>Tasks</Button>
-        <Button key="tab-prs" hotkey="p" {...(view !== 'prs' ? { plain: true as const } : {})} onPress={() => showPrs($)}>
-          Open PRs
-        </Button>
-        <Text dimColor>{meta.error ? ` read failed: ${fit(meta.error, 40)}` : meta.at ? '' : ' reading…'}</Text>
+      <Box flexDirection="column">
+        <Box flexDirection="row" justifyContent="space-between" marginBottom={1}>
+          <Box flexDirection="row" gap={1}>
+            <Button key="tab-tasks" hotkey="t" variant={view === 'tasks' ? 'primary' : undefined} dimColor={view !== 'tasks'} onPress={() => update($, viewAtom, () => 'tasks')}>
+              {`Tasks ${shown}${needs ? ` · ${needs} !` : ''}`}
+            </Button>
+            <Button key="tab-prs" hotkey="p" variant={view === 'prs' ? 'primary' : undefined} dimColor={view !== 'prs'} onPress={() => showPrs($)}>
+              {`PRs${prs.at ? ' ' + prs.rows.length : ''}${troubled ? ` · ${troubled} !` : ''}`}
+            </Button>
+          </Box>
+          {run.isBusy || (view === 'prs' && run.isPrsBusy) ? (
+            <Text dimColor>reading…</Text>
+          ) : (
+            <Button key="refresh" hotkey="u" dimColor onPress={() => (view === 'prs' ? pokePrs($, true) : poke($))}>
+              Refresh
+            </Button>
+          )}
+        </Box>
+        {meta.error ? (
+          <Text color="warning" wrap="truncate-end">
+            {`Read failed: ${meta.error}`}
+          </Text>
+        ) : null}
       </Box>
     )
 
     if (view === 'prs') {
-      run.prsSeenAt = await $.clock.now() // the PRs list refreshes only while it is drawn
+      run.prsSeenAt = now // the PRs list refreshes only while it is drawn
+      // The repos with something to fix come first.
       const repos = [...new Set(prs.rows.map(r => r.repo))]
+        .map(repo => ({ repo, rows: prs.rows.filter(r => r.repo === repo) }))
+        .sort((a, b) => Number(b.rows.some(r => whatTone(r.what, r.trouble) === 'error')) - Number(a.rows.some(r => whatTone(r.what, r.trouble) === 'error')))
       return (
         <Box flexDirection="column">
           {tabs}
-          <Text dimColor>{prs.at ? `${prs.answered}/${prs.asked} answered by GitHub${prs.error ? ' · ' + fit(prs.error, 40) : ''}` : 'asking GitHub…'}</Text>
-          <Box flexDirection="column" overflowY="scroll">
+          {prs.error ? (
+            <Text color="warning" wrap="truncate-end">
+              {`GitHub not asked: ${prs.error}`}
+            </Text>
+          ) : null}
+          <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
+            {!prs.at ? <Text dimColor>Asking GitHub…</Text> : null}
             {prs.at && !prs.rows.length ? <Text dimColor>No open PR.</Text> : null}
-            {repos.map(repo => (
-              <Box key={`repo-${repo}`} flexDirection="column">
+            {repos.map(({ repo, rows }) => (
+              <Box key={`repo-${repo}`} flexDirection="column" marginBottom={1}>
                 <Text dimColor>{repo || '?'}</Text>
-                {prs.rows.filter(r => r.repo === repo).map(r => (
-                  <Button key={`pr-${r.url}`} plain onPress={() => open(r.tag)}>
-                    {fit(`${'  '.repeat(r.depth)}${r.depth ? '↳ ' : ''}#${r.number} ${r.task} ${r.what}${r.trouble.length ? ' · ' + r.trouble.join(', ') : ''}${r.unverified ? ' · unverified' : ''}`, width)}
+                {rows.map(r => (
+                  <Button key={`pr-${r.url}`} label={`PR #${r.number}, ${r.task}`} plain onPress={() => open(r.tag)}>
+                    {line(
+                      <Text>
+                        {'  '.repeat(r.depth)}
+                        {r.depth ? '↳ ' : ''}#{r.number} <Text weight="bold">{r.task}</Text>
+                      </Text>,
+                      '',
+                      { text: `${r.what}${r.trouble.length ? ' · ' + r.trouble.join(', ') : ''}${r.unverified ? ' · unverified' : ''}`, tone: whatTone(r.what, r.trouble) },
+                    )}
                   </Button>
                 ))}
               </Box>
             ))}
+            {prs.at ? <Text dimColor>{`${prs.answered} of ${prs.asked} answered by GitHub`}</Text> : null}
           </Box>
         </Box>
       )
     }
 
-    const row = (x: PanelTask, depth: number) => (
-      <Button key={`t${x.tag}`} plain onPress={() => open(x.tag)}>
-        {fit(`${'  '.repeat(depth)}${depth ? '↳ ' : ''}${label(x)} ${x.stage} · ${x.reason}`, width)}
-      </Button>
-    )
     const sections = SECTIONS.map(([key, title]) => {
       const top = topLevel(tasks, key)
       if (!top.length) return null
       return (
-        <Box key={`s-${key}`} flexDirection="column">
-          <Text bold>{`${title} ${top.length}`}</Text>
-          {top.flatMap(x => [row(x, 0), ...childrenOf(tasks, x.tag).map(k => row(k, 1))])}
+        <Box key={`s-${key}`} flexDirection="column" marginBottom={key === 'done' ? 0 : 1}>
+          <Text weight="bold" dimColor={key !== 'needs'} color={key === 'needs' ? 'warning' : undefined}>
+            {`${title} · ${top.length}`}
+          </Text>
+          <Box flexDirection="column" rowGap={key === 'done' ? 0 : 1}>
+            {top.map(x => (
+              <Box key={`g${x.tag}`} flexDirection="column">
+                {taskItem(x, 0)}
+                {childrenOf(tasks, x.tag).map(k => taskItem(k, 1))}
+              </Box>
+            ))}
+          </Box>
         </Box>
       )
     }).filter(Boolean)
@@ -336,7 +508,8 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {tabs}
-        <Box flexDirection="column" overflowY="scroll">
+        <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
+          {!meta.at && !meta.error ? <Text dimColor>Reading the TEMPO tasks…</Text> : null}
           {meta.at && !sections.length ? <Text dimColor>No TEMPO task running or changed in the last 24 hours.</Text> : null}
           {sections}
         </Box>
@@ -344,4 +517,3 @@ export const register: Register = on => {
     )
   })
 }
-

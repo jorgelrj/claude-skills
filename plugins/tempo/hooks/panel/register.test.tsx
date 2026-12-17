@@ -133,8 +133,10 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
   for (const surface of ['terminal', 'desktop'] as const) {
     filled.length = 0
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /NEEDS YOU/ }))?.text).toBe('NEEDS YOU 1')
-    expect((await ui.find({ type: 'Text', text: /RUNNING/ }))?.text).toBe('RUNNING 1')
+    expect((await ui.find({ type: 'Text', text: /NEEDS YOU/ }))?.text).toBe('NEEDS YOU · 1')
+    expect((await ui.find({ type: 'Text', text: /^RUNNING/ }))?.text).toBe('RUNNING · 1')
+    expect((await ui.find({ key: 'tc00000000001' }))?.text).toMatch(/^■ app\/C-1 App part\s+waits on you/)
+    expect((await ui.find({ key: 'tab-tasks' }))?.text).toBe('Tasks 2 · 1 !')
     await ui.press({ key: 'tc00000000001' })
     expect(await ui.find({ type: 'Text', text: /Which way/ })).toBeDefined()
     await ui.press({ key: 'resume' })
@@ -143,7 +145,7 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
     await ui.press({ key: 'tab-prs' })
     await clock.settle()
     expect(runs.some(r => r[0] === 'prs')).toBe(true)
-    expect(await ui.find({ type: 'Button', text: /#7 T-2 CI red/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /#7 T-2\s+CI red/ })).toBeDefined()
     expect(runs.every(r => r[0] === 'list' || r[0] === 'prs')).toBe(true) // reads only
     await ui.press({ key: 'tab-tasks' })
     await ui.unmount()
