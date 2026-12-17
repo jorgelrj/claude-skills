@@ -14,5 +14,6 @@
     "code-review",
     "qa"
   ],
-  "repository": "https://github.com/jorgelrj/claude-skills"
+  "repository": "https://github.com/jorgelrj/claude-skills",
+  "types": "./types/index.d.ts"
 }
