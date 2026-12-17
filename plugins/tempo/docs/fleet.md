@@ -23,8 +23,8 @@ add a CSV download to the reports page
 
 1. The batch is triaged with the triage rubric: lane, flow (feature, bug or plan), and the order items must run in (`--after`, `--stack-on`) when two touch the same files.
 2. Every question that needs you (NEEDS-JORGE) is asked once, in one message.
-3. On your yes, each item starts as a worker. Each runs on autopilot (`--auto` is always added; `--explain` is refused, since a worker cannot stop to explain, and so is `--onto`, which starts no task the fleet could follow: adjust a PR by hand with `/tempo:feature --onto`).
-4. You get a notification when a worker waits on you, stalls or ends.
+3. On your yes, each item starts as a worker. Each runs on autopilot (`--auto` is always added, and so is `--no-explain`, so `task.explain` in config never stops a worker; `--explain` is refused, since a worker cannot stop to explain, and so is `--onto`, which starts no task the fleet could follow: adjust a PR by hand with `/tempo:feature --onto`).
+4. You get a notification when a worker waits on you, stalls or ends. `start`, `answer` and `resume` end with a `NOTIFY:` line, the `status --wait <KEY>` command to run in the background; `/tempo:fleet` runs it each time.
 
 `--repo DIR` starts the workers in another checkout, or in a TEMPO workspace root (a folder with `.tempo/workspace.yaml`, not itself a git repo): the workers then run workspace tasks there, with the workspace's config. A worker `--after` a workspace worker starts once that workspace's children have their PRs at CI-WAIT, or once it is DONE. `--backend hc|tmux|headless` forces one backend for the batch.
 
@@ -34,11 +34,11 @@ The backend is picked at start and recorded per worker. `fleet.backend` or `--ba
 
 | Backend | Chosen when | The session | Attach |
 |---|---|---|---|
-| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>` | `hc attach <terminal>` |
+| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>`. With the Herdr window open, the terminal is a space named after the key; else a background terminal. Ending the worker closes its space unless you opened another tab there | the space in the Herdr window, or `hc attach <terminal>` |
 | tmux | `tmux` is on PATH | an interactive `claude` session in `tempo-fleet-<KEY>` (a key with a `.` gets a short hash after it, so no two keys share a session) | `tmux attach -t <session>` (`status KEY` prints it) |
 | headless | neither | `claude -p --output-format stream-json`, which ends when the run stops | `claude --resume <session id>` |
 
-`/tempo:fleet status <KEY>` prints the attach line for that worker.
+`start` and `/tempo:fleet status <KEY>` print where to see that worker.
 
 Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so a worker session in any repo loads it.
 

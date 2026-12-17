@@ -5,6 +5,14 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Unreleased
+
+Fixes from a real `/tempo:fleet` run (#178, #179, #183).
+
+- **No fleet worker stops at GATE-EXPLAIN.** `task.explain: true` in config turned GATE-EXPLAIN on for every worker, on autopilot too, and only the `--explain` flag was refused. `fleet start` now adds `--no-explain` to every worker.
+- **hc workers show in the Herdr window.** A worker on the hc backend opens as a space named after its key (`herdr-app do space.new`) and its terminal carries the usual `tempo-fleet` labels, so status, answer and stop work the same. If the window does not answer, the worker runs as a background terminal (`hc run --bg`). Ending a worker closes its space only when the worker's terminal is the only one in it. If a space may have started but cannot be found again, the worker is not started a second time. `start` and `status KEY` say where to see the worker.
+- **Notifiers are armed again after answer and resume.** A notifier fires once. After `fleet answer`, the session did not arm it again, so two workers ended unreported. `start`, `answer` and `resume` now end with a `NOTIFY:` line, the exact `status --wait <KEY>` command to run in the background, and `/tempo:fleet` runs it each time.
+
 ## The panel looks like keel-ai's Ships panel (0.45.0)
 
 Jorge asked on 2026-12-17 for the panel to look as close as possible to keel-ai's Ships panel. Mostly the look changed: what the panel reads and what its actions do stay the same (they only fill the prompt or copy). One addition: Refresh (`u`) on the Open PRs tab asks at once instead of waiting up to 3 minutes; `tempo_dash.py prs` still asks GitHub about a PR at most once every 120 s.

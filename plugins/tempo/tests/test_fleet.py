@@ -85,6 +85,8 @@ sys.exit(2)
 
 # The Herdr window. `do space.new {json}` makes a space whose one terminal lands in the fake hc's state (unlabelled,
 # as Herdr makes it), and prints {space, tab, terminal}. With the window closed it refuses, as the real one does.
+# `ls` lists the open spaces, a space's `extra` terminals as a second tab (one the user opened). `new_fails` makes the
+# space and then fails, as a timeout would; `ls_down_after_new` makes every `ls` after a space.new fail.
 HERDR = r'''#!PY
 import json, os, sys
 d = os.environ["FAKE"]
@@ -94,6 +96,18 @@ a = sys.argv[1:]
 open(os.path.join(d, "herdr-calls.txt"), "a").write(json.dumps(a) + "\n")
 if not s.get("up"):
     sys.stderr.write("herdr-app: Connection refused (is the window open?)"); sys.exit(1)
+if a[:1] == ["ls"]:
+    if s.get("ls_down"):
+        sys.stderr.write("herdr-app: Connection refused"); sys.exit(1)
+    out = []
+    for sp, v in s["spaces"].items():
+        if sp in s["closed"]:
+            continue
+        tabs = [{"id": "tb1", "terminals": [{"terminal": v["terminal"]}]}]
+        if v.get("extra"):
+            tabs.append({"id": "tb2", "terminals": [{"terminal": x} for x in v["extra"]]})
+        out.append({"id": sp, "name": v["name"], "tabs": tabs})
+    print(json.dumps({"spaces": out})); sys.exit(0)
 hf = os.path.join(d, "hc.json")
 h = json.load(open(hf)) if os.path.exists(hf) else {"next": 1, "terms": {}, "sent": [], "down": False}
 if a[:2] == ["do", "space.new"]:
@@ -103,7 +117,11 @@ if a[:2] == ["do", "space.new"]:
     h["terms"][t] = {"address": t, "name": None, "cwd": o.get("folder"), "labels": {}, "argv": o.get("argv"),
                      "opts": [], "state": "live", "status": "working", "turn": 1, "screen": ""}
     s["spaces"][sp] = {"name": o.get("name"), "terminal": t, "args": o}
+    if s.get("ls_down_after_new"):
+        s["ls_down"] = True
     json.dump(h, open(hf, "w")); json.dump(s, open(f, "w"))
+    if s.get("new_fails"):
+        sys.stderr.write("herdr-app: timed out"); sys.exit(1)
     print(json.dumps({"space": sp, "tab": "tb1", "terminal": t})); sys.exit(0)
 if a[:2] == ["do", "space.close"]:
     o = json.loads(a[2])
@@ -238,7 +256,13 @@ class Base(unittest.TestCase):
             p.chmod(0o755)
         self.repo = self.tmp / "repo"
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
-        self.env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
+        # no folder holding a real hc or herdr-app is on the tests' PATH: no test can reach a real terminal or window
+        real = [x for x in os.environ["PATH"].split(os.pathsep)
+                if x and not any(os.path.exists(os.path.join(x, n)) for n in ("hc", "herdr-app"))]
+        path = os.pathsep.join([str(self.bin), *real])
+        for n in ("hc", "herdr-app"):
+            self.assertEqual(shutil.which(n, path=path), str(self.bin / n))
+        self.env = {**os.environ, "PATH": path, "FAKE": str(self.fake),
                     "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "STATE_PY": str(SCRIPTS / "tempo_state.py"),
                     "TEMPO_FLEET_POLL": "0.2", "TEMPO_FLEET_LIMIT_MARGIN": "0", "TEMPO_FLEET_CI_MAX": "5",
                     "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home")}
@@ -293,8 +317,13 @@ class Base(unittest.TestCase):
     def hc(self):
         return json.loads((self.fake / "hc.json").read_text())
 
-    def herdr_up(self):
-        (self.fake / "herdr.json").write_text(json.dumps({"up": True, "spaces": {}, "closed": []}))
+    def herdr_up(self, **fields):
+        (self.fake / "herdr.json").write_text(json.dumps({"up": True, "spaces": {}, "closed": [], **fields}))
+
+    def set_herdr(self, **fields):
+        h = self.herdr()
+        h.update(fields)
+        (self.fake / "herdr.json").write_text(json.dumps(h))
 
     def herdr(self):
         return json.loads((self.fake / "herdr.json").read_text())
@@ -499,8 +528,51 @@ class Herdr(Base):
         self.assertIsNone(rec.get("space"))
         t = self.hc()["terms"][rec["terminal"]]
         self.assertIn("--bg", t["opts"])
+        # the space's claude already started with its session id: the fallback gets a new one, and the record keeps it
+        space_sid = (a := self.herdr()["spaces"]["sp1"]["args"]["argv"])[a.index("--session-id") + 1]
+        sid = t["argv"][t["argv"].index("--session-id") + 1]
+        self.assertNotEqual(sid, space_sid)
+        self.assertEqual((rec["session_id"], rec["runs"][-1]["session_id"]), (sid, sid))
         self.assertEqual(t["labels"]["tempo-fleet"], "PD-8")
         self.assertIn(f"hc attach {rec['terminal']}", out)
+
+
+    def test_ending_a_worker_whose_space_holds_another_tab_leaves_the_space_open(self):
+        self.herdr_up()
+        self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
+        h = self.herdr()
+        h["spaces"]["sp1"]["extra"] = ["t9"]  # a shell the user opened beside the worker
+        (self.fake / "herdr.json").write_text(json.dumps(h))
+        t = tempo_fleet.load("PD-7")["terminal"]
+        self.fleet("stop", "PD-7")
+        self.assertNotIn(t, self.hc()["terms"])  # the worker's terminal ends
+        self.assertEqual(self.herdr()["closed"], [])  # the space and the user's tab stay
+
+    def test_a_worker_whose_terminal_is_gone_still_has_its_space_closed(self):
+        self.herdr_up()
+        self.fleet("start", "PD-6", "--repo", self.repo, "--", "add a thing")
+        s = self.hc()
+        s["terms"].clear()
+        (self.fake / "hc.json").write_text(json.dumps(s))
+        self.fleet("stop", "PD-6")
+        self.assertEqual(self.herdr()["closed"], ["sp1"])  # else a relaunch would open a second space of that name
+
+    def test_a_space_new_that_fails_after_making_the_space_closes_only_that_new_space(self):
+        # a space of the same name the user already had is older: it stays
+        self.herdr_up(new_fails=True, spaces={"sp0": {"name": "PD-5", "terminal": "t99", "args": {}}})
+        out = self.fleet("start", "PD-5", "--repo", self.repo, "--", "add a thing")
+        self.assertIn("PD-5  RUNNING", out)
+        self.assertEqual(self.herdr()["closed"], ["sp2"])
+        rec = tempo_fleet.load("PD-5")
+        self.assertIn("--bg", self.hc()["terms"][rec["terminal"]]["opts"])  # the background terminal instead
+
+    def test_a_space_new_that_fails_when_the_spaces_cannot_be_listed_again_starts_nothing_more(self):
+        self.herdr_up(new_fails=True, ls_down_after_new=True)
+        self.fleet("start", "PD-4", "--repo", self.repo, "--", "add a thing")
+        rec = self.until("PD-4", {"STALLED"})
+        self.assertIn("could not list the Herdr spaces", rec["reason"])
+        calls = [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()]
+        self.assertNotIn("run", calls)  # never a second copy next to one that may run unlabelled
 
 
 class Hc(Base):

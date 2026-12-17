@@ -563,8 +563,14 @@ class Hc:
         got, why = self.open_space(rec, argv, labels)
         if got:
             return got
+        sid = None
         if why:
             log(rec["key"], f"no Herdr space ({why}): a background terminal instead")
+            # a space that was made may have started claude with this session id: never run a second one on it
+            if "--session-id" in argv:
+                sid = str(uuid.uuid4())
+                argv = list(argv)
+                argv[argv.index("--session-id") + 1] = sid
         name = self.term_name(rec["key"])
         cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"],
                *[x for lb in labels for x in ("--label", lb)],
@@ -576,35 +582,54 @@ class Hc:
             address = json.loads(r.stdout)["address"]
         except (ValueError, KeyError, TypeError):
             raise RuntimeError(f"hc run printed no address: {r.stdout.strip()[:300]}")
-        return {"terminal": address, "name": name, "space": None}
+        got = {"terminal": address, "name": name, "space": None}
+        if sid:
+            got["session_id"] = sid
+        return got
 
     def open_space(self, rec, argv, labels):
         """The worker as a space named <KEY> in the Herdr window, its terminal labelled as `hc run` would label it.
-        (got, None) when it opened; (None, why) when the window did not answer or the terminal could not be labelled
-        (that space is closed: a worker without its labels is one the fleet would never touch again)."""
+        (got, None) when it opened; (None, why) when the window did not answer or the terminal could not be labelled.
+        A space it made that way is closed, since a worker without its labels is one the fleet would never touch
+        again. RuntimeError when such a space may run and cannot be found: a background terminal next to it would be
+        a second copy of the worker."""
         app = shutil.which("herdr-app")
         if not app:
             return None, None
+        before = herdr_spaces()
+        if before is None:
+            return None, "herdr-app ls did not answer"
         # argv only, never `task`: Claude shows a `task` as its first message and never runs it
         spec = {"name": rec["key"], "folder": rec["cwd"], "argv": argv, "focus": False}
         r = run([app, "do", "space.new", json.dumps(spec)], timeout=60)
-        if r.returncode != 0:
-            return None, f"herdr-app space.new: {(r.stderr or r.stdout).strip()[:200]}"
-        try:
-            out = json.loads(r.stdout)
-            space, terminal = (_ref(out.get(k)) for k in ("space", "terminal"))
-        except (ValueError, AttributeError):
-            space = terminal = None
+        space = terminal = None
+        if r.returncode == 0:
+            try:
+                out = json.loads(r.stdout)
+                space, terminal = (_ref(out.get(k)) for k in ("space", "terminal"))
+            except (ValueError, AttributeError):
+                pass
         if terminal:
-            r = run(["hc", "label", terminal, *labels], timeout=30)
-            if r.returncode == 0:
+            lr = run(["hc", "label", terminal, *labels], timeout=30)
+            if lr.returncode == 0:
                 return {"terminal": terminal, "name": rec["key"], "space": space}, None
-            why = f"hc label {terminal} failed: {(r.stderr or r.stdout).strip()[:200]}"
+            why = f"hc label {terminal} failed: {(lr.stderr or lr.stdout).strip()[:200]}"
+        elif r.returncode != 0:
+            why = f"herdr-app space.new: {(r.stderr or r.stdout).strip()[:200]}"
         else:
             why = f"herdr-app space.new printed no terminal: {r.stdout.strip()[:200]}"
         if space:
             close_space(space)
-        elif terminal:
+            return None, why
+        # space.new may have made the space anyway (a timeout): close the spaces named KEY that are new since then
+        after = herdr_spaces()
+        if after is None:
+            raise RuntimeError(f"{why}; could not list the Herdr spaces again to close one it may have made, so no "
+                               f"second copy starts: look for a space named {rec['key']} in the Herdr window")
+        new = [i for i, (n, _) in after.items() if i not in before and n == rec["key"]]
+        for i in new:
+            close_space(i)
+        if not new and terminal:
             run(["hc", "kill", terminal], timeout=60)
         return None, why
 
@@ -660,14 +685,17 @@ class Hc:
         return r.returncode == 0 or now() - start >= 1
 
     def end(self, rec):
-        info = self.info(rec)
-        if info is None:
-            return
-        if info.get("state") == "live":
-            run(["hc", "kill", rec["terminal"]], timeout=60)
-        run(["hc", "rm", rec["terminal"]], timeout=30)
-        if rec.get("space"):  # the space the fleet opened for this terminal, which carried this run's labels
-            close_space(rec["space"])
+        info = self.info(rec)  # NotOurs: neither the terminal nor its space is touched
+        # The space the fleet opened for this run's terminal is closed only while that terminal is all it holds:
+        # closing a space ends every terminal in it, and the user may have opened a tab there.
+        space = rec.get("space")
+        close = bool(space) and space_holds_only(space, rec.get("terminal"))
+        if info is not None:
+            if info.get("state") == "live":
+                run(["hc", "kill", rec["terminal"]], timeout=60)
+            run(["hc", "rm", rec["terminal"]], timeout=30)
+        if close:
+            close_space(space)
 
     def attach(self, rec):
         if rec.get("space"):
@@ -680,6 +708,30 @@ def _ref(v):
     if isinstance(v, dict):
         v = v.get("id") or v.get("terminal") or v.get("address")
     return v if isinstance(v, str) and v else None
+
+
+def herdr_spaces():
+    """{space id: (name, [its terminals])} from `herdr-app ls`, None when it does not answer."""
+    app = shutil.which("herdr-app")
+    if not app:
+        return None
+    r = run([app, "ls"], timeout=30)
+    if r.returncode != 0:
+        return None
+    try:
+        return {sp["id"]: (sp.get("name"), [t.get("terminal") for tab in sp.get("tabs") or []
+                                            for t in tab.get("terminals") or []])
+                for sp in json.loads(r.stdout).get("spaces") or []}
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def space_holds_only(space, terminal):
+    """True when the space is open and holds no terminal but this one (or none)."""
+    spaces = herdr_spaces()
+    if not spaces or space not in spaces:
+        return False
+    return set(spaces[space][1]) <= {terminal}
 
 
 def close_space(space):
@@ -940,9 +992,11 @@ def launch(rec, message=None):
         return rec
     with Locked(rec["key"]):
         cur = load(rec["key"]) or rec
+        session = got.get("session_id") or session  # the backend may have needed a new one (Hc.launch)
         cur["runs"] = (cur.get("runs") or []) + [{"start": now(), "backend": rec["backend"], "terminal": got["terminal"],
                                                   "session_id": session, "message": message[:300]}]
-        cur.update(launched=now(), by_you=None, **{k: v for k, v in got.items() if k in ("terminal", "pid", "log_offset", "name", "space")})
+        cur.update(launched=now(), by_you=None, **{k: v for k, v in got.items()
+                                                   if k in ("terminal", "pid", "log_offset", "name", "space", "session_id")})
         if cur.get("status") == "STARTING":
             cur.update(status="RUNNING", reason=None, pending=None)
         else:  # an answer came in while the session started (wake recorded a RELAUNCH): keep it, the next tick runs it
