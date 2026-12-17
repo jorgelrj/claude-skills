@@ -22,7 +22,8 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     tree: the orchestrator passes it only after `tempo_config.py bars` printed BARS: NONE for every
                     path changed since the QA head (3.12), and the comment's footer says only docs changed after QA.
                     --standalone: a /tempo:qa report on a PR TEMPO may not own (orchestrator 12): a FAIL report is
-                    posted too, its heading names the result and says it is a report, and nothing was fixed. --labels is a JSON
+                    posted too, its heading names the result and says it is a report, and nothing was fixed; its marker
+                    carries the QA task's id (<task>'s folder name), so it is a comment of its own. --labels is a JSON
                     object that
                     translates the comment's fixed words (the keys `labels` prints) into the project's `language`;
                     a key it leaves out stays English, and each value keeps the English one's {placeholders}.
@@ -136,6 +137,7 @@ LEAKS = [
     (re.compile(r"\bT-\d{3,}\b"), "local task id"),
     (re.compile(r"\bWO-\d+\b"), "work order id"),
     (re.compile(r"\bESC-\d+\b"), "escalation id"),
+    (re.compile(r"\b(?:QA|INV)-[A-Z][A-Z0-9]*-\d+(?:-\d+)?\b"), "local QA or investigation id"),
 ]
 TEMPO_PATH = re.compile(r"""[^\s'"()\[\]<>`]*\.tempo/[^\s'"()\[\]<>`]*""")
 
@@ -463,7 +465,9 @@ def render(args):
             prepared[rel] = {"kind": "local", "note": labels["not_attached"]}
         else:
             prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
-    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed, getattr(args, "standalone", False))
+    # a /tempo:qa report is its own comment: its QA id joins the marker (QA-AV-12 and QA-AV-12-2 at one head differ)
+    standalone = Path(args.task).absolute().name if getattr(args, "standalone", False) else False
+    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone)
     footer = f"\n---\n\n{footer}\n" if footer else ""   # after the cut too: it says what QA did not see
     body = compose(*ctx, labels=labels)
     if len(body) + len(footer) > BODY_LIMIT:
@@ -482,8 +486,11 @@ def render(args):
     return 3 if found else 0
 
 
-def marker(rep, tbranch, joint):
-    key = f"{tbranch}|{'joint' if joint else 'task'}|r{rep['round']}|{rep['head']}"
+def marker(rep, tbranch, joint, standalone=None):
+    """The idempotency marker post looks for. A task's own QA comment: branch, round and head. A /tempo:qa report
+    (standalone, the QA task's id): that id too, so it never matches the owning task's comment or an earlier QA."""
+    kind = f"qa:{standalone}" if standalone else ("joint" if joint else "task")
+    key = f"{tbranch}|{kind}|r{rep['round']}|{rep['head']}"
     return f"<!-- qa-evidence {hashlib.sha1(key.encode()).hexdigest()[:16]} -->"
 
 
@@ -527,7 +534,7 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone
     title = L["joint_qa"] if joint else L["qa"]
     heading = (L["standalone_heading"].format(title=title, result=rep["result"], passed=passed, total=total, round=rep["round"])
                if standalone else L["heading"].format(title=title, passed=passed, total=total, round=rep["round"]))
-    out = [marker(rep, tbranch, joint),
+    out = [marker(rep, tbranch, joint, standalone or None),
            "## " + heading,
            ""] + ([L["standalone_note"], ""] if standalone else []) + [
            L["checked"].format(head=head, of_branch=L["of_branch"].format(branch=f"`{tbranch}`") if tbranch else ""),
