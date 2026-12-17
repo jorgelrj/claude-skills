@@ -5,6 +5,10 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Unreleased
+
+- **A multi-word command kept in a shell variable is denied before it runs (#176).** The orchestrator kept writing `C="uv run --quiet .../tempo_config.py"; $C check`. zsh does not split a variable into words, so the call failed with "no such file or directory", although SKILL.md 0.5.1 forbids it. `guard_spawn.py` now denies running a variable that the same command set to several words, in every session (the first config call comes before any task is registered), and its reason gives the command written out in full and the shell-function form. `${=C}`, `eval "$C ..."` and a variable used as an argument still pass. Plugin `bin/` wrappers were not used: they would make only `<cfg>` and `<state>` one word, while `<run> --task ...` and the other scripts stay multi-word.
+
 ## Fleet workers skip GATE-EXPLAIN, open in Herdr, re-arm their notifiers (0.46.1)
 
 Fixes from a real `/tempo:fleet` run (#178, #179, #183, #184).

@@ -855,6 +855,47 @@ class Guard(Base):
         for cmd in allow:
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
+    def test_a_variable_run_as_a_command_is_denied_in_every_session(self):
+        # zsh does not split $C into words, so `C="uv run ..."; $C check` looks for a program named "uv run ..." (#176).
+        # The orchestrator's first <cfg> call runs before any task is registered, so this holds outside TEMPO sessions too.
+        issue = 'C="uv run --quiet /p/skills/config/scripts/tempo_config.py"; cd /r; $C ticket --repo /r'
+        deny = (issue, 'S="python3 /p/tempo_state.py"\n$S show .tempo/T-001', "C='uv run x.py'; ${C} check",
+                'C="uv run x.py" && "$C" check', 'export C="uv run x.py"; $C check', 'C="uv run x.py"; cd /r && $C check',
+                'C="uv run x.py"; for r in a b; do $C check $r; done', 'C="uv run x.py"; out=$($C check); echo $out',
+                'C="uv run x.py"; echo hi | $C check', 'C="uv run x.py"; if $C check; then echo ok; fi',
+                'C="uv run x.py"; time $C check', 'C="uv run x.py"; X=1 $C check', 'C=uv\\ run; $C x.py',
+                'R="python3 /p/tempo_run.py --task /t"; $R --in /w -- npm test')
+        for cmd in deny:
+            out = json.loads(self.hook(cmd))["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            self.assertIn("zsh", out["permissionDecisionReason"])
+        out = json.loads(self.hook(issue))["hookSpecificOutput"]["permissionDecisionReason"]
+        # the reason gives the two rewrites that work, spelled out for this very variable
+        self.assertIn("uv run --quiet /p/skills/config/scripts/tempo_config.py ticket", out)
+        self.assertIn('c() { uv run --quiet /p/skills/config/scripts/tempo_config.py "$@"; }; c ...', out)
+        tool = self.tmp / "My Tools" / "tool"
+        tool.parent.mkdir()
+        tool.write_text("")
+        allow = ("uv run --quiet /p/tempo_config.py check --repo /r",
+                 # the rewrites the orchestrator (0.5.1) and the reason give
+                 'cfg() { uv run --quiet /p/tempo_config.py "$@"; }; cfg check', 'C="uv run x.py"; ${=C} check',
+                 'C="uv run x.py"; eval "$C check"',
+                 # a variable that is not the command: an argument, a single word, one this command did not set
+                 'R="python3 /p/tempo_run.py --task /t"; echo $R', "T=/abs/.tempo/T-001; python3 /p/tempo_state.py show $T",
+                 "PY=/usr/bin/python3; $PY x.py", "$EDITOR notes.md", 'C="uv run x.py"\nC=uv\n$C x.py',
+                 'C="uv run x.py" env | grep C', 'git commit -m "C=\\"a b\\"; $C x"', f'P="{tool}"; "$P" -v',
+                 "python3 /p/tempo_state.py watch .tempo/T-001 --file /o")
+        for cmd in allow:
+            self.assertEqual(self.hook(cmd), "", cmd)
+        task = self.tmp / "repo" / ".tempo" / "T-001"  # in a TEMPO session it answers the same way
+        task.mkdir(parents=True)
+        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        (self.tmp / "cache" / "sessions").mkdir(parents=True)
+        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
+        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+        self.assertIn("zsh", self.hook(issue, TEMPO_OWNER="4242"))
+        self.assertEqual(self.hook("python3 /p/tempo_state.py watch .tempo/T-001 --file /o", bg=True, TEMPO_OWNER="4242"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

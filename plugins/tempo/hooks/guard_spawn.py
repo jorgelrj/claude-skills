@@ -25,7 +25,13 @@ prompt ("Dangerous rm operation on possibly-empty variable path"), which reaches
 the agent, and on 2026-11-30 a QA agent's run stopped on it again and again (issue #132).
 The hook runs first and its deny reason tells the agent how to rewrite it, so Jorge never sees it.
 
-Outside TEMPO sessions it does nothing. Any error in the hook lets the command through.
+In every session, TEMPO or not, it denies running a shell variable that this same command set to several words:
+`C="uv run --quiet .../tempo_config.py"; $C check`. zsh does not split a variable into words, so the call fails
+with "no such file or directory"; the orchestrator kept doing it despite its SKILL's rule (issue #176), often in its
+first config call, before any task is registered. The reason says to write the command out in full or to use a
+shell function. `${=C}`, `eval` and a variable used as an argument pass.
+
+Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
 """
 import json
 import os
@@ -60,6 +66,7 @@ def detaches(command):
 # keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
 # A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
 # when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
+ASSIGN = re.compile(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=")
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc"}
 WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
             "setsid", "ionice", "pkexec", "runuser", "xargs"}
@@ -164,11 +171,12 @@ def _risky(word, expanded=False):
     return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
 
 
-def _check(words, depth, expanded=False):
+def _head(words):
+    """The index of the word a simple command runs: past keywords, VAR=x assignments and wrappers with their options."""
     i, n = 0, len(words)
     while i < n:
         w = words[i]
-        if w in KEYWORDS or re.match(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=", w):
+        if w in KEYWORDS or ASSIGN.match(w):
             i += 1
             continue
         if w in WRAPPERS:
@@ -178,6 +186,11 @@ def _check(words, depth, expanded=False):
                 i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
             continue
         break
+    return i
+
+
+def _check(words, depth, expanded=False):
+    i, n = _head(words), len(words)
     if i >= n:
         return None
     name = os.path.basename(words[i].lstrip("\\"))
@@ -229,12 +242,53 @@ def unguarded_rm(command, depth=0, expanded=False):
     return None
 
 
+DECLARE = {"export", "local", "typeset", "declare", "readonly"}
+RUNS_VAR = re.compile(r'"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?')
+
+
+def var_command(command):
+    """(name, value, rest) when a simple command runs a variable this command set to several words, else None.
+
+    `C="uv run x.py"; $C check` works in bash but not in zsh, which does not split a variable into words (#176).
+    Only a variable set in this same command counts (shell state does not outlive a Bash call), and only where it is
+    the command run: `echo $C`, `${=C}` and `eval "$C ..."` pass. A value that names a file (a path with a space) passes."""
+    seen = {}
+    for words in _commands(_blank_heredocs(command)):
+        assigns = words[1:] if words[0] in DECLARE else words
+        if all(ASSIGN.match(w) for w in assigns):
+            for w in assigns:
+                name, raw = w.split("=", 1)
+                seen[name.rstrip("+")] = re.sub(r"\\(.)", r"\1", re.sub(r"""(?<!\\)['"]""", "", raw)).strip()
+            continue
+        i = _head(words)
+        m = RUNS_VAR.fullmatch(words[i]) if i < len(words) else None
+        name = m and (m.group(1) or m.group(2))
+        value = seen.get(name) if name else None
+        if value and re.search(r"\s", value) and not os.path.exists(value):
+            return name, value, " ".join(words[i + 1:])
+    return None
+
+
 def main():
     try:
         data = json.load(sys.stdin)
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
+        hit = var_command(command)
+        if hit:
+            name, value, rest = hit
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    f"TEMPO guard: `${name}` runs the shell variable {name}, which holds several words ({value}). zsh does "
+                    f"not split a variable into words, so it looks for one program named \"{value}\" and fails. Write the "
+                    f"command out in full instead ({value} {rest}), or define a shell function in the same command: "
+                    f'{name.lower()}() {{ {value} "$@"; }}; {name.lower()} ... Do not ask the user.'
+                ),
+            }}))
+            return 0
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
         rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
         if not kills and not rm:
