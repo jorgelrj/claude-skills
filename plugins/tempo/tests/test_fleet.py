@@ -574,6 +574,17 @@ class Herdr(Base):
         calls = [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()]
         self.assertNotIn("run", calls)  # never a second copy next to one that may run unlabelled
 
+    def test_a_relaunch_that_stalls_forgets_the_space_it_closed(self):
+        self.herdr_up(spaces={"sp1": {"name": "K-1", "terminal": "t1", "args": {}}}, new_fails=True, ls_down_after_new=True)
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "name": None, "cwd": str(self.repo), "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"},
+            "argv": [], "opts": [], "state": "exited", "status": "done", "turn": 1, "screen": ""}}}))
+        tempo_fleet.launch(self.record(terminal="t1", space="sp1", status="RELAUNCH"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "STALLED")
+        self.assertIn("sp1", self.herdr()["closed"])
+        self.assertIsNone(rec.get("space"))  # status never points at a space that is gone
+
 
 class Hc(Base):
     def test_a_question_is_noticed_notified_and_the_answer_typed_into_the_session(self):

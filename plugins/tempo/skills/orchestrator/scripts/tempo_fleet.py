@@ -987,7 +987,7 @@ def launch(rec, message=None):
     except (RuntimeError, OSError) as e:
         log(rec["key"], f"launch failed: {e}")
         # no session runs: an old run's terminal or pid is not this run's (session_step and wake start a new one)
-        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None) or rec
+        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None, space=None) or rec
         tell(rec, "STALLED", f"launch failed: {e}")
         return rec
     with Locked(rec["key"]):
