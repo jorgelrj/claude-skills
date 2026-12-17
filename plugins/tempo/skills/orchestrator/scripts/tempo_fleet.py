@@ -869,11 +869,40 @@ def wake(rec, words=None):
                 b.send(rec, message)
                 log(rec["key"], f"sent: {message[:200]}")
                 return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
-                              notified=None, answered=answered) or rec
+                              notified=None, answered=answered, answer=words) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     return update(rec["key"], status="RELAUNCH", pending=message, limit_until=None, notified=None, wake=True,
-                  answered=answered) or rec
+                  answered=answered, answer=words) or rec
+
+
+def stop_for_jorge(rec, st, ended=False):
+    """state.json waits on Jorge: report it and wait for his answer. Never resume such a task without words."""
+    line = waiting_line(rec, st) or st.get("next") or "a question"
+    reason = line + (" (session ended; the answer starts a new one)" if ended else "")
+    rec = update(rec["key"], status="WAITING", reason=reason, limit_until=None) or rec
+    tell(rec, "WAITING", line)
+    return rec
+
+
+def unanswered(rec, st):
+    """The question state.json waits on, unless Jorge's answer to it is already on its way."""
+    q = asked(st)
+    return q if q and rec.get("answered") != q else None
+
+
+def wake_after_limit(rec):
+    """The usage limit reset. A task that waits on Jorge is never resumed bare: a bare resume would take a
+    COSTLY stop's recommendations as his answer. Resend his answer when the limit cut its run short, else
+    report the question again and wait for him."""
+    rec = load(rec["key"]) or rec
+    st = task_state(rec)
+    q = asked(st)
+    if q and rec.get("answered") == q and rec.get("answer"):
+        return wake(rec, rec["answer"])
+    if q:
+        return stop_for_jorge(rec, st)
+    return wake(rec)
 
 
 def ci_step(rec, st):
@@ -919,7 +948,9 @@ def tick(rec):
     if status == "LIMIT":
         if (rec.get("limit_until") or 0) > now():
             return max(0.0, min(rec["limit_until"] - now(), poll_seconds(rec)))
-        wake(rec)
+        rec = wake_after_limit(rec)
+        if rec["status"] == "WAITING" and rec["backend"] == "headless":
+            return None  # an answer starts the next run
         return poll_seconds(rec)
     if rec["backend"] == "headless":
         return headless_step(rec)
@@ -945,14 +976,16 @@ def headless_step(rec):
     else:  # this run's log was read when it ended (e.g. it stopped at CI-WAIT): count nothing twice
         info = {"limit": False, "resets_at": None, "error": None}
     st = task_state(rec)
-    if info["limit"]:
-        return handle_limit(rec, info["resets_at"])
     if st and st.get("status") in TASK_ENDED:
         return finish(rec, st)
+    # A stop for Jorge outranks a usage limit: the task waits on him, not on the reset.
+    if unanswered(rec, st):
+        stop_for_jorge(rec, st)
+        return None
+    if info["limit"]:
+        return handle_limit(rec, info["resets_at"])
     if st and st.get("status") == "WAITING-ON-JORGE":
-        line = waiting_line(rec, st) or st.get("next") or "a question"
-        rec = update(rec["key"], status="WAITING", reason=line) or rec
-        tell(rec, "WAITING", line)
+        stop_for_jorge(rec, st)
         return None
     if st and st.get("stage") == "CI-WAIT" and rec["fleet"].get("ci_detach", True):
         update(rec["key"], status="CI-WAIT", reason=st.get("next"))
@@ -990,12 +1023,14 @@ def session_step(rec):
             pass
         hit, reset = screen_limit(screen)
         rec = end_run(rec)
+        # A stop for Jorge outranks a usage limit: the task waits on him, not on the reset.
+        if unanswered(rec, st):
+            stop_for_jorge(rec, st, ended=True)
+            return None
         if hit:
             return handle_limit(update(rec["key"], terminal=rec.get("terminal")) or rec, reset)
         if st and st.get("status") == "WAITING-ON-JORGE":
-            line = waiting_line(rec, st) or "a question"
-            rec = update(rec["key"], status="WAITING", reason=line + " (session ended; the answer starts a new one)") or rec
-            tell(rec, "WAITING", line)
+            stop_for_jorge(rec, st, ended=True)
             return None
         where = f"at {st['stage']}" if st else "before the task folder existed"
         rec = update(rec["key"], status="STALLED", reason=f"the session ended {where}") or rec

@@ -496,6 +496,22 @@ class Hc(Base):
         self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
         self.assertTrue(d.exists())
 
+    def test_an_ended_session_that_waits_on_you_is_waiting_even_with_a_limit_on_screen(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "exited",
+            "status": "done", "turn": 4, "screen": "some work\n\nYou've hit your limit · resets 3pm (UTC)\n"}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation: COSTLY\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}], task="T-001", task_dir=str(d),
+                          fleet={**tempo_fleet.DEFAULTS, "limit_wait_minutes": 0, "limit_max_hours": 48})
+        self.assertIsNone(tempo_fleet.tick(rec))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING")
+        self.assertIn("the answer starts a new one", rec["reason"])
+        self.assertEqual(rec.get("limits_hit") or 0, 0)
+        self.assertEqual(self.hc()["sent"], [])
+
     def test_a_limit_past_the_cap_or_the_retries_stops_for_you(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
@@ -707,6 +723,47 @@ class Headless(Base):
         tempo_fleet.tick(tempo_fleet.load("K-1"))
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["denied"], rec["runs"][0]["turns"]), ("WAITING", 1, 3))
+
+
+    def waiting_task(self):
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation: COSTLY\n")
+        self.state("wait", d, "esc-1.md")
+        return d
+
+    def test_a_question_outranks_a_usage_limit_and_a_waiting_task_is_never_resumed_bare(self):
+        """A run that stopped for you (say at a COSTLY stop) and then met a usage limit waits for your answer; a bare
+        resume after the reset would take the COSTLY recommendations as your answer."""
+        p = tempo_fleet.log_path("K-1", "jsonl")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"type": "result", "is_error": True, "api_error_status": 429,
+                                 "result": "You've hit your usage limit · resets 5pm"}) + "\n")
+        d = self.waiting_task()
+        rec = self.record(backend="headless", status="RUNNING", runs=[{"start": time.time() - 60}], log_offset=0,
+                          pid=None, task="T-001", task_dir=str(d))
+        self.assertIsNone(tempo_fleet.tick(rec))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING")
+        self.assertIn("esc-1.md", rec["reason"])
+        self.assertIn("TEMPO WAITING", self.notes())
+        # a limit recorded before the question showed (or by an older fleet) still never ends in a bare resume
+        tempo_fleet.update("K-1", status="LIMIT", limit_until=time.time() - 1)
+        self.assertIsNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "WAITING")
+        self.assertIsNone(rec.get("pending"))
+        self.assertEqual(self.calls(), [])
+
+    def test_an_answer_cut_short_by_a_usage_limit_is_sent_again_after_the_reset(self):
+        d = self.waiting_task()
+        rec = self.record(backend="headless", status="WAITING", runs=[{"start": time.time() - 60, "end": time.time()}],
+                          task="T-001", task_dir=str(d))
+        rec = tempo_fleet.wake(rec, "take a")  # your answer; its run then hits the limit before clearing the wait
+        tempo_fleet.update("K-1", status="LIMIT", limit_until=time.time() - 1, pending=None)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(rec["status"], "RELAUNCH")
+        self.assertEqual(rec["pending"], "/tempo:resume T-001 take a")
 
 
 class Queue(Base):
