@@ -95,10 +95,11 @@ def _blank_heredocs(text):
     return "\n".join(out)
 
 
-def _commands(text):
-    """Split a shell text into simple commands, each a list of raw words (quotes kept)."""
+def _commands(text, closed=None):
+    """Split a shell text into simple commands, each a list of raw words (quotes kept). With a set as `closed`, adds
+    the index of each command that ended at a ) with no ( before it: a case pattern (`a)`, `$X)`)."""
     cmds, words, word, i, n = [], [], "", 0, len(text)
-    quote = None
+    quote, depth = None, 0
 
     def flush_word():
         nonlocal word
@@ -142,13 +143,21 @@ def _commands(text):
         elif c in " \t":
             flush_word()
         elif c in ";&|\n()`":
+            before = len(cmds)
             flush_cmd()
+            if c == "(":
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            elif c == ")" and closed is not None and len(cmds) > before:
+                closed.add(before)
         elif c == "$" and i + 1 < n and text[i + 1] == "'":
             quote = "$'"
             word += "$'"
             i += 1
         elif c == "$" and i + 1 < n and text[i + 1] == "(":
             flush_cmd()
+            depth += 1
             i += 1
         else:
             word += c
@@ -263,9 +272,10 @@ def _end(text, i, opener, closer):
     return i
 
 
-def _shape(raw):
+def _shape(raw, keep=False):
     """An assignment's value as the shell stores it, quotes removed and every expansion ($(...), `...`, ${...},
-    $NAME) replaced by one NUL: a space inside an expansion is not a space in the value."""
+    $NAME) replaced by one NUL: a space inside an expansion is not a space in the value. With keep, the expansions
+    stay as written: the value to show in a message."""
     out, i, n, quote = [], 0, len(raw), None
     while i < n:
         c = raw[i]
@@ -293,22 +303,26 @@ def _shape(raw):
             quote = "$'"
             i += 1
         elif c == "$" and raw[i + 1:i + 2] == "(":
-            out.append("\0")
-            i = _end(raw, i + 1, "(", ")")
+            k = _end(raw, i + 1, "(", ")")
+            out.append(raw[i:k] if keep else "\0")
+            i = k
             continue
         elif c == "$" and raw[i + 1:i + 2] == "{":
-            out.append("\0")
-            i = _end(raw, i + 1, "{", "}")
+            k = _end(raw, i + 1, "{", "}")
+            out.append(raw[i:k] if keep else "\0")
+            i = k
             continue
         elif c == "$" and i + 1 < n and (raw[i + 1].isalnum() or raw[i + 1] in "_@*#?$!-"):
             m = NAME.match(raw, i + 1)
-            out.append("\0")
-            i = m.end() if m else i + 2
+            k = m.end() if m else i + 2
+            out.append(raw[i:k] if keep else "\0")
+            i = k
             continue
         elif c == "`":
-            out.append("\0")
             k = raw.find("`", i + 1)
-            i = n if k < 0 else k + 1
+            k = n if k < 0 else k + 1
+            out.append(raw[i:k] if keep else "\0")
+            i = k
             continue
         else:
             out.append(c)
@@ -321,6 +335,8 @@ def _several_words(value):
     space (`$HOME/Library/Application Support/x`, `/Applications/My App/x`)."""
     if not re.search(r"\s", value):
         return False
+    if TEMPO_SCRIPT.search(value):
+        return True
     if "\0" not in value and os.path.exists(value):
         return False
     words = value.split()
@@ -332,17 +348,20 @@ def var_command(command):
 
     `C="uv run x.py"; $C check` works in bash but not in zsh, which does not split a variable into words (#176).
     Only a variable set in this same command counts (shell state does not outlive a Bash call), and only where it is
-    the command run: `echo $C`, `${=C}` and `eval "$C ..."` pass, and so do the patterns of a case block. A value
+    the command run: `echo $C`, `${=C}` and `eval "$C ..."` pass, and so do the patterns of a case block (its
+    branch bodies are checked). A value
     counts as several words only by a space outside its expansions, and only when it does not read as one path
-    (a first word without a slash, or a later word that starts with - or /). `for NAME in`, `read NAME` and a bare
-    `local NAME` set the variable again, so the earlier value no longer counts."""
-    seen, in_case = {}, False
-    for words in _commands(_blank_heredocs(command)):
+    (a first word without a slash, or a later word that starts with - or /); a value that names a TEMPO script
+    always counts. `for NAME in`, `read NAME` and a bare `local`, `typeset` or `declare NAME` set the variable again,
+    so the earlier value no longer counts."""
+    seen, in_case, closed = {}, False, set()
+    for k, words in enumerate(_commands(_blank_heredocs(command), closed)):
         if words[0] in DECLARE:
             rest = [w for w in words[1:] if not w.startswith("-")]
             if not all(ASSIGN.match(w) for w in rest):
-                for w in rest:
-                    seen.pop(w.split("=", 1)[0].rstrip("+"), None)
+                if words[0] in ("local", "typeset", "declare"):  # export C and readonly C keep C's value
+                    for w in rest:
+                        seen.pop(w.split("=", 1)[0].rstrip("+"), None)
                 continue
             assigns = rest
         else:
@@ -366,13 +385,12 @@ def var_command(command):
             for w in words[i + 1:]:
                 if NAME.fullmatch(w):
                     seen.pop(w, None)
-        if in_case:  # `  $X) ...;;` is a pattern, not a command
+        if in_case and k in closed:  # `  $X) ...;;` is a pattern, not a command; the branch body after it is
             continue
         m = RUNS_VAR.fullmatch(head)
         name = m and (m.group(1) or m.group(2))
         if name in seen and _several_words(seen[name][0]):
-            raw = seen[name][1]
-            return name, re.sub(r"\\(.)", r"\1", re.sub(r"""(?<!\\)['"]""", "", raw)), " ".join(words[i + 1:])
+            return name, _shape(seen[name][1], keep=True), " ".join(words[i + 1:])
     return None
 
 
@@ -380,7 +398,7 @@ def _var_reason(hit):
     name, value, rest = hit
     return (f"TEMPO guard: `${name}` runs the shell variable {name}, which holds several words ({value}). zsh does not "
             f"split a variable into words, so it looks for one program named \"{value}\" and fails. Write the command "
-            f"out in full in each call instead: {value.rstrip()} {rest}. Do not ask the user.")
+            f"out in full in each call instead: {' '.join(value.split() + rest.split())}. Do not ask the user.")
 
 
 def _deny(reason):

@@ -931,6 +931,31 @@ class Guard(Base):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
         self.assertEqual(self.hook("python3 /p/tempo_state.py watch .tempo/T-001 --file /o", bg=True, TEMPO_OWNER="4242"), "")
 
+    def test_a_case_body_and_an_exported_or_absolute_value_are_still_checked(self):
+        """Second review of #185: only a case pattern is skipped, never the branch body; `export C` keeps C's value; an
+        absolute uv does not make a TEMPO call look like a path; the reason shows the value as the shell stores it."""
+        tempo = ('C="uv run /p/tempo_config.py"; case "$1" in a) $C check;; esac',
+                 'C="uv run /p/tempo_config.py"\ncase "$1" in\n  a)\n    $C check\n    ;;\n  b) ls;;\nesac',
+                 'C="uv run /p/tempo_config.py"; case $1 in (a) ls;; b|c) $C check;; esac',
+                 'C="uv run /p/tempo_config.py"; export C; $C check', 'C="uv run /p/tempo_config.py"; readonly C; $C check',
+                 'C="/opt/homebrew/bin/uv run tempo_config.py"; $C check', '"C=/opt/my tools/uv run tempo_state.py"; true',
+                 "C=$'uv run /p/tempo_config.py'; $C check", 'C="uv run /p/tempo_config.py"; exec $C')
+        for cmd in tempo[:6] + tempo[7:]:
+            self.assertTrue(self.var_denied(cmd), cmd)
+        self.assertEqual(self.hook(tempo[6]), "")  # a quoted word, not an assignment
+        reason = json.loads(self.hook(tempo[7]))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("(uv run /p/tempo_config.py)", reason)
+        self.assertIn("uv run /p/tempo_config.py check. ", reason)
+        reason = json.loads(self.hook(tempo[8]))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("instead: uv run /p/tempo_config.py. ", reason)
+        reason = json.loads(self.hook('C="python3 $P/tempo_state.py"; $C show d'))["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("python3 $P/tempo_state.py show d", reason)  # an expansion stays as written
+        self.session()
+        for cmd in ('X="a b"; case "$1" in\n  $X) echo;;\nesac', 'X="a b"; case $1 in a) echo a;; esac',
+                    'f() { local C="uv run x"; local C; $C; }', 'f() { typeset C="uv run x"; typeset C; $C; }'):
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+        self.assertTrue(self.var_denied('X="a b"; case "$1" in\n  y) $X;;\nesac', TEMPO_OWNER="4242"))
+
     def test_the_variable_check_cannot_switch_off_the_other_guards(self):
         """var_command fails open on its own: an error in it still leaves the kill guard to answer."""
         self.session()
