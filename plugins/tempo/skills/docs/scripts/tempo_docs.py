@@ -28,7 +28,8 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --repo may be a subfolder of a git repo: paths are relative to it. But when --repo is a package of a monorepo
   and the home sits above it (the toplevel's .tempo/docs, in this checkout or the main one), every command works
   from the git toplevel: citations, acks and --since paths are toplevel-relative, and status and links take
-  --scope <package path> by default. A package's own home (<package>/.tempo/docs, the config's package layer) is
+  --scope <package path> by default; a relative --adr (and a relative --home the package does not hold) is then
+  toplevel-relative, as the config prints them. A package's own home (<package>/.tempo/docs, the config's package layer) is
   addressed with --home <its absolute path> and --repo the toplevel: its citations are toplevel-relative too.
 
   status [--format text|json] [--docs-file F] [--since C] [--task-dir D] [--scope S] [--workspace W]
@@ -81,7 +82,9 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     MISSING: no docs home
       --since C: each STALE and GONE line ends with ` TASK` when one of its paths (or a cited folder holding a
       changed file) changed in C..HEAD or is changed and not committed (paths relative to --repo); with
-      --workspace, --since <repo folder>=<commit>, once per repo (the folder relative to W); then
+      --workspace, --since <repo folder>=<commit>[@<worktree>], once per repo (the folder relative to W; with
+      @<worktree>, the worktree holding the task's commits: that repo's citations and diff are read there, at its
+      HEAD); then
         TASK-DOCS: <n> EARLIER: <n>                 the TASK STALE+GONE lines, and the other STALE+GONE lines
       json: "task" on each stale and gone entry, task_count, earlier_count. C not a commit: exit 2.
       --task-dir D: a task's staged docs (see stage) stand in for the live ones: a staged new/ copy is judged in
@@ -89,7 +92,9 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       and every staged copy that differs from its base, is judged from its baseline in D/docs/stage.json (the code
       state at its last stage or stage --ack): a path the baseline holds is current while its object id is the
       baseline's, any other cited path while no commit changed it after the baseline's commit; so a fix round
-      after the staging shows its doc STALE again (TASK). A confirmed doc with no baseline: current. ADR-DUP also
+      after the staging shows its doc STALE again (TASK). Stage the doc again after the code commit it describes:
+      that refreshes the baseline and leaves the edited copy as it is. A confirmed doc with no baseline: current.
+      --layer repo|package|workspace: which of D's staged layers (see stage). ADR-DUP also
       counts D's staged new ADRs against each other and against the live ones (a staged deletion frees a number).
       --scope S: a package of a monorepo (S its path in the repo, e.g. packages/api): only the docs under <home>/S/,
       the home's top-level docs and the docs outside the home are judged (NEW, STALE, GONE, BROKEN); UNCOVERED
@@ -110,7 +115,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       count for UNCOVERED and its links are checked. --format json prints the same data as one object
       (stamp.found false and stamp.base for UNKNOWN; adr the default folder, adrs every folder; shallow
       true|false; home.local true for a LOCAL home).
-  adr next --title T [--title T ...] [--task-dir D]
+  adr next --title T [--title T ...] [--task-dir D] [--layer L]
       ADR: <repo-relative path> NUMBER <NNNN>       one line per title, consecutive numbers; creates nothing.
                                                     (an ADR folder outside the repo: its absolute path.)
                                                     --task-dir: the new ADRs D stages (D/docs/new/<ADR folder
@@ -207,6 +212,7 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     {"<repo folder>": "<its HEAD sha12>"}
       ACKS: <n>
   stage --task-dir D [--doc <doc> ...] [--new] [--ack <doc> ...] [--delete <doc> ...] [--workspace W]
+        [--layer repo|package|workspace]
       A task never edits a LOCAL home: it stages its doc changes in D/docs and they land at merge (apply). <doc>:
       a doc of the home, given from the home, from the repo or absolute; it is keyed by its path from the home.
       STAGED <abs path of D/docs/new/<doc>>         --doc: the first time, the live doc is copied to
@@ -219,17 +225,29 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     staged before is dropped; the live doc is kept as its base)
       --doc and --ack (re)record the doc's baseline in D/docs/stage.json ({"version": 1, "docs": {"<doc>": an ack
       entry at HEAD of --repo, citations read from the staged copy}}): status --task-dir judges it from there.
-  staged --task-dir D [--diff]
+      Staging a doc again only refreshes its baseline: the copy, edited or not, is kept.
+      --layer: each docs layer stages in its own folder of D, so a package doc and a root doc of one name never
+      share a copy: docs/ for the repo's home (the default), docs-package/ for a package's own home,
+      docs-workspace/ for the workspace layer (the default with --workspace; a workspace task stages there in the
+      parent task folder: pass --workspace or --layer workspace). staged, status --task-dir, adr next --task-dir
+      and apply take the same --layer.
+  staged --task-dir D [--diff] [--layer L]
       STAGED <doc> NEW|CHANGED|UNCHANGED            per staged copy (NEW: no base)
       DELETE <doc>                                  per staged deletion
       ACK <doc>                                     per acks.txt doc
       STAGED: <n>                                   n counts the lines above. --diff: after each NEW or CHANGED
                                                     line (and each DELETE), the unified diff base -> new
-  apply --task-dir D [--sha S] [--dry-run] [--workspace W]
+  apply --task-dir D [--sha S] [--dry-run] [--workspace W] [--layer L] [--resolved <doc> ...]
       Lands D's staged docs in the live home (--repo: the main checkout; S: the commit the docs now describe,
       normally the merge commit, default HEAD; --home and --adr may be absolute). An UNCHANGED copy is skipped;
       an applied copy becomes its own base, so a copy staged or edited after an apply (a follow-up PR of the
       task) is applied by the next one, and each version once.
+      RESOLVED <doc>                                --resolved: a conflicted doc Jorge merged by hand: acked at S,
+                                                    its staged version never retried (a deletion: never retried)
+      CONFLICT-KNOWN <doc> <abs path>|live doc gone|live doc changed
+                                                    a conflict an earlier apply reported, whose staged copy and live
+                                                    doc are unchanged since: not retried, and not counted against
+                                                    ALREADY (nor in APPLY:'s CONFLICT count)
       SKIPPED <doc> empty                           a --new copy never written
       --workspace (in place of --repo, no --sha): the workspace layer; each citation is acked at the HEAD of the
       repo that holds it.
@@ -250,9 +268,11 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       ACKED <doc>                                   ack at S of each applied doc and each acks.txt doc (not an ADR)
       APPLY: OK <n> CONFLICT <n>                    n: APPLIED and DELETED lines; CONFLICT lines. Writes
                                                     D/docs/applied.json ({"sha", "date", "applied", "conflicts",
-                                                    "renumbered", "deleted", "acks": {doc: the baseline acked}}).
+                                                    "renumbered", "deleted", "acks": {doc: the baseline acked},
+                                                    "conflict_versions": {doc: {version, doc, path}}, "resolved"}).
                                                     With nothing new since the last apply (no changed copy, no
-                                                    pending deletion, no acks.txt doc confirmed again):
+                                                    pending deletion, no acks.txt doc confirmed again, no
+                                                    --resolved; known conflicts aside):
                                                     APPLY: ALREADY <date>, nothing changes. Exit 0 with conflicts
                                                     too. --dry-run prints the same and writes nothing
   links [--docs-file F] [--scope S]                 --scope as status
@@ -264,6 +284,7 @@ Exit 0 ok (findings included), 2 usage or IO error (an `ERROR: <reason>` line on
 import argparse
 import datetime
 import difflib
+import hashlib
 import json
 import os
 import posixpath
@@ -340,15 +361,25 @@ class Ctx:
         if not self.repo.is_dir():
             raise Fail(f"repo {self.repo} is not a folder")
         self._local = {}
-        self.home = self.inner("--home", a.home or (".tempo/docs" if self.workspace else "docs"), True)
-        self.adrs = list(dict.fromkeys(self.inner("--adr", x, True) for x in a.adr or ())) or [self.home / "adr"]
-        self.adr = self.adrs[0]
-        self.index = self.home / "index.md"
         self._prefix = None
         self._virtual = False
         self.cache = {}
         self.scope = ""
+        self.redirect = {}  # workspace: repo folder -> the worktree holding the task's commits (--since ...@path)
+        self.home = self.inner("--home", self.toplevel_rel(a.home) or (".tempo/docs" if self.workspace else "docs"),
+                               True)
         self.lift()
+        self.adrs = list(dict.fromkeys(self.inner("--adr", x, True) for x in a.adr or ())) or [self.home / "adr"]
+        self.adr = self.adrs[0]
+        self.index = self.home / "index.md"
+
+    def toplevel_rel(self, value):
+        """A relative --home given with --repo a package: the package's folder when it exists there, else the
+        toplevel's (the config prints home toplevel-relative)."""
+        if not value or Path(value).is_absolute() or self.workspace or (self.repo / value).exists() or not self.prefix:
+            return value
+        top = (git(self.repo, "rev-parse", "--show-toplevel") or "").strip()
+        return str(Path(top) / value) if top and (Path(top) / value).exists() else value
 
     def lift(self):
         """--repo a package of a monorepo and a home that sits above it (the toplevel's .tempo/docs, here or in the
@@ -359,7 +390,7 @@ class Ctx:
         if not pkg or at is None or inside(at, pkg):
             return
         top = (git(self.repo, "rev-parse", "--show-toplevel") or "").strip()
-        if top:
+        if top:  # relative --adr values are read from here on: toplevel-relative, as the config prints them
             self.repo, self._prefix, self.scope = Path(top).resolve(), "", pkg
 
     @property
@@ -561,7 +592,7 @@ def cmd_adr_next(ctx, a):
     one_adr(a)
     dated, files = adr_files(ctx.adr)
     if a.task_dir and not dated:  # a task's staged new ADRs hold their numbers too
-        files = files + adr_numbered(adr_files(Path(a.task_dir).resolve() / "docs" / "new" / ctx.key(ctx.adr))[1])
+        files = files + adr_numbered(adr_files(stage_root(ctx, a) / "new" / ctx.key(ctx.adr))[1])
     label = adr_next(dated, files)
     for t in a.title:
         print(f"ADR: {ctx.label(ctx.adr / adr_name(dated, files, label, slug(t) + '.md'))} NUMBER {label}")
@@ -997,8 +1028,20 @@ def locate(ctx, c):
     for i in range(1, len(parts) + 1):
         d = ctx.repo.joinpath(*parts[:i])
         if (d / ".git").exists():
-            return d, "/".join(parts[i:])
+            return ctx.redirect.get("/".join(parts[:i]), d), "/".join(parts[i:])
     return None
+
+
+def repo_key(ctx, folder):
+    """A workspace repo's folder relative to the root (a redirected worktree maps back to its repo)."""
+    back = {v: k for k, v in ctx.redirect.items()}
+    return back.get(folder, rel(ctx.repo, folder))
+
+
+def on_disk(ctx, c):
+    """True when the cited path exists on the disk (in a workspace: in the repo, or the worktree, holding it)."""
+    loc = locate(ctx, c)
+    return bool(loc) and (loc[0] / loc[1]).exists()
 
 
 def cached(ctx, key, fn):
@@ -1040,7 +1083,7 @@ def ack_base(ctx, folder, ack):
     squashed branch), base the merge base: the ack saw every change up to it; date: the last commit before its date
     (None: every commit counts). A workspace ack holds one sha per repo (repos)."""
     repos = ack.get("repos") if isinstance(ack.get("repos"), dict) else {}
-    sha = str(repos.get(rel(ctx.repo, folder)) or ack.get("sha") or "") if ctx.workspace else str(ack.get("sha") or "")
+    sha = str(repos.get(repo_key(ctx, folder)) or ack.get("sha") or "") if ctx.workspace else str(ack.get("sha") or "")
     date = str(ack.get("date") or "")
 
     def find():
@@ -1117,9 +1160,23 @@ def judge_baseline(ctx, cites, live, entry, head):
     return stale, commits, [p for p in sorted(cites - live) if bp.get(p) not in (None, "GONE")]
 
 
-def read_stage(ctx, task_dir):
-    """A task's staged docs (<task-dir>/docs): new and base copies by home-relative key, deleted and acked keys."""
-    root = Path(task_dir).resolve() / "docs"
+LAYERS = {"repo": "docs", "package": "docs-package", "workspace": "docs-workspace"}
+
+
+def layer_of(ctx, a):
+    """--layer, else workspace with --workspace, else repo."""
+    return getattr(a, "layer", None) or ("workspace" if ctx.workspace else "repo")
+
+
+def stage_root(ctx, a):
+    """Where a task stages one layer's docs: <task-dir>/docs (repo), docs-package, docs-workspace."""
+    return Path(a.task_dir).resolve() / LAYERS[layer_of(ctx, a)]
+
+
+def read_stage(ctx, task_dir, layer="repo"):
+    """A task's staged docs of one layer (<task-dir>/docs for the repo's home, docs-package, docs-workspace): new
+    and base copies by home-relative key, deleted and acked keys, baselines."""
+    root = Path(task_dir).resolve() / LAYERS[layer]
 
     def files(sub):
         d = root / sub
@@ -1168,12 +1225,23 @@ def task_paths(ctx, since):
         return since_paths(ctx.repo, since[0])
     out = set()
     for x in since:
-        name, eq, commit = x.partition("=")
-        folder = (ctx.repo / name.strip("/")).resolve()
-        if not eq or not (folder / ".git").exists() or not inside(folder.as_posix(), ctx.repo.as_posix()):
-            raise Fail(f"--since {x}: pass <repo folder>=<commit>, the folder a repo of {ctx.repo}")
-        out |= {f"{rel(ctx.repo, folder)}/{p}" for p in since_paths(folder, commit)}
+        name, commit, where = parse_since(ctx, x)
+        out |= {f"{name}/{p}" for p in since_paths(where, commit)}
     return out
+
+
+def parse_since(ctx, x):
+    """(repo folder from the root, commit, the folder to read): --since <repo folder>=<commit>[@<worktree>]. A
+    worktree holds the task's commits: that repo's citations are judged there, at its HEAD (ctx.redirect)."""
+    name, eq, rest = x.partition("=")
+    commit, at, wt = rest.partition("@")
+    folder = (ctx.repo / name.strip("/")).resolve()
+    if not eq or not commit or not (folder / ".git").exists() or not inside(folder.as_posix(), ctx.repo.as_posix()):
+        raise Fail(f"--since {x}: pass <repo folder>=<commit>[@<worktree>], the folder a repo of {ctx.repo}")
+    where = Path(wt).resolve() if at else folder
+    if at and git(where, "rev-parse", "--git-dir") is None:
+        raise Fail(f"--since {x}: {wt} is not a git worktree")
+    return rel(ctx.repo, folder), commit, where
 
 
 def in_scope(ctx, d, scope):
@@ -1187,7 +1255,9 @@ def in_scope(ctx, d, scope):
 def status(ctx, a):
     docs_file, since = a.docs_file, getattr(a, "since", None) or []
     scope = (getattr(a, "scope", None) or ctx.scope).strip("/")
-    st = read_stage(ctx, a.task_dir) if getattr(a, "task_dir", None) else None
+    if ctx.workspace:  # a repo whose task commits live in a worktree is judged there
+        ctx.redirect = {n: w for n, _, w in map(lambda x: parse_since(ctx, x), since) if w != ctx.repo / n}
+    st = read_stage(ctx, a.task_dir, layer_of(ctx, a)) if getattr(a, "task_dir", None) else None
     files_at_head, dirs_at_head = tree_paths(ctx) if not ctx.workspace else (None, None)
     has_head = files_at_head is not None
     docs = set(doc_set(ctx, docs_file))
@@ -1239,7 +1309,7 @@ def status(ctx, a):
             tracked = {p for p in cites if at_rev(ctx, p)}
         else:
             tracked = {p for p in cites if p in files_at_head or p in dirs_at_head} if has_head else set()
-        live = tracked | {p for p in cites - tracked if (ctx.repo / p).exists()}
+        live = tracked | {p for p in cites - tracked if on_disk(ctx, p)}
         all_cites |= live
         if is_adr(ctx, d) or not in_scope(ctx, d, scope):  # an ADR is never edited: its citations count for UNCOVERED only
             continue
@@ -1426,11 +1496,11 @@ def ack_entries(ctx, docs, rev, docs_file=None, texts=None):
             cites = {p for p in cites if locate(ctx, p)}
         elif not full:
             cites = set()
-        live = sorted(p for p in cites if at_rev(ctx, p, rev) or (ctx.repo / p).exists())
+        live = sorted(p for p in cites if at_rev(ctx, p, rev) or on_disk(ctx, p))
         ids = object_ids(ctx, rev, live)
         e = {"sha": sha, "date": date, "paths": {p: ids.get(p) or "GONE" for p in live}}
         if ctx.workspace:
-            e["repos"] = {rel(ctx.repo, f): (git(f, "rev-parse", "HEAD") or "").strip()[:12]
+            e["repos"] = {repo_key(ctx, f): (git(f, "rev-parse", "HEAD") or "").strip()[:12]
                           for f in sorted({locate(ctx, p)[0] for p in live})}
         out[ctx.key(d)] = e
     return out
@@ -1493,7 +1563,7 @@ def record_baseline(ctx, root, keys):
 def cmd_stage(ctx, a):
     if not (a.doc or a.ack or a.delete):
         raise Fail("stage: pass --doc, --ack or --delete")
-    root = Path(a.task_dir).resolve() / "docs"
+    root = stage_root(ctx, a)
     checked = []
     try:
         for v in a.doc or ():
@@ -1538,7 +1608,7 @@ def diff_lines(a_text, b_text, a_name, b_name):
 
 
 def cmd_staged(ctx, a):
-    st, n = read_stage(ctx, a.task_dir), 0
+    st, n = read_stage(ctx, a.task_dir, layer_of(ctx, a)), 0
     rd = lambda p: p.read_text(encoding="utf-8", errors="replace") if p and p.is_file() else ""
     for k, p in st["new"].items():
         state = stage_state(st, k)
@@ -1620,7 +1690,7 @@ def merge_file(live, base_text, new_text):
 
 
 def cmd_apply(ctx, a):
-    root = Path(a.task_dir).resolve() / "docs"
+    root = stage_root(ctx, a)
     record = root / "applied.json"
     try:
         done = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}
@@ -1633,24 +1703,60 @@ def cmd_apply(ctx, a):
         (git(ctx.repo, "rev-parse", "--verify", "--quiet", f"{a.sha or 'HEAD'}^{{commit}}") or "").strip()
     if not full and not ctx.workspace:
         raise Fail(f"{a.sha or 'HEAD'} is not a commit in {ctx.repo}")
-    st = read_stage(ctx, a.task_dir)
+    st = read_stage(ctx, a.task_dir, layer_of(ctx, a))
     rd = lambda p: p.read_bytes().decode("utf-8", errors="replace")
     prev_ren, gone_done = done.get("renumbered") or {}, set(done.get("deleted") or [])
     acked_done = done.get("acks") if isinstance(done.get("acks"), dict) else {}
+    cver = done.get("conflict_versions") if isinstance(done.get("conflict_versions"), dict) else {}
     version = lambda k: json.dumps(st["baseline"].get(k), sort_keys=True)  # a confirmation's version
+    digest = lambda *ps: hashlib.sha256(b"\0".join(p.read_bytes() if p and p.is_file() else b"" for p in ps)).hexdigest()
+    copy_ver = lambda k: digest(st["new"][k], st["base"].get(k), ctx.home / renames_all.get(k, k))  # copy and live doc
+    del_ver = lambda k: "delete:" + digest(ctx.home / k)  # a deletion's: the live doc it met
+    renames_all = dict(prev_ren)
+    resolved = []
+    for v in a.resolved or ():  # merged by hand: never retried, acked at S
+        k = ctx.key(doc_path(ctx, v, True))
+        if k not in st["new"] and k not in st["deleted"]:
+            raise Fail(f"--resolved {v}: {k} is not staged in {root}")
+        resolved.append(k)
+        print(f"RESOLVED {k}")
+    if resolved and not a.dry_run:
+        try:
+            for k in resolved:
+                cver.pop(k, None)
+                if k in st["new"]:
+                    (root / "base" / k).parent.mkdir(parents=True, exist_ok=True)
+                    (root / "base" / k).write_bytes(st["new"][k].read_bytes())
+                    st["base"][k] = root / "base" / k
+                else:
+                    gone_done.add(k)
+        except OSError as e:
+            raise Fail(f"cannot record {root}: {e}")
+        write_acks(ctx, [(ctx.home / k).resolve() for k in resolved if k.lower().endswith(".md")
+                         and (ctx.home / k).is_file() and not is_adr(ctx, (ctx.home / k).resolve())], full or "HEAD")
     # an applied copy becomes its own base: only a copy staged or changed since then is applied again
-    texts = {k: rd(p) for k, p in st["new"].items() if stage_state(st, k) != "UNCHANGED"}
+    texts = {k: rd(p) for k, p in st["new"].items() if stage_state(st, k) != "UNCHANGED" and k not in resolved}
     skipped = sorted(k for k in texts if k not in st["base"] and not texts[k].strip())
     for k in skipped:
         del texts[k]
-    deleted = [k for k in st["deleted"] if k not in texts and k not in gone_done]
+    deleted = [k for k in st["deleted"] if k not in texts and k not in gone_done and k not in resolved]
+    known = {}  # a conflict reported before whose copy (or live doc, for a deletion) did not change since
+    for k in list(texts) + deleted:
+        c = cver.get(k)
+        if isinstance(c, dict) and c.get("version") == (copy_ver(k) if k in texts else del_ver(k)):
+            known[k] = c
+            texts.pop(k, None)
+    deleted = [k for k in deleted if k not in known]
     acks_due = [k for k in st["acks"] if acked_done.get(k) != version(k)]
-    if done and not (texts or deleted or acks_due):
+    for k, c in known.items():
+        print(f"CONFLICT-KNOWN {c.get('doc', k)} {c.get('path', '')}".rstrip())
+    if done and not (texts or deleted or acks_due or resolved):
         print(f"APPLY: ALREADY {done.get('date', '?')}")
         return
     for k in skipped:
         print(f"SKIPPED {k} empty")
     renames = renumber_adrs(ctx, st, texts, prev_ren)
+    renames_all.update(renames)
     for old, new in renames.items():
         print(f"RENUMBERED {old} -> {new}")
     applied, conflicts, writes, landed = [], [], [], []
@@ -1660,6 +1766,7 @@ def cmd_apply(ctx, a):
         if k in st["base"] and not live.is_file():
             print(f"CONFLICT {final} live doc gone")
             conflicts.append(final)
+            cver[k] = {"version": copy_ver(k), "doc": final, "path": "live doc gone"}
             writes.append((root / "conflict" / final, texts[k].encode("utf-8")))
             continue
         if not live.is_file():
@@ -1670,6 +1777,7 @@ def cmd_apply(ctx, a):
             out = root / "conflict" / final
             print(f"CONFLICT {final} {out}")
             conflicts.append(final)
+            cver[k] = {"version": copy_ver(k), "doc": final, "path": str(out)}
             writes.append((out, data))
             continue
         print(f"APPLIED {final}")
@@ -1682,6 +1790,7 @@ def cmd_apply(ctx, a):
         if live.is_file() and base and live.read_bytes() != base.read_bytes():
             print(f"CONFLICT {k} live doc changed")
             conflicts.append(k)
+            cver[k] = {"version": del_ver(k), "doc": k, "path": "live doc changed"}
             continue
         print(f"DELETED {k}")
         gone.append(k)
@@ -1720,8 +1829,11 @@ def cmd_apply(ctx, a):
             record.write_text(json.dumps({
                 "sha": full[:12], "date": datetime.date.today().isoformat(),
                 "applied": list(dict.fromkeys((done.get("applied") or []) + applied + gone)),
-                "conflicts": conflicts, "renumbered": {**prev_ren, **renames},
+                "conflicts": conflicts + [c.get("doc", k) for k, c in known.items()],
+                "conflict_versions": {k: c for k, c in cver.items() if k not in [x for x, _ in landed] + gone},
+                "renumbered": {**prev_ren, **renames},
                 "deleted": sorted(gone_done | set(gone)),
+                "resolved": sorted(set(done.get("resolved") or []) | set(resolved)),
                 "acks": {**acked_done, **{k: version(k) for k in acks_due if k not in conflicts}}},
                 indent=2) + "\n", encoding="utf-8")
         except OSError as e:
@@ -2153,6 +2265,7 @@ def main(argv=None):
     s.add_argument("--docs-file")
     s.add_argument("--since", action="append")
     s.add_argument("--task-dir")
+    s.add_argument("--layer", choices=tuple(LAYERS))
     s.add_argument("--scope")
     s.add_argument("--workspace")
     s.set_defaults(fn=cmd_status)
@@ -2178,16 +2291,20 @@ def main(argv=None):
     s.add_argument("--ack", action="append")
     s.add_argument("--delete", action="append")
     s.add_argument("--workspace")
+    s.add_argument("--layer", choices=tuple(LAYERS))
     s.set_defaults(fn=cmd_stage)
     s = sub.add_parser("staged", parents=[common])
     s.add_argument("--task-dir", required=True)
     s.add_argument("--diff", action="store_true")
+    s.add_argument("--layer", choices=tuple(LAYERS))
     s.set_defaults(fn=cmd_staged)
     s = sub.add_parser("apply", parents=[common])
     s.add_argument("--task-dir", required=True)
     s.add_argument("--sha")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--workspace")
+    s.add_argument("--layer", choices=tuple(LAYERS))
+    s.add_argument("--resolved", action="append")
     s.set_defaults(fn=cmd_apply)
     s = sub.add_parser("move", parents=[common])
     s.add_argument("--from", dest="src", required=True)
@@ -2199,6 +2316,7 @@ def main(argv=None):
     s = adr.add_parser("next", parents=[common])
     s.add_argument("--title", action="append", required=True)
     s.add_argument("--task-dir")
+    s.add_argument("--layer", choices=tuple(LAYERS))
     s.set_defaults(fn=cmd_adr_next)
     s = adr.add_parser("list", parents=[common])
     s.set_defaults(fn=cmd_adr_list)
