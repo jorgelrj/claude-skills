@@ -131,6 +131,20 @@ class ReviewDisciplineTest(unittest.TestCase):
         self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
         self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
 
+    def test_a_workspace_plan_marks_costly_decisions_for_gate_plan(self):
+        """A workspace task runs PLAN, not SPEC: triage's COSTLY questions are judged again there, and the marker
+        lands in plan.md §7, where `decide` and resume look for it at GATE-PLAN."""
+        arch = self.read("agents/architect.md")
+        plan_mode = arch.split("## Mode PLAN", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("6.1 COSTLY.", plan_mode)
+        self.assertIn("`COSTLY: DATA|ACCESS|CONTRACT: <why>`", plan_mode)
+        self.assertIn("judged again at SPEC or PLAN", plan_mode)
+        self.assertIn("PLAN: one line per slice: `S-n | <repo> | size | blocks-start: <NIL|S-n>`, then "
+                      "`EXTERNAL: <count>  OPEN DECISIONS: <count> (COSTLY <n>)`", arch)
+        self.assertIn("judged again at SPEC or PLAN", self.read("skills/orchestrator/SKILL.md"))
+        line = next(l for l in self.read("skills/artifact-templates/templates/plan.md").splitlines() if l.startswith("- D-{{n}}"))
+        self.assertIn("{{COSTLY: DATA | ACCESS | CONTRACT:", line)
+
     def test_anchors_and_builder_scope(self):
         self.assertIn("4.4 Anchors you saw", self.read("agents/architect.md"))
         self.assertIn("2.12 Anchors you saw", self.read("skills/triage-rubric/SKILL.md"))

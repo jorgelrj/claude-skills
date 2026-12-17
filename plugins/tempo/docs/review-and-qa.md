@@ -63,7 +63,7 @@ Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions aut
 - The owed lenses come from the lane, the pattern flag, Critical and the slice flag as they are now: turning Critical on mid-task adds security.
 - Only the newest FULL round with every owed lens clears a missing lens. A NARROW, CI or QA round must have its own lenses, but never clears one a FULL round missed.
 - A lens counts as run only when its `review/<lens>-<round>.md` exists and an `agent start` with a known subagent id wrote it.
-- The newest reviewed head must cover H. A rebase, a doc-only change, or a CI round that changed only tests, test helpers, fixtures or CI configuration still passes, with a `NOTE:` line. Production code changed since is `UNREVIEWED`.
+- The newest reviewed head must cover H. After a rebase no reviewed head is H's ancestor, so the newest round counts, compared from where it left the base. A rebase, a doc-only change, or a CI round that changed only tests, test helpers, fixtures or CI configuration still passes, with a `NOTE:` line. Production code changed since is `UNREVIEWED`.
 
 A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
 

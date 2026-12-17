@@ -86,6 +86,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 
 ### Fixed
 
+- A workspace task's COSTLY decisions now reach GATE-PLAN. The architect's PLAN mode (6.1) judges triage's COSTLY questions again and marks each that still qualifies `COSTLY:` in `plan.md` §7, which has a slot for it, and its reply counts them. Before, nothing wrote the marker, so autopilot approved a cross-repo contract decision at GATE-PLAN without the stop.
+- The review audit no longer fails a head CI-WAIT rebased onto a newer base. With no reviewed head on the rebased head's line, it compares the newest round (not r1) from where that round left the base, and finds the base on the base branch when `set --base-commit` never ran. Orchestrator 3.12.1 step 2.5 now records the `BASE:` of every `UPDATE: DONE`, as 3.9 does for REBASE.
 - The review audit no longer fails a task after a CI round whose fix changed only test files, test helpers or fixtures, or CI configuration: the rounds orchestrator 3.12.1 step 5 does not review. A NOTE line lists those paths instead. Production code changed after the newest reviewed head is still UNREVIEWED.
 - `/tempo:cleanup` and SHIP's finish now remove the worktree of a repo with submodules once nothing in it changed, and never delete submodule commits made in a task worktree: such a worktree is removed with `--force` only when every commit its submodules hold (HEAD, local branches, stash) is on the submodule's remote or in the main checkout's copy. Otherwise it is KEPT, and the commits are named.
 - `/tempo:cleanup` never deletes the branch a `/tempo:qa` or `/tempo:investigate` task looked at, such as the PR author's head branch. It is listed as kept, and only that task's own worktree is removed.

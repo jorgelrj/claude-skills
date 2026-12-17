@@ -984,10 +984,10 @@ Inputs: review files · Issued by: {by}
         if known:
             (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text('{"model": "opus"}')
 
-    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="verifier", confirmed="- NIL"):
+    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="verifier", confirmed="- NIL", base=None):
         n = re.search(r"(\d+)", name).group(1)
         f = self.d / f"{name}.md"
-        f.write_text(self.FINDINGS.format(n=n, by=by, kind=kind, lenses=lenses, base=self.base[:9],
+        f.write_text(self.FINDINGS.format(n=n, by=by, kind=kind, lenses=lenses, base=(base or self.base)[:9],
                                           head=(head or self.head)[:9], confirmed=confirmed))
         self.tick(f)
 
@@ -1096,6 +1096,46 @@ Inputs: review files · Issued by: {by}
         rebased = self.git("rev-parse", "HEAD")
         self.state("set", "--base-commit", new_base)
         self.assertIn("REVIEWS: OK", self.audit(head=rebased))
+
+    def rebased_after_a_fix_round(self, narrow_base=None):
+        """r1 FULL on the head, a fix commit, r2 NARROW on the fix, then CI-WAIT's UPDATE rebases onto a moved base."""
+        self.full_round(1)
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fix: r1 finding")
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS", head=fix, base=narrow_base)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "other.py").write_text("y = 2\n")
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", new_base)
+        return new_base, self.git("rev-parse", "HEAD")
+
+    def test_a_rebase_after_a_fix_round_compares_the_newest_round(self):
+        new_base, rebased = self.rebased_after_a_fix_round()
+        self.state("set", "--base-commit", new_base)
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_rebase_whose_base_commit_was_never_set_finds_the_base_on_the_base_branch(self):
+        _, rebased = self.rebased_after_a_fix_round()
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_rebase_after_a_narrow_round_whose_diff_line_is_the_fix_diff(self):
+        new_base, rebased = self.rebased_after_a_fix_round(narrow_base=self.head)
+        self.state("set", "--base-commit", new_base)
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_change_after_a_rebase_is_still_unreviewed(self):
+        new_base, _ = self.rebased_after_a_fix_round()
+        self.state("set", "--base-commit", new_base)
+        (self.repo / "app.py").write_text("x = 4\n")
+        late = self.commit("unreviewed change")
+        out = self.audit(head=late, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertNotIn("other.py", out)
+        self.assertIn("(r2)", out)
 
     def test_order_checks_are_owed_when_on(self):
         self.full_round(1)

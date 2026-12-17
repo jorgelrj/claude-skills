@@ -762,11 +762,31 @@ def review_audit(d, st, head, repo, order_check):
         if rounds:
             unreviewed = [f"(no findings file names a head in {repo})"]
     elif not any(h == full_head for _, _, h in heads):
-        def distance(h):
-            n = git(repo, "rev-list", "--count", f"{h}..{full_head}")
-            return int(n) if n and git(repo, "merge-base", "--is-ancestor", h, full_head) is not None else 10 ** 9
-        tag, rbase, rhead = min(heads, key=lambda x: distance(x[2]))
-        now_base = (git(repo, "rev-parse", "--verify", "--quiet", f"{st.get('base_commit')}^{{commit}}") or "").strip() or rbase
+        def ancestor(a, b):
+            return git(repo, "merge-base", "--is-ancestor", a, b) is not None
+
+        def commit(ref):
+            return (git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+
+        now_base = commit(st.get("base_commit")) if st.get("base_commit") not in (None, "", "NIL") else ""
+        on_line = [(i, x) for i, x in enumerate(heads) if ancestor(x[2], full_head)]
+        if on_line:  # the closest reviewed ancestor of H; a tie goes to the newest round
+            def distance(ix):
+                return int(git(repo, "rev-list", "--count", f"{ix[1][2]}..{full_head}") or 10 ** 9), -ix[0]
+            tag, rbase, rhead = min(on_line, key=distance)[1]
+        else:  # H was rebased: no reviewed head is on its line, and the newest round is the last reviewed state.
+            tag, rbase, rhead = heads[-1]
+            # The base H stands on: the recorded one, or where H meets the base branch when that is newer (an UPDATE
+            # whose `set --base-commit` never ran), so a file the base alone changed is never the task's.
+            bb = str(st.get("base_branch") or "")
+            for ref in ([f"origin/{bb}", bb] if bb and bb != "NIL" else []):
+                mb = (git(repo, "merge-base", full_head, ref) or "").strip() if commit(ref) else ""
+                if mb and mb != full_head and (not now_base or (mb != now_base and ancestor(now_base, mb))):
+                    now_base = mb
+            # The round's own base is where its head left the base line, whatever its Diff line names.
+            if now_base:
+                rbase = (git(repo, "merge-base", rhead, now_base) or "").strip() or rbase
+        now_base = now_base or rbase
         paths = [p for p in (git(repo, "diff", "--name-only", rhead, full_head) or "").splitlines() if p]
         moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p))]
         code = [p for p in moved if not NO_CODE.search(p)]
