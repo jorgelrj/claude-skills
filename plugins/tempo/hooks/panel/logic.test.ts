@@ -162,7 +162,8 @@ test("a workspace child's actions go through its parent, which runs its children
   expect(driver(tasks[2]!, tasks).task).toBe('T-2')
   expect(resumeFill(c1, tasks)).toBe('/tempo:resume W-1 ')
   const done = { ...c1, status: 'DONE', prs: [{ url: URL7, number: '7', trouble: ['CI red'], liveState: 'OPEN', unverified: false }] }
-  expect(followUpFill(done, [tasks[0]!, done])).toBe('/tempo:resume W-1 fix app/C-1: PR #7: CI red. ')
+  // a follow-up fixes the child's own PR, in the child's folder (resume 3.10.7 needs the PR; the parent has none)
+  expect(followUpFill(done)).toBe('/tempo:resume C-1 fix PR #7: CI red. ')
   const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/ws' }
   expect(describe(tasks, meta, 'app/C-1')).toContain('\nResume with /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')
   expect(describe(tasks, { ...meta, here: '/app' }, 'app/C-1')).toContain('\nTo resume it, open a session in /ws and run /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')

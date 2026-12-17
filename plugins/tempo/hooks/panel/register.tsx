@@ -318,6 +318,7 @@ export const register: Register = on => {
       const canFollow = x.status === 'DONE' && x.prs.length > 0
       const d = driver(x, tasks)
       const isAway = !isHere(d, meta.here)
+      const isFollowAway = !isHere(x, meta.here) // a follow-up stays on the task itself
       return (
         <Box key={`i${x.tag}`} flexDirection="column">
           <Button key={`t${x.tag}`} label={`${label(x)}, ${l.word}`} plain onPress={() => open(x.tag)}>
@@ -346,13 +347,13 @@ export const register: Register = on => {
                   Resume
                 </Button>
               ) : null}
-              {canFollow && !isAway ? (
-                <Button key={`follow:${x.tag}`} onPress={() => fill(followUpFill(x, tasks))}>
+              {canFollow && !isFollowAway ? (
+                <Button key={`follow:${x.tag}`} onPress={() => fill(followUpFill(x))}>
                   Follow-up
                 </Button>
               ) : null}
-              {(canResume(x) || canFollow) && isAway ? (
-                <Button key={`where:${x.tag}`} label={`Copy ${d.repo}`} onPress={press => $.ui.copy({ text: d.repo, surface: press.surface })}>
+              {(canResume(x) && isAway) || (canFollow && isFollowAway) ? (
+                <Button key={`where:${x.tag}`} label={`Copy ${canResume(x) && isAway ? d.repo : x.repo}`} onPress={press => $.ui.copy({ text: canResume(x) && isAway ? d.repo : x.repo, surface: press.surface })}>
                   Copy its folder
                 </Button>
               ) : null}
@@ -387,6 +388,7 @@ export const register: Register = on => {
       const age = since(t.stageSince, now)
       const d = driver(t, tasks)
       const isAway = !isHere(d, meta.here)
+      const isFollowAway = !isHere(t, meta.here) // a follow-up stays on the task itself
       return (
         <Box flexDirection="column">
           <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
@@ -398,16 +400,16 @@ export const register: Register = on => {
                 Resume
               </Button>
             ) : null}
-            {canFollow && !isAway ? (
-              <Button key="follow" hotkey="f" variant={isFix ? 'primary' : undefined} onPress={() => fill(followUpFill(t, tasks))}>
+            {canFollow && !isFollowAway ? (
+              <Button key="follow" hotkey="f" variant={isFix ? 'primary' : undefined} onPress={() => fill(followUpFill(t))}>
                 Follow-up
               </Button>
             ) : null}
             <Button key="copy" hotkey="c" onPress={press => $.ui.copy({ text: t.waiting ? `${t.dir}/${t.waiting.split('/').pop()}` : t.dir, surface: press.surface })}>
               Copy path
             </Button>
-            {isAway && (canResume(t) || canFollow) ? (
-              <Button key="copy-repo" hotkey="o" onPress={press => $.ui.copy({ text: d.repo, surface: press.surface })}>
+            {(canResume(t) && isAway) || (canFollow && isFollowAway) ? (
+              <Button key="copy-repo" hotkey="o" onPress={press => $.ui.copy({ text: canResume(t) && isAway ? d.repo : t.repo, surface: press.surface })}>
                 Copy its folder
               </Button>
             ) : null}
@@ -438,7 +440,7 @@ export const register: Register = on => {
             {t.waiting ? field('Waiting', t.waiting.split('/').pop() ?? t.waiting, 'warning') : null}
             {t.next ? field('Next', t.next) : null}
             {isAway && canResume(t) ? field('Resume', runIn(d, resumeFill(t, tasks)), isFix ? undefined : 'suggestion') : null}
-            {isAway && canFollow ? field('Follow-up', runIn(d, followUpFill(t, tasks)), isFix ? 'suggestion' : undefined) : null}
+            {isFollowAway && canFollow ? field('Follow-up', runIn(t, followUpFill(t)), isFix ? 'suggestion' : undefined) : null}
           </Box>
           <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
             {t.waitingText ? (
@@ -461,7 +463,7 @@ export const register: Register = on => {
               DETAILS
             </Text>
             {field('Folder', t.dir)}
-            {isAway ? field('Run in', `${d.repo} (not this session's folder)`) : null}
+            {isAway && canResume(t) ? field('Run in', `${d.repo} (not this session's folder)`) : null}
             {t.checkout ? field('Project', t.checkout) : null}
           </Box>
         </Box>

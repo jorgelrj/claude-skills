@@ -243,19 +243,18 @@ export function runIn(t: Pick<PanelTask, 'repo'>, fill: string): string {
   return `open a session in ${t.repo} and run ${fill.trim()}`
 }
 
-// What the Resume and Follow-up actions put in the prompt box, filled only where its driver is here (isHere).
-// A child's go to its parent, the follow-up naming the child. Nothing runs until the person sends it.
+// What the Resume and Follow-up actions put in the prompt box, filled only where its target is here (isHere). A child's
+// Resume goes to its parent (driver), which runs its children. A Follow-up fixes the task's own PR (resume 3.10.7), so
+// it stays on the task, a child included, in its own folder. Nothing runs until the person sends it.
 export function resumeFill(t: PanelTask, tasks: PanelTask[] = []): string {
   return `/tempo:resume ${driver(t, tasks).task} `
 }
 
-export function followUpFill(t: PanelTask, tasks: PanelTask[] = []): string {
-  const d = driver(t, tasks)
+export function followUpFill(t: PanelTask): string {
   const trouble = t.prs.filter(p => p.trouble.length).map(p => `PR #${p.number}: ${p.trouble.join(', ')}`)
   const unmet = t.unmet.length ? [`criteria not met: ${t.unmet.join(', ')}`] : []
   const cause = [...trouble, ...unmet].join('; ')
-  const what = d === t ? cause : cause && `${label(t)}: ${cause}`
-  return `/tempo:resume ${d.task} ${what ? 'fix ' + what + '. ' : ''}`
+  return `/tempo:resume ${t.task} ${cause ? 'fix ' + cause + '. ' : ''}`
 }
 
 export function canResume(t: PanelTask): boolean {

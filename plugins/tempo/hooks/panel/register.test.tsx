@@ -269,3 +269,31 @@ test("a workspace child is resumed through its parent from the workspace root's 
   expect(filled).toEqual(['/tempo:resume W-1 '])
   await ui.unmount()
 })
+
+test("a finished workspace child's Follow-up stays on the child, in its own folder; only Resume goes to the parent", async ($, on) => {
+  const filled: string[] = []
+  const parent = {
+    tag: 'p00000000001', task: 'W-1', dir: '/ws/.tempo/W-1', checkout: 'ws', section: 'needs', reason: 'child app: done, with PR #7: CI red',
+    issues: [], criteria: null, pr_live: {}, state: { title: 'Two repos', stage: 'REPOS', status: 'RUNNING', children: { app: { folder: '/app/.tempo/C-1' } } },
+  }
+  const url = 'https://github.com/o/app/pull/7'
+  const child = {
+    ...LIST.tasks[0]!, section: 'needs', reason: 'done, with PR #7: CI red', waiting_text: null,
+    pr_live: { [url]: { state: 'OPEN', checks: { fail: 1 }, unverified: false } },
+    state: { title: 'App part', stage: 'DONE', status: 'DONE', prs: [{ url }] },
+  }
+  const clock = engine(on, [], [], true, () => ({ ...LIST, tasks: [parent, child] }))
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: 'app/C-1' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'follow' })
+  expect(filled).toEqual(['/tempo:resume C-1 fix PR #7: CI red. '])
+  expect(await ui.find({ key: 'resume' })).toBeUndefined() // its parent runs it, from /ws
+  expect((await ui.find({ type: 'Text', text: /open a session in \/ws/ }))?.text).toContain('open a session in /ws and run /tempo:resume W-1')
+  await ui.unmount()
+})
