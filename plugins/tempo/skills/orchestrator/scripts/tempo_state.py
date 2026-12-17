@@ -57,8 +57,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
-  pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED (tempo_ci.py
-                                                  snapshot): records MERGED or CLOSED when GitHub says so. Prints
+  pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED, plus `gh pr
+                                                  checks` for each OPEN one (tempo_ci.py snapshot): records MERGED
+                                                  or CLOSED when GitHub says so. Prints
                                                   `REFRESH: <url> <old> -> <new>`, `REFRESH: <url> <state> (unchanged)` or
                                                   `UNVERIFIED: <url>: <gh error>` (the state stays), then each follow-up
                                                   that became ready. Writes nothing when nothing changed. /tempo:cleanup)
@@ -104,7 +105,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   round with every owed lens clears a debt; NARROW, ci and qa
                                                   rounds owe their own lenses and clear nothing. A lens ran when
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
-                                                  under an agent id this machine's subagent metadata knows.
+                                                  under an agent id this machine's subagent metadata knows, or
+                                                  knew: `agent start|done` and `reviews --record` keep each id the
+                                                  metadata names in state.json `agents_seen`, so a review outlives
+                                                  Claude Code's cleanup of old sessions.
                                                   --order-check: M and L tasks that are not pattern tasks also owe
                                                   review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
                                                   lines, then REVIEWS: OK|ACCEPTED|FAIL; exit 1 on FAIL. ACCEPTED:
@@ -649,13 +653,41 @@ def owed_full(d, st):
 
 def known_agent(aid, cache={}):
     """True when the subagent metadata Claude Code keeps on this machine names this agent id; None when this machine
-    keeps none at all (nothing to check against)."""
+    keeps none at all (nothing to check against). Claude Code deletes old sessions' transcripts and metadata (about
+    30 days by default), so an id this check saw once is kept in state.json `agents_seen` (remember_agents) and
+    counts as known after the cleanup."""
     if "all" not in cache:
         import glob
         cache["all"] = {Path(f).name[6:-10] for f in glob.glob(os.path.join(SUBAGENTS, "*", "*", "subagents", "agent-*.meta.json"))}
     if not cache["all"]:
         return None
     return str(aid) in cache["all"]
+
+
+def remember_agents(st, ids):
+    """Keep in state.json `agents_seen` each id the subagent metadata names now (agent start and done, and
+    `reviews --record`): the audit trusts the record once the metadata is cleaned up."""
+    seen = set(st.get("agents_seen") or [])
+    new = {str(i) for i in ids if str(i) not in seen and known_agent(i)}
+    if new:
+        st["agents_seen"] = sorted(seen | new)
+
+
+def started_agents(d):
+    """Every agent id an `agent start` event of the task names."""
+    out = []
+    try:
+        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for x in lines:
+        try:
+            e = json.loads(x)
+        except ValueError:
+            continue
+        if e.get("ev") == "agent" and e.get("action") == "start" and e.get("id"):
+            out.append(str(e["id"]))
+    return out
 
 
 def git(repo, *args):
@@ -724,7 +756,8 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         ids = starts.get(f"review/{name}.md")
         if not ids:
             return "no agent start wrote it"
-        seen = [known_agent(i) for i in ids]
+        recorded = set(st.get("agents_seen") or [])
+        seen = [True if i in recorded else known_agent(i) for i in ids]
         if any(s is None for s in seen):
             unverified.append(name)
             return ""
@@ -1342,6 +1375,7 @@ def main(argv=None):
                 st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
         else:
             st["agents"].pop(a.id, None)
+        remember_agents(st, [a.id])
     elif a.cmd == "child":
         if a.drop:
             # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
@@ -1442,6 +1476,7 @@ def main(argv=None):
         tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
     elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for state.md and the dashboard
         result, missing, unreviewed, notes = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
+        remember_agents(st, started_agents(d))
         st["review_audit"] = {"at": now(), "head": a.head, "result": result, "missing": missing, "unreviewed": unreviewed}
         print_audit(result, missing, unreviewed, notes)
         note = None

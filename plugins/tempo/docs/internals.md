@@ -32,7 +32,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 
 ### The review audit's agent check
 
-`reviews` counts a lens as run only when an `agent start` event wrote its raw findings file with an agent id found as `~/.claude/projects/*/*/subagents/agent-<id>.meta.json` (`TEMPO_SUBAGENTS` overrides the folder). When the machine keeps no such metadata at all, it prints `NOTE: AGENTS: UNVERIFIED` and does not fail. Rounds are ordered by the findings files' times, since `rN`, `ciN` and `qaM` rounds share no counter. The head check tolerates rebases: a path counts as unreviewed only when the task's own changed lines for it differ between the reviewed range and the current one, and doc-only paths are left out.
+`reviews` counts a lens as run only when an `agent start` event wrote its raw findings file with an agent id found as `~/.claude/projects/*/*/subagents/agent-<id>.meta.json` (`TEMPO_SUBAGENTS` overrides the folder), or that an earlier `agent start`, `agent done` or `reviews --record` found there and kept in `state.json` `agents_seen`: Claude Code deletes old sessions' metadata, and a review that ran stays counted after that cleanup. When the machine keeps no such metadata at all, it prints `NOTE: AGENTS: UNVERIFIED` and does not fail. Rounds are ordered by the findings files' times, since `rN`, `ciN` and `qaM` rounds share no counter. The head check tolerates rebases: a path counts as unreviewed only when the task's own changed lines for it differ between the reviewed range and the current one, and doc-only paths are left out.
 
 ## What a task folder holds
 

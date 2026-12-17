@@ -4,8 +4,8 @@
 // It reads only: `tempo_dash.py list --json --lite` every 20 s (or the dashboard's /api/tasks when one runs), and
 // `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
 // script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it.
-// It does nothing in a session no person sits at (`claude -p`, a fleet worker), and says so quietly when the
-// tempo scripts are missing.
+// It does nothing in a session no person sits at (`claude -p`, a fleet worker), and stays quiet when the tempo
+// scripts are missing (it registers no command and no tool then).
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
@@ -50,7 +50,7 @@ const prsAtom = atom(
 type Shell = EngineInterface
 
 // Module state: a reload starts it over, which only means the next read is a first read again (no notification).
-const run = { isOn: false, isBusy: false, isPrsBusy: false, paneSeenAt: 0, script: '' }
+const run = { isOn: false, isBusy: false, isPrsBusy: false, prsSeenAt: 0, script: '' }
 let prev: Record<string, Seen> | null = null
 
 async function python($: Shell, args: string[]) {
@@ -125,12 +125,13 @@ async function refresh($: Shell) {
   }
 }
 
-// The PRs view asks GitHub through the script only while it is on screen, every 3 minutes at most.
+// The PRs view asks GitHub through the script only while that list is on screen (drawn in the last minute; a task's
+// detail opened from it does not count), every 3 minutes at most.
 async function refreshPrs($: Shell, force = false) {
   if (!run.isOn || run.isPrsBusy) return
   const now = await $.clock.now()
   const last = await read($, prsAtom)
-  if (!force && ((await read($, viewAtom)) !== 'prs' || now - run.paneSeenAt > 60_000 || now / 1000 - last.at < PRS_MS / 1000)) return
+  if (!force && ((await read($, viewAtom)) !== 'prs' || now - run.prsSeenAt > 60_000 || now / 1000 - last.at < PRS_MS / 1000)) return
   run.isPrsBusy = true
   try {
     const r = await python($, ['prs', '--json'])
@@ -156,7 +157,7 @@ function pokePrs($: Shell, force = false) {
 
 async function showPrs($: Shell) {
   await update($, viewAtom, () => 'prs')
-  run.paneSeenAt = await $.clock.now()
+  run.prsSeenAt = await $.clock.now()
   pokePrs($, (await read($, prsAtom)).at === 0)
 }
 
@@ -171,7 +172,7 @@ export const register: Register = on => {
       await $.fs.stat(run.script)
     } catch {
       await update($, metaAtom, m => ({ ...m, isMissing: true }))
-      return started // quietly: no status line, the pane and the tool say why
+      return started // quietly: no status line, no /tempo-panel command and no tool; only a pane left open says why
     }
     run.isOn = true
     await $.command.register({
@@ -232,7 +233,6 @@ export const register: Register = on => {
     if (meta.isMissing) {
       return <Text dimColor>The tempo scripts were not found next to this plugin, so no task can be listed.</Text>
     }
-    run.paneSeenAt = await $.clock.now() // the PRs view refreshes only while the pane is drawn
 
     const open = (tag: string | null) => update($, selectedAtom, () => tag)
     const fill = (text: string) => $.prompt.fill({ text, mode: 'replace' })
@@ -287,6 +287,7 @@ export const register: Register = on => {
     )
 
     if (view === 'prs') {
+      run.prsSeenAt = await $.clock.now() // the PRs list refreshes only while it is drawn
       const repos = [...new Set(prs.rows.map(r => r.repo))]
       return (
         <Box flexDirection="column">

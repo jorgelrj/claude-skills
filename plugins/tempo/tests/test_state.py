@@ -1059,6 +1059,31 @@ Inputs: review files · Issued by: {by}
         self.findings("findings-r1")
         self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
 
+    def test_a_lens_that_ran_outlives_the_cleanup_of_its_subagent_metadata(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec")
+        self.findings("findings-r1")
+        for name in ("correctness", "spec"):  # the orchestrator's `agent done` when each reviewer replies
+            self.state("agent", "done", f"a{name}r1")
+        self.assertIn("REVIEWS: OK", self.audit())
+        sub = self.projects / "p" / "s" / "subagents"
+        for f in sub.glob("agent-*.meta.json"):  # Claude Code pruned the session; other sessions' metadata stays
+            f.unlink()
+        (sub / "agent-other.meta.json").write_text("{}")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.reviewer("r1", "spec", aid="made-up", known=False)  # an id never seen is still unknown
+        self.assertIn("REVIEWS: OK", self.audit())  # any one writer seen is enough, as before
+        st = json.loads((self.d / "state.json").read_text())
+        self.assertEqual(st["agents_seen"], ["acorrectnessr1", "aspecr1"])
+
+    def test_reviews_record_remembers_the_agents_it_saw(self):
+        self.full_round(1)
+        self.audit("--record")
+        for f in (self.projects / "p" / "s" / "subagents").glob("agent-*.meta.json"):
+            f.unlink()
+        (self.projects / "p" / "s" / "subagents" / "agent-other.meta.json").write_text("{}")
+        self.assertIn("REVIEWS: OK", self.audit())
+
     def test_a_file_no_agent_start_wrote_is_rejected(self):
         self.full_round(1)
         (self.d / "review" / "security-r1.md").write_text("x")

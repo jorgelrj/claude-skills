@@ -26,7 +26,7 @@ add a CSV download to the reports page
 3. On your yes, each item starts as a worker. Each runs on autopilot (`--auto` is always added; `--explain` is refused, since a worker cannot stop to explain).
 4. You get a notification when a worker waits on you, stalls or ends.
 
-`--repo DIR` starts the workers in another checkout, or in a TEMPO workspace root (a folder with `.tempo/workspace.yaml`, not itself a git repo): the workers then run workspace tasks there, with the workspace's config. `--backend hc|tmux|headless` forces one backend for the batch.
+`--repo DIR` starts the workers in another checkout, or in a TEMPO workspace root (a folder with `.tempo/workspace.yaml`, not itself a git repo): the workers then run workspace tasks there, with the workspace's config. A worker `--after` a workspace worker starts once that workspace's children have their PRs at CI-WAIT, or once it is DONE. `--backend hc|tmux|headless` forces one backend for the batch.
 
 ## Where a worker runs
 
@@ -48,15 +48,15 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 |---|---|---|
 | QUEUED | waits for a slot, a dependency or the account's usage limit; the reason says which | no |
 | RUNNING | the session is working | yes |
-| WAITING | the task asked you a question | no |
-| BLOCKED | the session shows a dialog or permission prompt: attach to it | yes |
-| STALLED | the session went quiet (`fleet.stall_minutes`, default 45), or a headless run ended without the task ending or asking | no |
+| WAITING | the task asked you a question, or its PR waits on you (a merge, an approval, marking a draft ready; no question: a bare `resume` picks it up) | no |
+| BLOCKED | the session shows a dialog or permission prompt: attach to it. Also when a usage limit's reset could not type its resume past a dialog: the fleet types it once the dialog is gone | yes |
+| STALLED | the session went quiet (`fleet.stall_minutes`, default 45), or a headless run ended without the task ending or asking; an idle session or an ended run inside a CI round counts too | no |
 | LIMIT | waits for the usage limit to reset, then resumes by itself | no |
-| CI-WAIT | the task waits on its PR's checks | no |
+| CI-WAIT | the task waits on its PR's checks; a headless worker's green PR that waits on your merge shows here too, since the fleet watches it | no |
 | DONE, FAILED, ABORTED | ended | no |
 | ORPHANED | shown by `status` when a worker's supervisor died: run `repair` | no |
 
-At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker you answer or resume runs at once, even over the cap.
+At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you answer or resume runs at once, even over the cap. An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
 
 ## Answer, resume, stop
 
@@ -73,19 +73,25 @@ An answer goes into the live session as `/tempo:resume <task> <answer>`, so it i
 
 After you answer, the worker keeps running. It is not reported as waiting again until it asks a new question, which includes the same gate asked again after your answer (say GATE-SPEC on `spec.md` once the change you asked for is in): each `tempo_state.py wait` numbers its question.
 
-`resume` without words never continues a task that waits on you: a bare `/tempo:resume` would take a COSTLY stop's recommendations as your go-ahead. If you already answered (say a usage limit cut that run short and the worker stalled), the fleet sends your answer again; otherwise it refuses and shows the question. A stopped, failed or DONE task you resume keeps its old status in `state.json` until the new session's resume writes it, so the fleet keeps watching that session instead of taking the old status for its end. `resume` on a worker that waits out a usage limit ends the wait now, and your words go with it. A worker whose session ended before its task folder existed starts again from its request, with your words after it. Words go into a live hc or tmux session as they are. A headless worker that is running takes none: `resume` refuses (a second run would work in the same checkout next to the first), so wait for it to stop or stop it first. A headless worker at CI-WAIT stops its watch and starts a new run with your words; a verdict that comes in meanwhile does not replace them, and the next CI-WAIT watches again. A worker about to start a new run (RELAUNCH) refuses new words until it runs, so the words it carries are not lost.
+`resume` without words never continues a task that waits on a question: a bare `/tempo:resume` would take a COSTLY stop's recommendations as your go-ahead. If you already answered (say a usage limit cut that run short and the worker stalled), the fleet sends your answer again; otherwise it refuses and shows the question. A PR that waits on you at `pr.md` (green and waiting on its merge, a `--draft` or HIGH-risk GATE-PR) is no question: a bare `resume` picks it up, as the task's own message says. A stopped, failed or DONE task you resume keeps its old status in `state.json` until the new session's resume writes it, so the fleet keeps watching that session instead of taking the old status for its end. `resume` on a worker that waits out a usage limit ends the wait now, and your words go with it. A worker whose session ended before its task folder existed starts again from its request, with your words after it. Words go into a live hc or tmux session as they are. A headless worker that is running takes none: `resume` refuses (a second run would work in the same checkout next to the first), so wait for it to stop or stop it first. A headless worker at CI-WAIT stops its watch and starts a new run with your words; a verdict that comes in meanwhile does not replace them, and the next CI-WAIT watches again. A worker starting a run (STARTING) or about to start a new one (RELAUNCH) refuses new words until it runs, so neither its first message nor the words it carries are lost; an answer recorded while a session starts is kept and runs next.
 
 `stop` ends only sessions the fleet started (it checks the labels first, and for headless the session id on the process's command line) and marks the task ABORTED through `tempo_state.py`. A queued worker is just dropped.
 
 ## Usage limits
 
-When the account hits its usage limit, a worker waits for the reset and resumes by itself, up to `fleet.limit_retries` times (default 4), unless the reset is more than `fleet.limit_max_hours` away (default 6). A limit with no reset time waits `fleet.limit_wait_minutes` (default 15). Queued workers wait behind the same limit.
+When the account hits its usage limit, a worker waits for the reset and resumes by itself (an hc or tmux session at a CI round included: only a session parked at its CI watch is exempt from the limit check), up to `fleet.limit_retries` times (default 4), unless the reset is more than `fleet.limit_max_hours` away (default 6). A limit with no reset time waits `fleet.limit_wait_minutes` (default 15). Queued workers wait behind the same limit.
 
 `fleet.on_limit` is an optional shell command run at each limit, with `TEMPO_FLEET_KEY` and `TEMPO_FLEET_RESETS_AT` in its environment. Exit 0 resumes the worker at once (for example after switching `CLAUDE_CONFIG_DIR` to another account); any other exit waits for the reset.
 
 ## CI-WAIT
 
 An hc or tmux worker runs its own CI watch, as any task does; the fleet only stops counting it toward the cap. A headless worker ends its run at CI-WAIT (`fleet.ci_detach`, on by default): the fleet runs `tempo_ci.py watch` on each of its OPEN PRs at once, each with that PR's checkout and its own ack and known-red files (the main PR's in `<dir>/ci/`, every other PR's in `<dir>/ci/<KEY>/`, as orchestrator 3.12.1 step 0 says), and resumes it with `ci-verdict: <lines>` when the first verdict comes (`ci-verdict: PR <url>: <lines>` with several PRs). The other watches stop then, and start again at the next CI-WAIT.
+
+Only a run that ended at its watch is detached: its §7 Next action reads `CI-WAIT: watch PR <n>` (orchestrator 3.12.1 step 1). The stage stays CI-WAIT through a whole CI round, so a run that ends with Next `CI round <N>: ...` ended inside the round: the worker is STALLED, not watched (a watch would resume it with the old head's verdict and open a second round). `resume` continues the round.
+
+A workspace parent has no PR of its own (orchestrator 6.8.1): the fleet watches the OPEN PRs of each child at its watch, in the child's repo with the child's own `ci/` files, and always names the PR in the verdict (`ci-verdict: PR <url>: <lines>`), so resume 4.2.1 handles it in that child. A child whose draft PR 6.8 has not marked ready yet is not watched.
+
+A headless worker whose PR is green and waits on your merge (3.12.1 step 2.3) shows CI-WAIT, with one notification: the fleet keeps watching the PR and resumes the task when it merges, or when a red check, a review or a comment comes. A `TIMEOUT:` line (still green, or pending) wakes nothing.
 
 ## Permission mode
 
@@ -119,5 +125,5 @@ The keys are in [config.md](config.md#fleet) and, with their exact rules, in `sk
 - **Supervisor.** Each worker has a detached supervisor (`tempo_fleet.py _supervise <KEY>`) that queues it, launches it, watches it, waits out limits and records the end. One that ends on purpose clears its pid, so a leftover dead pid means it crashed: `status` shows ORPHANED and `repair` takes it over.
 - **Registry.** `~/.cache/tempo/fleet/<KEY>.json` per worker (`$TEMPO_CACHE` moves it), `logs/<KEY>.log` for the supervisor, `logs/<KEY>.jsonl` for a headless worker's stream.
 - **Finding the task.** `tempo_state.py init` copies `$TEMPO_FLEET` into `state.json` as `fleet: <KEY>`, and the fleet finds the worker's task folder by it. The fleet only reads state; its one write is `stop`, through `tempo_state.py`.
-- **Watching.** hc: `hc get --json` (nested status) and `hc wait` while the session works. tmux: the screen (`esc to interrupt` means working). Questions are seen from `state.json` (`WAITING-ON-JORGE`). A usage limit is Claude Code's limit banner on its own line in the last 8 screen lines, read only while the session is not working and not at CI-WAIT; task text that mentions limits and resets does not count. Headless: the stream-json log (`rate_limit_event`, a 429 or the limit message, cost, turns, denials, the final summary event).
+- **Watching.** hc: `hc get --json` (nested status) and `hc wait` while the session works. tmux: the screen (`esc to interrupt` means working). Questions are seen from `state.json` (`WAITING-ON-JORGE`). A usage limit is Claude Code's limit banner on its own line in the last 8 screen lines, read only while the session is not working and not parked at its CI watch (§7 `CI-WAIT: watch PR <n>`; inside a CI round it is read); task text that mentions limits and resets does not count. Headless: the stream-json log (`rate_limit_event`, a 429 or the limit message, cost, turns, denials, the final summary event).
 - **CI detach.** `TEMPO_FLEET_CI=detach` in a headless worker's environment makes orchestrator 3.12.1 step 1.1 end the run at CI-WAIT; resume step 4.2.0 reads the `ci-verdict:` words.

@@ -48,7 +48,7 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | Questions to answer before planning | `/tempo:investigate <questions>`, then `/tempo:feature --from <inv-id> <request>` |
 | Someone's PR to check against its criteria | `/tempo:qa <PR>`: report only; `--post` puts the report on the PR |
 | A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |
-| Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on any task command |
+| Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
 | Several tickets to run at once | `/tempo:fleet <one per line>`: one session each, on autopilot ([fleet.md](docs/fleet.md)) |
 
 Triage sizes each task into a lane, and the lane decides which stages run:

@@ -40,7 +40,7 @@ A task stays listed past `--hours` while any of its PRs is not recorded MERGED o
 
 The Open PRs strip, and `tempo_dash.py prs`, show the open PRs of the listed tasks, grouped by repo and in `depends_on` merge order, with what GitHub says now: CI, mergeability, review.
 
-- gh runs only when the page or the panel asks, and the strip asks only while a listed task has an open PR and the tab is visible.
+- gh runs only when something asks: the page, the panel, or `tempo_dash.py prs` (`/tempo:dash prs`) from a terminal. The strip asks only while a listed task has an open PR and the tab is visible.
 - Only open PRs are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
 - It only reads. `tempo_state.py pr <dir> refresh` (run by `/tempo:cleanup`) is what records a PR as MERGED or CLOSED in the task's state.
 
@@ -88,7 +88,7 @@ The panel is a Claude Code mod that ships inside the tempo plugin (`hooks/panel/
 
 - **Status line.** Always on in an interactive session: for example `TEMPO 1 needs you (T-3) · 2 running`.
 - **`/tempo-panel [task-id]`.** Opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view for one task, and an Open PRs tab. It never opens on its own.
-- **Data.** Every 20 seconds it reads the dashboard's `/api/tasks` when that server runs, else `tempo_dash.py list --json --lite`. The Open PRs tab runs `tempo_dash.py prs` only while it is on screen, at most every 3 minutes.
+- **Data.** Every 20 seconds it reads the dashboard's `/api/tasks` when that server runs, else `tempo_dash.py list --json --lite`. The Open PRs tab runs `tempo_dash.py prs` only while its list is on screen (a task opened from it does not count), at most every 3 minutes.
 - **Notifications.** Only for changes seen while the panel watches: never on the first read or for a task it sees for the first time, and no "waits on you" for the task this session runs (a workspace parent's session runs its children too). One child stop gives one note: the child's, or the workspace parent's when the child is new to the panel, and none in the session that runs that parent.
 - **Tool.** The model can call a read-only `tasks` tool (`mcp__tempo__tasks`) that lists every task, or one in detail.
 - **Actions.** They only fill the prompt or copy a path; nothing runs until you send it. Resume fills `/tempo:resume <id> `. Follow-up fills `/tempo:resume <id> fix <the PR trouble or unmet criteria>. `. Copy path copies the waiting file's path, or the task folder.

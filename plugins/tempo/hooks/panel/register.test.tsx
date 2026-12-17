@@ -131,6 +131,27 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
   }
 })
 
+test('a task opened from the PRs list stops the GitHub refresh', async ($, on) => {
+  const runs: string[][] = []
+  let body: unknown = LIST
+  const clock = engine(on, runs, [], true, () => body)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-prs' })
+  await clock.settle()
+  await ui.press({ key: 'pr-https://github.com/o/a/pull/7' })
+  expect(await ui.find({ type: 'Button', text: /Back/ })).toBeDefined()
+  const asked = runs.filter(r => r[0] === 'prs').length
+  for (let n = 0; n < 15; n++) {
+    body = { ...LIST, at: n } // a new list each tick redraws the detail view
+    await clock.advance(20_000)
+  }
+  expect(runs.filter(r => r[0] === 'prs').length).toBe(asked)
+  await ui.unmount()
+})
+
 test('the read-only tool answers from the same read', async ($, on) => {
   const runs: string[][] = []
   const clock = engine(on, runs, [])
