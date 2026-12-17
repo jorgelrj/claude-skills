@@ -127,15 +127,35 @@ export function childrenOf(tasks: PanelTask[], tag: string): PanelTask[] {
   return tasks.filter(t => t.parent === tag)
 }
 
-// The status line: what needs you and what runs; nothing when neither.
+// A task as people read it: its project (the checkout's folder name) and its id. A T-NNN id is numbered per repo, so the
+// id alone cannot say which project a task belongs to.
+export function label(t: Pick<PanelTask, 'task' | 'checkout'>): string {
+  return t.checkout ? `${t.checkout}/${t.task}` : t.task
+}
+
+// The tasks an id names: `<checkout>/<id>` (the label) names one task, a bare id or tag every task that carries it, so a
+// T-NNN that two projects share comes back twice and the caller says so instead of picking one.
+export function findTasks(tasks: PanelTask[], id: string): PanelTask[] {
+  const want = id.trim()
+  if (!want) return []
+  if (want.includes('/')) return tasks.filter(x => label(x) === want)
+  return tasks.filter(x => x.task === want || x.tag === want)
+}
+
+export function several(id: string, found: PanelTask[]): string {
+  return `${id} is in several projects: ${found.map(label).join(', ')}. Name one as <project>/<id>.`
+}
+
+// The status line: what needs you and what runs; nothing when neither. Claude Code already shows the plugin's name in
+// front of it, so it does not repeat TEMPO.
 export function statusText(tasks: PanelTask[]): string | undefined {
   const needs = topLevel(tasks, 'needs')
   const running = topLevel(tasks, 'running').length
   if (!needs.length && !running) return undefined
   const parts = []
-  if (needs.length) parts.push(`${needs.length} needs you` + (needs.length === 1 ? ` (${needs[0]?.task ?? ''})` : ''))
+  if (needs.length) parts.push(`${needs.length} needs you` + (needs.length === 1 && needs[0] ? ` (${label(needs[0])})` : ''))
   if (running) parts.push(`${running} running`)
-  return 'TEMPO ' + parts.join(' · ')
+  return parts.join(' · ')
 }
 
 export type Seen = { status: string; section: PanelSection; reason: string }
@@ -168,22 +188,22 @@ export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], own
     if (!was || (was.status === t.status && was.section === t.section && was.reason === t.reason)) continue
     const mine = isMine(t)
     if (t.status === 'WAITING-ON-JORGE' && was.status !== t.status) {
-      if (!mine) out.push({ key: t.tag, text: `${t.task} waits on you: ${t.reason}` })
+      if (!mine) out.push({ key: t.tag, text: `${label(t)} waits on you: ${t.reason}` })
       if (t.parent) spoken.add(t.parent)
     } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED'].includes(t.status)) {
-      out.push({ key: t.tag, text: `${t.task} ${t.status.toLowerCase()}: ${t.reason}` })
+      out.push({ key: t.tag, text: `${label(t)} ${t.status.toLowerCase()}: ${t.reason}` })
       if (t.parent) spoken.add(t.parent)
     } else if (t.section === 'needs' && was.section !== 'needs' && !(mine && t.status === 'WAITING-ON-JORGE')) {
       if (t.reason.startsWith('child ')) later.push(t)
       else {
-        out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+        out.push({ key: t.tag, text: `${label(t)} needs you: ${t.reason}` })
         if (t.parent) spoken.add(t.parent)
       }
     }
   }
   for (const t of later) {
     if (spoken.has(t.tag) || isMine(t)) continue
-    out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+    out.push({ key: t.tag, text: `${label(t)} needs you: ${t.reason}` })
   }
   return out
 }
@@ -211,7 +231,7 @@ export function fit(text: string, width: number): string {
 }
 
 function line(t: PanelTask): string {
-  const bits = [`${t.task} (${t.checkout}) ${t.stage}/${t.status}: ${t.reason}`]
+  const bits = [`${label(t)} ${t.stage}/${t.status}: ${t.reason}`]
   if (t.title) bits.push(`"${t.title}"`)
   if (t.criteria) bits.push(`criteria ${t.criteria}`)
   if (t.prs.length) bits.push(t.prs.map(p => `PR #${p.number}${p.trouble.length ? ' (' + p.trouble.join(', ') + ')' : ''}`).join(' '))
@@ -224,8 +244,10 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
   if (!meta.at) return `TEMPO panel: no read yet${meta.error ? ' (' + meta.error + ')' : ''}.`
   const age = meta.error ? ` The last read failed: ${meta.error}.` : ''
   if (id) {
-    const t = tasks.find(x => x.task === id || x.tag === id)
-    if (!t) return `No listed TEMPO task ${id}. Listed: ${tasks.map(x => x.task).join(', ') || 'none'}.${age}`
+    const found = findTasks(tasks, id)
+    if (found.length > 1) return several(id, found) + age
+    const t = found[0]
+    if (!t) return `No listed TEMPO task ${id}. Listed: ${tasks.map(label).join(', ') || 'none'}.${age}`
     const out = [
       line(t),
       `Folder: ${t.dir}`,
@@ -237,7 +259,7 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     if (t.issues.length) out.push(`Issues: ${t.issues.join('; ')}`)
     for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
     const kids = childrenOf(tasks, t.tag)
-    if (kids.length) out.push('Children: ' + kids.map(k => `${k.task} ${k.stage}/${k.status}`).join(', '))
+    if (kids.length) out.push('Children: ' + kids.map(k => `${label(k)} ${k.stage}/${k.status}`).join(', '))
     out.push(`Resume with /tempo:resume ${t.task} [answer]`)
     return out.join('\n') + age
   }

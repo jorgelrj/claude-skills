@@ -5,6 +5,13 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Panel names the project, and opens with /tempo:panel (0.44.1)
+
+- **Each task is named by its project.** The panel's status line, notifications and rows showed only the task id, and a `T-NNN` id is numbered per repo, so "1 needs you (T-007)" did not say which project it came from (worse when the repo is itself called `tempo`). They now read `<checkout>/<id>`, as in `1 needs you (tempo/T-007)`. The status line also drops its own `TEMPO` prefix, since Claude Code already shows the plugin's name in front of it.
+- **`/tempo:panel`, like every other TEMPO command.** The panel opened with `/tempo-panel`, because a mod's own command cannot hold a colon. It is now `commands/panel.md` (`/tempo:panel [task-id]`), which the panel answers itself without a model turn. Where the panel does not run (`claude -p`, a fleet worker, the scripts missing), the command says why and prints `tempo_dash.py list` instead. `/tempo-panel` is gone.
+- **A task is found by `<project>/<id>`.** `/tempo:panel <id>` and the panel's `tasks` tool take the label the panel shows. A bare id that two projects share no longer picks the first one: the tool names both, and the command opens the list and says so. The tool's children and "Listed:" lines use labels too.
+- **Only you run `/tempo:panel`.** The model cannot start it (`disable-model-invocation`), since it reads tasks through the `tasks` tool, and a model-started run skipped the panel and claimed it was off. If the pane cannot open, the command says so instead of falling through to that text.
+
 ## Fleet, panel, review audit, standalone QA and docs (0.44.0)
 
 **Ideas ported from keel-ai, rebuilt in TEMPO's own terms.** Several runs showed the same gaps: a review lens that never ran still reached GATE-PR, a costly misreading of the request was settled on autopilot, QA called a flaky failure real, a compacted session lost its place in the stage machine, a finished task's PR went red with nobody looking, and running more than one task meant juggling sessions by hand. No keel-ai code or text was copied.

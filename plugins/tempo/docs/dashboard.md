@@ -14,7 +14,7 @@ Read this when you run several tasks at once, or want to see what a task is doin
 - a chip for each PR the task recorded;
 - which section it belongs in, NEEDS YOU, RUNNING or DONE, with a one-line reason.
 
-`/tempo-panel` shows the same list in a pane beside the chat ([below](#tempo-panel)), and `tempo_dash.py list` prints it in the terminal.
+`/tempo:panel` shows the same list in a pane beside the chat ([below](#tempo-panel)), and `tempo_dash.py list` prints it in the terminal.
 
 ## Sections and chips
 
@@ -86,8 +86,8 @@ A watcher can poll `/api/tasks` for `WAITING-ON-JORGE`, or match the `TEMPO WAIT
 
 The panel is a Claude Code mod that ships inside the tempo plugin (`hooks/panel/`). It works only in an interactive session; in `claude -p` and in fleet workers (the fleet sets `TEMPO_FLEET` in their environment) it does nothing, and it stays quiet when the tempo scripts are missing.
 
-- **Status line.** Always on in an interactive session: for example `TEMPO 1 needs you (T-3) · 2 running`.
-- **`/tempo-panel [task-id]`.** Opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view for one task, and an Open PRs tab. It never opens on its own.
+- **Status line.** Always on in an interactive session: for example `1 needs you (tempo/T-3) · 2 running`. Every task is named `<project>/<id>` (its checkout's folder name, then its id) in the status line, notifications and rows, because a `T-NNN` id is numbered per repo.
+- **`/tempo:panel [project/task-id]`.** Opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view for one task, and an Open PRs tab. It never opens on its own. A task is named `<project>/<id>`; a bare id that two projects share opens the list and names both. Only you run it: the model cannot start it, and reads tasks through the panel's `tasks` tool instead.
 - **Data.** Every 20 seconds it reads the dashboard's `/api/tasks` when that server runs, else `tempo_dash.py list --json --lite`. The Open PRs tab runs `tempo_dash.py prs` only while its list is on screen (a task opened from it does not count), at most every 3 minutes.
 - **Notifications.** Only for changes seen while the panel watches: never on the first read or for a task it sees for the first time, and no "waits on you" for the task this session runs (a workspace parent's session runs its children too). One child stop gives one note: the child's, or the workspace parent's when the child is new to the panel, and none in the session that runs that parent.
 - **Tool.** The model can call a read-only `tasks` tool (`mcp__tempo__tasks`) that lists every task, or one in detail.

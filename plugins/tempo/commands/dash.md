@@ -14,6 +14,6 @@ TEMPO dashboard: $ARGUMENTS
 5. IF it prints `DASH: <url>`, THEN tell me the URL in one line. A server that already runs prints the same line, and nothing new starts. To change its folders, run `/tempo:dash stop` first.
 5a. IF the words above name a host (for example a `*.ts.net` name for `tailscale serve`), THEN add `--allow-host <name>` to the start command. A server already running without it must be stopped first (`<dash> stop`).
 6. IF it exits 1, THEN show me its message. The port is taken by something else, or the server did not start. Do not pick another port or stop another process without asking.
-7. In an interactive session the TEMPO panel shows the same tasks beside the chat: `/tempo-panel [task-id]` opens it, and the status line counts what needs me and what runs. It reads the server's `/api/tasks` while this server runs, else `<dash> list --json --lite`.
+7. In an interactive session the TEMPO panel shows the same tasks beside the chat: `/tempo:panel [project/task-id]` opens it, and the status line counts what needs me and what runs. It reads the server's `/api/tasks` while this server runs, else `<dash> list --json --lite`.
 
 Note: the server is read-only and local-only. It listens on `127.0.0.1`, reads each task's `state.json`, `events.jsonl` and documents, and changes nothing in them. It calls `gh` only when the page shows open PRs (and `<dash> prs`, step 3b, when you ask for it), read-only, at most once per PR every 120 s (kept in `~/.cache/tempo/pr-live.json`). It outlives this session and runs until `/tempo:dash stop`.

@@ -23,13 +23,8 @@ Read this when you want the exact arguments of a command or the flags the task c
 | `/tempo:cleanup [--yes]` | Finishes DONE tasks: removes their worktrees, deletes local work-order, repro and task branches whose work landed, and deletes remote task branches once their PR merged or closed with the content in the base. First records PRs that merged or closed on GitHub (`tempo_state.py pr <dir> refresh`). Shows a dry run and waits for your yes unless `--yes`. An `IGNORED` line names the git-ignored files (build folders, `.env`, also inside submodules) that go with a worktree. A worktree whose submodules hold commits found on no remote is kept, and the commits are named. The branch a `/tempo:qa` or `/tempo:investigate` task looked at is never deleted. |
 | `/tempo:sweep [--yes] [task-id]` | Lists processes TEMPO or a coding session left running (emulators, servers, watchers, Java stacks, Chrome test targets) with memory and age, and stops the ones you pick. Use it when the machine is slow or swapping. |
 | `/tempo:distill [--yes] [--delete]` | Saves the rules you gave in finished sessions into `.tempo/rules.md`, which every later run loads, then archives (or with `--delete` deletes) those session folders. Offers project decisions for the docs, long-abandoned sessions and old archive folders only with your own yes, even with `--yes`. Never touches a running task or one whose PR is open. It also reads each session's corrections (external and CI findings, failed QA rounds) and `## Learned` lines, proposes every candidate at once, and corrects an existing rule (`tempo_distill.py rules edit N`) instead of adding a near-duplicate. |
+| `/tempo:panel [project/task-id]` | Opens the TEMPO panel beside the chat: NEEDS YOU, RUNNING and DONE, each task named `<project>/<id>`, a task's detail, and its open PRs. The panel answers it itself in an interactive session; elsewhere it prints `tempo_dash.py list`. Only you can run it (the model reads tasks with the panel's `tasks` tool). See [dashboard.md](dashboard.md#tempo-panel). |
 | `/tempo:report [--task <id>] [--dry-run] [--no-review] <what went wrong>` | Files a GitHub issue on the TEMPO repo about something TEMPO just did wrong, with a scrubbed context of the run. Shows the final text for your review first. The task carries on. |
-
-The plugin also adds a mod command, not a markdown command, in interactive sessions:
-
-| Mod command | What it does |
-|---|---|
-| `/tempo-panel [task-id]` | Opens the TEMPO panel beside the chat: NEEDS YOU, RUNNING and DONE, a task's detail, and its open PRs. See [dashboard.md](dashboard.md#tempo-panel). |
 
 ## Flags of the task commands
 
