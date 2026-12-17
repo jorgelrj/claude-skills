@@ -1089,7 +1089,7 @@ def main(argv=None):
         print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
         if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
             print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
-                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init)")
+                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
         return 0
     if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no lock, no event, no write
         result, missing, unreviewed, notes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)

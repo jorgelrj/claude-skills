@@ -242,6 +242,13 @@ class LedgerTrigger(unittest.TestCase):
         self.assertIn("`<ticket> show .tempo <PARENT>` finds a ledger", rule)
         self.assertIn("`<ticket> cards .tempo <PARENT> --event <event> --card <KEY>`", rule)
 
+    def test_the_parents_ledger_comes_before_the_second_task_trigger(self):
+        self.assertIn("this is a second task on the key (1.6.0) whose parent has no ledger (1.6.4.5)", self.rule())
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
+        self.assertIn("this rule comes before 1.6.4.1", rule)
+        self.assertIn("IF `<KEY>` has a ledger too", rule)
+
 
 if __name__ == "__main__":
     unittest.main()
