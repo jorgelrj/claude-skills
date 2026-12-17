@@ -5,6 +5,29 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## Local docs home, docs delivered with each task, monorepo and workspace docs (0.45.0)
+
+Jorge's decisions of 2026-12-17. A task ended by saying "<n> project docs look stale. `/tempo:docs update` refreshes them." even when its own diff had made them stale, and STALE was mechanical: a doc the task read and found right stayed STALE until the next stamp. Most of Jorge's projects cannot carry TEMPO's docs or config in git. In a monorepo the docs sat in each package folder. keel-ai's auto-ship treats the docs a change makes wrong as part of the delivery; TEMPO now does too.
+
+### Where the docs live
+
+- **Local home by default.** `docs.home` defaults to `.tempo/docs` at the git toplevel, kept out of git through `.git/info/exclude`. A home git does not track (under `.tempo/`, or git-ignored) is LOCAL; a tracked one (`docs.home: docs`) works as before. The docs line reads `DOCS HOME: <home> (ACTIVE|INACTIVE, LOCAL|TRACKED) · ...`, and `tempo_config.py docs --format json` adds `home_abs`, `home_local`, `scope`, `legacy_home` and `layers`. A local home is read live from the main checkout, never with `--ref`, and the "uncommitted docs" warning applies only to a tracked one.
+- **Existing `docs/` homes keep working.** With no `docs.home` set, a `docs/index.md` holding the TEMPO stamp keeps `docs/` as a tracked home (`"legacy_home": true`), and `/tempo:docs` offers once per run to move it: `tempo_docs.py move --from docs --to .tempo/docs --local` copies the docs, leaves `git rm --cached docs` staged for Jorge, and lists every tracked file still naming the old path (`REF` lines, never rewritten). `docs.home: docs` stops the offer.
+- **Monorepo: one home per git repo.** Package docs mirror the code folders (`.tempo/docs/packages/api/`, its own index linked from the root). `/tempo:docs build` at the toplevel writes the root docs and one subtree per package it finds; `--repo <package>` covers that subtree only. The docs line adds `· SCOPE: <scope>`.
+- **Workspace layer.** `<workspace>/.tempo/docs` holds the cross-repo docs; each repo keeps its own home. Agents read the workspace index first (`· WORKSPACE DOCS: <folder>` on the docs line). `/tempo:docs` at a workspace root offers "workspace docs". A workspace task stages its workspace-doc changes in the parent folder and applies them when every child PR merged.
+
+### Docs delivered with the task
+
+- **Docs delivery step** (docs skill §7.7). Right after each docs sweep, and again at SHIP as the safety net, `tempo_docs.py status --since <task base>` marks each STALE or GONE doc the task's own diff caused with ` TASK` (`TASK-DOCS: <n> EARLIER: <n>`). Each such doc goes to a read-only reviewer in the new lens DOCS-DELIVERY, at most 8 at once, which returns keel-style `FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks or `DOCS: no updates required`. The owning builder applies the blocks verbatim as a doc-only FIX (`BARS: NONE`, no review round, the QA pass kept). One more round at most; what is left is a `doc not updated: <doc>: <why>` line, never a "run /tempo:docs again".
+- **Acks.** `<home>/.acks.json` records, per doc, the git object of each path it cites when it was confirmed current (`tempo_docs.py ack`; `stamp` rewrites it too). A doc found current is acked instead of edited: tracked homes get an integrator commit `docs: confirm docs current`. Acks match content, so they survive a squash merge.
+- **The closing line** now counts only staleness that predates the task: "<n> project docs were already stale before this task. `/tempo:docs update` refreshes them."
+
+### Local docs in a task
+
+- **Staged, applied at the merge.** A task never edits a local home: builders stage their doc changes with `tempo_docs.py stage --task-dir <dir>` in `.tempo/<task-id>/docs/` and edit the `STAGED` copy; reviewers read `staged --diff`; `adr next --task-dir` counts staged ADRs. When the main PR merges (CI-WAIT `MERGED:`), the orchestrator runs `apply`: a 3-way merge into the live home, a clashing new ADR renumbered, the ADR index regenerated, every applied doc acked at the merge commit. A `CONFLICT` leaves the live doc alone and names the file with conflict markers in the end-of-run report. A PR that closes unmerged drops the staged docs.
+- **Private.** The PR body names no local doc; the closing message says "<n> local docs update on merge".
+- **`/tempo:cleanup`** applies the staged docs of a DONE task whose PR merged after the task ended. `/tempo:distill` keeps such a session until then, and writes a local home directly (it runs outside tasks).
+
 ## Panel names the project, and opens with /tempo:panel (0.44.1)
 
 - **Each task is named by its project.** The panel's status line, notifications and rows showed only the task id, and a `T-NNN` id is numbered per repo, so "1 needs you (T-007)" did not say which project it came from (worse when the repo is itself called `tempo`). They now read `<checkout>/<id>`, as in `1 needs you (tempo/T-007)`. The status line also drops its own `TEMPO` prefix, since Claude Code already shows the plugin's name in front of it.

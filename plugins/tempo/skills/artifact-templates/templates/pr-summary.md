@@ -32,5 +32,5 @@ Issued by: orchestrator
 - {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL
 
 ## 10 Docs
-- `{{doc path}}`: {{updated | ADR added | ADR superseded | stale, not fixed: <what>}}, or NIL: {{reason}}
+- `{{doc path}}`: {{updated | ADR added | ADR superseded | stale, not fixed: <what> | doc not updated: <why>}}, or NIL: {{reason}}. TRACKED home only: a LOCAL home's docs are private, so this section names none of them: `NIL: local docs home, {{n}} docs update on merge`, and the closing report lists them.
 - ADR not written (no docs home): {{the §7.2 decision, only when DOCS HOME is INACTIVE; drop the line otherwise}}

@@ -38,6 +38,8 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `integration-docs-N.md` | `integration.md` | integrator, a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
 | `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |
 | `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER) | the order's builder (FIX), the SPEC reviewer |
+| `review/docs-delivery-N.md` | none: the DOCS-DELIVERY replies (`FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks, or `DOCS: no updates required`) | orchestrator, saved from the reviewers (docs skill §7.7) | the owning builder (FIX) |
+| `docs/` (LOCAL docs home only) | none: `base/`, `new/`, `deleted.txt`, `acks.txt`, `applied.json`, `conflict/`, written by `tempo_docs.py stage` and `apply` | builders through `stage`, orchestrator (`stage --ack`, `apply`) | reviewers (`staged --diff`); the live home at the merge (docs skill §7.8) |
 | `findings-rN.md` | `findings.md` | verifier | orchestrator, builders |
 | `qa-rN.md` | `qa.md` | qa | orchestrator |
 | `findings-ci-N.md` | `findings.md` | orchestrator, from `ci/round-N.md` (`tempo_ci.py collect`) in CI-WAIT | builders, architect |
@@ -66,8 +68,10 @@ Every artifact follows the `document-standard` skill: structured markdown in the
     integration.md
     integration-docs-1.md (a doc-only fix integrate)
     review/correctness-r1.md  review/security-r1.md  review/spec-r1.md
+    review/docs-delivery-1.md (the docs delivery's doc checks)
     findings-r1.md
     qa-r1.md
+    docs/               (LOCAL docs home only: staged docs, base/ new/ acks.txt, applied.json after the merge)
     qa/                 (QA evidence: AC-n.http.txt, AC-n.png, AC-n.txt, design/, progress.md; pr-comment-rN.md, the PR comment)
     pr.md
     esc-1.md

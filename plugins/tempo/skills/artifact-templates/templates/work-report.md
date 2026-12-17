@@ -8,6 +8,7 @@ Issued by: builder
 
 ## 2 Files changed
 - `{{path}}`: {{what changed}}
+- `staged: {{doc path relative to the home}}`: {{what changed}}. Only for a LOCAL docs home: a doc staged with `<docs> stage`, in no commit.
 
 ## 3 Verification
 - `{{command from WO §5}}`: exit {{code}}. {{last relevant output line, quoted}}
