@@ -5,6 +5,16 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+## The panel looks like keel-ai's Ships panel (0.45.0)
+
+Jorge asked on 2026-12-17 for the panel to look as close as possible to keel-ai's Ships panel. Mostly the look changed: what the panel reads and what its actions do stay the same (they only fill the prompt or copy). One addition: Refresh (`u`) on the Open PRs tab asks at once instead of waiting up to 3 minutes; `tempo_dash.py prs` still asks GitHub about a PR at most once every 120 s.
+
+- Each task row has a colored state icon (● running, ■ waits on you, ● in the warning color when a workspace child needs you, ◌ stalled (its session is gone), ✖ failed, □ aborted, ✔ done, `!` done with work left), the project/id in bold, the title dimmed, and one fact on the right: the stage and how long it has been in it, the PR and what is wrong with it, or the state. The Tasks tab counts every row it lists, children included. A line under it says why the task is where it is.
+- Section headers read `NEEDS YOU · 2`, with NEEDS YOU in the warning color. The tabs show counts (`Tasks 5 · 1 !`, `PRs 3 · 1 !`), and a Refresh button (`u`) sits beside them.
+- A task under NEEDS YOU has Resume, Follow-up and Open PR right under its row.
+- The detail view has `← Back` and a primary Resume or Follow-up, a title line, a dimmed line with flow, lane, autopilot and time in the stage, labelled fields (State, Criteria, Issues, PR with a link, Status, Waiting, Next), then WAITING ON YOU, CHILDREN and DETAILS.
+- The Open PRs tab colors each PR's state and lists the repos with a red PR first.
+
 ## Panel names the project, and opens with /tempo:panel (0.44.1)
 
 - **Each task is named by its project.** The panel's status line, notifications and rows showed only the task id, and a `T-NNN` id is numbered per repo, so "1 needs you (T-007)" did not say which project it came from (worse when the repo is itself called `tempo`). They now read `<checkout>/<id>`, as in `1 needs you (tempo/T-007)`. The status line also drops its own `TEMPO` prefix, since Claude Code already shows the plugin's name in front of it.
