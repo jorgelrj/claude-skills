@@ -63,7 +63,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   the last log is a QA FAIL at the limit, a second FIX-CHAIN,
                                                   a NEEDS-JORGE question, a blank --choice or --why, a COSTLY
                                                   decision (kind COSTLY, the word in the question or choice, or
-                                                  a D-n the --from file marks COSTLY, or an esc file of kind
+                                                  a D-n the --from file marks COSTLY, for a GATE-SPEC or
+                                                  GATE-PLAN any COSTLY D-n in spec.md or plan.md, an esc file of kind
                                                   COSTLY), and a question that reads like a missing source unless
                                                   --not-a-source. --instead-of and --if-wrong come together: the
                                                   reading not taken and what changes if the choice is wrong)
@@ -518,28 +519,41 @@ def past_limit(c, counter):
     return 0, None
 
 
-def costly_source(d, question, source):
+GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
+
+
+def costly_source(d, question, source, kind=""):
     """Why a decision is COSTLY (orchestrator 4.5.1), or None. Reads the --from file in the task folder when it is one:
     a D-n the question names whose line there carries `COSTLY:`, a COSTLY line that holds the question's words, or an
-    esc file whose §2 Kind is COSTLY."""
+    esc file whose §2 Kind is COSTLY. A GATE-SPEC or GATE-PLAN also reads its own `spec.md` or `plan.md`, whatever
+    --from says: a COSTLY D-n there makes the gate the COSTLY stop (orchestrator 4.1), so autopilot takes none of its
+    decisions (4.5.2)."""
+    def read(f):
+        try:
+            return f.read_text(encoding="utf-8") if f and f.is_file() else ""
+        except OSError:
+            return ""
     tok = (source or "").strip().split()[0] if (source or "").strip() else ""
     f = Path(d) / tok if tok and "/" not in tok.strip("./") else None
-    try:
-        text = f.read_text(encoding="utf-8") if f and f.is_file() else ""
-    except OSError:
-        text = ""
-    if not text:
-        return None
-    if re.match(r"esc-\d+\.md$", f.name):
+    text = read(f)
+    if text and re.match(r"esc-\d+\.md$", f.name):
         m = re.search(r"^##\s+2\s+Kind\s*\n+\s*(.*)$", text, re.M)
-        return f"{f.name} is a COSTLY escalation" if m and COSTLY_WORD.search(m.group(1)) else None
-    marked = {m.group(1): m.group(0) for m in COSTLY_LINE.finditer(text)}
-    named = set(re.findall(r"\bD-\d+\b", question or "")) & set(marked)
-    if named:
-        return f"{', '.join(sorted(named))} in {f.name} is marked COSTLY"
-    q = " ".join((question or "").split()).lower()
-    if len(q) >= 12 and any(q in " ".join(line.split()).lower() for line in marked.values()):
-        return f"the question is a COSTLY line of {f.name}"
+        if m and COSTLY_WORD.search(m.group(1)):
+            return f"{f.name} is a COSTLY escalation"
+    elif text:
+        marked = {m.group(1): m.group(0) for m in COSTLY_LINE.finditer(text)}
+        named = set(re.findall(r"\bD-\d+\b", question or "")) & set(marked)
+        if named:
+            return f"{', '.join(sorted(named))} in {f.name} is marked COSTLY"
+        q = " ".join((question or "").split()).lower()
+        if len(q) >= 12 and any(q in " ".join(line.split()).lower() for line in marked.values()):
+            return f"the question is a COSTLY line of {f.name}"
+    gate = GATE_FILES.get(kind.upper())
+    if gate:
+        marked = [m.group(1) for m in COSTLY_LINE.finditer(read(Path(d) / gate))]
+        if marked:
+            return (f"a {kind.upper()} while {', '.join(sorted(set(marked), key=lambda x: int(x[2:])))} in {gate} "
+                    "is marked COSTLY (the gate carries the COSTLY stop)")
     return None
 
 
@@ -1162,7 +1176,7 @@ def main(argv=None):
         if refuse:
             sys.exit(f"tempo_state: autopilot does not accept {refuse} (orchestrator 4.5.1). Write the esc file, "
                      f"run `wait`, and ask Jorge.")
-        costly = ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source)
+        costly = ("a COSTLY decision" if COSTLY_WORD.search(f"{a.question} {a.choice}") else None) or costly_source(d, a.question, a.source, kind)
         if costly:
             sys.exit(f"tempo_state: autopilot does not accept {costly} (orchestrator 4.5.1 COSTLY): the wrong reading costs "
                      "data, access or a contract. Write the esc file of kind COSTLY, run `wait`, and ask Jorge.")

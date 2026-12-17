@@ -1143,9 +1143,36 @@ class Costly(Base):
         self.assertEqual((r.returncode, "COSTLY line of spec.md" in r.stderr), (1, True), r.stderr)
         r = self.decide("GATE-SPEC", "--question", "COSTLY: who may export?", "--choice", "(a)", "--why", "w")
         self.assertEqual(r.returncode, 1, r.stderr)
+        # D-1 is not COSTLY, but the GATE-SPEC carries D-2's COSTLY stop: autopilot takes none of its decisions.
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # The same through the gate's esc file: GATE-SPEC reads spec.md whatever --from names.
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
+                                         "## 2 Kind\nGATE-SPEC\n\n## 3 Context\n- x\n")
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # A bare resume took D-2's recommendation as an assumption and closed it: the gate's other decisions go through.
+        (self.d / "spec.md").write_text(
+            "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- Assumption: admins only export — instead of every member — if wrong: AC-3 and the role check change. "
+            "(COSTLY ACCESS, taken without words)\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
         self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w",
                                      "--from", "spec.md §1").returncode, 0)
         self.assertEqual(len(self.json()["decisions"]), 1)
+
+    def test_decide_refuses_a_plan_gate_that_carries_a_costly_decision(self):
+        self.init("--autopilot")
+        (self.d / "plan.md").write_text(
+            "# Plan: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-3: Drop the old column? Options: (a) keep (b) drop. Recommended: a, because a reader may remain. "
+            "COSTLY: DATA: a drop cannot be undone and no source says who reads it.\n")
+        r = self.decide("GATE-PLAN", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual((r.returncode, "GATE-PLAN while D-3 in plan.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # Another kind reading plan.md is judged by the D-n it names only.
+        r = self.decide("LOOP-LIMIT", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_decide_refuses_a_costly_escalation(self):
         self.init("--autopilot")
