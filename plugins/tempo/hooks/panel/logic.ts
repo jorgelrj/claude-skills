@@ -216,29 +216,46 @@ export function repoOf(dir: string): string {
   return m?.[1] ?? d.split('/').slice(0, -2).join('/')
 }
 
-// Whether the task belongs to the session's repo, compared by real path (the caller resolves both). /tempo:resume
-// reads `.tempo/<id>` in the session's own repo, and a T-NNN id repeats across repos, so an action filled for another
-// repo's task would resume a different task. An unknown session repo ('') matches nothing.
+// Whether the task's `.tempo/` is in the session's own folder, compared by real path (the caller resolves both).
+// /tempo:resume reads `.tempo/<id>` in the session's folder, and a T-NNN id repeats across repos, so an action filled
+// for any other task would resume a different one. Not git's top folder: a task claimed in a subfolder lives there.
+// An unknown session folder ('') matches nothing.
 export function isHere(t: Pick<PanelTask, 'repo'>, here: string): boolean {
   return !!here && !!t.repo && trim(t.repo) === trim(here)
 }
 
-// Where to run an action on another repo's task, instead of filling it.
+// The task an action goes to: a workspace or split child is driven through its parent (orchestrator 6.6, resume 6.1),
+// so the top of its parent chain, when the list holds it.
+export function driver(t: PanelTask, tasks: PanelTask[]): PanelTask {
+  let cur = t
+  const seen = new Set<string>()
+  while (cur.parent && !seen.has(cur.tag)) {
+    seen.add(cur.tag)
+    const up = tasks.find(x => x.tag === cur.parent)
+    if (!up) break
+    cur = up
+  }
+  return cur
+}
+
+// Where to run an action on another folder's task, instead of filling it.
 export function runIn(t: Pick<PanelTask, 'repo'>, fill: string): string {
   return `open a session in ${t.repo} and run ${fill.trim()}`
 }
 
-// What the Resume and Follow-up actions put in the prompt box, for a task of the session's repo only (isHere).
-// Nothing runs until the person sends it.
-export function resumeFill(t: PanelTask): string {
-  return `/tempo:resume ${t.task} `
+// What the Resume and Follow-up actions put in the prompt box, filled only where its driver is here (isHere).
+// A child's go to its parent, the follow-up naming the child. Nothing runs until the person sends it.
+export function resumeFill(t: PanelTask, tasks: PanelTask[] = []): string {
+  return `/tempo:resume ${driver(t, tasks).task} `
 }
 
-export function followUpFill(t: PanelTask): string {
+export function followUpFill(t: PanelTask, tasks: PanelTask[] = []): string {
+  const d = driver(t, tasks)
   const trouble = t.prs.filter(p => p.trouble.length).map(p => `PR #${p.number}: ${p.trouble.join(', ')}`)
   const unmet = t.unmet.length ? [`criteria not met: ${t.unmet.join(', ')}`] : []
   const cause = [...trouble, ...unmet].join('; ')
-  return `/tempo:resume ${t.task} ${cause ? 'fix ' + cause + '. ' : ''}`
+  const what = d === t ? cause : cause && `${label(t)}: ${cause}`
+  return `/tempo:resume ${d.task} ${what ? 'fix ' + what + '. ' : ''}`
 }
 
 export function canResume(t: PanelTask): boolean {
@@ -360,8 +377,9 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
     const kids = childrenOf(tasks, t.tag)
     if (kids.length) out.push('Children: ' + kids.map(k => `${label(k)} ${k.stage}/${k.status}`).join(', '))
-    const fill = `/tempo:resume ${t.task} [answer]`
-    out.push(isHere(t, meta.here) ? `Resume with ${fill}` : `To resume it, ${runIn(t, fill)}`)
+    const d = driver(t, tasks)
+    const fill = `/tempo:resume ${d.task} [answer]` + (d === t ? '' : ` (its parent ${label(d)} runs it)`)
+    out.push(isHere(d, meta.here) ? `Resume with ${fill}` : `To resume it, ${runIn(d, fill)}`)
     return out.join('\n') + age
   }
   const out: string[] = []

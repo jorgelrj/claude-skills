@@ -142,9 +142,14 @@ class ReviewDisciplineTest(unittest.TestCase):
         resume = self.read("commands/resume.md")
         self.assertIn("<task-id | project/task-id | task folder>", resume.split("\n---", 1)[0])
         step = next(l for l in resume.splitlines() if l.startswith("2.0 Which repo."))
-        for needle in ("`<project>/<id>`", "`.tempo/<id>`", "git rev-parse --show-toplevel", "real path",
-                       "resume nothing", "open a session in <that folder> and run `/tempo:resume <id>`"):
+        for needle in ("`<project>/<id>`", "`.tempo/<id>`", "real path", "pwd -P", "resume nothing",
+                       "open a session in <that folder> and run `/tempo:resume <id>`",
+                       # a project is a folder name, and two checkouts can share one: always look it up, one match only
+                       "always", "tempo_dash.py list --json --hours 0", "exactly one", "list their task folders"):
             self.assertIn(needle, step)
+        # here is the session's folder, where step 4 reads `.tempo/<id>`, not git's top folder
+        self.assertNotIn("show-toplevel", step)
+        self.assertNotIn("repo folder name", step)  # the old match by name
         self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Read `.tempo/<task-id>/state.md`"))
 
     def test_a_resume_passes_the_investigation_on(self):

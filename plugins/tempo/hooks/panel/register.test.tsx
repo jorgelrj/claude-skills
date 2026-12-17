@@ -129,9 +129,7 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
     filled.push(e.text)
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
-  // The session runs below the top of app's checkout: the repo is git's answer, not the folder name
-  on('vcs.detect', () => ({ vcs: 'git', root: '/app', mainRoot: '/app', revision: null, branch: 'main', defaultBranch: 'main', remote: null }))
-  await $.session.start({ cwd: '/app/sub', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
   await $.command.run(RUN)
   await clock.settle()
   expect(runs[0]).toEqual(['list', '--json', '--lite'])
@@ -233,4 +231,41 @@ test('notifies a change seen while watching, never a task seen for the first tim
   body = { ...LIST, tasks: [LIST.tasks[0]!, done, fresh] }
   await clock.advance(20_000)
   expect(sent).toEqual(['r/T-2 done: done'])
+})
+
+test("a task is here only when its .tempo/ is in the session's own folder, git's top folder aside", async ($, on) => {
+  let body: unknown = { ...LIST, tasks: [{ ...LIST.tasks[0]!, dir: '/app/sub/.tempo/C-1', checkout: 'sub' }] }
+  const clock = engine(on, [], [], true, () => body)
+  on('vcs.detect', () => ({ vcs: 'git', root: '/app', mainRoot: '/app', revision: null, branch: 'main', defaultBranch: 'main', remote: null }))
+  // the session sits in the very folder the pane tells you to open
+  await $.session.start({ cwd: '/app/sub', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const one = await $.tool.call({ tool: 'mcp__tempo__tasks', task: 'C-1' })
+  expect(String(one.result)).toContain('Resume with /tempo:resume C-1')
+  // a task of git's top folder is not here: resume would read /app/sub/.tempo/C-1
+  body = LIST
+  await clock.advance(20_000)
+  const top = await $.tool.call({ tool: 'mcp__tempo__tasks', task: 'C-1' })
+  expect(String(top.result)).toContain('To resume it, open a session in /app and run /tempo:resume C-1')
+})
+
+test("a workspace child is resumed through its parent from the workspace root's session", async ($, on) => {
+  const filled: string[] = []
+  const parent = {
+    tag: 'p00000000001', task: 'W-1', dir: '/ws/.tempo/W-1', checkout: 'ws', section: 'needs', reason: 'child app: waiting on you: esc-1.md',
+    issues: [], criteria: null, pr_live: {}, state: { title: 'Two repos', stage: 'REPOS', status: 'RUNNING', children: { app: { folder: '/app/.tempo/C-1' } } },
+  }
+  const clock = engine(on, [], [], true, () => ({ ...LIST, tasks: [parent, ...LIST.tasks] }))
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: 'app/C-1' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'resume' })
+  expect(filled).toEqual(['/tempo:resume W-1 '])
+  await ui.unmount()
 })

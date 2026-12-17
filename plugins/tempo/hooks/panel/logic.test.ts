@@ -11,6 +11,7 @@ import {
   since,
   whatTone,
   notes,
+  driver,
   isHere,
   repoOf,
   resumeFill,
@@ -137,20 +138,34 @@ test("a task's repo is the folder that holds its .tempo/", () => {
   expect(repoOf('/a/b/.tempo/T-1')).toBe('/a/b')
 })
 
-test("an action fills the prompt only for a task of the session's repo; another repo's says where to run it", () => {
+test("an action fills the prompt only for a task whose .tempo/ is in the session's folder; another's says where to run it", () => {
+  const tasks = toTasks(body())
+  const t2 = tasks[2]!
+  expect(isHere(t2, '/r')).toBe(true)
+  expect(isHere(t2, '/r/')).toBe(true)
+  expect(isHere(t2, '/app')).toBe(false)
+  expect(isHere(t2, '/')).toBe(false) // a folder above is not here: resume reads .tempo/ in the session's folder
+  expect(isHere({ repo: '/r/sub' }, '/r')).toBe(false) // nor a folder below
+  expect(isHere(t2, '')).toBe(false) // the session's folder unknown: never fill
+  expect(runIn(t2, resumeFill(t2, tasks))).toBe('open a session in /r and run /tempo:resume T-2')
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/r' }
+  expect(describe(tasks, meta, 'r/T-2')).toContain('\nResume with /tempo:resume T-2 [answer]')
+  const away = describe(tasks, { ...meta, here: '/app' }, 'r/T-2')
+  expect(away).not.toContain('Resume with')
+  expect(away).toContain('\nTo resume it, open a session in /r and run /tempo:resume T-2 [answer]')
+})
+
+test("a workspace child's actions go through its parent, which runs its children (resume 6.1)", () => {
   const tasks = toTasks(body())
   const c1 = tasks[1]!
-  expect(isHere(c1, '/app')).toBe(true)
-  expect(isHere(c1, '/app/')).toBe(true)
-  expect(isHere(c1, '/r')).toBe(false)
-  expect(isHere(c1, '/ap')).toBe(false)
-  expect(isHere(c1, '')).toBe(false) // the session's repo unknown: never fill
-  expect(runIn(c1, resumeFill(c1))).toBe('open a session in /app and run /tempo:resume C-1')
-  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/app' }
-  expect(describe(tasks, meta, 'app/C-1')).toContain('\nResume with /tempo:resume C-1 [answer]')
-  const away = describe(tasks, { ...meta, here: '/r' }, 'app/C-1')
-  expect(away).not.toContain('Resume with')
-  expect(away).toContain('\nTo resume it, open a session in /app and run /tempo:resume C-1 [answer]')
+  expect(driver(c1, tasks).task).toBe('W-1')
+  expect(driver(tasks[2]!, tasks).task).toBe('T-2')
+  expect(resumeFill(c1, tasks)).toBe('/tempo:resume W-1 ')
+  const done = { ...c1, status: 'DONE', prs: [{ url: URL7, number: '7', trouble: ['CI red'], liveState: 'OPEN', unverified: false }] }
+  expect(followUpFill(done, [tasks[0]!, done])).toBe('/tempo:resume W-1 fix app/C-1: PR #7: CI red. ')
+  const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const, here: '/ws' }
+  expect(describe(tasks, meta, 'app/C-1')).toContain('\nResume with /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')
+  expect(describe(tasks, { ...meta, here: '/app' }, 'app/C-1')).toContain('\nTo resume it, open a session in /ws and run /tempo:resume W-1 [answer] (its parent ws/W-1 runs it)')
 })
 
 test('the tool text lists by section and details one task', () => {
