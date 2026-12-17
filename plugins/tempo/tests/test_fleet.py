@@ -55,8 +55,9 @@ if a[0] == "run":
     s["terms"][t] = {"address": t, "name": opts.get("--name"), "cwd": opts.get("--cwd"), "labels": labels,
                      "argv": a[i + 1:], "opts": sorted(opts), "state": "live", "status": "working", "turn": 1, "screen": ""}
     save(); print(json.dumps({"address": t, "state": "live"})); sys.exit(0)
-if a[0] == "get":
-    print(json.dumps(term(a[1]))); sys.exit(0)
+if a[0] == "get":  # hc get --json gives status as an object; hc ls --json gives it as a string
+    o = dict(term(a[1])); o["status"] = {"app": "claude-code", "state": o["status"]}
+    print(json.dumps(o)); sys.exit(0)
 if a[0] == "read":
     print(term(a[1])["screen"]); sys.exit(0)
 if a[0] == "send":
@@ -534,6 +535,36 @@ class Hc(Base):
         self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
         self.assertEqual(self.hc()["sent"], [])
 
+    def test_hc_get_gives_status_as_an_object_and_the_fleet_reads_its_state(self):
+        # `hc get --json` nests the agent status ({"app": ..., "state": "working"}); `hc ls --json` does not.
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "working", "turn": 4, "screen": "+ // when the limit is hit the window resets at 0\n"}}}))
+        got = json.loads(subprocess.run(["hc", "get", "t1", "--json"], capture_output=True, text=True,
+                                        env=self.env).stdout)
+        self.assertEqual(got["status"], {"app": "claude-code", "state": "working"})
+        self.assertEqual(tempo_fleet.Hc.status({"status": "blocked"}), "blocked")  # the hc ls shape
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 7200}], launched=time.time() - 7200,
+                          fleet={**tempo_fleet.DEFAULTS, "stall_minutes": 30})
+        self.assertEqual(tempo_fleet.Hc().probe(rec)["status"], "working")
+        # a session working for two hours without a state write is not stalled, and limit-like output is no limit
+        tempo_fleet.tick(rec)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["reason"]), ("RUNNING", None))
+        self.assertGreater(rec["last_working"], time.time() - 60)
+        self.assertEqual(rec.get("limits_hit") or 0, 0)
+        calls = [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()]
+        self.assertIn("wait", calls)
+        self.assertNotIn("read", calls)
+        self.assertEqual(self.hc()["sent"], [])
+        # a dialog in the session: BLOCKED, and nothing is typed into it
+        self.set_hc("t1", status="blocked")
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "BLOCKED")
+        with self.assertRaisesRegex(RuntimeError, "shows a dialog"):
+            tempo_fleet.Hc().send(tempo_fleet.load("K-1"), "hello")
+        self.assertEqual(self.hc()["sent"], [])
+
     def test_ci_wait_in_a_live_session_holds_no_slot(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
@@ -656,6 +687,26 @@ class Headless(Base):
         msg = self.calls()[1]["msg"]
         self.assertTrue(msg.startswith("/tempo:resume T-001 ci-verdict: "), msg)
         self.assertIn("MERGED: https://github.com/o/r/pull/7", msg)
+
+
+    def test_a_finished_run_is_read_once_so_denials_are_not_counted_twice(self):
+        p = tempo_fleet.log_path("K-1", "jsonl")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"type": "result", "num_turns": 3, "permission_denials": [{"tool_name": "Bash"}]}) + "\n")
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7")
+        rec = self.record(backend="headless", status="RUNNING", runs=[{"start": time.time() - 60}], log_offset=0,
+                          pid=None)
+        self.assertEqual(tempo_fleet.tick(rec), 0)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["denied"]), ("CI-WAIT", 1))
+        # the worker now waits on you at CI-WAIT: the next ticks see the same ended run and read nothing again
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        tempo_fleet.tick(rec)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["denied"], rec["runs"][0]["turns"]), ("WAITING", 1, 3))
 
 
 class Queue(Base):

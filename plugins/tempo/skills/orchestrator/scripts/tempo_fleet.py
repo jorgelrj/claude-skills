@@ -452,11 +452,18 @@ class Hc:
             raise NotOurs(f"terminal {rec['terminal']} does not carry tempo-fleet={rec['key']} of this run")
         return info
 
+    @staticmethod
+    def status(info):
+        """The agent's status in `hc get --json`: an object there ({"app": ..., "state": "working"}), a plain
+        string in `hc ls --json`. Either gives working, blocked, done or idle."""
+        st = info.get("status")
+        return st.get("state") if isinstance(st, dict) else st
+
     def probe(self, rec):
         info = self.info(rec)
         if info is None:
             return {"alive": False}
-        return {"alive": info.get("state") == "live", "status": info.get("status"), "turn": info.get("turn")}
+        return {"alive": info.get("state") == "live", "status": self.status(info), "turn": info.get("turn")}
 
     def read(self, rec, lines=40):
         self.info(rec)
@@ -467,7 +474,7 @@ class Hc:
         info = self.info(rec)
         if info is None or info.get("state") != "live":
             raise RuntimeError("the session ended")
-        if info.get("status") == "blocked":
+        if self.status(info) == "blocked":
             raise RuntimeError(f"the session shows a dialog; attach with `hc attach {rec['terminal']}` and answer it")
         r = run(["hc", "send", rec["terminal"], text], timeout=120)
         if r.returncode != 0:
@@ -931,9 +938,12 @@ def headless_step(rec):
         if rec["status"] != "RUNNING":
             update(rec["key"], status="RUNNING", reason=None)
         return poll_seconds(rec)
-    info = read_run_log(rec)
-    rec = end_run(rec, turns=info["turns"], usd=info["usd"])
-    rec = update(rec["key"], denied=(rec.get("denied") or 0) + info["denied"]) or rec
+    if runs and not runs[-1].get("end"):
+        info = read_run_log(rec)
+        rec = end_run(rec, turns=info["turns"], usd=info["usd"])
+        rec = update(rec["key"], denied=(rec.get("denied") or 0) + info["denied"]) or rec
+    else:  # this run's log was read when it ended (e.g. it stopped at CI-WAIT): count nothing twice
+        info = {"limit": False, "resets_at": None, "error": None}
     st = task_state(rec)
     if info["limit"]:
         return handle_limit(rec, info["resets_at"])
