@@ -703,7 +703,8 @@ class Units(unittest.TestCase):
 
     def test_qa_and_inv_ids_are_leaks(self):
         leaks = tempo_evidence.leaks
-        for text in ("QA of QA-AV-12 found AC-2 failing", "see QA-AV-12-2", "see INV-AV-12", "INV-PD-9-3 said so"):
+        for text in ("QA of QA-AV-12 found AC-2 failing", "see QA-AV-12-2", "see INV-AV-12", "INV-PD-9-3 said so",
+                     "see QA-215", "see INV-215-2.", "see INV-gh-7", "see qa QA-gh-7-3"):
             self.assertEqual(len(leaks(text)), 1, text)
             self.assertIn("local QA or investigation id", leaks(text)[0])
         for text in ("invoice INV-2024-001", "the QA-joint report", "ticket AV-12", "QA: PASS"):

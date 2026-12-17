@@ -137,7 +137,9 @@ LEAKS = [
     (re.compile(r"\bT-\d{3,}\b"), "local task id"),
     (re.compile(r"\bWO-\d+\b"), "work order id"),
     (re.compile(r"\bESC-\d+\b"), "escalation id"),
-    (re.compile(r"\b(?:QA|INV)-[A-Z][A-Z0-9]*-\d+(?:-\d+)?\b"), "local QA or investigation id"),
+    # QA-<KEY> and INV-<KEY>, with a `claim --more` suffix -2, -3 ...: a Jira-style key in any case (QA-AV-12,
+    # INV-gh-7-2) or a GitHub issue number (#215 -> QA-215, INV-215-2). A zero-padded tail (INV-2024-001) is not one.
+    (re.compile(r"\b(?:QA|INV)-(?:[A-Za-z][A-Za-z0-9_]*-)?\d+(?:-[1-9]\d*)?(?![\w-])"), "local QA or investigation id"),
 ]
 TEMPO_PATH = re.compile(r"""[^\s'"()\[\]<>`]*\.tempo/[^\s'"()\[\]<>`]*""")
 

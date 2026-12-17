@@ -118,6 +118,51 @@ class Inv(unittest.TestCase):
         self.assertRegex(lines[0], r"^FROM: INV-AV-12 STALE \w+\.\.\w+ 3 commits$")
         self.assertEqual(lines[1:], ["STALE: Q-1 src/export.py", "STALE: Q-2 src/auth.py", "STALE: Q-2 .github/ci.yml"])
 
+    def test_a_renamed_or_deleted_cited_file_is_stale(self):
+        d = self.inv("INV-AV-12")
+        git(self.repo, "mv", "src/auth.py", "src/login.py")
+        git(self.repo, "rm", "-q", ".github/ci.yml")
+        git(self.repo, "commit", "-q", "-m", "move auth, drop ci")
+        head = git(self.repo, "rev-parse", "HEAD")
+        code, out = self.run_script("check", d, "--repo", self.repo, "--head", head)
+        self.assertEqual(code, 0, out)
+        self.assertIn("STALE", out.splitlines()[0])
+        self.assertEqual(out.splitlines()[1:], ["STALE: Q-2 src/auth.py", "STALE: Q-2 .github/ci.yml"])
+
+    def test_absolute_and_extensionless_citations_are_checked(self):
+        d = self.inv("INV-AV-12")
+        (self.repo / "Makefile").write_text("all:\n")
+        git(self.repo, "add", "Makefile")
+        git(self.repo, "commit", "-q", "-m", "makefile")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        state = json.loads((d / "state.json").read_text())
+        state["base_commit"] = self.base
+        (d / "state.json").write_text(json.dumps(state))
+        doc = DOC.format(base=self.base).replace(
+            "Evidence: src/export.py:3", "Evidence: /Users/j/wt/INV-AV-12-base-read/src/export.py:3").replace(
+            "Evidence: ./src/auth.py:9", "Evidence: Makefile:1, ./src/auth.py:9")
+        (d / "investigation.md").write_text(doc)
+        self.commit("export.py")
+        (self.repo / "Makefile").write_text("all: build\n")
+        git(self.repo, "commit", "-q", "-am", "make")
+        head = git(self.repo, "rev-parse", "HEAD")
+        code, out = self.run_script("check", d, "--repo", self.repo, "--head", head)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[1:], ["STALE: Q-1 src/export.py", "STALE: Q-2 Makefile"])
+
+    def test_cited_reads_every_citation_shape(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import tempo_inv
+        text = ("## 5 Answers\n- Q-1: FACT. x. Evidence: /Users/j/wt/T-1-base-read/src/auth.py:2\n"
+                "- Q-2: FACT. y. Evidence: Makefile:12, Dockerfile:3 and `curl http://localhost:8080/x`\n"
+                "- Q-3: FACT. z. Evidence: ./lib/a.ts:4\n")
+        self.assertEqual(tempo_inv.cited(text), {"Q-1": ["/Users/j/wt/T-1-base-read/src/auth.py"],
+                                                 "Q-2": ["Makefile", "Dockerfile"], "Q-3": ["lib/a.ts"]})
+        self.assertEqual(tempo_inv.touched("/Users/j/wt/T-1-base-read/src/auth.py", {"src/auth.py", "auth.py"}),
+                         "src/auth.py")
+        self.assertIsNone(tempo_inv.touched("/Users/j/wt/x/src/auth.py", {"other/auth.py"}))
+
     def test_not_ready_when_unfinished_missing_or_not_an_investigation(self):
         cases = [(self.inv("INV-A", status="RUNNING"), "status RUNNING"), (self.inv("INV-B", doc=False), "no investigation.md"),
                  (self.inv("QA-C", flow="QA"), "not an investigation task"), (self.tempo / "INV-NONE", "not an investigation task")]

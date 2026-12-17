@@ -13,7 +13,7 @@ Usage: tempo_inv.py <command> ...
                                      Prints
                                        FROM: <id> FRESH <base>                  base is H, or no cited file changed
                                        FROM: <id> STALE <base>..<H> <n> commits  then one line per stale answer:
-                                       STALE: Q-n <path>                        a file the answer cites changed since
+                                       STALE: Q-n <path>                        a file the answer cites changed, moved or went away
                                        FROM: <id> NOT-READY <why>               not an INV task, not DONE, no
                                                                                 investigation.md, or a base git
                                                                                 cannot read (exit 3)
@@ -34,7 +34,8 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 ANSWER = re.compile(r"^\s*-\s+(Q-\d+):\s+(FACT|INFERENCE|NOT FOUND)\b(.*)$")
-CITED = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]+):\d+")
+# `path:line`: repo-relative or absolute (a base-read worktree's path), with or without an extension (Makefile:12)
+CITED = re.compile(r"(?<![\w/.:@+-])(/?(?:[\w.@+-]+/)*[\w.@+-]+):\d+")
 SECTION = re.compile(r"^##\s+(\d+)\s+(.+?)\s*$")
 
 
@@ -75,6 +76,15 @@ def cited(text):
     return out
 
 
+def touched(path, changed):
+    """The changed repo-relative path a cited path names, or None. An absolute path (the investigator read a
+    base-read worktree, which lives anywhere) names the changed path it ends with."""
+    if not path.startswith("/"):
+        return path if path in changed else None
+    hits = [c for c in changed if path.endswith("/" + c)]
+    return max(hits, key=len) if hits else None
+
+
 def git(repo, *args):
     p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     return p.returncode, p.stdout
@@ -98,12 +108,17 @@ def check(d, repo, head):
     if code != 0:
         return 3, [f"FROM: {tid} NOT-READY base {base[:10] or 'NIL'} is not in {repo}: fetch it, or investigate again"]
     commits = int(out.strip() or 0)
-    code, out = git(repo, "diff", "--name-only", f"{base}..{head}")
+    # --no-renames: a moved or renamed file lists its old path too (as deleted), so an answer citing it is stale
+    code, out = git(repo, "diff", "--no-renames", "--name-only", f"{base}..{head}")
     if code != 0:
         return 1, [f"ERROR: git diff {base[:10]}..{head[:10]} failed"]
-    changed = set(out.split())
-    stale = [(q, p) for q, paths in cited(doc.read_text(encoding="utf-8", errors="replace")).items()
-             for p in paths if p in changed]
+    changed = set(out.splitlines())
+    stale = []
+    for q, paths in cited(doc.read_text(encoding="utf-8", errors="replace")).items():
+        for p in paths:
+            hit = touched(p, changed)
+            if hit and (q, hit) not in stale:
+                stale.append((q, hit))
     if not stale:
         return 0, [f"FROM: {tid} FRESH {base[:10]} ({commits} commits since, none touches a cited file)"]
     return 0, [f"FROM: {tid} STALE {base[:10]}..{head[:10]} {commits} commits"] + [f"STALE: {q} {p}" for q, p in stale]
