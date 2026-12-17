@@ -426,6 +426,35 @@ class Page(unittest.TestCase):
             self.assertNotRegex(html, r'<a href="[^"]*<')
             self.assertNotRegex(html, r"<img|href=\"javascript:")
 
+    def test_report_only_flows_show_no_review_and_end_without_a_pr(self):
+        """/tempo:qa and /tempo:investigate open no PR and review nothing: DONE without a PR is finished, not owed."""
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.rindex("</script>")]
+        cut = js.index("function md(")
+        probe = js[:js.index("\n(function", cut)] if "\n(function" in js[cut:] else js
+        tasks = {
+            "qa_running": {"state": {"flow": "QA", "stage": "QA", "status": "RUNNING"}},
+            "qa_done": {"state": {"flow": "QA", "stage": "DONE", "status": "DONE"}, "results": {"qa-r1.md": "FAIL"}},
+            "inv_running": {"state": {"flow": "INV", "stage": "INVESTIGATE", "status": "RUNNING"}},
+            "inv_done": {"state": {"flow": "INV", "stage": "DONE", "status": "DONE"}},
+            "feature": {"state": {"flow": "FEATURE", "stage": "BUILD", "status": "RUNNING"}},
+        }
+        f = Path(tempfile.mkdtemp()) / "probe.js"
+        self.addCleanup(shutil.rmtree, f.parent)
+        f.write_text(probe + ";\nconst T = " + json.dumps(tasks) + ";\nconsole.log(JSON.stringify(Object.fromEntries("
+                     "Object.entries(T).map(([k, t]) => [k, {col: columnOf(t), rows: verdictRows(t)}]))))", encoding="utf-8")
+        out = subprocess.run(["node", str(f)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(out.returncode, 0, out.stderr[-600:])
+        got = json.loads(out.stdout)
+        self.assertEqual({k: v["col"] for k, v in got.items()},
+                         {"qa_running": "qa", "qa_done": "done", "inv_running": "plan", "inv_done": "done", "feature": "build"})
+        for k in ("qa_running", "qa_done", "inv_running", "inv_done"):
+            self.assertNotIn(">R1<", got[k]["rows"], k)  # no review round owed
+        self.assertIn(">QA<", got["qa_running"]["rows"])
+        self.assertIn("r1 FAIL", got["qa_done"]["rows"])
+        self.assertEqual(got["inv_done"]["rows"], "")
+        self.assertIn(">R1<", got["feature"]["rows"])  # a feature still owes its first review
+
 
 class StartStop(Base):
     def test_start_status_stop(self):

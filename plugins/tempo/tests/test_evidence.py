@@ -309,6 +309,25 @@ class Render(Base):
         self.assertIn("ERROR: qa-r2.md is FAIL", out)
         self.assertFalse(self.out.exists())
 
+    def test_a_standalone_report_is_posted_whatever_its_result(self):
+        """/tempo:qa (orchestrator 12.10): a FAIL is the report Jorge asked to post, marked as a report only."""
+        fail = REPORT.replace("- AC-3: PASS. Method: TEST (refactor)", "- AC-3: FAIL. Method: TEST (refactor)").replace(
+            "## 6 Result\nPASS.", "## 6 Result\nFAIL.")
+        (self.task / "qa-r2.md").write_text(fail)
+        code, out = self.render("--standalone", "--task-branch", "feat/someone-else")
+        self.assertEqual(code, 0, out)
+        body = self.out.read_text()
+        self.assertIn("## QA report: FAIL, 2 of 3 criteria pass (round 2)", body)
+        self.assertIn("Report only: nothing was changed on this branch.", body)
+        self.assertIn("### AC-3: FAIL", body)
+        self.assertIn("`feat/someone-else`", body)
+        self.assertNotIn("T-004", body)
+        for secret in SECRETS:
+            self.assertNotIn(secret, body)
+        (self.task / "qa-r2.md").write_text(REPORT)
+        self.render("--standalone")
+        self.assertIn("## QA report: PASS, 3 of 3 criteria pass (round 2)", self.out.read_text())
+
     def test_missing_file(self):
         (self.task / "qa" / "AC-2.console.txt").unlink()
         code, out = self.render()

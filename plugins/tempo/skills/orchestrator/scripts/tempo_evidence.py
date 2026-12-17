@@ -12,7 +12,7 @@ redacted excerpts; the whole file stays local.
 
 Usage: tempo_evidence.py <command> --repo DIR ...
   render  --task DIR --report FILE [--criteria FILE ...] --out FILE [--task-branch B] [--head SHA]
-          [--worktree-root DIR] [--labels FILE] [--doc-only-move]
+          [--worktree-root DIR] [--labels FILE] [--doc-only-move] [--standalone]
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
@@ -20,7 +20,9 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR. --doc-only-move accepts another
                     tree: the orchestrator passes it only after `tempo_config.py bars` printed BARS: NONE for every
-                    path changed since the QA head (3.12), and the comment's footer says only docs changed after QA. --labels is a JSON
+                    path changed since the QA head (3.12), and the comment's footer says only docs changed after QA.
+                    --standalone: a /tempo:qa report on a PR TEMPO may not own (orchestrator 12): a FAIL report is
+                    posted too, its heading names the result and says it is a report, and nothing was fixed. --labels is a JSON
                     object that
                     translates the comment's fixed words (the keys `labels` prints) into the project's `language`;
                     a key it leaves out stays English, and each value keeps the English one's {placeholders}.
@@ -88,6 +90,8 @@ LABELS_EN = {
     "qa": "QA",
     "joint_qa": "Joint QA",
     "heading": "{title}: PASS, {passed} of {total} criteria (round {round})",
+    "standalone_heading": "{title} report: {result}, {passed} of {total} criteria pass (round {round})",
+    "standalone_note": "Report only: nothing was changed on this branch.",
     "checked": "Checked on {head}{of_branch}, in the running product where a criterion changes behaviour, "
                "and by the test that asserts it where it does not.",
     "of_branch": " of {branch}",
@@ -402,7 +406,7 @@ def render(args):
     report = Path(args.report)
     tbranch = task_branch(args)
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
-    if rep["result"] != "PASS":
+    if rep["result"] != "PASS" and not (getattr(args, "standalone", False) and rep["result"] == "FAIL"):
         raise Fail(f"{report.name} is {rep['result'] or 'without a result'}; only the PASS round a push rests on is posted")
     qa_dir = os.path.normpath(str((Path(args.task) / "qa").absolute()))
     if os.path.normpath(str(Path(args.out).absolute().parent)) != qa_dir and \
@@ -459,7 +463,7 @@ def render(args):
             prepared[rel] = {"kind": "local", "note": labels["not_attached"]}
         else:
             prepared[rel] = {"kind": "text", "excerpt": excerpt(redact(text, paths))}
-    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed)
+    ctx = (rep, crit, evid, prepared, tbranch, joint, paths, pushed, getattr(args, "standalone", False))
     footer = f"\n---\n\n{footer}\n" if footer else ""   # after the cut too: it says what QA did not see
     body = compose(*ctx, labels=labels)
     if len(body) + len(footer) > BODY_LIMIT:
@@ -510,7 +514,7 @@ def load_labels(path):
     return labels
 
 
-def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=True, labels=None):
+def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, standalone=False, excerpts=True, labels=None):
     L = labels or LABELS_EN
 
     def prose(t):
@@ -521,9 +525,11 @@ def compose(rep, crit, evid, prepared, tbranch, joint, paths, pushed, excerpts=T
     if pushed:
         head += L["same_tree"].format(pushed=f"`{pushed[:10]}`")
     title = L["joint_qa"] if joint else L["qa"]
+    heading = (L["standalone_heading"].format(title=title, result=rep["result"], passed=passed, total=total, round=rep["round"])
+               if standalone else L["heading"].format(title=title, passed=passed, total=total, round=rep["round"]))
     out = [marker(rep, tbranch, joint),
-           "## " + L["heading"].format(title=title, passed=passed, total=total, round=rep["round"]),
-           "",
+           "## " + heading,
+           ""] + ([L["standalone_note"], ""] if standalone else []) + [
            L["checked"].format(head=head, of_branch=L["of_branch"].format(branch=f"`{tbranch}`") if tbranch else ""),
            ""]
     env = [prose(e) for e in rep["environment"] if not re.match(r"(?i)data:", e)]
@@ -712,6 +718,7 @@ def main(argv=None):
     r.add_argument("--worktree-root", default="")
     r.add_argument("--labels", default="")
     r.add_argument("--doc-only-move", action="store_true")
+    r.add_argument("--standalone", action="store_true", help="a /tempo:qa report: FAIL is posted too (orchestrator 12)")
     sp.add_parser("labels").add_argument("--repo", default=".")   # taken like the others; the words are the same
     o = sp.add_parser("post")
     o.add_argument("--repo", default=".")

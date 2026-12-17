@@ -1,6 +1,6 @@
 ---
 name: artifact-templates
-description: Templates for every TEMPO handoff artifact (Task Card, Context Map, Hypotheses, Repro and Root Cause Report, Spec, Work Order, Work Report, Integration Report, Raw Findings, Findings, QA Report, PR Summary, Escalation, Task State, Ticket Ledger). Use when an agent writes or reads a file in .tempo/<task-id>/.
+description: Templates for every TEMPO handoff artifact (Task Card, Context Map, Hypotheses, Repro and Root Cause Report, Spec, Work Order, Work Report, Integration Report, Raw Findings, Findings, QA Report, PR Summary, Escalation, Task State, Ticket Ledger, QA Criteria, Investigation). Use when an agent writes or reads a file in .tempo/<task-id>/.
 ---
 
 # TEMPO artifact templates
@@ -45,6 +45,8 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `findings-qa-M.md` | `findings.md` | verifier, the review of a QA fix past the hard stop (orchestrator 3.10.6.4) | orchestrator, `pr.md` §5 |
 | `pr.md` | `pr-summary.md` | orchestrator | Jorge, becomes the PR body |
 | `esc-N.md` | `escalation.md` | any agent, sent by orchestrator | Jorge |
+| `criteria.md` (flow QA, `/tempo:qa`) | `qa-criteria.md` | orchestrator (orchestrator 12.6) | Jorge (GATE-CRITERIA), qa in mode STANDALONE |
+| `investigation.md` (flow INV, `/tempo:investigate`) | `investigation.md` | investigator, mode QUESTIONS | Jorge; a later task's triage, scouts and architect with `--from` (orchestrator 1.0.8) |
 
 `state.md` is a live ledger. `tempo_state.py` (orchestrator skill, `scripts/`) renders it from `state.json` after every change; nobody edits either by hand.
 
@@ -70,6 +72,8 @@ Every artifact follows the `document-standard` skill: structured markdown in the
     pr.md
     esc-1.md
     decisions.md        (autopilot only)
+  QA-AV-12/             (/tempo:qa: state.md, criteria.md, qa-r1.md, qa/)
+  INV-AV-12/            (/tempo:investigate: state.md, investigation.md)
   worktrees/
     T-042-wo-01/        (git worktree, removed after integration)
 ```
