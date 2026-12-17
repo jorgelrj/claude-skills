@@ -43,6 +43,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
+  pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED (tempo_ci.py
+                                                  snapshot): records MERGED or CLOSED when GitHub says so. Prints
+                                                  `REFRESH: <url> <old> -> <new>`, `REFRESH: <url> <state> (unchanged)` or
+                                                  `UNVERIFIED: <url>: <gh error>` (the state stays), then each follow-up
+                                                  that became ready. Writes nothing when nothing changed. /tempo:cleanup)
   followup  <dir> add --text T [--after URL]... | done F-n | drop F-n --why TEXT | list [--ready]
                                                  (work that waits on a PR merging, such as moving a dependency pin:
                                                   `followups` in state.json, shown in state.md §1. `set --stage DONE`
@@ -615,7 +620,7 @@ def main(argv=None):
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list"])
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
     pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
     pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
     fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
@@ -641,6 +646,13 @@ def main(argv=None):
     if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
         return watch(d, a.file, a.idle, a.poll, a.agent)
     tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
+    looked = {}  # pr refresh: what GitHub says, read before the lock so gh never holds it
+    if a.cmd == "pr" and a.action == "refresh":
+        import tempo_ci  # only here: no other command needs gh
+        todo = [e for e in load(d)["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]
+        if todo:
+            looked = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None, e["url"])
+                                        for e in todo])["prs"]
     closed = None  # agent ids this command took off the in-flight list
     note = None  # the limit line `log` prints after the STATE line
     try:  # one command at a time reads, changes and writes a task's state: parallel updates lost each other's change
@@ -913,6 +925,29 @@ def main(argv=None):
                       f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
             if not st["prs"]:
                 print("PR: NIL")
+            return 0
+        if a.action == "refresh":
+            changed = []
+            for e in [e for e in st["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]:
+                got = looked.get(e["url"]) or {"error": "not read (added while this command ran)"}
+                old_state = e.get("state", "OPEN")
+                if got.get("error"):
+                    print(f"UNVERIFIED: {e['url']}: {got['error']}")
+                elif got.get("state") in ("MERGED", "CLOSED") and got["state"] != old_state:
+                    e["state"] = got["state"]
+                    changed.append(e["url"])
+                    print(f"REFRESH: {e['url']} {old_state} -> {e['state']}")
+                else:
+                    print(f"REFRESH: {e['url']} {old_state} (unchanged)")
+            if not st["prs"]:
+                print("PR: NIL")
+            if not changed:
+                return 0
+            for f in st["followups"]:
+                if followup_ready(st, f):
+                    print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
+            save(d, st); emit(st)
+            print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
             return 0
         if not a.url:
             sys.exit(f"tempo_state: pr {a.action} needs the PR's URL")
