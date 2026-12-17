@@ -507,6 +507,7 @@ When autopilot is ON (1.0.2, or `state.json` `autopilot` on resume), TEMPO answe
 7.2 For each agent listed: send it a message by its agent ID: "The session restarted. Continue from where you stopped and finish with the reply your prompt asks for. Write <output path>."
 7.3 IF the agent cannot be reached, THEN start a new agent with the saved prompt file, and replace the entry with `<state> agent ... start`. IF the entry's prompt is a continuation (2.7.0.1), THEN give the new agent `prompts/<label>.md` and then that file, plus one line: "An earlier agent began this. Read `git log <start>..HEAD` and `git status` in your worktree and go on from what is there."
 7.4 Do this without asking Jorge. Tell Jorge in one line which agents you restarted.
+7.5 After compaction. A compacted conversation keeps a summary, not these rules. TEMPO's `compact` hook (`hooks/reorient.py`) then adds a note naming each open task, its stage and the sections it runs under. Before the next step on a task you run, re-read those sections, §2 and §4 of this file, and the task's `state.md`; then go on from its Next action. Agents in flight keep running: compaction is not a restart, so 7.2 does not apply.
 
 ## 8 Project docs
 
