@@ -6,10 +6,10 @@ Issued by: orchestrator
 - Type: {{FEATURE | BUG-KNOWN | BUG-FEEDBACK}}
 
 ## 2 Assumptions
-- {{Every assumption from the Task Card §5 and Spec §1, or NIL}}
+- {{Every assumption from the Task Card §5 and Spec §1, and each Set aside line the orchestrator kept (orchestrator 3.10.4), as "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>", or NIL}}
 
 ## 3 Acceptance criteria and QA
-- {{AC tag}}: {{criterion}}. QA: PASS on {{API | WEB | ANDROID | IOS | CLI}}. Observed: {{one line}}. Evidence: the QA comment on the PR (orchestrator 3.12.2: screenshots, responses, logs)
+- {{AC tag}}: {{criterion}}{{ (derived), when the architect drafted it}}. QA: PASS on {{API | WEB | ANDROID | IOS | CLI}}. Observed: {{one line}}. Evidence: the QA comment on the PR (orchestrator 3.12.2: screenshots, responses, logs)
 
 ## 4 Changes
 - `{{path}}`: {{what changed}}

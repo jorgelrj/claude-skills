@@ -23,10 +23,10 @@ Lane: {{S|M|L}} · Issued by: triage
 - Design: {{NIL | one line per frame: F-n | <screen/route> | <state> | <viewport WxH or device> | <theme> | <file in design/ or prototype route>}}
 
 ## 5 Assumptions
-- {{Each assumption triage made. The Spec and PR repeat these at the top.}}
+- {{Each assumption triage made, as "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>". The Spec and PR repeat these at the top.}}
 
 ## 6 Questions for Jorge
-- Q-{{n}}: {{Question}} Options: (a) {{option found in code}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{NEEDS-JORGE, only when no option can be recommended; NEEDS-JORGE MISSING-SOURCE when the only options are stand-ins for a missing source}}
+- Q-{{n}}: {{Question}} Options: (a) {{option found in code}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{NEEDS-JORGE, only when no option can be recommended; NEEDS-JORGE MISSING-SOURCE when the only options are stand-ins for a missing source; COSTLY: DATA | ACCESS | CONTRACT, rubric 2.11}}
 
 ## 7 Route
 - Next stages: {{for example Explore, Spec, Handoff, Build, Integrate, Review, QA, PR}}

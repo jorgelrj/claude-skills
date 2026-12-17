@@ -69,3 +69,73 @@ class RunInTest(unittest.TestCase):
             for part in ("your Bash folder can reset to the main checkout", "AT: <the tree it ran in>", "`WRONG TREE` (exit 2)"):
                 self.assertIn(part, rules[0], p.name)
         self.assertTrue({"builder", "integrator", "qa", "reproducer", "reviewer"} <= set(runners), runners)
+
+
+class ReviewDisciplineTest(unittest.TestCase):
+    """The review audit, READING and criteria discipline, and COSTLY stops are stated where each agent reads them."""
+
+    def read(self, rel):
+        return (PLUGIN / rel).read_text(encoding="utf-8")
+
+    def test_difficulty_never_lowers_a_criterion(self):
+        for rel in ("agents/architect.md", "agents/builder.md", "skills/review-rules/SKILL.md"):
+            self.assertRegex(self.read(rel), r"Difficulty never lowers a criterion", rel)
+
+    def test_reading_and_criteria_check(self):
+        rules = self.read("skills/review-rules/SKILL.md")
+        for heading in ("### 3.5 Criteria check", "### 3.6 READING"):
+            self.assertIn(heading, rules)
+        self.assertIn("that exact string", rules)
+        self.assertIn("replaces the unit under check with a mock or stub", rules)
+        self.assertIn("`Wanted:`", rules)
+        self.assertIn("`Delivered:`", rules)
+        reviewer = self.read("agents/reviewer.md")
+        self.assertIn("`FILES: <files you read>/<files in the diff>`", reviewer)
+        self.assertIn("EMPTY DIFF", reviewer)
+        self.assertIn("task.md", reviewer)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        rule = next(l for l in orch.splitlines() if l.startswith("5.2.4 "))
+        self.assertIn("never", rule.lower())
+        self.assertIn("git diff --shortstat <base>...<head>", orch)
+        self.assertIn("Ruling: KEEP", orch)  # the orchestrator rules on each Set aside line
+
+    def test_the_review_audit_is_check_6(self):
+        verifier = self.read("agents/verifier.md")
+        self.assertRegex(verifier, r"(?m)^6\. Reviews\. Run `<state> reviews ")
+        self.assertIn("MISMATCH: <1-6>", verifier)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertIn("--accept-audit 6", orch)
+        self.assertIn("reviews <dir> --head <that head> --record", orch)
+
+    def test_costly_stops_on_autopilot(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertRegex(orch, r"(?m)^\| COSTLY \| an open decision marked `COSTLY:`")
+        self.assertRegex(orch, r"(?m)^\| COSTLY \(4\.1\), even when the architect is confident \|")
+        self.assertIn("resumed without words", orch)
+        self.assertIn("never COSTLY", self.read("agents/architect.md"))
+        self.assertIn("2.11 Costly readings", self.read("skills/triage-rubric/SKILL.md"))
+        self.assertIn("| COSTLY |", self.read("skills/artifact-templates/templates/escalation.md").replace("| COSTLY | ASK", "| COSTLY |"))
+
+    def test_costly_stop_in_every_lane_and_on_resume(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        rows = {l.split("|")[1].strip(): l for l in orch.splitlines() if l.startswith("| GATE-")}
+        for gate in ("GATE-SPEC", "GATE-PLAN"):
+            row = next(v for k, v in rows.items() if k.startswith(gate + ",") and "autopilot" not in k)
+            self.assertIn("a D-n is COSTLY (4.5.1)", row.split("|")[1], gate)
+        self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in verifier check 2 means either form", orch)
+        resume = self.read("commands/resume.md").splitlines()
+        answer = next(l for l in resume if l.startswith("   - IF an answer is given above"))
+        bare = next(l for l in resume if l.startswith("   - IF no answer is given and the open stop is a COSTLY stop"))
+        self.assertIn("--explain off", answer)  # a GATE-SPEC answer that carried the explanation clears it
+        self.assertNotIn("copy the answer", bare)  # a bare resume has no answer to copy
+        self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
+        self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
+
+    def test_anchors_and_builder_scope(self):
+        self.assertIn("4.4 Anchors you saw", self.read("agents/architect.md"))
+        self.assertIn("2.12 Anchors you saw", self.read("skills/triage-rubric/SKILL.md"))
+        builder = self.read("agents/builder.md")
+        self.assertIn("read again the criteria and the assumptions the order serves", builder)
+        self.assertIn("Out of scope, not done:", builder)
+        self.assertIn("Out of scope, not done:", self.read("skills/artifact-templates/templates/work-report.md"))
+

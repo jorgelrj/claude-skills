@@ -881,5 +881,315 @@ class SeveralPrs(Base):
         self.assertEqual(self.json()["stage"], "DONE")
 
 
+class ReviewAudit(Base):
+    """`reviews`, verifier AUDIT check 6: every lens the task owes ran, under an agent this machine knows, on the head."""
+
+    FINDINGS = """# Findings: T-001 / R{n}
+Inputs: review files · Issued by: {by}
+
+## 1 Scope
+- Round: {n} of 3. Kind: {kind}
+- Lenses: {lenses}
+- Diff: {base}..{head}
+- Fix diff: NIL
+
+## 2 Confirmed findings
+{confirmed}
+
+## 3 Dropped findings
+- NIL
+
+## 4 Sibling sweep
+- NIL
+
+## 5 Left open
+- NIL
+
+## 6 Result
+- PASS
+- Introduced findings: 0. Areas: NIL
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "app.py").write_text("x = 1\n")
+        (self.repo / "other.py").write_text("y = 1\n")
+        self.base = self.commit("base")
+        (self.repo / "app.py").write_text("x = 2\n")
+        self.head = self.commit("change")
+        self.projects = self.tmp / "projects"
+        (self.projects / "p" / "s" / "subagents").mkdir(parents=True)
+        self.env["TEMPO_SUBAGENTS"] = str(self.projects)
+        self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
+                   "--base-commit", self.base)
+        self.state("set", "--lane", "M")
+        self.clock = 1_000_000_000
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, msg):
+        self.git("add", "-A", "--", ":!.tempo")
+        self.git("commit", "-q", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+    def tick(self, path):
+        self.clock += 10
+        os.utime(path, (self.clock, self.clock))
+
+    def reviewer(self, tag, lens, aid=None, known=True):
+        aid = aid or f"a{lens}{tag}"
+        (self.d / "review").mkdir(exist_ok=True)
+        f = self.d / "review" / f"{lens}-{tag}.md"
+        f.write_text(f"# Raw Findings: T-001 / {lens.upper()} / {tag}\n")
+        self.tick(f)
+        self.state("agent", "start", aid, "--label", f"reviewer-{lens}-{tag}", "--output", f".tempo/T-001/review/{lens}-{tag}.md")
+        if known:
+            (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text('{"model": "opus"}')
+
+    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="verifier", confirmed="- NIL"):
+        n = re.search(r"(\d+)", name).group(1)
+        f = self.d / f"{name}.md"
+        f.write_text(self.FINDINGS.format(n=n, by=by, kind=kind, lenses=lenses, base=self.base[:9],
+                                          head=(head or self.head)[:9], confirmed=confirmed))
+        self.tick(f)
+
+    def full_round(self, n, lenses=("correctness", "spec"), head=None):
+        for lens in lenses:
+            self.reviewer(f"r{n}", lens)
+        self.findings(f"findings-r{n}", lenses=", ".join(x.upper() for x in lenses), head=head)
+
+    def audit(self, *extra, code=0, head=None):
+        return self.state("reviews", "--head", head or self.head, *extra, code=code)
+
+    def test_every_owed_lens_ran_on_the_head(self):
+        self.full_round(1)
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_missing_lens_fails(self):
+        self.full_round(1, lenses=("correctness",))
+        out = self.audit(code=1)
+        self.assertIn("MISSING: r1 spec (no review file)", out)
+        self.assertIn("REVIEWS: FAIL", out)
+
+    def test_a_lane_l_task_owes_security(self):
+        self.state("set", "--lane", "L")
+        self.full_round(1)
+        self.assertIn("MISSING: r1 security (no review file)", self.audit(code=1))
+
+    def test_critical_turned_on_mid_task_adds_security_and_a_narrow_round_does_not_clear_it(self):
+        self.full_round(1)
+        self.audit()
+        self.state("set", "--critical", "on", "--gate", "yes, it moves money")
+        self.assertIn("MISSING: r1 security", self.audit(code=1))
+        for lens in ("correctness", "security"):  # a NARROW round with the missing lens clears nothing
+            self.reviewer("r2", lens)
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS, SECURITY")
+        self.assertIn("MISSING: r1 security", self.audit(code=1))
+        self.full_round(3, lenses=("correctness", "security", "spec"))  # only a FULL round with every lens does
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_narrow_round_owes_correctness_and_the_lenses_with_findings(self):
+        self.full_round(1)
+        self.findings("findings-r1", confirmed="### F-1: MEDIUM · `app.py:1` · Lens: SPEC · Owner: WO-01")
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS")
+        self.assertIn("MISSING: r2 spec (no review file)", self.audit(code=1))
+
+    def test_a_zero_candidate_round_the_orchestrator_wrote(self):
+        self.full_round(1)
+        self.findings("findings-r1", by="orchestrator")
+        self.assertIn("REVIEWS: OK", self.audit())
+        (self.d / "review" / "spec-r1.md").unlink()  # it lists a lens whose reviewer wrote nothing
+        self.assertIn("MISSING: r1 spec (no review file)", self.audit(code=1))
+
+    def test_a_fake_agent_id_is_rejected(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec", aid="made-up", known=False)
+        self.findings("findings-r1")
+        self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
+
+    def test_a_file_no_agent_start_wrote_is_rejected(self):
+        self.full_round(1)
+        (self.d / "review" / "security-r1.md").write_text("x")
+        self.state("set", "--lane", "L")
+        self.assertIn("MISSING: r1 security (no agent start wrote it)", self.audit(code=1))
+
+    def test_head_drift(self):
+        self.full_round(1)
+        (self.repo / "README.md").write_text("docs\n")
+        doc = self.commit("docs")
+        self.assertIn("REVIEWS: OK", self.audit(head=doc))  # a doc-only move keeps the review
+        (self.repo / "app.py").write_text("x = 3\n")
+        code = self.commit("more code")
+        out = self.audit(head=code, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertIn(f"NOTE: newest reviewed head: {self.head[:12]} (r1)", out)
+
+    def test_a_ci_round_that_touches_no_production_code_owes_no_review(self):
+        """Orchestrator 3.12.1 step 5 reviews a CI fix diff only when it touches production code."""
+        self.full_round(1)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n")
+        (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+        flaky = self.commit("ci: fix flaky test")
+        out = self.audit(head=flaky, code=1)  # no CI round: a test change after the review is unreviewed
+        self.assertIn("UNREVIEWED: .github/workflows/ci.yml tests/test_app.py", out)
+        (self.d / "findings-ci-1.md").write_text("# Findings: T-001 / ci1\n")
+        out = self.audit(head=flaky)
+        self.assertIn("NOTE: not production code, changed in CI rounds (ci1) that owe no review: "
+                      ".github/workflows/ci.yml tests/test_app.py", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK")
+        (self.repo / "app.py").write_text("x = 4\n")  # production code in the same round still owes its NARROW review
+        code = self.commit("fix: the real cause")
+        out = self.audit(head=code, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertNotIn("tests/test_app.py", out.split("UNREVIEWED:")[1].splitlines()[0])
+
+    def test_a_rebase_onto_a_new_base_is_not_unreviewed(self):
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "other.py").write_text("y = 2\n")
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", new_base)
+        rebased = self.git("rev-parse", "HEAD")
+        self.state("set", "--base-commit", new_base)
+        self.assertIn("REVIEWS: OK", self.audit(head=rebased))
+
+    def test_order_checks_are_owed_when_on(self):
+        self.full_round(1)
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.assertIn("MISSING: order WO-01 (no review file)", self.audit("--order-check", code=1))
+        self.reviewer("01", "order")  # review/order-01.md
+        self.assertIn("REVIEWS: OK", self.audit("--order-check"))
+        self.state("set", "--pattern", "on")  # a pattern task skips the order check
+        (self.d / "review" / "order-01.md").unlink()
+        self.assertIn("REVIEWS: OK", self.audit("--order-check"))
+
+    def test_a_round_with_review_files_and_no_findings_is_not_finished(self):
+        self.full_round(1)
+        self.reviewer("r2", "correctness")
+        self.assertIn("MISSING: r2 findings (review files but no findings file)", self.audit(code=1))
+
+    def test_no_round_at_all_fails(self):
+        self.assertIn("MISSING: r1 correctness spec (no FULL review round)", self.audit(code=1))
+
+    def test_record_keeps_the_audit_for_the_dashboard_and_an_accept_passes_that_head_only(self):
+        self.full_round(1, lenses=("correctness",))
+        before = (self.d / "state.json").read_text()
+        self.audit(code=1)
+        self.assertEqual((self.d / "state.json").read_text(), before)  # read-only without --record
+        out = self.audit("--record", code=1)
+        self.assertIn("STATE:", out)
+        a = self.json()["review_audit"]
+        self.assertEqual((a["result"], a["missing"], a["head"]), ("FAIL", ["r1 spec (no review file)"], self.head))
+        ev = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["result"], e["missing"]) for e in ev if e["ev"] == "reviews"], [("FAIL", ["r1 spec (no review file)"])])
+        self.assertIn("- Review audit: FAIL at", (self.d / "state.md").read_text())
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted: ship without the spec lens")
+        self.assertIn(f"| check 6 | head {self.head} |", (self.d / "decisions.md").read_text())
+        out = self.audit()
+        self.assertIn("REVIEWS: ACCEPTED", out)
+        self.assertIn("MISSING: r1 spec", out)  # still named
+        (self.repo / "app.py").write_text("x = 9\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))
+
+    def test_a_pattern_task_and_a_slice_owe_correctness_only(self):
+        self.full_round(1, lenses=("correctness",))
+        self.audit(code=1)  # lane M owes spec
+        self.state("set", "--pattern", "on")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.d = self.tmp / "repo" / ".tempo" / "T-001-s1"
+        self.state("init", "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", self.base, "--parent", str(self.tmp / "repo" / ".tempo" / "T-001"))
+        self.state("set", "--lane", "L")
+        self.full_round(1, lenses=("correctness",))
+        self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_workspace_parent_owes_no_review(self):
+        d = self.tmp / "repo" / ".tempo" / "W-1"
+        self.d = d
+        self.state("init", "--task", "W-1", "--flow", "WORKSPACE", "--title", "t", "--base-branch", "main", "--base-commit", self.base)
+        self.assertIn("REVIEWS: OK", self.audit())
+
+
+class Costly(Base):
+    """A decision marked COSTLY stops on autopilot: `decide` refuses it (orchestrator 4.5.1)."""
+
+    def decide(self, *args):
+        return subprocess.run(self.cmd("decide", *args), capture_output=True, text=True, env=self.env)
+
+    def test_decide_refuses_a_costly_decision(self):
+        self.init("--autopilot")
+        (self.d / "spec.md").write_text(
+            "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-2: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table "
+            "has export for admins only. COSTLY: ACCESS: the code and ticket leave it open, and a wrong choice exposes data.\n")
+        r = self.decide("COSTLY", "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual((r.returncode, "does not accept COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "D-2: Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "COSTLY line of spec.md" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "COSTLY: who may export?", "--choice", "(a)", "--why", "w")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        # D-1 is not COSTLY, but the GATE-SPEC carries D-2's COSTLY stop: autopilot takes none of its decisions.
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # The same through the gate's esc file: GATE-SPEC reads spec.md whatever --from names.
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
+                                         "## 2 Kind\nGATE-SPEC\n\n## 3 Context\n- x\n")
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # A bare resume took D-2's recommendation as an assumption and closed it: the gate's other decisions go through.
+        (self.d / "spec.md").write_text(
+            "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- Assumption: admins only export — instead of every member — if wrong: AC-3 and the role check change. "
+            "(COSTLY ACCESS, taken without words)\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+        self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w",
+                                     "--from", "spec.md §1").returncode, 0)
+        self.assertEqual(len(self.json()["decisions"]), 1)
+
+    def test_decide_refuses_a_plan_gate_that_carries_a_costly_decision(self):
+        self.init("--autopilot")
+        (self.d / "plan.md").write_text(
+            "# Plan: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-3: Drop the old column? Options: (a) keep (b) drop. Recommended: a, because a reader may remain. "
+            "COSTLY: DATA: a drop cannot be undone and no source says who reads it.\n")
+        r = self.decide("GATE-PLAN", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual((r.returncode, "GATE-PLAN while D-3 in plan.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # Another kind reading plan.md is judged by the D-n it names only.
+        r = self.decide("LOOP-LIMIT", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_decide_refuses_a_costly_escalation(self):
+        self.init("--autopilot")
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
+                                         "## 2 Kind\nCOSTLY\n\n## 3 Context\n- x\n")
+        r = self.decide("GATE-SPEC", "--question", "q", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
+        self.assertEqual((r.returncode, "COSTLY escalation" in r.stderr), (1, True), r.stderr)
+
+    def test_a_decision_in_the_three_part_form(self):
+        self.init("--autopilot")
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a) Save", "--why", "w", "--instead-of", "Store")
+        self.assertEqual((r.returncode, "come together" in r.stderr), (1, True), r.stderr)
+        self.state("decide", "GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a) Save", "--why", "the screen says Save",
+                   "--instead-of", "(b) Store", "--if-wrong", "one label changes", "--from", "spec.md §1")
+        self.assertIn("| Chose: (a) Save | Instead of: (b) Store | If wrong: one label changes | Why: the screen says Save | From: spec.md §1",
+                      (self.d / "decisions.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
