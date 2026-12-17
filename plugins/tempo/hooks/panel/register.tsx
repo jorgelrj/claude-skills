@@ -5,7 +5,7 @@
 // `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
 // script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it.
 // It does nothing in a session no person sits at (`claude -p`, a fleet worker), and stays quiet when the tempo
-// scripts are missing (it registers no command and no tool then).
+// scripts are missing (it registers no tool then). /tempo:panel is commands/panel.md, answered here (see command.run).
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
@@ -17,6 +17,7 @@ import {
   childrenOf,
   describe,
   fit,
+  label,
   followUpFill,
   notes,
   resumeFill,
@@ -172,14 +173,9 @@ export const register: Register = on => {
       await $.fs.stat(run.script)
     } catch {
       await update($, metaAtom, m => ({ ...m, isMissing: true }))
-      return started // quietly: no status line, no /tempo-panel command and no tool; only a pane left open says why
+      return started // quietly: no status line and no tool; /tempo:panel then runs commands/panel.md, which says why
     }
     run.isOn = true
-    await $.command.register({
-      name: 'tempo-panel',
-      description: 'Show the TEMPO tasks in a pane beside the chat',
-      argumentHint: '[task-id]',
-    })
     await $.tool.register({
       name: 'tasks',
       description:
@@ -202,7 +198,11 @@ export const register: Register = on => {
     return started
   })
 
-  on('command.run', { command: 'tempo-panel' }, async ($, e) => {
+  // /tempo:panel is commands/panel.md, so it is named like every other TEMPO command (a mod's own command cannot hold a
+  // colon). Where the panel runs, this answers it without `next`: the pane opens and no prompt reaches the model. Where it
+  // does not (`claude -p`, a fleet worker, the scripts missing), the command's markdown runs and says why.
+  on('command.run', { command: 'tempo:panel' }, async ($, e, next) => {
+    if (!run.isOn) return next(e)
     const id = String(e.args ?? '').trim()
     if (id) {
       const t = (await read($, tasksAtom)).find(x => x.task === id || x.tag === id)
@@ -252,7 +252,7 @@ export const register: Register = on => {
       }
       return (
         <Box flexDirection="column">
-          <Text bold>{fit(`${t.task} ${t.title}`, width)}</Text>
+          <Text bold>{fit(`${label(t)} ${t.title}`, width)}</Text>
           <Box flexDirection="row">
             <Button key="back" hotkey="b" onPress={() => open(null)}>Back</Button>
             {canResume(t) && <Button key="resume" hotkey="r" onPress={() => fill(resumeFill(t))}>Resume</Button>}
@@ -268,7 +268,7 @@ export const register: Register = on => {
             {t.waitingText ? <Text dimColor>{t.waitingText}</Text> : null}
             {kids.map(k => (
               <Button key={`k${k.tag}`} plain onPress={() => open(k.tag)}>
-                {fit(`↳ ${k.task} ${k.stage}/${k.status} ${k.reason}`, width)}
+                {fit(`↳ ${label(k)} ${k.stage}/${k.status} ${k.reason}`, width)}
               </Button>
             ))}
           </Box>
@@ -312,7 +312,7 @@ export const register: Register = on => {
 
     const row = (x: PanelTask, depth: number) => (
       <Button key={`t${x.tag}`} plain onPress={() => open(x.tag)}>
-        {fit(`${'  '.repeat(depth)}${depth ? '↳ ' : ''}${x.task} ${x.stage} · ${x.reason}`, width)}
+        {fit(`${'  '.repeat(depth)}${depth ? '↳ ' : ''}${label(x)} ${x.stage} · ${x.reason}`, width)}
       </Button>
     )
     const sections = SECTIONS.map(([key, title]) => {

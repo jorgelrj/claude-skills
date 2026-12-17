@@ -34,7 +34,7 @@ const LIST = {
 }
 const PRS = { asked: 1, answered: 1, prs: [{ url: 'https://github.com/o/a/pull/7', repo: 'o/a', number: 7, task: 'T-2', tag: 'r00000000001', depth: 0, live: { state: 'OPEN', checks: { fail: 1 } }, trouble: ['CI red'], unverified: false }] }
 
-const RUN = { command: 'tempo-panel', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+const RUN = { command: 'tempo:panel', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 // Stands for the engine: the scripts are there, no dashboard runs, and tempo_dash.py answers from canned JSON.
 function engine(on: On, runs: string[][], status: (string | undefined)[], scripts = true, list: () => unknown = () => LIST, sent: string[] = [], env: Record<string, string> = {}): MockClock {
@@ -74,6 +74,17 @@ test('a session no person sits at gets nothing', async ($, on) => {
   expect(status).toEqual([])
 })
 
+test('where the panel is off, /tempo:panel runs its markdown command instead of opening a pane', async ($, on) => {
+  const runs: string[][] = []
+  const status: (string | undefined)[] = []
+  engine(on, runs, status)
+  on('command.run', () => ({ text: 'commands/panel.md ran' }))
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  const got = await $.command.run(RUN)
+  expect(got.text).toBe('commands/panel.md ran') // the panel's own answer would be 'TEMPO panel opened.'
+  expect(runs).toEqual([])
+})
+
 test('a fleet worker (interactive, TEMPO_FLEET set) gets nothing', async ($, on) => {
   const runs: string[][] = []
   const status: (string | undefined)[] = []
@@ -109,7 +120,7 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
   await $.command.run(RUN)
   await clock.settle()
   expect(runs[0]).toEqual(['list', '--json', '--lite'])
-  expect(status.filter(Boolean).pop()).toBe('TEMPO 1 needs you (C-1) · 1 running')
+  expect(status.filter(Boolean).pop()).toBe('1 needs you (app/C-1) · 1 running')
 
   for (const surface of ['terminal', 'desktop'] as const) {
     filled.length = 0
@@ -158,7 +169,7 @@ test('the read-only tool answers from the same read', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.settle()
   const all = await $.tool.call({ tool: 'mcp__tempo__tasks' })
-  expect(String(all.result)).toContain('NEEDS YOU\n- C-1 (app) SPEC/WAITING-ON-JORGE')
+  expect(String(all.result)).toContain('NEEDS YOU\n- app/C-1 SPEC/WAITING-ON-JORGE')
   const one = await $.tool.call({ tool: 'mcp__tempo__tasks', task: 'C-1' })
   expect(String(one.result)).toContain('Resume with /tempo:resume C-1')
 })
@@ -174,5 +185,5 @@ test('notifies a change seen while watching, never a task seen for the first tim
   const fresh = { ...LIST.tasks[1]!, tag: 'n00000000001', task: 'T-9' }
   body = { ...LIST, tasks: [LIST.tasks[0]!, done, fresh] }
   await clock.advance(20_000)
-  expect(sent).toEqual(['T-2 done: done'])
+  expect(sent).toEqual(['r/T-2 done: done'])
 })

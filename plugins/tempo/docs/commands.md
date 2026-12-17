@@ -29,7 +29,7 @@ The plugin also adds a mod command, not a markdown command, in interactive sessi
 
 | Mod command | What it does |
 |---|---|
-| `/tempo-panel [task-id]` | Opens the TEMPO panel beside the chat: NEEDS YOU, RUNNING and DONE, a task's detail, and its open PRs. See [dashboard.md](dashboard.md#tempo-panel). |
+| `/tempo:panel [task-id]` | Opens the TEMPO panel beside the chat: NEEDS YOU, RUNNING and DONE, a task's detail, and its open PRs. See [dashboard.md](dashboard.md#tempo-panel). |
 
 ## Flags of the task commands
 

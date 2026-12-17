@@ -7,6 +7,7 @@ import {
   notes,
   resumeFill,
   seenOf,
+  label,
   statusText,
   toPrs,
   toTasks,
@@ -60,10 +61,15 @@ test('rows keep the script verdicts and nest children', () => {
   expect(toTasks({ tasks: 'no' })).toEqual([])
 })
 
+test('a task is named by its project, since a T-NNN id is numbered per repo', () => {
+  expect(label({ task: 'T-007', checkout: 'tempo' })).toBe('tempo/T-007')
+  expect(label({ task: 'T-007', checkout: '' })).toBe('T-007')
+})
+
 test('the status line counts what needs you and what runs', () => {
   const tasks = toTasks(body())
-  expect(statusText(tasks)).toBe('TEMPO 2 needs you · 1 running')
-  expect(statusText(tasks.filter(t => t.task === 'T-2' || t.task === 'T-3'))).toBe('TEMPO 1 needs you (T-3) · 1 running')
+  expect(statusText(tasks)).toBe('2 needs you · 1 running')
+  expect(statusText(tasks.filter(t => t.task === 'T-2' || t.task === 'T-3'))).toBe('1 needs you (r/T-3) · 1 running')
   expect(statusText([])).toBeUndefined()
 })
 
@@ -76,7 +82,7 @@ test('notifications: never on the first read or for a new task; no waiting note 
   before['d00000000001'] = running
   delete before['r00000000001']
   const got = notes(before, tasks, new Set())
-  expect(got.map(n => n.text)).toEqual(['C-1 waits on you: waiting on you: esc-1.md', 'T-3 done: done, with PR #7: CI red'])
+  expect(got.map(n => n.text)).toEqual(['app/C-1 waits on you: waiting on you: esc-1.md', 'r/T-3 done: done, with PR #7: CI red'])
   expect(notes(before, tasks, new Set(['/app/.tempo/C-1'])).map(n => n.key)).toEqual(['d00000000001'])
   expect(notes(seenOf(tasks), tasks, new Set())).toEqual([])
 })
@@ -86,12 +92,12 @@ test('notifications: one child stop gives one note, and none in the session that
   const before = seenOf(tasks)
   before['p00000000001'] = { status: 'RUNNING', section: 'running', reason: 'REPOS' }
   before['c00000000001'] = { status: 'RUNNING', section: 'running', reason: 'SPEC' }
-  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['C-1 waits on you: waiting on you: esc-1.md'])
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['app/C-1 waits on you: waiting on you: esc-1.md'])
   expect(notes(before, tasks, new Set(['/ws/.tempo/W-1']))).toEqual([])
   expect(notes(before, tasks, new Set(['/app/.tempo/C-1']))).toEqual([])
   // A child seen for the first time gives no note of its own, so the parent speaks for it, except to its own session.
   delete before['c00000000001']
-  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['W-1 needs you: child app: waiting on you: esc-1.md'])
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['ws/W-1 needs you: child app: waiting on you: esc-1.md'])
   expect(notes(before, tasks, new Set(['/ws/.tempo/W-1']))).toEqual([])
 })
 
@@ -105,7 +111,7 @@ test('notifications: a child that fails gives one note, not a second one for its
   const before = seenOf(tasks)
   before['p00000000001'] = { status: 'RUNNING', section: 'running', reason: 'REPOS' }
   before['c00000000001'] = { status: 'RUNNING', section: 'running', reason: 'SPEC' }
-  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['C-1 failed: failed: X'])
+  expect(notes(before, tasks, new Set()).map(n => n.text)).toEqual(['app/C-1 failed: failed: X'])
 })
 
 test('actions only fill the prompt', () => {
@@ -119,7 +125,7 @@ test('the tool text lists by section and details one task', () => {
   const meta = { at: 1, error: '', isMissing: false, source: 'cli' as const }
   const all = describe(tasks, meta)
   expect(all.split('\n')[0]).toBe('NEEDS YOU')
-  expect(all).toContain('  - C-1 (app) SPEC/WAITING-ON-JORGE')
+  expect(all).toContain('  - app/C-1 SPEC/WAITING-ON-JORGE')
   expect(describe(tasks, meta, 'C-1')).toContain('Waiting on: .tempo/C-1/esc-1.md\nWhich way?')
   expect(describe(tasks, meta, 'X-9')).toContain('No listed TEMPO task X-9')
   expect(describe([], { ...meta, isMissing: true })).toContain('tempo_dash.py was not found')

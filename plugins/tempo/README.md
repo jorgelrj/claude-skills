@@ -68,7 +68,7 @@ Security review joins any lane when the change touches auth, external input, sec
 3. In your repo, run `/tempo:init`, then `/tempo:docs build`.
 4. Start a small task: `/tempo:feature --quick <something clear>`.
 5. Answer its stops, read the PR, and merge it yourself.
-6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo-panel` shows the same beside the chat: what needs you, what runs, and the open PRs' CI and review state.
+6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat: what needs you, what runs, and the open PRs' CI and review state.
 
 Details, updates and loading from a checkout: [install.md](docs/install.md).
 
@@ -141,7 +141,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 | [config.md](docs/config.md) | setting up or tuning `.tempo/config.yaml` |
 | [project-docs.md](docs/project-docs.md) | setting up the project's docs and ADRs |
 | [review-and-qa.md](docs/review-and-qa.md) | you want to know what checks a change, and CI-WAIT |
-| [dashboard.md](docs/dashboard.md) | watching several tasks at once, in the browser or the `/tempo-panel` pane |
+| [dashboard.md](docs/dashboard.md) | watching several tasks at once, in the browser or the `/tempo:panel` pane |
 | [fleet.md](docs/fleet.md) | running several tasks at once, each in its own session |
 | [safety.md](docs/safety.md) | before installing: hooks, network, cleanup |
 | [internals.md](docs/internals.md) | changing TEMPO: agents, skills, scripts, state, tests |
