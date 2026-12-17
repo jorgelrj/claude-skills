@@ -1,10 +1,12 @@
 """Tests for tempo_fleet.py (the fleet: several TEMPO tasks at once, one Claude Code session each) against a fake
-`hc`, a fake `tmux` and a fake `claude` on PATH. Nothing here starts a real session or touches a real terminal.
+`hc`, a fake `herdr-app`, a fake `tmux` and a fake `claude` on PATH. Nothing here starts a real session, opens a real
+Herdr space or touches a real terminal.
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 
-The fakes keep their state in JSON files under $FAKE: hc.json (terminals, sends, `down`), tmux.json (sessions,
+The fakes keep their state in JSON files under $FAKE: hc.json (terminals, sends, `down`, `label_fails`), herdr.json
+(spaces; the window answers only with `up`, so by default workers fall back to `hc run --bg`), tmux.json (sessions,
 `absent`), claude-scenarios.json (what each headless run does, in order) and claude-calls.jsonl (each run's argv and
 fleet env). A headless "worker" drives the real tempo_state.py, so the task folder it leaves is the real thing.
 """
@@ -71,6 +73,41 @@ if a[0] == "kill":
     term(a[1])["state"] = "finished"; save(); sys.exit(0)
 if a[0] == "rm":
     term(a[1]); del s["terms"][a[1]]; save(); sys.exit(0)
+if a[0] == "label":
+    term(a[1])
+    if s.get("label_fails"):
+        sys.stderr.write("label failed"); sys.exit(1)
+    for kv in a[2:]:
+        k, v = kv.split("=", 1); s["terms"][a[1]].setdefault("labels", {})[k] = v
+    save(); sys.exit(0)
+sys.exit(2)
+'''
+
+# The Herdr window. `do space.new {json}` makes a space whose one terminal lands in the fake hc's state (unlabelled,
+# as Herdr makes it), and prints {space, tab, terminal}. With the window closed it refuses, as the real one does.
+HERDR = r'''#!PY
+import json, os, sys
+d = os.environ["FAKE"]
+f = os.path.join(d, "herdr.json")
+s = json.load(open(f)) if os.path.exists(f) else {"up": False, "spaces": {}, "closed": []}
+a = sys.argv[1:]
+open(os.path.join(d, "herdr-calls.txt"), "a").write(json.dumps(a) + "\n")
+if not s.get("up"):
+    sys.stderr.write("herdr-app: Connection refused (is the window open?)"); sys.exit(1)
+hf = os.path.join(d, "hc.json")
+h = json.load(open(hf)) if os.path.exists(hf) else {"next": 1, "terms": {}, "sent": [], "down": False}
+if a[:2] == ["do", "space.new"]:
+    o = json.loads(a[2])
+    t = "t%d" % h["next"]; h["next"] += 1
+    sp = "sp%d" % (len(s["spaces"]) + 1)
+    h["terms"][t] = {"address": t, "name": None, "cwd": o.get("folder"), "labels": {}, "argv": o.get("argv"),
+                     "opts": [], "state": "live", "status": "working", "turn": 1, "screen": ""}
+    s["spaces"][sp] = {"name": o.get("name"), "terminal": t, "args": o}
+    json.dump(h, open(hf, "w")); json.dump(s, open(f, "w"))
+    print(json.dumps({"space": sp, "tab": "tb1", "terminal": t})); sys.exit(0)
+if a[:2] == ["do", "space.close"]:
+    o = json.loads(a[2])
+    s["closed"].append(o["id"]); json.dump(s, open(f, "w")); sys.exit(0)
 sys.exit(2)
 '''
 
@@ -194,8 +231,8 @@ class Base(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.fake.mkdir()
         self.bin.mkdir()
-        for name, body in (("hc", HC), ("tmux", TMUX), ("claude", CLAUDE), ("gh", GH), ("osascript", NOTIFY),
-                           ("notify-send", NOTIFY)):
+        for name, body in (("hc", HC), ("herdr-app", HERDR), ("tmux", TMUX), ("claude", CLAUDE), ("gh", GH),
+                           ("osascript", NOTIFY), ("notify-send", NOTIFY)):
             p = self.bin / name
             p.write_text(body.replace("#!PY", "#!" + PY, 1))
             p.chmod(0o755)
@@ -255,6 +292,12 @@ class Base(unittest.TestCase):
 
     def hc(self):
         return json.loads((self.fake / "hc.json").read_text())
+
+    def herdr_up(self):
+        (self.fake / "herdr.json").write_text(json.dumps({"up": True, "spaces": {}, "closed": []}))
+
+    def herdr(self):
+        return json.loads((self.fake / "herdr.json").read_text())
 
     def set_hc(self, t, **fields):
         s = self.hc()
@@ -352,8 +395,10 @@ class Backend(Base):
         self.record(key="A-1", task="A-1", task_dir=str(self.repo / ".tempo" / "A-1"))
         rec = self.record(key="B-2", lane="M", after=["A-1"], stack_on="A-1", request="add b")
         msg = tempo_fleet.first_message(rec)
-        self.assertTrue(msg.startswith("/tempo:feature --auto --lane M add b Fleet note: It builds on fleet task A-1"), msg)
-        self.assertEqual(tempo_fleet.first_message(self.record(key="P", flow="plan", lane="L")), "/tempo:plan --auto add a thing")
+        self.assertTrue(msg.startswith("/tempo:feature --auto --no-explain --lane M add b Fleet note: It builds on fleet "
+                                       "task A-1"), msg)
+        self.assertEqual(tempo_fleet.first_message(self.record(key="P", flow="plan", lane="L")),
+                         "/tempo:plan --auto --no-explain add a thing")
         self.assertEqual(tempo_fleet.first_message(self.record(key="R", task="T-009")), "/tempo:resume T-009")
 
 
@@ -371,16 +416,29 @@ class Start(Base):
     def test_hc_worker_is_labelled_and_gets_the_tempo_command_as_its_first_message(self):
         out = self.fleet("start", "PD-1", "--repo", self.repo, "--lane", "S", "--", "--auto", "add a button")
         self.assertIn("PD-1  RUNNING", out)
+        self.assertIn("hc attach t1", out)  # the Herdr window is closed: a background terminal, and where to see it
         (t,) = self.hc()["terms"].values()
         self.assertEqual(t["labels"]["tempo-fleet"], "PD-1")
         self.assertEqual(t["labels"]["tempo-fleet-run"], tempo_fleet.load("PD-1")["run_id"])
         self.assertTrue({"--no-parent", "--outlive-parent", "--bg"} <= set(t["opts"]))
         self.assertEqual(t["cwd"], str(self.repo))
         self.assertEqual(t["argv"][:2], ["env", "TEMPO_FLEET=PD-1"])
-        self.assertIn("/tempo:feature --auto --lane S add a button", t["argv"])  # --auto once, as the fleet adds it
+        self.assertIn("/tempo:feature --auto --no-explain --lane S add a button", t["argv"])  # once each, as the fleet adds them
         rec = tempo_fleet.load("PD-1")
         self.assertEqual((rec["backend"], rec["terminal"], rec["cap"]), ("hc", "t1", 3))
         self.assertIn("PD-1 is already in the fleet", self.fleet("start", "PD-1", "--repo", self.repo, "--", "x", code=1))
+
+    def test_config_explain_never_stops_a_worker_so_every_worker_gets_no_explain(self):
+        # task.explain: true in config turns GATE-EXPLAIN on for every task, on autopilot too (orchestrator 1.0.4);
+        # --no-explain in the request overrides it, so a fleet worker never stops to explain (#178)
+        self.config("task:\n  explain: true\n")
+        self.fleet("start", "EX-1", "--repo", self.repo, "--", "add a thing --no-explain")
+        (t,) = self.hc()["terms"].values()
+        msg = [x for x in t["argv"] if x.startswith("/tempo:")][0]
+        self.assertTrue(msg.startswith("/tempo:feature --auto --no-explain "), msg)
+        self.assertEqual(msg.split().count("--no-explain"), 1, msg)  # the user's own flag is not doubled
+        for flow in ("bug", "plan"):
+            self.assertIn("--no-explain", tempo_fleet.first_message(self.record(key="F-" + flow, flow=flow)))
 
     def test_a_workspace_root_is_accepted_and_its_workers_run_there(self):
         # a TEMPO workspace root is no git repo (orchestrator 1.1.2); its workers run workspace tasks in it
@@ -393,6 +451,56 @@ class Start(Base):
         self.assertEqual(t["cwd"], str(ws))
         rec = tempo_fleet.load("WS-1")
         self.assertEqual((rec["repo"], rec["cwd"]), (str(ws), str(ws)))
+
+
+class Herdr(Base):
+    """#179: with the Herdr window open, each hc worker is a space named after its key, labelled like a background
+    terminal, so status, answer, the notifiers and stop work the same."""
+
+    def test_a_worker_opens_a_herdr_space_named_after_its_key_and_is_labelled(self):
+        self.herdr_up()
+        out = self.fleet("start", "PD-9", "--repo", self.repo, "--lane", "S", "--", "add a button")
+        self.assertIn("PD-9  RUNNING", out)
+        self.assertIn('Herdr space "PD-9"', out)
+        (sp,) = self.herdr()["spaces"].values()
+        args = sp["args"]
+        self.assertEqual((args["name"], args["folder"], args["focus"]), ("PD-9", str(self.repo), False))
+        self.assertNotIn("task", args)  # a first message given as `task` is shown and never run
+        self.assertEqual(args["argv"][:2], ["env", "TEMPO_FLEET=PD-9"])
+        self.assertIn("/tempo:feature --auto --no-explain --lane S add a button", args["argv"])
+        rec = tempo_fleet.load("PD-9")
+        t = self.hc()["terms"][rec["terminal"]]
+        self.assertEqual(t["labels"], {"tempo-fleet": "PD-9", "tempo-fleet-run": rec["run_id"]})
+        self.assertEqual((rec["backend"], rec["space"]), ("hc", "sp1"))
+        self.assertNotIn("run", [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()])
+        self.assertIn('Herdr space "PD-9"', self.fleet("status", "PD-9"))
+        # answered and stopped through the labels, like a background terminal; stop closes its space
+        d = self.task("PD-9")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.set_hc(rec["terminal"], status="done")
+        self.until("PD-9", {"WAITING"})
+        self.fleet("answer", "PD-9", "--", "take option a")
+        self.assertEqual(self.hc()["sent"], [[rec["terminal"], "/tempo:resume T-001 take option a"]])
+        self.fleet("stop", "PD-9")
+        self.assertNotIn(rec["terminal"], self.hc()["terms"])
+        self.assertEqual(self.herdr()["closed"], ["sp1"])
+
+    def test_a_space_whose_terminal_cannot_be_labelled_is_closed_and_a_background_terminal_used(self):
+        self.herdr_up()
+        s = json.loads((self.fake / "hc.json").read_text()) if (self.fake / "hc.json").exists() else \
+            {"next": 1, "terms": {}, "sent": []}
+        s["label_fails"] = True
+        (self.fake / "hc.json").write_text(json.dumps(s))
+        out = self.fleet("start", "PD-8", "--repo", self.repo, "--", "add a thing")
+        self.assertIn("PD-8  RUNNING", out)
+        self.assertEqual(self.herdr()["closed"], ["sp1"])  # never a worker the fleet cannot recognise
+        rec = tempo_fleet.load("PD-8")
+        self.assertIsNone(rec.get("space"))
+        t = self.hc()["terms"][rec["terminal"]]
+        self.assertIn("--bg", t["opts"])
+        self.assertEqual(t["labels"]["tempo-fleet"], "PD-8")
+        self.assertIn(f"hc attach {rec['terminal']}", out)
 
 
 class Hc(Base):
@@ -408,9 +516,12 @@ class Hc(Base):
         out = self.fleet("status", "--wait", "PD-2")
         self.assertIn("PD-2  WAITING  T-001", out)
         self.assertIn("TEMPO WAITING: T-001 TRIAGE", out)
-        self.fleet("answer", "PD-2", "--", "take option a")
+        out = self.fleet("answer", "PD-2", "--", "take option a")
         self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 take option a"]])
         self.assertEqual(tempo_fleet.load("PD-2")["status"], "RUNNING")
+        # #183: the last line names the notifier to arm again, the whole command, so nobody has to remember it
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"NOTIFY: run in the background now: python3 {SCRIPTS / 'tempo_fleet.py'} status --wait PD-2")
         self.state("wait", d, "--clear")
         self.state("set", d, "--pr", "https://github.com/o/r/pull/3")
         self.state("set", d, "--stage", "DONE")
@@ -654,13 +765,13 @@ class Hc(Base):
         self.assertEqual(rec["status"], "RELAUNCH")
         tempo_fleet.tick(rec)
         argv = self.hc()["terms"]["t2"]["argv"]
-        self.assertIn("/tempo:feature --auto add a thing", argv)
+        self.assertIn("/tempo:feature --auto --no-explain add a thing", argv)
         self.assertNotIn("continue", argv)
         # With words: the request again, the words after it.
         self.set_hc("t2", state="exited")
         tempo_fleet.tick(tempo_fleet.load("K-1"))
         tempo_fleet.tick(tempo_fleet.wake(tempo_fleet.load("K-1"), "use the v2 endpoint"))
-        self.assertIn("/tempo:feature --auto add a thing use the v2 endpoint", self.hc()["terms"]["t3"]["argv"])
+        self.assertIn("/tempo:feature --auto --no-explain add a thing use the v2 endpoint", self.hc()["terms"]["t3"]["argv"])
 
     def test_a_live_session_before_the_task_folder_existed_is_nudged_in_place(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
@@ -698,8 +809,10 @@ class Hc(Base):
         d = self.task("K-1")
         self.record(terminal="t1", task="T-001", task_dir=str(d), status="LIMIT", limit_until=time.time() + 3600,
                     reason="usage limit; resumes at 15:00")
-        self.fleet("resume", "K-1", "--", "skip the flaky test")
+        out = self.fleet("resume", "K-1", "--", "skip the flaky test")
         self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 skip the flaky test"]])
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"NOTIFY: run in the background now: python3 {SCRIPTS / 'tempo_fleet.py'} status --wait K-1")
         rec = tempo_fleet.load("K-1")
         self.assertIsNone(rec.get("limit_until"))
         self.assertNotEqual(rec["status"], "LIMIT")
@@ -807,8 +920,8 @@ class Headless(Base):
         self.eventually(lambda: (tempo_fleet.home() / "ledger.tsv").exists())
         calls = self.calls()
         self.assertEqual([c["kind"] for c in calls], ["limit", "done"])
-        self.assertEqual(calls[0]["msg"], "/tempo:feature --auto add a thing")
-        self.assertEqual(calls[1]["msg"], "/tempo:feature --auto add a thing")  # no task yet: the first message again
+        self.assertEqual(calls[0]["msg"], "/tempo:feature --auto --no-explain add a thing")
+        self.assertEqual(calls[1]["msg"], "/tempo:feature --auto --no-explain add a thing")  # no task yet: the first message again
         self.assertEqual(calls[0]["env"], {"TEMPO_FLEET": "PD-3", "TEMPO_FLEET_CI": "detach",
                                            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
                                            "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"})
@@ -1273,7 +1386,7 @@ class Tmux(Base):
         s = json.loads((self.fake / "tmux.json").read_text())["sessions"]["tempo-fleet-PD-8"]
         self.assertEqual(s["opts"]["@tempo-fleet"], "PD-8")
         self.assertEqual(s["cwd"], str(self.repo))
-        self.assertIn("/tempo:feature --auto --lane L add a thing", s["argv"])
+        self.assertIn("/tempo:feature --auto --no-explain --lane L add a thing", s["argv"])
         d = self.task("PD-8")
         (d / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", d, "esc-1.md")
