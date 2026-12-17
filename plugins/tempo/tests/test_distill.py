@@ -209,6 +209,41 @@ class Eligibility(Base):
         self.assertIn("KEPT T-002 running", out)
         self.assertIn("TOTAL: 1 eligible, 0 abandoned, 1 kept", out)
 
+    def test_list_names_corrections_and_learned_lines(self):
+        d = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED", files=("decisions.md", "findings-ext-1.md",
+                                                                                 "findings-ci-2.md"))
+        (d / "ci").mkdir()
+        (d / "ci" / "round-1.md").write_text("x")
+        (d / "ci" / "reviews.md").write_text("x")
+        (d / "ci" / "reviews-read.txt").write_text("x")
+        (d / "qa-r1.md").write_text("# QA Report: T-001 / R1\n\n## 6 Result\nFAIL. AC-2 failed.\n\n## Learned\n"
+                                    "- Seed with `make seed-qa`, not `make seed`.\n")
+        (d / "qa-r2.md").write_text("# QA Report: T-001 / R2\n\n## 6 Result\nPASS.\n\n## Learned\n- NIL\n")
+        (d / "report-01.md").write_text("# Work Report: T-001 / WO-01\n## 7 Commits\n- abc x\n\n## Learned\n"
+                                        "- The api tests need `docker compose up db` first.\n"
+                                        "- seed with `make seed-qa`, not `make seed`\n")
+        self.task("T-002", stage="BUILD", status="RUNNING", files=("findings-ext-1.md",))
+        code, out = self.run_cli("list")
+        self.assertEqual(code, 0)
+        line = next(l for l in out.splitlines() if l.startswith("  CORRECTIONS:"))
+        for f in ("findings-ext-1.md", "findings-ci-2.md", "ci/round-1.md", "ci/reviews.md", "qa-r1.md"):
+            self.assertIn(str(d / f), line)
+        self.assertNotIn("qa-r2.md", line)  # a passing round corrected nothing
+        self.assertNotIn("reviews-read.txt", line)
+        learned = [l for l in out.splitlines() if l.startswith("  LEARNED:")]
+        self.assertEqual(learned, ["  LEARNED: Seed with `make seed-qa`, not `make seed`.  (qa-r1.md)",
+                                   "  LEARNED: The api tests need `docker compose up db` first.  (report-01.md)"])
+        self.assertEqual(out.count("CORRECTIONS:"), 1)  # a kept session lists none
+        row = next(r for r in json.loads(self.run_cli("list", "--json")[1]) if r["id"] == "T-001")
+        self.assertIn("ci/round-1.md", row["corrections"])
+        self.assertEqual(row["learned"][1], {"text": "The api tests need `docker compose up db` first.", "file": "report-01.md"})
+
+    def test_a_session_with_nothing_sent_back_prints_no_extra_lines(self):
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED", files=("decisions.md",))
+        out = self.run_cli("list")[1]
+        self.assertNotIn("CORRECTIONS:", out)
+        self.assertNotIn("LEARNED:", out)
+
 
 class Apply(Base):
     def test_refuses_a_kept_task_and_changes_nothing(self):
@@ -431,6 +466,29 @@ class Rules(Base):
         self.assertEqual(out.strip(), "1. Use pnpm, not npm.")
         text = (self.root / "rules.md").read_text()
         self.assertTrue(text.startswith("# TEMPO rules\n"))
+        self.assertIn("Edit it with `rules add`, `rules edit` and `rules drop`.", text)  # every way it is edited
+
+    def test_edit_corrects_a_rule_in_place(self):
+        self.run_cli("rules", "add", "--text", "Run the API tests with `make test`.", "--from", "AV-1")
+        self.run_cli("rules", "add", "--text", "Use pnpm, not npm.")
+        code, out = self.run_cli("rules", "edit", "1", "--text", "Run the API tests with `make test-api`, never `npm test`.")
+        self.assertEqual(code, 0)
+        self.assertIn("EDITED 1. Run the API tests with `make test-api`, never `npm test`.  (from AV-1)", out)
+        self.assertIn("(was: Run the API tests with `make test`.  (from AV-1))", out)
+        show = self.run_cli("rules", "show")[1].strip().splitlines()
+        self.assertEqual(show, ["1. Run the API tests with `make test-api`, never `npm test`.  (from AV-1)",
+                                "2. Use pnpm, not npm."])  # one line, same place: no duplicate appended
+        self.assertIn("(from AV-9)", self.run_cli("rules", "edit", "2", "--text", "Use pnpm.", "--from", "AV-9")[1])
+
+    def test_edit_refuses_what_add_refuses(self):
+        self.run_cli("rules", "add", "--text", "Use pnpm, not npm.")
+        self.run_cli("rules", "add", "--text", "Never mock the database.")
+        code, out = self.run_cli("rules", "edit", "2", "--text", "use PNPM, not npm")
+        self.assertEqual(code, 3)
+        self.assertIn("DUPLICATE: rule 1", out)
+        self.assertEqual(self.run_cli("rules", "edit", "1", "--text", "x" * 201)[0], 1)
+        self.assertEqual(self.run_cli("rules", "edit", "3", "--text", "x")[0], 1)
+        self.assertEqual(self.run_cli("rules", "edit", "1", "--text", "use pnpm, NOT npm.")[0], 0)  # its own words, reworded
 
     def test_rules_stay_short(self):
         code, out = self.run_cli("rules", "add", "--text", "x" * 201)

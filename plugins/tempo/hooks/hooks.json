@@ -1,4 +1,7 @@
 {
+  "modules": [
+    "./panel/register.tsx"
+  ],
   "hooks": {
     "SessionStart": [
       {
@@ -6,6 +9,16 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/check_update.py\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/reorient.py\"",
             "timeout": 5
           }
         ]

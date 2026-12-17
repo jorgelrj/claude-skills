@@ -1,0 +1,1930 @@
+#!/usr/bin/env python3
+"""TEMPO fleet: run several TEMPO tasks at once, each in its own Claude Code session, and control them.
+
+One dispatcher chat (/tempo:fleet) triages a batch and starts one worker per task with `start`. Each worker is a
+Claude Code session running `/tempo:feature --auto ...` (or bug, or plan) in the task's checkout. The session runs
+the normal stage machine, so tempo_state.py stays the only writer of the task's state.json: this script only reads
+it, except `stop`, which marks the task ABORTED through tempo_state.py.
+
+Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
+first that works):
+  hc        a herdr terminal (`hc run --bg`), labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id>. The session
+            stays live: its status comes from `hc get`, `hc wait` returns when a turn ends, its screen comes from
+            `hc read`, and answers go in with `hc send`.
+  tmux      a detached tmux session named tempo-fleet-<key>, with the same two labels as session options.
+  headless  `claude -p --output-format stream-json`, its log under the registry. The process ends when the run
+            stops; an answer or a resume starts a new one with `/tempo:resume <task> ...`.
+Every command that types into, interrupts or ends a session first checks both labels (headless: the session id on
+the process's command line). A session the fleet did not start is never touched.
+
+Registry (user level, so the cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
+$TEMPO_CACHE or ~/.cache/tempo. <KEY>.json is one worker's record, logs/<KEY>.log the supervisor's log,
+logs/<KEY>.jsonl a headless worker's stream-json, ledger.tsv one row per finished worker.
+
+Each worker has a supervisor: a detached copy of this script (`_supervise KEY`) that queues the task, launches it,
+watches it, waits out usage limits, and records the end. `start` returns once the supervisor answered.
+
+Usage: tempo_fleet.py <command> ...
+  start KEY --repo DIR [--flow feature|bug|plan] [--lane S|M|L] [--plan-only] [--after K1,K2] [--stack-on K]
+        [--backend auto|hc|tmux|headless] [--cwd DIR] -- <request>
+                       queue a worker. KEY is the ticket key or a short name (letters, digits, . _ -), unique in the
+                       registry while its worker is live. The request may not carry --explain (a fleet worker runs
+                       on autopilot and cannot stop to explain; run that task by hand), --no-auto, or --onto (it
+                       starts no task the fleet can follow). --auto is always added.
+                       --after waits until each named worker's task reached CI-WAIT or DONE with a PR (a workspace
+                       task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
+                       --after K) also tells the worker that K's branch and PR are not merged yet.
+                       --repo is a git checkout or a TEMPO workspace root (.tempo/workspace.yaml, no git repo):
+                       the worker runs in it (or in --cwd), and its config resolves there.
+                       Exit 0 queued or running, 1 refused (the reason on stderr).
+  status [KEY] [--json] [--wait] [--max S]
+                       one line per worker: status, task, stage, backend and session, minutes, turns, USD, PR, and
+                       the reason or next step. With KEY: the detail, the open question (`TEMPO WAITING:` line) and
+                       how to attach. --wait (with KEY) blocks until the worker needs you or ended, then prints its
+                       line: run it as a background command, one per worker, to be told. A record whose supervisor
+                       is gone shows ORPHANED: `repair` takes it over.
+  answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
+                       `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
+  resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
+                       Words go to `/tempo:resume <task> <words>`. A live hc or tmux session gets them typed in; a
+                       headless worker that is running takes none (refused: wait for it or stop it), and one at
+                       CI-WAIT stops its watch and starts a new run with them. A worker starting a run or about to
+                       relaunch refuses words. A worker waiting on a question takes them as the answer;
+                       without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
+                       go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
+                       A workspace child's stop (in the child's folder) is such a question, and so is a --draft or
+                       HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer it. A green PR that waits on your
+                       merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
+                       worker the fleet watches there too).
+  stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
+                       ABORTED through tempo_state.py. A queued worker is just dropped.
+  repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
+                       how the run ended.
+  backend [--json]     print which backend auto would pick, and why.
+Exit 0 ok, 1 error.
+
+Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
+(a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
+in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
+asking; a run that ends inside a CI round stalls too), LIMIT (waits for the usage limit to reset, then resumes by
+itself), CI-WAIT (the task waits on its PR's checks, or a headless worker's green PR on your merge, which the fleet
+watches; it holds no slot), DONE, FAILED, ABORTED.
+Only STARTING, RUNNING, RELAUNCH and BLOCKED workers hold one of `limits.max_parallel_tasks` slots. A worker that
+comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot and the account's
+limit as a queued worker does; one you answer or resume runs at once, even over the cap. An hc or tmux worker's own
+CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_os  # noqa: E402
+import tempo_procs  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+STATE_PY = HERE / "tempo_state.py"
+CI_PY = HERE / "tempo_ci.py"
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+FLOWS = {"feature": "/tempo:feature", "bug": "/tempo:bug", "plan": "/tempo:plan"}
+BACKENDS = ("hc", "tmux", "headless")
+ENDED = {"DONE", "FAILED", "ABORTED"}
+SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}
+NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
+TASK_ENDED = {"DONE", "FAILED", "ABORTED"}
+LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
+DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
+            "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
+            "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True}
+# Claude Code's usage-limit banner ("You've hit your limit · resets 3:30pm (UTC)", "Claude usage limit reached.",
+# "5-hour limit reached ∙ resets 3pm", "Your limit will reset at 5pm"). A line counts only when the banner starts it
+# (after the UI's glyphs) and the line is short, and only the last lines of an idle session are read, so a task, a
+# spec or a diff that talks about limits and resets does not trip it.
+LIMIT_LINE_RE = re.compile(r"(?i)^(?:claude (?:ai )?usage limit reached|usage limit reached|"
+                           r"you(?:'|\u2019)?ve hit your (?:usage |session |weekly |opus |sonnet )?limit|"
+                           r"(?:5-hour|weekly|session|opus|sonnet)(?: usage)? limit reached|"
+                           r"you(?:'|\u2019)?re out of (?:extra )?usage|(?:your )?limit will reset)\b")
+LIMIT_LINE_MAX = 120
+RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?"
+                      r"(?:\s*\(([^)]+)\))?")
+WORKING_RE = re.compile(r"(?i)esc to interrupt")
+DONE_GRACE = 60.0  # seconds an idle session that was resumed on a DONE task gets before it counts as DONE again
+# §7 Next action of a task that only waits on its PRs' CI (orchestrator 3.12.1 step 1, 1.1, and a workspace parent's
+# 6.8.1 line). A CI round keeps the stage CI-WAIT but writes `CI round <N>: ...` (3.12.1 step 2.7), so it never matches.
+WATCH_NEXT_RE = re.compile(r"^CI-WAIT: (?:watch PR|the fleet watches|children watch their PRs)")
+
+
+def home():
+    return tempo_procs.HOME_CACHE / "fleet"
+
+
+def now():
+    return time.time()
+
+
+def stamp(t=None):
+    return dt.datetime.fromtimestamp(t if t is not None else now()).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def hhmm(t):
+    return dt.datetime.fromtimestamp(t).astimezone().strftime("%H:%M")
+
+
+def poll_seconds(rec=None):
+    env = os.environ.get("TEMPO_FLEET_POLL")
+    if env:
+        return float(env)
+    return float(((rec or {}).get("fleet") or {}).get("poll_seconds") or DEFAULTS["poll_seconds"])
+
+
+# ---------------------------------------------------------------- registry
+
+def rec_path(key):
+    return home() / f"{key}.json"
+
+
+def log_path(key, ext="log"):
+    return home() / "logs" / f"{key}.{ext}"
+
+
+def load(key):
+    try:
+        return json.loads(rec_path(key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def records():
+    out = []
+    for f in sorted(home().glob("*.json")) if home().exists() else []:
+        try:
+            out.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _save(rec):
+    home().mkdir(parents=True, exist_ok=True)
+    tmp = rec_path(rec["key"]).with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
+    tempo_os.replace(tmp, rec_path(rec["key"]))
+
+
+class Locked:
+    """An exclusive lock on <registry>/<name>.lock for the with block."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        home().mkdir(parents=True, exist_ok=True)
+        self.f = open(home() / f"{self.name}.lock", "a+", encoding="utf-8")
+        tempo_os.lock(self.f)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def update(key, **fields):
+    """Change fields of a record under its lock; returns the new record (None when it is gone)."""
+    with Locked(key):
+        rec = load(key)
+        if rec is None:
+            return None
+        rec.update(fields)
+        rec["updated"] = now()
+        _save(rec)
+        return rec
+
+
+def update_if(key, statuses, **fields):
+    """update() only while the record's status is one of `statuses` (checked under its lock): a step that loaded the
+    record earlier never writes over what came in since (an answer, a resume, a stop). The record, or None if left."""
+    with Locked(key):
+        rec = load(key)
+        if rec is None or rec.get("status") not in statuses or rec.get("stop"):
+            return None
+        rec.update(fields)
+        rec["updated"] = now()
+        _save(rec)
+        return rec
+
+
+def log(key, msg):
+    p = log_path(key)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(f"{stamp()} {msg}\n")
+
+
+# ---------------------------------------------------------------- helpers
+
+def run(cmd, timeout=60, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+def notify(rec, text):
+    """One OS notification. Never fails the caller."""
+    if not (rec.get("fleet") or {}).get("notify", True) or os.environ.get("TEMPO_FLEET_NOTIFY") == "0":
+        return
+    title = f"TEMPO fleet {rec['key']}"
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        run(["osascript", "-e", f"display notification {json.dumps(text)} with title {json.dumps(title)}"], timeout=10)
+    elif shutil.which("notify-send"):
+        run(["notify-send", title, text], timeout=10)
+
+
+def tell(rec, status, text):
+    """Notify once per (status, text): the supervisor polls, and a repeat would nag."""
+    mark = f"{status}|{text}"
+    if rec.get("notified") == mark:
+        return rec
+    notify(rec, text)
+    return update(rec["key"], notified=mark) or rec
+
+
+def task_dir(rec):
+    """The worker's task folder: the newest top-level task under <cwd>/.tempo whose state.json carries
+    fleet: KEY (tempo_state.py init records $TEMPO_FLEET), written since this record was made."""
+    if rec.get("task_dir") and (Path(rec["task_dir"]) / "state.json").exists():
+        return Path(rec["task_dir"])
+    best = None
+    for sj in (Path(rec["cwd"]) / ".tempo").glob("*/state.json"):
+        try:
+            st = json.loads(sj.read_text(encoding="utf-8"))
+            if st.get("fleet") != rec["key"] or st.get("parent") or sj.stat().st_mtime < rec["created"] - 1:
+                continue
+        except (OSError, ValueError):
+            continue
+        if best is None or sj.stat().st_mtime > best.stat().st_mtime:
+            best = sj
+    if best is None:
+        return None
+    update(rec["key"], task_dir=str(best.parent), task=best.parent.name)
+    rec.update(task_dir=str(best.parent), task=best.parent.name)
+    return best.parent
+
+
+def task_state(rec):
+    d = task_dir(rec)
+    if d is None:
+        return None
+    try:
+        return json.loads((d / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def waiting_line(rec, st):
+    """The `TEMPO WAITING:` line of the task's open stop, or of each workspace child that waits (child_waits), one
+    per line; None when nothing waits."""
+    if st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting"):
+        return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
+    lines = [f"TEMPO WAITING: {cs.get('task')} {cs.get('stage')} {(folder / cs['waiting']).as_posix()}"
+             for folder, cs in child_waits(st) if cs.get("waiting")]
+    return "\n".join(lines) or None
+
+
+def asked(st):
+    """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
+    raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
+    from the one answered. A workspace parent that does not wait itself asks what its waiting children ask: a child's
+    stop stays in the child's folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches the parent."""
+    if not st:
+        return None
+    if st.get("status") == "WAITING-ON-JORGE":
+        return f"{st.get('stage')}|{st.get('waiting') or ''}|{st.get('wait_seq') or 0}"
+    kids = [f"{folder}|{cs.get('stage')}|{cs.get('waiting') or ''}|{cs.get('wait_seq') or 0}"
+            for folder, cs in child_waits(st)]
+    return ("children|" + ";".join(kids)) if kids else None
+
+
+def quiet_since(rec):
+    """The newest write to the task's state or history, else the launch."""
+    times = [rec.get("launched") or rec["created"], rec.get("last_working") or 0]
+    d = rec.get("task_dir")
+    for name in (("state.json", "events.jsonl") if d else ()):
+        try:
+            times.append(os.path.getmtime(Path(d) / name))
+        except OSError:
+            pass
+    return max(times)
+
+
+def child_states(st):
+    """(folder, state) of each child of a workspace parent that is not dropped and whose state.json reads. A workspace
+    parent has no PR of its own: its children carry them (orchestrator 6.8.1)."""
+    out = []
+    if not st or st.get("flow") != "WORKSPACE" or not isinstance(st.get("children"), dict):
+        return out
+    for c in st["children"].values():
+        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+            continue
+        try:
+            out.append((Path(c["folder"]), json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def pr_of(st):
+    """The task's main PR, else its first one; a workspace parent's is its first child's."""
+    if not st:
+        return None
+    own = st.get("pr") or next((p.get("url") for p in st.get("prs") or [] if isinstance(p, dict) and p.get("url")), None)
+    return own or next((p for p in (pr_of(cs) for _, cs in child_states(st)) if p), None)
+
+
+def pr_wait(st):
+    """state.json waits on Jorge at pr.md in CI-WAIT: a green PR that waits on his merge or approval (orchestrator
+    3.12.1 step 2.3). That is no question: a bare `/tempo:resume` picks it up (resume 4.2). A pr.md wait outside
+    CI-WAIT is a draft or HIGH-risk GATE-PR (gate_wait): a question, which only his words answer."""
+    return bool(st and st.get("status") == "WAITING-ON-JORGE" and st.get("stage") == "CI-WAIT"
+                and Path(st.get("waiting") or "").name == "pr.md")
+
+
+def gate_wait(st):
+    """The GATE-PR of a --draft run (orchestrator 1.0.6) or of a HIGH known risk (3.10.6.1.1 step 6.1.1): pr.md
+    outside CI-WAIT. Only Jorge's words answer it (resume step 5): a bare resume shows the gate again."""
+    return bool(st and st.get("status") == "WAITING-ON-JORGE" and st.get("stage") != "CI-WAIT"
+                and Path(st.get("waiting") or "").name == "pr.md")
+
+
+def child_waits(st):
+    """(folder, state) of each workspace child that waits on Jorge with a question. A child's green PR waiting on its
+    merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
+    return [(folder, cs) for folder, cs in child_states(st)
+            if cs.get("status") == "WAITING-ON-JORGE" and not pr_wait(cs)]
+
+
+def watch_parked(st):
+    """A task's state says it sits at a CI watch and nothing else: Next is a watch line (orchestrator 3.12.1 step 1,
+    a workspace parent's 6.8.1 line), not a CI round's step (3.12.1 step 5 keeps the stage CI-WAIT for the whole
+    round) nor the reading of PR reviews (2.8) or a follow-up."""
+    return bool(st and st.get("stage") == "CI-WAIT" and st.get("status") == "RUNNING"
+                and WATCH_NEXT_RE.match(st.get("next") or ""))
+
+
+def ci_parked(st):
+    """The task waits only on its PRs' CI: watch_parked, and for a workspace parent every child in CI-WAIT is either
+    parked at its watch too or still waits for 6.8 to mark its PR ready (none is inside a round)."""
+    if not watch_parked(st) or child_waits(st):  # a child that stops for Jorge (CI-STUCK, ...) waits on him, not CI
+        return False
+    for _, cs in child_states(st):
+        if (cs.get("stage") == "CI-WAIT" and cs.get("status") == "RUNNING" and not watch_parked(cs)
+                and not str(cs.get("next") or "").startswith("Workspace 6.8")):
+            return False
+    return True
+
+
+def minutes(rec):
+    total = 0.0
+    for r in rec.get("runs") or []:
+        total += (r.get("end") or now()) - r["start"]
+    return round(total / 60, 1)
+
+
+def turns(rec):
+    return sum(r.get("turns") or 0 for r in rec.get("runs") or [])
+
+
+def usd(rec):
+    vals = [r["usd"] for r in rec.get("runs") or [] if r.get("usd") is not None]
+    return round(sum(vals), 2) if vals else None
+
+
+def end_run(rec, **fields):
+    runs = rec.get("runs") or []
+    if runs and not runs[-1].get("end"):
+        runs[-1].update(end=now(), **fields)
+    elif runs:
+        runs[-1].update(**fields)
+    return update(rec["key"], runs=runs) or rec
+
+
+def ledger(rec, status):
+    p = home() / "ledger.tsv"
+    new = not p.exists()
+    st = task_state(rec)
+    row = [stamp(), rec["key"], rec.get("task") or "", rec["repo"], rec["flow"], rec.get("lane") or "",
+           rec.get("backend") or "", status, str(minutes(rec)), str(turns(rec)),
+           "" if usd(rec) is None else f"{usd(rec):.2f}", str(rec.get("limits_hit") or 0),
+           str(rec.get("denied") or 0), pr_of(st) or ""]
+    with Locked("ledger"):
+        with open(p, "a", encoding="utf-8") as f:
+            if new:
+                f.write(LEDGER_HEAD)
+            f.write("\t".join(x.replace("\t", " ") for x in row) + "\n")
+
+
+# ---------------------------------------------------------------- worker command line
+
+def user_settings():
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    try:
+        return json.loads((base / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def worker_settings(keep):
+    """--settings for a worker: every enabled plugin off but tempo and fleet.keep_plugins, the default output
+    style, and no confirmation dialog for the permission mode the fleet chose."""
+    keep = set(keep or [])
+    plugins = {}
+    for pid, on in (user_settings().get("enabledPlugins") or {}).items():
+        name = pid.split("@")[0]
+        if on and name != "tempo" and name not in keep and pid not in keep:
+            plugins[pid] = False
+    return {"enabledPlugins": plugins, "outputStyle": "default", "skipDangerousModePermissionPrompt": True}
+
+
+def first_message(rec):
+    if rec.get("task"):
+        return f"/tempo:resume {rec['task']}"
+    parts = [FLOWS[rec["flow"]], "--auto"]
+    if rec.get("lane") and rec["flow"] != "plan":
+        parts += ["--lane", rec["lane"]]
+    if rec.get("plan_only") and rec["flow"] != "plan":
+        parts.append("--plan-only")
+    return " ".join(parts) + " " + rec["request"] + deps_note(rec)
+
+
+def deps_note(rec):
+    notes = []
+    for k in rec.get("after") or []:
+        dep = load(k) or {}
+        st = task_state(dep) if dep.get("cwd") else None
+        where = pr_of(st) or (f"{dep['task_dir']}/spec.md" if dep.get("task_dir") else k)
+        if k == rec.get("stack_on"):
+            branch = (st or {}).get("task_branch") or "its task branch"
+            notes.append(f"It builds on fleet task {k} ({where}): {branch} is not merged into the base yet; "
+                         "name in the spec what this task needs from it.")
+        else:
+            notes.append(f"It comes after fleet task {k} ({where}).")
+    return (" Fleet note: " + " ".join(notes)) if notes else ""
+
+
+def worker_argv(rec, message, headless):
+    f = rec["fleet"]
+    lane = rec.get("lane")
+    argv = ["claude"] + (["-p"] if headless else []) + [message]
+    if headless:
+        argv += ["--output-format", "stream-json", "--verbose"]
+    model = (f.get("models") or {}).get(lane) if lane else None
+    effort = (f.get("effort") or {}).get(lane) if lane else None
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
+    if f.get("permission_mode"):
+        argv += ["--permission-mode", f["permission_mode"]]
+    argv += ["--session-id", rec["session_id"], "--name", f"tempo-fleet {rec['key']}",
+             "--settings", json.dumps(worker_settings(f.get("keep_plugins"))),
+             "--disallowedTools", "ScheduleWakeup,CronCreate"]
+    if headless and f.get("max_usd"):
+        argv += ["--max-budget-usd", str(f["max_usd"])]
+    return argv
+
+
+def worker_env(rec, headless):
+    env = {"TEMPO_FLEET": rec["key"], "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
+    if headless:
+        env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+        if rec["fleet"].get("ci_detach", True):
+            env["TEMPO_FLEET_CI"] = "detach"
+    return env
+
+
+# ---------------------------------------------------------------- backends
+
+def term_name(key, lower=False, limit=None):
+    """tempo-fleet-<key> as a terminal or tmux session name. A key the name cannot hold as it is (a '.', upper case
+    for hc, or too long) gets a short hash of the key, so two keys never share a name (AV-1.2 and AV-1-2, ab and AB)."""
+    safe = re.sub(r"[^a-z0-9_-]" if lower else r"[^A-Za-z0-9_-]", "-", key.lower() if lower else key)
+    name = "tempo-fleet-" + safe
+    if safe == key and (limit is None or len(name) <= limit):
+        return name
+    tag = "-" + hashlib.sha1(key.encode()).hexdigest()[:8]
+    room = (limit - len(tag)) if limit else len(name)
+    return name[:room] + tag
+
+
+class Unreachable(RuntimeError):
+    """The terminal backend did not answer (an hc server that fails or times out for a moment): the session may still
+    run. Never read as the session's end."""
+
+
+class NotOurs(Exception):
+    pass
+
+
+class Hc:
+    name = "hc"
+
+    @staticmethod
+    def available():
+        if not shutil.which("hc"):
+            return False, "hc not on PATH"
+        r = run(["hc", "server", "status", "--json"], timeout=15)
+        return (r.returncode == 0, "hc server answers" if r.returncode == 0 else f"hc server status failed: {r.stderr.strip()[:200]}")
+
+    @staticmethod
+    def term_name(key):
+        return term_name(key, lower=True, limit=32)  # hc run --name: 1-32 of a-z 0-9 - _
+
+    def launch(self, rec, argv, env):
+        name = self.term_name(rec["key"])
+        cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"],
+               "--label", f"tempo-fleet={rec['key']}", "--label", f"tempo-fleet-run={rec['run_id']}",
+               "--no-parent", "--no-notify", "--outlive-parent", "--", "env", *[f"{k}={v}" for k, v in env.items()], *argv]
+        r = run(cmd, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}")
+        try:
+            address = json.loads(r.stdout)["address"]
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError(f"hc run printed no address: {r.stdout.strip()[:300]}")
+        return {"terminal": address, "name": name}
+
+    def info(self, rec):
+        """`hc get` of the worker's terminal, None when it is gone. NotOurs when its labels are not this run's."""
+        r = run(["hc", "get", rec["terminal"], "--json"], timeout=30)
+        if r.returncode != 0:
+            if '"not_found"' in (r.stderr or "") + (r.stdout or ""):
+                return None  # hc knows no such terminal: the session is gone
+            raise Unreachable(f"hc get {rec['terminal']} failed (exit {r.returncode}): "
+                              f"{(r.stderr or r.stdout).strip()[:200]}")
+        try:
+            info = json.loads(r.stdout)
+        except ValueError:
+            return None
+        labels = info.get("labels") or {}
+        if labels.get("tempo-fleet") != rec["key"] or labels.get("tempo-fleet-run") != rec["run_id"]:
+            raise NotOurs(f"terminal {rec['terminal']} does not carry tempo-fleet={rec['key']} of this run")
+        return info
+
+    @staticmethod
+    def status(info):
+        """The agent's status in `hc get --json`: an object there ({"app": ..., "state": "working"}), a plain
+        string in `hc ls --json`. Either gives working, blocked, done or idle."""
+        st = info.get("status")
+        return st.get("state") if isinstance(st, dict) else st
+
+    def probe(self, rec):
+        info = self.info(rec)
+        if info is None:
+            return {"alive": False}
+        return {"alive": info.get("state") == "live", "status": self.status(info), "turn": info.get("turn")}
+
+    def read(self, rec, lines=40):
+        self.info(rec)
+        r = run(["hc", "read", rec["terminal"], "--lines", str(lines)], timeout=30)
+        return r.stdout if r.returncode == 0 else ""
+
+    def send(self, rec, text):
+        info = self.info(rec)
+        if info is None or info.get("state") != "live":
+            raise RuntimeError("the session ended")
+        if self.status(info) == "blocked":
+            raise RuntimeError(f"the session shows a dialog; attach with `hc attach {rec['terminal']}` and answer it")
+        r = run(["hc", "send", rec["terminal"], text], timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"hc send failed: {(r.stderr or r.stdout).strip()[:300]}")
+
+    def wait(self, rec, seconds):
+        """Block until the session stops working (`hc wait`), at most `seconds`. False when hc could not wait."""
+        start = now()
+        r = run(["hc", "wait", rec["terminal"], "--timeout", str(max(1, int(seconds)))], timeout=seconds + 30)
+        return r.returncode == 0 or now() - start >= 1
+
+    def end(self, rec):
+        info = self.info(rec)
+        if info is None:
+            return
+        if info.get("state") == "live":
+            run(["hc", "kill", rec["terminal"]], timeout=60)
+        run(["hc", "rm", rec["terminal"]], timeout=30)
+
+    def attach(self, rec):
+        return f"hc attach {rec.get('terminal')}"
+
+
+class Tmux:
+    name = "tmux"
+
+    @staticmethod
+    def available():
+        if not shutil.which("tmux"):
+            return False, "tmux not on PATH"
+        r = run(["tmux", "-V"], timeout=10)
+        return (True, r.stdout.strip() or "tmux") if r.returncode == 0 else (False, "tmux -V failed")
+
+    @staticmethod
+    def term_name(key):
+        return term_name(key)
+
+    def launch(self, rec, argv, env):
+        name = self.term_name(rec["key"])
+        if run(["tmux", "has-session", "-t", f"={name}"]).returncode == 0:
+            raise RuntimeError(f"a tmux session {name} already exists")
+        cmd = ["tmux", "new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", rec["cwd"],
+               "env", *[f"{k}={v}" for k, v in env.items()], *argv]
+        r = run(cmd)
+        if r.returncode != 0:
+            raise RuntimeError(f"tmux new-session failed: {(r.stderr or r.stdout).strip()[:300]}")
+        for k, v in (("@tempo-fleet", rec["key"]), ("@tempo-fleet-run", rec["run_id"])):
+            run(["tmux", "set-option", "-t", f"={name}", k, v])
+        return {"terminal": name, "name": name}
+
+    def info(self, rec):
+        name = rec["terminal"]
+        if run(["tmux", "has-session", "-t", f"={name}"]).returncode != 0:
+            return None
+        got = {k: run(["tmux", "show-options", "-v", "-t", f"={name}", k]).stdout.strip()
+               for k in ("@tempo-fleet", "@tempo-fleet-run")}
+        if got["@tempo-fleet"] != rec["key"] or got["@tempo-fleet-run"] != rec["run_id"]:
+            raise NotOurs(f"tmux session {name} does not carry tempo-fleet={rec['key']} of this run")
+        return {"state": "live"}
+
+    def probe(self, rec):
+        if self.info(rec) is None:
+            return {"alive": False}
+        tail = "\n".join(self.read(rec, 0).splitlines()[-8:])
+        return {"alive": True, "status": "working" if WORKING_RE.search(tail) else "idle", "turn": None}
+
+    def read(self, rec, lines=40):
+        r = run(["tmux", "capture-pane", "-p", "-t", f"={rec['terminal']}:", "-S", f"-{lines}"])
+        return r.stdout if r.returncode == 0 else ""
+
+    def send(self, rec, text):
+        if self.info(rec) is None:
+            raise RuntimeError("the session ended")
+        target = f"={rec['terminal']}:"
+        r = run(["tmux", "send-keys", "-t", target, "-l", text])
+        if r.returncode != 0:
+            raise RuntimeError(f"tmux send-keys failed: {r.stderr.strip()[:300]}")
+        run(["tmux", "send-keys", "-t", target, "Enter"])
+
+    def end(self, rec):
+        if self.info(rec) is not None:
+            run(["tmux", "kill-session", "-t", f"={rec['terminal']}"])
+
+    def attach(self, rec):
+        return f"tmux attach -t {rec.get('terminal')}"
+
+
+class Headless:
+    name = "headless"
+    proc = None  # the Popen of the run this supervisor started
+
+    @staticmethod
+    def available():
+        return (True, "claude -p") if shutil.which("claude") else (False, "claude not on PATH")
+
+    def launch(self, rec, argv, env):
+        log = log_path(rec["key"], "jsonl")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        offset = log.stat().st_size if log.exists() else 0
+        out = open(log, "a", encoding="utf-8")
+        try:
+            Headless.proc = tempo_os.spawn(argv, cwd=rec["cwd"], env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                           stdout=out, stderr=subprocess.STDOUT)
+        finally:
+            out.close()
+        return {"terminal": str(Headless.proc.pid), "pid": Headless.proc.pid, "log_offset": offset}
+
+    @staticmethod
+    def ours(rec):
+        """The recorded pid still runs the worker this run started (its session id is on the command line)."""
+        pid = rec.get("pid")
+        if not pid or not tempo_os.alive(pid):
+            return False
+        if tempo_os.WINDOWS:
+            return True
+        r = run(["ps", "-o", "command=", "-p", str(pid)], timeout=10)
+        return r.returncode == 0 and rec["session_id"] in r.stdout
+
+    def probe(self, rec):
+        p = Headless.proc
+        if p is not None and p.pid == rec.get("pid"):
+            return {"alive": p.poll() is None, "status": "working" if p.poll() is None else None}
+        return {"alive": self.ours(rec), "status": "working"}
+
+    def read(self, rec, lines=40):
+        return ""
+
+    def send(self, rec, text):
+        raise RuntimeError("a headless worker takes no input; it is relaunched")
+
+    def end(self, rec):
+        if not self.ours(rec):
+            return
+        tempo_os.kill(rec["pid"], group=True)
+        for _ in range(50):
+            if not tempo_os.alive(rec["pid"]):
+                return
+            if Headless.proc is not None:
+                Headless.proc.poll()
+            time.sleep(0.1)
+        tempo_os.kill(rec["pid"], force=True, group=True)
+
+    def attach(self, rec):
+        return f"claude --resume {rec.get('session_id')}  (log: {log_path(rec['key'], 'jsonl')})"
+
+
+IMPLS = {"hc": Hc, "tmux": Tmux, "headless": Headless}
+
+
+def backend_of(rec):
+    return IMPLS[rec["backend"]]()
+
+
+def choose_backend(forced="auto"):
+    """(name, why). auto: hc when its server answers, else tmux, else headless."""
+    if forced and forced != "auto":
+        ok, why = IMPLS[forced].available()
+        if not ok:
+            raise RuntimeError(f"backend {forced} is not available: {why}")
+        return forced, f"forced by config or flag ({why})"
+    whys = []
+    for name in BACKENDS:
+        ok, why = IMPLS[name].available()
+        if ok:
+            return name, "; ".join(whys + [f"{name}: {why}"])
+        whys.append(f"{name}: {why}")
+    raise RuntimeError("no backend: " + "; ".join(whys))
+
+
+# ---------------------------------------------------------------- stream-json (headless)
+
+def read_run_log(rec):
+    """What the newest headless run's stream-json says: limit reset, cost, turns, denials, error.
+
+    A `claude -p` run ends with one summary event; the run is read from where it began (log_offset). The account
+    refused the run when a rate-limit event says so, when the API answered 429, or when the summary's text reads
+    like the limit banner a live session shows (limit_line, the same test as the screen)."""
+    out = {"limit": False, "resets_at": None, "usd": None, "turns": 0, "denied": 0, "error": None}
+    try:
+        with open(log_path(rec["key"], "jsonl"), encoding="utf-8", errors="replace") as f:
+            f.seek(rec.get("log_offset") or 0)
+            events = []
+            for raw in f:
+                try:
+                    events.append(json.loads(raw))
+                except ValueError:
+                    pass
+    except OSError:
+        return out
+    events = [e for e in events if isinstance(e, dict)]
+    refused = [e.get("rate_limit_info") or {} for e in events if e.get("type") == "rate_limit_event"]
+    refused = [i for i in refused if i.get("status") == "rejected"]
+    if refused:
+        out["limit"], out["resets_at"] = True, next((i["resetsAt"] for i in reversed(refused) if i.get("resetsAt")), None)
+    summary = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    if summary is None:
+        return out
+    out["usd"] = summary.get("total_cost_usd")
+    out["turns"] = int(summary.get("num_turns") or 0)
+    out["denied"] = len(summary.get("permission_denials") or [])
+    if summary.get("is_error"):
+        said = summary.get("result") if isinstance(summary.get("result"), str) else ""
+        out["error"] = (said.strip()[:300] or str(summary.get("subtype") or "error"))
+        if summary.get("api_error_status") == 429 or limit_line(said) is not None:
+            out["limit"] = True
+    return out
+
+
+def limit_line(text):
+    """The index of the last line of `text` that is Claude Code's usage-limit banner, or None."""
+    lines = text.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        line = re.sub(r"^[\W_]+", "", lines[i]).strip()
+        if line and len(line) <= LIMIT_LINE_MAX and LIMIT_LINE_RE.match(line):
+            return i
+    return None
+
+
+def screen_limit(text):
+    """(hit, reset epoch or None) from the last lines of a session's screen. The reset time is read from the banner
+    line and the lines after it only."""
+    tail = [x for x in text.splitlines() if x.strip()][-8:]
+    at = limit_line("\n".join(tail))
+    if at is None:
+        return False, None
+    m = RESET_RE.search("\n".join(tail[at:]))
+    if not m:
+        return True, None
+    day, hour, minute, ampm, tz = m.groups()
+    hour, minute = int(hour), int(minute or 0)
+    if ampm:
+        hour = hour % 12 + (12 if ampm.lower() == "pm" else 0)
+    if hour > 23 or minute > 59:
+        return True, None
+    zone = None
+    if tz:
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(tz.strip())
+        except Exception:
+            zone = None
+    cur = dt.datetime.now(zone) if zone else dt.datetime.now().astimezone()
+    at = cur.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if day and int(day) != at.day:
+        at = at + dt.timedelta(days=1)
+    while at <= cur:
+        at += dt.timedelta(days=1)
+    return True, at.timestamp()
+
+
+# ---------------------------------------------------------------- supervisor steps
+
+def launch(rec, message=None):
+    """Start a worker session (a new run) for the record. Returns the new record."""
+    b = backend_of(rec)
+    headless = rec["backend"] == "headless"
+    if rec.get("backend") in ("hc", "tmux") and rec.get("terminal"):
+        try:
+            b.end(rec)  # a finished session of the same name would block the new one
+        except NotOurs:
+            pass
+    run_id = uuid.uuid4().hex[:12]
+    session = str(uuid.uuid4())
+    rec = update(rec["key"], run_id=run_id, session_id=session, status="STARTING") or rec
+    message = message or first_message(rec)
+    try:
+        got = b.launch(rec, worker_argv(rec, message, headless), worker_env(rec, headless))
+    except (RuntimeError, OSError) as e:
+        log(rec["key"], f"launch failed: {e}")
+        # no session runs: an old run's terminal or pid is not this run's (session_step and wake start a new one)
+        rec = update(rec["key"], status="STALLED", reason=f"launch failed: {e}", terminal=None, pid=None) or rec
+        tell(rec, "STALLED", f"launch failed: {e}")
+        return rec
+    with Locked(rec["key"]):
+        cur = load(rec["key"]) or rec
+        cur["runs"] = (cur.get("runs") or []) + [{"start": now(), "backend": rec["backend"], "terminal": got["terminal"],
+                                                  "session_id": session, "message": message[:300]}]
+        cur.update(launched=now(), by_you=None, **{k: v for k, v in got.items() if k in ("terminal", "pid", "log_offset", "name")})
+        if cur.get("status") == "STARTING":
+            cur.update(status="RUNNING", reason=None, pending=None)
+        else:  # an answer came in while the session started (wake recorded a RELAUNCH): keep it, the next tick runs it
+            log(rec["key"], f"{cur.get('status')} came in during the launch: kept ({str(cur.get('pending'))[:200]})")
+        cur["updated"] = now()
+        _save(cur)
+        rec = cur
+    log(rec["key"], f"launched run {run_id} on {rec['backend']} {got['terminal']}: {message[:200]}")
+    return rec
+
+
+def dep_state(k):
+    """(ready, failed, why) for a --after dependency."""
+    dep = load(k)
+    if dep is None:
+        return False, True, f"{k} is not in the fleet registry"
+    st = task_state(dep) if dep.get("cwd") else None
+    if dep["status"] in ("FAILED", "ABORTED") or (st and st.get("status") in ("FAILED", "ABORTED")):
+        return False, True, f"{k} ended {dep['status'] if dep['status'] in ENDED else st['status']}"
+    # pr_of reads a workspace parent's PRs from its children; a workspace parent that is DONE shipped its children
+    if st and ((st.get("stage") in ("CI-WAIT", "DONE") and pr_of(st)) or st.get("stage") == "PLANNED"
+               or (st.get("status") == "DONE" and (dep.get("flow") == "plan" or st.get("flow") == "WORKSPACE"))):
+        return True, False, ""
+    return False, False, f"after {k} ({(st or {}).get('stage') or dep['status']})"
+
+
+def limit_until():
+    """The latest usage-limit reset any worker waits for (the account is shared), else None."""
+    ts = [r["limit_until"] for r in records() if r.get("status") == "LIMIT" and (r.get("limit_until") or 0) > now()]
+    return max(ts) if ts else None
+
+
+def sup_alive(rec):
+    pid = rec.get("supervisor_pid")
+    if not pid or not tempo_os.alive(pid):
+        return False
+    if tempo_os.WINDOWS:
+        return True
+    r = run(["ps", "-o", "command=", "-p", str(pid)], timeout=10)
+    return r.returncode == 0 and "_supervise" in r.stdout and rec["key"] in r.stdout
+
+
+def orphaned(rec):
+    """A worker whose supervisor died: not ended, and the pid it left is not running."""
+    return rec["status"] not in ENDED and bool(rec.get("supervisor_pid")) and not sup_alive(rec)
+
+
+def slot_wait(rec):
+    """Why the worker may not take a slot now (the account's usage limit, or the cap), else None. Call it under
+    Locked("slots") and take the slot (status STARTING) in the same lock."""
+    lim = limit_until()
+    if lim:
+        return f"account usage limit until {hhmm(lim)}"
+    busy = [r["key"] for r in records() if r["key"] != rec["key"] and r.get("status") in SLOT and sup_alive(r)]
+    cap = rec.get("cap") or 3
+    if len(busy) >= cap:
+        return f"slot: {len(busy)} of {cap} tasks running ({', '.join(busy)})"
+    return None
+
+
+def queue_step(rec):
+    """A worker that waits for its dependencies, the account's usage limit or a slot: a new one, or one whose new run
+    came on its own (a CI verdict, a dead session after a reset), which keeps its words in `pending`."""
+    if not rec.get("runs"):  # a worker that ran already passed its dependencies; their later end is not its own
+        for k in rec.get("after") or []:
+            ready, failed, why = dep_state(k)
+            if failed:
+                rec = update(rec["key"], status="FAILED", reason=f"dependency: {why}", ended=now()) or rec
+                ledger(rec, "FAILED")
+                tell(rec, "FAILED", f"not started: dependency {why}")
+                return None
+            if not ready:
+                return _queued(rec, why)
+    with Locked("slots"):
+        why = slot_wait(rec)
+        if why:
+            return _queued(rec, why)
+        rec = update(rec["key"], status="STARTING", reason=None) or rec
+    launch(rec, rec.get("pending"))
+    return poll_seconds(rec)
+
+
+def _queued(rec, why):
+    if rec.get("reason") != why or rec.get("status") != "QUEUED":
+        update(rec["key"], status="QUEUED", reason=why)
+        log(rec["key"], f"queued: {why}")
+    return poll_seconds(rec)
+
+
+def resumed_unseen(rec, st):
+    """`resume` woke a task that had ended, and the new session has not written its state yet: the ended status in
+    state.json is the old one, not this session's end."""
+    since = rec.get("resumed_at")
+    if not rec.get("resumed_from") or not since or st.get("status") != rec["resumed_from"]:
+        return False
+    d = task_dir(rec)
+    try:
+        return d is not None and os.path.getmtime(d / "state.json") <= since
+    except OSError:
+        return False
+
+
+def words_unseen(rec):
+    """Words given with the last wake (an answer, `resume KEY <words>`) that no session has acted on: neither the
+    task's state.json nor its events.jsonl was written since. A usage limit that refused that run must not drop them."""
+    since, d = rec.get("answer_at"), rec.get("task_dir")
+    if not rec.get("answer") or not since or not d:
+        return False
+    for name in ("state.json", "events.jsonl"):
+        try:
+            if os.path.getmtime(Path(d) / name) > since:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def finish(rec, st):
+    status = st["status"] if st["status"] in TASK_ENDED else "DONE"
+    rec = update(rec["key"], resumed_from=None, resumed_at=None) or rec
+    rec = end_run(rec)
+    if status == "DONE" and rec["backend"] in ("hc", "tmux"):
+        try:
+            backend_of(rec).end(rec)  # the conversation stays: claude --resume <session id>
+        except (NotOurs, Unreachable) as e:
+            log(rec["key"], f"left the session alone: {e}")
+    rec = update(rec["key"], status=status, reason=st.get("next") if status != "DONE" else None, ended=now()) or rec
+    ledger(rec, status)
+    pr = pr_of(st)
+    tell(rec, status, f"{rec.get('task')} {status}" + (f": {pr}" if pr else (f": {st.get('next')}" if st.get("next") else "")))
+    log(rec["key"], f"task {status}")
+    return None
+
+
+def handle_limit(rec, resets_at):
+    f = rec["fleet"]
+    n = (rec.get("limit_retries_used") or 0) + 1
+    hits = (rec.get("limits_hit") or 0) + 1
+    if n > int(f.get("limit_retries", 4)):
+        rec = update(rec["key"], status="STALLED", reason=f"usage limit: gave up after {n - 1} resumes",
+                     limits_hit=hits) or rec
+        tell(rec, "STALLED", rec["reason"])
+        return None
+    margin = float(os.environ.get("TEMPO_FLEET_LIMIT_MARGIN", "60"))  # a minute past the reset: its clock and ours differ
+    until = (float(resets_at) + margin) if resets_at else now() + float(f.get("limit_wait_minutes", 15)) * 60
+    if until - now() > float(f.get("limit_max_hours", 6)) * 3600:
+        rec = update(rec["key"], status="STALLED", limits_hit=hits,
+                     reason=f"usage limit resets at {stamp(until)}, past the {f.get('limit_max_hours', 6)} h cap") or rec
+        tell(rec, "STALLED", rec["reason"])
+        return None
+    if f.get("on_limit"):
+        r = run(tempo_os.shell(f["on_limit"]), timeout=120, env={**os.environ, "TEMPO_FLEET_KEY": rec["key"], "TEMPO_FLEET_RESETS_AT": str(int(until))})
+        log(rec["key"], f"on_limit exited {r.returncode}")
+        if r.returncode == 0:
+            until = now()
+    update(rec["key"], status="LIMIT", limit_until=until, limit_retries_used=n, limits_hit=hits,
+           reason=f"usage limit; resumes at {hhmm(until)}")
+    log(rec["key"], f"usage limit, resume {n} at {stamp(until)}")
+    return max(0.0, min(until - now(), poll_seconds(rec)))
+
+
+def wake(rec, words=None, only_from=None, by_you=False):
+    """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run.
+    only_from: a set of statuses; the relaunch is recorded only while the record still has one of them (checked under
+    its lock), so a wake that comes late never replaces one already recorded (e.g. Jorge's words).
+    by_you: Jorge asked for it (answer, resume): the new run starts at once, even over the cap; any other relaunch
+    waits for a slot as a queued worker does (queue_step)."""
+    rec = load(rec["key"]) or rec
+    # The session's resume clears the wait only after its base sync: until then state.json still shows the
+    # question this answer is for. Remember which one, so it is neither reported nor answered twice.
+    # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
+    st = task_state(rec)
+    answered = asked(st) if (words or pr_wait(st)) else None
+    if rec.get("task"):
+        message = f"/tempo:resume {rec['task']}" + (f" {words}" if words else "")
+        relaunch = message
+    else:
+        # No task folder yet: a live session still holds the request, so a nudge does; a new session has nothing
+        # but its first message, so it gets the request again (with the words after it).
+        message = words or "continue"
+        relaunch = first_message(rec) + (f" {words}" if words else "")
+    if rec["backend"] in ("hc", "tmux") and rec.get("terminal"):
+        b = backend_of(rec)
+        try:
+            p = b.probe(rec)
+            if p.get("alive"):
+                b.send(rec, message)
+                log(rec["key"], f"sent: {message[:200]}")
+                return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
+                              notified=None, answered=answered, answer=words, answer_at=now() if words else None,
+                              by_you=None, limit_wake=None) or rec
+        except NotOurs as e:
+            log(rec["key"], f"not ours, relaunching instead: {e}")
+    fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
+                  answered=answered, answer=words, answer_at=now() if words else None, by_you=bool(by_you) or None,
+                  limit_wake=None)
+    if only_from is None:
+        return update(rec["key"], **fields) or rec
+    with Locked(rec["key"]):
+        cur = load(rec["key"])
+        if cur is None or cur.get("status") not in only_from:
+            return cur or rec
+        cur.update(fields)
+        cur["updated"] = now()
+        _save(cur)
+        return cur
+
+
+def wait_text(rec, st):
+    """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
+    waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
+    waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
+    if pr_wait(st):
+        watched = ("the fleet watches it, so its merge, a red, a review or a comment resumes the task; "
+                   if merge_watch(rec, st) else "")
+        return (f"PR {pr_of(st) or '(see pr.md)'} waits on you (a merge or an approval), not on a question: "
+                f"{st.get('next') or 'CI-WAIT: green, waiting on merge'}; {watched}`resume {rec['key']}` picks it up")
+    if gate_wait(st):
+        return (f"{waiting_line(rec, st)}: GATE-PR: PR {pr_of(st) or '(see pr.md)'} is a draft that waits on your "
+                f"word (a --draft run or a HIGH known risk): `answer {rec['key']} <words>` once you marked it ready "
+                f"(say so, and whether to watch it); a change to it is /tempo:feature --onto {st.get('task')} <change>, run by hand (not a fleet item)")
+    return "; ".join((waiting_line(rec, st) or "").splitlines()) or st.get("next") or "a question"
+
+
+def stop_for_jorge(rec, st, ended=False, again=False):
+    """state.json waits on Jorge: report it and wait for his answer. Never resume such a task without words.
+    Checked under the record's lock against the record as it is now: an answer that came in since this step loaded
+    it (wake recorded `answered` for this question, or a RELAUNCH) is on its way and is never reported over.
+    again: the answered question is still open and the run that had it ended: report it again all the same."""
+    line = wait_text(rec, st)
+    reason = line + (" (session ended; the answer starts a new one)" if ended else "")
+    q = asked(st)
+    with Locked(rec["key"]):
+        cur = load(rec["key"])
+        if cur is None:
+            return rec
+        if (q and not again and cur.get("answered") == q) or cur.get("status") == "RELAUNCH" or cur.get("stop"):
+            return cur
+        cur.update(status="WAITING", reason=reason, limit_until=None, updated=now())
+        _save(cur)
+    tell(cur, "WAITING", line)
+    return cur
+
+
+def unanswered(rec, st):
+    """The question state.json waits on, unless Jorge's answer to it is already on its way."""
+    q = asked(st)
+    return q if q and rec.get("answered") != q else None
+
+
+def merge_watch(rec, st):
+    """A headless worker whose PR is green and waits on Jorge's merge (orchestrator 3.12.1 step 2.3): the fleet keeps
+    watching it, so the merge (or a new red, review or comment) resumes the task without a word from him."""
+    return bool(rec["backend"] == "headless" and rec["fleet"].get("ci_detach", True) and pr_wait(st)
+                and st.get("stage") == "CI-WAIT")
+
+
+def park_at_merge(rec, st):
+    """merge_watch: the worker goes to CI-WAIT (no slot), and Jorge is told once that the PR waits on him."""
+    line = wait_text(rec, st)
+    rec = update(rec["key"], status="CI-WAIT", reason=line, limit_until=None) or rec
+    tell(rec, "CI-WAIT", line)
+    return rec
+
+
+def wake_after_limit(rec):
+    """The usage limit reset. A task that waits on Jorge is never resumed bare: a bare resume would take a
+    COSTLY stop's recommendations as his answer. Resend his answer when the limit cut its run short, else
+    report the question again and wait for him. A session that shows a dialog cannot take the resume: BLOCKED,
+    and the resume is typed in once the dialog is gone (`limit_wake`)."""
+    rec = load(rec["key"]) or rec
+    st = task_state(rec)
+    q = asked(st)
+    try:
+        if q and rec.get("answered") == q and rec.get("answer"):
+            return wake(rec, rec["answer"], by_you=rec.get("by_you"))
+        if not q and words_unseen(rec):  # e.g. a stopped task resumed with words, refused before its resume wrote
+            return wake(rec, rec["answer"], by_you=rec.get("by_you"))
+        if merge_watch(rec, st):
+            return park_at_merge(rec, st)
+        if q:
+            return stop_for_jorge(rec, st, again=True)
+        return wake(rec, by_you=rec.get("by_you"))
+    except RuntimeError as e:
+        why = (f"the usage limit reset, but its resume could not be typed in: {e}; the fleet types it in once the "
+               f"session takes input")
+        rec = update(rec["key"], status="BLOCKED", reason=why, limit_until=None, limit_wake=True) or rec
+        log(rec["key"], why)
+        tell(rec, "BLOCKED", why)
+        return rec
+
+
+def pr_watches(d, st, checkout):
+    """The OPEN PRs of one task folder as orchestrator 3.12.1 step 0 watches them, the main PR first: (url, number,
+    checkout, files dir). The main PR keeps <dir>/ci/, every other PR uses <dir>/ci/<KEY>/. A state.json written
+    before `prs` reads as its one `pr`; a list written before the main flag takes `pr` as the main one."""
+    prs = [dict(e) for e in st.get("prs") or [] if isinstance(e, dict) and e.get("url")]
+    if not prs and isinstance(st.get("pr"), str) and st["pr"]:
+        prs = [{"url": st["pr"], "main": True}]
+    if not any(e.get("main") for e in prs):
+        for e in prs:
+            e["main"] = e["url"] == st.get("pr")
+    out = []
+    for e in sorted(prs, key=lambda x: not x.get("main")):
+        m = re.search(r"/pull/(\d+)", e["url"])
+        if (e.get("state") or "OPEN") != "OPEN" or not m:
+            continue
+        files = d / "ci" if e.get("main") else d / "ci" / str(e.get("key") or f"pr-{m.group(1)}")
+        out.append((e["url"], m.group(1), e.get("checkout") or checkout, files))
+    return out
+
+
+def ci_watches(rec, st):
+    """What the fleet watches for a headless worker at CI-WAIT. A task: its own OPEN PRs (pr_watches). A workspace
+    parent has no PR of its own (orchestrator 6.8.1): the OPEN PRs of each child at its watch (`CI-WAIT: watch PR`,
+    or green and waiting on a merge), each in the child's repo with the child's own ci/ files. A child whose PR 6.8
+    has not marked ready yet is not watched."""
+    own = pr_watches(Path(rec["task_dir"]), st, rec["cwd"])
+    if own or st.get("flow") != "WORKSPACE":
+        return own
+    out = []
+    for folder, cs in child_states(st):
+        if cs.get("stage") == "CI-WAIT" and (watch_parked(cs) or pr_wait(cs)):
+            out += pr_watches(folder, cs, str(folder.parent.parent))  # a child's folder is <repo>/.tempo/<id> (6.6.1)
+    return out
+
+
+def merge_waits(st):
+    """The PR urls whose task waits on Jorge's merge (pr.md): their watch's `TIMEOUT:` lines are no news."""
+    tasks = [st] + [cs for _, cs in child_states(st)]
+    return {e[0] for t in tasks if pr_wait(t) for e in pr_watches(Path("."), t, ".")}
+
+
+def ci_step(rec, st):
+    """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch every OPEN PR here, all
+    at once and each with its own checkout and files (orchestrator 3.12.1 step 0), and resume the worker with the first
+    verdict. The other watches stop then; the next CI-WAIT starts them all again.
+    A PR that is green and waits on Jorge's merge (merge_watch) is watched the same way, but a `TIMEOUT:` line (still
+    green, or pending) is no news: only a merge, a close, a red, a review or comment, a conflict or an error wakes it."""
+    watches = ci_watches(rec, st)
+    merging = merge_waits(st)
+    if not watches:
+        rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in state.json")
+        if rec:
+            tell(rec, "STALLED", rec["reason"])
+        return None
+    running = []
+    for url, number, checkout, files in watches:
+        cmd = [sys.executable, str(CI_PY), "watch", "--pr", number, "--repo", checkout,
+               "--ack", str(files / "reviews-read.txt"), "--known-red", str(files / "known-red.txt")]
+        for name in rec.get("required_checks") or []:
+            cmd += ["--require", name]
+        if os.environ.get("TEMPO_FLEET_CI_MAX"):
+            cmd += ["--max", os.environ["TEMPO_FLEET_CI_MAX"], "--poll", "1"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                    text=True)
+        except OSError as e:
+            proc = None
+            log(rec["key"], f"CI watch of PR {number} did not start: {e}")
+        running.append((url, number, proc))
+    if not update_if(rec["key"], {"CI-WAIT"}, reason=(wait_text(rec, st) if pr_wait(st) else "fleet watches PR "
+                                                      + ", ".join(n for _, n, _ in running))):
+        for _, _, proc in running:  # taken over meanwhile (a resume, a stop): the next tick carries it out
+            if proc is not None:
+                proc.kill()
+                proc.wait()
+        return 0
+    found = None
+    left = [w for w in running if w[2] is not None]
+    if len(left) < len(running):
+        url, number, _ = next(w for w in running if w[2] is None)
+        found = (url, number, [f"ERROR: tempo_ci watch of PR {number} did not start"])
+    interrupted = False
+    while left and not found:
+        cur = load(rec["key"])
+        if cur is None or cur.get("stop") or cur.get("status") != "CI-WAIT":
+            # `resume KEY <words>` (or stop) took the worker over while it waited: its words win, and the next
+            # CI-WAIT watches again and sees the same verdict
+            interrupted = True
+            log(rec["key"], f"CI watch interrupted: worker is {cur.get('status') if cur else 'gone'}")
+            break
+        for w in list(left):
+            url, number, proc = w
+            if proc.poll() is None:
+                continue
+            left.remove(w)
+            lines = [x for x in (proc.stdout.read() if proc.stdout else "").splitlines() if x.strip()]
+            verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {proc.returncode}"
+            log(rec["key"], f"CI watch of PR {number}: {verdict}")
+            if not verdict.startswith("TIMEOUT: pending") and not (url in merging and verdict.startswith("TIMEOUT:")):
+                found = (url, number, lines or [verdict])
+                break
+        if left and not found:
+            time.sleep(0.5)
+    for _, _, proc in running:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    if interrupted or not found:
+        return 0  # interrupted: the next tick carries out the resume; else every watch timed out pending: watch again
+    url, _, lines = found
+    # with several PRs, or a workspace parent's child PR (resume 4.2.1 handles it in that child), the words name the PR
+    named = len(watches) > 1 or st.get("flow") == "WORKSPACE"
+    words = "ci-verdict: " + (f"PR {url}: " if named else "") + " | ".join(lines[-3:])
+    # Only while the worker still waits on CI: a `resume KEY <words>` that came in meanwhile is not overwritten.
+    wake(rec, words, only_from={"CI-WAIT"})
+    return 0
+
+
+def tick(rec):
+    """One supervisor step. Returns seconds to sleep, or None when the supervisor should exit."""
+    status = rec["status"]
+    if status in ENDED:
+        return None
+    if status == "QUEUED":
+        return queue_step(rec)
+    if status == "RELAUNCH":
+        if not rec.get("by_you"):
+            return queue_step(rec)  # a new run that came on its own (a CI verdict) waits for a slot like a new worker
+        launch(rec, rec.get("pending"))
+        return poll_seconds(rec)
+    if status == "LIMIT":
+        if (rec.get("limit_until") or 0) > now():
+            return max(0.0, min(rec["limit_until"] - now(), poll_seconds(rec)))
+        if not rec.get("by_you"):  # the reset brings the worker back on its own: it takes a slot as a new worker does
+            with Locked("slots"):
+                why = slot_wait(rec)
+                if why:
+                    why = f"usage limit reset; waits: {why}"
+                    if rec.get("reason") != why:
+                        update(rec["key"], reason=why)
+                    return poll_seconds(rec)
+                cur = update_if(rec["key"], {"LIMIT"}, status="STARTING")
+        else:
+            cur = update_if(rec["key"], {"LIMIT"})
+        if cur is None:  # a stop, or your words, came in since this step loaded the record: the next tick has it
+            return poll_seconds(rec)
+        rec = wake_after_limit(cur)
+        if rec["status"] == "WAITING" and rec["backend"] == "headless":
+            return None  # an answer starts the next run
+        return poll_seconds(rec)
+    if rec["backend"] == "headless":
+        return headless_step(rec)
+    return session_step(rec)
+
+
+def headless_step(rec):
+    b = backend_of(rec)
+    st = task_state(rec)
+    if rec["status"] == "CI-WAIT" and (ci_parked(st) or merge_watch(rec, st)):
+        return ci_step(rec, st)
+    runs = rec.get("runs") or []
+    if rec["status"] in ("WAITING", "STALLED") and (not runs or runs[-1].get("end")):
+        return None  # this run was read already; an answer or a resume starts the next
+    if b.probe(rec).get("alive"):
+        if rec["status"] != "RUNNING":
+            update(rec["key"], status="RUNNING", reason=None)
+        return poll_seconds(rec)
+    if runs and not runs[-1].get("end"):
+        info = read_run_log(rec)
+        rec = end_run(rec, turns=info["turns"], usd=info["usd"])
+        rec = update(rec["key"], denied=(rec.get("denied") or 0) + info["denied"]) or rec
+    else:  # this run's log was read when it ended (e.g. it stopped at CI-WAIT): count nothing twice
+        info = {"limit": False, "resets_at": None, "error": None}
+    st = task_state(rec)
+    # A stopped or failed task you resumed keeps its old status until the new run's resume writes it: a run that
+    # ended before then (a usage limit, an early error) did not end the task. A DONE task's bare resume writes
+    # nothing (resume 5.3): its run's end is the end.
+    unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
+    if st and st.get("status") in TASK_ENDED and not (unseen and (info["limit"] or st["status"] != "DONE")):
+        return finish(rec, st)
+    if merge_watch(rec, st):  # green, waits on Jorge's merge: the fleet watches the PR, no run waits for an answer
+        park_at_merge(rec, st)
+        return 0
+    # A stop for Jorge outranks a usage limit: the task waits on him, not on the reset.
+    if unanswered(rec, st):
+        stop_for_jorge(rec, st)
+        return None
+    if info["limit"]:
+        return handle_limit(rec, info["resets_at"])
+    if st and st.get("status") == "WAITING-ON-JORGE":
+        stop_for_jorge(rec, st, again=True)
+        return None
+    # Only a run that ended at its watch (3.12.1 step 1.1) is detached; one that ended inside a CI round (the stage
+    # stays CI-WAIT through it) stalled, and a watch would only resume it with the old head's verdict as a new round.
+    if ci_parked(st) and rec["fleet"].get("ci_detach", True):
+        update(rec["key"], status="CI-WAIT", reason=st.get("next"))
+        return 0
+    where = f"at {st['stage']}: {st.get('next')}" if st else "before the task folder existed"
+    why = f"the run ended {where}" + (f" ({info['error']})" if info["error"] else "")
+    rec = update(rec["key"], status="STALLED", reason=why) or rec
+    tell(rec, "STALLED", why)
+    return None
+
+
+def session_step(rec):
+    try:
+        return _session_step(rec)
+    except Unreachable as e:  # the session may still run: never read a failed probe as its end; look again later
+        log(rec["key"], f"backend did not answer: {e}")
+        # A backend that stays down must not hide a stall: past the stall time a working worker is STALLED and
+        # Jorge is told, and the supervisor keeps looking, so a backend that answers again picks the worker up.
+        # Only a worker that should be working (a slot holder) can stall: one stopped for Jorge (WAITING), parked at
+        # CI-WAIT or waiting on a usage limit is quiet by design and stays put, its reason and answer flow intact.
+        rec = load(rec["key"]) or rec
+        stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
+        if rec["status"] in SLOT and now() - quiet_since(rec) > stall:
+            why = (f"quiet for {int(stall // 60)} min and the {rec['backend']} backend does not answer; "
+                   f"the session may still run: {backend_of(rec).attach(rec)}")
+            rec = update(rec["key"], status="STALLED", reason=why) or rec
+            tell(rec, "STALLED", why)
+        return poll_seconds(rec)
+
+
+def _session_step(rec):
+    b = backend_of(rec)
+    if not rec.get("terminal"):  # its launch failed: no session to watch; `resume KEY` starts one
+        if rec["status"] != "STALLED":
+            rec = update(rec["key"], status="STALLED", reason="no session: its launch did not start one") or rec
+            tell(rec, "STALLED", rec["reason"])
+        return None
+    try:
+        p = b.probe(rec)
+    except NotOurs as e:
+        rec = update(rec["key"], status="STALLED", reason=str(e)) or rec
+        tell(rec, "STALLED", str(e))
+        return None
+    st = task_state(rec)
+    question = asked(st)
+    if rec.get("answered") and rec["answered"] != question:
+        with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
+            cur = load(rec["key"])
+            if cur is not None and cur.get("answered") and cur["answered"] != question:
+                cur.update(answered=None, updated=now())
+                _save(cur)
+            rec = cur or rec
+    runs = rec.get("runs") or []
+    if p.get("turn") is not None and runs:
+        runs[-1]["turns"] = p["turn"]
+        rec = update(rec["key"], runs=runs) or rec
+    unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
+    if st and st.get("status") in TASK_ENDED and not unseen:
+        return finish(rec, st)
+    if not p.get("alive"):
+        screen = ""
+        try:
+            screen = b.read(rec, 40)
+        except NotOurs:
+            pass
+        hit, reset = screen_limit(screen)
+        if unseen and not hit and st["status"] == "DONE":
+            return finish(rec, st)  # a DONE task's bare resume writes nothing (resume 5.3)
+        rec = end_run(rec)
+        # A stop for Jorge outranks a usage limit: the task waits on him, not on the reset.
+        if unanswered(rec, st):
+            stop_for_jorge(rec, st, ended=True)
+            return None
+        if hit:
+            return handle_limit(update(rec["key"], terminal=rec.get("terminal")) or rec, reset)
+        if st and st.get("status") == "WAITING-ON-JORGE":
+            stop_for_jorge(rec, st, ended=True, again=True)
+            return None
+        where = f"at {st['stage']}" if st else "before the task folder existed"
+        rec = update(rec["key"], status="STALLED", reason=f"the session ended {where}") or rec
+        tell(rec, "STALLED", rec["reason"])
+        return None
+    if question and rec.get("answered") != question:
+        stop_for_jorge(rec, st)  # under the lock: an answer that came in during this step is not reported over
+        return poll_seconds(rec)
+    if p.get("status") == "blocked":
+        if rec.get("limit_wake") and rec["status"] == "BLOCKED":
+            return poll_seconds(rec)  # its reason already says the reset's resume waits behind the dialog
+        why = f"a dialog or permission prompt waits in the session: {b.attach(rec)}"
+        rec = update(rec["key"], status="BLOCKED", reason=why) or rec
+        tell(rec, "BLOCKED", why)
+        return poll_seconds(rec)
+    if p.get("status") == "working":
+        if rec["status"] != "RUNNING" or rec.get("reason") or rec.get("limit_wake"):
+            update(rec["key"], status="RUNNING", reason=None, last_working=now(), notified=None, limit_wake=None)
+        else:
+            update(rec["key"], last_working=now())
+        if hasattr(b, "wait") and b.wait(rec, poll_seconds(rec)):
+            return 0  # the turn ended (or the wait checked in): look again at once
+        return poll_seconds(rec)
+    if rec.get("limit_wake"):  # the dialog that held the reset's resume is gone: type it in now
+        wake_after_limit(rec)
+        return poll_seconds(rec)
+    # A limit banner first, at the CI watch too (screen_limit reads only the banner's own short line at the screen's
+    # end, so task text about limits does not count). Then CI-WAIT: the worker sits idle while its own watcher runs,
+    # and that is no stall. Only at the watch: inside a CI round (the stage stays CI-WAIT, 3.12.1 step 5) an idle
+    # session stalled.
+    screen = b.read(rec, 40)
+    hit, reset = screen_limit(screen)
+    if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
+        return handle_limit(rec, reset)
+    stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
+    if unseen and st["status"] == "DONE" and now() - quiet_since(rec) > min(stall, DONE_GRACE):
+        # A DONE task's bare resume writes nothing (resume 5.3): the session said so and sits idle, so the task is
+        # DONE again, as when that session ends. The grace lets the typed resume start its turn first.
+        return finish(rec, st)
+    if ci_parked(st):
+        if rec["status"] != "CI-WAIT":
+            update(rec["key"], status="CI-WAIT", reason=st.get("next"))
+        return poll_seconds(rec)
+    if st is None and "TEMPO WAITING:" in screen:
+        line = [x for x in screen.splitlines() if "TEMPO WAITING:" in x][-1].strip()
+        rec = update(rec["key"], status="WAITING", reason=line) or rec
+        tell(rec, "WAITING", line)
+        return poll_seconds(rec)
+    if now() - quiet_since(rec) > stall:
+        where = f"at {st['stage']}" if st else "before the task folder existed"
+        why = f"quiet for {int(stall // 60)} min {where}: {b.attach(rec)}"
+        rec = update(rec["key"], status="STALLED", reason=why) or rec
+        tell(rec, "STALLED", why)
+        return poll_seconds(rec)
+    if rec["status"] != "RUNNING":
+        update(rec["key"], status="RUNNING", reason=None)
+    return poll_seconds(rec)
+
+
+def sleep_until(key, seconds):
+    end = now() + seconds
+    while now() < end:
+        rec = load(key)
+        if rec is None or rec.get("stop") or rec.get("wake"):
+            if rec and rec.get("wake"):
+                update(key, wake=None)
+            return
+        time.sleep(min(1.0, max(0.0, end - now())))
+
+
+def supervise(key):
+    def term(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, term)
+    rec = update(key, supervisor_pid=os.getpid(), supervisor_ready=True)
+    if rec is None:
+        return 1
+    log(key, f"supervisor {os.getpid()} up")
+    while True:
+        rec = load(key)
+        if rec is None or rec.get("stop"):
+            return 0
+        try:
+            wait = tick(rec)
+        except Exception as e:  # a bug must not leave the worker unwatched without a word
+            log(key, f"supervisor error: {type(e).__name__}: {e}")
+            wait = poll_seconds(rec)
+        if wait is None:
+            # A supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED.
+            with Locked(key):
+                cur = load(key)
+                if cur is None or cur.get("supervisor_pid") != os.getpid():
+                    return 0
+                if cur.get("status") != "RELAUNCH":  # else an answer came in while this step ran: carry it out
+                    cur["supervisor_pid"] = None
+                    _save(cur)
+                    log(key, "supervisor done")
+                    return 0
+            continue
+        if wait:
+            sleep_until(key, wait)
+
+
+def spawn_supervisor(key):
+    rec = update(key, supervisor_pid=None, supervisor_ready=False, stop=None)
+    log_path(key).parent.mkdir(parents=True, exist_ok=True)
+    out = open(log_path(key), "a", encoding="utf-8")
+    try:
+        proc = tempo_os.spawn([sys.executable, str(Path(__file__).resolve()), "_supervise", key],
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+    finally:
+        out.close()
+    deadline = now() + float(os.environ.get("TEMPO_FLEET_HANDSHAKE", "15"))
+    while now() < deadline:
+        rec = load(key) or {}
+        if rec.get("supervisor_ready") and rec.get("supervisor_pid") == proc.pid:
+            return proc.pid
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    raise RuntimeError(f"the supervisor did not answer (see {log_path(key)})")
+
+
+# ---------------------------------------------------------------- commands
+
+def resolve_config(repo):
+    """The fleet settings and the parallel cap from the repo's merged config (defaults when it has none)."""
+    out = tempo_procs.cfg(repo, "resolve", "--format", "json")
+    cfg = json.loads(out).get("config") or {}
+    fleet = {**DEFAULTS, **(cfg.get("fleet") or {})}
+    cap = (cfg.get("limits") or {}).get("max_parallel_tasks") or 3
+    return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or [])
+
+
+def cmd_start(a):
+    key = a.key
+    if not KEY_RE.match(key):
+        sys.exit(f"tempo_fleet: KEY {key!r}: letters, digits, . _ - only, at most 40")
+    request = " ".join(a.request).strip()
+    if not request:
+        sys.exit("tempo_fleet: no request")
+    words = request.split()
+    if "--explain" in words:
+        sys.exit("tempo_fleet: --explain stops for you before building; a fleet worker runs on autopilot. "
+                 "Run that task by hand with /tempo:feature --explain.")
+    if "--no-auto" in words:
+        sys.exit("tempo_fleet: a fleet worker always runs --auto")
+    if any(w == "--onto" or w.startswith("--onto=") for w in words):
+        # orchestrator 1.0.7 claims and inits no task: no state.json would ever carry this worker's key, so the
+        # fleet could not follow it, and the adjusted task is another session's (or worker's) to drive
+        sys.exit("tempo_fleet: --onto adjusts an existing task's PR and starts no task the fleet can follow. "
+                 "Run it by hand with /tempo:feature --onto <task-id> <change>, or give the words to the fleet "
+                 "worker that drives that task (answer or resume KEY <words>).")
+    request = " ".join(w for w in words if w not in ("--auto", "--autopilot"))
+    old = load(key)
+    if old and old.get("status") not in ENDED:
+        sys.exit(f"tempo_fleet: {key} is already in the fleet ({old['status']}); `status {key}`, or `stop {key}` first")
+    repo = Path(a.repo).expanduser().resolve()
+    r = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"])
+    # a TEMPO workspace root is no git repo (orchestrator 1.1.2): its workers run workspace tasks there, and its config
+    # resolves through .tempo/workspace.yaml
+    if r.returncode != 0 and not (repo / ".tempo" / "workspace.yaml").is_file():
+        sys.exit(f"tempo_fleet: {repo} is neither a git repo nor a TEMPO workspace root (.tempo/workspace.yaml)")
+    cwd = Path(a.cwd).expanduser().resolve() if a.cwd else repo
+    if not shutil.which("claude"):
+        sys.exit("tempo_fleet: claude is not on PATH")
+    sj = cwd / ".tempo" / key / "state.json"
+    if sj.exists():
+        try:
+            st = json.loads(sj.read_text(encoding="utf-8"))
+            if st.get("status") not in TASK_ENDED:
+                sys.exit(f"tempo_fleet: task {key} in {cwd} is {st.get('status')} at {st.get('stage')}: "
+                         f"resume it with /tempo:resume {key} instead")
+        except ValueError:
+            pass
+    after = [k for k in (a.after or "").replace(" ", ",").split(",") if k]
+    if a.stack_on and a.stack_on not in after:
+        after.append(a.stack_on)
+    for k in after:
+        if k == key:
+            sys.exit("tempo_fleet: a task cannot wait on itself")
+        if load(k) is None:
+            sys.exit(f"tempo_fleet: --after {k}: no such fleet worker")
+    try:
+        fleet, cap, required = resolve_config(repo)
+    except Exception as e:
+        sys.exit(f"tempo_fleet: the repo's TEMPO config does not resolve: {e}")
+    try:
+        backend, why = choose_backend(a.backend or fleet.get("backend") or "auto")
+    except RuntimeError as e:
+        sys.exit(f"tempo_fleet: {e}")
+    if not shutil.which("gh"):
+        print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
+    rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
+           "plan_only": a.plan_only, "after": after, "stack_on": a.stack_on, "backend": backend,
+           "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "status": "QUEUED",
+           "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
+    with Locked(key):
+        _save(rec)
+    log(key, f"start: {backend} ({why}); {request[:200]}")
+    try:
+        spawn_supervisor(key)
+    except RuntimeError as e:
+        update(key, status="FAILED", reason=str(e), ended=now())
+        sys.exit(f"tempo_fleet: {e}")
+    deadline = now() + 5  # the first step: a slot and a launch, or the reason it queues
+    while now() < deadline:
+        cur = load(key) or {}
+        if cur.get("status") != "STARTING" and cur.get("reason") != "starting":
+            break
+        time.sleep(0.1)
+    print(line_of(load(key)))
+    return 0
+
+
+def line_of(rec, st=None):
+    st = st if st is not None else (task_state(rec) if rec.get("cwd") else None)
+    status = "ORPHANED" if orphaned(rec) else rec["status"]
+    cells = [rec["key"], status, rec.get("task") or "-", (st or {}).get("stage") or "-",
+             f"{rec.get('backend')}:{rec.get('terminal') or '-'}", f"{minutes(rec)}m", f"{turns(rec)}t",
+             "-" if usd(rec) is None else f"${usd(rec):.2f}", pr_of(st) or "-",
+             rec.get("reason") or (st or {}).get("next") or ""]
+    return "  ".join(str(c) for c in cells)
+
+
+def cmd_status(a):
+    if a.wait:
+        if not a.key:
+            sys.exit("tempo_fleet: --wait needs a KEY")
+        deadline = now() + a.max if a.max else None
+        while True:
+            rec = load(a.key)
+            if rec is None:
+                sys.exit(f"tempo_fleet: no worker {a.key}")
+            if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
+                print(line_of(rec))
+                st = task_state(rec)
+                if rec["status"] == "WAITING" and waiting_line(rec, st):
+                    print(waiting_line(rec, st))
+                return 0
+            if deadline and now() > deadline:
+                print(line_of(rec))
+                return 0
+            time.sleep(min(15.0, poll_seconds(rec)))
+    if a.key:
+        rec = load(a.key)
+        if rec is None:
+            sys.exit(f"tempo_fleet: no worker {a.key}")
+        st = task_state(rec)
+        if a.json:
+            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st)}, indent=1))
+            return 0
+        print(line_of(rec, st))
+        print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
+        print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {backend_of(rec).attach(rec)}")
+        print(f"  request: {rec['request'][:300]}")
+        if rec.get("after"):
+            print(f"  after: {', '.join(rec['after'])}")
+        if st:
+            print(f"  task: {rec.get('task_dir')}  {st.get('stage')}/{st.get('status')}  next: {st.get('next')}")
+        if waiting_line(rec, st):
+            print(waiting_line(rec, st))
+        print(f"  log: {log_path(rec['key'])}")
+        return 0
+    recs = records()
+    if a.json:
+        print(json.dumps([{**r, "line": line_of(r)} for r in recs], indent=1))
+        return 0
+    if not recs:
+        print("FLEET: no workers")
+    for r in recs:
+        print(line_of(r))
+    return 0
+
+
+def ensure_supervisor(key):
+    if not sup_alive(load(key)):
+        spawn_supervisor(key)
+
+
+def cmd_answer(a):
+    rec = load(a.key)
+    if rec is None:
+        sys.exit(f"tempo_fleet: no worker {a.key}")
+    text = " ".join(a.text).strip()
+    if not text:
+        sys.exit("tempo_fleet: no answer")
+    if rec["status"] != "WAITING":
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']}, not waiting on a question; use `resume`")
+    try:
+        rec = wake(rec, text, by_you=True)
+        ensure_supervisor(a.key)
+    except (RuntimeError, NotOurs) as e:
+        sys.exit(f"tempo_fleet: {e}")
+    print(line_of(load(a.key)))
+    return 0
+
+
+def cmd_resume(a):
+    rec = load(a.key)
+    if rec is None:
+        sys.exit(f"tempo_fleet: no worker {a.key}")
+    words = " ".join(a.words).strip() or None
+    if rec["status"] == "QUEUED":
+        sys.exit(f"tempo_fleet: {a.key} is queued: {rec.get('reason')}")
+    if rec["status"] == "LIMIT" and not words:
+        # the supervisor wakes it (wake_after_limit) at once, even over the cap: you asked for it
+        rec = update(a.key, limit_until=now(), wake=True, by_you=True) or rec
+    elif (rec["status"] in ("RUNNING", "STARTING", "RELAUNCH", "CI-WAIT") and not words
+          and not (rec["status"] == "CI-WAIT" and merge_watch(rec, task_state(rec)))):
+        # (a headless worker's green PR that waits on your merge is watched at CI-WAIT: a bare resume picks it up now)
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; nothing to resume")
+    elif rec["status"] in ("RELAUNCH", "STARTING"):
+        # its new run is about to start (or starting) with its first message or words already given (an answer, a
+        # verdict): new words would replace them, or be dropped when the launch ends
+        sys.exit(f"tempo_fleet: {a.key} is starting a new run with: {rec.get('pending') or 'its first message'}; "
+                 f"give your words once it runs")
+    elif rec["status"] == "RUNNING" and rec.get("backend") == "headless":
+        # a headless run takes no input: a new run now would work in the same checkout next to this one
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']} headless and takes no input while it runs; "
+                 f"wait until it stops (status {a.key} --wait), or stop it, then resume {a.key} <words>")
+    else:
+        st = task_state(rec)
+        q = asked(st)
+        if q and not words and not pr_wait(st):
+            # Never resume a task that waits on Jorge bare (itself, or a workspace child of it): resume step 5 would
+            # take a COSTLY stop's recommendations as his go-ahead. Resend the answer he already gave, else ask him
+            # again. A green PR that waits on his merge or approval (pr.md at CI-WAIT) is no question: the
+            # orchestrator's own message says a bare /tempo:resume picks it up. A draft or HIGH-risk GATE-PR is one.
+            if rec.get("answered") == q and rec.get("answer"):
+                words = rec["answer"]
+            else:
+                sys.exit(f"tempo_fleet: {a.key} waits on you: {wait_text(rec, st)}"
+                         f"; give your answer: answer {a.key} -- <words> (or resume {a.key} <words>)")
+        # A task that ended (ABORTED, FAILED, DONE) keeps that status until the new session's resume writes the
+        # state: remember it, so the supervisor does not take the old status for the new session's end.
+        ended = st.get("status") if st and st.get("status") in TASK_ENDED else None
+        try:
+            rec = update(a.key, limit_retries_used=0, ended=None, resumed_from=ended,
+                         resumed_at=now() if ended else None) or rec
+            rec = wake(rec, words, by_you=True)
+        except (RuntimeError, NotOurs) as e:
+            sys.exit(f"tempo_fleet: {e}")
+    try:
+        ensure_supervisor(a.key)
+    except RuntimeError as e:
+        sys.exit(f"tempo_fleet: {e}")
+    print(line_of(load(a.key)))
+    return 0
+
+
+def stop_one(key):
+    rec = load(key)
+    if rec is None:
+        print(f"tempo_fleet: no worker {key}", file=sys.stderr)
+        return 1
+    if rec["status"] in ENDED:
+        print(f"STOP: {key} already {rec['status']}")
+        return 0
+    update(key, stop=True)
+    if sup_alive(rec):
+        tempo_os.kill(rec["supervisor_pid"], group=True)
+        for _ in range(50):
+            if not tempo_os.alive(rec["supervisor_pid"]):
+                break
+            time.sleep(0.1)
+        else:
+            tempo_os.kill(rec["supervisor_pid"], force=True, group=True)
+    rec = load(key)
+    note = ""
+    if rec.get("terminal") or rec.get("pid"):
+        try:
+            backend_of(rec).end(rec)
+        except NotOurs as e:
+            note = f"; left the session alone: {e}"
+        except Unreachable as e:
+            note = (f"; could not end the session, it may still run: {e}; end it yourself "
+                    f"({backend_of(rec).attach(rec)}, then exit)")
+    st = task_state(rec)
+    if st and st.get("status") not in TASK_ENDED:
+        r = run([sys.executable, str(STATE_PY), "set", rec["task_dir"], "--status", "ABORTED",
+                 "--next", "Stopped by tempo_fleet stop; /tempo:resume to continue"], timeout=120)
+        if r.returncode != 0:
+            note += f"; tempo_state set failed: {(r.stderr or r.stdout).strip()[:200]}"
+    rec = end_run(rec)
+    rec = update(key, status="ABORTED", reason="stopped by you" + note, ended=now(), stop=None) or rec
+    ledger(rec, "ABORTED")
+    log(key, "stopped" + note)
+    print(f"STOP: {key} ABORTED{note}")
+    return 0
+
+
+def cmd_stop(a):
+    if a.all:
+        rc = 0
+        for r in records():
+            if r["status"] not in ENDED:
+                rc |= stop_one(r["key"])
+        return rc
+    if not a.key:
+        sys.exit("tempo_fleet: stop KEY or --all")
+    return stop_one(a.key)
+
+
+def cmd_repair(a):
+    n = 0
+    for r in records():
+        if not orphaned(r):
+            continue
+        try:
+            spawn_supervisor(r["key"])
+            print(f"REPAIRED: {r['key']} ({r['status']})")
+            n += 1
+        except RuntimeError as e:
+            print(f"REPAIR: {r['key']} failed: {e}", file=sys.stderr)
+    if not n:
+        print("REPAIR: nothing orphaned")
+    return 0
+
+
+def cmd_backend(a):
+    try:
+        name, why = choose_backend("auto")
+    except RuntimeError as e:
+        print(f"BACKEND: none ({e})")
+        return 1
+    print(json.dumps({"backend": name, "why": why}) if a.json else f"BACKEND: {name} ({why})")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="tempo_fleet.py", description="TEMPO fleet: several TEMPO tasks at once.")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("start")
+    s.add_argument("key")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--cwd")
+    s.add_argument("--flow", choices=sorted(FLOWS), default="feature")
+    s.add_argument("--lane", choices=["S", "M", "L"])
+    s.add_argument("--plan-only", action="store_true")
+    s.add_argument("--after")
+    s.add_argument("--stack-on")
+    s.add_argument("--backend", choices=["auto", *BACKENDS])
+    s.add_argument("request", nargs="*")
+    st = sp.add_parser("status")
+    st.add_argument("key", nargs="?")
+    st.add_argument("--json", action="store_true")
+    st.add_argument("--wait", action="store_true")
+    st.add_argument("--max", type=float)
+    an = sp.add_parser("answer")
+    an.add_argument("key")
+    an.add_argument("text", nargs="*")
+    rs = sp.add_parser("resume")
+    rs.add_argument("key")
+    rs.add_argument("words", nargs="*")
+    sto = sp.add_parser("stop")
+    sto.add_argument("key", nargs="?")
+    sto.add_argument("--all", action="store_true")
+    sp.add_parser("repair")
+    bk = sp.add_parser("backend")
+    bk.add_argument("--json", action="store_true")
+    su = sp.add_parser("_supervise")
+    su.add_argument("key")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    tail = []
+    if "--" in argv:  # everything after -- is the request or the words, flags included
+        tail = argv[argv.index("--") + 1:]
+        argv = argv[:argv.index("--")]
+    a = p.parse_args(argv)
+    for name in ("request", "text", "words"):
+        if hasattr(a, name):
+            setattr(a, name, (getattr(a, name) or []) + tail)
+    if a.cmd == "_supervise":
+        return supervise(a.key)
+    return {"start": cmd_start, "status": cmd_status, "answer": cmd_answer, "resume": cmd_resume,
+            "stop": cmd_stop, "repair": cmd_repair, "backend": cmd_backend}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

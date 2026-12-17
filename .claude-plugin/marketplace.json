@@ -14,7 +14,7 @@
     {
       "name": "tempo",
       "source": "./plugins/tempo",
-      "description": "TEMPO feature and bug-fix flows: Triage, Explore, Spec, Work Orders, parallel Build, Integrate, Review, QA and PR"
+      "description": "TEMPO feature and bug-fix flows: Triage, Explore, Spec, Work Orders, parallel Build, Integrate, Review, QA and PR; a fleet of parallel task sessions, standalone PR QA and a task panel"
     }
   ]
 }

@@ -270,6 +270,85 @@
         }
       }
     },
+    "fleet": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How tempo_fleet.py runs fleet workers (/tempo:fleet, orchestrator 0.21). Read from the repo a worker starts in; per machine, in config.local.yaml.",
+      "properties": {
+        "backend": {
+          "enum": ["auto", "hc", "tmux", "headless"],
+          "description": "Where a worker's Claude Code session runs. auto: a herdr terminal (hc) when its server answers, else tmux, else headless claude -p."
+        },
+        "permission_mode": {
+          "enum": ["default", "manual", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan"],
+          "description": "--permission-mode of every worker. bypassPermissions (the default) runs every tool without a prompt; TEMPO's guard hooks still apply. A mode that prompts leaves an hc or tmux worker BLOCKED until you answer in its session, and denies the tool in a headless one."
+        },
+        "models": {
+          "type": "object",
+          "propertyNames": {"enum": ["S", "M", "L"]},
+          "additionalProperties": {"type": "string"},
+          "description": "--model per lane, e.g. {S: sonnet}. A lane not listed uses the account's default model."
+        },
+        "effort": {
+          "type": "object",
+          "propertyNames": {"enum": ["S", "M", "L"]},
+          "additionalProperties": {"enum": ["low", "medium", "high", "xhigh", "max"]},
+          "description": "--effort per lane. A lane not listed uses the account's default effort."
+        },
+        "keep_plugins": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Plugins a worker keeps besides tempo (name or name@marketplace). Every other plugin you enabled is off in a worker."
+        },
+        "ci_detach": {
+          "type": "boolean",
+          "description": "true (default): a headless worker ends its run at CI-WAIT, and the fleet watches the PR and resumes it with the verdict. hc and tmux workers keep their own watcher. At CI-WAIT no worker holds a slot."
+        },
+        "limit_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Times a worker resumes by itself after a usage limit before it stops for you."
+        },
+        "limit_max_hours": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 168,
+          "description": "A usage limit that resets later than this stops the worker for you instead of waiting."
+        },
+        "limit_wait_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "How long to wait when a usage limit names no reset time."
+        },
+        "on_limit": {
+          "type": ["string", "null"],
+          "description": "A shell command run when a worker hits a usage limit, with TEMPO_FLEET_KEY and TEMPO_FLEET_RESETS_AT set. Exit 0: resume now (it switched accounts, say); any other exit: wait for the reset."
+        },
+        "max_usd": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "--max-budget-usd per headless run. hc and tmux workers have no budget flag."
+        },
+        "stall_minutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1440,
+          "description": "A live session idle this long with no change to its task's state is STALLED, and you are told."
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 600,
+          "description": "How often a worker's supervisor looks at it."
+        },
+        "notify": {
+          "type": "boolean",
+          "description": "An OS notification when a worker waits on you, stalls or ends."
+        }
+      }
+    },
     "distill": {
       "type": "object",
       "additionalProperties": false,
@@ -303,6 +382,12 @@
           "minimum": 1,
           "maximum": 10,
           "description": "Builders at once within one task, or within each child of a workspace task."
+        },
+        "max_parallel_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "TEMPO tasks the fleet (/tempo:fleet, tempo_fleet.py) runs at once on this machine, across every repo. A worker past it queues until one ends, waits on a question or waits on CI. Per machine: set it in config.local.yaml. Sessions you start by hand do not count."
         },
         "max_parallel_children": {
           "type": "integer",
@@ -502,7 +587,17 @@
             "properties": {"role": {"type": "string"}, "user": {"type": "string"}, "password": {"type": "string"}}
           }
         },
-        "seed": {"$ref": "#/$defs/command", "description": "Creates the data and accounts QA needs; run once after the surfaces are up."}
+        "seed": {"$ref": "#/$defs/command", "description": "Creates the data and accounts QA needs; run once after the surfaces are up."},
+        "limitations": {
+          "type": "array",
+          "description": "What QA on this machine cannot reach: an outside service with no sandbox, an account nobody holds, a device. The architect writes a criterion that needs one as Live: NONE (external: <name>: ...); QA marks a LIVE one BLOCKED KNOWN-LIMIT <name>.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "why"],
+            "properties": {"name": {"type": "string", "minLength": 1}, "why": {"type": "string", "minLength": 1}}
+          }
+        }
       }
     },
     "repoFile": {
@@ -560,6 +655,9 @@
         },
         "docs": {
           "$ref": "#/$defs/docs"
+        },
+        "fleet": {
+          "$ref": "#/$defs/fleet"
         }
       }
     },
@@ -650,6 +748,9 @@
         },
         "docs": {
           "$ref": "#/$defs/docs"
+        },
+        "fleet": {
+          "$ref": "#/$defs/fleet"
         }
       }
     },
@@ -723,6 +824,9 @@
             "docs": {
               "$ref": "#/$defs/docs",
               "description": "Docs every repo starts from, relative to each repo's root."
+            },
+            "fleet": {
+              "$ref": "#/$defs/fleet"
             }
           },
           "description": "Settings every repo in the workspace starts from."

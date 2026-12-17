@@ -11,12 +11,30 @@ A QA Report also gets rules METHOD, EVIDENCE, MISSING and RESULT: each criterion
 and a Method, a PASS cites its own qa/ file (qa/AC-n.* or qa/design/AC-n-*) that exists next to
 the report, a + DESIGN line cites a qa/design/AC-n- file, Criteria results holds at least one
 criterion line, and a PASS Result has no FAIL or BLOCKED criterion.
+A QA Report also gets rule REPRO: a FAIL on a LIVE method (not + DESIGN) says how often it failed from fresh
+state, `Reproduced: 2/2`, or `Reproduced: 1/2 INTERMITTENT` when the runs differed (qa 2.6).
 A QA Report also gets rule DONEWHEN: every Done-when step `DW-n` of the Task Card next to it has a
 `- DW-n:` line in Criteria results, a PASS step names the criteria that prove it (`By: AC-n`) and
 each of them is PASS, no PASS or STAGE step hands the step to Jorge or the owner, and a PASS Result
 has no FAIL or BLOCKED step.
+A Work Report, Integration Report or QA Report MAY end with an unnumbered `## Learned` section (before
+`## Changes`), as its template shows; distill collects its lines.
+A QA Report whose Criteria source is `criteria.md` (STANDALONE, /tempo:qa) also gets rule STANDALONE: no failure
+in Failures returned to build names a Work Order (there is none; it goes to the PR author).
+A QA Criteria document (/tempo:qa) gets rule CRITERIA: Criteria holds at least one `- [AC-n]` line, each with a
+`Live:` part.
+An Investigation gets rule ANSWERS: Questions holds 1 to 6 `- Q-n:` lines, each answered once in Answers as
+`- Q-n: FACT|INFERENCE|NOT FOUND. <answer>. Evidence: <...>`, a FACT citing a path:line or a `command`, and no
+answer for a question Questions lacks.
 A Findings document also gets rule BLOCKING: every confirmed MEDIUM has a Failure scenario and a
 `Blocking: yes|no` line, and a `Blocking: yes` MEDIUM names what it breaks and why it can't wait.
+A Raw Findings document gets rules READING and SETASIDE: a `- Reading:` line sets the reviewer's interpretation of the
+request beside the behaviour the diff ships, and is there for the SPEC lens and for CORRECTNESS at QUICK or SLICE depth; each `## 4 Set aside`
+line is in the three-part form. A raw findings file written before §4 existed passes without it (ADDED_LATER).
+Task Card §5, Spec §1 and PR Summary §2 get rule ASSUMPTION: an assumption that starts the three-part form
+(`<chosen> — instead of <other> — if wrong: <what changes>`) finishes it; the older one-part form passes.
+Specs, Work Orders, Plans and Task Cards get rule COSTLY: a `COSTLY:` marker sits on a D-n or Q-n question with a
+recommendation, names DATA, ACCESS or CONTRACT, and a document holds at most 3.
 """
 import os
 import re
@@ -33,6 +51,7 @@ TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templat
 TITLE_RE = re.compile(r"^#\s+([^:#]+?)\s*:")
 SECTION_RE = re.compile(r"^##\s+(\d{1,2})\s+(.+?)\s*$")
 CHANGES_RE = re.compile(r"^##\s+Changes\s*$", re.IGNORECASE)
+LEARNED_RE = re.compile(r"^##\s+Learned\s*$", re.IGNORECASE)
 LEGACY_RE = re.compile(r"^[A-Z][A-Z ]+[A-Z]\s{2,}.*\bAMDT\s+\d+")
 PLACEHOLDER_RE = re.compile(r"\{\{[^}]*\}\}")
 AC_DEF_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\[(AC-\d+)\]")
@@ -47,11 +66,21 @@ HANDED_OFF_RE = re.compile(r"\b(?:left to|leaves? (?:it|this|the \w+) to|for (?:
                            re.IGNORECASE)
 QA_EVIDENCE_RE = re.compile(r"Evidence:\s*(.*?)(?:\s+Supporting:|$)")
 QA_PATH_RE = re.compile(r"qa/[^\s,;`'\")]+")
+QA_REPRO_RE = re.compile(r"\bReproduced:\s*(\d+)\s*/\s*(\d+)(\s+INTERMITTENT\b)?")
 FINDING_RE = re.compile(r"^###\s+(F-\d+):\s*(HIGH|MEDIUM|LOW)\b", re.IGNORECASE)
 FINDING_HEAD_RE = re.compile(r"^###\s+(F-\d+)\b")
 SCENARIO_RE = re.compile(r"^\s*[-*]\s+Failure scenario:[ \t]*(.*)$", re.IGNORECASE)
 BLOCKING_RE = re.compile(r"^\s*[-*]\s+Blocking:\s*(yes|no)\b(.*)$", re.IGNORECASE)
 NIL_RE = re.compile(r"^(?:nil|none|n/a)?\.?$", re.IGNORECASE)
+# Sections a template gained after documents of its type were already written: a document without one still passes.
+ADDED_LATER = {"raw findings": {(4, "set aside")}}
+READING_RE = re.compile(r"^\s*[-*]\s+Reading:\s*(.*)$")
+THREE_PART_START = re.compile(r"[\u2014\u2013]\s*instead of\b|\s--?\s+instead of\b", re.IGNORECASE)
+THREE_PART_RE = re.compile(r"\binstead of\b.+\bif wrong:\s*\S", re.IGNORECASE)
+COSTLY_RE = re.compile(r"\bCOSTLY:")
+COSTLY_OK_RE = re.compile(r"^\s*-\s+(?:D|Q)-\d+:.*\bRecommended:\s*(?!NIL\b)\S.*\bCOSTLY:\s*(?:DATA|ACCESS|CONTRACT)\b")
+COSTLY_TYPES = {"spec", "work order", "plan", "task card"}
+ASSUMPTION_SECTIONS = {"task card": "assumptions", "spec": "assumptions and open decisions", "pr summary": "assumptions"}
 
 
 def norm(title):
@@ -71,7 +100,8 @@ def load_templates():
         if not m:
             continue
         sections = [(int(s.group(1)), s.group(2)) for s in map(SECTION_RE.match, lines) if s]
-        types[norm(m.group(1))] = {"template": name, "sections": sections}
+        types[norm(m.group(1))] = {"template": name, "sections": sections,
+                                   "learned": any(LEARNED_RE.match(x) for x in lines)}
     return types
 
 
@@ -111,7 +141,8 @@ def check_file(path, templates):
         s = SECTION_RE.match(line)
         if s or CHANGES_RE.match(line) or line.startswith("## "):
             current = {"num": int(s.group(1)) if s else None, "title": s.group(2) if s else line[3:].strip(),
-                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line))}
+                       "line": i, "body": [], "changes": bool(CHANGES_RE.match(line)),
+                       "learned": bool(spec.get("learned") and LEARNED_RE.match(line))}
             found.append(current)
         elif current:
             current["body"].append(line)
@@ -119,13 +150,15 @@ def check_file(path, templates):
             add(i, "PLACEHOLDER", f"leftover template placeholder {PLACEHOLDER_RE.search(line).group(0)}")
 
     expected = spec["sections"]
-    numbered = [f for f in found if not f["changes"]]
+    later = ADDED_LATER.get(norm(m.group(1)), set())
+    numbered = [f for f in found if not f["changes"] and not f["learned"]]
     for f in numbered:
         if f["num"] is None or (f["num"], norm(f["title"])) not in {(n, norm(t)) for n, t in expected}:
-            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'")
+            add(f["line"], "SECTION", f"'{f['title']}' is not a section of {spec['template']}. Allowed extra: '## Changes'"
+                + (", '## Learned'" if spec.get("learned") else ""))
     got = [(f["num"], norm(f["title"])) for f in numbered]
     for n, t in expected:
-        if (n, norm(t)) not in got:
+        if (n, norm(t)) not in got and (n, norm(t)) not in later:
             add(1, "SECTION", f"missing section '## {n} {t}' (template {spec['template']})")
     order = [g for g in got if g in {(n, norm(t)) for n, t in expected}]
     if order != sorted(order, key=lambda g: g[0]):
@@ -133,6 +166,11 @@ def check_file(path, templates):
     changes = [f for f in found if f["changes"]]
     if changes and found[-1] is not changes[-1]:
         add(changes[-1]["line"], "SECTION", "'## Changes' must be the last section")
+    learned = [f for f in found if f["learned"]]
+    if len(learned) > 1:
+        add(learned[1]["line"], "SECTION", "'## Learned' appears more than once")
+    elif learned and any(f["line"] > learned[0]["line"] for f in numbered):
+        add(learned[0]["line"], "SECTION", "'## Learned' goes after the numbered sections")
 
     for f in found:
         if not any(b.strip() for b in f["body"]):
@@ -150,7 +188,80 @@ def check_file(path, templates):
         check_qa(lines, os.path.dirname(os.path.abspath(path)), add)
     if norm(m.group(1)) == "findings":
         check_findings(lines, add)
+    kind = norm(m.group(1))
+    if kind == "raw findings":
+        check_raw(found, add)
+    if kind in ASSUMPTION_SECTIONS:
+        check_assumptions(found, ASSUMPTION_SECTIONS[kind], kind == "spec", add)
+    if kind in COSTLY_TYPES:
+        check_costly(lines, add)
+    if norm(m.group(1)) == "qa criteria":
+        check_criteria(lines, add)
+    if norm(m.group(1)) == "investigation":
+        check_investigation(lines, add)
     return findings, False
+
+
+def body_lines(sec):
+    """(line number, text) of a collected section's body."""
+    return [(sec["line"] + k, x) for k, x in enumerate(sec["body"], start=1)]
+
+
+def check_raw(found, add):
+    """Raw Findings: the READING line (review-rules §3.6) and the Set aside lines (§4)."""
+    scope = next((f for f in found if f["num"] == 1), None)
+    aside = next((f for f in found if f["num"] == 4 and norm(f["title"]) == "set aside"), None)
+    text = "\n".join(scope["body"]) if scope else ""
+    lens = re.search(r"Lens:\s*([A-Z-]+)", text)
+    depth = re.search(r"Depth:\s*([A-Z]+)", text)
+    narrow = re.search(r"Kind:\s*NARROW", text)  # review-rules 2.4: the FULL round read the request
+    owed = bool(lens) and not narrow and (lens.group(1) == "SPEC" or (lens.group(1) == "CORRECTNESS" and depth and depth.group(1) in ("QUICK", "SLICE")))
+    reading = [(i, READING_RE.match(x)) for i, x in body_lines(scope)] if scope else []
+    reading = [(i, r) for i, r in reading if r]
+    for i, r in reading:
+        v = r.group(1).strip()
+        if not NIL_RE.match(v) and not (re.search(r"Wanted:\s*\S", v) and re.search(r"Delivered:\s*\S", v)):
+            add(i, "READING", "the Reading line reads '- Reading: Wanted: <your interpretation of the request>. "
+                "Delivered: <the behaviour this diff ships>.'")
+        elif NIL_RE.match(v) and owed and aside:
+            add(i, "READING", f"the {lens.group(1)} lens at this depth reads the request against the diff: fill the Reading line")
+    if owed and aside and not reading:  # a file written before §4 and the Reading line existed is not held to them
+        add(scope["line"], "READING", f"the {lens.group(1)} lens at this depth needs a '- Reading: Wanted: ... Delivered: ...' line in §1")
+    for i, x in body_lines(aside) if aside else []:
+        t = x.strip()
+        if not t.startswith(("- ", "* ")) or NIL_RE.match(t[2:].strip()):
+            continue
+        if not THREE_PART_RE.search(t):
+            add(i, "SETASIDE", "a Set aside line reads '- <AC-n or the request's words>: read as <the reading taken> "
+                "— instead of <the stricter reading> — if wrong: <what changes>'")
+
+
+def check_assumptions(found, title, spec_only_tagged, add):
+    """An assumption in the three-part form has all three parts. The one-part form of older documents passes."""
+    sec = next((f for f in found if f["num"] is not None and norm(f["title"]) == title), None)
+    for i, x in body_lines(sec) if sec else []:
+        t = x.strip()
+        if not t.startswith(("- ", "* ")) or (spec_only_tagged and not re.match(r"[-*]\s+Assumption:", t)):
+            continue
+        if THREE_PART_START.search(t) and not THREE_PART_RE.search(t):
+            add(i, "ASSUMPTION", "an assumption in the three-part form reads '<the reading chosen> — instead of "
+                "<the other reading> — if wrong: <what changes>'")
+
+
+def check_costly(lines, add):
+    """COSTLY marks a question that stops even on autopilot (orchestrator 4.5.1): kept rare and well formed."""
+    hits, in_fence = [], False
+    for i, line in enumerate(lines, start=1):
+        if line.startswith("```"):
+            in_fence = not in_fence
+        if in_fence or not COSTLY_RE.search(line):
+            continue
+        hits.append(i)
+        if not COSTLY_OK_RE.match(line):
+            add(i, "COSTLY", "a COSTLY marker goes on a D-n or Q-n question with a recommendation, as "
+                "'... Recommended: <x>, because <reason>. COSTLY: DATA|ACCESS|CONTRACT: <why all three conditions hold>'")
+    if len(hits) > 3:
+        add(hits[3], "COSTLY", f"{len(hits)} COSTLY questions: at most 3, each passing the three conditions on its own")
 
 
 def blank(text):
@@ -205,6 +316,88 @@ def check_findings(lines, add):
             add(at, "BLOCKING", f"{tag} says Blocking: yes but 'Can't wait:' gives no reason it cannot be a follow-up")
 
 
+def sections(lines):
+    """[(lineno, section title in lower case or None, line)] outside fenced code, for the lines under a ## heading."""
+    out, section, in_fence = [], None, False
+    for i, line in enumerate(lines, start=1):
+        if line.startswith("```"):
+            in_fence = not in_fence
+        if in_fence:
+            continue
+        if line.startswith("## "):
+            s = SECTION_RE.match(line)
+            section = norm(s.group(2)) if s else None
+            continue
+        out.append((i, section, line))
+    return out
+
+
+def check_criteria(lines, add):
+    """QA Criteria: the list Jorge approves before a standalone QA; each criterion says how deep QA checks it."""
+    head, crit = None, 0
+    for i, line in enumerate(lines, start=1):
+        if SECTION_RE.match(line) and norm(SECTION_RE.match(line).group(2)) == "criteria":
+            head = i
+    for i, section, line in sections(lines):
+        if section != "criteria":
+            continue
+        a = AC_DEF_RE.match(line)
+        if not a:
+            continue
+        crit += 1
+        if not re.search(r"\bLive:\s*\S", line):
+            add(i, "CRITERIA", f"{a.group(1)} has no 'Live:' part (triage-rubric 3.11: a surface and steps, or NONE (<class>: ...))")
+    if head and not crit:
+        add(head, "CRITERIA", "Criteria holds no '- [AC-n] ...' line")
+
+
+QUESTION_RE = re.compile(r"^\s*-\s+(Q-\d+):\s*\S")
+ANSWER_RE = re.compile(r"^\s*-\s+(Q-\d+):\s+(FACT|INFERENCE|NOT FOUND)\.\s+(.*)$")
+# path:line as tempo_inv.py CITED reads it: repo-relative or absolute, with or without an extension (Makefile:3);
+# the file name needs a non-digit, so a time (10:30) is not a citation
+FACT_CITE_RE = re.compile(r"(?<![\w/.:@+-])/?(?:[\w.@+-]+/)*[\w.@+-]*[A-Za-z_][\w.@+-]*:\d+|`[^`]+`")
+
+
+def check_investigation(lines, add):
+    """Investigation: closed numbered questions, each answered once, a FACT with something a reader can re-check."""
+    asked, answered, head = {}, {}, {}
+    for i, line in enumerate(lines, start=1):
+        s = SECTION_RE.match(line)
+        if s:
+            head[norm(s.group(2))] = i
+    for i, section, line in sections(lines):
+        if section == "questions":
+            q = QUESTION_RE.match(line)
+            if q:
+                if q.group(1) in asked:
+                    add(i, "ANSWERS", f"{q.group(1)} is asked twice")
+                asked.setdefault(q.group(1), i)
+        elif section == "answers" and re.match(r"^\s*-\s+Q-\d+", line):
+            a = ANSWER_RE.match(line)
+            if not a:
+                add(i, "ANSWERS", "answer line must read '- Q-n: FACT|INFERENCE|NOT FOUND. <answer>. Evidence: <...>'")
+                continue
+            tag, kind, rest = a.groups()
+            if tag in answered:
+                add(i, "ANSWERS", f"{tag} is answered twice")
+            answered.setdefault(tag, i)
+            ev = re.search(r"Evidence:\s*(.*)$", rest)
+            if not ev or NIL_RE.match(ev.group(1).strip()):
+                add(i, "ANSWERS", f"{tag} has no Evidence: (FACT: path:line or a `command`; NOT FOUND: what was searched)")
+            elif kind == "FACT" and not FACT_CITE_RE.search(ev.group(1)):
+                add(i, "ANSWERS", f"{tag} is FACT but its Evidence cites no path:line and no `command`")
+    if "questions" in head and not asked:
+        add(head["questions"], "ANSWERS", "Questions holds no '- Q-n:' line")
+    if len(asked) > 6:
+        add(head.get("questions", 1), "ANSWERS", f"{len(asked)} questions: at most 6; split the rest into another investigation")
+    for tag, i in asked.items():
+        if tag not in answered:
+            add(head.get("answers", i), "ANSWERS", f"{tag} has no answer in Answers (NOT FOUND is an answer)")
+    for tag, i in answered.items():
+        if tag not in asked:
+            add(i, "ANSWERS", f"{tag} answers a question Questions does not ask")
+
+
 def check_qa(lines, folder, add):
     """QA Report: each criterion line names a result and a Method, and a PASS cites its own saved qa/ file."""
     section, in_fence, crit_line, results, not_pass, result_pass = None, False, None, 0, [], None
@@ -232,6 +425,9 @@ def check_qa(lines, folder, add):
         tag = q.group(1)
         if q.group(2) != "PASS":
             not_pass.append(tag)
+            method = line.split("Method:", 1)[1].split(". ", 1)[0]
+            if q.group(2) == "FAIL" and method.strip().startswith("LIVE-") and "DESIGN" not in method:
+                check_repro(i, tag, line, add)
             continue
         e = QA_EVIDENCE_RE.search(line)
         paths = [p.rstrip(".") for p in QA_PATH_RE.findall(e.group(1))] if e else []
@@ -249,9 +445,29 @@ def check_qa(lines, folder, add):
             add(i, "EVIDENCE", f"{tag} is PASS + DESIGN but cites no saved qa/design/{tag}-* file")
     if crit_line is not None and results == 0:
         add(crit_line, "MISSING", "Criteria results holds no '- AC-n:' criterion line")
+    standalone = any(section == "scope" and re.match(r"\s*-\s+Criteria source:.*\bcriteria\.md\b", line)
+                     for _, section, line in sections(lines))
+    if standalone:
+        for i, section, line in sections(lines):
+            if section == "failures returned to build" and re.search(r"\bWO-\d+", line):
+                add(i, "STANDALONE", "a standalone QA has no Work Orders: a failure goes to the PR author")
     not_pass += check_done_when(lines, folder, crit_line, add)
     if result_pass and result_pass[1] and not_pass:
         add(result_pass[0], "RESULT", f"Result is PASS but {', '.join(not_pass)} are not")
+
+
+def check_repro(i, tag, line, add):
+    """A live FAIL was run again from fresh state before it counted (qa 2.6)."""
+    r = QA_REPRO_RE.search(line)
+    if not r:
+        add(i, "REPRO", f"{tag} is a LIVE FAIL with no 'Reproduced: 2/2' or 'Reproduced: 1/2 INTERMITTENT': "
+            "run it again from fresh state before it counts (qa 2.6)")
+        return
+    failed, runs = int(r.group(1)), int(r.group(2))
+    if runs < 2 or failed < 1 or failed > runs:
+        add(i, "REPRO", f"{tag}: 'Reproduced: {failed}/{runs}' needs at least 2 runs and at least 1 failure")
+    elif failed < runs and not r.group(3):
+        add(i, "REPRO", f"{tag}: failed {failed} of {runs} runs, so the line says 'Reproduced: {failed}/{runs} INTERMITTENT'")
 
 
 def check_done_when(lines, folder, crit_line, add):

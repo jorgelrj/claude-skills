@@ -1,6 +1,6 @@
 """Tests for the agent files' shared rules: the refused-write fallback (document-standard §7,
 orchestrator 5.2.3, issue #156) is stated by every agent that writes an artifact, in the same form
-the orchestrator reads.
+the orchestrator reads; and every frontmatter key is one Claude Code applies to a plugin agent.
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
@@ -69,3 +69,207 @@ class RunInTest(unittest.TestCase):
             for part in ("your Bash folder can reset to the main checkout", "AT: <the tree it ran in>", "`WRONG TREE` (exit 2)"):
                 self.assertIn(part, rules[0], p.name)
         self.assertTrue({"builder", "integrator", "qa", "reproducer", "reviewer"} <= set(runners), runners)
+
+
+class ReviewDisciplineTest(unittest.TestCase):
+    """The review audit, READING and criteria discipline, and COSTLY stops are stated where each agent reads them."""
+
+    def read(self, rel):
+        return (PLUGIN / rel).read_text(encoding="utf-8")
+
+    def test_difficulty_never_lowers_a_criterion(self):
+        for rel in ("agents/architect.md", "agents/builder.md", "skills/review-rules/SKILL.md"):
+            self.assertRegex(self.read(rel), r"Difficulty never lowers a criterion", rel)
+
+    def test_reading_and_criteria_check(self):
+        rules = self.read("skills/review-rules/SKILL.md")
+        for heading in ("### 3.5 Criteria check", "### 3.6 READING"):
+            self.assertIn(heading, rules)
+        self.assertIn("that exact string", rules)
+        self.assertIn("replaces the unit under check with a mock or stub", rules)
+        self.assertIn("`Wanted:`", rules)
+        self.assertIn("`Delivered:`", rules)
+        reviewer = self.read("agents/reviewer.md")
+        self.assertIn("`FILES: <files you read>/<files in the diff>`", reviewer)
+        self.assertIn("EMPTY DIFF", reviewer)
+        self.assertIn("task.md", reviewer)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        rule = next(l for l in orch.splitlines() if l.startswith("5.2.4 "))
+        self.assertIn("never", rule.lower())
+        self.assertIn("git diff --shortstat <base>...<head>", orch)
+        self.assertIn("Ruling: KEEP", orch)  # the orchestrator rules on each Set aside line
+
+    def test_the_review_audit_is_check_6(self):
+        verifier = self.read("agents/verifier.md")
+        self.assertRegex(verifier, r"(?m)^6\. Reviews\. Run `<state> reviews ")
+        self.assertIn("MISMATCH: <1-6>", verifier)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertIn("--accept-audit 6", orch)
+        self.assertIn("reviews <dir> --head <that head> --record", orch)
+
+    def test_costly_stops_on_autopilot(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertRegex(orch, r"(?m)^\| COSTLY \| an open decision marked `COSTLY:`")
+        self.assertRegex(orch, r"(?m)^\| COSTLY \(4\.1\), even when the architect is confident \|")
+        self.assertIn("resumed without words", orch)
+        self.assertIn("never COSTLY", self.read("agents/architect.md"))
+        self.assertIn("2.11 Costly readings", self.read("skills/triage-rubric/SKILL.md"))
+        self.assertIn("| COSTLY |", self.read("skills/artifact-templates/templates/escalation.md").replace("| COSTLY | ASK", "| COSTLY |"))
+
+    def test_costly_stop_in_every_lane_and_on_resume(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        rows = {l.split("|")[1].strip(): l for l in orch.splitlines() if l.startswith("| GATE-")}
+        for gate in ("GATE-SPEC", "GATE-PLAN"):
+            row = next(v for k, v in rows.items() if k.startswith(gate + ",") and "autopilot" not in k)
+            self.assertIn("a D-n is COSTLY (4.5.1)", row.split("|")[1], gate)
+        self.assertIn("A \"COSTLY stop\" below, in resume step 5 and in verifier check 2 means either form", orch)
+        resume = self.read("commands/resume.md").splitlines()
+        answer = next(l for l in resume if l.startswith("   - IF an answer is given above"))
+        bare = next(l for l in resume if l.startswith("   - IF no answer is given and the open stop is a COSTLY stop"))
+        self.assertIn("--explain off", answer)  # a GATE-SPEC answer that carried the explanation clears it
+        self.assertNotIn("copy the answer", bare)  # a bare resume has no answer to copy
+        self.assertIn("GATE-SPEC or GATE-PLAN whose `spec.md` §1 or `plan.md` holds a `COSTLY:` D-n", bare)
+        self.assertIn("(COSTLY <class>, taken without words)", self.read("agents/verifier.md"))
+
+    def test_autopilot_decisions_are_written_in_three_parts(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        line = next(l for l in orch.splitlines() if l.startswith("4.5.3 Record every accepted stop."))
+        self.assertIn('--instead-of "<the best option not taken>" --if-wrong "<what changes', line)
+
+    def test_a_resume_passes_the_investigation_on(self):
+        """state.json keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
+        resume = self.read("commands/resume.md")
+        step = next(l for l in resume.splitlines() if l.startswith("4.0.1.1 From an investigation."))
+        self.assertIn("`From: <inv-id>`", step)
+        self.assertIn("<inv> check .tempo/<inv-id>", step)
+        self.assertIn("investigation.md", step)
+
+    def test_every_pr_base_of_a_base_run_is_the_state_pr_base(self):
+        orch = self.read("skills/orchestrator/SKILL.md")
+        for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
+            line = next(l for l in orch.splitlines() if needle in l)
+            self.assertIn("the PR base in `state.md` §1 when the run set `--base`", line, needle)
+
+    def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
+        """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again
+        at HANDOFF, as on an S lane, so the COSTLY stop is not lost on an M or L bug."""
+        arch = self.read("agents/architect.md")
+        self.assertIn("1.0.2 S lane or bug flow, costly ambiguity.", arch)
+        self.assertIn("S lane or bug flow with a COSTLY question (1.0.2)", arch)
+        orch = self.read("skills/orchestrator/SKILL.md")
+        self.assertIn("- S lane or bug flow, costly ambiguity.", orch)
+        self.assertIn("(S lane and bug flow, which have no SPEC: at HANDOFF 3.7;", orch)
+        self.assertIn("S lane and bug flow: HANDOFF 1.0.2", self.read("skills/triage-rubric/SKILL.md"))
+
+    def test_a_workspace_plan_marks_costly_decisions_for_gate_plan(self):
+        """A workspace task runs PLAN, not SPEC: triage's COSTLY questions are judged again there, and the marker
+        lands in plan.md §7, where `decide` and resume look for it at GATE-PLAN."""
+        arch = self.read("agents/architect.md")
+        plan_mode = arch.split("## Mode PLAN", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("6.1 COSTLY.", plan_mode)
+        self.assertIn("`COSTLY: DATA|ACCESS|CONTRACT: <why>`", plan_mode)
+        self.assertIn("judged again at SPEC or PLAN", plan_mode)
+        self.assertIn("PLAN: one line per slice: `S-n | <repo> | size | blocks-start: <NIL|S-n>`, then "
+                      "`EXTERNAL: <count>  OPEN DECISIONS: <count> (COSTLY <n>)`", arch)
+        self.assertIn("judged again at SPEC or PLAN", self.read("skills/orchestrator/SKILL.md"))
+        line = next(l for l in self.read("skills/artifact-templates/templates/plan.md").splitlines() if l.startswith("- D-{{n}}"))
+        self.assertIn("{{COSTLY: DATA | ACCESS | CONTRACT:", line)
+
+    def test_anchors_and_builder_scope(self):
+        self.assertIn("4.4 Anchors you saw", self.read("agents/architect.md"))
+        self.assertIn("2.12 Anchors you saw", self.read("skills/triage-rubric/SKILL.md"))
+        builder = self.read("agents/builder.md")
+        self.assertIn("read again the criteria and the assumptions the order serves", builder)
+        self.assertIn("Out of scope, not done:", builder)
+        self.assertIn("Out of scope, not done:", self.read("skills/artifact-templates/templates/work-report.md"))
+
+# Frontmatter keys Claude Code reads in an agent file. `effort` is honoured for plugin agents too: checked on
+# Claude Code 2.1.351 with a probe plugin, whose subagent transcripts recorded the frontmatter's effort (low, max).
+AGENT_KEYS = {"name", "description", "tools", "disallowedTools", "model", "effort", "color", "maxTurns", "skills",
+              "memory", "background", "isolation"}
+PLUGIN_IGNORED = {"hooks", "mcpServers", "permissionMode"}  # Claude Code ignores these in a plugin's agents
+MODELS = {"sonnet", "opus", "haiku", "fable", "inherit"}
+EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+TOOLS = {"Read", "Grep", "Glob", "Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Skill"}
+
+
+def frontmatter(text):
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert m, "no frontmatter"
+    out = {}
+    for line in m.group(1).splitlines():
+        k, sep, v = line.partition(":")
+        if sep and not line.startswith((" ", "\t")):
+            out[k.strip()] = v.strip()
+    return out
+
+
+class FrontmatterTest(unittest.TestCase):
+    def test_every_key_is_one_claude_code_applies_to_a_plugin_agent(self):
+        files = sorted(AGENTS.glob("*.md"))
+        self.assertGreaterEqual(len(files), 10)
+        for p in files:
+            fm = frontmatter(p.read_text(encoding="utf-8"))
+            self.assertEqual(set(fm) - AGENT_KEYS, set(), f"{p.name}: unknown frontmatter keys")
+            self.assertFalse(set(fm) & PLUGIN_IGNORED, f"{p.name}: a key Claude Code ignores for plugin agents")
+            self.assertEqual(fm.get("name"), p.stem, p.name)
+            self.assertTrue(fm.get("description"), p.name)
+            self.assertTrue(fm.get("model") in MODELS or fm.get("model", "").startswith("claude-"), p.name)
+            if "effort" in fm:
+                self.assertIn(fm["effort"], EFFORTS, p.name)
+            self.assertEqual(frontmatter_tools(p.read_text(encoding="utf-8")) - TOOLS, set(), p.name)
+
+    def test_the_checker_catches_a_bad_key(self):
+        fm = frontmatter("---\nname: x\nmodel: opus\neffort: lowest\npermissionMode: plan\n---\nbody\n")
+        self.assertIn("permissionMode", set(fm) & PLUGIN_IGNORED)
+        self.assertNotIn(fm["effort"], EFFORTS)
+
+
+COMMANDS = PLUGIN / "commands"
+
+
+def cmd_frontmatter(text):
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    return dict(re.findall(r"^([\w-]+):\s*(.*)$", m.group(1), re.M)) if m else {}
+
+
+class EntryPointsTest(unittest.TestCase):
+    """Per-run --base, --draft, --onto and --from, /tempo:qa and /tempo:investigate (orchestrator 1.0.5 to 1.0.8, 12, 13)."""
+
+    def test_feature_bug_and_plan_take_the_run_flags(self):
+        for name, flags in (("feature", ("--base <branch>", "--draft", "--onto <task-id>", "--from <inv-id>")),
+                            ("bug", ("--base <branch>", "--draft", "--onto <task-id>", "--from <inv-id>")),
+                            ("plan", ("--base <branch>", "--draft", "--from <inv-id>"))):
+            text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
+            hint = cmd_frontmatter(text)["argument-hint"]
+            for flag in flags:
+                self.assertIn(f"[{flag}]", hint, name)
+            for section in ("1.0.5", "1.0.6", "1.0.8") + (("1.0.7",) if "--onto" in hint else ()):
+                self.assertIn(f"orchestrator {section}", text, (name, section))
+        self.assertNotIn("--onto", (COMMANDS / "plan.md").read_text(encoding="utf-8"))  # a plan has no PR to adjust
+
+    def test_report_only_commands_point_at_their_orchestrator_section(self):
+        for name, section in (("qa", "section 12"), ("investigate", "section 13")):
+            text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
+            fm = cmd_frontmatter(text)
+            self.assertTrue(fm.get("description") and fm.get("argument-hint"), name)
+            self.assertIn(section, text, name)
+        orch = ORCHESTRATOR.read_text(encoding="utf-8")
+        for heading in ("## 12 Standalone QA (`/tempo:qa`)", "## 13 Standalone investigation (`/tempo:investigate`)"):
+            self.assertIn(heading, orch)
+        for rule in ("1.0.5 Base", "1.0.6 Draft", "1.0.7 PR adjustment", "1.0.8 From an investigation", "0.21 Investigation script"):
+            self.assertIn("\n" + rule, orch)
+        self.assertIn("| GATE-CRITERIA |", orch)
+
+    def test_the_investigator_is_read_only_and_has_both_modes(self):
+        text = (AGENTS / "investigator.md").read_text(encoding="utf-8")
+        self.assertNotIn("Edit", frontmatter_tools(text))
+        self.assertIn("## Mode QUESTIONS", text)
+        for doc in ("hypotheses.md", "investigation.md"):
+            self.assertIn(f"`.tempo/<task-id>/{doc}`", text)
+
+    def test_qa_has_a_standalone_mode_that_maps_failures_to_the_pr_author(self):
+        text = (AGENTS / "qa.md").read_text(encoding="utf-8")
+        sec = text[text.index("## Mode STANDALONE"):text.index("## Rules")]
+        for part in ("criteria.md", "`PR author`", "NOT RUN: <why>", "never to a Work Order"):
+            self.assertIn(part, sec)

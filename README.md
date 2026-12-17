@@ -6,7 +6,7 @@ of reusable skills, named `jorgelrj-skills`.
 | Plugin | What it does |
 |---|---|
 | [atlassian-multi](plugins/atlassian-multi/skills/atlassian-multi) | Jira + Confluence Cloud across several Atlassian accounts, routed by project so nothing hits the wrong site |
-| [tempo](plugins/tempo) | Task Execution & Multi-agent Pipeline Orchestrator: feature and bug-fix flows from request to pull request, with parallel builders and review/QA loops |
+| [tempo](plugins/tempo) | Takes a feature request or bug report to an open pull request: triage, spec, parallel builders, review and live QA, stopping only where you are needed. Also runs several tasks at once as a fleet of sessions, QAs anyone's PR, and shows what needs you in a panel beside the chat |
 
 ## Install
 
@@ -22,9 +22,8 @@ Or, inside a session (Claude Code 2.1.275+), in one step:
 /plugin install atlassian-multi --marketplace jorgelrj/claude-skills
 ```
 
-The repo is private, so you need read access and git credentials that can
-clone it (for example `gh auth login`). `claude plugin marketplace update
-jorgelrj-skills` pulls new versions.
+The repo is public, so no credentials are needed to add the marketplace.
+`claude plugin marketplace update jorgelrj-skills` pulls new versions.
 
 ## Layout
 
@@ -47,7 +46,9 @@ plugins/<plugin>/commands/, agents/             # slash commands and subagents, 
 4. Run `claude plugin validate .` and add a row to the table above.
 
 Bump a plugin's `version` in `plugin.json` when you change it. Installed copies
-only update when the version changes.
+only update when the version changes. A plugin with a `CHANGELOG.md` (tempo)
+gets an entry for each change under its `Unreleased` heading, which the bump
+renames to the new version.
 
 ## Versions and tags
 
@@ -58,7 +59,8 @@ folder this way) clone the repo at one of these tags instead of following a
 working tree.
 
 The `Tag plugin versions` workflow tags new versions when a `plugin.json`
-change lands on `main`. To tag by hand:
+change lands on `main`. Add the version's `CHANGELOG.md` entry in the same
+commit as the bump. To tag by hand:
 
 ```sh
 scripts/tag-plugin-versions.sh          # tag locally

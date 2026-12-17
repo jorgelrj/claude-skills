@@ -514,7 +514,8 @@ class OldState(Base):
         self.state("tracker")
         self.state("set", "--pr", "https://example.test/pull/343", "--stage", "DONE")
         st = self.json()
-        self.assertEqual(set(st) - {"prs", "followups"}, set(OLD_STATE))  # the schema is the one 0.21.0 wrote, plus the PR list (#170)
+        # the schema is the one 0.21.0 wrote, plus the PR list (#170) and the wait's number (the fleet's re-asked gate)
+        self.assertEqual(set(st) - {"prs", "followups", "wait_seq"}, set(OLD_STATE))
         self.assertEqual(set(st["counters"]), set(OLD_STATE["counters"]))
         self.assertEqual((st["status"], st["next"], st["agents"], st["counters"]["review"], st["counters"]["qa"]),
                          ("DONE", None, {}, 4, 1))
@@ -546,6 +547,18 @@ class Waiting(Base):
         r = subprocess.run(self.cmd("wait", ""), capture_output=True, text=True, env=self.env)  # an empty $ESC
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("needs a file", r.stderr)
+
+    def test_each_new_wait_is_numbered_and_a_repeated_wait_is_not(self):
+        self.init()
+        self.state("wait", "plan.md")
+        self.assertEqual(self.json()["wait_seq"], 1)
+        self.state("wait", "plan.md")  # the same open question, written again: the same number
+        self.assertEqual(self.json()["wait_seq"], 1)
+        self.state("wait", "--clear")
+        self.state("wait", "plan.md")  # asked again after an answer: a new question for the fleet
+        self.assertEqual(self.json()["wait_seq"], 2)
+        self.state("wait", "esc-1.md")
+        self.assertEqual(self.json()["wait_seq"], 3)
 
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")
@@ -809,6 +822,39 @@ class SeveralPrs(Base):
         self.assertIn(f"PR: {self.LIB}  MAIN: no  REPO: o/lib  NUMBER: 3  BASE: release  CHECKOUT: /work/lib  KEY: o-lib-3  STATE: OPEN", listed)
         self.state("pr", "add", "https://github.com/o/app/pull/10", "--depends-on", "https://github.com/o/none/pull/1", code=1)
 
+    @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+    def test_refresh_records_what_github_says_and_keeps_a_pr_gh_did_not_answer_for(self):
+        stub = self.tmp / "stub"
+        (stub / "bin").mkdir(parents=True)
+        (stub / "bin" / "gh").write_text(
+            "#!/usr/bin/env python3\nimport os, sys, pathlib\nd, a = pathlib.Path(os.environ['STUB']), sys.argv[1:]\n"
+            "open(d / 'calls.txt', 'a').write(' '.join(a) + '\\n')\n"
+            "n = a[2].rsplit('/', 1)[-1]\n"
+            "if a[:2] == ['pr', 'checks']: print('[]'); sys.exit(0)\n"
+            "if (d / f'view-{n}.json').exists(): print((d / f'view-{n}.json').read_text()); sys.exit(0)\n"
+            "sys.stderr.write('HTTP 502: bad gateway\\n'); sys.exit(1)\n")
+        (stub / "bin" / "gh").chmod(0o755)
+        self.env.update(STUB=str(stub), PATH=f"{stub / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        self.state("pr", "add", self.LIB, "--base", "release")
+        self.state("followup", "add", "--text", "move the pin", "--after", self.LIB)
+        self.state("pr", "add", "https://github.com/o/app/pull/8")
+        self.state("pr", "closed", "https://github.com/o/app/pull/8")
+        (stub / "view-3.json").write_text(json.dumps({"state": "MERGED", "url": self.LIB}))
+        events = len((self.d / "events.jsonl").read_text().splitlines())
+        out = self.state("pr", "refresh")
+        self.assertIn(f"UNVERIFIED: {self.MAIN}: gh pr view: HTTP 502: bad gateway", out)
+        self.assertIn(f"REFRESH: {self.LIB} OPEN -> MERGED", out)
+        self.assertIn("READY: F-1 after " + self.LIB + " merges: move the pin", out)
+        self.assertEqual([e["state"] for e in self.json()["prs"]], ["OPEN", "MERGED", "CLOSED"])
+        self.assertNotIn("pull/8", (stub / "calls.txt").read_text())  # a PR recorded closed is never asked about
+        self.assertEqual(len((self.d / "events.jsonl").read_text().splitlines()), events + 1)
+        (stub / "view-7.json").write_text(json.dumps({"state": "OPEN", "url": self.MAIN}))
+        before = (self.d / "state.json").read_text()
+        self.assertIn(f"REFRESH: {self.MAIN} OPEN (unchanged)", self.state("pr", "refresh"))
+        self.assertEqual((self.d / "state.json").read_text(), before)  # nothing changed: nothing written
+
     def test_the_main_pr_is_flagged_so_the_order_of_set_and_add_never_matters(self):
         # issue 170 review: `pr add` on an empty list, then `set --pr`, renamed the extra PR into the main one
         self.init()
@@ -881,5 +927,605 @@ class SeveralPrs(Base):
         self.assertEqual(self.json()["stage"], "DONE")
 
 
+class ReviewAudit(Base):
+    """`reviews`, verifier AUDIT check 6: every lens the task owes ran, under an agent this machine knows, on the head."""
+
+    FINDINGS = """# Findings: T-001 / R{n}
+Inputs: review files · Issued by: {by}
+
+## 1 Scope
+- Round: {n} of 3. Kind: {kind}
+- Lenses: {lenses}
+- Diff: {base}..{head}
+- Fix diff: NIL
+
+## 2 Confirmed findings
+{confirmed}
+
+## 3 Dropped findings
+- NIL
+
+## 4 Sibling sweep
+- NIL
+
+## 5 Left open
+- NIL
+
+## 6 Result
+- PASS
+- Introduced findings: 0. Areas: NIL
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "app.py").write_text("x = 1\n")
+        (self.repo / "other.py").write_text("y = 1\n")
+        self.base = self.commit("base")
+        (self.repo / "app.py").write_text("x = 2\n")
+        self.head = self.commit("change")
+        self.projects = self.tmp / "projects"
+        (self.projects / "p" / "s" / "subagents").mkdir(parents=True)
+        self.env["TEMPO_SUBAGENTS"] = str(self.projects)
+        self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
+                   "--base-commit", self.base)
+        self.state("set", "--lane", "M")
+        self.clock = 1_000_000_000
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, msg):
+        self.git("add", "-A", "--", ":!.tempo")
+        self.git("commit", "-q", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+    def tick(self, path):
+        self.clock += 10
+        os.utime(path, (self.clock, self.clock))
+
+    def reviewer(self, tag, lens, aid=None, known=True):
+        aid = aid or f"a{lens}{tag}"
+        (self.d / "review").mkdir(exist_ok=True)
+        f = self.d / "review" / f"{lens}-{tag}.md"
+        f.write_text(f"# Raw Findings: T-001 / {lens.upper()} / {tag}\n")
+        self.tick(f)
+        self.state("agent", "start", aid, "--label", f"reviewer-{lens}-{tag}", "--output", f".tempo/T-001/review/{lens}-{tag}.md")
+        if known:
+            (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text('{"model": "opus"}')
+
+    def findings(self, name, kind="FULL", lenses="CORRECTNESS, SPEC", head=None, by="verifier", confirmed="- NIL", base=None):
+        n = re.search(r"(\d+)", name).group(1)
+        f = self.d / f"{name}.md"
+        f.write_text(self.FINDINGS.format(n=n, by=by, kind=kind, lenses=lenses, base=(base or self.base)[:9],
+                                          head=(head or self.head)[:9], confirmed=confirmed))
+        self.tick(f)
+
+    def full_round(self, n, lenses=("correctness", "spec"), head=None):
+        for lens in lenses:
+            self.reviewer(f"r{n}", lens)
+        self.findings(f"findings-r{n}", lenses=", ".join(x.upper() for x in lenses), head=head)
+
+    def audit(self, *extra, code=0, head=None):
+        return self.state("reviews", "--head", head or self.head, *extra, code=code)
+
+    def test_every_owed_lens_ran_on_the_head(self):
+        self.full_round(1)
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_missing_lens_fails(self):
+        self.full_round(1, lenses=("correctness",))
+        out = self.audit(code=1)
+        self.assertIn("MISSING: r1 spec (no review file)", out)
+        self.assertIn("REVIEWS: FAIL", out)
+
+    def test_a_lane_l_task_owes_security(self):
+        self.state("set", "--lane", "L")
+        self.full_round(1)
+        self.assertIn("MISSING: r1 security (no review file)", self.audit(code=1))
+
+    def test_critical_turned_on_mid_task_adds_security_and_a_narrow_round_does_not_clear_it(self):
+        self.full_round(1)
+        self.audit()
+        self.state("set", "--critical", "on", "--gate", "yes, it moves money")
+        self.assertIn("MISSING: r1 security", self.audit(code=1))
+        for lens in ("correctness", "security"):  # a NARROW round with the missing lens clears nothing
+            self.reviewer("r2", lens)
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS, SECURITY")
+        self.assertIn("MISSING: r1 security", self.audit(code=1))
+        self.full_round(3, lenses=("correctness", "security", "spec"))  # only a FULL round with every lens does
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_narrow_round_owes_correctness_and_the_lenses_with_findings(self):
+        self.full_round(1)
+        self.findings("findings-r1", confirmed="### F-1: MEDIUM · `app.py:1` · Lens: SPEC · Owner: WO-01")
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS")
+        self.assertIn("MISSING: r2 spec (no review file)", self.audit(code=1))
+
+    def test_a_zero_candidate_round_the_orchestrator_wrote(self):
+        self.full_round(1)
+        self.findings("findings-r1", by="orchestrator")
+        self.assertIn("REVIEWS: OK", self.audit())
+        (self.d / "review" / "spec-r1.md").unlink()  # it lists a lens whose reviewer wrote nothing
+        self.assertIn("MISSING: r1 spec (no review file)", self.audit(code=1))
+
+    def test_a_fake_agent_id_is_rejected(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec", aid="made-up", known=False)
+        self.findings("findings-r1")
+        self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
+
+    def test_a_lens_that_ran_outlives_the_cleanup_of_its_subagent_metadata(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec")
+        self.findings("findings-r1")
+        for name in ("correctness", "spec"):  # the orchestrator's `agent done` when each reviewer replies
+            self.state("agent", "done", f"a{name}r1")
+        self.assertIn("REVIEWS: OK", self.audit())
+        sub = self.projects / "p" / "s" / "subagents"
+        for f in sub.glob("agent-*.meta.json"):  # Claude Code pruned the session; other sessions' metadata stays
+            f.unlink()
+        (sub / "agent-other.meta.json").write_text("{}")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.reviewer("r1", "spec", aid="made-up", known=False)  # an id never seen is still unknown
+        self.assertIn("REVIEWS: OK", self.audit())  # any one writer seen is enough, as before
+        st = json.loads((self.d / "state.json").read_text())
+        self.assertEqual(st["agents_seen"], ["acorrectnessr1", "aspecr1"])
+
+    def test_a_reviewer_start_needs_its_review_file_as_output(self):
+        r = subprocess.run(self.cmd("agent", "start", "a1", "--label", "reviewer-correctness-r1", "--output",
+                                    "/private/tmp/x/tasks/a1.output"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("review file", r.stderr)
+
+    def test_a_task_that_recorded_the_live_output_file_is_read_by_its_labels(self):
+        # Before 2.7 named the review file, a run recorded the Agent tool's live output file: its label (and for a
+        # lens label with no lens, the last word of the id) says which review the agent wrote.
+        (self.d / "review").mkdir(exist_ok=True)
+        events = []
+        for lens in ("correctness", "spec"):
+            f = self.d / "review" / f"{lens}-r1.md"
+            f.write_text(f"# Raw Findings: T-001 / {lens.upper()} / r1\n")
+            self.tick(f)
+            aid = f"a{lens}r1"
+            (self.projects / "p" / "s" / "subagents" / f"agent-{aid}.meta.json").write_text("{}")
+            events.append({"ev": "agent", "action": "start", "id": f"{aid} {lens}", "label": "reviewer--r1",
+                           "output": f"/private/tmp/c/tasks/{aid} {lens}.output"})
+        f = self.d / "review" / "order-01.md"
+        f.write_text("# Order check\n")
+        (self.projects / "p" / "s" / "subagents" / "agent-ao1.meta.json").write_text("{}")
+        events.append({"ev": "agent", "action": "start", "id": "ao1", "label": "reviewer-order-01",
+                       "output": "/private/tmp/c/tasks/ao1.output"})
+        with open(self.d / "events.jsonl", "a", encoding="utf-8") as fh:
+            for e in events:
+                fh.write(json.dumps(e) + "\n")
+        self.findings("findings-r1")
+        st = self.json()
+        st["work_orders"] = {"WO-01": {"status": "DONE"}}
+        (self.d / "state.json").write_text(json.dumps(st))
+        out = self.audit("--order-check")
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
+        # `--record` keeps their agent ids (the id's first word, as the metadata names it): the audit still passes
+        # once Claude Code prunes that metadata
+        self.audit("--order-check", "--record")
+        self.assertEqual(self.json()["agents_seen"], ["acorrectnessr1", "ao1", "aspecr1"])
+        sub = self.projects / "p" / "s" / "subagents"
+        for f in sub.glob("agent-*.meta.json"):
+            f.unlink()
+        (sub / "agent-other.meta.json").write_text("{}")
+        out = self.audit("--order-check")
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
+
+    def test_reviews_record_remembers_the_agents_it_saw(self):
+        self.full_round(1)
+        self.audit("--record")
+        for f in (self.projects / "p" / "s" / "subagents").glob("agent-*.meta.json"):
+            f.unlink()
+        (self.projects / "p" / "s" / "subagents" / "agent-other.meta.json").write_text("{}")
+        self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_file_no_agent_start_wrote_is_rejected(self):
+        self.full_round(1)
+        (self.d / "review" / "security-r1.md").write_text("x")
+        self.state("set", "--lane", "L")
+        self.assertIn("MISSING: r1 security (no agent start wrote it)", self.audit(code=1))
+
+    def test_head_drift(self):
+        self.full_round(1)
+        (self.repo / "README.md").write_text("docs\n")
+        doc = self.commit("docs")
+        self.assertIn("REVIEWS: OK", self.audit(head=doc))  # a doc-only move keeps the review
+        (self.repo / "app.py").write_text("x = 3\n")
+        code = self.commit("more code")
+        out = self.audit(head=code, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertIn(f"NOTE: newest reviewed head: {self.head[:12]} (r1)", out)
+
+    def test_a_ci_round_that_touches_no_production_code_owes_no_review(self):
+        """Orchestrator 3.12.1 step 5 reviews a CI fix diff only when it touches production code."""
+        self.full_round(1)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n")
+        (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+        flaky = self.commit("ci: fix flaky test")
+        out = self.audit(head=flaky, code=1)  # no CI round: a test change after the review is unreviewed
+        self.assertIn("UNREVIEWED: .github/workflows/ci.yml tests/test_app.py", out)
+        (self.d / "findings-ci-1.md").write_text("# Findings: T-001 / ci1\n")
+        out = self.audit(head=flaky)
+        self.assertIn("NOTE: not production code, changed in CI rounds (ci1) that owe no review: "
+                      ".github/workflows/ci.yml tests/test_app.py", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK")
+        (self.repo / "app.py").write_text("x = 4\n")  # production code in the same round still owes its NARROW review
+        code = self.commit("fix: the real cause")
+        out = self.audit(head=code, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertNotIn("tests/test_app.py", out.split("UNREVIEWED:")[1].splitlines()[0])
+
+    def test_a_rebase_onto_a_new_base_is_not_unreviewed(self):
+        self.full_round(1)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "other.py").write_text("y = 2\n")
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", new_base)
+        rebased = self.git("rev-parse", "HEAD")
+        self.state("set", "--base-commit", new_base)
+        self.assertIn("REVIEWS: OK", self.audit(head=rebased))
+
+    def rebased_after_a_fix_round(self, narrow_base=None):
+        """r1 FULL on the head, a fix commit, r2 NARROW on the fix, then CI-WAIT's UPDATE rebases onto a moved base."""
+        self.full_round(1)
+        (self.repo / "app.py").write_text("x = 3\n")
+        fix = self.commit("fix: r1 finding")
+        self.reviewer("r2", "correctness")
+        self.findings("findings-r2", kind="NARROW", lenses="CORRECTNESS", head=fix, base=narrow_base)
+        self.git("checkout", "-q", "-b", "task")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        (self.repo / "other.py").write_text("y = 2\n")
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", new_base)
+        return new_base, self.git("rev-parse", "HEAD")
+
+    def test_a_rebase_after_a_fix_round_compares_the_newest_round(self):
+        new_base, rebased = self.rebased_after_a_fix_round()
+        self.state("set", "--base-commit", new_base)
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_rebase_whose_base_commit_was_never_set_finds_the_base_on_the_base_branch(self):
+        _, rebased = self.rebased_after_a_fix_round()
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_rebase_after_a_narrow_round_whose_diff_line_is_the_fix_diff(self):
+        new_base, rebased = self.rebased_after_a_fix_round(narrow_base=self.head)
+        self.state("set", "--base-commit", new_base)
+        self.assertEqual(self.audit(head=rebased).strip().splitlines()[-1], "REVIEWS: OK")
+
+    def test_a_change_after_a_rebase_is_still_unreviewed(self):
+        new_base, _ = self.rebased_after_a_fix_round()
+        self.state("set", "--base-commit", new_base)
+        (self.repo / "app.py").write_text("x = 4\n")
+        late = self.commit("unreviewed change")
+        out = self.audit(head=late, code=1)
+        self.assertIn("UNREVIEWED: app.py", out)
+        self.assertNotIn("other.py", out)
+        self.assertIn("(r2)", out)
+
+    def test_order_checks_are_owed_when_on(self):
+        self.full_round(1)
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.assertIn("MISSING: order WO-01 (no review file)", self.audit("--order-check", code=1))
+        self.reviewer("01", "order")  # review/order-01.md
+        self.assertIn("REVIEWS: OK", self.audit("--order-check"))
+        self.state("set", "--pattern", "on")  # a pattern task skips the order check
+        (self.d / "review" / "order-01.md").unlink()
+        self.assertIn("REVIEWS: OK", self.audit("--order-check"))
+
+    def test_a_round_with_review_files_and_no_findings_is_not_finished(self):
+        self.full_round(1)
+        self.reviewer("r2", "correctness")
+        self.assertIn("MISSING: r2 findings (review files but no findings file)", self.audit(code=1))
+
+    def test_no_round_at_all_fails(self):
+        self.assertIn("MISSING: r1 correctness spec (no FULL review round)", self.audit(code=1))
+
+    def test_record_keeps_the_audit_for_the_dashboard_and_an_accept_passes_that_head_only(self):
+        self.full_round(1, lenses=("correctness",))
+        before = (self.d / "state.json").read_text()
+        self.audit(code=1)
+        self.assertEqual((self.d / "state.json").read_text(), before)  # read-only without --record
+        out = self.audit("--record", code=1)
+        self.assertIn("STATE:", out)
+        a = self.json()["review_audit"]
+        self.assertEqual((a["result"], a["missing"], a["head"]), ("FAIL", ["r1 spec (no review file)"], self.head))
+        ev = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["result"], e["missing"]) for e in ev if e["ev"] == "reviews"], [("FAIL", ["r1 spec (no review file)"])])
+        self.assertIn("- Review audit: FAIL at", (self.d / "state.md").read_text())
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted: ship without the spec lens")
+        self.assertIn(f"| check 6 | head {self.head} |", (self.d / "decisions.md").read_text())
+        out = self.audit()
+        self.assertIn("REVIEWS: ACCEPTED", out)
+        self.assertIn("MISSING: r1 spec", out)  # still named
+        (self.repo / "app.py").write_text("x = 9\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))
+
+    def test_a_pattern_task_and_a_slice_owe_correctness_only(self):
+        self.full_round(1, lenses=("correctness",))
+        self.audit(code=1)  # lane M owes spec
+        self.state("set", "--pattern", "on")
+        self.assertIn("REVIEWS: OK", self.audit())
+        self.d = self.tmp / "repo" / ".tempo" / "T-001-s1"
+        self.state("init", "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", self.base, "--parent", str(self.tmp / "repo" / ".tempo" / "T-001"))
+        self.state("set", "--lane", "L")
+        self.full_round(1, lenses=("correctness",))
+        self.assertIn("REVIEWS: OK", self.audit())
+
+    def test_a_workspace_childs_audit_passes_a_head_the_parent_accepted(self):
+        # A workspace AUDIT (orchestrator 6.8) records the accepts on the parent; check 6 runs on each child.
+        child = self.d
+        self.full_round(1, lenses=("correctness",))
+        ws = self.tmp / "ws" / ".tempo" / "W-1"
+        self.d = ws
+        self.state("init", "--task", "W-1", "--flow", "WORKSPACE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "NIL")
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted")
+        self.d = child
+        self.assertIn("REVIEWS: FAIL", self.audit(code=1))  # no link to the parent: its accept does not count
+        out = self.audit("--accepts", ws)
+        self.assertIn("REVIEWS: ACCEPTED", out)
+        self.assertIn(f"A-1 in {(ws / 'decisions.md').as_posix()}", out)
+        st = self.json()
+        st["parent"] = str(ws)  # init --parent <workspace task folder>
+        (child / "state.json").write_text(json.dumps(st))
+        self.assertIn("REVIEWS: ACCEPTED", self.audit())
+        (self.repo / "app.py").write_text("x = 9\n")
+        self.assertIn("REVIEWS: FAIL", self.audit("--accepts", ws, head=self.commit("new head"), code=1))
+
+    def test_a_split_parents_accept_does_not_pass_a_slice_by_the_parent_link(self):
+        child = self.d
+        self.full_round(1, lenses=("correctness",))
+        par = self.tmp / "repo" / ".tempo" / "P-1"
+        self.d = par
+        self.state("init", "--task", "P-1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", self.base)
+        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted")
+        self.d = child
+        st = self.json()
+        st["parent"] = str(par)
+        (child / "state.json").write_text(json.dumps(st))
+        self.assertIn("REVIEWS: FAIL", self.audit(code=1))
+
+    def test_a_workspace_parent_owes_no_review(self):
+        d = self.tmp / "repo" / ".tempo" / "W-1"
+        self.d = d
+        self.state("init", "--task", "W-1", "--flow", "WORKSPACE", "--title", "t", "--base-branch", "main", "--base-commit", self.base)
+        self.assertIn("REVIEWS: OK", self.audit())
+
+
+class Costly(Base):
+    """A decision marked COSTLY stops on autopilot: `decide` refuses it (orchestrator 4.5.1)."""
+
+    def decide(self, *args):
+        return subprocess.run(self.cmd("decide", *args), capture_output=True, text=True, env=self.env)
+
+    def test_decide_refuses_a_costly_decision(self):
+        self.init("--autopilot")
+        (self.d / "spec.md").write_text(
+            "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-2: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table "
+            "has export for admins only. COSTLY: ACCESS: the code and ticket leave it open, and a wrong choice exposes data.\n")
+        r = self.decide("COSTLY", "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual((r.returncode, "does not accept COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "D-2: Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "Who may export?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "COSTLY line of spec.md" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-SPEC", "--question", "COSTLY: who may export?", "--choice", "(a)", "--why", "w")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        # D-1 is not COSTLY, but the GATE-SPEC carries D-2's COSTLY stop: autopilot takes none of its decisions.
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "spec.md §1")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # The same through the gate's esc file: GATE-SPEC reads spec.md whatever --from names.
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
+                                         "## 2 Kind\nGATE-SPEC\n\n## 3 Context\n- x\n")
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
+        self.assertEqual((r.returncode, "GATE-SPEC while D-2 in spec.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # A bare resume took D-2's recommendation as an assumption and closed it: the gate's other decisions go through.
+        (self.d / "spec.md").write_text(
+            "# Spec: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- Assumption: admins only export — instead of every member — if wrong: AC-3 and the role check change. "
+            "(COSTLY ACCESS, taken without words)\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+        self.assertEqual(self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w",
+                                     "--from", "spec.md §1").returncode, 0)
+        self.assertEqual(len(self.json()["decisions"]), 1)
+
+    def test_decide_refuses_a_plan_gate_that_carries_a_costly_decision(self):
+        self.init("--autopilot")
+        (self.d / "plan.md").write_text(
+            "# Plan: T-001\n\n## 1 Assumptions and open decisions\n"
+            "- D-1: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n"
+            "- D-3: Drop the old column? Options: (a) keep (b) drop. Recommended: a, because a reader may remain. "
+            "COSTLY: DATA: a drop cannot be undone and no source says who reads it.\n")
+        r = self.decide("GATE-PLAN", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual((r.returncode, "GATE-PLAN while D-3 in plan.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        # Another kind reading plan.md is judged by the D-n it names only.
+        r = self.decide("LOOP-LIMIT", "--question", "D-1: Which label?", "--choice", "(a)", "--why", "w", "--from", "plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_decide_refuses_a_costly_task_card_question(self):
+        self.init("--autopilot")
+        (self.d / "task.md").write_text(
+            "## 6 Questions for Jorge\n"
+            "- Q-1: Delete old rows on migrate? Options: (a) keep (b) delete. Recommended: a, because safe. "
+            "COSTLY: DATA: rows are stored\n"
+            "- Q-2: Which label? Options: (a) Save (b) Store. Recommended: a, because the screen says Save.\n")
+        r = self.decide("GATE-CLARIFY", "--question", "Q-1: Delete old rows on migrate?", "--choice", "(a) keep",
+                        "--why", "safe", "--from", "task.md")
+        self.assertEqual((r.returncode, "Q-1 in task.md is marked COSTLY" in r.stderr), (1, True), r.stderr)
+        r = self.decide("GATE-CLARIFY", "--question", "Delete old rows on migrate?", "--choice", "(a) keep",
+                        "--why", "safe", "--from", "task.md")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        r = self.decide("GATE-CLARIFY", "--question", "Q-2: Which label?", "--choice", "(a)", "--why", "w", "--from", "task.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_decide_refuses_a_costly_escalation(self):
+        self.init("--autopilot")
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\nRaised by: architect\n\n## 1 Question\nq\n\n"
+                                         "## 2 Kind\nCOSTLY\n\n## 3 Context\n- x\n")
+        r = self.decide("GATE-SPEC", "--question", "q", "--choice", "(a)", "--why", "w", "--from", "esc-1.md")
+        self.assertEqual((r.returncode, "COSTLY escalation" in r.stderr), (1, True), r.stderr)
+
+    def test_a_decision_in_the_three_part_form(self):
+        self.init("--autopilot")
+        r = self.decide("GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a) Save", "--why", "w", "--instead-of", "Store")
+        self.assertEqual((r.returncode, "come together" in r.stderr), (1, True), r.stderr)
+        self.state("decide", "GATE-SPEC", "--question", "D-1: Which label?", "--choice", "(a) Save", "--why", "the screen says Save",
+                   "--instead-of", "(b) Store", "--if-wrong", "one label changes", "--from", "spec.md §1")
+        self.assertIn("| Chose: (a) Save | Instead of: (b) Store | If wrong: one label changes | Why: the screen says Save | From: spec.md §1",
+                      (self.d / "decisions.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportFlows(Base):
+    """/tempo:qa (flow QA) and /tempo:investigate (flow INV) report and build nothing (orchestrator 12, 13)."""
+
+    def init_flow(self, flow, *extra):
+        return self.state("init", "--task", "QA-AV-1", "--flow", flow, "--title", "QA of PR 7", "--base-branch", "main",
+                          "--base-commit", "abc", *extra)
+
+    def test_qa_starts_at_qa_and_reaches_only_done(self):
+        out = self.init_flow("QA", "--task-branch", "feat/AV-1", "--qa-limit", "1")
+        self.assertIn("STAGE: QA", out)
+        s = self.json()
+        self.assertEqual((s["stage"], s["next"]), ("QA", "Run QA"))
+        for stage in ("BUILD", "TRIAGE", "SHIP", "CI-WAIT"):
+            self.state("set", "--stage", stage, code=1)
+        err = subprocess.run(self.cmd("log", "QA", "qa-r1.md", "FAIL", "--to", "REVIEW"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(err.returncode, 1)
+        self.assertIn("flow QA reports and builds nothing", err.stderr)
+        out = self.state("log", "QA", "qa-r1.md", "FAIL")
+        self.assertNotIn("LOOP-LIMIT", out)  # a standalone QA's FAIL is its report, never a loop to stop
+        self.assertEqual(self.json()["counters"]["qa"], 1)
+        self.state("set", "--stage", "DONE")
+        self.assertEqual((self.json()["stage"], self.json()["status"]), ("DONE", "DONE"))
+
+    def test_inv_starts_at_investigate_and_reaches_only_done(self):
+        self.init_flow("INV")
+        self.assertEqual(self.json()["stage"], "INVESTIGATE")
+        self.state("set", "--stage", "SPEC", code=1)
+        self.state("log", "INVESTIGATE", "investigation.md", "PASS")
+        self.state("set", "--stage", "DONE")
+        self.assertIn("Flow: INV", (self.d / "state.md").read_text())
+
+    def test_inv_keeps_the_base_commit_it_was_read_at(self):
+        self.init_flow("INV")
+        r = subprocess.run(self.cmd("set", "--base-commit", "def"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("flow INV keeps the base commit", r.stderr)
+        self.state("log", "INVESTIGATE", "investigation.md", "PASS")
+        self.state("set", "--stage", "DONE")
+        self.state("set", "--base-commit", "def", code=1)
+        self.assertEqual(self.json()["base_commit"], "abc")
+        self.state("set", "--base-commit", "abc")  # the same commit is no move
+
+    def test_report_flows_take_no_build_options(self):
+        for extra in (("--draft",), ("--pr-base", "x"), ("--from", "INV-1"), ("--explain",), ("--mode", "PLAN-ONLY")):
+            r = subprocess.run(self.cmd("init", "--task", "Q", "--flow", "QA", "--title", "t", "--base-branch", "main",
+                                        "--base-commit", "abc", *extra), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertFalse((self.d / "state.json").exists())
+
+
+class RunOptions(Base):
+    """--base, --draft and --from on feature, bug and plan (orchestrator 1.0.5, 1.0.6, 1.0.8)."""
+
+    def test_init_stores_the_pr_base_the_draft_and_the_investigation(self):
+        self.state("init", "--task", "T-001", "--flow", "BUG", "--title", "t", "--base-branch", "feat/AV-1",
+                   "--base-commit", "abc", "--pr-base", "feat/AV-1", "--draft", "--from", "INV-AV-1")
+        s = self.json()
+        self.assertEqual((s["base_branch"], s["pr_base"], s["draft"], s["from"]), ("feat/AV-1", "feat/AV-1", True, "INV-AV-1"))
+        md = (self.d / "state.md").read_text()
+        for line in ("- Base branch: feat/AV-1 at abc", "- PR base: feat/AV-1", "- Draft PR: yes", "- From: INV-AV-1"):
+            self.assertIn(line, md)
+
+    def test_a_plain_task_shows_none_of_them(self):
+        self.init()
+        s, md = self.json(), (self.d / "state.md").read_text()
+        self.assertFalse({"pr_base", "draft", "from"} & set(s))
+        self.assertNotIn("PR base:", md)
+        self.assertNotIn("Draft PR:", md)
+
+    def test_a_draft_run_never_enters_ci_wait(self):
+        self.init("--draft", "--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        r = subprocess.run(self.cmd("set", "--pr", "https://github.com/o/r/pull/7", "--stage", "CI-WAIT"),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("draft", r.stderr)
+        self.assertEqual(self.json()["stage"], "SHIP")
+        r = subprocess.run(self.cmd("log", "SHIP", "pr.md", "PASS", "--to", "CI-WAIT"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        # Jorge marked it ready and wants it watched: the draft goes off, then CI-WAIT is allowed
+        self.state("set", "--draft", "off", "--stage", "CI-WAIT")
+        self.assertEqual(self.json()["stage"], "CI-WAIT")
+        self.assertFalse(self.json()["draft"])
+
+    def test_a_draft_gate_pr_waits_on_jorge_and_never_ends_done_under_the_wait(self):
+        self.init("--draft", "--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1")
+        self.state("wait", "pr.md")  # GATE-PR (orchestrator 1.0.6, 3.12 last step)
+        for args in (("--stage", "DONE"), ("--pr", "https://github.com/o/r/pull/1", "--stage", "DONE"), ("--status", "DONE")):
+            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("GATE-PR", r.stderr)
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("SHIP", "WAITING-ON-JORGE", "pr.md"))
+        # Jorge's words end it (resume step 5): the wait clears first, and DONE leaves no wait behind
+        self.state("wait", "--clear")
+        self.state("set", "--stage", "DONE")
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
+
+    def test_a_green_pr_that_waited_on_its_merge_ends_done_with_no_wait_left(self):
+        self.init("--ci-limit", "3")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
+        self.state("wait", "pr.md")  # 3.12.1 step 2.3: green, waits on the merge
+        self.state("set", "--stage", "DONE")  # MERGED:
+        s = self.json()
+        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
+        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, "waits on nothing" in r.stderr), (1, True), r.stderr)
+
+    def test_draft_is_not_for_a_workspace_or_a_child_task(self):
+        for extra in (("--flow", "WORKSPACE"), ("--flow", "FEATURE", "--parent", "../W-1")):
+            r = subprocess.run(self.cmd("init", "--task", "T-001", "--title", "t", "--base-branch", "main",
+                                        "--base-commit", "abc", "--draft", *extra), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn("not for a workspace task", r.stderr)
+            self.assertFalse((self.d / "state.json").exists())
+        self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", "../W-1")
+        self.state("set", "--draft", "on", code=1)
+        self.assertNotIn("draft", self.json())
+
+    def test_set_records_an_investigation_taken_later(self):
+        self.init()
+        self.state("set", "--from", "INV-AV-1")
+        self.assertIn("- From: INV-AV-1", (self.d / "state.md").read_text())

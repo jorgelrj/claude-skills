@@ -31,8 +31,9 @@ Commands:
                                          gates.full_bars: ci, test_one prints commands.test_local when it is set
   qa      [--paths P ...]                print, as JSON, the qa.surfaces QA starts for the changed paths (and
                                          the earlier surfaces they need) in start order, env exported, plus
-                                         accounts and seed. No surfaces: commands.run_app as one `app`
-                                         surface; neither and qa.live true: NIL and exit 1
+                                         accounts and seed, and qa.limitations when set. No surfaces:
+                                         commands.run_app as one `app` surface; neither and qa.live true:
+                                         NIL and exit 1
   targets [--paths P ...] [--ref REF] [--full] [--critical] [--final] [--fix] [--scoped-only] [--verify]
                                          print the platform test runs for the changed paths: scoped to the
                                          tests those paths touch or mirror when a target has scoped_command.
@@ -61,7 +62,10 @@ Commands:
                                          and branches whose PRs all merged or closed; exit 3 when any. WARN and exit 0 when gh or the remote cannot answer
   setup   --worktree PATH                print the shell steps that prepare a new worktree: first add the
                                          worktree.link and worktree.copy paths to the repo's info/exclude, so
-                                         git add -A in a worktree never stages them, then copy, link, setup
+                                         git add -A in a worktree never stages them; then, when the checkout
+                                         is sparse, sparse-checkout disable, and when it has .gitmodules,
+                                         submodule update --init --recursive; then copy, link, setup.
+                                         check WARNs on a sparse checkout
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
@@ -1236,10 +1240,25 @@ def _sh(path):
     return shlex.quote(path.as_posix())
 
 
+def sparse_checkout(repo):
+    """True when the checkout uses sparse-checkout: a worktree added from it starts sparse too."""
+    r = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", "core.sparseCheckout"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
 def setup_steps(cfg, repo, wt):
-    """The shell lines that make worktree wt of repo usable: exclude, copy, link, then the setup commands."""
+    """The shell lines that make worktree wt of repo usable: exclude, the full tree (sparse-checkout off, submodules),
+    copy, link, then the setup commands."""
     w = cfg.get("worktree") or {}
     steps = []
+    full_tree = []
+    if sparse_checkout(repo):
+        # A builder or QA in a sparse worktree misses files outside the cone: a test, a caller, a fixture.
+        full_tree.append(f"git -C {_sh(wt)} sparse-checkout disable")
+    if Path(repo, ".gitmodules").is_file():
+        # git worktree add leaves submodule folders empty; the build and the tests need them filled.
+        full_tree.append(f"git -C {_sh(wt)} submodule update --init --recursive")
     if keep_out(cfg):
         # The links and copies sit in the worktree as untracked paths. Exclude them for every worktree of the
         # repo (info/exclude is shared), so `git add -A` never stages them, whatever .gitignore says.
@@ -1247,6 +1266,7 @@ def setup_steps(cfg, repo, wt):
         steps.append(f"x=\"$(git -C {_sh(wt)} rev-parse --path-format=absolute --git-common-dir)/info/exclude\" && "
                      f"mkdir -p \"$(dirname \"$x\")\" && for p in {pats}; do grep -qxF -- \"$p\" \"$x\" 2>/dev/null || "
                      f"printf '%s\\n' \"$p\" >> \"$x\"; done")
+    steps += full_tree
     for f in w.get("copy", []):
         # A rerun refreshes the copy: a folder's contents go into the folder (`cp -R src dst` onto an existing
         # folder nests src inside it), a file is overwritten, and a link left there (say from worktree.link) goes
@@ -1772,6 +1792,9 @@ def main(argv=None):
             if " " in (info.get("repo") or ""):
                 info["warnings"].append(f"repo path '{info['repo']}' contains a space: melos splits it on Windows; "
                                         "a checkout path without spaces avoids that")
+            if info.get("repo") and sparse_checkout(info["repo"]):
+                info["warnings"].append("the checkout uses sparse-checkout: `setup` turns it off in every TEMPO worktree, "
+                                        "so builders and QA see every file; a large repo's worktree takes longer to add")
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
             print("PASS: " + ", ".join(info["files"])); return 0
@@ -1882,7 +1905,10 @@ def main(argv=None):
             if not surfaces and (cfg.get("commands") or {}).get("run_app"):
                 surfaces = [{"name": "app", "kind": "cli", "start": cfg["commands"]["run_app"]}]  # configs from before qa:
             if live and not surfaces:
-                print("NIL: no qa.surfaces and no commands.run_app: QA cannot run the product", file=sys.stderr); return 1
+                print("NIL: no qa.surfaces and no commands.run_app: QA cannot run the product", file=sys.stderr)
+                for lim in q.get("limitations") or []:
+                    print(f"LIMIT: {lim['name']}: {lim['why']}", file=sys.stderr)
+                return 1
             want = {s["name"] for s in surfaces if a.paths is None or not s.get("paths")
                     or any(_matches(f, pat) for f in a.paths for pat in s["paths"])}
             for s in reversed(surfaces):  # needs point backwards (lint), so one reverse pass pulls them all in
@@ -1891,8 +1917,11 @@ def main(argv=None):
             env = env_prefix(cfg.get("env"))
             out = [{**s, **{k: env + s[k] for k in ("start", "stop", "health", "screenshot") if s.get(k)}}
                    for s in surfaces if s["name"] in want]
-            print(json.dumps({"live": live, "surfaces": out, "accounts": q.get("accounts") or [],
-                              "seed": env + q["seed"] if q.get("seed") else None}, indent=2, ensure_ascii=False)); return 0
+            res = {"live": live, "surfaces": out, "accounts": q.get("accounts") or [],
+                   "seed": env + q["seed"] if q.get("seed") else None}
+            if q.get("limitations"):  # only when set: a config without them prints what it printed before
+                res["limitations"] = q["limitations"]
+            print(json.dumps(res, indent=2, ensure_ascii=False)); return 0
 
         if a.cmd == "targets":
             files = None

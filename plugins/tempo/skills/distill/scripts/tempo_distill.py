@@ -8,6 +8,10 @@ Usage: tempo_distill.py <command> --repo R [args]
   list     [--abandoned-after D] [--json]
                                          every session folder under R/.tempo (a folder with state.json):
                                          ELIGIBLE <id> <reason> | SOURCES: <files to read for rules>
+                                           | CORRECTIONS: <what reviewers, CI and QA sent back: findings-ext-*,
+                                             findings-ci-*, ci/round-*, ci/reviews.md, qa-r*/qa-joint-r* that FAIL>
+                                           | LEARNED: <one lesson>  (<report it came from>), one per line, from
+                                             the ## Learned sections of report-*, integration*, qa-r*, qa-joint-r*
                                          ABANDONED <id> <reason> | SOURCES: ...   (only with D above 0)
                                          KEPT <id> <reason>
                                          then TOTAL: <n> eligible, <n> abandoned, <n> kept
@@ -30,6 +34,10 @@ Usage: tempo_distill.py <command> --repo R [args]
   rules    add --text T [--from ID]      appends one rule; DUPLICATE (exit 3) when a saved rule says the
                                          same words, TOO-LONG (exit 1) past 200 characters,
                                          FULL (exit 1) at 40 rules
+  rules    edit N --text T [--from ID]   rewrites rule N in place (a correction or a sharper wording of it,
+                                         never a second line beside it): EDITED N. <rule>  (was: <old>);
+                                         DUPLICATE (exit 3) when another rule says the same words, TOO-LONG
+                                         (exit 1); without --from it keeps the rule's old (from ...)
   rules    drop N ...                    removes the numbered rules (from `rules show`)
 
 Eligibility. A session is ELIGIBLE only when all of these hold:
@@ -62,8 +70,15 @@ MAX_RULE = 200
 MAX_RULES = 40
 HEADER = ("# TEMPO rules\n"
           "Written by tempo_distill.py. Rules Jorge gave for every later task, one per line.\n"
-          "The orchestrator reads this file at the start of every run. Edit it with `rules add` and `rules drop`.\n\n")
+          "The orchestrator reads this file at the start of every run. Edit it with `rules add`, `rules edit` and `rules drop`.\n\n")
 SOURCE_GLOBS = ("decisions.md", "esc-*.md", "task.md", "pr.md")
+# What a reviewer, CI or QA sent back: read as corrections, a pattern of which may become a rule (with Jorge's yes).
+CORRECTION_GLOBS = ("findings-ext-*.md", "review/findings-ext-*.md", "findings-ci-*.md", "review/findings-ci-*.md",
+                    "ci/round-*.md", "ci/reviews.md")
+QA_GLOBS = ("qa-r*.md", "qa-joint-r*.md")
+LEARNED_GLOBS = ("report-*.md", "integration*.md", "qa-r*.md", "qa-joint-r*.md")
+RESULT_FAIL = re.compile(r"^##\s+\d+\s+Result\s*\n(?:\s*\n)*\s*FAIL\b", re.M)
+MAX_LEARNED = 20
 MARK = ".distill-due"
 STAMP = ".archived"
 DAY = 86400
@@ -235,11 +250,47 @@ def sources(d):
     return list(dict.fromkeys(found))
 
 
+def read(p):
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def corrections(d):
+    """Files where a reviewer, CI or QA corrected the work: external and CI findings, CI rounds, and QA rounds that FAIL."""
+    found = []
+    for g in CORRECTION_GLOBS:
+        found += sorted(p.relative_to(d).as_posix() for p in d.glob(g) if p.is_file())
+    for g in QA_GLOBS:
+        found += sorted(p.name for p in d.glob(g) if p.is_file() and RESULT_FAIL.search(read(p)))
+    return list(dict.fromkeys(found))
+
+
+def learned(d):
+    """[(lesson, file)] from the `## Learned` sections of the session's reports, NIL lines and repeats left out."""
+    out, seen = [], set()
+    files = sorted({p for g in LEARNED_GLOBS for p in d.glob(g) if p.is_file()}, key=lambda p: p.name)
+    for p in files:
+        inside = False
+        for line in read(p).splitlines():
+            if line.startswith("## "):
+                inside = bool(re.match(r"^##\s+Learned\s*$", line, re.I))
+                continue
+            text = line[2:].strip() if inside and line.startswith("- ") else ""
+            if text and not re.match(r"^(nil|none|n/a)\.?$", text, re.I) and norm(text) not in seen:
+                seen.add(norm(text))
+                out.append((text, p.name))
+    return out[:MAX_LEARNED]
+
+
 def cmd_list(repo, abandon_days, as_json):
     rows = sessions(repo, abandon_days)
     if as_json:
         print(json.dumps([{"id": i, "verdict": v, "eligible": v == "ELIGIBLE", "reason": why,
-                           "sources": sources(d) if v != "KEPT" else []}
+                           "sources": sources(d) if v != "KEPT" else [],
+                           "corrections": corrections(d) if v != "KEPT" else [],
+                           "learned": [{"text": t, "file": f} for t, f in learned(d)] if v != "KEPT" else []}
                           for i, d, v, why in rows], indent=2))
         return 0
     for kind in ("ELIGIBLE", "ABANDONED", "KEPT"):
@@ -248,6 +299,11 @@ def cmd_list(repo, abandon_days, as_json):
                 print(f"{v} {i} {why}")
                 if v != "KEPT":
                     print(f"  SOURCES: {' '.join(str(d / f) for f in sources(d)) or 'NIL'}")
+                    fixes = corrections(d)
+                    if fixes:
+                        print(f"  CORRECTIONS: {' '.join(str(d / f) for f in fixes)}")
+                    for text, f in learned(d):
+                        print(f"  LEARNED: {text}  ({f})")
     n = {k: sum(1 for r in rows if r[2] == k) for k in RANK}
     print(f"TOTAL: {n['ELIGIBLE']} eligible, {n['ABANDONED']} abandoned, {n['KEPT']} kept")
     return 0
@@ -395,6 +451,28 @@ def cmd_rules(repo, a):
         write_rules(path, lines + [line])
         print(f"ADDED {len(lines) + 1}. {line[2:]}")
         return 0
+    if a.action == "edit":
+        if a.number < 1 or a.number > len(lines):
+            print(f"NO-SUCH-RULE: give a number from 1 to {len(lines)}" if lines else "NO-SUCH-RULE: no rules saved")
+            return 1
+        text = " ".join(a.text.split()).lstrip("- ")
+        if not text:
+            print("EMPTY: give the rule text")
+            return 1
+        if len(text) > MAX_RULE:
+            print(f"TOO-LONG: {len(text)} characters, at most {MAX_RULE}. Say it in one short sentence.")
+            return 1
+        for n, line in enumerate(lines, 1):
+            if n != a.number and norm(RULE.match(line).group(1)) == norm(text):
+                print(f"DUPLICATE: rule {n} already says it: {line[2:]}. Drop rule {a.number} instead.")
+                return 3
+        old = lines[a.number - 1]
+        src = re.search(r"  \(from ([^)]*)\)$", old)
+        source = a.source or (src.group(1) if src else None)
+        lines[a.number - 1] = f"- {text}" + (f"  (from {source})" if source else "")
+        write_rules(path, lines)
+        print(f"EDITED {a.number}. {lines[a.number - 1][2:]}  (was: {old[2:]})")
+        return 0
     drop = set(a.numbers)
     if not drop or any(n < 1 or n > len(lines) for n in drop):
         print(f"NO-SUCH-RULE: give numbers from 1 to {len(lines)}")
@@ -430,6 +508,10 @@ def main(argv=None):
     ra = rs.add_parser("add")
     ra.add_argument("--text", required=True)
     ra.add_argument("--from", dest="source")
+    re_ = rs.add_parser("edit")
+    re_.add_argument("number", type=int)
+    re_.add_argument("--text", required=True)
+    re_.add_argument("--from", dest="source")
     rd = rs.add_parser("drop")
     rd.add_argument("numbers", type=int, nargs="+")
     for sp in (ls, ap, ar, du, ru):

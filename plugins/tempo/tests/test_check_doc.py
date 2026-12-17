@@ -1,8 +1,9 @@
 """Tests for check_doc.py's QA Report rules: METHOD (result and Method on each criterion line),
-EVIDENCE (a PASS cites its own qa/ file that exists next to the report), MISSING, RESULT and DONEWHEN.
+EVIDENCE (a PASS cites its own qa/ file that exists next to the report), MISSING, RESULT, REPRO and DONEWHEN.
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import re
 import sys
 import tempfile
 import unittest
@@ -139,6 +140,34 @@ class QaRules(unittest.TestCase):
     def test_no_criterion_line_fails(self):
         f = self.check("NIL")
         self.assertTrue(any("MISSING" in x for x in f), f)
+
+    def repro(self, line, method="LIVE-API"):
+        f = self.check(f"- AC-1: FAIL. Method: {method}. Steps: curl. Observed: 500. "
+                       f"Evidence: qa/AC-1.run1.http.txt. Supporting: NIL{line}", result="FAIL")
+        return [x for x in f if "REPRO" in x]
+
+    def test_live_fail_needs_its_reproduction(self):
+        self.assertTrue(self.repro(""))
+        self.assertEqual(self.repro(". Reproduced: 2/2"), [])
+        self.assertEqual(self.repro(". Reproduced: 1/2 INTERMITTENT"), [])
+        self.assertEqual(self.repro(". Reproduced: 2/3 INTERMITTENT"), [])
+
+    def test_mixed_runs_say_intermittent(self):
+        self.assertTrue(any("INTERMITTENT" in x for x in self.repro(". Reproduced: 1/2")))
+
+    def test_one_run_or_no_failure_is_not_a_reproduction(self):
+        self.assertTrue(self.repro(". Reproduced: 1/1"))
+        self.assertTrue(self.repro(". Reproduced: 0/2 INTERMITTENT"))
+
+    def test_test_and_design_fails_need_no_rerun(self):
+        self.assertEqual(self.repro("", method="TEST (additive)"), [])
+        self.assertEqual(self.repro("", method="LIVE-WEB + DESIGN"), [])
+
+    def test_blocked_flaky_and_known_limit_need_no_count(self):
+        for why in ("FLAKY: the list order varies between runs", "KNOWN-LIMIT payments-sandbox", "MOCKED: billing"):
+            f = self.check(f"- AC-1: BLOCKED. Method: LIVE-WEB. Steps: open /pay. Observed: {why}. "
+                           "Evidence: NIL. Supporting: NIL", result="FAIL")
+            self.assertEqual(f, [], why)
 
 
 
@@ -343,6 +372,33 @@ class IntegrationRules(unittest.TestCase):
             self.assertEqual(findings, [])
 
 
+class LearnedSection(unittest.TestCase):
+    """An optional, unnumbered ## Learned at the end of a Work Report, Integration Report or QA Report."""
+
+    def check(self, text, name="integration.md"):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / name
+            p.write_text(text, encoding="utf-8")
+            return check_doc.check_file(str(p), check_doc.load_templates())[0]
+
+    def test_learned_at_the_end_passes_and_is_optional(self):
+        self.assertEqual(self.check(INTEGRATION_NONE), [])
+        self.assertEqual(self.check(INTEGRATION_NONE.rstrip("\n") + "\n\n## Learned\n- `pnpm build` needs NODE_OPTIONS=--max-old-space-size=4096 here.\n"), [])
+
+    def test_learned_twice_early_or_empty_fails(self):
+        two = INTEGRATION_NONE + "\n## Learned\n- a\n\n## Learned\n- b\n"
+        self.assertTrue(any("more than once" in f for f in self.check(two)))
+        early = INTEGRATION_NONE.replace("## 4 Verification", "## Learned\n- a\n\n## 4 Verification")
+        self.assertTrue(any("after the numbered sections" in f for f in self.check(early)))
+        self.assertTrue(any("EMPTY" in f for f in self.check(INTEGRATION_NONE + "\n## Learned\n\n")))
+
+    def test_only_templates_that_have_it_allow_it(self):
+        spec = check_doc.load_templates()["findings"]
+        self.assertFalse(spec["learned"])
+        for kind in ("work report", "integration report", "qa report"):
+            self.assertTrue(check_doc.load_templates()[kind]["learned"], kind)
+
+
 class DocsSections(unittest.TestCase):
     """The docs sections are template sections: a filled template passes, one without the section fails."""
 
@@ -365,6 +421,277 @@ class DocsSections(unittest.TestCase):
                 self.assertTrue(sep, heading)
                 f = self.check(head + "\n")
                 self.assertTrue(any(f"missing section '## {heading}'" in x for x in f), f)
+
+
+RAW_OLD = """\
+# Raw Findings: T-3 / SPEC / R1
+Inputs: integration.md, spec.md · Issued by: reviewer
+
+## 1 Scope
+- Lens: SPEC
+- Diff: abc123..def456
+- Depth: STANDARD. Kind: FULL
+
+## 2 Candidate findings
+- NIL
+
+## 3 Checked and clean
+- AC-1 to AC-3 map to code and tests
+"""
+
+RAW_NEW = RAW_OLD.replace("- Depth: STANDARD. Kind: FULL\n", "- Depth: STANDARD. Kind: FULL\n{reading}\n") + """
+## 4 Set aside
+{aside}
+"""
+
+
+def check_text(text, name="doc.md"):
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / name
+        p.write_text(text, encoding="utf-8")
+        findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+    return findings
+
+
+class RawFindingsRules(unittest.TestCase):
+    """READING and SETASIDE (review-rules §3.6, raw-findings §4); a raw file from before them still passes."""
+
+    READ = "- Reading: Wanted: the export lists every member. Delivered: the export lists active members only."
+
+    def test_an_old_raw_findings_file_still_passes(self):
+        self.assertEqual(check_text(RAW_OLD), [])
+
+    def test_the_new_form_passes(self):
+        text = RAW_NEW.format(reading=self.READ, aside="- AC-2: read as 'members' meaning active members — instead of "
+                              "every member, suspended included — if wrong: suspended members are missing from the file")
+        self.assertEqual(check_text(text), [])
+        self.assertEqual(check_text(RAW_NEW.format(reading=self.READ, aside="- NIL")), [])
+
+    def test_the_spec_lens_needs_its_reading(self):
+        f = check_text(RAW_NEW.format(reading="- Reading: NIL", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "fill the Reading line" in x for x in f), f)
+        f = check_text(RAW_NEW.format(reading="", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "needs a '- Reading:" in x for x in f), f)
+        f = check_text(RAW_NEW.format(reading="- Reading: the diff does what was asked", aside="- NIL"))
+        self.assertTrue(any("READING" in x and "Wanted:" in x for x in f), f)
+        narrow = RAW_NEW.format(reading="- Reading: NIL", aside="- NIL").replace("Kind: FULL", "Kind: NARROW")
+        self.assertEqual(check_text(narrow), [])  # a NARROW round does not read the request again
+
+    def test_correctness_owes_the_reading_only_at_quick_or_slice(self):
+        text = RAW_NEW.format(reading="- Reading: NIL", aside="- NIL").replace("Lens: SPEC", "Lens: CORRECTNESS")
+        self.assertEqual(check_text(text), [])
+        f = check_text(text.replace("Depth: STANDARD", "Depth: QUICK"))
+        self.assertTrue(any("READING" in x for x in f), f)
+
+    def test_a_set_aside_line_needs_the_three_parts(self):
+        f = check_text(RAW_NEW.format(reading=self.READ, aside="- AC-2: I read it loosely"))
+        self.assertTrue(any("SETASIDE" in x for x in f), f)
+
+
+class AssumptionRules(unittest.TestCase):
+    """ASSUMPTION: the three-part form, once started, is finished; the older one-part form passes."""
+
+    def card(self, line):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "task.md").read_text(encoding="utf-8"))
+        head, sep, tail = text.partition("## 5 Assumptions\n")
+        rest = tail.split("\n", 1)[1]
+        return head + sep + line + "\n" + rest
+
+    def test_old_and_new_forms_pass_and_a_half_form_fails(self):
+        self.assertEqual(check_text(self.card("- The export runs from the members screen.")), [])
+        self.assertEqual(check_text(self.card("- Use the Save label instead of Store because the screen says Save.")), [])
+        self.assertEqual(check_text(self.card("- Export active members — instead of every member — if wrong: "
+                                              "suspended members go missing")), [])
+        f = check_text(self.card("- Export active members — instead of every member"))
+        self.assertTrue(any("ASSUMPTION" in x for x in f), f)
+
+    def test_spec_and_pr_summary_assumptions(self):
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        self.assertEqual(check_text(spec), [])
+        bad = spec.replace("- Assumption: x", "- Assumption: active members -- instead of all of them")
+        self.assertTrue(any("ASSUMPTION" in x for x in check_text(bad)))
+        old = spec.replace("- Assumption: x", "- Assumption: the export stays CSV.").replace("- Derived: x\n", "")
+        self.assertEqual(check_text(old), [])  # a Spec from before the Derived line
+        pr = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "pr-summary.md").read_text(encoding="utf-8"))
+        self.assertTrue(any("ASSUMPTION" in x for x in check_text(pr.replace("## 2 Assumptions\n- x", "## 2 Assumptions\n- a — instead of b"))))
+
+    def test_a_costly_reading_taken_without_words(self):
+        # orchestrator 4.5.1 COSTLY: a bare resume turns the COSTLY D-n into a tagged three-part assumption.
+        spec = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        taken = spec.replace("- Assumption: x", "- Assumption: admins only export — instead of every member — if wrong: "
+                                                "AC-3 and the role check change. (COSTLY ACCESS, taken without words)")
+        self.assertEqual(check_text(taken), [])
+
+
+class CostlyRules(unittest.TestCase):
+    """COSTLY: on a D-n or Q-n question with a recommendation, one of three classes, at most 3 per document."""
+
+    OK = ("- D-{n}: Who may export? Options: (a) admins (b) every member. Recommended: a, because the role table says so. "
+          "COSTLY: ACCESS: two readings, no source decides, and a wrong one exposes member data.")
+
+    def spec(self, lines):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "spec.md").read_text(encoding="utf-8"))
+        return text.replace("- D-1: x Options: (a) x (b) x. Recommended: x, because x. x", "\n".join(lines))
+
+    def test_a_well_formed_marker_passes(self):
+        self.assertEqual(check_text(self.spec([self.OK.format(n=1)])), [])
+
+    def test_a_bad_class_or_no_recommendation_fails(self):
+        for bad in (self.OK.format(n=1).replace("ACCESS", "MONEY"),
+                    self.OK.format(n=1).replace("Recommended: a, because the role table says so.", "Recommended: NIL."),
+                    "- Assumption: the export is admin only. COSTLY: ACCESS"):
+            with self.subTest(line=bad):
+                f = check_text(self.spec([bad]))
+                self.assertTrue(any("COSTLY" in x for x in f), f)
+
+    def test_at_most_three(self):
+        self.assertEqual(check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3)])), [])
+        f = check_text(self.spec([self.OK.format(n=k) for k in (1, 2, 3, 4)]))
+        self.assertTrue(any("at most 3" in x for x in f), f)
+
+    def test_a_task_card_question_may_carry_it(self):
+        text = check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / "task.md").read_text(encoding="utf-8"))
+        text = re.sub(r"^- Q-x:.*$", "- Q-1: Delete or archive old rows? Options: (a) archive (b) delete. Recommended: a, "
+                      "because nothing reads them. COSTLY: DATA: a delete cannot be undone.", text, flags=re.M)
+        self.assertEqual(check_text(text), [])
+
+INVESTIGATION = """\
+# Investigation: INV-AV-1
+Inputs: AV-1 · Base: main at abc123 · Issued by: investigator
+
+## 1 Decision
+- Whether the export needs a new endpoint. Jorge decides.
+
+## 2 Questions
+{questions}
+
+## 3 Known
+- NIL
+
+## 4 Out of scope
+- NIL
+
+## 5 Answers
+{answers}
+
+## 6 Impact
+- Scope: NIL
+- Lane: S
+- Criteria: NIL
+
+## 7 Questions for people
+- NIL
+"""
+
+
+class InvestigationRules(unittest.TestCase):
+    """/tempo:investigate: closed questions, each answered once, a FACT a reader can re-check (rule ANSWERS)."""
+
+    def check(self, questions, answers):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "investigation.md"
+            p.write_text(INVESTIGATION.format(questions=questions, answers=answers), encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return findings
+
+    def test_answered_questions_pass(self):
+        self.assertEqual(self.check("- Q-1: Does it export CSV?\n- Q-2: Who may call it?\n- Q-3: Is it paged?",
+                                    "- Q-1: FACT. Yes. Evidence: src/api/export.py:12\n"
+                                    "- Q-2: INFERENCE. Admins, from the route guard. Evidence: Q-1's handler and the guard list\n"
+                                    "- Q-3: NOT FOUND. No paging. Evidence: searched `rg -n page src/api`"), [])
+
+    def test_a_question_left_unanswered_or_answered_twice_fails(self):
+        f = self.check("- Q-1: Does it export?\n- Q-2: Who calls it?", "- Q-1: FACT. Yes. Evidence: a.py:1\n- Q-1: FACT. Yes. Evidence: a.py:2")
+        self.assertTrue(any("Q-2 has no answer" in x for x in f), f)
+        self.assertTrue(any("Q-1 is answered twice" in x for x in f), f)
+
+    def test_a_fact_needs_a_path_line_or_a_command(self):
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: the export module")
+        self.assertTrue(any("cites no path:line" in x for x in f), f)
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: NIL")
+        self.assertTrue(any("has no Evidence" in x for x in f), f)
+
+    def test_a_fact_may_cite_an_extensionless_or_absolute_path(self):
+        for ev in ("Makefile:3", "src/Makefile:3", "/tmp/w/AV-1-base-read/Dockerfile:7", "src/auth.py:12"):
+            self.assertEqual(self.check("- Q-1: Does it build?", f"- Q-1: FACT. Yes. Evidence: {ev}"), [], ev)
+        f = self.check("- Q-1: When does it run?", "- Q-1: FACT. Nightly. Evidence: at 10:30")
+        self.assertTrue(any("cites no path:line" in x for x in f), f)
+
+    def test_the_answer_kind_and_the_question_count(self):
+        f = self.check("- Q-1: Does it export?", "- Q-1: PROBABLY. Yes. Evidence: a.py:1")
+        self.assertTrue(any("answer line must read" in x for x in f), f)
+        f = self.check("\n".join(f"- Q-{n}: q{n}?" for n in range(1, 8)),
+                       "\n".join(f"- Q-{n}: NOT FOUND. No. Evidence: searched src" for n in range(1, 8)))
+        self.assertTrue(any("7 questions: at most 6" in x for x in f), f)
+        f = self.check("- Q-1: Does it export?", "- Q-1: FACT. Yes. Evidence: a.py:1\n- Q-9: FACT. Yes. Evidence: a.py:1")
+        self.assertTrue(any("Q-9 answers a question" in x for x in f), f)
+        f = self.check("NIL", "NIL")
+        self.assertTrue(any("Questions holds no" in x for x in f), f)
+
+
+CRITERIA = """\
+# QA Criteria: QA-AV-1
+Inputs: https://github.com/o/r/pull/7 · Issued by: orchestrator (/tempo:qa)
+
+## 1 Target
+- PR: https://github.com/o/r/pull/7
+- Branch: feat/AV-1 at abc123, base main
+- Author: someone
+
+## 2 Source
+- PR body. The test plan lists two checks.
+
+## 3 Criteria
+{criteria}
+
+## 4 Focus
+- NIL
+
+## 5 Approval
+- WAITING
+"""
+
+
+class StandaloneQa(unittest.TestCase):
+    """/tempo:qa: the criteria list Jorge approves, and a report whose failures go to the PR author."""
+
+    def check(self, name, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "qa").mkdir()
+            (Path(tmp) / "qa" / "AC-1.http.txt").write_text("HTTP/1.1 200 OK\n")
+            p = Path(tmp) / name
+            p.write_text(text, encoding="utf-8")
+            findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return findings
+
+    def test_criteria_need_a_live_line(self):
+        ok = "- [AC-1] The export returns CSV. Live: API GET /export\n- [AC-2] The header is bold. Live: NONE (cosmetic: style only)"
+        self.assertEqual(self.check("criteria.md", CRITERIA.format(criteria=ok)), [])
+        f = self.check("criteria.md", CRITERIA.format(criteria="- [AC-1] The export returns CSV."))
+        self.assertTrue(any("CRITERIA" in x and "Live:" in x for x in f), f)
+        f = self.check("criteria.md", CRITERIA.format(criteria="NIL"))
+        self.assertTrue(any("holds no '- [AC-n]" in x for x in f), f)
+
+    def standalone(self, failure, result="FAIL"):
+        line = ("- AC-1: PASS. Method: LIVE-API. Steps: curl. Observed: 200. Evidence: qa/AC-1.http.txt. Supporting: NIL\n"
+                "- AC-2: FAIL. Method: LIVE-API. Steps: curl. Observed: 500. Evidence: qa/AC-2.http.txt. Supporting: NIL. Reproduced: 2/2")
+        text = QA.format(line=line, result=result)
+        text = text.replace("Inputs: spec.md, integration.md", "Inputs: criteria.md").replace(
+            "- Criteria source: spec.md §3", "- Criteria source: criteria.md §3").replace(
+            "- Integrate at abc123, bars FULL: PASS. NIL", "- NOT RUN: no test maps to the change").replace(
+            "## 5 Failures returned to build\n- NIL", f"## 5 Failures returned to build\n{failure}")
+        return self.check("qa-r1.md", text)
+
+    def test_a_standalone_report_sends_failures_to_the_pr_author(self):
+        self.assertEqual(self.standalone("- AC-2 to PR author: 500 on export, qa/AC-2.http.txt"), [])
+        f = self.standalone("- AC-2 to WO-01: 500 on export")
+        self.assertTrue(any("STANDALONE" in x for x in f), f)
+
+    def test_a_task_report_may_still_name_its_order(self):
+        line = "- AC-1: FAIL. Method: LIVE-API. Steps: curl. Observed: 500. Evidence: qa/AC-1.http.txt. Supporting: NIL. Reproduced: 2/2"
+        text = QA.format(line=line, result="FAIL").replace("## 5 Failures returned to build\n- NIL",
+                                                           "## 5 Failures returned to build\n- AC-1 to WO-01: 500")
+        self.assertEqual(self.check("qa-r1.md", text), [])
 
 
 if __name__ == "__main__":

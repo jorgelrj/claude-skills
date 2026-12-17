@@ -28,7 +28,9 @@ the branch is gone or at that same commit, and no worktree has it checked out.
 
 `finish` is the end of a task: its own worktrees, local branches and remote branches, and nothing else. The task is
 a task folder <checkout>/.tempo/<task-id> (anything else is refused) and the slices it lists in that .tempo/;
-it works in that checkout, which must share --repo's git directory. It fetches first. Then:
+it works in that checkout, which must share --repo's git directory. It fetches first. A task of flow QA or INV
+(/tempo:qa, /tempo:investigate) made no branch: its task_branch is the branch it read, printed as KEPT, and only
+its worktrees are ended. Then:
   worktrees  one is the task's only when it sits directly in --worktree-root (git.worktree_root, default
              .tempo/worktrees, relative to that checkout) and its folder name is a task id, or a task id and `-`,
              for the task or a slice (the longest id in .tempo/ wins, so another task's `T-1-2-wo-01` is not
@@ -36,9 +38,13 @@ it works in that checkout, which must share --repo's git directory. It fetches f
              branches: two checkouts can share an absolute root and a task id. Never the main checkout, never
              another task's. A worktree that fails any of this but holds a task branch or bears a task id is
              KEPT and named. One is removed only when it is not locked and `git status` lists nothing (ignored
-             files, such as setup's links, do not count). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
+             files, such as setup's links, do not count, but each is named on an IGNORED line). With --cfg, the worktree's teardown lines (`<cfg> teardown --worktree`) run first;
              a failed one keeps the worktree. Then `git worktree remove` without --force, so git still refuses a
-             file written after the check; its reason is printed. A task worktree whose folder is gone is removed
+             file written after the check; its reason is printed. Git refuses every worktree with initialized
+             submodules (setup fills them), so such a worktree is checked again after teardown, its submodules
+             included, and removed with --force only when that check is clean and every commit its submodules
+             hold (HEAD, local branches, stash) is on the submodule's remote or in the main checkout's copy of
+             it: --force deletes the worktree's own submodule git dirs. Otherwise it is KEPT and those commits named. A task worktree whose folder is gone is removed
              by its path alone: never a repo-wide `git worktree prune`.
   work-order and repro branches (the state's and the patterns'): prune's rules against their task branch, or
              their content is in the base (below). A pushed one is kept.
@@ -86,12 +92,15 @@ Usage: tempo_branches.py <command> [args]
 Prints one line per branch: DELETED <branch> <sha> (<why>), WOULD-DELETE (--dry-run) or
 KEPT <branch> (<reason>); SKIPPED <task branch> when it does not exist; PUSHED <remote>/<branch>.
 finish also prints REMOVED <worktree> (<branch>), WOULD-REMOVE or KEPT <worktree> (<reason>), and the remote's
-lines as <remote>/<branch>.
+lines as <remote>/<branch>. Before the REMOVED or WOULD-REMOVE line of a worktree that holds git-ignored files (a build
+folder, an .env, a QA tool install, inside its submodules too; links left out), an IGNORED <worktree> (<n> git-ignored paths go with it: ...) line
+names them: git deletes them with the worktree.
 Exit 0 ok, 1 error.
 """
 import argparse
 import fnmatch
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -283,6 +292,7 @@ def fill(pattern, task):
     name = task.split("/", 1)[1] if "/" in task else task
     return pattern.replace("{branch}", task).replace("{name}", name)
 LOCAL_PREFIX = "tempo/"
+NOT_OWNER_FLOWS = ("QA", "INV")  # flows that never make a branch: their task_branch is someone else's
 
 
 def slice_branches(root, s):
@@ -412,6 +422,122 @@ def run_teardown(repo, cfg, path):
     return None
 
 
+IGNORED_SHOWN = 8
+
+
+def submodule_paths(path):
+    """The absolute paths of worktree `path`'s initialized submodules, nested ones included. Empty when it has none or
+    git cannot list them."""
+    r = git(path, "submodule", "foreach", "--recursive", "--quiet", "pwd", check=False)
+    return [line for line in r.stdout.splitlines() if line] if r.returncode == 0 else []
+
+
+def ignored_files(path):
+    """The git-ignored paths in worktree `path` that `git worktree remove` deletes with it, those inside its
+    submodules included (as `<submodule>/<path>`): whole ignored folders as one `dir/` entry. Links are left out
+    (setup's links: the files stay where they point), and so is anything git cannot list."""
+    found = []
+    for d in [path, *submodule_paths(path)]:
+        r = git(d, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
+        if r.returncode != 0:
+            continue
+        pre = Path(os.path.relpath(d, path)).as_posix() + "/" if d != path else ""
+        found += [pre + rel for rel in r.stdout.splitlines() if rel and not Path(d, rel.rstrip("/")).is_symlink()]
+    return found
+
+
+def submodule_git_dirs(modules):
+    """Every submodule git dir under `modules` (a worktree's <git-dir>/modules), nested ones included, as
+    (name, dir, readable): a dir with HEAD and objects/ is one (its own modules/ is walked for nested ones); a name may
+    hold slashes, so other dirs are walked into. A dir that holds a HEAD file but no objects/ is not readable."""
+    found = []
+
+    def walk(d, name):
+        try:
+            kids = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
+        except OSError:
+            found.append((name or ".", d, False))
+            return
+        if (d / "HEAD").is_file():
+            found.append((name, d, (d / "objects").is_dir()))
+            if (d / "modules").is_dir():
+                walk_names(d / "modules", name + "/")
+            return
+        for c in kids:
+            walk(c, f"{name}/{c.name}")
+
+    def walk_names(d, pre):
+        try:
+            kids = sorted(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
+        except OSError:
+            found.append((pre.rstrip("/") or ".", d, False))
+            return
+        for c in kids:
+            walk(c, pre + c.name)
+
+    walk_names(modules, "")
+    return found
+
+
+def unsaved_submodule_commits(repo, path):
+    """The commits in worktree `path`'s submodules that would exist nowhere once the worktree is removed with --force:
+    a linked worktree keeps its submodules' git dirs under its own git dir (<git-dir>/modules/<name>), and --force
+    deletes them. Every git dir found there counts, a deinitialized submodule's and one `git submodule foreach` cannot
+    list included. A submodule's HEAD, each of its local branches and its stash are safe only when one of the
+    submodule's remote-tracking refs contains them (they are on its remote), or a ref in the main checkout's store of
+    that submodule (<common-dir>/modules/<name>) does. Returns `<name> <sha> (<ref>)` lines; a submodule git dir git
+    cannot read, or a worktree whose git dir git cannot name, counts as unsaved."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False).stdout.strip()
+    r = git(path, "rev-parse", "--absolute-git-dir", check=False)
+    own = r.stdout.strip() if r.returncode == 0 else ""
+    if not own:
+        return [f"{path} (git cannot name its git dir)"]
+    modules = Path(own, "modules")
+    if not modules.is_dir():
+        return []
+    lost = []
+    for name, gd, readable in submodule_git_dirs(modules):
+
+        def sub(*args):
+            return subprocess.run(["git", f"--git-dir={gd}", *args], capture_output=True, text=True)
+
+        refs = sub("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/stash") if readable else None
+        if refs is None or refs.returncode != 0:
+            lost.append(f"{name} (git cannot read it)")
+            continue
+        cand = Path(common, "modules", gd.relative_to(modules)) if common else None
+        store = cand if cand is not None and cand.is_dir() else None
+        head = sub("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        tips = {}  # commit -> the refs that hold it, HEAD first
+        pairs = [(head.stdout.strip() if head.returncode == 0 else None, "HEAD")]
+        pairs += [tuple(x.split(" ", 1)) for x in refs.stdout.splitlines() if x]
+        for tip, ref in pairs:
+            if tip:
+                tips.setdefault(tip, []).append(short(ref))
+        for tip, names in tips.items():
+            if sub("for-each-ref", "--count=1", "--contains", tip, "refs/remotes").stdout.strip():
+                continue
+            if store and subprocess.run(
+                    ["git", f"--git-dir={store}", "for-each-ref", "--count=1", "--contains", tip,
+                     "refs/heads", "refs/remotes", "refs/tags"], capture_output=True, text=True).stdout.strip():
+                continue
+            lost.append(f"{name} {tip[:10]} ({', '.join(names)})")
+    return lost
+
+
+def worktree_status(path):
+    """`git status --porcelain` of worktree `path`, every untracked file and every submodule change listed (a
+    submodule's own config may set ignore=all). Ignored files are not listed."""
+    return git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", check=False)
+
+
+def has_submodules(path):
+    """True when worktree `path` has initialized submodules: their git dirs sit in the worktree's own git dir under
+    modules/, and git then refuses `git worktree remove` without --force."""
+    r = git(path, "rev-parse", "--absolute-git-dir", check=False)
+    return r.returncode == 0 and Path(r.stdout.strip(), "modules").is_dir()
+
+
 def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry):
     """Remove the task's own clean worktrees: directly under wroot (git.worktree_root) and named for one of ids.
     Returns the branches they held. A worktree anywhere else that holds one of the task's branches is kept."""
@@ -449,13 +575,25 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
                 print(f"REMOVED {path} ({what}; folder already gone)")
             freed.add(w["branch"])
             continue
-        st = git(path, "status", "--porcelain", "--untracked-files=all", check=False)  # ignored files not listed
+        st = worktree_status(path)  # ignored files not listed
         if st.returncode != 0:
             print(f"KEPT {path} (git status failed: {st.stderr.strip()[:120]})")
             continue
         if st.stdout.strip():
             print(f"KEPT {path} ({len(st.stdout.splitlines())} uncommitted or untracked paths)")
             continue
+        if has_submodules(path):
+            # --force (below) deletes the worktree's own submodule git dirs: a commit made there and never pushed
+            # would then exist nowhere, even when the task branch that points at it is kept
+            unsaved = unsaved_submodule_commits(repo, path)
+            if unsaved:
+                print(f"KEPT {path} ({len(unsaved)} submodule commits are on no remote and not in the main "
+                      f"checkout: {', '.join(unsaved[:IGNORED_SHOWN])})")
+                continue
+        lost = ignored_files(path)
+        if lost:
+            more = f", and {len(lost) - IGNORED_SHOWN} more" if len(lost) > IGNORED_SHOWN else ""
+            print(f"IGNORED {path} ({len(lost)} git-ignored paths go with it: {', '.join(lost[:IGNORED_SHOWN])}{more})")
         if dry:
             print(f"WOULD-REMOVE {path} ({what})")
             freed.add(w["branch"])
@@ -463,6 +601,27 @@ def finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree,
         why = run_teardown(repo, cfg, path)
         if why:
             print(f"KEPT {path} ({why})")
+            continue
+        if has_submodules(path):
+            # git refuses any worktree whose submodules were initialized, clean or not, and only --force gets past
+            # that, which also skips git's own clean check. So check again here, after teardown, submodules included.
+            st = worktree_status(path)
+            unsaved = unsaved_submodule_commits(repo, path) if st.returncode == 0 and not st.stdout.strip() else []
+            if unsaved:
+                print(f"KEPT {path} (after teardown, {len(unsaved)} submodule commits are on no remote and not in "
+                      f"the main checkout: {', '.join(unsaved[:IGNORED_SHOWN])})")
+                continue
+            if st.returncode != 0 or st.stdout.strip():
+                print(f"KEPT {path} (has submodules, and after teardown "
+                      + (f"git status failed: {st.stderr.strip()[:120]})" if st.returncode != 0 else
+                         f"{len(st.stdout.splitlines())} uncommitted or untracked paths)"))
+                continue
+            r = git(repo, "worktree", "remove", "--force", path, check=False)
+            if r.returncode != 0:
+                print(f"KEPT {path} (git worktree remove refused: {' '.join(r.stderr.split())[:200]})")
+                continue
+            print(f"REMOVED {path} ({what}; with its submodules, clean after teardown)")
+            freed.add(w["branch"])
             continue
         # no --force: git removes a worktree whose only extra files are ignored (setup's links), and refuses one
         # that gained a modified or untracked file after the check above (during teardown, say)
@@ -654,10 +813,14 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
     base = base_ref(repo, remote, base_name)
     merge_tree = git_version(repo) >= MERGE_TREE_MIN
     keep = {base_name, remote_default(repo, remote) if has_remote else None} - {None}
-    task_branches = list(dict.fromkeys(s["task_branch"] for _, s in tasks if s.get("task_branch")))
+    # a /tempo:qa or /tempo:investigate task records a branch it looked at, never one it made: the PR author's head
+    # (a fork's name can even match an unrelated branch on the remote). Its tips still let a detached worktree go.
+    seen = list(dict.fromkeys(s["task_branch"] for _, s in tasks if s.get("task_branch")))
+    owned = [(i, s) for i, s in tasks if s.get("flow") not in NOT_OWNER_FLOWS]
+    task_branches = list(dict.fromkeys(s["task_branch"] for _, s in owned if s.get("task_branch")))
     have = local_branches(repo)
     work = {}  # task branch -> its work-order and repro branches
-    for _, s in tasks:
+    for _, s in owned:
         t = s.get("task_branch")
         if not t:
             continue
@@ -667,7 +830,10 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
         work[t] = [n for n in dict.fromkeys(names) if n not in task_branches]
     branches = set(task_branches) | {n for ns in work.values() for n in ns}
     print(f"# {' '.join(i for i, _ in tasks)}")
-    tips = [t for b in task_branches for t in task_tips(repo, b)]
+    for i, s in tasks:
+        if s.get("flow") in NOT_OWNER_FLOWS and s.get("task_branch") and s["task_branch"] not in task_branches:
+            print(f"KEPT {s['task_branch']} (flow {s['flow']} of {i}: a branch it looked at, not one TEMPO made)")
+    tips = [t for b in seen for t in task_tips(repo, b)]
     freed = finish_worktrees(repo, ids, others, branches, tips, wroot, base, merge_tree, cfg, dry)
     if worktrees_only:
         return
@@ -700,13 +866,13 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
                 git(repo, "branch", "-D", n)
                 print(f"DELETED {n} {tip[:10]} ({why})")
     prs = {}
-    for _, s in tasks:
+    for _, s in owned:
         b = s.get("task_branch")
         if b and b not in prs:
             pr = s.get("pr") if isinstance(s.get("pr"), (str, int)) else None
             prs[b] = gh_prs(repo, b, pr) if has_remote else ([], None)
     content = Content(repo, remote, base, base_name, merge_tree, task_branches, prs)
-    parent = tasks[0][1].get("task_branch")
+    parent = tasks[0][1].get("task_branch") if tasks[0][1].get("flow") not in NOT_OWNER_FLOWS else None
     # task branches, slices first and the parent last: the local branch, then its copy on the remote
     for b in reversed(task_branches):
         found, err = prs[b]

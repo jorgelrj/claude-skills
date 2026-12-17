@@ -119,6 +119,7 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 - You SHALL NOT change logic to make tests pass. Only mechanical conflict resolution.
 - You SHALL NOT skip, disable or delete tests.
 - You SHALL NOT push, force-push or touch the base branch.
+- Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
 
 ## Reply
 - `INTEGRATION: <path>  CHECK: PASS|FAIL`

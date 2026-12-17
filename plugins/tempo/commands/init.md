@@ -132,6 +132,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `tests.slow` | ci | default | set when a run shows a slow test file |
 | `limits.max_parallel_builders` | machine | ask | 5.13, 6.5 |
 | `limits.max_parallel_children` | machine | ask | 5.13, 6.5 |
+| `limits.max_parallel_tasks` | machine | default | fleet workers at once (`/tempo:fleet`); set in `config.local.yaml` when the machine runs a fleet |
 | `limits.review_rounds` | style | ask | 6.4 |
 | `limits.review_extensions` | style | default | |
 | `limits.narrow_fix_lines` | style | default | |
@@ -147,6 +148,20 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `limits.heavy_slots` | machine | ask | 5.13, 6.5 |
 | `limits.ci_rounds` | ci | ask | 5.10, 6.1 |
 | `limits.order_check` | style | ask | 6.4 |
+| `fleet.backend` | machine | default | `auto` picks hc, else tmux, else headless; set only to force one |
+| `fleet.permission_mode` | style | default | `bypassPermissions`; the guard hooks still apply (config 2.11) |
+| `fleet.models` | style | default | per lane; unset uses the account default |
+| `fleet.effort` | style | default | per lane; unset uses the account default |
+| `fleet.keep_plugins` | machine | default |  |
+| `fleet.ci_detach` | ci | default |  |
+| `fleet.limit_retries` | machine | default |  |
+| `fleet.limit_max_hours` | machine | default |  |
+| `fleet.limit_wait_minutes` | machine | default |  |
+| `fleet.on_limit` | machine | default | only when you switch accounts on a limit |
+| `fleet.max_usd` | machine | default | headless workers only |
+| `fleet.stall_minutes` | machine | default |  |
+| `fleet.poll_seconds` | machine | default |  |
+| `fleet.notify` | machine | default |  |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |
 | `distill.archive_days` | style | default | |
@@ -161,6 +176,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `qa.surfaces` | qa | infer | 5.9 |
 | `qa.accounts` | qa | infer | 5.9; real values in config.local.yaml |
 | `qa.seed` | qa | infer | 5.9 |
+| `qa.limitations` | qa | default | empty; add an entry, with why, once a service, account or device proves unreachable from this machine (config 2.8.6) |
 | `docs.paths` | docs | infer | 5.7.1 |
 | `docs.exclude` | docs | infer | 5.7.1 |
 | `docs.index` | docs | default | |

@@ -1,0 +1,255 @@
+// Pure functions of the TEMPO panel: tempo_dash.py's JSON in, rows, texts and notifications out.
+// tempo_dash.py decides each task's section (needs, running, done) and reason; nothing here judges a task again.
+
+import type { PanelMeta, PanelPr, PanelPrRow, PanelPrs, PanelSection, PanelTask } from '../../types'
+
+export const SECTIONS: readonly [PanelSection, string][] = [
+  ['needs', 'NEEDS YOU'],
+  ['running', 'RUNNING'],
+  ['done', 'DONE'],
+]
+
+type Obj = Record<string, unknown>
+const obj = (v: unknown): Obj => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : {})
+const str = (v: unknown): string => (typeof v === 'string' ? v : v == null ? '' : String(v))
+const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+const trim = (p: string): string => p.replace(/\/+$/, '')
+
+export function prNumber(url: string): string {
+  const m = /(\d+)\s*$/.exec(url)
+  return m?.[1] ?? '?'
+}
+
+// The PRs not recorded MERGED or CLOSED; a missing state is open, as tempo_state.py reads it.
+function openPrs(state: Obj, live: Obj): PanelPr[] {
+  const prs = Array.isArray(state.prs) ? state.prs : state.pr ? [{ url: state.pr }] : []
+  return prs
+    .map(obj)
+    .filter(e => str(e.url) && !['MERGED', 'CLOSED'].includes(str(e.state) || 'OPEN'))
+    .map(e => {
+      const url = str(e.url)
+      const look = obj(live[url])
+      const checks = obj(look.checks)
+      const trouble: string[] = []
+      if (str(look.state) === 'OPEN') {
+        if (Number(checks.fail) > 0) trouble.push('CI red')
+        if (look.mergeStateStatus === 'DIRTY') trouble.push('conflict')
+        else if (look.mergeStateStatus === 'BEHIND') trouble.push('behind its base')
+        if (look.reviewDecision === 'CHANGES_REQUESTED') trouble.push('changes requested')
+      }
+      return {
+        url,
+        number: prNumber(url),
+        trouble,
+        liveState: str(look.state) || null,
+        unverified: Object.keys(look).length > 0 && look.unverified !== false,
+      }
+    })
+}
+
+const SECTION_OF: Record<string, PanelSection> = { needs: 'needs', running: 'running', done: 'done' }
+
+// The body of `tempo_dash.py list --json` (or /api/tasks) as panel rows. A malformed row is skipped, never thrown on.
+export function toTasks(body: unknown): PanelTask[] {
+  const rows = list(obj(body).tasks).map(obj)
+  const byDir = new Map(rows.map(t => [trim(str(t.dir)), str(t.tag)]))
+  const parent = new Map<string, string>()
+  for (const t of rows) {
+    for (const ch of Object.values(obj(obj(t.state).children))) {
+      const kid = byDir.get(trim(str(obj(ch).folder)))
+      if (kid && kid !== str(t.tag)) parent.set(kid, str(t.tag))
+    }
+  }
+  const out: PanelTask[] = []
+  for (const t of rows) {
+    const s = obj(t.state)
+    const c = obj(t.criteria)
+    if (!str(t.tag) || !str(t.task)) continue
+    out.push({
+      tag: str(t.tag),
+      task: str(t.task),
+      dir: str(t.dir),
+      checkout: str(t.checkout),
+      title: str(s.title),
+      stage: str(s.stage),
+      status: str(s.status),
+      section: SECTION_OF[str(t.section)] ?? 'running',
+      reason: str(t.reason),
+      flow: str(s.flow),
+      lane: str(s.lane),
+      autopilot: s.autopilot === true,
+      next: str(s.next),
+      waiting: str(s.waiting),
+      waitingText: str(t.waiting_text).split('\n').slice(0, 8).join('\n'),
+      criteria: c.total ? `${str(c.met)}/${str(c.total)}` : '',
+      unmet: list(c.unmet).map(str),
+      issues: list(t.issues).map(i => str(obj(i).text)).filter(Boolean),
+      prs: openPrs(s, obj(t.pr_live)),
+      parent: parent.get(str(t.tag)) ?? null,
+      stageSince: str(s.stage_since),
+    })
+  }
+  return out
+}
+
+export function toPrs(body: unknown, at: number): PanelPrs {
+  const b = obj(body)
+  const rows: PanelPrRow[] = list(b.prs).map(obj).map(r => {
+    const l = obj(r.live)
+    const c = obj(l.checks)
+    const state = str(l.state)
+    const what = l.error && !state
+      ? 'state unknown'
+      : state === 'OPEN'
+        ? Number(c.fail) > 0 ? 'CI red' : Number(c.pending) > 0 ? 'CI pending' : 'CI green'
+        : state.toLowerCase()
+    return {
+      url: str(r.url),
+      repo: str(r.repo),
+      number: str(r.number),
+      task: str(r.task),
+      tag: str(r.tag),
+      depth: Math.max(0, Math.min(6, Number(r.depth) || 0)),
+      what: (l.isDraft ? 'draft, ' : '') + what,
+      trouble: list(r.trouble).map(str),
+      unverified: r.unverified === true,
+    }
+  })
+  return { at, error: '', rows, asked: Number(b.asked) || 0, answered: Number(b.answered) || 0 }
+}
+
+export function topLevel(tasks: PanelTask[], section: PanelSection): PanelTask[] {
+  const tags = new Set(tasks.map(t => t.tag))
+  return tasks.filter(t => t.section === section && !(t.parent && tags.has(t.parent)))
+}
+
+export function childrenOf(tasks: PanelTask[], tag: string): PanelTask[] {
+  return tasks.filter(t => t.parent === tag)
+}
+
+// The status line: what needs you and what runs; nothing when neither.
+export function statusText(tasks: PanelTask[]): string | undefined {
+  const needs = topLevel(tasks, 'needs')
+  const running = topLevel(tasks, 'running').length
+  if (!needs.length && !running) return undefined
+  const parts = []
+  if (needs.length) parts.push(`${needs.length} needs you` + (needs.length === 1 ? ` (${needs[0]?.task ?? ''})` : ''))
+  if (running) parts.push(`${running} running`)
+  return 'TEMPO ' + parts.join(' · ')
+}
+
+export type Seen = { status: string; section: PanelSection; reason: string }
+export type Note = { key: string; text: string }
+
+export function seenOf(tasks: PanelTask[]): Record<string, Seen> {
+  const out: Record<string, Seen> = {}
+  for (const t of tasks) out[t.tag] = { status: t.status, section: t.section, reason: t.reason }
+  return out
+}
+
+// Notifications for changes seen while watching: none on the first read, none for a task seen for the first time, and
+// no "waits on you" for a task this session runs (its own chat already asks). A workspace parent's session runs its
+// children too. One child stop gives one note: a parent that moved to NEEDS YOU only because of a child (tempo_dash.py's
+// reason "child X: ...") gives none when the child gave its own, or when this session runs that parent.
+export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], owned: ReadonlySet<string>): Note[] {
+  if (!prev) return []
+  const out: Note[] = []
+  const byTag = new Map(tasks.map(t => [t.tag, t]))
+  const isMine = (t: PanelTask): boolean => {
+    if (owned.has(trim(t.dir))) return true
+    const up = t.parent ? byTag.get(t.parent) : undefined
+    return up ? owned.has(trim(up.dir)) : false
+  }
+  // Parents a child already spoke for in this pass, by a note or by its owning session's own chat.
+  const spoken = new Set<string>()
+  const later: PanelTask[] = []
+  for (const t of tasks) {
+    const was = prev[t.tag]
+    if (!was || (was.status === t.status && was.section === t.section && was.reason === t.reason)) continue
+    const mine = isMine(t)
+    if (t.status === 'WAITING-ON-JORGE' && was.status !== t.status) {
+      if (!mine) out.push({ key: t.tag, text: `${t.task} waits on you: ${t.reason}` })
+      if (t.parent) spoken.add(t.parent)
+    } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED'].includes(t.status)) {
+      out.push({ key: t.tag, text: `${t.task} ${t.status.toLowerCase()}: ${t.reason}` })
+      if (t.parent) spoken.add(t.parent)
+    } else if (t.section === 'needs' && was.section !== 'needs' && !(mine && t.status === 'WAITING-ON-JORGE')) {
+      if (t.reason.startsWith('child ')) later.push(t)
+      else {
+        out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+        if (t.parent) spoken.add(t.parent)
+      }
+    }
+  }
+  for (const t of later) {
+    if (spoken.has(t.tag) || isMine(t)) continue
+    out.push({ key: t.tag, text: `${t.task} needs you: ${t.reason}` })
+  }
+  return out
+}
+
+// What the Resume and Follow-up actions put in the prompt box. Nothing runs until the person sends it.
+export function resumeFill(t: PanelTask): string {
+  return `/tempo:resume ${t.task} `
+}
+
+export function followUpFill(t: PanelTask): string {
+  const trouble = t.prs.filter(p => p.trouble.length).map(p => `PR #${p.number}: ${p.trouble.join(', ')}`)
+  const unmet = t.unmet.length ? [`criteria not met: ${t.unmet.join(', ')}`] : []
+  const cause = [...trouble, ...unmet].join('; ')
+  return `/tempo:resume ${t.task} ${cause ? 'fix ' + cause + '. ' : ''}`
+}
+
+export function canResume(t: PanelTask): boolean {
+  return t.status !== 'DONE' || t.section === 'needs'
+}
+
+export function fit(text: string, width: number): string {
+  const w = Math.max(4, width)
+  const one = text.replace(/\s+/g, ' ').trim()
+  return one.length <= w ? one : one.slice(0, w - 1) + '…'
+}
+
+function line(t: PanelTask): string {
+  const bits = [`${t.task} (${t.checkout}) ${t.stage}/${t.status}: ${t.reason}`]
+  if (t.title) bits.push(`"${t.title}"`)
+  if (t.criteria) bits.push(`criteria ${t.criteria}`)
+  if (t.prs.length) bits.push(t.prs.map(p => `PR #${p.number}${p.trouble.length ? ' (' + p.trouble.join(', ') + ')' : ''}`).join(' '))
+  return bits.join(' · ')
+}
+
+// The read-only tool's answer: every task by section, or one task in detail.
+export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): string {
+  if (meta.isMissing) return 'TEMPO panel: tempo_dash.py was not found next to the tempo plugin, so no task can be read.'
+  if (!meta.at) return `TEMPO panel: no read yet${meta.error ? ' (' + meta.error + ')' : ''}.`
+  const age = meta.error ? ` The last read failed: ${meta.error}.` : ''
+  if (id) {
+    const t = tasks.find(x => x.task === id || x.tag === id)
+    if (!t) return `No listed TEMPO task ${id}. Listed: ${tasks.map(x => x.task).join(', ') || 'none'}.${age}`
+    const out = [
+      line(t),
+      `Folder: ${t.dir}`,
+      `Flow ${t.flow || '?'}, lane ${t.lane || '?'}, autopilot ${t.autopilot ? 'on' : 'off'}`,
+    ]
+    if (t.next) out.push(`Next: ${t.next}`)
+    if (t.waiting) out.push(`Waiting on: ${t.waiting}` + (t.waitingText ? '\n' + t.waitingText : ''))
+    if (t.unmet.length) out.push(`Criteria not met: ${t.unmet.join(', ')}`)
+    if (t.issues.length) out.push(`Issues: ${t.issues.join('; ')}`)
+    for (const p of t.prs) out.push(`PR ${p.url}${p.liveState ? ' ' + p.liveState : ''}${p.unverified ? ' (unverified)' : ''}`)
+    const kids = childrenOf(tasks, t.tag)
+    if (kids.length) out.push('Children: ' + kids.map(k => `${k.task} ${k.stage}/${k.status}`).join(', '))
+    out.push(`Resume with /tempo:resume ${t.task} [answer]`)
+    return out.join('\n') + age
+  }
+  const out: string[] = []
+  for (const [key, title] of SECTIONS) {
+    const top = topLevel(tasks, key)
+    if (!top.length) continue
+    out.push(title)
+    for (const t of top) {
+      out.push('- ' + line(t))
+      for (const k of childrenOf(tasks, t.tag)) out.push('  - ' + line(k))
+    }
+  }
+  return (out.length ? out.join('\n') : 'No TEMPO task running or changed in the last 24 hours.') + age
+}

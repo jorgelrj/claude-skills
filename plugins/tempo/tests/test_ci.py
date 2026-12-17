@@ -311,7 +311,7 @@ class Stub(StubBase):
 
     def test_watch_survives_gh_that_does_not_answer(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n")
-        self.assertIn("TIMEOUT: pending (gh did not answer", self.ci("watch", "--poll", "0.1", "--max", "0.1"))  # one blip
+        self.assertIn("TIMEOUT: pending (gh did not answer", self.ci("watch", "--poll", "0.1", "--max", "0.05"))  # one blip: --max under --poll, so the first look is the last
         self.assertIn("ERROR: gh did not answer in the window: gh pr view: connection refused",
                       self.ci("watch", "--poll", "0.05", "--max", "0.3"))
 
@@ -533,3 +533,44 @@ class Settle(StubBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Snapshot(StubBase):
+    def snap(self, *args, code=0):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "snapshot", *map(str, args)],
+                           capture_output=True, text=True, env=self.env, timeout=60, cwd=self.tmp)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_one_look_per_pr_with_buckets_and_no_write(self):
+        self.put("pr-7.json", {**PR, "mergeStateStatus": "BEHIND", "reviewDecision": "CHANGES_REQUESTED", "baseRefName": "main"})
+        self.put("checks-7.json", [{"name": "lint", "bucket": "pass"}, {"name": "unit", "bucket": "fail"},
+                                   {"name": "e2e", "bucket": "pending"}, {"name": "old", "bucket": "cancel"}])
+        self.put("checks-7.exit", "1")
+        self.put("pr-8.json", {**PR, "state": "MERGED", "url": "https://x/pull/8"})
+        before = sorted(p.name for p in self.tmp.iterdir())
+        snap = json.loads(self.snap("--pr", "7", "--pr", "8", "--json"))
+        self.assertEqual((snap["asked"], snap["answered"]), (2, 2))
+        e = snap["prs"]["7"]
+        self.assertEqual((e["state"], e["mergeStateStatus"], e["reviewDecision"], e["error"]), ("OPEN", "BEHIND", "CHANGES_REQUESTED", None))
+        self.assertEqual(e["checks"], {"pass": 1, "fail": 2, "pending": 1, "skipping": 0})
+        self.assertEqual(e["red"], ["unit", "old"])
+        self.assertEqual(snap["prs"]["8"]["state"], "MERGED")
+        calls = (self.tmp / "calls.txt").read_text().splitlines()
+        self.assertFalse([c for c in calls if c.startswith("pr checks 8")])  # a merged PR's checks are not read
+        self.assertTrue(all(c.split()[:2] in (["pr", "view"], ["pr", "checks"]) for c in calls))  # reads only
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), sorted(before + ["calls.txt"]))
+        text = self.snap("--pr", "7")
+        self.assertIn("PR 7: OPEN  merge BEHIND  review CHANGES_REQUESTED  green 1  pending 1  red 2", text)
+        self.assertTrue(text.rstrip().endswith("SNAPSHOT: asked 1  answered 1"))
+
+    def test_gh_that_does_not_answer_is_unverified(self):
+        (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n")
+        snap = json.loads(self.snap("--pr", "7", "--pr", "9", "--json"))
+        self.assertEqual((snap["asked"], snap["answered"]), (2, 0))
+        self.assertIn("Bad credentials", snap["prs"]["7"]["error"])
+        self.assertEqual(set(snap["prs"]["9"]), {"error"})
+        self.assertIn("UNVERIFIED 7: gh pr view: HTTP 401: Bad credentials", self.snap("--pr", "7"))
+
+    def test_repo_pairs_with_pr(self):
+        self.snap("--pr", "7", "--pr", "8", "--repo", ".", "--repo", ".", "--repo", ".", code=1)

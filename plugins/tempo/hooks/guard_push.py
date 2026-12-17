@@ -38,7 +38,7 @@ option. The session lookup runs only once a push or `gh pr merge` is found, and 
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
-so a broken hook never blocks every Bash command. Forge branch protection is the backstop (README).
+so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md).
 """
 import functools
 import json
