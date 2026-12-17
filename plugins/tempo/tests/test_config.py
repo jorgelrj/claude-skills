@@ -571,8 +571,8 @@ class Config(unittest.TestCase):
         docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
         out = docs()
         self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"], out["files"]),
-                         ("docs", "docs/adr", False, True, []))
-        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], "docs/adr")
+                         (".tempo/docs", ".tempo/docs/adr", False, True, []))  # 0.45.0: a local home by default
+        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], ".tempo/docs/adr")
         for f in ("README.md", "docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md",
                   "decisions/0001-d.md", "src/a.py"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
@@ -594,7 +594,7 @@ class Config(unittest.TestCase):
         self.write(OLD + "docs:\n  adr: decisions\n")
         self.assertEqual((docs()["adr"], rel()), ("decisions", ["decisions/0001-d.md"]))  # a set adr alone: listed alone
         rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
-        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), ("docs", "default"))
+        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), (".tempo/docs", "default"))
         self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["file"]), ("decisions", "config"))
         for bad, msg in (("home: 3", "docs.home: 3 is not of type 'string'"), ("update: maybe", "'maybe' is not of type 'boolean'"),
                          ("home: ../other", "SHALL be a folder inside the repo"), ("adr: /abs/adr", "SHALL be a folder inside the repo"),
@@ -658,6 +658,79 @@ class Config(unittest.TestCase):
         (self.repo / "docs/index.md").write_text("# Docs\n" + stamp)
         self.assertTrue(docs()["home_active"])
 
+    def test_a_docs_home_s_acks_file_is_no_code(self):
+        self.write(OLD + "docs:\n  home: docs\n")
+        self.assertIn("BARS: NONE", self.cfg("bars", "--paths", "docs/a.md", "docs/.acks.json"))
+        self.assertNotIn("BARS: NONE", self.cfg("bars", "--paths", "docs/a.md", "app/.acks.json"))
+
+    def test_the_default_home_is_local_read_from_the_disk_and_a_worktree_reads_the_main_checkout_s(self):
+        docs = lambda *a, repo=None: json.loads(subprocess.run(
+            [*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo or self.repo), "docs", "--format", "json", *a],
+            capture_output=True, text=True, env=self.env, check=True).stdout)
+        home = self.repo / ".tempo" / "docs"
+        out = docs()
+        self.assertEqual((out["home"], out["home_abs"], out["home_local"], out["legacy_home"], out["scope"], out["layers"]),
+                         (".tempo/docs", str(home), True, False, "", [{"role": "repo", "home_abs": str(home), "active": False}]))
+        self.write(OLD + "docs:\n  home: .tempo/handbook\n")
+        self.assertIn("PASS", self.cfg("check"))  # a home under .tempo/ is a folder inside the repo
+        self.write(OLD)
+        (home / "adr").mkdir(parents=True)
+        (home / "index.md").write_text("# Docs\n\n<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        (home / "arch.md").write_text("x")
+        (home / "adr" / "0001-x.md").write_text("x")
+        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*g, "add", "app", ".gitignore"], check=True)
+        subprocess.run([*g, "commit", "-qm", "one"], check=True)
+        want = [str(home / f) for f in ("index.md", "arch.md", "adr/0001-x.md")]
+        for args in ((), ("--ref", "HEAD")):  # git holds no copy: the disk's docs, whatever --ref says
+            out = docs(*args)
+            self.assertEqual((out["files"], out["home_active"]), (want, True), args)
+        wt = self.tmp / "wt"
+        subprocess.run([*g, "worktree", "add", "-q", str(wt)], check=True)
+        out = docs("--ref", "HEAD", repo=wt)  # a task worktree has no .tempo/docs: the main checkout's
+        self.assertEqual((out["home"], out["home_abs"], out["home_active"], out["files"]),
+                         (".tempo/docs", str(home), True, want))
+        (self.repo / "app" / "notes").mkdir()
+        (self.repo / ".gitignore").write_text(".fvm\nnotes/\n")
+        self.write(OLD + "docs:\n  home: app/notes\n")
+        self.assertTrue(docs()["home_local"])  # a gitignored folder is a local home too
+        self.write(OLD + "docs:\n  home: app\n")
+        self.assertFalse(docs()["home_local"])
+        self.assertEqual(docs(repo=self.repo / "app")["scope"], "app")  # a package of a monorepo: its path
+
+    def test_a_tempo_docs_home_from_before_0_45_stays_the_home_until_docs_home_is_set(self):
+        docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
+        (self.repo / "docs" / "adr").mkdir(parents=True)
+        (self.repo / "docs" / "index.md").write_text("# Docs\n<!-- tempo-docs: building -->\n")
+        out = docs()
+        self.assertEqual((out["home"], out["adr"], out["legacy_home"], out["home_local"], out["home_abs"]),
+                         ("docs", "docs/adr", True, False, str(self.repo / "docs")))
+        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.home", "--format", "json"))}
+        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), ("docs", "default"))
+        self.write(OLD + "docs:\n  adr: {svc: svc/adr}\n")  # an area map without "*": the default follows the home
+        self.assertEqual((docs()["adr"], docs()["legacy_home"]), ("docs/adr", True))
+        self.write(OLD + "docs:\n  home: docs\n")  # pinned: no longer the legacy rule (no move offer)
+        self.assertEqual((docs()["home"], docs()["legacy_home"]), ("docs", False))
+        self.write(OLD + "docs:\n  home: .tempo/docs\n")
+        self.assertEqual((docs()["home"], docs()["adr"], docs()["legacy_home"]), (".tempo/docs", ".tempo/docs/adr", False))
+        self.write(OLD)
+        (self.repo / "docs" / "index.md").write_text("# Plain docs\n")  # a docs/ TEMPO never built: not a home
+        self.assertEqual((docs()["home"], docs()["legacy_home"]), (".tempo/docs", False))
+        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        (self.repo / "docs" / "index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        subprocess.run([*g, "add", "docs"], check=True)
+        subprocess.run([*g, "commit", "-qm", "docs"], check=True)
+        (self.repo / "docs" / "index.md").write_text("# moved away\n")
+        self.assertEqual((docs()["home"], docs("--ref", "HEAD")["home"]), (".tempo/docs", "docs"))  # --ref: the commit's
+
+    def test_docs_layers_put_the_workspace_s_docs_first(self):
+        (self.tmp / ".tempo" / "docs").mkdir(parents=True)
+        (self.tmp / ".tempo" / "docs" / "index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
+        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
+        out = json.loads(self.cfg("docs", "--format", "json"))
+        self.assertEqual(out["layers"], [{"role": "workspace", "home_abs": str(self.tmp / ".tempo" / "docs"), "active": True},
+                                         {"role": "repo", "home_abs": str(self.repo / ".tempo" / "docs"), "active": False}])
+
     def test_workspace_excludes_match_the_whole_path_from_their_root(self):
         for f in ("docs/index.md", "docs/old/migration.md", "docs/README.md", "docs/sub/README.md"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
@@ -718,13 +791,13 @@ class Config(unittest.TestCase):
         rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.adr", "--format", "json"))}
         self.assertEqual(rows["docs.adr"]["value"]["services/api"], "services/api/adr")
         self.write(OLD + "docs:\n  adr: {services/api: services/api/adr}\n")  # no "*": the default is <home>/adr
-        self.assertEqual((docs()["adr"], len(docs()["adr_areas"])), ("docs/adr", 1))
+        self.assertEqual((docs()["adr"], len(docs()["adr_areas"])), (".tempo/docs/adr", 1))
         self.assertEqual(json.loads(self.cfg("docs", "--format", "json"))["adr_areas"], [{"area": "services/api", "adr": "services/api/adr"}])
         self.write(OLD + "docs:\n  home: notes\n  adr: notes/adr\n")  # an ADR folder inside the home is fine
         self.assertIn("PASS", self.cfg("check"))
-        for bad, msg in (("adr: docs", "docs.adr: 'docs' is the docs home 'docs'"),
+        for bad, msg in (("home: docs\n  adr: docs", "docs.adr: 'docs' is the docs home 'docs'"),
                          ("home: docs/project\n  adr: docs", "docs.adr: 'docs' holds the docs home 'docs/project'"),
-                         ("adr: {'*': docs/adr, svc: docs}", "docs.adr: 'docs' is the docs home"),
+                         ("home: docs\n  adr: {'*': docs/adr, svc: docs}", "docs.adr: 'docs' is the docs home"),
                          ("adr: {../x: x/adr}", "key '../x' SHALL be a code path prefix inside the repo"),
                          ("adr: {.: x/adr}", "key '.' SHALL be a code path prefix"),
                          ("adr: {a: a/adr, b: ./a/adr}", "share the folder"),

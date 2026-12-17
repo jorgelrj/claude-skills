@@ -49,7 +49,8 @@ Commands:
   bars    [--paths P ...] [--critical] [--final]
                                          print the bars an integrate runs: BARS: FULL|NARROW and why. NONE, and
                                          nothing more, when every path is docs, images or LICENSE (plus
-                                         gates.no_code_paths) and none is in gates.full_paths. With
+                                         gates.no_code_paths and the docs home's .acks.json) and none is in
+                                         gates.full_paths. With
                                          gates.full_bars: verify it is NARROW, plus a DEFERRED: line when the
                                          change would have run the whole suite. With gates.full_bars: ci it is
                                          LOCAL plus a DEFERRED: ci line. Then one ALWAYS: line per
@@ -72,9 +73,20 @@ Commands:
                                          docs.home and the ADR folders when the home is active or set), index
                                          files first. json: rules, files (absolute), home and adr (repo-relative;
                                          adr the default folder), adr_areas ([{area, adr}], longest prefix first),
-                                         home_active and update. --ref: the repo's files and the home's stamp
-                                         come from commit C, never the working tree; a workspace root that
-                                         is not a git repo runs it without --ref
+                                         home_active and update; home_abs (absolute), home_local (true for a
+                                         LOCAL home: under .tempo/ or gitignored, so git keeps no copy; in a
+                                         linked worktree that does not hold it, home_abs is the main
+                                         checkout's), scope (--repo's path inside its git repo: "" at the top,
+                                         "packages/api" for a package of a monorepo), legacy_home and layers
+                                         ([{role: workspace|repo, home_abs, active}]: the workspace's
+                                         <root>/.tempo/docs first when the repo is in a workspace and that
+                                         folder exists, then the repo's home). docs.home defaults to .tempo/docs
+                                         at the git toplevel; when no block sets it and docs/index.md holds the
+                                         /tempo:docs stamp or building line (a home from before 0.45.0), the
+                                         home is docs and legacy_home is true. --ref: the repo's files and the
+                                         home's stamp come from commit C, never the working tree, except a
+                                         LOCAL home's, always read from the disk; a workspace root that is not a
+                                         git repo runs it without --ref
   migrate FILE                           convert a legacy .tempo/config.md to YAML on stdout
   ticket  --text REQUEST                 print the ticket the request names first and its tracker
                                          (task.trackers, else task.tracker and task.ticket_pattern)
@@ -148,7 +160,8 @@ WORKSPACE_FILE = Path(".tempo/workspace.yaml")
 DOC_SUFFIXES = {".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"}
 DOC_SKIP_DIRS = {".git", ".tempo", "node_modules", "build", "dist", "target", ".dart_tool", ".idea", ".gradle", ".venv", "venv", "__pycache__"}
 DEFAULT_INDEX = ["index.md", "README.md"]
-DEFAULT_HOME = "docs"  # /tempo:docs writes here; docs.adr defaults to <home>/adr
+DEFAULT_HOME = ".tempo/docs"  # /tempo:docs writes here (local: git keeps no copy); docs.adr defaults to <home>/adr
+LEGACY_HOME = "docs"  # the default before 0.45.0: still the home when no block sets one and docs/index.md is TEMPO's
 REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
 HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
 BUILDING_MARK = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")  # a build in progress: the home is not active yet
@@ -690,6 +703,9 @@ def resolve(repo_arg):
         info["warnings"].append(f"git.branch '{br}' fixes the prefix: bug fixes and chores get '{br.split('/', 1)[0]}/' too. "
                                 "Use '{type}/...' (and git.branch_types for words like feature/ or bugfix/).")
     merged["docs"] = merge_docs(doc_layers)
+    merged["docs"]["legacy_home"] = False
+    if repo and legacy_home(repo):
+        default_home(merged["docs"], LEGACY_HOME, True)
     if "adr" not in merged["docs"]["explicit"]:
         info["_followed"].add("docs.adr")  # <home>/adr: it moves with docs.home, so a new home never makes it CHANGED
     if repo:
@@ -805,11 +821,13 @@ class DocTree:
 
 
 def index_text(repo, home, ref=None):
-    """<home>/index.md from the disk or from commit ref; None when there is none."""
-    if ref:
+    """<home>/index.md from the disk or from commit ref; None when there is none. A LOCAL home is always read from
+    the disk, where home_place puts it: git holds no copy of it."""
+    place, local = home_place(repo, home)
+    if ref and not local:
         r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{home}/index.md"], capture_output=True)
         return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
-    index = Path(repo) / home / "index.md"
+    index = place / "index.md"
     try:
         return index.read_text(encoding="utf-8", errors="replace") if index.is_file() else None
     except OSError:
@@ -818,16 +836,76 @@ def index_text(repo, home, ref=None):
 
 def home_active(repo, home, ref=None):
     """True when <home>/index.md holds the /tempo:docs stamp line and no building line: only a finished
-    /tempo:docs build makes a home active. With ref, the index.md of that commit."""
+    /tempo:docs build makes a home active. With ref, the index.md of that commit (a LOCAL home: the disk's)."""
     lines = (index_text(repo, home, ref) or "").splitlines()
     return not any(BUILDING_MARK.search(l) for l in lines) and any(HOME_MARK.search(l) for l in lines)
 
 
+def index_is_tempo(index):
+    """True when an index.md holds the /tempo:docs stamp line or the building line."""
+    try:
+        text = index.read_text(encoding="utf-8", errors="replace") if index.is_file() else ""
+    except OSError:
+        return False
+    return bool(HOME_MARK.search(text) or BUILDING_MARK.search(text))
+
+
+def legacy_home(repo, ref=None):
+    """True when <repo>/docs is a TEMPO docs home from before 0.45.0 (its index.md holds the stamp or the building
+    line): with no docs.home set, it stays the home. With ref, the index.md of that commit."""
+    if not ref:
+        return index_is_tempo(Path(repo) / LEGACY_HOME / "index.md")
+    r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{LEGACY_HOME}/index.md"], capture_output=True)
+    text = r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+    return bool(HOME_MARK.search(text) or BUILDING_MARK.search(text))
+
+
+def default_home(docs, home, legacy):
+    """Put the default home (and the ADR folder that follows it) in a merged docs block no block set home in."""
+    if "home" in docs.get("explicit", []):
+        return
+    docs["home"], docs["legacy_home"] = home, legacy
+    if "adr" not in docs["explicit"] or (docs.get("adr_map") and "*" not in docs["adr_map"]):
+        docs["adr"] = f"{home}/adr"
+
+
+def main_checkout(repo):
+    """The main checkout of a linked worktree, else None."""
+    try:
+        common = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    main = Path(common).parent.resolve()
+    return main if Path(common).name == ".git" and main != Path(repo).resolve() else None
+
+
+def is_local_folder(repo, rel):
+    """True for a repo-relative docs folder git does not track: under .tempo/, or gitignored."""
+    if ".tempo" in Path(rel).parts:
+        return True
+    try:
+        return subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--", rel], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def home_place(repo, rel):
+    """(absolute folder, local) of a repo-relative docs folder. A LOCAL one in a linked worktree that does not hold
+    it is the main checkout's: a worktree holds no untracked file."""
+    place, local = Path(repo) / rel, is_local_folder(repo, rel)
+    if local and not place.is_dir():
+        main = main_checkout(repo)
+        if main and (main / rel).is_dir():
+            place = main / rel
+    return place, local
+
+
 def merge_docs(layers):
     """Combine docs blocks. Paths add up; index, rules, home, adr and update come from the last block that sets them.
-    home and adr stay repo-relative; adr defaults to <home>/adr. adr may be a map of code path prefix to folder,
-    "*" the default: adr is then that default and adr_areas the rest, longest prefix first. explicit names the
-    ones a block set."""
+    home and adr stay repo-relative; home defaults to .tempo/docs (default_home may put the legacy docs there), adr
+    to <home>/adr. adr may be a map of code path prefix to folder, "*" the default: adr is then that default and
+    adr_areas the rest, longest prefix first. explicit names the ones a block set."""
     out = {"sources": [], "index": list(DEFAULT_INDEX), "rules": True, "home": DEFAULT_HOME, "adr": None, "adr_map": None,
            "update": True, "explicit": []}
     for root, block in layers:
@@ -915,7 +993,14 @@ def expand_docs(docs, repo=None, ref=None):
                    if repo.is_relative_to(Path(src["root"])) for x in src["exclude"]]
         adrs = tuple(adr_folders(docs)) if with_home or "adr" in explicit else ()
         for rel in ((home,) if with_home else ()) + adrs:
-            if rel and tree.is_dir(repo / rel):
+            if not rel:
+                continue
+            place, local = home_place(repo, rel)
+            if local:  # git keeps no copy: the disk's, whatever ref says
+                found += [f.resolve() for f in (_walk_docs(place) if place.is_dir() else ())
+                          if not any(_matches((repo / rel / f.relative_to(place)).relative_to(root).as_posix(), x, a)
+                                     for root, x, a in exclude)]
+            elif tree.is_dir(repo / rel):
                 found += [f.resolve() for f in tree.walk(repo / rel)
                           if not any(_matches(f.relative_to(root).as_posix(), x, a) for root, x, a in exclude)]
     seen, unique = set(), []
@@ -1352,7 +1437,8 @@ NO_CODE_PATHS = ["*.md", "docs/*.rst", "docs/*.txt", "docs/*.adoc", "*.png", "*.
 def no_code_change(cfg, paths):
     """True when paths is not empty and every path is outside code: in the no-code set and in no gates.full_paths glob."""
     gates = cfg.get("gates") or {}
-    pats = NO_CODE_PATHS + list(gates.get("no_code_paths") or [])
+    home = (cfg.get("docs") or {}).get("home") if isinstance(cfg.get("docs"), dict) else None
+    pats = NO_CODE_PATHS + list(gates.get("no_code_paths") or []) + ([f"{home}/.acks.json"] if home else [])
     full = gates.get("full_paths") or []
     return bool(paths) and all(any(_matches(f, p) for p in pats) and not any(_matches(f, p) for p in full)
                                for f in paths)
@@ -1593,6 +1679,8 @@ def key_rows(cfg, info, prefixes=()):
         old = rec.get("value")
         same = old == value or (key in info.get("_followed", ()) and
                                 (old == get_path(cfg, key) or rec.get("source") == "default"))
+        if key == "docs.home" and rec.get("source") == "default" and "home" not in (cfg.get("docs") or {}).get("explicit", []):
+            same = True  # the built-in default moved (docs -> .tempo/docs in 0.45.0): still the default
         if not rec:
             flag = "UNRECORDED"
         elif not same:
@@ -2024,6 +2112,8 @@ def main(argv=None):
             docs, repo = cfg.get("docs") or {}, info["repo"]
             if a.ref and not repo:
                 raise ConfigError("docs --ref: not inside a git repository; a workspace root runs docs without --ref")
+            if repo and a.ref:  # the legacy rule reads the commit's docs/index.md too
+                default_home(docs, *((LEGACY_HOME, True) if legacy_home(repo, a.ref) else (DEFAULT_HOME, False)))
             files = expand_docs(docs, repo, a.ref)
             tree = DocTree(repo, a.ref)
             for src in (cfg.get("docs") or {}).get("sources", []):
@@ -2033,10 +2123,22 @@ def main(argv=None):
                         sys.stderr.write(f"WARN: docs path not found{' in ' + a.ref if a.ref else ''}: {p}\n")
             if a.format == "json":
                 home, adr = (docs.get("home"), docs.get("adr")) if repo else (None, None)
+                place, local = home_place(repo, home) if home else (None, False)
+                active = bool(home) and home_active(repo, home, a.ref)
+                start = Path(a.repo or ".").resolve()
+                scope = start.relative_to(Path(repo)).as_posix() if repo and start.is_relative_to(Path(repo)) else ""
+                layers = []
+                ws = Path(info["workspace"]) / DEFAULT_HOME if info.get("workspace") else None
+                if ws and ws.is_dir():
+                    layers.append({"role": "workspace", "home_abs": str(ws), "active": home_active(ws.parent.parent, DEFAULT_HOME)})
+                if home:
+                    layers.append({"role": "repo", "home_abs": str(place), "active": active})
                 print(json.dumps({"rules": docs["rules"], "files": [str(f) for f in files], "home": home, "adr": adr,
                                   "adr_areas": docs.get("adr_areas", []) if repo else [],
-                                  "home_active": bool(home) and home_active(repo, home, a.ref),
-                                  "update": docs.get("update", True)}, indent=2, ensure_ascii=False))
+                                  "home_active": active, "update": docs.get("update", True),
+                                  "home_abs": str(place) if place else None, "home_local": local,
+                                  "scope": "" if scope == "." else scope, "legacy_home": bool(docs.get("legacy_home")),
+                                  "layers": layers}, indent=2, ensure_ascii=False))
             else:
                 print("\n".join(str(f) for f in files))
             return 0
