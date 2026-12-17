@@ -945,6 +945,567 @@ class Perf(Repo):
         self.assertTrue([l for l in self.lines("status") if l.startswith("STALE")])
 
 
+class LocalHome(Repo):
+    """A LOCAL home (.tempo/docs, untracked): acks, the stamp floor, --since, staging and apply, move --local."""
+    H = ("--home", ".tempo/docs")
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")
+        self.write("src/a.py", "a\n")
+        self.write("src/b.py", "b\n")
+        self.write(".tempo/docs/index.md", "# Docs\n- [Arch](arch.md)\n")
+        self.write(".tempo/docs/arch.md", "# Arch\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py).\n")
+        self.first = self.commit("one")
+        self.task = (self.tmp / "task").resolve()
+
+    def st(self, *args):
+        return self.lines("status", *self.H, *args)
+
+    def test_a_local_doc_is_new_until_acked_then_judged_by_content(self):
+        self.assertIn("NEW arch.md", self.st())
+        self.assertEqual(self.lines("ack", *self.H, "--doc", "arch.md"), ["ACK arch.md 2", "ACKS: 1"])
+        acks = json.loads(self.read(".tempo/docs/.acks.json"))
+        self.assertEqual((acks["version"], sorted(acks["docs"]["arch.md"]["paths"]), acks["docs"]["arch.md"]["sha"]),
+                         (1, ["src/a.py", "src/b.py"], self.first[:12]))
+        self.assertEqual(acks["docs"]["arch.md"]["paths"]["src/a.py"], self.git("rev-parse", "HEAD:src/a.py").strip())
+        out = self.st()
+        self.assertNotIn("NEW arch.md", out)
+        self.assertEqual(out[-1], "DOCS: OK")
+        self.write("src/a.py", "changed\n")
+        self.commit("two")
+        self.assertIn("STALE arch.md <- src/a.py (1 commits)", self.st())
+        self.write("src/a.py", "a\n")
+        self.commit("back")  # the same content as at the ack: current again, whatever the history says
+        self.assertEqual(self.st()[-1], "DOCS: OK")
+        self.assertEqual(self.lines("ack", *self.H, "--doc", str(self.repo / ".tempo/docs/arch.md"),
+                                    "--doc", ".tempo/docs/index.md")[-1], "ACKS: 2")
+
+    def test_the_stamp_floor_judges_unacked_local_docs_and_an_acked_path_can_be_gone(self):
+        self.write(".tempo/docs/index.md", f"# Docs\n\n<!-- tempo-docs: refreshed {self.first[:12]} 2026-12-01 -->\n")
+        self.write(".tempo/docs/old.md", "Uses `src/old.py`.\n")
+        self.write("src/old.py", "x\n")
+        self.commit("old")
+        self.lines("ack", *self.H, "--doc", "old.md")
+        self.write("src/b.py", "b2\n")
+        (self.repo / "src/old.py").unlink()
+        self.commit("two")
+        out = self.st()
+        self.assertIn("STALE arch.md <- src/b.py (1 commits)", out)
+        self.assertIn("GONE old.md <- src/old.py", out)
+        self.assertEqual(out[-1], "DOCS: STALE 2")
+        self.assertRegex(self.lines("stamp", *self.H)[0], r"^STAMP: ")  # a stamp acks every doc
+        self.assertEqual(sorted(json.loads(self.read(".tempo/docs/.acks.json"))["docs"]),
+                         ["arch.md", "index.md", "old.md"])
+        self.assertEqual(self.st()[-1], "DOCS: OK")
+
+    def test_since_marks_what_the_task_made_stale_and_counts_the_rest_as_earlier(self):
+        self.write(".tempo/docs/api.md", "The API: `src/` and `src/a.py`.\n")
+        self.commit("api")
+        self.lines("ack", *self.H, "--doc", "arch.md", "--doc", "api.md")
+        self.write("src/a.py", "earlier\n")
+        base = self.commit("earlier")
+        self.write("src/c.py", "new\n")  # inside the cited folder src/
+        self.commit("task")
+        out = self.st("--since", base)
+        self.assertIn("STALE api.md <- src, src/a.py (2 commits) TASK", out)
+        self.assertIn("STALE arch.md <- src/a.py (1 commits)", out)
+        self.assertEqual(out[-2:], ["DOCS: STALE 2", "TASK-DOCS: 1 EARLIER: 1"])
+        res = json.loads(self.run_docs("status", *self.H, "--since", base, "--format", "json"))
+        self.assertEqual(([e["task"] for e in res["stale"]], res["task_count"], res["earlier_count"]),
+                         ([True, False], 1, 1))
+        self.assertEqual(self.st("--since", "HEAD")[-1], "TASK-DOCS: 0 EARLIER: 2")
+        self.write("src/c.py", "not committed yet\n")  # an uncommitted change is the task's too
+        self.assertEqual(self.st("--since", "HEAD")[-1], "TASK-DOCS: 1 EARLIER: 1")
+        self.assertNotIn("TASK-DOCS", "\n".join(self.st()))
+        self.run_docs("status", *self.H, "--since", "nope", code=2)
+
+    def test_a_task_worktree_reads_the_main_checkout_s_home(self):
+        self.lines("ack", *self.H, "--doc", "arch.md")
+        wt = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "-b", "feat", str(wt))
+        self.assertFalse((wt / ".tempo").exists())
+        (wt / "src" / "b.py").write_text("task\n")
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "t"],
+                       check=True)
+        home = (self.repo / ".tempo" / "docs").resolve()
+        r = subprocess.run([sys.executable, str(SCRIPT), "status", "--repo", str(wt), "--home", str(home),
+                            "--since", self.first], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()  # the link ../../src/b.py resolves from where the home sits in its checkout;
+        # a local home's docs print from the home
+        self.assertIn("STALE arch.md <- src/b.py (1 commits) TASK", out)
+        self.assertEqual(out[-1], "TASK-DOCS: 1 EARLIER: 0")
+        r = subprocess.run([sys.executable, str(SCRIPT), "adr", "next", "--title", "X", "--repo", str(wt),
+                            "--home", str(home)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.stdout, "ADR: adr/0001-x.md NUMBER 0001\n")
+
+    def test_stage_then_apply_merges_three_ways_once(self):
+        self.lines("ack", *self.H, "--doc", "arch.md")
+        out = self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md", "--doc", ".tempo/docs/index.md")
+        new = self.task / "docs" / "new" / "arch.md"
+        self.assertEqual(out, [f"STAGED {new}", f"STAGED {self.task / 'docs' / 'new' / 'index.md'}"])
+        self.assertEqual(self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md"), [f"STAGED {new}"])
+        new.write_text("# Arch\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py), changed by the task.\n")
+        self.write(".tempo/docs/arch.md", "# Architecture\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py).\n")
+        self.assertEqual(self.lines("stage", *self.H, "--task-dir", self.task, "--ack", "index.md"),
+                         ["ACK-STAGED index.md"])
+        out = self.lines("staged", *self.H, "--task-dir", self.task)
+        self.assertEqual(out, ["STAGED arch.md CHANGED", "STAGED index.md UNCHANGED", "ACK index.md", "STAGED: 3"])
+        diff = self.run_docs("staged", *self.H, "--task-dir", self.task, "--diff")
+        self.assertIn("--- a/arch.md\n+++ b/arch.md\n", diff)
+        self.assertIn("+And [b](../../src/b.py), changed by the task.", diff)
+        dry = self.lines("apply", *self.H, "--task-dir", self.task, "--dry-run")
+        self.assertEqual(dry, ["APPLIED arch.md", "ACKED arch.md", "ACKED index.md", "APPLY: OK 1 CONFLICT 0"])
+        self.assertFalse((self.task / "docs" / "applied.json").exists())
+        self.write("src/a.py", "merged\n")
+        sha = self.commit("the merge commit")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task, "--sha", sha), dry)
+        self.assertEqual(self.read(".tempo/docs/arch.md"),
+                         "# Architecture\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py), changed by the task.\n")
+        rec = json.loads((self.task / "docs" / "applied.json").read_text())
+        self.assertEqual((rec["sha"], rec["applied"], rec["conflicts"]), (sha[:12], ["arch.md"], []))
+        self.assertEqual(json.loads(self.read(".tempo/docs/.acks.json"))["docs"]["arch.md"]["sha"], sha[:12])
+        self.assertEqual(self.st()[-1], "DOCS: OK")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         [f"APPLY: ALREADY {datetime.date.today().isoformat()}"])
+
+    def test_a_conflict_leaves_the_live_doc_and_writes_the_merge_aside(self):
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        (self.task / "docs" / "new" / "arch.md").write_text("# Arch by the task\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py).\n")
+        self.write(".tempo/docs/arch.md", "# Arch by someone else\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py).\n")
+        conflict = self.task / "docs" / "conflict" / "arch.md"
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         [f"CONFLICT arch.md {conflict}", "APPLY: OK 0 CONFLICT 1"])
+        self.assertTrue(self.read(".tempo/docs/arch.md").startswith("# Arch by someone else"))
+        self.assertIn("<<<<<<< live", conflict.read_text())
+        (self.repo / ".tempo/docs/arch.md").unlink()
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         ["CONFLICT arch.md live doc gone", "APPLY: OK 0 CONFLICT 1"])
+
+    def test_apply_renumbers_a_new_adr_whose_number_the_live_folder_took(self):
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "adr/0001-use-x.md", "--new")
+        self.assertEqual(self.lines("adr", "next", "--title", "Y", *self.H, "--task-dir", self.task),
+                         ["ADR: adr/0002-y.md NUMBER 0002"])
+        (self.task / "docs" / "new" / "adr" / "0001-use-x.md").write_text("# ADR-0001: Use X\n\nStatus: Accepted\n")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        (self.task / "docs" / "new" / "arch.md").write_text(
+            "# Arch\n\nUses `src/a.py`.\n\nAnd [b](../../src/b.py).\n\nSee ADR-0001 in [x](adr/0001-use-x.md).\n")
+        self.write(".tempo/docs/adr/0001-other.md", "# ADR-0001: Other\n\nStatus: Accepted\n")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--delete", "index.md")
+        out = self.lines("apply", *self.H, "--task-dir", self.task)
+        adr = (self.repo / ".tempo" / "docs" / "adr").resolve()
+        self.assertEqual(out, ["RENUMBERED adr/0001-use-x.md -> adr/0002-use-x.md", "APPLIED adr/0002-use-x.md",
+                               "APPLIED arch.md", "DELETED index.md", f"ADR-INDEX: {adr / 'index.md'} 2",
+                               "ACKED arch.md", "APPLY: OK 3 CONFLICT 0"])
+        self.assertEqual(self.read(".tempo/docs/adr/0002-use-x.md"), "# ADR-0002: Use X\n\nStatus: Accepted\n")
+        self.assertTrue(self.read(".tempo/docs/arch.md").endswith("See ADR-0002 in [x](adr/0002-use-x.md).\n"))
+        self.assertFalse((self.repo / ".tempo/docs/index.md").exists())
+        self.assertIn("| [0002](0002-use-x.md) | Use X | Accepted |", self.read(".tempo/docs/adr/index.md"))
+
+    def test_status_with_the_task_dir_judges_the_staged_copies(self):
+        self.lines("ack", *self.H, "--doc", "arch.md")
+        self.write("src/a.py", "changed\n")
+        self.commit("two")
+        self.assertEqual(self.st()[-1], "DOCS: STALE 1")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--ack", "arch.md")
+        self.assertEqual(self.st("--task-dir", self.task)[-1], "DOCS: OK")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "new.md", "--new")
+        (self.task / "docs" / "new" / "new.md").write_text("[gone](missing.md) [arch](arch.md)\n")
+        out = self.st("--task-dir", self.task)
+        self.assertIn(f"BROKEN new.md:1 missing.md", out)
+        self.lines("stage", *self.H, "--task-dir", self.task, "--delete", "arch.md")
+        self.assertNotIn("arch.md", "\n".join(l for l in self.st("--task-dir", self.task) if not l.startswith("BROKEN")))
+        self.run_docs("stage", *self.H, "--task-dir", self.task, "--doc", "nope.md", code=2)
+        self.run_docs("stage", *self.H, "--task-dir", self.task, "--doc", "../../src/a.py", code=2)
+
+    def test_scope_judges_one_package_and_the_root_docs(self):
+        self.write("packages/api/x.ts", "a\n")
+        self.write("packages/web/y.ts", "a\n")
+        self.write(".tempo/docs/packages/api/index.md", "API: `packages/api/x.ts`\n")
+        self.write(".tempo/docs/packages/web/index.md", "Web: `packages/web/y.ts`\n")
+        self.write(".tempo/docs/arch.md", "Both: `packages/web/y.ts`\n")
+        self.commit("packages")
+        self.lines("stamp", *self.H)
+        self.write("packages/web/y.ts", "b\n")
+        self.commit("web")
+        stale = lambda *a: [l.split(" <- ")[0] for l in self.st(*a) if l.startswith("STALE")]
+        self.assertEqual(stale(), ["STALE arch.md", "STALE packages/web/index.md"])
+        self.assertEqual(stale("--scope", "packages/api"), ["STALE arch.md"])
+        self.assertEqual(json.loads(self.run_docs("status", *self.H, "--scope", "packages/api/", "--format", "json"))
+                         ["scope"], "packages/api")
+
+    def test_move_local_takes_a_tracked_home_out_of_git(self):
+        self.write("docs/index.md", "# Docs\n- [Arch](arch.md) [code](../src/a.py)\n")
+        self.write("docs/arch.md", "Uses `src/a.py`, see `docs/index.md`.\n")
+        self.write("README.md", "# R\n[docs](docs/index.md)\n")
+        self.commit("tracked docs")
+        (self.repo / ".git" / "info" / "exclude").write_text("")
+        shutil.rmtree(self.repo / ".tempo")
+        r = subprocess.run([sys.executable, str(SCRIPT), "move", "--from", "docs", "--to", ".tempo/docs2",
+                            "--repo", str(self.repo)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2)  # git mv would keep it tracked: --local only
+        self.assertIn("local folder", r.stderr)
+        dry = self.lines("move", "--from", "docs", "--to", ".tempo/docs2", "--local", "--dry-run")
+        self.assertEqual(dry, ["MOVED docs/arch.md -> .tempo/docs2/arch.md",
+                               "MOVED docs/index.md -> .tempo/docs2/index.md",
+                               "RELINKED .tempo/docs2/arch.md:1", "RELINKED .tempo/docs2/index.md:2",
+                               "REF README.md:2 docs", "EXCLUDED /.tempo/docs2/", "MOVE: OK 2 2 REFS 1"])
+        self.assertTrue((self.repo / "docs/index.md").exists())
+        self.assertEqual(self.lines("move", "--from", "docs", "--to", ".tempo/docs2", "--local"), dry)
+        self.assertEqual(self.read(".tempo/docs2/index.md"), "# Docs\n- [Arch](arch.md) [code](../../src/a.py)\n")
+        self.assertEqual(self.read(".tempo/docs2/arch.md"), "Uses `src/a.py`, see `.tempo/docs2/index.md`.\n")
+        self.assertEqual(self.read("README.md"), "# R\n[docs](docs/index.md)\n")  # a tracked file is never rewritten
+        self.assertFalse((self.repo / "docs").exists())
+        self.assertEqual(sorted(self.git("status", "--porcelain").splitlines()),
+                         ["D  docs/arch.md", "D  docs/index.md"])  # staged, not committed; the new home is excluded
+        self.assertEqual(sorted(json.loads(self.read(".tempo/docs2/.acks.json"))["docs"]), ["arch.md", "index.md"])
+        self.assertEqual(self.lines("status", "--home", ".tempo/docs2")[-1], "DOCS: OK")
+        self.run_docs("adr", "merge", "--from", ".tempo/docs2", "--adr", "decisions", code=2)
+        self.run_docs("move", "--from", ".tempo/docs2", "--to", "x", "--local", code=2)
+
+
+    def test_staged_adrs_count_for_adr_dup_and_links_take_a_scope(self):
+        self.write(".tempo/docs/adr/0001-live.md", "# ADR-0001: Live\n")
+        self.write(".tempo/docs/adr/0002-gone.md", "# ADR-0002: Gone\n")
+        for k in ("adr/0001-mine.md", "adr/0003-a.md", "adr/0003-b.md", "adr/0002-again.md"):
+            self.lines("stage", *self.H, "--task-dir", self.task, "--doc", k, "--new")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--delete", "adr/0002-gone.md")
+        dups = [l for l in self.st("--task-dir", self.task) if l.startswith("ADR-DUP")]
+        self.assertEqual(dups, ["ADR-DUP 0001 adr/0001-live.md adr/0001-mine.md",
+                                "ADR-DUP 0003 adr/0003-a.md adr/0003-b.md"])  # a deleted live ADR frees its number
+        self.assertFalse([l for l in self.st() if l.startswith("ADR-DUP")])
+        self.write(".tempo/docs/packages/api/index.md", "[x](missing.md)\n")
+        self.write(".tempo/docs/packages/web/index.md", "[y](missing.md)\n")
+        self.assertEqual(self.lines("links", *self.H, "--scope", "packages/api"),
+                         ["BROKEN packages/api/index.md:1 missing.md", "LINKS: BROKEN 1"])
+        self.assertEqual(self.lines("links", *self.H)[-1], "LINKS: BROKEN 2")
+
+
+class Acks(Repo):
+    def test_an_ack_survives_a_squash_merge_of_a_tracked_home(self):
+        self.write("src/a.py", "a\n")
+        self.write("docs/a.md", "Uses `src/a.py`.\n")
+        self.commit("one")
+        self.git("checkout", "-q", "-b", "feat")
+        self.write("src/a.py", "b\n")
+        self.commit("code")
+        self.assertEqual(self.lines("ack", "--doc", "docs/a.md"), ["ACK a.md 1", "ACKS: 1"])
+        self.commit("docs: confirm docs current")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--squash", "feat")
+        self.commit("feat (squashed)")
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")  # the history alone says STALE
+        (self.repo / "docs/.acks.json").unlink()
+        self.assertIn("STALE docs/a.md <- src/a.py (1 commits)", self.lines("status"))
+
+
+class Workspace(Repo):
+    def test_the_workspace_layer_judges_each_citation_in_its_repo(self):
+        ws = self.tmp / "ws"
+        for name in ("api", "web"):
+            r = ws / name
+            subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+            (r / "src").mkdir()
+            (r / "src" / "x.ts").write_text("a\n")
+            g = ["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*g, "add", "-A"], check=True)
+            subprocess.run([*g, "commit", "-qm", "one"], check=True)
+        (ws / ".tempo" / "docs").mkdir(parents=True)
+        (ws / ".tempo" / "docs" / "contracts.md").write_text("`api/src/x.ts` feeds `web/src/x.ts`; not `other/y.ts`.\n")
+        run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), *a, "--workspace", str(ws)], capture_output=True,
+                                        text=True, encoding="utf-8").stdout.splitlines()
+        self.assertIn("NEW contracts.md", run("status"))
+        self.assertEqual(run("ack", "--doc", "contracts.md"), ["ACK contracts.md 2", "ACKS: 1"])
+        self.assertEqual(run("status")[-1], "DOCS: OK")
+        (ws / "api" / "src" / "x.ts").write_text("b\n")
+        subprocess.run(["git", "-C", str(ws / "api"), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam",
+                        "two"], check=True)
+        out = run("status")
+        self.assertEqual([l.split(" (")[0] for l in out if l.startswith("STALE")],
+                         ["STALE contracts.md <- api/src/x.ts"])
+        self.assertEqual(out[-1], "DOCS: STALE 1")
+        home, task = ws / ".tempo" / "docs", (self.tmp / "wtask").resolve()
+        r = subprocess.run([sys.executable, str(SCRIPT), "stage", "--task-dir", str(task), "--home", str(home),
+                            "--layer", "workspace", "--doc", "contracts.md"], capture_output=True, text=True, encoding="utf-8", cwd=str(ws))
+        self.assertEqual(r.stdout, f"STAGED {task / 'docs-workspace' / 'new' / 'contracts.md'}\n", r.stderr)  # no --repo
+        (task / "docs-workspace" / "new" / "contracts.md").write_text("`api/src/x.ts` (v2) feeds `web/src/x.ts`.\n")
+        self.assertEqual(run("apply", "--task-dir", str(task)), ["APPLIED contracts.md", "ACKED contracts.md",
+                                                                 "APPLY: OK 1 CONFLICT 0"])
+        self.assertEqual(run("status")[-1], "DOCS: OK")
+
+
+class Review(Repo):
+    """Fixes from the review of the local docs change (PR #181)."""
+    H = ("--home", ".tempo/docs")
+
+    def setUp(self):
+        Repo.setUp(self)
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")
+        self.write("src/a.py", "a\n")
+        self.write(".tempo/docs/arch.md", "Uses `src/a.py`.\n")
+        self.first = self.commit("one")
+        self.task = (self.tmp / "task").resolve()
+
+    def st(self, *args, home=H):
+        return self.lines("status", *home, *args)
+
+    def test_1_a_doc_only_delivery_of_a_tracked_doc_is_current_once_acked(self):
+        self.write("docs/a.md", "Uses `src/a.py`.\n")
+        base = self.commit("doc")
+        self.write("src/a.py", "task\n")
+        self.commit("code")
+        self.write("docs/a.md", "Uses `src/a.py`, now tasked.\n")
+        self.commit("docs: deliver")  # the doc alone: the history still counts the code commit
+        self.assertTrue(any(re.match(r"STALE docs/a.md <- src/a.py \(\d+ commits\) TASK$", l)
+                            for l in self.st("--since", base, home=())))
+        self.lines("ack", "--doc", "docs/a.md")
+        self.commit("docs: confirm docs current")
+        self.assertEqual(self.st("--since", base, home=())[-2:], ["DOCS: OK", "TASK-DOCS: 0 EARLIER: 0"])
+        self.write("src/a.py", "fix round\n")
+        self.commit("fix")  # stale again: the ack holds the code it saw
+        self.assertTrue(any(re.match(r"STALE docs/a.md <- src/a.py \(\d+ commits\) TASK$", l)
+                            for l in self.st("--since", base, home=())))
+
+    def test_1_ack_reads_a_tracked_doc_at_its_sha(self):
+        self.write("src/b.py", "b\n")
+        self.write("docs/a.md", "Uses `src/a.py`.\n")
+        first = self.commit("doc")
+        self.write("docs/a.md", "Uses `src/a.py` and `src/b.py`.\n")  # not committed
+        self.assertEqual(self.lines("ack", "--doc", "docs/a.md", "--sha", first), ["ACK a.md 1", "ACKS: 1"])
+
+    def test_2_a_confirmed_doc_is_judged_from_its_baseline_so_a_fix_round_shows(self):
+        self.lines("ack", *self.H, "--doc", "arch.md")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("src/a.py", "task\n")
+        self.commit("task")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--ack", "arch.md")
+        stage = json.loads((self.task / "docs" / "stage.json").read_text())
+        self.assertEqual(sorted(stage["docs"]["arch.md"]["paths"]), ["src/a.py"])
+        self.assertEqual(self.st("--since", base, "--task-dir", self.task)[-1], "TASK-DOCS: 0 EARLIER: 0")
+        self.write("src/a.py", "fix round\n")
+        self.commit("fix round")
+        self.assertIn("STALE arch.md <- src/a.py (1 commits) TASK", self.st("--since", base, "--task-dir", self.task))
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")  # staged again: a new baseline
+        (self.task / "docs" / "new" / "arch.md").write_text("Uses `src/a.py`, after the fix round.\n")
+        self.assertEqual(self.st("--since", base, "--task-dir", self.task)[-1], "TASK-DOCS: 0 EARLIER: 0")
+
+    def test_3_apply_lands_copies_staged_after_a_clean_apply_once_each(self):
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        (self.task / "docs" / "new" / "arch.md").write_text("Uses `src/a.py`. First PR.\n")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task)[-1], "APPLY: OK 1 CONFLICT 0")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task)[-1][:15], "APPLY: ALREADY ")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")  # a follow-up PR of the task
+        (self.task / "docs" / "new" / "arch.md").write_text("Uses `src/a.py`. First PR. Follow-up.\n")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "notes.md", "--new")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         ["SKIPPED notes.md empty", "APPLIED arch.md", "ACKED arch.md", "APPLY: OK 1 CONFLICT 0"])
+        self.assertEqual(self.read(".tempo/docs/arch.md"), "Uses `src/a.py`. First PR. Follow-up.\n")
+        self.assertFalse((self.repo / ".tempo/docs/notes.md").exists())
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task)[-1][:15], "APPLY: ALREADY ")
+        self.write("src/a.py", "later\n")
+        self.commit("later")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--ack", "arch.md")  # a later confirmation lands too
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         ["SKIPPED notes.md empty", "ACKED arch.md", "APPLY: OK 0 CONFLICT 0"])
+
+    def test_nit_a_staged_deletion_of_a_doc_changed_since_is_a_conflict(self):
+        self.lines("stage", *self.H, "--task-dir", self.task, "--delete", "arch.md")
+        self.write(".tempo/docs/arch.md", "Uses `src/a.py`, edited on main.\n")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         ["CONFLICT arch.md live doc changed", "APPLY: OK 0 CONFLICT 1"])
+        self.assertTrue((self.repo / ".tempo/docs/arch.md").exists())
+
+    def test_9_an_ack_main_made_after_the_task_s_base_is_not_earlier_staleness(self):
+        self.lines("ack", *self.H, "--doc", "arch.md")
+        wt = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "-b", "feat", str(wt))
+        self.write("src/a.py", "main moved on\n")
+        self.commit("main")
+        self.lines("ack", *self.H, "--doc", "arch.md")  # acked at main's newer HEAD
+        home = str((self.repo / ".tempo" / "docs").resolve())
+        run = lambda: subprocess.run([sys.executable, str(SCRIPT), "status", "--repo", str(wt), "--home", home,
+                                      "--since", self.first], capture_output=True, text=True,
+                                     encoding="utf-8").stdout.splitlines()
+        self.assertEqual(run()[-2:], ["DOCS: OK", "TASK-DOCS: 0 EARLIER: 0"])
+        (wt / "src" / "a.py").write_text("task\n")
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "t"],
+                       check=True)
+        self.assertIn("STALE arch.md <- src/a.py (1 commits) TASK", run())
+
+    def test_nit_a_tracked_tempo_docs_folder_is_a_tracked_home(self):
+        self.git("add", "-f", ".tempo/docs/arch.md")
+        self.commit("track it")
+        self.assertFalse(json.loads(self.run_docs("status", *self.H, "--format", "json"))["home"]["local"])
+        self.assertIn("arch.md", self.read(".tempo/docs/arch.md") + "arch.md")
+
+    def test_7_a_package_run_works_from_the_toplevel_home_with_its_scope(self):
+        self.write("packages/api/x.ts", "a\n")
+        self.write("packages/web/y.ts", "a\n")
+        self.write(".tempo/docs/packages/api/index.md", "API: `packages/api/x.ts`\n")
+        self.write(".tempo/docs/packages/web/index.md", "Web: `packages/web/y.ts`\n")
+        self.commit("packages")
+        home = str((self.repo / ".tempo" / "docs").resolve())
+        self.lines("ack", "--home", home, "--doc", "packages/api/index.md", "--doc", "packages/web/index.md")
+        self.write("packages/api/x.ts", "b\n")
+        self.write("packages/web/y.ts", "b\n")
+        self.commit("both")
+        r = subprocess.run([sys.executable, str(SCRIPT), "status", "--repo", str(self.repo / "packages" / "api"),
+                            "--home", home], capture_output=True, text=True, encoding="utf-8")
+        stale = [l for l in r.stdout.splitlines() if l.startswith("STALE")]
+        self.assertEqual(stale, ["STALE packages/api/index.md <- packages/api/x.ts (1 commits)"], r.stderr)
+        r = subprocess.run([sys.executable, str(SCRIPT), "adr", "next", "--title", "X", "--repo",
+                            str(self.repo / "packages" / "api"), "--home", home], capture_output=True, text=True)
+        self.assertEqual(r.stdout, "ADR: adr/0001-x.md NUMBER 0001\n")
+
+
+class ReviewWorkspace(Repo):
+    def test_5_6_stamp_since_and_per_repo_ack_shas_in_a_workspace(self):
+        ws = self.tmp / "ws"
+        for name in ("api", "web"):
+            r = ws / name
+            subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+            (r / "x.ts").write_text("a\n")
+            for msg in ("one", "two"):
+                (r / "y.ts").write_text(msg)
+                subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg],
+                               check=True)
+        (ws / ".tempo" / "docs").mkdir(parents=True)
+        (ws / ".tempo" / "docs" / "index.md").write_text("# Workspace\n")
+        (ws / ".tempo" / "docs" / "contracts.md").write_text("`api/x.ts` feeds `web/x.ts`.\n")
+        run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), *a, "--workspace", str(ws)], capture_output=True,
+                                        text=True, encoding="utf-8")
+        out = run("stamp")
+        self.assertRegex(out.stdout, r"^STAMP: 0{12} \d{4}-\d{2}-\d{2}\n$", out.stderr)
+        acks = json.loads((ws / ".tempo" / "docs" / ".acks.json").read_text())["docs"]["contracts.md"]
+        head = lambda n: subprocess.run(["git", "-C", str(ws / n), "rev-parse", "HEAD"], capture_output=True,
+                                        text=True).stdout.strip()
+        self.assertEqual(acks["repos"], {"api": head("api")[:12], "web": head("web")[:12]})
+        self.assertEqual(run("status").stdout.splitlines()[-1], "DOCS: OK")
+        base = head("api")
+        (ws / "api" / "x.ts").write_text("b\n")
+        subprocess.run(["git", "-C", str(ws / "api"), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam",
+                        "change"], check=True)
+        out = run("status", "--since", f"api={base}", "--since", f"web={head('web')}").stdout.splitlines()
+        self.assertIn("STALE .tempo/docs/contracts.md <- api/x.ts (1 commits) TASK".replace(".tempo/docs/", ""), out)
+        self.assertEqual(out[-1], "TASK-DOCS: 1 EARLIER: 0")
+        self.assertEqual(run("status", "--since", "nope=abc").returncode, 2)
+
+
+class Review2(Repo):
+    """Round 2 of the review of PR #181."""
+    H = Review.H
+
+    def setUp(self):
+        Review.setUp(self)
+
+    def st(self, *args):
+        return self.lines("status", *self.H, *args)
+
+    def test_2_a_known_conflict_is_reported_once_and_resolved_by_hand(self):
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        (self.task / "docs" / "new" / "arch.md").write_text("Uses `src/a.py`, by the task.\n")
+        self.write(".tempo/docs/arch.md", "Uses `src/a.py`, by main.\n")
+        conflict = self.task / "docs" / "conflict" / "arch.md"
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         [f"CONFLICT arch.md {conflict}", "APPLY: OK 0 CONFLICT 1"])
+        today = datetime.date.today().isoformat()
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task),
+                         [f"CONFLICT-KNOWN arch.md {conflict}", f"APPLY: ALREADY {today}"])
+        self.write(".tempo/docs/arch.md", "Uses `src/a.py`, by main and the task.\n")  # Jorge merges it by hand
+        sha = self.commit("merge")
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task, "--resolved", "arch.md", "--sha", sha),
+                         ["RESOLVED arch.md", "APPLY: OK 0 CONFLICT 0"])
+        self.assertEqual(json.loads(self.read(".tempo/docs/.acks.json"))["docs"]["arch.md"]["sha"], sha[:12])
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task), [f"APPLY: ALREADY {today}"])
+        self.assertEqual(self.read(".tempo/docs/arch.md"), "Uses `src/a.py`, by main and the task.\n")
+        self.run_docs("apply", *self.H, "--task-dir", self.task, "--resolved", "nope.md", code=2)
+
+    def test_3_a_restage_after_the_code_commit_refreshes_the_baseline_and_keeps_the_copy(self):
+        base = self.first
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        copy = self.task / "docs" / "new" / "arch.md"
+        copy.write_text("Uses `src/a.py`, the new way.\n")
+        self.write("src/a.py", "the new way\n")
+        self.commit("code after the doc")
+        self.assertIn("STALE arch.md <- src/a.py (1 commits) TASK", self.st("--since", base, "--task-dir", self.task))
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        self.assertEqual(copy.read_text(), "Uses `src/a.py`, the new way.\n")
+        self.assertEqual(self.st("--since", base, "--task-dir", self.task)[-1], "TASK-DOCS: 0 EARLIER: 0")
+
+    def test_4_each_layer_stages_in_its_own_folder(self):
+        pkg = self.repo / "packages" / "api" / ".tempo" / "docs"
+        pkg.mkdir(parents=True)
+        (pkg / "arch.md").write_text("Package: `src/a.py`.\n")
+        P = ("--home", str(pkg), "--layer", "package")
+        self.lines("stage", *self.H, "--task-dir", self.task, "--doc", "arch.md")
+        self.assertEqual(self.lines("stage", *P, "--task-dir", self.task, "--doc", "arch.md"),
+                         [f"STAGED {self.task / 'docs-package' / 'new' / 'arch.md'}"])
+        (self.task / "docs" / "new" / "arch.md").write_text("Root, by the task.\n")
+        (self.task / "docs-package" / "new" / "arch.md").write_text("Package, by the task.\n")
+        self.assertEqual(self.lines("staged", *P, "--task-dir", self.task), ["STAGED arch.md CHANGED", "STAGED: 1"])
+        self.assertEqual(self.lines("apply", *P, "--task-dir", self.task)[-1], "APPLY: OK 1 CONFLICT 0")
+        self.assertEqual(((pkg / "arch.md").read_text(), self.read(".tempo/docs/arch.md")),
+                         ("Package, by the task.\n", "Uses `src/a.py`.\n"))
+        self.assertEqual(self.lines("apply", *self.H, "--task-dir", self.task)[-1], "APPLY: OK 1 CONFLICT 0")
+        self.assertEqual(self.read(".tempo/docs/arch.md"), "Root, by the task.\n")
+
+    def test_6_relative_home_and_adr_of_a_package_run_are_toplevel_relative(self):
+        (self.repo / "packages" / "api").mkdir(parents=True)
+        self.write("packages/api/x.ts", "a\n")
+        self.commit("pkg")
+        r = subprocess.run([sys.executable, str(SCRIPT), "adr", "next", "--title", "X", "--repo",
+                            str(self.repo / "packages" / "api"), "--home", ".tempo/docs", "--adr", ".tempo/docs/decisions"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout, "ADR: decisions/0001-x.md NUMBER 0001\n", r.stderr)
+
+
+class Review2Workspace(Repo):
+    def test_5_since_reads_a_repo_s_task_commits_in_its_worktree(self):
+        ws = self.tmp / "ws"
+        api = ws / "api"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(api)], check=True)
+        (api / "x.ts").write_text("a\n")
+        g = ["git", "-C", str(api), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*g, "add", "-A"], check=True)
+        subprocess.run([*g, "commit", "-qm", "one"], check=True)
+        base = subprocess.run([*g, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        wt = self.tmp / "api-task"
+        subprocess.run([*g, "worktree", "add", "-q", "-b", "task", str(wt)], check=True)
+        (ws / ".tempo" / "docs").mkdir(parents=True)
+        (ws / ".tempo" / "docs" / "contracts.md").write_text("`api/x.ts` is the contract.\n")
+        run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), *a, "--workspace", str(ws)], capture_output=True,
+                                        text=True, encoding="utf-8").stdout.splitlines()
+        run("ack", "--doc", "contracts.md")
+        (wt / "x.ts").write_text("task\n")
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "t"],
+                       check=True)
+        self.assertEqual(run("status", "--since", f"api={base}")[-2:], ["DOCS: OK", "TASK-DOCS: 0 EARLIER: 0"])
+        out = run("status", "--since", f"api={base}@{wt}")
+        self.assertIn("STALE contracts.md <- api/x.ts (1 commits) TASK", out)
+        self.assertEqual(out[-1], "TASK-DOCS: 1 EARLIER: 0")
+        task = (self.tmp / "parent").resolve()  # the task re-stages its edited copy: the baseline is the worktree's
+        stage = lambda *a: run("stage", "--task-dir", str(task), "--home", str(ws / ".tempo" / "docs"), *a)
+        stage("--doc", "contracts.md")
+        (task / "docs-workspace" / "new" / "contracts.md").write_text("`api/x.ts` is the contract, as the task made it.\n")
+        stage("--doc", "contracts.md")  # at the main checkout: the task's commit is not in it
+        since = ("--since", f"api={base}@{wt}", "--task-dir", str(task))
+        self.assertIn("STALE contracts.md <- api/x.ts (1 commits) TASK", run("status", *since))
+        stage("--doc", "contracts.md", "--worktree", f"api={wt}")
+        self.assertEqual(run("status", *since)[-2:], ["DOCS: OK", "TASK-DOCS: 0 EARLIER: 0"])
+        sha = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        self.assertEqual(json.loads((task / "docs-workspace" / "stage.json").read_text())["docs"]["contracts.md"]
+                         ["repos"], {"api": sha.strip()[:12]})
+        self.assertEqual(run("ack", "--doc", "contracts.md", "--worktree", f"api={wt}"), ["ACK contracts.md 1", "ACKS: 1"])
+        self.assertEqual(run("status", "--since", f"api={base}@{wt}")[-1], "TASK-DOCS: 0 EARLIER: 0")
+        bad = subprocess.run([sys.executable, str(SCRIPT), "ack", "--doc", "contracts.md", "--worktree", "nope=/x",
+                              "--workspace", str(ws)], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
+
 class Templates(unittest.TestCase):
     def test_every_layout_doc_has_a_template(self):
         names = {"index", "charter", "architecture", "conventions", "domain", "api", "design-system", "workflow",

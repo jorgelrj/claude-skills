@@ -25,6 +25,7 @@ Review and QA answer different questions:
 | DEEP | L | correctness, security, spec and conventions |
 | SLICE | each slice of a split task | correctness (the parent's review runs the rest) |
 | ORDER | M and L, each Work Order before it integrates | the order's diff against its criteria, rules, contracts and deviations |
+| DOCS-DELIVERY | every lane, each project doc the task's diff made stale | read-only: ready-to-paste edits for that doc, or "no updates required" ([project-docs.md](project-docs.md#in-every-task)) |
 
 Security joins at QUICK and STANDARD when the task is Critical, or the diff touches authentication or authorization, parses external input into a query, command, path or template, handles secrets or tokens, moves money, or adds a dependency.
 
