@@ -183,11 +183,11 @@ export const register: Register = on => {
       description:
         'Lists the TEMPO tasks on this machine as the TEMPO panel sees them: under NEEDS YOU, RUNNING and DONE, each ' +
         'with its stage, status, the reason it is in that section, criteria met, and open PRs with what GitHub last said. ' +
-        'With `task` (an id such as T-042), shows that task in detail: next step, what it waits on, unmet criteria, ' +
+        'With `task` (`<project>/<id>` as the list shows it, such as tempo/T-042, or a bare id when only one project has it), shows that task in detail: next step, what it waits on, unmet criteria, ' +
         'issues, PRs and children. Read only: to act on a task, use /tempo:resume.',
       inputSchema: {
         type: 'object',
-        properties: { task: { type: 'string', description: 'A TEMPO task id, such as T-042 or AV-5696' } },
+        properties: { task: { type: 'string', description: 'A TEMPO task as the list names it, <project>/<id> (tempo/T-042); a bare id (T-042, AV-5696) works when only one project has it' } },
       },
       isReadOnly: true,
       searchHint: 'tempo tasks status waiting running done PR criteria',
@@ -217,7 +217,8 @@ export const register: Register = on => {
     await $.ui.open({ id: PANE, title: TITLE, focus: true })
     poke($)
     return { text: 'TEMPO panel opened.' + note }
-  }).catch(() => ({ text: 'TEMPO panel: the pane could not open here. /tempo:dash shows the same tasks in the browser.' }))
+  }).catch(($, e, next) =>
+    next.called ? next(e) : { text: 'TEMPO panel: the pane could not open here. /tempo:dash shows the same tasks in the browser.' })
 
   on('tool.run', { tool: 'mcp__tempo__tasks' }, async ($, e) => {
     if (run.isOn && !(await read($, metaAtom)).at) await refresh($)
