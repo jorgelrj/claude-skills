@@ -1,4 +1,7 @@
 {
+  "modules": [
+    "./panel/register.tsx"
+  ],
   "hooks": {
     "SessionStart": [
       {

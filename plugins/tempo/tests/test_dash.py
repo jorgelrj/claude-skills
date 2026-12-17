@@ -25,7 +25,7 @@ import tempo_dash  # noqa: E402
 import tempo_procs  # noqa: E402
 
 KEYS = {"tag", "task", "dir", "checkout", "mtime", "alive", "state", "agents", "runs", "procs",
-        "waiting_text", "qa_progress", "results", "files"}
+        "waiting_text", "qa_progress", "results", "files", "criteria", "section", "reason", "issues", "pr_live"}
 
 
 def tearDownModule():
@@ -61,6 +61,9 @@ class Base(unittest.TestCase):
         home = mock.patch.object(Path, "home", return_value=self.tmp / "home")  # no read of the real ~/.claude
         home.start()
         self.addCleanup(home.stop)
+        live = mock.patch.object(tempo_dash, "LIVE_FILE", self.tmp / "cache" / "pr-live.json")
+        live.start()
+        self.addCleanup(live.stop)
         tempo_dash.META.clear()
         tempo_dash.MODELS.clear()
         tempo_dash.SCANNED[0] = 0.0
@@ -217,7 +220,9 @@ class Api(Base):
         data = json.loads(body)
         self.assertEqual((status, r.getheader("Content-Type"), r.getheader("Cache-Control")),
                          (200, "application/json", "no-store"))
-        self.assertEqual(set(data), {"now", "host", "tasks"})
+        self.assertEqual(set(data), {"now", "host", "tasks", "unreadable"})
+        self.assertEqual(data["unreadable"], [{"dir": str(self.root / "repo" / ".tempo" / "broken"),
+                                               "why": "state.json cannot be read as JSON"}])
         got = {t["task"]: t for t in data["tasks"]}
         self.assertEqual(set(got), {"T-001", "T-003", "S-1"})  # the old DONE task is out, the child is always in
         for t in got.values():
@@ -408,6 +413,244 @@ class Api(Base):
         self.assertEqual((status, r.getheader("Content-Type")), (200, "text/html; charset=utf-8"))
 
 
+QA3 = """# QA Report: T-001 / R{n}
+
+## 1 Scope
+- AC-9: PASS. Not a result: §1 is not §3.
+
+## 3 Criteria results
+- AC-1: PASS. Method: LIVE-API. Steps: curl.
+- AC-2: {ac2}. Method: LIVE-WEB. Steps: open.
+- [AC-3]: BLOCKED. Method: LIVE-CLI.
+- DW-1: STAGE. By: Ship.
+
+## 4 Regression check
+- AC-7: FAIL. A line outside §3 never counts.
+"""
+URL = "https://github.com/o/app/pull/{}"
+
+
+def old(path):
+    os.utime(path / "state.json", (time.time() - 3 * 86400,) * 2)
+    return path
+
+
+class Visibility(Base):
+    """Plan WP7: what a finished task left, the tasks a PR keeps listed, unreadable folders, the terminal list."""
+
+    def test_criteria_come_from_the_newest_qa_report_section_3(self):
+        d = make_task(self.root / ".tempo" / "T-001", status="DONE", stage="DONE", flow="FEATURE", pr=URL.format(1))
+        (d / "qa-r1.md").write_text(QA3.format(n=1, ac2="FAIL"))
+        (d / "qa").mkdir()
+        (d / "qa" / "qa-r2.md").write_text(QA3.format(n=2, ac2="PASS"))
+        t = tempo_dash.tasks([str(self.root)], 24)[0]
+        self.assertEqual(t["criteria"], {"file": "qa/qa-r2.md", "round": 2, "met": 3, "total": 4, "unmet": ["AC-3 BLOCKED"]})
+        self.assertEqual((t["section"], t["reason"]), ("needs", "done, with criteria 3/4: AC-3 BLOCKED"))
+        (d / "qa-joint-r3.md").write_text("## 3 Criteria results\n- AC-1: PASS. ok\n")
+        t = tempo_dash.tasks([str(self.root)], 24)[0]
+        self.assertEqual((t["criteria"]["met"], t["criteria"]["total"], t["section"]), (1, 1, "done"))
+        self.assertEqual(t["reason"], "done, 1 PR open")
+        (d / "qa-r4.md").write_text("## 3 Criteria results\nnothing tagged\n")  # no tagged row: the round before counts
+        self.assertEqual(tempo_dash.criteria(d)["file"], "qa-joint-r3.md")
+        self.assertIsNone(tempo_dash.criteria(make_task(self.tmp / "none")))
+
+    def test_an_old_task_stays_while_a_pr_is_not_recorded_merged_or_closed(self):
+        tempo = self.root / ".tempo"
+        old(make_task(tempo / "NO-STATE", status="DONE", stage="DONE", prs=[{"url": URL.format(1)}]))  # recorded before states
+        old(make_task(tempo / "LEGACY", status="DONE", stage="DONE", pr=URL.format(2)))  # before `prs`
+        old(make_task(tempo / "OPEN", status="DONE", stage="DONE",
+                      prs=[{"url": URL.format(3), "state": "MERGED"}, {"url": URL.format(4), "state": "OPEN"}]))
+        old(make_task(tempo / "MERGED", status="DONE", stage="DONE", prs=[{"url": URL.format(5), "state": "MERGED"}]))
+        old(make_task(tempo / "CLOSED", status="DONE", stage="DONE", prs=[{"url": URL.format(6), "state": "CLOSED"}]))
+        old(make_task(tempo / "NONE", status="DONE", stage="DONE"))
+        self.assertEqual({t["task"] for t in tempo_dash.tasks([str(self.root)], 24)}, {"NO-STATE", "LEGACY", "OPEN"})
+        # GitHub's last look said merged: the record lags, the list does not (and nothing is written)
+        tempo_dash.LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tempo_dash.LIVE_FILE.write_text(json.dumps({URL.format(2): {"state": "MERGED", "at": time.time(), "error": None},
+                                                    URL.format(1): {"state": "MERGED", "at": time.time(), "error": "HTTP 502"}}))
+        self.assertEqual({t["task"] for t in tempo_dash.tasks([str(self.root)], 24)}, {"NO-STATE", "OPEN"})
+
+    def test_a_qa_or_investigation_run_without_a_pr_is_finished(self):
+        tempo = self.root / ".tempo"
+        for name, flow in (("Q", "QA"), ("I", "INV"), ("F", "FEATURE")):
+            make_task(tempo / name, status="DONE", stage="DONE", flow=flow)
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24)}
+        for name in ("Q", "I"):
+            self.assertEqual((got[name]["section"], got[name]["reason"], got[name]["issues"]), ("done", "done", []))
+        self.assertEqual(got["F"]["section"], "done")
+        self.assertEqual(got["F"]["issues"], [{"text": "ended without a PR", "needs": False}])
+
+    def test_sections(self):
+        tempo = self.root / ".tempo"
+        child = make_task(self.tmp / "ws" / "app" / ".tempo" / "C-1", status="WAITING-ON-JORGE", waiting=".tempo/C-1/esc-1.md")
+        make_task(tempo / "P", flow="WORKSPACE", children={"app": {"folder": str(child)}})
+        make_task(tempo / "R")
+        make_task(tempo / "F", status="FAILED", next="the build broke")
+        make_task(tempo / "D", status="DONE", stage="DONE", flow="BUG", pr=URL.format(1),
+                  followups=[{"id": "F-1", "status": "OPEN", "after": [], "text": "pin"}])
+        make_task(tempo / "D2", status="DONE", stage="DONE", flow="BUG",
+                  prs=[{"url": URL.format(2), "state": "OPEN"}], audit_accepts=[{"check": "3"}],
+                  followups=[{"id": "F-1", "status": "OPEN", "after": [URL.format(2)], "text": "pin"}])
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24)}
+        want = {"C-1": ("needs", "waiting on you: esc-1.md"), "P": ("needs", "child app: waiting on you: esc-1.md"),
+                "R": ("running", "BUILD"), "F": ("needs", "failed: the build broke"),
+                "D": ("needs", "done, with follow-up F-1 ready"), "D2": ("done", "done, 1 PR open")}
+        self.assertEqual({k: (v["section"], v["reason"]) for k, v in got.items()}, want)
+        self.assertEqual([i["text"] for i in got["D2"]["issues"]], ["follow-up F-1 open", "audit mismatch accepted"])
+        lines = tempo_dash.list_lines({"tasks": list(got.values()), "unreadable": [{"dir": "/x", "why": "y"}]})
+        self.assertEqual(lines[0], "NEEDS YOU")
+        self.assertIn("RUNNING", lines)
+        self.assertIn("DONE", lines)
+        p = next(i for i, x in enumerate(lines) if x.startswith("  P  "))
+        self.assertTrue(lines[p + 1].startswith("      C-1  app  BUILD/WAITING-ON-JORGE"))  # nested under its parent, not on its own
+        self.assertEqual(sum(1 for x in lines if "C-1" in x), 1)
+        self.assertEqual(lines[-1], "UNREADABLE: /x  (y)")
+        self.assertEqual(tempo_dash.list_lines({"tasks": [], "unreadable": []}), ["TASKS: none"])
+
+    def test_a_pr_that_needs_work_puts_a_done_task_under_needs_you(self):
+        d = make_task(self.root / ".tempo" / "T-1", status="DONE", stage="DONE", flow="FEATURE", pr=URL.format(7))
+        tempo_dash.LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        look = {"state": "OPEN", "checks": {"pass": 1, "fail": 1, "pending": 0, "skipping": 0}, "mergeStateStatus": "DIRTY",
+                "reviewDecision": "CHANGES_REQUESTED", "at": time.time(), "ok_at": time.time(), "error": None}
+        tempo_dash.LIVE_FILE.write_text(json.dumps({URL.format(7): look}))
+        t = tempo_dash.tasks([str(self.root)], 24)[0]
+        self.assertEqual((t["section"], t["reason"]), ("needs", "done, with PR #7: CI red, conflict, changes requested"))
+        self.assertIs(t["pr_live"][URL.format(7)]["unverified"], False)
+        look.update(ok_at=time.time() - 3600)
+        tempo_dash.LIVE_FILE.write_text(json.dumps({URL.format(7): look}))
+        self.assertIs(tempo_dash.tasks([str(self.root)], 24)[0]["pr_live"][URL.format(7)]["unverified"], True)
+        self.assertTrue(d.exists())
+
+    def test_list_cli(self):
+        make_task(self.root / ".tempo" / "T-1", waiting="esc-1.md", status="WAITING-ON-JORGE", title="One")
+        (self.root / ".tempo" / "T-1" / "notes.md").write_text("x")
+        cache = self.tmp / "cache"
+        r = script("tempo_dash.py", "list", "--root", self.root, cache=cache)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[:2], ["NEEDS YOU", "  T-1  root  BUILD/WAITING-ON-JORGE  One  -- waiting on you: esc-1.md"])
+        body = json.loads(script("tempo_dash.py", "list", "--json", "--lite", "--hours", "0", "--root", self.root, cache=cache).stdout)
+        self.assertEqual(set(body), {"now", "host", "tasks", "unreadable"})
+        t = body["tasks"][0]
+        self.assertEqual((set(t), t["files"], t["procs"], t["section"]), (KEYS, [], [], "needs"))
+        full = json.loads(script("tempo_dash.py", "list", "--json", "--root", self.root, cache=cache).stdout)
+        self.assertIn("notes.md", full["tasks"][0]["files"])
+        self.assertFalse((cache / "pr-live.json").exists())  # list never calls gh
+
+
+class LivePrs(Base):
+    """Q10: gh only when a page or the panel asks, only for open PRs, at most every 120 s per PR, never a write."""
+
+    def setUp(self):
+        super().setUp()
+        sys.modules.pop("tempo_ci", None)
+        import tempo_ci
+        self.calls = []
+
+        def snap(targets, workers=4):
+            self.calls.append([p for _, p in targets])
+            return {"prs": {p: dict(self.answer.get(p) or {"error": "gh: HTTP 502"}) for _, p in targets}}
+        patch = mock.patch.object(tempo_ci, "snapshot", snap)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.answer = {}
+
+    def ok(self, **kw):
+        return {"state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "reviewDecision": None,
+                "checks": {"pass": 2, "fail": 0, "pending": 0, "skipping": 0}, "red": [], "error": None, **kw}
+
+    def test_no_open_pr_no_gh_call(self):
+        make_task(self.root / ".tempo" / "T-1", status="DONE", stage="DONE", prs=[{"url": URL.format(1), "state": "MERGED"}])
+        make_task(self.root / ".tempo" / "T-2")
+        self.serve()
+        status, body, _ = self.get("/api/prs")
+        self.assertEqual((status, json.loads(body)["prs"], json.loads(body)["asked"]), (200, [], 0))
+        self.tasks()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(tempo_dash.LIVE_FILE.exists())
+
+    def test_merge_order_cache_and_unverified(self):
+        lib, app, app2, web = "https://github.com/o/lib/pull/3", URL.format(8), URL.format(9), "https://github.com/o/web/pull/1"
+        make_task(self.root / ".tempo" / "T-1", status="DONE", stage="DONE", prs=[
+            {"url": app2, "repo": "o/app", "number": 9, "depends_on": [app]},
+            {"url": app, "repo": "o/app", "number": 8, "depends_on": [lib]},
+            {"url": lib, "repo": "o/lib", "number": 3, "state": "OPEN"},
+            {"url": URL.format(2), "repo": "o/app", "number": 2, "state": "MERGED"}])
+        make_task(self.root / ".tempo" / "T-2", prs=[{"url": web, "repo": "o/web", "number": 1}])
+        self.answer = {app: self.ok(checks={"pass": 1, "fail": 1, "pending": 0, "skipping": 0}, red=["unit"]),
+                       lib: self.ok(), app2: self.ok(mergeStateStatus="BEHIND")}
+        self.serve()
+        status, body, r = self.get("/api/prs")
+        data = json.loads(body)
+        self.assertEqual((status, r.getheader("Content-Type")), (200, "application/json"))
+        # merge order: what a PR depends on comes first; grouped by repo; indented under a base in the same repo
+        self.assertEqual([(x["url"], x["depth"], x["task"]) for x in data["prs"]],
+                         [(lib, 0, "T-1"), (app, 0, "T-1"), (app2, 1, "T-1"), (web, 0, "T-2")])
+        rows = {x["url"]: x for x in data["prs"]}
+        self.assertEqual((rows[app]["trouble"], rows[app2]["trouble"], rows[lib]["trouble"]), (["CI red"], ["behind its base"], []))
+        self.assertEqual((rows[web]["unverified"], rows[web]["live"]["error"], rows[lib]["unverified"]), (True, "gh: HTTP 502", False))
+        self.assertEqual((data["asked"], data["answered"]), (4, 3))
+        self.assertEqual(sorted(self.calls[0]), sorted([lib, app, app2, web]))
+        self.get("/api/prs")
+        self.assertEqual(len(self.calls), 1)  # within 120 s: the cached look, no gh call
+        self.assertEqual(self.tasks()["T-1"]["section"], "needs")  # the task list reads the cache, never gh
+        cache = json.loads(tempo_dash.LIVE_FILE.read_text())
+        for u in cache:
+            cache[u]["at"] -= 200
+        tempo_dash.LIVE_FILE.write_text(json.dumps(cache))
+        self.answer = {}  # gh stops answering: the last good look stays, marked
+        rows = {x["url"]: x for x in json.loads(self.get("/api/prs")[1])["prs"]}
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual((rows[lib]["live"]["state"], rows[lib]["live"]["error"], rows[lib]["unverified"]), ("OPEN", "gh: HTTP 502", True))
+
+    def test_prs_cli(self):
+        make_task(self.root / ".tempo" / "T-1", prs=[{"url": URL.format(4), "repo": "o/app", "number": 4}])
+        self.answer = {URL.format(4): self.ok(state="MERGED")}
+        lines = tempo_dash.prs_lines(tempo_dash.prs_body([str(self.root)]))
+        self.assertEqual(lines, ["  o/app#4  T-1  MERGED  green 2  pending 0  red 0  (recorded OPEN: /tempo:cleanup records it)",
+                                 "PRS: 1 open, 1 answered by GitHub"])
+
+
+class ReviewAudit(Base):
+    """The chip reads the audit `tempo_state.py reviews <dir> --head H --record` keeps in state.json (`review_audit`:
+    at, head, result OK|ACCEPTED|FAIL, missing, unreviewed). It never runs the command: that needs --head and git, and
+    exits 1 on the very FAIL the chip shows."""
+
+    def audit(self, **a):
+        return {"at": "2026-12-17T10:00:00+01:00", "head": "abc123", "result": "FAIL", "missing": [], "unreviewed": [], **a}
+
+    def test_the_chip_reads_the_recorded_audit_and_never_runs_it(self):
+        make_task(self.root / ".tempo" / "NONE", stage="QA")
+        make_task(self.root / ".tempo" / "FAIL", stage="QA", review_audit=self.audit(
+            missing=["r1 security (no review file)", "r2 correctness (no agent start wrote it)"]))
+        make_task(self.root / ".tempo" / "HEAD", stage="SHIP", review_audit=self.audit(
+            unreviewed=["src/a.py", "src/b.py", "src/c.py", "src/d.py"]))
+        make_task(self.root / ".tempo" / "OK", stage="QA", review_audit=self.audit(result="OK"))
+        make_task(self.root / ".tempo" / "ACC", stage="QA", review_audit=self.audit(result="ACCEPTED", missing=["r1 spec (no review file)"]))
+        ran = []
+
+        def run(args, **kw):
+            ran.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with mock.patch.object(tempo_dash.subprocess, "run", run):
+            for lite in (False, True):  # the page, `list` and the panel all show it: it is a state.json read
+                got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24, lite)}
+                self.assertNotIn("reviews_missing", got["NONE"])
+                self.assertEqual(got["FAIL"]["reviews_missing"], ["r1 security (no review file)", "r2 correctness (no agent start wrote it)"])
+                self.assertIn({"text": "review not run: r1 security (no review file)", "needs": False}, got["FAIL"]["issues"])
+                self.assertEqual(got["HEAD"]["reviews_missing"],
+                                 ["4 files changed since the newest reviewed head (src/a.py, src/b.py, src/c.py, ...)"])
+                self.assertEqual((got["OK"]["reviews_missing"], got["ACC"]["reviews_missing"]), ([], []))
+                self.assertFalse([i for i in got["ACC"]["issues"] if i["text"].startswith("review not run")])
+        self.assertFalse([a for a in ran if "reviews" in a])
+
+    def test_a_malformed_audit_breaks_nothing(self):
+        make_task(self.root / ".tempo" / "T-1", stage="QA", review_audit="FAIL")
+        make_task(self.root / ".tempo" / "T-2", stage="QA", review_audit={"result": "FAIL", "missing": None})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 24)}
+        self.assertNotIn("reviews_missing", got["T-1"])
+        self.assertEqual(got["T-2"]["reviews_missing"], [])
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class Page(unittest.TestCase):
     def test_markdown_never_nests_a_link_in_an_href(self):
@@ -454,6 +697,65 @@ class Page(unittest.TestCase):
         self.assertIn("r1 FAIL", got["qa_done"]["rows"])
         self.assertEqual(got["inv_done"]["rows"], "")
         self.assertIn(">R1<", got["feature"]["rows"])  # a feature still owes its first review
+
+
+def run_js(code):
+    """Run page code ending in one string expression with node, or with macOS's own JavaScript (osascript), else None."""
+    d = Path(tempfile.mkdtemp())
+    try:
+        f = d / "probe.js"
+        if shutil.which("node"):
+            f.write_text(code + ";\nconsole.log(RESULT)", encoding="utf-8")
+            r = subprocess.run(["node", str(f)], capture_output=True, text=True, encoding="utf-8")
+        elif shutil.which("osascript"):
+            f.write_text(code + ";\nRESULT", encoding="utf-8")
+            r = subprocess.run(["osascript", "-l", "JavaScript", str(f)], capture_output=True, text=True, encoding="utf-8")
+        else:
+            return None
+        if r.returncode:
+            raise AssertionError(r.stderr[-600:])
+        return r.stdout.strip()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+class PagePrs(unittest.TestCase):
+    def test_open_prs_strip_and_chips(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        rows = {"asked": 2, "answered": 1, "prs": [
+            {"url": "https://github.com/o/a/pull/7", "repo": "o/a", "depth": 0, "task": "T-1", "tag": "aaaaaaaaaaaa", "base": "main",
+             "live": {"state": "OPEN", "checks": {"pass": 2}, "ok_at": 100}, "unverified": False},
+            {"url": "https://github.com/o/a/pull/8", "repo": "o/a", "depth": 1, "task": "<b>", "tag": "aaaaaaaaaaaa",
+             "live": {"error": "HTTP 502"}, "unverified": True}]}
+        task = {"criteria": {"file": "qa-r1.md", "met": 2, "total": 3, "unmet": ["AC-2 FAIL"]},
+                "issues": [{"text": "criteria 2/3", "needs": True}, {"text": "follow-up F-1 ready", "needs": True},
+                           {"text": "review not run: r1 security", "needs": False}]}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderPrs(" + json.dumps(rows) + ", {off: 0}), renderPrs({prs: []}, {}), "
+                     "critChip(" + json.dumps(task) + "), issueChips(" + json.dumps(task) + ", true), issueChips(" + json.dumps(task) + ", false), "
+                     "liveChips({state: 'OPEN', checks: {fail: 1}, red: ['unit'], mergeStateStatus: 'BEHIND', reviewDecision: 'CHANGES_REQUESTED'}, 'PR #7'), "
+                     "liveChips({state: 'MERGED'}, ''), String(openPrs({prs: [{url: 'a', state: 'CLOSED'}, {url: 'b'}]}).length), "
+                     "String(openPrs({pr: 'u'}).length)])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        strip, empty, crit, done, running, red, merged, n1, n2 = json.loads(out)
+        self.assertIn("1/2 answered by GitHub", strip)
+        self.assertLess(strip.index("pull/7"), strip.index("pull/8"))
+        self.assertIn('padding-left:18px"><span class="dim">↳</span>', strip)  # depth 1: under its base
+        self.assertIn('title="gh: HTTP 502">○ unverified', strip)
+        self.assertIn("&lt;b&gt;", strip)
+        self.assertNotIn("<b>", strip)
+        self.assertEqual(empty, "")
+        self.assertIn("AC 2/3", crit)
+        self.assertIn('title="not met: AC-2 FAIL"', crit)
+        self.assertNotIn("criteria 2/3", done)  # the AC chip says it
+        self.assertIn("✗ follow-up F-1 ready", done)
+        self.assertIn("△ review not run: r1 security", done)
+        self.assertEqual(running, '<span class="chip warn">△ review not run: r1 security</span>')
+        for want in ("PR #7 CI red", "behind base", "changes requested"):
+            self.assertIn(want, red)
+        self.assertIn("merged", merged)
+        self.assertEqual((n1, n2), ("1", "1"))
 
 
 class StartStop(Base):

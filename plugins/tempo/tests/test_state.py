@@ -809,6 +809,39 @@ class SeveralPrs(Base):
         self.assertIn(f"PR: {self.LIB}  MAIN: no  REPO: o/lib  NUMBER: 3  BASE: release  CHECKOUT: /work/lib  KEY: o-lib-3  STATE: OPEN", listed)
         self.state("pr", "add", "https://github.com/o/app/pull/10", "--depends-on", "https://github.com/o/none/pull/1", code=1)
 
+    @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+    def test_refresh_records_what_github_says_and_keeps_a_pr_gh_did_not_answer_for(self):
+        stub = self.tmp / "stub"
+        (stub / "bin").mkdir(parents=True)
+        (stub / "bin" / "gh").write_text(
+            "#!/usr/bin/env python3\nimport os, sys, pathlib\nd, a = pathlib.Path(os.environ['STUB']), sys.argv[1:]\n"
+            "open(d / 'calls.txt', 'a').write(' '.join(a) + '\\n')\n"
+            "n = a[2].rsplit('/', 1)[-1]\n"
+            "if a[:2] == ['pr', 'checks']: print('[]'); sys.exit(0)\n"
+            "if (d / f'view-{n}.json').exists(): print((d / f'view-{n}.json').read_text()); sys.exit(0)\n"
+            "sys.stderr.write('HTTP 502: bad gateway\\n'); sys.exit(1)\n")
+        (stub / "bin" / "gh").chmod(0o755)
+        self.env.update(STUB=str(stub), PATH=f"{stub / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        self.init()
+        self.state("set", "--pr", self.MAIN)
+        self.state("pr", "add", self.LIB, "--base", "release")
+        self.state("followup", "add", "--text", "move the pin", "--after", self.LIB)
+        self.state("pr", "add", "https://github.com/o/app/pull/8")
+        self.state("pr", "closed", "https://github.com/o/app/pull/8")
+        (stub / "view-3.json").write_text(json.dumps({"state": "MERGED", "url": self.LIB}))
+        events = len((self.d / "events.jsonl").read_text().splitlines())
+        out = self.state("pr", "refresh")
+        self.assertIn(f"UNVERIFIED: {self.MAIN}: gh pr view: HTTP 502: bad gateway", out)
+        self.assertIn(f"REFRESH: {self.LIB} OPEN -> MERGED", out)
+        self.assertIn("READY: F-1 after " + self.LIB + " merges: move the pin", out)
+        self.assertEqual([e["state"] for e in self.json()["prs"]], ["OPEN", "MERGED", "CLOSED"])
+        self.assertNotIn("pull/8", (stub / "calls.txt").read_text())  # a PR recorded closed is never asked about
+        self.assertEqual(len((self.d / "events.jsonl").read_text().splitlines()), events + 1)
+        (stub / "view-7.json").write_text(json.dumps({"state": "OPEN", "url": self.MAIN}))
+        before = (self.d / "state.json").read_text()
+        self.assertIn(f"REFRESH: {self.MAIN} OPEN (unchanged)", self.state("pr", "refresh"))
+        self.assertEqual((self.d / "state.json").read_text(), before)  # nothing changed: nothing written
+
     def test_the_main_pr_is_flagged_so_the_order_of_set_and_add_never_matters(self):
         # issue 170 review: `pr add` on an empty list, then `set --pr`, renamed the extra PR into the main one
         self.init()

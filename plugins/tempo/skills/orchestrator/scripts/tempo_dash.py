@@ -4,10 +4,17 @@
 It reads each task folder: state.json, events.jsonl (the history tempo_state.py and
 tempo_run.py append), procs.json and the documents. It writes nothing there. A task from
 before 0.22.0 has no events.jsonl and shows only the agents still in flight. The server
-listens on 127.0.0.1 only and answers GET only. A process row never carries its command
+listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs or `prs`
+asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
 
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
+  list     [--json] [--hours N] [--lite]   the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
+           workspace's children under their parent, then one UNREADABLE line per task folder whose state.json cannot
+           be read. --json prints the body of /api/tasks. --lite leaves out what costs a scan (agent models, files,
+           processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
+  prs      [--json]                        the open PRs of the listed tasks in merge order (depends_on), with what GitHub
+           says now: the body of /api/prs. The only command that calls gh (tempo_ci.py snapshot), cached 120 s.
   start    start the server detached from this shell, or find the one already running.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
            (<cache> is $TEMPO_CACHE or ~/.cache/tempo). Exit 1 when the port is taken by something else.
@@ -19,7 +26,12 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
   with or without a port, such as the name `tailscale serve` forwards (my-mac.tailnet.ts.net).
 Endpoints:
   /                          dashboard.html, the file next to this script
-  /api/tasks[?hours=N]       tasks RUNNING or WAITING-ON-JORGE, or changed in the last N hours (24; 0: all)
+  /api/tasks[?hours=N]       tasks RUNNING or WAITING-ON-JORGE, or with a PR not recorded MERGED or CLOSED, or changed in
+                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state.json could not be
+                             read. Each task carries `section` (needs, running, done), `reason`, `issues`, `criteria`
+                             (met x of y in the latest QA report's §3) and `pr_live` (the cached GitHub look, never a new one)
+  /api/prs                   the open PRs in merge order with their live state: gh runs only for this request, only for
+                             PRs not recorded MERGED or CLOSED, at most once per PR every 120 s (tempo_ci.py snapshot)
   /api/file?tag=T&path=P     one document of a listed task, as text (the last 512 KB)
 Exit 0 ok, 1 error.
 """
@@ -33,6 +45,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +64,12 @@ LIVE = ("RUNNING", "WAITING-ON-JORGE")
 VERDICT = re.compile(r"^## \d+ Result\s*\n[-\s]*([A-Z]+(?: [A-Z]+)*)|^- Result:\s*([A-Z]+(?: [A-Z]+)*)", re.M)
 META, MODELS, SCANNED = {}, {}, [0.0]  # agent id -> metadata file, agent id -> model, time of the last scan
 OWNED = [0.0, set(), set()]  # time of the last look, folders of live sessions, folders any session registered
+CRITERION = re.compile(r"^- \[?((?:AC|DW)-[\w.-]+?)\]?:?\s+(PASS|FAIL|BLOCKED|STAGE)\b", re.M)
+QA_REPORT = re.compile(r"^qa(?:-joint)?-r(\d+)\.md$")
+CLOSED = ("MERGED", "CLOSED")
+LIVE_TTL = 120  # seconds a PR's GitHub look is reused
+LIVE_FILE = tempo_procs.HOME_CACHE / "pr-live.json"
+LIVE_LOCK = threading.Lock()
 
 
 def text(p, root=None, tail=False, cap=512 * 1024):
@@ -156,7 +175,7 @@ def model(aid):
     return MODELS[aid]
 
 
-def agents(st, evs):
+def agents(st, evs, lite=False):
     out, live = [], {}  # live: id -> rows not ended yet
     for e in evs or []:
         mine = e.get("ev") == "agent"
@@ -173,7 +192,7 @@ def agents(st, evs):
             "started": v.get("started"), "ended": None}
            for k, v in (st.get("agents") or {}).items() if k not in seen] + out
     for x in out:
-        x["model"] = model(str(x["id"]))
+        x["model"] = None if lite else model(str(x["id"]))
     return out
 
 
@@ -227,7 +246,160 @@ def files(d):
     return sorted(out)[:300]
 
 
-def task(d, st, mtime):
+def criteria(d):
+    """Criteria met in the newest QA report's §3 (qa-rN.md, qa-joint-rN.md, at the top or under qa/): PASS, and STAGE for a
+    Done-when step a later stage does, count as met. None when the task has no QA report with tagged criteria."""
+    found = []
+    for p in [*d.glob("qa*-r*.md"), *d.glob("qa/qa*-r*.md")]:
+        m = QA_REPORT.match(p.name)
+        if m:
+            found.append((int(m.group(1)), "joint" in p.name, p))
+    for n, _, p in sorted(found, key=lambda x: x[:2], reverse=True):
+        try:
+            body = text(p, d)
+        except OSError:
+            continue
+        sec = re.search(r"^## 3\b[^\n]*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+        rows = CRITERION.findall(sec.group(1) if sec else "")
+        if rows:
+            unmet = [f"{tag} {res}" for tag, res in rows if res not in ("PASS", "STAGE")]
+            return {"file": p.relative_to(d).as_posix(), "round": n, "met": len(rows) - len(unmet), "total": len(rows), "unmet": unmet}
+    return None
+
+
+def pr_no(url):
+    m = re.search(r"(\d+)\s*$", str(url))
+    return m.group(1) if m else "?"
+
+
+def open_prs(st):
+    """The task's PRs not recorded MERGED or CLOSED. A missing state is OPEN, as tempo_state.py reads it, and a state.json
+    from before `prs` existed has only `pr`."""
+    prs = st.get("prs")
+    if not isinstance(prs, list):
+        prs = [{"url": st["pr"], "main": True}] if isinstance(st.get("pr"), str) and st["pr"] else []
+    return [e for e in prs if isinstance(e, dict) and e.get("url") and e.get("state", "OPEN") not in CLOSED]
+
+
+def still_open(st, cache):
+    """open_prs less those GitHub's last look (one gh answered) says merged or closed: the record lags until
+    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes."""
+    return [e for e in open_prs(st) if not ((cache.get(e["url"]) or {}).get("state") in CLOSED and not cache[e["url"]].get("error"))]
+
+
+def live_cache():
+    """{url: the last GitHub look}, as `prs` and /api/prs left it in <cache>/pr-live.json. A read, never a gh call."""
+    try:
+        data = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def live(targets, ttl=LIVE_TTL):
+    """{url: look} for targets [(url, checkout)]: the cached look when it is younger than ttl seconds, else a new one through
+    tempo_ci.py snapshot. A look gh did not answer keeps the last good fields, marked with `error`. No target, no gh call."""
+    targets = [(u, c) for u, c in dict.fromkeys(targets) if u]
+    if not targets:
+        return {}
+    import tempo_ci  # only for this request: the rest of the dashboard never calls gh
+    with LIVE_LOCK:  # two pages asking at once make one round of gh calls
+        cache, now = live_cache(), time.time()
+        stale = [(u, c) for u, c in targets if now - float((cache.get(u) or {}).get("at") or 0) >= ttl]
+        if stale:
+            got = tempo_ci.snapshot([(c if c and Path(c).is_dir() else None, u) for u, c in stale])["prs"]
+            for u, _ in stale:
+                g = got.get(u) or {"error": "not read"}
+                cache[u] = {**(cache.get(u) or {}), "error": g["error"], "at": now} if g.get("error") else {**g, "at": now, "ok_at": now}
+            try:
+                LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                tmp = LIVE_FILE.with_name(f".{LIVE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+                tempo_os.replace(tmp, LIVE_FILE)
+            except OSError:
+                pass  # no cache folder: the next request asks again
+        return {u: cache.get(u) for u, _ in targets}
+
+
+def unverified(look, now=None):
+    """True when the look is not GitHub's answer of the last 10 minutes: gh failed, or nobody asked since."""
+    return not look or bool(look.get("error")) or (now or time.time()) - float(look.get("ok_at") or 0) > 600
+
+
+def pr_trouble(look):
+    """What an open PR's look says needs work: a red check, a conflict, a base that moved on, a changes request."""
+    if not look or not look.get("state") or look.get("state") != "OPEN":
+        return []
+    out = []
+    if (look.get("checks") or {}).get("fail"):
+        out.append("CI red")
+    if look.get("mergeStateStatus") == "DIRTY":
+        out.append("conflict")
+    elif look.get("mergeStateStatus") == "BEHIND":
+        out.append("behind its base")
+    if look.get("reviewDecision") == "CHANGES_REQUESTED":
+        out.append("changes requested")
+    return out
+
+
+def judge(st, alive, crit, looks, reviews=None):
+    """(section, reason, issues) for one task. section: needs (you have to act), running or done. issues: [{text, needs}],
+    what a finished task left behind; one with needs true puts the task under NEEDS YOU."""
+    status, stage, flow = st.get("status"), st.get("stage"), str(st.get("flow") or "").upper()
+    issues = []
+    if crit and crit["unmet"]:
+        issues.append({"text": f"criteria {crit['met']}/{crit['total']}: " + ", ".join(crit["unmet"][:4]), "needs": True})
+    for f in st.get("followups") or []:
+        if isinstance(f, dict) and f.get("status") == "OPEN":
+            after = f.get("after") or []
+            states = {e.get("url"): e.get("state", "OPEN") for e in (st.get("prs") or []) if isinstance(e, dict)}
+            ready = all(states.get(u) == "MERGED" for u in after)
+            issues.append({"text": f"follow-up {f.get('id')} {'ready' if ready else 'open'}", "needs": ready})
+    for e in open_prs(st):
+        bad = pr_trouble(looks.get(e["url"]))
+        if bad:
+            issues.append({"text": f"PR #{pr_no(e['url'])}: " + ", ".join(bad), "needs": True})
+    if st.get("audit_accepts"):
+        issues.append({"text": "audit mismatch accepted", "needs": False})
+    for r in reviews or []:
+        issues.append({"text": f"review not run: {r}", "needs": False})
+    if status == "WAITING-ON-JORGE":
+        return "needs", "waiting on you" + (f": {Path(str(st['waiting'])).name}" if st.get("waiting") else ""), issues
+    if status in ("FAILED", "ABORTED"):
+        return "needs", status.lower() + (f": {st['next']}" if st.get("next") else ""), issues
+    if stage == "DONE" or status == "DONE":
+        if not open_prs(st) and not st.get("prs") and not st.get("pr") and flow in ("FEATURE", "BUG") \
+                and not st.get("parent") and st.get("mode", "FULL") == "FULL":
+            issues.append({"text": "ended without a PR", "needs": False})  # a QA or investigation run has no PR by design
+        if any(i["needs"] for i in issues):
+            return "needs", "done, with " + "; ".join(i["text"] for i in issues if i["needs"]), issues
+        n, gone = len(still_open(st, looks)), len(open_prs(st)) - len(still_open(st, looks))
+        return "done", ("done" + (f", {n} PR{'s' if n > 1 else ''} open" if n else "")
+                        + (f", {gone} PR{'s' if gone > 1 else ''} merged or closed on GitHub (/tempo:cleanup records it)" if gone else "")), issues
+    if alive is False and status == "RUNNING":
+        return "needs", "session gone: resume it", issues
+    return "running", str(stage or status or "unknown stage"), issues
+
+
+def review_debt(st):
+    """What the task's recorded review audit says is owed, or None when no audit is recorded. `tempo_state.py reviews
+    <dir> --head H --record` keeps it in state.json as `review_audit` {at, head, result, missing, unreviewed}; the dashboard
+    only reads it, never runs the audit (it needs the head and git, and its plain form exits 1 on the FAIL it reports).
+    An OK or ACCEPTED audit owes nothing: []."""
+    a = st.get("review_audit")
+    if not isinstance(a, dict):
+        return None
+    if str(a.get("result") or "").upper() != "FAIL":
+        return []
+    owed = [str(m) for m in a.get("missing") or [] if str(m).strip()]
+    files = [str(f) for f in a.get("unreviewed") or [] if str(f).strip()]
+    if files:
+        owed.append(f"{len(files)} file{'s' if len(files) > 1 else ''} changed since the newest reviewed head ({', '.join(files[:3])}"
+                    + (", ..." if len(files) > 3 else "") + ")")
+    return owed
+
+
+def task(d, st, mtime, lite=False, cache=None):
     evs = events(d)
     w = st.get("waiting")
     wf = (inside(d, w) or inside(d, Path(w).name)) if w else None  # a bare name, or a path that ends in it
@@ -235,34 +407,175 @@ def task(d, st, mtime):
         qa = [x for x in text(d / "qa/progress.md", d, tail=True, cap=65536).splitlines() if x.strip()]
     except OSError:
         qa = []
-    live, known = owned()
-    alive = True if str(d) in live else False if str(d) in known or (d / ".claim").exists() else None
-    return {"tag": tempo_procs.tag(d), "task": d.name, "dir": str(d), "checkout": d.parent.parent.name,
-            "mtime": mtime, "alive": alive, "state": st,
-            "agents": agents(st, evs), "runs": runs(evs), "procs": procs(d),
-            "waiting_text": "\n".join(text(wf).splitlines()[:30]) if wf else None,
-            "qa_progress": qa[-1] if qa else None, "results": results(d), "files": files(d)}
+    live_, known = owned()
+    alive = True if str(d) in live_ else False if str(d) in known or (d / ".claim").exists() else None
+    cache = live_cache() if cache is None else cache
+    looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
+    crit = criteria(d)
+    debt = review_debt(st)
+    section, reason, issues = judge(st, alive, crit, looks, debt)
+    out = {"tag": tempo_procs.tag(d), "task": d.name, "dir": str(d), "checkout": d.parent.parent.name,
+           "mtime": mtime, "alive": alive, "state": st,
+           "agents": agents(st, evs, lite), "runs": runs(evs), "procs": [] if lite else procs(d),
+           "waiting_text": "\n".join(text(wf).splitlines()[:30]) if wf else None,
+           "qa_progress": qa[-1] if qa else None, "results": results(d), "files": [] if lite else files(d),
+           "criteria": crit, "section": section, "reason": reason, "issues": issues,
+           "pr_live": {u: {**v, "unverified": unverified(v)} for u, v in looks.items()}}
+    if debt is not None:
+        out["reviews_missing"] = debt
+    return out
 
 
-def tasks(roots, hours):
+def tasks(roots, hours, lite=False, unreadable=None):
+    """The tasks to show. A folder whose state.json exists but cannot be read goes to `unreadable` (a list the caller
+    passes) as {dir, why}, never into the list and never breaking it."""
     queue = [(c, False) for c in tempo_procs.registry().values()]
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
-    out = {}
+    out, bad, cache = {}, {}, live_cache()
     while queue:
         c, forced = queue.pop(0)
         try:  # one broken folder never breaks the list
             d = Path(c).resolve()
-            st = None if str(d) in out else load_state(d)
-            if st is None:
+            if str(d) in out or str(d) in bad:
+                continue
+            st = load_state(d)
+            if st is None or not isinstance(st, dict):
+                if (d / "state.json").exists():
+                    bad[str(d)] = "state.json cannot be read as JSON" if st is None else "state.json is not an object"
                 continue
             mtime = (d / "state.json").stat().st_mtime
-            if forced or not hours or st.get("status") in LIVE or time.time() - mtime < hours * 3600:
-                out[str(d)] = task(d, st, mtime)
-                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if ch.get("folder")]
-        except Exception:
+            if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
+                out[str(d)] = task(d, st, mtime, lite, cache)
+                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
+        except Exception as e:
+            bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
             continue
+    # A parent needs you when one of its children does: a workspace answers its children's stops.
+    for t in out.values():
+        for name, ch in (t["state"].get("children") or {}).items():
+            k = out.get(str(Path(ch["folder"]).resolve())) if isinstance(ch, dict) and ch.get("folder") else None
+            if k and k["section"] == "needs" and t["section"] != "needs":
+                t["section"], t["reason"] = "needs", f"child {name}: {k['reason']}"
+    if unreadable is not None:
+        unreadable += [{"dir": k, "why": v} for k, v in sorted(bad.items())]
     return [out[k] for k in sorted(out)]
+
+
+def merge_order(found):
+    """The open PRs of the listed tasks: grouped by repo, each group in merge order (a PR after those it depends on), with
+    `depth` 1 + its deepest dependency in the same repo, else 0. Children's PRs come from their own task."""
+    rows, seen = [], set()
+    for t in found:
+        for e in open_prs(t["state"]):
+            if e["url"] in seen:
+                continue
+            seen.add(e["url"])
+            m = re.match(r"^(?:https?://[^/]+/)?([^/\s]+/[^/\s]+)/pull/(\d+)", e["url"])
+            rows.append({"url": e["url"], "repo": e.get("repo") or (m.group(1) if m else None),
+                         "number": e.get("number") or (int(m.group(2)) if m else None), "base": e.get("base"),
+                         "depends_on": [u for u in e.get("depends_on") or []], "checkout": e.get("checkout"),
+                         "state": e.get("state", "OPEN"), "task": t["task"], "tag": t["tag"], "task_checkout": t["checkout"]})
+    by = {r["url"]: r for r in rows}
+    done, order = set(), []
+
+    def visit(r, path=()):
+        if r["url"] in done or r["url"] in path:  # a cycle is listed as it comes
+            return
+        for u in r["depends_on"]:
+            if u in by:
+                visit(by[u], path + (r["url"],))
+        done.add(r["url"])
+        order.append(r)
+    for r in rows:
+        visit(r)
+    depth = {}
+    for r in order:
+        depth[r["url"]] = max([depth.get(u, -1) + 1 for u in r["depends_on"] if u in by and by[u]["repo"] == r["repo"]] or [0])
+        r["depth"] = depth[r["url"]]
+    repos = list(dict.fromkeys(r["repo"] for r in order))
+    return [r for repo in repos for r in order if r["repo"] == repo]
+
+
+def prs_body(roots, hours=24):
+    """The body of /api/prs and `prs --json`: the open PRs in merge order, each with its look (gh at most every 120 s)."""
+    rows = merge_order(tasks(roots, hours, lite=True))
+    looks, now = live([(r["url"], r["checkout"] if r["checkout"] else None) for r in rows]), time.time()
+    for r in rows:
+        look = looks.get(r["url"]) or {}
+        r["live"] = {k: v for k, v in look.items() if k != "unverified"} or None
+        r["unverified"], r["trouble"] = unverified(look, now), pr_trouble(look)
+    asked = len(rows)
+    answered = sum(1 for r in rows if r["live"] and not r["live"].get("error"))
+    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
+
+
+def tasks_body(roots, hours, lite=False):
+    """The body of /api/tasks and `list --json`."""
+    bad = []
+    found = tasks(roots, hours, lite, bad)
+    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
+            "tasks": found, "unreadable": bad}
+
+
+SECTIONS = (("needs", "NEEDS YOU"), ("running", "RUNNING"), ("done", "DONE"))
+
+
+def list_lines(body):
+    """`list` in the terminal: one line per task under its section, children indented under their parent."""
+    found = body["tasks"]
+    by_dir = {t["dir"]: t for t in found}
+    kids = {}
+    for t in found:
+        for ch in (t["state"].get("children") or {}).values():
+            k = by_dir.get(str(Path(ch["folder"]).resolve())) if isinstance(ch, dict) and ch.get("folder") else None
+            if k and k is not t:
+                kids.setdefault(t["dir"], []).append(k)
+    nested = {k["dir"] for v in kids.values() for k in v}
+
+    def line(t, pad):
+        st = t["state"]
+        prs = " ".join(f"PR #{pr_no(e['url'])}" for e in open_prs(st))
+        crit = t.get("criteria")
+        bits = [f"{pad}{t['task']}  {t['checkout']}  {st.get('stage')}/{st.get('status')}  {st.get('title') or ''}".rstrip(),
+                f"-- {t['reason']}"]
+        if crit:
+            bits.append(f"criteria {crit['met']}/{crit['total']}")
+        if prs:
+            bits.append(prs)
+        out = ["  ".join(bits)]
+        for i in t.get("issues") or []:
+            if not i["needs"] or t["section"] != "needs":
+                out.append(f"{pad}    note: {i['text']}")
+        for k in kids.get(t["dir"], []):
+            out += line(k, pad + "    ")
+        return out
+
+    out = []
+    for key, title in SECTIONS:
+        top = [t for t in found if t["section"] == key and t["dir"] not in nested]
+        if top:
+            out.append(title)
+            for t in sorted(top, key=lambda x: -x["mtime"]):
+                out += line(t, "  ")
+    if not found:
+        out.append("TASKS: none")
+    out += [f"UNREADABLE: {u['dir']}  ({u['why']})" for u in body.get("unreadable") or []]
+    return out
+
+
+def prs_lines(body):
+    out = []
+    for r in body["prs"]:
+        lv = r.get("live") or {}
+        c = lv.get("checks") or {}
+        what = (f"{lv.get('state')}{' draft' if lv.get('isDraft') else ''}  green {c.get('pass', 0) + c.get('skipping', 0)}  "
+                f"pending {c.get('pending', 0)}  red {c.get('fail', 0)}" if lv.get("state") else "state unknown")
+        out.append(f"{'  ' * (r['depth'] + 1)}{r['repo'] or '?'}#{r['number']}  {r['task']}  {what}"
+                   + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
+                   + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
+                   + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
+    return out + [f"PRS: {body['asked']} open, {body['answered']} answered by GitHub"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -290,13 +603,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, "forbidden host\n")  # a web page that rebinds its own name to 127.0.0.1
         u = urlparse(self.path)
         q = parse_qs(u.query)
+        hours = q.get("hours", ["24"])[0]
+        hours = float(hours) if hours.replace(".", "", 1).isdigit() else 24
         if u.path == "/api/tasks":
-            hours = q.get("hours", ["24"])[0]
-            found = tasks(self.server.roots, float(hours) if hours.replace(".", "", 1).isdigit() else 24)
-            self.server.tags.update((t["tag"], t["dir"]) for t in found)
-            body = {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-                    "host": socket.gethostname(), "tasks": found}
+            body = tasks_body(self.server.roots, hours)
+            self.server.tags.update((t["tag"], t["dir"]) for t in body["tasks"])
             return self.reply(200, json.dumps(body, ensure_ascii=False), "application/json")
+        if u.path == "/api/prs":
+            return self.reply(200, json.dumps(prs_body(self.server.roots, hours), ensure_ascii=False), "application/json")
         if u.path == "/api/file":
             d = self.server.tags.get(q.get("tag", [""])[0])
             p = inside(Path(d), q.get("path", [""])[0]) if d else None
@@ -378,11 +692,19 @@ def start(port, roots, hosts=()):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_dash.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["start", "stop", "status", "serve"])
+    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs"])
     p.add_argument("--port", type=int, default=4310)
     p.add_argument("--root", nargs="+", action="extend", default=[])
     p.add_argument("--allow-host", action="append", default=[])
+    p.add_argument("--json", action="store_true", help="list, prs: print JSON")
+    p.add_argument("--hours", type=float, default=24, help="list, prs: also tasks changed in the last N hours (0: all)")
+    p.add_argument("--lite", action="store_true", help="list: leave out agent models, files and processes")
     a = p.parse_args(argv)
+    if a.cmd in ("list", "prs"):
+        roots = [str(Path(r).resolve()) for r in a.root]
+        body = tasks_body(roots, a.hours, a.lite) if a.cmd == "list" else prs_body(roots, a.hours)
+        print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(list_lines(body) if a.cmd == "list" else prs_lines(body)))
+        return 0
     if a.cmd == "start":
         return start(a.port, a.root, a.allow_host)
     if a.cmd == "serve":

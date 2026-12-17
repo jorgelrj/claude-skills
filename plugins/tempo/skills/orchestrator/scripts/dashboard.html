@@ -47,6 +47,7 @@ h1 span { font-weight: 400; letter-spacing: 0; }
 .card:hover { border-color: var(--dim); }
 .card.wait { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad), 0 0 12px var(--glow); }
 .card.fail { border-left: 3px solid var(--bad); }
+.card.issue { border-left: 3px solid var(--warn); }
 .card.done { background: none; }  /* dimmed by colour, not opacity: the chips keep their contrast */
 .card.done .id, .card.done .title { color: var(--dim); font-weight: 400; }
 .hd, .chips, .vr, .kid { display: flex; flex-wrap: wrap; gap: 3px 6px; align-items: center; }
@@ -79,6 +80,13 @@ h1 span { font-weight: 400; letter-spacing: 0; }
 #fhead .chip { padding: 1px 10px; font-size: 12px; font-weight: 600; }
 .tog { cursor: pointer; line-height: 20px; }
 .tog[aria-pressed="true"] { color: var(--fg); border-color: var(--fg); font-weight: 600; }
+
+#prs { margin: 6px 16px 0; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+#prs:empty { display: none; }
+#prs h2 { display: flex; gap: 10px; margin: 0 2px 4px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+#prs h2 .dim { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400; }
+.repo { margin: 6px 2px 2px; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.prrow { display: flex; flex-wrap: wrap; gap: 3px 6px; align-items: center; padding: 1px 2px; }
 
 #scrim { position: fixed; inset: 0; z-index: 9; background: rgba(0, 0, 0, .45); }
 #drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 10; width: min(1280px, 94vw); display: grid; grid-template-rows: auto minmax(0, 1fr);
@@ -149,6 +157,7 @@ h1 span { font-weight: 400; letter-spacing: 0; }
     <span id="status" class="dim">connecting…</span>
   </header>
   <nav id="filters" aria-label="Filters"></nav>
+  <section id="prs" aria-label="Open pull requests"></section>
   <main id="board"><p class="empty">Loading…</p></main>
 </div>
 <div id="scrim" data-close hidden></div>
@@ -281,6 +290,56 @@ function morePrs(s) {  // the task's other PRs (state.json prs, past the main on
   const open = (s.followups || []).filter(f => f.status === 'OPEN').length;
   return more.join('') + (open ? chip('warn', open + ' follow-up' + (open > 1 ? 's' : '') + ' open') : '');
 }
+const PR_DONE = ['MERGED', 'CLOSED'];
+// The PRs not recorded merged or closed (a missing state is open), as tempo_dash.py open_prs() reads them.
+function openPrs(s) {
+  const prs = Array.isArray(s.prs) ? s.prs : (s.pr ? [{url: s.pr}] : []);
+  return prs.filter(e => e && e.url && !PR_DONE.includes(e.state || 'OPEN'));
+}
+// GitHub's last look at a PR (pr_live, /api/prs): CI, mergeability, review, and whether it can be trusted now.
+function liveChips(l, label) {
+  if (!l) return '';
+  const c = l.checks || {}, out = [], p = label ? label + ' ' : '';
+  if (l.state && l.state !== 'OPEN') out.push(chip('info', p + l.state.toLowerCase(), 'GitHub says so; the task records it at /tempo:cleanup'));
+  else if (l.state) {
+    if (c.fail) out.push(chip('bad', p + 'CI red', (l.red || []).join(', ')));
+    else if (c.pending) out.push(chip('run', p + 'CI pending'));
+    else if (c.pass || c.skipping) out.push(chip('ok', p + 'CI green'));
+    if (l.mergeStateStatus === 'DIRTY') out.push(chip('bad', 'conflict'));
+    else if (l.mergeStateStatus === 'BEHIND') out.push(chip('warn', 'behind base'));
+    if (l.reviewDecision === 'CHANGES_REQUESTED') out.push(chip('bad', 'changes requested'));
+    else if (l.reviewDecision === 'APPROVED') out.push(chip('ok', 'approved'));
+    if (l.isDraft) out.push(chip('plain', 'draft'));
+  }
+  if (l.unverified || l.error) out.push(chip('off', 'unverified', l.error ? 'gh: ' + l.error : 'not checked in the last 10 minutes'));
+  return out.join('');
+}
+function critChip(t) {
+  const c = t.criteria;
+  if (!c || !c.total) return '';
+  return chip(c.met === c.total ? 'ok' : 'bad', 'AC ' + c.met + '/' + c.total, c.met === c.total ? 'every criterion met (' + c.file + ')' : 'not met: ' + (c.unmet || []).join(', '));
+}
+// What a finished task left behind (tempo_dash.py judge): red for what needs you, amber for a note. The AC chip
+// already says which criteria failed.
+function issueChips(t, fin) {
+  return (t.issues || []).filter(i => fin ? !/^criteria /.test(i.text) : /^review not run/.test(i.text))
+    .map(i => chip(i.needs ? 'bad' : 'warn', i.text)).join('');
+}
+// /api/prs rows (merge order, depth) grouped by repo; each row links its PR and opens its task.
+function renderPrs(d, ctx) {
+  const rows = (d && d.prs) || [];
+  if (!rows.length) return '';
+  let h = `<h2><span>Open PRs</span><span>${rows.length}</span><span class="dim">${d.answered}/${d.asked} answered by GitHub</span></h2>`, repo = null;
+  rows.forEach((r, i) => {
+    if (r.repo !== repo) { repo = r.repo; h += `<div class="repo">${esc(repo || '?')}</div>`; }
+    const l = r.live || {}, at = l.ok_at ? clock(l.ok_at * 1000, null, ctx) : '';
+    h += `<div class="prrow" style="padding-left:${Math.min(+r.depth || 0, 6) * 16 + 2}px">${r.depth ? '<span class="dim">↳</span>' : ''}${prLink(r.url)}` +
+      `<button type="button" class="lnk" data-open="${esc(r.tag)}" data-f="p${i}">${esc(r.task)}</button>` +
+      (r.base ? `<span class="dim mono">→ ${esc(r.base)}</span>` : '') + liveChips({...l, unverified: r.unverified}) +
+      (at ? `<span class="meta">checked ${at} ago</span>` : '') + '</div>';
+  });
+  return h;
+}
 function tags(s) {
   return (s.flow ? chip('plain', s.flow) : '') + (s.lane ? chip('plain', 'lane ' + s.lane) : '') + (s.critical ? chip('warn', 'Critical') : '') +
     (s.autopilot ? chip('info', 'Autopilot') : '') + (s.mode === 'PLAN-ONLY' ? chip('plain', 'Plan-only') : '');
@@ -344,7 +403,10 @@ function renderCard(t, n, ctx) {
   const s = st(t), fin = columnOf(t) === 'done', waiting = s.status === WAIT, failed = s.status === 'FAILED' || s.status === 'ABORTED';
   const kids = n.kids.get(t.tag) || [], kidState = k => k.task ? st(k.task) : k.info;
   const fly = (t.agents || []).filter(a => !a.ended), run = newestRun(t), wos = s.work_orders || {};
-  const cls = 'card' + (waiting || kids.some(k => kidState(k).status === WAIT) ? ' wait' : '') + (failed ? ' fail' : fin ? ' done' : '');
+  const issue = fin && !failed && t.section === 'needs';
+  const cls = 'card' + (waiting || kids.some(k => kidState(k).status === WAIT) ? ' wait' : '') + (failed ? ' fail' : issue ? ' issue' : fin ? ' done' : '');
+  const live = openPrs(s).map(e => liveChips(pick(t.pr_live, e.url, null), openPrs(s).length > 1 ? 'PR #' + ((/(\d+)\s*$/.exec(e.url) || [])[1] || '?') : '')).join('');
+  const extra = critChip(t) + live + issueChips(t, fin);
   const woRow = Object.keys(wos).sort().map(k => {
     const w = wos[k] || {}, x = w.status || 'ISSUED';
     return chip(pick(WO, x, 'off'), k + (x === 'BLOCKED' ? ' blocked' : ''), x.toLowerCase(), clock(w.started, w.finished || (fin ? endMs(t, ctx) : null), ctx));
@@ -361,6 +423,7 @@ function renderCard(t, n, ctx) {
     `<span class="id">${esc(t.task)}</span><span class="dim">${esc(t.checkout)}</span>${t.alive === false && !fin ? chip('plain', 'session gone') : ''}</div>` +
     `<div class="title">${esc(s.title)}</div>` +
     `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${failed ? chip('bad', s.status) : ''}${prLink(s.pr || ((s.prs || [])[0] || {}).url)}${morePrs(s)}</div>` +
+    (extra ? `<div class="chips">${extra}</div>` : '') +
     (woRow ? `<div class="chips">${woRow}</div>` : '') + verdictRows(t) +
     (fly.length ? `<div class="ln">${fly.length} agent${fly.length > 1 ? 's' : ''} · <span class="mono">${esc(fly[fly.length - 1].label)}</span></div>` : '') +
     (run ? `<div class="ln">test: <span class="mono">${esc(run.label)}</span>${run.state === 'running' ? '' : ' ' + chip('warn', run.state)}</div>` : '') +
@@ -381,7 +444,7 @@ function renderBoard(tasks, n, ui, ctx) {
   const kids = t => (n.kids.get(t.tag) || []).map(k => k.task).filter(Boolean);
   const shown = n.top.filter(t => !sel.length || [t].concat(kids(t)).some(x => sel.includes(x.checkout)));
   const act = t => Math.max(t.mtime || 0, ...kids(t).map(c => c.mtime || 0));
-  const needs = t => +(st(t).status === WAIT || kids(t).some(c => st(c).status === WAIT));
+  const needs = t => +(st(t).status === WAIT || kids(t).some(c => st(c).status === WAIT) || t.section === 'needs');
   return COLS.map(([key, name]) => {
     const cards = shown.filter(t => columnOf(t) === key).sort((a, b) => needs(b) - needs(a) || act(b) - act(a));
     const hide = key === 'done' && !ui.finished;
@@ -397,6 +460,7 @@ function renderHead(t, n, ctx) {
     (par ? `<button type="button" class="lnk" data-open="${esc(par.tag)}" data-f="up">↑ parent ${esc(par.task)} (${esc(par.checkout)})</button>` : '') + '</div>' +
     `<div class="title">${esc(s.title)}</div>` +
     `<div class="chips">${tags(s)}<span class="chip stage">${esc(s.stage)}</span>${statusChip(s.status)}${prLink(s.pr || ((s.prs || [])[0] || {}).url)}${morePrs(s)}</div>` +
+    `<div class="chips">${critChip(t)}${openPrs(s).map(e => liveChips(pick(t.pr_live, e.url, null), 'PR #' + ((/(\d+)\s*$/.exec(e.url) || [])[1] || '?'))).join('')}${issueChips(t, columnOf(t) === 'done')}</div>` +
     `<div class="meta">mode ${esc(s.mode || 'FULL')} · base ${esc(s.base_branch || '–')}@${esc(String(s.base_commit || '').slice(0, 9))} · ` +
     `branch ${esc(s.task_branch || '–')} · started ${esc(shortTime(s.started))} · elapsed ${total(t, ctx)}</div>`;
 }
@@ -573,7 +637,8 @@ function md(src) { return mdBlocks(String(src).replace(/\r\n?/g, '\n').split('\n
 
 if (typeof module !== 'undefined') {
   module.exports = {esc, safeUrl, offsetOf, parseTime, fmtDur, columnOf, nest, counts, rel, relPath, defaultFile, verdicts, newestRun,
-                    renderCard, renderFilters, renderBoard, renderHead, renderSide, renderFileHead, renderFile, md, COLS};
+                    renderCard, renderFilters, renderBoard, renderHead, renderSide, renderFileHead, renderFile, md, COLS,
+                    openPrs, liveChips, critChip, issueChips, renderPrs};
 }
 
 // Part 2: the page. Poll, replace only the containers whose HTML changed, keep focus and scroll.
@@ -583,6 +648,7 @@ if (typeof document !== 'undefined') (function () {
   const ui = {checkouts: [], finished: true};
   let data = null, seen = '', lastOk = 0, skew = 0, timer = 0, busy = false;
   let open = '', opener = '', file = null, fileOf = '', shown = null;
+  let prs = null, prsAt = 0, prsBusy = false;  // /api/prs: asked only while a listed task has an open PR, every 120 s
 
   try {
     const v = JSON.parse(localStorage.getItem('tempo-dash') || '{}');
@@ -642,6 +708,7 @@ if (typeof document !== 'undefined') (function () {
     swap($('counts'), `<b>${c.running}</b> running · <b${c.waiting ? ' class="bad"' : ''}>${c.waiting}</b> waiting on Jorge · <b>${c.finished}</b> finished`);
     swap($('filters'), tasks.length ? renderFilters(tasks, ui) : '');
     swap($('board'), tasks.length ? renderBoard(tasks, n, ui, ctx) : EMPTY);
+    swap($('prs'), renderPrs(prs, ctx));
     const t = tasks.find(x => x.tag === open);  // a tag that is not listed (yet) keeps its hash and shows nothing
     $('drawer').classList.toggle('open', !!t);
     $('scrim').hidden = !t;
@@ -671,11 +738,31 @@ if (typeof document !== 'undefined') (function () {
       if (key !== seen) { data = d; render(); seen = key; }  // seen only once it rendered: a failed render is retried
       else { const t = open && d.tasks.find(x => x.tag === open); if (t) loadFile(t); }  // a log or progress file grows without the task changing
       status('');
+      pollPrs();
     } catch (e) {
       status(String(e && e.message || e));
     }
     busy = false;
     if (!document.hidden) timer = setTimeout(poll, 2000);
+  }
+
+  // gh runs on the server only for this request; the page asks only while some listed task has a PR not recorded
+  // merged or closed, and never more often than the server's own 120 s cache would answer anew.
+  async function pollPrs() {
+    const want = data && (data.tasks || []).some(t => openPrs(st(t)).length);
+    if (!want) { if (prs) { prs = null; render(); } return; }
+    if (prsBusy || Date.now() - prsAt < 120000 || document.hidden) return;
+    prsBusy = true;
+    try {
+      const r = await fetch('/api/prs' + location.search, {cache: 'no-store', signal: AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      prs = JSON.parse(await r.text());
+      prsAt = Date.now();
+      render();
+    } catch (e) {
+      prsAt = Date.now() - 90000;  // try again in 30 s
+    }
+    prsBusy = false;
   }
 
   function sync(focus) {
