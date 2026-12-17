@@ -3,7 +3,13 @@ import { expect, test } from 'claude-code/testing'
 import {
   childrenOf,
   describe,
+  factOf,
   followUpFill,
+  look,
+  noteOf,
+  prFact,
+  since,
+  whatTone,
   notes,
   resumeFill,
   seenOf,
@@ -154,4 +160,47 @@ test('open PRs keep the merge order the script gave', () => {
   ] }, 5)
   expect(prs.rows.map(r => [r.number, r.depth, r.what, r.unverified])).toEqual([['7', 0, 'CI pending', false], ['8', 1, 'state unknown', true]])
   expect([prs.asked, prs.answered, prs.at]).toEqual([2, 1, 5])
+})
+
+test('look: an icon, a word and a tone per state, after the Ships panel', () => {
+  expect(look({ status: 'RUNNING', section: 'running', reason: 'BUILD' })).toEqual({ icon: '●', word: 'running', tone: 'suggestion' })
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume it' }).word).toBe('stalled')
+  // a workspace parent still runs; one of its children waits on Jorge
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'child api: waiting on you: esc-1.md' })).toEqual({ icon: '●', word: 'a child needs you', tone: 'warning' })
+  expect(look({ status: 'WAITING-ON-JORGE', section: 'needs', reason: '' }).icon).toBe('■')
+  expect(look({ status: 'FAILED', section: 'needs', reason: '' }).tone).toBe('error')
+  expect(look({ status: 'DONE', section: 'done', reason: '' }).icon).toBe('✔')
+  expect(look({ status: 'DONE', section: 'needs', reason: '' }).icon).toBe('!')
+})
+
+test('since reads tempo_state.py local times', () => {
+  const now = new Date(2026, 11, 17, 12, 5).getTime()
+  expect(since('2026-12-17 12:01', now)).toBe('4m')
+  expect(since('2026-12-17 10:00', now)).toBe('2h05m')
+  expect(since('2026-12-14 12:00', now)).toBe('3d')
+  expect(since('', now)).toBe('')
+})
+
+test('factOf: stage and time while running, the PR once done, else the state', () => {
+  const now = new Date(2026, 11, 17, 12, 5).getTime()
+  const base = toTasks({ tasks: [{ tag: 'a', task: 'T-1', dir: '/r/.tempo/T-1', checkout: 'r', section: 'running', reason: 'BUILD', state: { stage: 'BUILD', status: 'RUNNING', stage_since: '2026-12-17 12:00' } }] })[0]!
+  expect(factOf(base, now)).toEqual({ text: 'BUILD · 5m', tone: undefined })
+  const pr = { url: URL7, number: '7', trouble: ['CI red'], liveState: 'OPEN', unverified: false }
+  expect(factOf({ ...base, status: 'DONE', section: 'needs', prs: [pr] }, now)).toEqual({ text: 'PR #7 · CI red', tone: 'error' })
+  expect(factOf({ ...base, status: 'DONE', section: 'done', prs: [] }, now)).toEqual({ text: 'done', tone: undefined })
+  // under NEEDS YOU for an unmet criterion, a fine PR would hide why: the state's word shows instead
+  const fine = { ...pr, trouble: [], liveState: 'MERGED' }
+  expect(factOf({ ...base, status: 'DONE', section: 'needs', reason: 'done, with criteria 5/6: AC-3', prs: [fine] }, now)).toEqual({ text: 'done, with work left', tone: 'error' })
+  expect(factOf({ ...base, status: 'DONE', section: 'done', prs: [fine] }, now)).toEqual({ text: 'PR #7 · merged', tone: 'success' })
+  expect(noteOf({ ...base, reason: 'BUILD' })).toBe('')
+  expect(noteOf({ ...base, section: 'needs', reason: 'waiting on you: esc-1.md' })).toBe('waiting on you: esc-1.md')
+})
+
+test('prFact and whatTone color what GitHub said', () => {
+  expect(prFact({ url: URL7, number: '7', trouble: [], liveState: 'MERGED', unverified: false })).toEqual({ text: 'merged', tone: 'success' })
+  expect(prFact({ url: URL7, number: '7', trouble: [], liveState: 'OPEN', unverified: true }).text).toBe('open?')
+  expect(whatTone('CI red', [])).toBe('error')
+  expect(whatTone('draft, CI pending', [])).toBe('warning')
+  expect(whatTone('CI green', [])).toBe('success')
+  expect(whatTone('CI green', ['conflict'])).toBe('error')
 })

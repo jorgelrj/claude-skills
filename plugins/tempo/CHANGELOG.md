@@ -5,7 +5,7 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
-## Local docs home, docs delivered with each task, monorepo and workspace docs (0.45.0)
+## Local docs home, docs delivered with each task, monorepo and workspace docs (0.46.0)
 
 Jorge's decisions of 2026-12-17. A task ended by saying "<n> project docs look stale. `/tempo:docs update` refreshes them." even when its own diff had made them stale, and STALE was mechanical: a doc the task read and found right stayed STALE until the next stamp. Most of Jorge's projects cannot carry TEMPO's docs or config in git. In a monorepo the docs sat in each package folder. keel-ai's auto-ship treats the docs a change makes wrong as part of the delivery; TEMPO now does too.
 
@@ -28,6 +28,16 @@ Jorge's decisions of 2026-12-17. A task ended by saying "<n> project docs look s
 - **Staged, applied at the merge.** A task never edits a local home: builders stage their doc changes with `tempo_docs.py stage --task-dir <dir>` in `.tempo/<task-id>/docs/` and edit the `STAGED` copy, then stage it again after the code commit (that refreshes its baseline, so a doc staged before its code does not read TASK-stale); a package home stages with `--layer package` in `docs-package/`; reviewers read `staged --diff`; `adr next --task-dir` counts staged ADRs. When the task's main PR merges (CI-WAIT `MERGED:`; never before it, so a library PR merging first and a main PR that then closes leave the live docs alone), the orchestrator runs `apply`, once per local layer, and again on each later merge of a follow-up; it is idempotent and picks up copies staged after an earlier run: a 3-way merge into the live home, a clashing new ADR renumbered, the ADR index regenerated, every applied doc acked at the merge commit. A `CONFLICT` leaves the live doc alone and names the file with conflict markers in the end-of-run report, with how to resolve it: merge by hand, then `apply --task-dir <dir> --resolved <doc>` (`RESOLVED <doc>`); a conflict already reported reads `CONFLICT-KNOWN` and is named once per run. A PR that closes unmerged drops the staged docs.
 - **Private.** The PR body names no local doc; the closing message says "<n> local docs update on merge". Reviewers and the verifier get the docs script and the task folder with a LOCAL home, so they can read `staged --diff`. An ADR clash between a staged and a live ADR is left for `apply` at SHIP. After the legacy move, commit the staged `docs/` deletion before starting tasks.
 - **`/tempo:cleanup`** applies the staged docs of a DONE task whose PRs merged after the task ended, and of a workspace task whose child PRs all merged; it no longer skips a task that already has `applied.json`. `/tempo:distill` keeps such a session until then, and writes a local home directly (it runs outside tasks).
+
+## The panel looks like keel-ai's Ships panel (0.45.0)
+
+Jorge asked on 2026-12-17 for the panel to look as close as possible to keel-ai's Ships panel. Mostly the look changed: what the panel reads and what its actions do stay the same (they only fill the prompt or copy). One addition: Refresh (`u`) on the Open PRs tab asks at once instead of waiting up to 3 minutes; `tempo_dash.py prs` still asks GitHub about a PR at most once every 120 s.
+
+- Each task row has a colored state icon (● running, ■ waits on you, ● in the warning color when a workspace child needs you, ◌ stalled (its session is gone), ✖ failed, □ aborted, ✔ done, `!` done with work left), the project/id in bold, the title dimmed, and one fact on the right: the stage and how long it has been in it, the PR and what is wrong with it, or the state. The Tasks tab counts every row it lists, children included. A line under it says why the task is where it is.
+- Section headers read `NEEDS YOU · 2`, with NEEDS YOU in the warning color. The tabs show counts (`Tasks 5 · 1 !`, `PRs 3 · 1 !`), and a Refresh button (`u`) sits beside them.
+- A task under NEEDS YOU has Resume, Follow-up and Open PR right under its row.
+- The detail view has `← Back` and a primary Resume or Follow-up, a title line, a dimmed line with flow, lane, autopilot and time in the stage, labelled fields (State, Criteria, Issues, PR with a link, Status, Waiting, Next), then WAITING ON YOU, CHILDREN and DETAILS.
+- The Open PRs tab colors each PR's state and lists the repos with a red PR first.
 
 ## Panel names the project, and opens with /tempo:panel (0.44.1)
 

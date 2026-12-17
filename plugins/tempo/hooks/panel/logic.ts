@@ -230,6 +230,85 @@ export function fit(text: string, width: number): string {
   return one.length <= w ? one : one.slice(0, w - 1) + '…'
 }
 
+// The pane's look, after keel-ai's Ships panel: a colored icon per state and one fact at the right of each row.
+export type Tone = 'suggestion' | 'warning' | 'success' | 'error'
+export type Fact = { text: string; tone: Tone | undefined }
+
+// A task's icon, word and color. A RUNNING task under NEEDS YOU is a workspace parent one of whose children needs you
+// (tempo_dash.py's reason "child X: ..."), else one whose session is gone; a DONE one there has something left (a PR in
+// trouble, an unmet criterion, a follow-up ready): `!`, as Ships marks a delivered ship that is stuck.
+export function look(t: Pick<PanelTask, 'status' | 'section' | 'reason'>): { icon: string; word: string; tone: Tone } {
+  switch (t.status) {
+    case 'RUNNING':
+      if (t.section !== 'needs') return { icon: '●', word: 'running', tone: 'suggestion' }
+      return t.reason.startsWith('child ')
+        ? { icon: '●', word: 'a child needs you', tone: 'warning' }
+        : { icon: '◌', word: 'stalled', tone: 'warning' }
+    case 'WAITING-ON-JORGE':
+      return { icon: '■', word: 'waits on you', tone: 'warning' }
+    case 'FAILED':
+      return { icon: '✖', word: 'failed', tone: 'error' }
+    case 'ABORTED':
+      return { icon: '□', word: 'aborted', tone: 'warning' }
+    case 'DONE':
+      return t.section === 'needs' ? { icon: '!', word: 'done, with work left', tone: 'error' } : { icon: '✔', word: 'done', tone: 'success' }
+    default:
+      return { icon: '○', word: (t.status || '?').toLowerCase(), tone: 'suggestion' }
+  }
+}
+
+// How long ago a tempo_state.py time ("YYYY-MM-DD HH:MM", local) was: "4m", "2h05m", "3d"; '' when it cannot be read.
+export function since(at: string, now: number): string {
+  const m = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(at)
+  if (!m) return ''
+  const then = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])).getTime()
+  const min = Math.max(0, Math.floor((now - then) / 60_000))
+  if (min < 60) return `${min}m`
+  if (min < 24 * 60) return `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m`
+  return `${Math.floor(min / 1440)}d`
+}
+
+// One PR as a short fact: what is wrong with it, else its state as GitHub last said.
+export function prFact(p: PanelPr): Fact {
+  const caveat = p.unverified ? '?' : ''
+  if (p.trouble.length) return { text: p.trouble.join(', ') + caveat, tone: 'error' }
+  if (p.liveState === 'MERGED') return { text: 'merged', tone: 'success' }
+  if (p.liveState === 'CLOSED') return { text: 'closed', tone: 'error' }
+  if (p.liveState === 'OPEN') return { text: 'open' + caveat, tone: undefined }
+  return { text: 'not checked', tone: undefined }
+}
+
+// The tone of a PRs-tab row's `what` (toPrs): red CI or an unknown state stand out, a green CI reads as done.
+export function whatTone(what: string, trouble: string[]): Tone | undefined {
+  if (trouble.length || /CI red|closed/.test(what)) return 'error'
+  if (/pending|unknown/.test(what)) return 'warning'
+  if (/CI green|merged/.test(what)) return 'success'
+  return undefined
+}
+
+// The fact at the right of a task's row: the stage and its time while it runs; once done, the first PR with trouble,
+// else (under DONE) the first PR; else the state's word. A DONE task under NEEDS YOU whose PRs are fine is there for
+// another reason (criteria, a follow-up), so its PR would hide it. A DONE row under DONE stays dim, as Ships leaves its
+// finished rows.
+export function factOf(t: PanelTask, now: number): Fact {
+  const l = look(t)
+  if (t.status === 'RUNNING' && t.section !== 'needs') {
+    return { text: [t.stage, since(t.stageSince, now)].filter(Boolean).join(' · '), tone: undefined }
+  }
+  const pr = t.prs.find(p => p.trouble.length) ?? (t.section === 'done' ? t.prs[0] : undefined)
+  if (t.status === 'DONE' && pr) {
+    const f = prFact(pr)
+    return { text: `PR #${pr.number} · ${f.text}`, tone: f.tone }
+  }
+  return { text: l.word, tone: t.section === 'done' && t.status === 'DONE' ? undefined : l.tone }
+}
+
+// The line under a row: why the task is where it is. Not for a finished one, nor where it only repeats the stage.
+export function noteOf(t: PanelTask): string {
+  if (t.section === 'done' || !t.reason || t.reason === t.stage) return ''
+  return t.reason
+}
+
 function line(t: PanelTask): string {
   const bits = [`${label(t)} ${t.stage}/${t.status}: ${t.reason}`]
   if (t.title) bits.push(`"${t.title}"`)
