@@ -17,7 +17,7 @@ description: TEMPO's structured configuration. The YAML files (.tempo/config.yam
 | 3a | `<package>/.tempo/config.yaml` | one package of a monorepo, over the toplevel's (1.5.2) |
 | 4 | `<repo>/.tempo/config.local.yaml` | this machine only; never committed |
 
-1.2 Both project files live in `.tempo/`. TEMPO lists `.tempo/` in `.git/info/exclude`, so config never lands in a team's repo.
+1.2 Both project files live in `.tempo/`. `<cfg> exclude` keeps `.tempo/` in `.git/info/exclude` once, so config never lands in a team's repo.
 1.3 A workspace file holds `defaults:` (shared settings), `toolchains:` (named sets of env, commands and worktree setup) and `repos:` (path, `depends_on`, toolchain, per-repo overrides), and `validation:` (`steps` JOINT-QA runs from the workspace root to bring up the joint stack, and `teardown`, which stops it).
 1.4 Inside the workspace file the merge order is: `defaults:`, then the toolchain the repo names, then the repo's own entry. The repo's `config.yaml` comes last.
 1.5 Mappings merge key by key. Lists and scalars replace. An explicit `null` command means "not available". `docs:` is the exception (2.6).
@@ -161,6 +161,7 @@ git:
 | `<cfg> keys [<prefix> ...] [--format json]` | one line per schema key: `key  value  file  source  flag`. `file` is the last file that sets it (`default`, `workspace`, `config`, `local`, `unset`); `source` is what `/tempo:init` recorded; `flag` is `CHANGED` (the value differs from the record), `GUESS`, `UNRECORDED` or `-`. A prefix matches whole parts (`limits`, `pr.draft`) |
 | `<cfg> record --source detected\|answered\|guess\|default\|machine <key> ... [--note <why>]` | writes each key's resolved value and source to `.tempo/init-answers.yaml` (the main checkout's from a linked worktree). An unchanged entry keeps its date and the file is not rewritten. Exit 1 on a key the schema lacks |
 | `<cfg> machine [--format json]` | `MACHINE:` CPUs, memory, free memory, load; `SUGGEST: limits.<key>: <n>` for `max_parallel_builders`, `max_parallel_children` (so children x builders fits the machine), `heavy_slots` and `heavy_min_free_mb` (about 3 CPUs and 6 GB per builder, 4 CPUs and 8 GB per heavy run); `TEST_WORKERS: <n>` per test run; `NOTE:` for what could not be read (Windows: no load average) |
+| `<cfg> exclude` | keeps `.tempo/` in the repo's shared `info/exclude` (a linked worktree writes the main repo's file) at most once: `EXCLUDE: ADDED <file>` or `EXCLUDE: PRESENT <file>`, exit 0; `/.tempo/`, `.tempo` and `/.tempo` count as present, CRLF files and files with no final newline are handled; `EXCLUDE: FAILED <why>` and exit 1 outside a git repo. Needs no valid config |
 
 ## 4 Legacy config.md
 

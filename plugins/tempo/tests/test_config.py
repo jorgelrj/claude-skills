@@ -1324,6 +1324,73 @@ class Config(unittest.TestCase):
         self.assertEqual(sug["limits"]["heavy_min_free_mb"], 1024)
         self.assertTrue(any("no load average" in n for n in sug["notes"]), sug["notes"])
 
+    def exclude_of(self, repo):
+        return Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                   capture_output=True, text=True, check=True).stdout.strip()) / "info" / "exclude"
+
+    def run_exclude(self, repo, code=0):
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), "exclude"],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_exclude_adds_tempo_once(self):
+        f = self.exclude_of(self.repo)
+        self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: ADDED {f}\n")
+        self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: PRESENT {f}\n")
+        self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: PRESENT {f}\n")
+        self.assertEqual(f.read_text().splitlines().count(".tempo/"), 1)
+
+    def test_exclude_handles_odd_files(self):
+        f = self.exclude_of(self.repo)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        for before, out, after in (
+                ("*.log", "ADDED", "*.log\n.tempo/\n"),
+                ("*.log\r\n", "ADDED", "*.log\r\n.tempo/\n"),
+                ("", "ADDED", ".tempo/\n"),
+                (".tempo/", "PRESENT", ".tempo/"),
+                (".tempo/\r\n", "PRESENT", ".tempo/\r\n"),
+                ("/.tempo/\n", "PRESENT", "/.tempo/\n"),
+                ("a\n.tempo", "PRESENT", "a\n.tempo"),
+                ("/.tempo\r\n", "PRESENT", "/.tempo\r\n"),
+                (".tempo/\n.tempo/\n", "PRESENT", ".tempo/\n.tempo/\n")):
+            f.write_bytes(before.encode())
+            self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: {out} {f}\n", repr(before))
+            self.assertEqual(f.read_bytes(), after.encode(), repr(before))
+
+    def test_exclude_from_a_linked_worktree(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"],
+                       check=True)
+        wt = self.tmp / "wt"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-q", str(wt)], check=True)
+        f = self.exclude_of(self.repo)
+        self.assertEqual(self.run_exclude(wt), f"EXCLUDE: ADDED {f}\n")
+        self.assertEqual(f.read_text().splitlines().count(".tempo/"), 1)
+
+    def test_exclude_needs_no_valid_config(self):
+        self.write("not: [valid")
+        f = self.exclude_of(self.repo)
+        self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: ADDED {f}\n")
+        (self.repo / ".tempo" / "config.yaml").unlink()
+        self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: PRESENT {f}\n")
+
+    def test_exclude_outside_git_fails(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        out = self.run_exclude(plain, code=1)
+        self.assertTrue(out.startswith("EXCLUDE: FAILED "), out)
+        self.assertEqual(list(plain.rglob("*")), [])
+
+    def test_the_exclude_step_is_a_command_in_every_caller(self):
+        root = CONFIG.parent.parent
+        old = ("is listed in `.git/info/exclude`", "is in `.git/info/exclude`", "in `.git/info/exclude` (`git rev-parse")
+        for rel in ("skills/orchestrator/SKILL.md", "commands/init.md", "skills/config/SKILL.md", "docs/config.md",
+                    "skills/docs/SKILL.md", "commands/docs.md"):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertRegex(text, r"<cfg> (--repo <repo> )?exclude|tempo_config\.py[^\n]* exclude", rel)
+            for o in old:
+                self.assertNotIn(o, text, rel)
+
 
 
 NOTIFY_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL",

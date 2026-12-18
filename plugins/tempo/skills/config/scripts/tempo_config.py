@@ -79,6 +79,9 @@ Commands:
                                          is sparse, sparse-checkout disable, and when it has .gitmodules,
                                          submodule update --init --recursive; then copy, link, setup.
                                          check WARNs on a sparse checkout
+  exclude                                keep .tempo/ in the repo's shared info/exclude, once: EXCLUDE: ADDED|PRESENT
+                                         <file>, or EXCLUDE: FAILED <why> and exit 1 outside a git repo. Needs no
+                                         valid config; a linked worktree writes the main repo's file
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
@@ -1770,6 +1773,26 @@ def exclude_line(rel):
     return "/" + re.sub(r"([*?\[\\!# ])", r"\\\1", rel)
 
 
+def ensure_exclude(repo, line=".tempo/"):
+    """Keep `line` in the repo's shared info/exclude at most once. Returns (added, path). The common dir is used, so a
+    linked worktree writes the main repo's file. /.tempo/, .tempo and /.tempo count as the line; CRLF is read as LF;
+    a newline goes before the append only when the file is non-empty and lacks a final one."""
+    out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True)
+    if out.returncode != 0 or not out.stdout.strip():
+        raise ValueError((out.stderr.strip() or "not a git repository") + f": {repo}")
+    path = Path(out.stdout.strip()) / "info" / "exclude"
+    bare = line.strip("/")
+    forms = {line, "/" + line, bare, "/" + bare}
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if any(l.rstrip("\r").strip() in forms for l in text.split("\n")):
+        return False, path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        fh.write(("\n" if text and not text.endswith("\n") else "") + line + "\n")
+    return True, path
+
+
 def keep_out(cfg):
     """worktree.link and worktree.copy paths: they sit in every worktree and never belong in a commit."""
     w = cfg.get("worktree") or {}
@@ -2351,6 +2374,7 @@ def main(argv=None):
     bs = add("bars"); bs.add_argument("--paths", nargs="*", default=[]); bs.add_argument("--critical", action="store_true")
     bs.add_argument("--final", action="store_true", help="the final integrate, the one FULL bars run at (at most once per task)")
     s = add("setup"); s.add_argument("--worktree", required=True)
+    add("exclude")
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
     add("validation")
@@ -2433,6 +2457,13 @@ def main(argv=None):
                     print(f"WARN: more than {a.limit} tickets; raise --limit", file=sys.stderr)
                 return 0
             print("\n".join(tickets_lines(tickets, more, words, a.limit))); return 0
+
+        if a.cmd == "exclude":
+            try:
+                added, path = ensure_exclude(Path(a.repo).resolve())
+            except (ValueError, OSError) as e:
+                print(f"EXCLUDE: FAILED {e}"); return 1
+            print(f"EXCLUDE: {'ADDED' if added else 'PRESENT'} {path}"); return 0
 
         if a.cmd == "machine":
             f = machine_facts()
