@@ -122,9 +122,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   lines, a `RESOLUTION: BOOKKEEPING|ADDS-ONLY|REWRITES <path> | why`
                                                   line per unreviewed file (its change against the reviewed head:
                                                   ADDS-ONLY keeps every reviewed line, byte for byte and in order,
-                                                  and adds only the base's hunks, each whole, in the base's order,
-                                                  where merging the base puts them (each conflict resolved by taking
-                                                  both sides, never a line inside a reviewed hunk); BOOKKEEPING
+                                                  and is, in each conflict, the task's side then the lines the base
+                                                  inserted there, whole (a conflict where the base changed or removed
+                                                  lines, or any other order, is REWRITES); BOOKKEEPING
                                                   alone runs BARS: NONE), on FAIL `AUTOPILOT: ACCEPTABLE` (only such files, no lens
                                                   missing) or `AUTOPILOT: ASK (why)`,
                                                   then REVIEWS: OK|ACCEPTED|FAIL; exit 1 on FAIL. ACCEPTED:
@@ -768,13 +768,14 @@ def kept_in_order(old, new):
 MERGE_MARK = 31  # conflict markers this long are never a line of the file
 
 
-def both_sides_merges(ours, base, theirs):
-    """The files a merge of `theirs` into `ours` (both from `base`) gives when each conflict is resolved by taking
-    both sides whole, ours then theirs or theirs then ours, and nothing else: `git merge-file --diff3` (no
-    conflict trimming, so each side is its own hunk as the base or the task wrote it). Returns a list of segments,
-    each a tuple of line lists to choose from, or None when git cannot merge the three."""
+def merge3(ours, base, theirs):
+    """`git merge-file --diff3` of three line lists (no conflict trimming, so each side is its own hunk as the base
+    or the task wrote it): a list of ("plain", lines) and ("conflict", ours, base, theirs) segments, or None when git
+    cannot merge them or a side does not end in a newline (its last line would run into a marker)."""
     import subprocess
     import tempfile
+    if any(x and not x[-1].endswith(b"\n") for x in (ours, base, theirs)):
+        return None
     with tempfile.TemporaryDirectory() as tmp:
         names = []
         for n, lines in (("ours", ours), ("base", base), ("theirs", theirs)):
@@ -788,31 +789,54 @@ def both_sides_merges(ours, base, theirs):
     for line in r.stdout.splitlines(keepends=True):
         mark = line[:MERGE_MARK + 1]
         if mark == b"<" * MERGE_MARK + b" " and side is None:
-            segs.append((plain,)); plain, side, cur = [], "ours", {"ours": [], "base": [], "theirs": []}
+            segs.append(("plain", plain)); plain, side, cur = [], "ours", {"ours": [], "base": [], "theirs": []}
         elif mark == b"|" * MERGE_MARK + b" " and side == "ours":
             side = "base"
         elif line.rstrip(b"\r\n") == b"=" * MERGE_MARK and side == "base":
             side = "theirs"
         elif mark == b">" * MERGE_MARK + b" " and side == "theirs":
-            segs.append((cur["ours"] + cur["theirs"], cur["theirs"] + cur["ours"])); side = None
+            segs.append(("conflict", cur["ours"], cur["base"], cur["theirs"])); side = None
         elif side:
             cur[side].append(line)
         else:
             plain.append(line)
     if side:
         return None
-    segs.append((plain,))
+    segs.append(("plain", plain))
     return segs
 
 
-def fits(segs, new):
-    """True when new is one choice per segment, joined in order."""
-    at = {0}
-    for options in segs:
-        at = {p + len(o) for p in at for o in options if new[p:p + len(o)] == o}
-        if not at:
-            return False
-    return len(new) in at
+def task_first_merge(reviewed, rbase, now_base):
+    """(lines, None) for the one resolution ADDS-ONLY allows: the merge of the base into the reviewed file where, in
+    every conflict, the base's side only inserts lines at a point (it removes or changes no line of the merge base)
+    and the resolution is the task's side, then the base's inserted lines whole. (None, why) otherwise: a conflict
+    where the base changed or removed lines, or a merge git cannot do, is never ADDS-ONLY (#198 review)."""
+    segs = merge3(reviewed, rbase, now_base)
+    if segs is None:
+        return None, "git cannot merge it line by line (a file without a final newline, say)"
+    out = []
+    for seg in segs:
+        if seg[0] == "plain":
+            out += seg[1]
+        elif seg[2]:
+            return None, "the base changed or removed lines where the task changed them"
+        else:
+            out += seg[1] + seg[3]
+    return out, None
+
+
+def carried(repo, rbase, rhead, now_base, head, path):
+    """Whether H's file is the reviewed change applied to the new base with no conflict: True when merging the reviewed
+    file onto the base's file (from rbase) is clean and gives H's file byte for byte, False when it conflicts or gives
+    another file, None when a side is missing or binary (the caller keeps its own test). A change carried to another
+    place (both sides appended at a file's end, resolved base first) is not the reviewed change (#206)."""
+    old, cur, b_old, b_new = (blob_lines(repo, r, path) if r else None for r in (rhead, head, rbase, now_base))
+    if old is None or cur is None or "binary" in (old, cur, b_old, b_new):
+        return None
+    segs = merge3(b_new or [], b_old or [], old)
+    if segs is None or any(x[0] == "conflict" for x in segs):
+        return False
+    return [line for x in segs for line in x[1]] == cur
 
 
 # How a file changed since the newest reviewed head (verifier AUDIT check 6, #198). Only the first two let autopilot
@@ -827,10 +851,10 @@ def resolution_class(repo, path, rbase, rhead, now_base, head):
       gates.no_code_paths; never a gates.full_paths file): the audit would pass it if it were the only change.
     ADDS-ONLY: the file at the reviewed head is kept whole and in order at H, byte for byte (an indent, a line ending,
       a moved, edited or dropped line breaks it), each line H adds is one the base added to that file
-      (rbase..now_base, as a multiset), and H is what merging the base into the reviewed file gives when each
-      conflict takes both sides whole, one after the other (both_sides_merges): the base's hunks, each contiguous,
-      in the base's order, where the merge puts them, never inside a reviewed hunk. The resolution wrote nothing of
-      its own and put nothing where the base did not.
+      (rbase..now_base, as a multiset), and H is task_first_merge: in every conflict the base only inserted lines
+      (it changed or removed no line there), and the resolution is the task's side, then the base's lines whole.
+      Any other order, a base line inside a reviewed hunk, or a conflict where the base changed lines is REWRITES:
+      a base-first resolution can put the base's `return` before the task's guard.
     REWRITES: anything else, a file missing or binary on either side included."""
     try:
         if tempo_procs.cfg(repo, "bars", "--paths", path).startswith("BARS: NONE"):
@@ -853,10 +877,12 @@ def resolution_class(repo, path, rbase, rhead, now_base, head):
     own = sum((added - by_base).values())
     if own:
         return "REWRITES", f"adds {own} line{'s' if own > 1 else ''} the base did not add"
-    segs = both_sides_merges(old, b_old if isinstance(b_old, list) else [], b_new if isinstance(b_new, list) else [])
-    if segs is None or not fits(segs, new):
-        return "REWRITES", ("puts the base's lines where merging the base would not (inside a reviewed hunk, split, "
-                            "or out of the base's order)")
+    want, why = task_first_merge(old, b_old if isinstance(b_old, list) else [], b_new if isinstance(b_new, list) else [])
+    if want is None:
+        return "REWRITES", why
+    if new != want:
+        return "REWRITES", ("is not the task's side then the base's inserted lines, whole, in each conflict (a base line "
+                            "first, inside a reviewed hunk, split or out of order)")
     n = sum(added.values())
     return "ADDS-ONLY", (f"keeps all {len(old)} reviewed lines in order and adds {n} line{'s' if n != 1 else ''}, "
                          f"each one the base added")
@@ -1054,7 +1080,8 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
                 rbase = (git(repo, "merge-base", rhead, now_base) or "").strip() or rbase
         now_base = now_base or rbase
         paths = [p for p in (git(repo, "diff", "--name-only", rhead, full_head) or "").splitlines() if p]
-        moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p))]
+        moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p)
+                                          and carried(repo, rbase, rhead, now_base, full_head, p) is not False)]
         code = [p for p in moved if not NO_CODE.search(p)]
         if code:
             try:

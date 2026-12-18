@@ -530,6 +530,38 @@ class Stub(StubBase):
         self.assertIn("exit code 1", text)
         self.assertNotIn("Request to cancel", text)
 
+    def test_collect_ends_the_failed_step_at_its_exit_line_and_keeps_its_failure_past_the_cut(self):
+        # Review of #197 (N2): a `run:` step after the failed one shows its command in its header, not its name, so
+        # only the failed step's own exit line ends its span; and a long log never cuts the failure lines away.
+        self.put("checks.json", [
+            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"}])
+        self.put("checks.exit", "1")
+        self.put("job-11.json", {"steps": [
+            {"name": "Run pnpm typecheck", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
+            {"name": "Dump server log on failure", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:35Z"}]})
+        row = "server\tUNKNOWN STEP\t{} {}\n"
+        log = row.format("2026-12-18T08:55:35.1Z", "##[group]Run pnpm typecheck")
+        log += "".join(row.format("2026-12-18T08:56:00.0Z", f"checking file {i}") for i in range(100))
+        log += row.format("2026-12-18T08:57:08.7Z", "FATAL ERROR: Ineffective mark-compacts near heap limit")
+        log += row.format("2026-12-18T08:58:34.1Z", "##[error]Process completed with exit code 134.")
+        log += row.format("2026-12-18T08:58:34.2Z", "##[group]Run cat server.log")
+        log += "".join(row.format("2026-12-18T08:58:34.5Z", f"server: request {i} ok") for i in range(200))
+        self.put("joblog.txt", log)
+        out = self.tmp / "r.md"
+        self.ci("collect", "--out", out, "--lines", "20")
+        text = out.read_text()
+        self.assertIn("FATAL ERROR: Ineffective mark-compacts near heap limit", text)
+        self.assertIn("exit code 134", text)
+        self.assertNotIn("server: request", text)
+        self.assertNotIn("checking file 3\n", text)  # the cut still applies to the rest
+        # a failed log whose failure line sits above the last --lines lines keeps it too
+        self.put("log.txt", "server\tTest\t2026-12-18T08:57:08.7Z FAIL  src/a.test.ts > saves\n"
+                 + "".join(f"server\tTest\t2026-12-18T08:58:00.0Z teardown {i}\n" for i in range(50)))
+        self.ci("collect", "--out", out, "--lines", "20")
+        text = out.read_text()
+        self.assertIn("FAIL  src/a.test.ts > saves", text)
+        self.assertNotIn("teardown 5\n", text)
+
     def test_collect_tries_each_job_read_again_and_never_calls_an_unread_job_cancelled(self):
         # #202 review: the job's steps and its whole log are read twice too; a job whose log was never read is
         # NO-EVIDENCE, not "cancelled with no failed step of its own" (the #197 misreading).

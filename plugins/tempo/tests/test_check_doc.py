@@ -580,11 +580,14 @@ class NotBuiltRules(unittest.TestCase):
         for line in ("- DW-1: The search page reads 'Index not built yet' until the first sync finishes",
                      "- DW-1: A preview that is not built from main is never deployed",
                      "- DW-1: Exports use the delimiter per A-1 and include every row",
-                     "- DW-1: Exports follow the format, per A-1 and the spec, and include every row"):
+                     "- DW-1: Exports follow the format, per A-1 and the spec, and include every row",
+                     "- DW-1: Exports use a semicolon delimiter (per A-1).",
+                     "- DW-2: Weekend runs are skipped per A-2's calendar"):
             with self.subTest(line=line):
                 self.assertEqual(self.write("task.md", self.card(line)), [])
-        for line in ("- DW-1: Exports include every row; dropped per assumption A-2.",
-                     "- DW-1: An ADR records the model (per A-1)."):
+        for line in ("- DW-1: An ADR records the model; see A-1.",
+                     "- DW-1: An ADR records the model, see assumption A-1 (standing decision 2 wins).",
+                     "- DW-1: An ADR records the model is not built as stated."):
             with self.subTest(line=line):
                 self.assertTrue(self.write("task.md", self.card(line)))
 

@@ -75,7 +75,8 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         whole command only); --max 100 runs it in the foreground under the 110 s cap instead.
   collect --pr N --out FILE [--lines N] [--artifact NAME] [--ack FILE]
                                         write the evidence of the red checks to FILE: the last --lines lines
-                                        (default 80) of `gh run view --log-failed` per failed job, and the
+                                        (default 80) of `gh run view --log-failed` per failed job, after up to
+                                        20 failure lines (test failures, `##[error]`) the cut would drop, and the
                                         CRITICAL and HIGH findings of the review JSON in the artifact NAME
                                         (default ai-review) of the review's run: only the run in the review check's
                                         link when it has one; else runs on the PR head, then the newest
@@ -89,8 +90,9 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         one is handled.
                                         A job that cancelled its own run after a failed step (a fail-fast step)
                                         still gives that step's log, read through the job's steps (the job log from
-                                        that step's own header to the next step's, a composite action's inner steps
-                                        included, not a passing step that ended in the same second), under a
+                                        that step's own header to its exit-code line or the next step's header, a
+                                        composite action's inner steps included, not a passing step that ended in
+                                        the same second), under a
                                         `- failed step:` line: that job failed on its own. A job cancelled
                                         with no failed step of its own counts under CANCELLED, not NO-EVIDENCE,
                                         unless no check in the round failed on its own (a runner died).
@@ -571,6 +573,7 @@ def review_runs(cwd, head, checks, artifact, md):
     return list(dict.fromkeys(ids))
 
 
+STEP_END = "##[error]Process completed with exit code"  # the runner's last line for a step that failed
 MARKS = ("❌", " [E]", "FAIL ", "##[error]")  # a failed flutter test (github, expanded reporters), a vitest file, the runner
 
 
@@ -621,7 +624,10 @@ def failed_step_log(cwd, job):
         elif inside and header(p) in others:
             break
         if inside:
-            own += p
+            end = next((i for i, t in enumerate(p) if t.startswith(STEP_END)), None)
+            own += p if end is None else p[:end + 1]
+            if end is not None:  # the step's own exit line ends it: a `run:` step after it shows its command, not its name
+                break
     if not any(any(m in t for m in MARKS) for t in own):
         own = max(parts, key=lambda p: (sum(any(m in t for m in MARKS[:3]) for t in p),
                                         sum(MARKS[3] in t for t in p), len(p)))
@@ -667,7 +673,10 @@ def collect(cwd, pr, out, lines, artifact, ack=None):
             except (RuntimeError, ValueError) as e:  # a job log never read says nothing of how the job ended
                 log, unread = "", True
                 md.append(f"- log not read: {e}")
-        tail = log.strip().splitlines()[-lines:]
+        tail = log.strip().splitlines()
+        if len(tail) > lines:  # the cut keeps the failure lines, wherever they are (a step that dumps a log after it)
+            keep = [t for t in tail[:-lines] if any(m in t for m in MARKS) and not t.startswith("\x1b[36;1m")][:20]
+            tail = keep + (["..."] if keep else []) + tail[-lines:]
         if tail:
             md += ["```", *tail, "```"]
         elif (c.get("bucket") == "cancel" and m and m.group(2) and not unread

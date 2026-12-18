@@ -1342,23 +1342,26 @@ Inputs: review files · Issued by: {by}
     BASE = "\n\ndef base():\n    return 3\n"
 
     def merged(self, resolved):
+        return self._merged_files(self.COMMON, self.COMMON + self.TASK, self.COMMON + self.BASE, resolved)
+
+    def _merged_files(self, common, task, base, resolved):
         """lib.py at the base; the task appends TASK (r1 FULL reviews it), the base appends BASE, and the merge of
         the base into the task branch conflicts and is resolved as `resolved`; docs/.acks.json, the docs home's acks
         file, conflicts too. Returns the merge commit."""
         (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\n")
         self.git("checkout", "-q", "-b", "task", self.base)
-        (self.repo / "lib.py").write_text(self.COMMON)
+        (self.repo / "lib.py").write_text(common)
         (self.repo / "docs").mkdir(exist_ok=True)
         (self.repo / "docs" / ".acks.json").write_text('{"a": 1}\n')
         self.base = self.commit("base with lib.py")
         self.git("branch", "-f", "main", self.base)
-        (self.repo / "lib.py").write_text(self.COMMON + self.TASK)
+        (self.repo / "lib.py").write_text(task)
         (self.repo / "docs" / ".acks.json").write_text('{"a": 2}\n')
         self.head = self.commit("task")
         self.state("set", "--base-commit", self.base)
         self.full_round(1)
         self.git("checkout", "-q", "main")
-        (self.repo / "lib.py").write_text(self.COMMON + self.BASE)
+        (self.repo / "lib.py").write_text(base)
         (self.repo / "docs" / ".acks.json").write_text('{"a": 3}\n')
         new_base = self.commit("base moved")
         self.git("checkout", "-q", "task")
@@ -1429,7 +1432,27 @@ Inputs: review files · Issued by: {by}
         # Review of #198: the base's `    return 3` as the first line of the reviewed task(), and the rest of the base's
         # hunk after it. Every reviewed line is kept and every added line is the base's, yet task() now returns 3.
         self.assert_rewrites(self.COMMON + "\n\ndef task():\n    return 3\n    return 2\n" + "\n\ndef base():\n",
-                             "puts the base's lines where merging the base would not")
+                             "is not the task's side then the base's inserted lines")
+
+    def test_a_base_first_resolution_is_unreviewed_and_rewrites(self):
+        # Review of #198 (N1) and #206: the task adds a guard before the return, the base changes the return. Resolved
+        # base first, get() returns before check(user). Its diff lines equal the task's, yet it is no reviewed file.
+        self.COMMON, self.TASK, self.BASE = "def get(user):\n", "    check(user)\n    return load(user)\n", "    return load_cached(user)\n"
+        self.assert_rewrites(self.COMMON + self.BASE + self.TASK, "is not the task's side then the base's inserted lines")
+
+    def test_a_conflict_where_the_base_changed_a_line_rewrites(self):
+        # The base changed the line the task put its guard in front of: keeping every line is still a rewrite.
+        merge = self._merged_files("def get(user):\n    return load(user)\n",
+                                   "def get(user):\n    check(user)\n    return load(user)\n",
+                                   "def get(user):\n    return load_cached(user)\n",
+                                   "def get(user):\n    check(user)\n    return load(user)\n    return load_cached(user)\n")
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: REWRITES lib.py", out)
+        self.assertIn("AUTOPILOT: ASK (lib.py", out)
+
+    def test_a_file_without_a_final_newline_rewrites(self):
+        self.BASE = "\n\ndef base():\n    return 3"
+        self.assert_rewrites(self.COMMON + self.TASK + self.BASE, "git cannot merge it line by line")
 
     ASK = ("decide", "SMALL-ASK", "--from", "3.12 check 6", "--question", "q", "--choice", "c", "--why", "w",
            "--accept-audit", "6", "--hash")

@@ -69,14 +69,13 @@ TASK_DW_RE = re.compile(r"^\s*-\s+(DW-\d+):")
 # A Done-when step Jorge chose not to build (rubric 2.10.3): its Task Card line ends `NOT BUILT: <why> (Jorge, Q-n or D-n)`.
 NOT_BUILT_RE = re.compile(r"\bNOT BUILT\b")
 NOT_BUILT_OK_RE = re.compile(r"\bNOT BUILT:\s*\S.*\(Jorge,\s*(?:Q|D)-\d+\)")
-# A step set aside some other way (#199), in the forms such a line takes: "is not built as written", a set-aside
-# word that an assumption backs ("dropped per A-1"), or a trailing "; see assumption A-1 (...)." marker that points at
-# an assumption as the reason. A line that only uses a value an assumption fixed ("the delimiter per A-1 and ...") or
-# says "not built" of something else ("Index not built yet") is the ticket's own wording.
+# A step set aside some other way (#199), in the two forms triage writes when it does: "is not built as written" and a
+# trailing "; see assumption A-1 (...)." marker that gives an assumption as the reason. Narrow on purpose: a ticket's
+# own words ("Index not built yet", "the delimiter (per A-1).", "skipped per A-2's calendar") are not set-asides, and a
+# set-aside worded otherwise is still caught where it counts, by the Spec's held-per rule and QA's DONEWHEN walk.
 SET_ASIDE_DW_RE = re.compile(
     r"\bnot built as (?:written|stated|asked)\b"
-    r"|\b(?:set aside|dropped|skipped|waived|not (?:built|done|met|needed))\b[^.;]*\b(?:by|per|see|under) (?:assumption )?A-\d+\b"
-    r"|(?:^|[,;(\u2014]|\.\s)\s*(?:see|per) (?:assumption )?A-\d+\b(?:\s*\([^)]*\))?[.)\s]*$", re.IGNORECASE)
+    r"|[;,]\s*see (?:assumption )?A-\d+\b(?:\s*\([^)]*\))?[.\s]*$", re.IGNORECASE)
 HELD_BY_ASSUMPTION_RE = re.compile(r"\b(?:held|met|kept|done|satisfied|covered)\b[^.;]*\b(?:per|by) (?:assumption )?A-\d+\b",
                                    re.IGNORECASE)
 DW_MAP_ENTRY_RE = re.compile(r"(DW-\d+)\s*(?:\u2192|->)\s*(.*?)(?=\s*\bDW-\d+\s*(?:\u2192|->)|$)")
