@@ -102,6 +102,24 @@ Commands:
                                          atlassian-multi's atl.py (found in the plugin cache, no PATH needed;
                                          a Jira-shaped key reads even with no tracker set), GitHub through
                                          gh. Failure prints TICKET-READ: FAILED <why, fix> and exits 1 or 2
+  tickets (--jql Q [--project P] | --epic KEY | --sprint ID [--project P] | --board ID |
+           --gh-issues [SEARCH] | --gh-project OWNER/N) [--all] [--limit N] [--account A] [--json]
+                                         list a source's tickets for /tempo:campaign, done ones left out unless
+                                         --all (--limit, default 100). Jira through atlassian-multi's atl.py
+                                         (search with the fields summary, status, issuetype, parent, subtasks,
+                                         issuelinks, description, labels, priority; --epic is parent = KEY with
+                                         -p its prefix; --board pages the agile API; --account is atl's -a).
+                                         GitHub through gh in --repo: issue list, or project item-list keeping
+                                         issues; sub-issues and blocked-by per issue (an endpoint that fails
+                                         gives none). An issue of the --repo checkout is #n, another owner/repo#n.
+                                         Prints one line per ticket, TICKET: key<TAB>type<TAB>status<TAB>title
+                                         <TAB>parent=<TAB>subtasks=<TAB>blocks=<TAB>blocked_by= (- when none),
+                                         then TICKETS: <n> from <source>, and WARN: when --limit cut the list.
+                                         --json: a JSON array of {key, tracker, title, type, status,
+                                         status_category (todo|in-progress|done|?), url, parent, subtasks,
+                                         links [{kind blocks|blocked_by|other, rel, key}], labels, priority,
+                                         description}. Bad flags: TICKETS: FAILED <why>, exit 1; the tracker
+                                         or its tool fails: TICKETS: FAILED <why>. Fix: <how>, exit 2
   sync    start|pr|merged --text REQUEST [--task DIR] [--check]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
@@ -120,7 +138,7 @@ Commands:
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
-Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency, 3 dupes found.
+Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
 """
 import argparse
 import copy
@@ -489,6 +507,263 @@ def record_sync(task, event, lines):
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
         return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
     return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+
+
+# ---------- listing a source's tickets (tickets, for /tempo:campaign) ----------
+
+TICKET_FIELDS = "summary,status,issuetype,parent,subtasks,issuelinks,description,labels,priority"
+NOT_DONE = "statusCategory != Done"
+ORDER_BY = re.compile(r"\s+ORDER\s+BY\s+", re.I)
+JIRA_CATEGORY = {"new": "todo", "indeterminate": "in-progress", "done": "done"}
+ATL_MISSING = "atlassian-multi is not installed. Fix: claude plugin install atlassian-multi@jorgelrj-skills, then atl init"
+
+
+class TicketsError(Exception):
+    """A source that cannot be read: the line after `TICKETS: FAILED`, and the exit code (2)."""
+
+
+def adf_text(node):
+    """Plain text of an Atlassian Document Format body (API v3); a string passes through."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(adf_text(n) for n in node)
+    if not isinstance(node, dict):
+        return str(node)
+    if node.get("type") == "text":
+        return node.get("text", "")
+    if node.get("type") == "hardBreak":
+        return "\n"
+    inner = adf_text(node.get("content") or [])
+    return inner + "\n" if node.get("type") in ("paragraph", "heading", "listItem", "codeBlock") else inner
+
+
+def with_filter(jql, done):
+    """The JQL with the not-Done filter before its ORDER BY (unless done tickets are wanted), and order."""
+    parts = ORDER_BY.split(jql.strip(), maxsplit=1)
+    where, order = parts[0].strip(), (" ORDER BY " + parts[1].strip()) if len(parts) > 1 else ""
+    if not done:
+        where = f"({where}) AND {NOT_DONE}" if where else NOT_DONE
+    return where + order
+
+
+def jira_ticket(issue):
+    """One Jira issue (search or agile API JSON) as a campaign ticket."""
+    f = issue.get("fields") or {}
+    name = lambda v: (v or {}).get("name") if isinstance(v, dict) else v
+    status = f.get("status") or {}
+    cat = ((status.get("statusCategory") or {}).get("key") or "").lower()
+    site = re.match(r"https?://[^/]+", issue.get("self") or "")
+    links = []
+    for ln in f.get("issuelinks") or []:
+        t = ln.get("type") or {}
+        if ln.get("outwardIssue"):
+            rel, other = t.get("outward") or t.get("name") or "", ln["outwardIssue"]
+        elif ln.get("inwardIssue"):
+            rel, other = t.get("inward") or t.get("name") or "", ln["inwardIssue"]
+        else:
+            continue
+        r = rel.strip().lower()
+        kind = "blocks" if r == "blocks" else "blocked_by" if r == "is blocked by" else "other"
+        links.append({"kind": kind, "rel": rel, "key": other.get("key")})
+    return {"key": issue.get("key"), "tracker": "jira", "title": f.get("summary") or "",
+            "type": name(f.get("issuetype")) or "", "status": name(status) or "",
+            "status_category": JIRA_CATEGORY.get(cat, "?"),
+            "url": f"{site.group(0)}/browse/{issue.get('key')}" if site else "",
+            "parent": (f.get("parent") or {}).get("key"),
+            "subtasks": [s.get("key") for s in f.get("subtasks") or [] if s.get("key")],
+            "links": links, "labels": list(f.get("labels") or []), "priority": name(f.get("priority")),
+            "description": adf_text(f.get("description")).strip("\n")}
+
+
+def atl_json(args, cwd):
+    atl = atl_script()
+    if not atl:
+        raise TicketsError(ATL_MISSING)
+    try:
+        out = _run([sys.executable, str(atl), *args], cwd)
+    except Exception as e:
+        raise TicketsError(f"{e}. Fix: atl doctor")
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise TicketsError(f"atl printed no JSON ({out.strip()[:80] or 'nothing'}). Fix: atl doctor")
+
+
+def jira_search(jql, project, account, limit, cwd):
+    """(issues, more): one more than the limit is asked for, so `more` says whether the limit cut the list."""
+    args = ["jira", "search", jql]
+    if project:
+        args += ["-p", project]
+    args += ["-n", str(limit + 1), "--fields", TICKET_FIELDS, "--json"]
+    if account:
+        args += ["-a", account]
+    issues = atl_json(args, cwd)
+    issues = issues.get("issues", []) if isinstance(issues, dict) else issues
+    return issues[:limit], len(issues) > limit
+
+
+def jira_board(board, done, account, limit, cwd):
+    issues, total, start = [], 0, 0
+    while len(issues) < limit:
+        args = ["api", "GET", f"/rest/agile/1.0/board/{board}/issue", "--param", f"fields={TICKET_FIELDS}",
+                "--param", "maxResults=50", "--param", f"startAt={start}"]
+        if not done:
+            args += ["--param", f"jql={NOT_DONE}"]
+        if account:
+            args += ["-a", account]
+        page = atl_json(args + ["--json"], cwd)
+        got = page.get("issues") or []
+        issues += got
+        total = page.get("total", len(issues))
+        start += len(got)
+        if not got or start >= total:
+            break
+    return issues[:limit], max(total, len(issues)) > limit
+
+
+GH_FIELDS = "number,title,body,labels,state,url"
+GH_URL = re.compile(r"https?://[^/]+/([^/]+)/([^/]+)/issues/(\d+)")
+
+
+def gh_json(cmd, cwd):
+    try:
+        return json.loads(_run(["gh", *cmd], cwd) or "null")
+    except FileNotFoundError:
+        raise TicketsError("gh is not installed. Fix: install the GitHub CLI, then gh auth login")
+    except Exception as e:
+        raise TicketsError(f"{e}. Fix: gh auth status")
+
+
+def gh_list_quiet(cmd, cwd):
+    """An optional endpoint (sub-issues, dependencies): a 404 or an old GHES gives [], never an error."""
+    try:
+        out = json.loads(_run(["gh", *cmd], cwd) or "[]")
+        return out if isinstance(out, list) else []
+    except Exception:
+        return []
+
+
+def gh_tickets(issues, home, cwd):
+    """GitHub issues (gh --json) as campaign tickets, with sub-issues and blocked-by read per issue.
+    home: the --repo checkout's owner/repo; its issues are keyed #n, others owner/repo#n."""
+    def ref(url, number=None):
+        m = GH_URL.match(url or "")
+        return (m.group(1), m.group(2), int(m.group(3))) if m else (None, None, number)
+
+    def key(owner, repo, n):
+        slug = f"{owner}/{repo}" if owner else None
+        return f"#{n}" if not slug or (home and slug.lower() == home.lower()) else f"{slug}#{n}"
+
+    out = []
+    for i in issues:
+        owner, repo, n = ref(i.get("url"), i.get("number"))
+        state = (i.get("state") or "").upper()
+        t = {"key": key(owner, repo, n), "tracker": "github", "title": i.get("title") or "", "type": "issue",
+             "status": state, "status_category": "done" if state == "CLOSED" else "todo" if state == "OPEN" else "?",
+             "url": i.get("url") or "", "parent": None, "subtasks": [], "links": [],
+             "labels": [lb.get("name") if isinstance(lb, dict) else lb for lb in i.get("labels") or []],
+             "priority": None, "description": i.get("body") or ""}
+        if owner:
+            base = f"repos/{owner}/{repo}/issues/{n}"
+            t["subtasks"] = [key(*ref(s.get("html_url"), s.get("number"))) for s in gh_list_quiet(["api", f"{base}/sub_issues"], cwd)]
+            t["links"] = [{"kind": "blocked_by", "rel": "is blocked by", "key": key(*ref(b.get("html_url"), b.get("number")))}
+                          for b in gh_list_quiet(["api", f"{base}/dependencies/blocked_by"], cwd)]
+        out.append(t)
+    by_key = {t["key"]: t for t in out}
+    for t in out:
+        for s in t["subtasks"]:
+            if s in by_key and not by_key[s]["parent"]:
+                by_key[s]["parent"] = t["key"]
+        for ln in t["links"]:
+            other = by_key.get(ln["key"])
+            if other and not any(x["key"] == t["key"] and x["kind"] == "blocks" for x in other["links"]):
+                other["links"].append({"kind": "blocks", "rel": "blocks", "key": t["key"]})
+    return out
+
+
+def list_tickets(a, cwd):
+    """(tickets, more, source words) for the one source a names. Raises TicketsError."""
+    done, limit, acct = a.all, a.limit, a.account
+    if a.jql is not None:
+        issues, more = jira_search(with_filter(a.jql, done), a.project, acct, limit, cwd)
+        return [jira_ticket(i) for i in issues], more, f"jira jql {a.jql}"
+    if a.epic:
+        jql = with_filter(f"parent = {a.epic} ORDER BY rank", done)
+        issues, more = jira_search(jql, a.epic.rsplit("-", 1)[0], acct, limit, cwd)
+        return [jira_ticket(i) for i in issues], more, f"jira epic {a.epic}"
+    if a.sprint:
+        issues, more = jira_search(with_filter(f"sprint = {a.sprint} ORDER BY rank", done), a.project, acct, limit, cwd)
+        return [jira_ticket(i) for i in issues], more, f"jira sprint {a.sprint}"
+    if a.board:
+        issues, more = jira_board(a.board, done, acct, limit, cwd)
+        tickets = [jira_ticket(i) for i in issues]
+        return [t for t in tickets if done or t["status_category"] != "done"], more, f"jira board {a.board}"
+    home = None
+    try:
+        home = _run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], cwd).strip() or None
+    except Exception:
+        pass  # not a GitHub checkout: every key carries its owner/repo
+    if a.gh_issues is not None:
+        cmd = ["issue", "list", "--state", "all" if done else "open", "--limit", str(limit + 1), "--json", GH_FIELDS]
+        if a.gh_issues:
+            cmd += ["--search", a.gh_issues]
+        issues = gh_json(cmd, cwd) or []
+        words = "github issues" + (f" {a.gh_issues}" if a.gh_issues else "")
+        return gh_tickets(issues[:limit], home, cwd), len(issues) > limit, words
+    owner, num = a.gh_project.rsplit("/", 1)
+    body = gh_json(["project", "item-list", num, "--owner", owner, "--format", "json", "--limit", str(limit + 1)], cwd) or {}
+    items = [it for it in body.get("items") or [] if (it.get("content") or {}).get("type") == "Issue"]
+    issues = []
+    for it in items:
+        c = it["content"]
+        m = GH_URL.match(c.get("url") or "")
+        slug = f"{m.group(1)}/{m.group(2)}" if m else c.get("repository")
+        issue = gh_json(["issue", "view", str(c.get("number")), "--repo", slug, "--json", GH_FIELDS], cwd)
+        if not done and ((issue.get("state") or "").upper() == "CLOSED" or str(it.get("status") or "").lower() == "done"):
+            continue
+        issues.append(issue)
+    more = len(issues) > limit or (body.get("totalCount") or 0) > len(body.get("items") or [])
+    return gh_tickets(issues[:limit], home, cwd), more, f"github project {a.gh_project}"
+
+
+def tickets_usage(a):
+    """Why the tickets flags are wrong, or None."""
+    given = [f for f, v in (("--jql", a.jql), ("--epic", a.epic), ("--sprint", a.sprint), ("--board", a.board),
+                            ("--gh-issues", a.gh_issues), ("--gh-project", a.gh_project)) if v is not None]
+    if len(given) != 1:
+        return ("give exactly one source: --jql, --epic, --sprint, --board, --gh-issues or --gh-project"
+                + (f" (got {', '.join(given)})" if given else ""))
+    if a.project and given[0] not in ("--jql", "--sprint"):
+        return f"--project goes with --jql or --sprint, not {given[0]}"
+    if a.epic is not None and not JIRA_KEY.fullmatch(a.epic):
+        return f"--epic takes a Jira key like AV-100, not {a.epic!r}"
+    for flag, v in (("--sprint", a.sprint), ("--board", a.board)):
+        if v is not None and not v.isdigit():
+            return f"{flag} takes a number, not {v!r}"
+    if a.gh_project is not None and not re.fullmatch(r"[^/\s]+/\d+", a.gh_project):
+        return f"--gh-project takes OWNER/NUMBER, not {a.gh_project!r}"
+    if a.jql is not None and not a.jql.strip():
+        return "--jql is empty"
+    if a.limit < 1:
+        return "--limit must be 1 or more"
+    return None
+
+
+def tickets_lines(tickets, more, words, limit):
+    out = []
+    for t in tickets:
+        ks = lambda xs: ",".join(xs) or "-"
+        kind = lambda k: [ln["key"] for ln in t["links"] if ln["kind"] == k]
+        title = " ".join((t["title"] or "").split())
+        out.append(f"TICKET: {t['key']}\t{t['type'] or '-'}\t{t['status'] or '-'}\t{title}\tparent={t['parent'] or '-'}"
+                   f"\tsubtasks={ks(t['subtasks'])}\tblocks={ks(kind('blocks'))}\tblocked_by={ks(kind('blocked_by'))}")
+    out.append(f"TICKETS: {len(tickets)} from {words}")
+    if more:
+        out.append(f"WARN: more than {limit} tickets; raise --limit")
+    return out
 
 
 # ---------- discovery and merge ----------
@@ -1904,6 +2179,18 @@ def main(argv=None):
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("key", nargs="?", help="read this ticket's full body (the plugin's atl.py is found by itself; no PATH needed)")
     tk.add_argument("--text", help="find the ticket named first in this text")
+    tl = add("tickets")
+    tl.add_argument("--jql", help="Jira: the tickets this JQL finds")
+    tl.add_argument("--epic", help="Jira: the epic's children (parent = KEY), not the epic itself")
+    tl.add_argument("--sprint", help="Jira: the tickets of this sprint id")
+    tl.add_argument("--board", help="Jira: the tickets on this board id (agile API)")
+    tl.add_argument("--gh-issues", nargs="?", const="", metavar="SEARCH", help="GitHub: the --repo checkout's issues, optionally a search")
+    tl.add_argument("--gh-project", metavar="OWNER/N", help="GitHub: the issues on this Projects board")
+    tl.add_argument("--project", help="Jira project key for --jql or --sprint (else atl's .atlassian.json)")
+    tl.add_argument("--all", action="store_true", help="list done tickets too")
+    tl.add_argument("--limit", type=int, default=100)
+    tl.add_argument("--account", help="atl account alias")
+    tl.add_argument("--json", action="store_true", help="print a JSON array of tickets")
     du = add("dupes"); du.add_argument("--ticket", required=True)
     du.add_argument("--branch", action="append", required=True, help="the task's own branch; repeat for a split task's slices")
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
@@ -1940,6 +2227,21 @@ def main(argv=None):
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
             print("PASS: " + ", ".join(info["files"])); return 0
+
+        if a.cmd == "tickets":
+            why = tickets_usage(a)
+            if why:
+                print(f"TICKETS: FAILED {why}"); return 1
+            try:
+                tickets, more, words = list_tickets(a, str(Path(a.repo).resolve()))
+            except TicketsError as e:
+                print(f"TICKETS: FAILED {e}"); return 2
+            if a.json:
+                print(json.dumps(tickets, indent=2, ensure_ascii=False))
+                if more:
+                    print(f"WARN: more than {a.limit} tickets; raise --limit", file=sys.stderr)
+                return 0
+            print("\n".join(tickets_lines(tickets, more, words, a.limit))); return 0
 
         if a.cmd == "machine":
             f = machine_facts()

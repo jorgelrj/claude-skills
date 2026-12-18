@@ -1,0 +1,158 @@
+[Back to the README](../README.md)
+
+# Campaign
+
+Read this when you have a whole batch of tickets, some of which depend on others, and want it planned once and run to the end while you do something else.
+
+## When to use it
+
+- `/tempo:fleet` runs a batch you list. It starts every item at once, up to the cap, and orders two items only when you say so (`--after`, `--stack-on`).
+- `/tempo:campaign` plans the batch first. It reads the tickets from Jira, GitHub or your list, finds the dependencies the tickets state, and starts each node only when what it waits on is ready and the machine has room. It runs 20 or 30 tickets to the end with one yes.
+
+A campaign sits on top of the fleet. Every node runs as a fleet worker, so the backends, answers, resumes, usage limits and CI-WAIT work as in [fleet.md](fleet.md). The campaign adds the plan, the scheduler and the view.
+
+## Start a campaign
+
+```text
+/tempo:campaign --sprint 42 --project AV
+/tempo:campaign --epic AV-100
+/tempo:campaign --jql "project = AV AND labels = export"
+/tempo:campaign --board 17
+/tempo:campaign --gh-issues "label:export"
+/tempo:campaign --gh-project my-org/3
+/tempo:campaign AV-101
+AV-102 fix the export timeout
+add a CSV download to the reports page
+```
+
+1. The tickets are listed with `tempo_config.py tickets` (Jira through the atlassian-multi plugin's `atl`, GitHub through `gh`). Done tickets are left out unless you pass `--all`. A pasted list works as in the fleet.
+2. Each ticket is triaged with the triage rubric: flow, lane, clarity, whether it needs an emulator, a simulator or live QA (heavy), and the questions only you can answer. The code is not scouted at this point.
+3. Dependencies come only from what the tickets say: tracker links, sub-tasks, a Story before its Sub-tasks (explicit), and sentences in a ticket's text (inferred, shown with the sentence).
+4. The plan is written to `<repo>/.tempo/campaigns/<ID>/plan.json` and checked. `plan.md` beside it shows the waves, the critical path and a rough time.
+5. GATE-CAMPAIGN: you see the plan and every NEEDS-JORGE question of the whole campaign in one message, and give one yes. Before it you can drop a node, pin one, reorder, or change an edge's kind. A node whose question you leave unanswered is dropped.
+6. On your yes the campaign starts its supervisor, and the session watches it.
+
+## The plan
+
+Each node is one ticket or request: its flow, lane, weight, priority, the request its worker gets, and the answers you gave (each goes into the request as `Decided: <answer>.`).
+
+Each edge says that one node waits on another. Its kind decides when the wait ends:
+
+- `after-pr` (the default): the dependency is DONE, or every PR of its task is merged or open with green CI. A PR with no checks counts as green only when the repo requires none (`pr.required_checks` empty). Pending, red or unknown CI, or a closed PR, keeps the dependent waiting. When the dependency goes back to work (a review round, a resume), its PR counts again only once it is read at the dependency's next stop.
+- `stack`: met as `after-pr`, and the dependent builds on the dependency's branch (fleet's `--stack-on`). A node has at most one. A `plan` node cannot be stacked on. A dependency that ended DONE with no PR has no branch to build on, and one whose PRs all merged is in the base already: in both cases the dependent starts on the base.
+- `after-merge`: every PR of the dependency's task is merged. Merges stay yours, so use it only when a ticket needs the change merged or deployed. The merge need appears once the PR is green and the dependency finished its work.
+
+A `plan` node has no PR: any edge from it is met when it is DONE. It is DONE once its plan is written: a plan-only task stops at GATE-PLAN (stage PLANNED) and waits there for a `build` that is yours to give, not the campaign's. So the campaign asks nothing at that gate and stops following the worker. Its session may stay open; build the plan later with `/tempo:resume <task-id> build` if you want it. An edge from a skipped node is met, and a `stack` edge from one starts the dependent on the base.
+
+`tempo_campaign.py check plan.json` refuses a cycle, an unknown node, a self edge, a second `stack` edge into a node, or a stack on a `plan` node. It warns about each inferred edge, about a key the fleet already runs, about a node heavier than `max_weight`, and about open questions.
+
+The estimate per node is its `estimate_hours`, else the median time of the fleet ledger's DONE runs of its lane (with at least 3), else `campaign.lane_hours`. The ETA is the longest remaining path through the plan. It ignores the cap and your merge waits, so read it as a floor.
+
+## Weights and holds
+
+A node's weight is its lane's (`S` 1, `M` 2, `L` 3), plus 1 when it is heavy. The nodes that hold a session (starting, queued, running or blocked) may weigh at most `campaign.max_weight` (6) together. A node whose worker waits out a usage limit keeps its weight and its fleet slot: one the fleet parked (LIMIT), which the fleet wakes by itself, and one the fleet gave up on, which the campaign resumes at the reset. Both come back without a new start, so no new node takes their place. A node heavier than that runs alone. The fleet's `limits.max_parallel_tasks` still caps the workers underneath, counted across every repo, every campaign and plain fleet workers.
+
+Ready nodes start by priority, then the critical path first, then the longest work still behind them, then plan order.
+
+New starts wait (a hold) while:
+
+- free memory is under `min_free_pct`, swap grew by `swap_growth_mb` in the last 5 minutes, or the load per CPU is over `max_load`;
+- the usage readings are older than `usage_stale_minutes`: then one node at a time, for `hold_max_minutes` at most (see [Stops, resumes and usage limits](#stops-resumes-and-usage-limits));
+- for a heavy node, `max_emulators` emulators or simulators are in use. The count is the emulators running on the machine (yours too), or the campaign's heavy nodes at work when there are more (one may still be booting its emulator), plus the heavy nodes started in the same poll. When this alone keeps every ready node waiting, it shows as the hold `emulators: 1 in use (max 1)`.
+
+Running nodes go on during a hold. When a hold lasts `hold_max_minutes` with nothing of the campaign running, one node starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
+
+## Statuses
+
+The campaign:
+
+- RUNNING: it starts nodes as they get ready.
+- PAUSED: you paused it. Nothing new starts; running nodes go on.
+- LIMIT: it waits out a usage limit. Nothing new starts, and it goes back to RUNNING by itself at the reset.
+- CAPPED: a cap was reached (`max_usd` or `max_hours`). Nothing new starts.
+- DONE: every node is DONE or skipped. PARTIAL: it ended with nodes failed or blocked.
+- STOPPED: you stopped it.
+- ORPHANED: its supervisor died. Run `/tempo:campaign repair`. It is shown, never stored.
+
+A node is PENDING (waits on an edge; the reason names the first one not met), READY, or a fleet status once started (STARTING, QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE, FAILED, ABORTED). The campaign adds BLOCKED-BY, for a node that waits on a node that failed, and SKIPPED.
+
+A failed node is retried once by itself (`campaign.retries`): the fleet resumes its task, or starts it again. A node whose `fleet start` was refused never had a worker: a worker started later under its key (by you, by hand) is not the campaign's, so it never adopts, stops or answers it. A retry waits for admission like a start, so a paused or capped campaign, a hold or a full fleet holds it too. When its retries are used, every node that waits on it becomes BLOCKED-BY, and the rest of the plan goes on. An ABORTED node is never retried by itself: you or `stop` ended it.
+
+## Answer, resume, stop
+
+| Do | Run |
+|---|---|
+| See every campaign, or one with its nodes | `/tempo:campaign status [ID]` |
+| Answer a node's question | `/tempo:campaign answer <ID> <node> <text>` |
+| Continue a node (a stalled worker, one parked at your merge) | `/tempo:campaign resume <ID> <node> [words]` |
+| Pause, or resume a paused or capped campaign (a LIMIT one resumes by itself) | `/tempo:campaign pause <ID>`, `resume <ID>` |
+| Run a failed or blocked node again | `/tempo:campaign retry <ID> <node>` |
+| Leave a node out | `/tempo:campaign skip <ID> <node>` |
+| End it | `/tempo:campaign stop <ID>` |
+| Take over a campaign whose supervisor died | `/tempo:campaign repair` |
+
+A worker's question never stops the campaign: other nodes keep starting while one waits. The watcher (`tempo_campaign.py status <ID> --watch`, run by the session with the Monitor tool) prints one `NEEDS YOU:` line per poll for every new question, a `NODE:` line when a node changes, and a `HOLD:` line when new starts begin or stop waiting. The session shows you each question and relays your answer through the fleet. Each session watches its own campaign, so two sessions with a campaign each never take each other's watcher or lines. `status --watch` with no ID watches every campaign.
+
+A DONE node whose PR is not merged counts as done. A node that waits on it `after-merge` shows a merge need with the PR link once the PR is green. After you merge, nothing needs running: the supervisor reads the PR again and starts the dependent. Only a worker parked at your merge in its terminal (hc or tmux, status WAITING) needs `resume <ID> <node>`; its need carries a Resume action, and the watcher line ends with `(resume it once merged)`. A headless worker parks at CI-WAIT and fleet watches its PR itself. A node whose PR was closed without a merge keeps its dependents waiting and shows a need, and the watcher prints `NEEDS YOU: <ID> closed-pr: <node> <url>`: retry or skip it once it ended, or skip it with `--stop` while its worker still runs. A retry of a closed PR starts the node fresh, never resumes it (a resumed task that ended DONE would only say it is done): its worker is told the earlier PR was closed, so it can read why. The node's PRs are read again when it parks. A node that failed never lets its dependents start, even when its last PR was green.
+
+`skip` warns about each node that depends on the skipped one, since its edge now counts as met: skip or replan those too when they need its work. A started node is skipped only with `--stop`. A node whose fleet start is still running (STARTING, no fleet record yet) is refused for up to 2 minutes: try again once it reached the fleet. `skip` is also refused when the supervisor started or retried the node while it ran.
+
+`stop` marks a node ABORTED only once the fleet stopped its worker. When a stop fails or times out, the node stays as it was, `stop` prints a `WARN:` line and exits 1, and `stop <ID>` again tries that node once more. Commands that reach a node's worker (answer, resume, stop, `skip --stop`, `replan --stop`) reach only the worker the campaign started: when its key was used again by another fleet worker, they send nothing to it.
+
+## Replan
+
+The plan is made without reading the code, so a worker may find what it missed: a dependency on another node, a file another node also changes, or a scope change in its Spec or Context Map. The session then writes a new plan and runs `replan <ID> <new.json> --dry-run`, which prints the diff (`+ node`, `- node`, `~ node`, `+ edge`, `- edge`, `~ edge`). You see only the diff and say yes.
+
+A started node keeps its flow, lane, request and incoming edges; its priority and the edges out of it may change. Removing a node that still runs needs `--stop`; if its worker does not stop, nothing is applied. No node starts while a replan is applied. The old plan is kept as `plan.<n>.json`. Editing `plan.json` after `start` changes nothing: only `replan` does.
+
+## Stops, resumes and usage limits
+
+**A usage limit.** The campaign goes to LIMIT when:
+
+- a fleet worker waits out the account's usage limit (fleet status LIMIT, its `limit_until` ahead);
+- a reading of the 5-hour or 7-day window is at or above `campaign.usage_max_pct` (95 for each), before the hard limit hits;
+- the fleet gave up on a worker (STALLED with a `usage limit` reason: `fleet.limit_retries` used, or a reset further away than `fleet.limit_max_hours`).
+
+In LIMIT nothing new starts, and no automatic retry runs. Running nodes go on to their own stops; if they run out, the fleet parks and resumes them itself. The campaign goes back to RUNNING by itself at the reset, with a reason such as `resumed: the five_hour window reset`. It needs nothing from you: there is no NEEDS YOU entry and no Resume button for it, and `resume <ID>` refuses (it only takes new caps then). The 7-day window can mean waiting days; the view shows which window it waits on and when that resets.
+
+A worker the fleet gave up on does not fail the campaign. The campaign waits for that limit's reset (the fleet's `limit_reset_at`, else a window read at 100%, else 15 minutes) and then runs `fleet resume` for it. It does this up to `campaign.limit_max_waits` (3) times per node; after that the node is a `stalled` need, with a Resume action, and the watcher prints `NEEDS YOU: <ID> stalled: <need text>`. When the fleet refuses that resume, no wait is counted: the campaign tries again 5 minutes later, and after 3 refusals the node is a `stalled` need that quotes the fleet's answer (the same watcher line). A resume cut off by a crash (claimed, never sent) is sent again after 2 minutes.
+
+**Where the readings come from.** Claude Code hands each status line the account's `rate_limits`: per window the percentage used and the reset time. Every fleet worker runs `tempo_usage.py record` as its status line, which keeps them in `~/.cache/tempo/usage.json` (the fleet passes `$TEMPO_CACHE` on to its workers), per `CLAUDE_CONFIG_DIR` (see [fleet.md](fleet.md#usage-limits)). Headless runs add their `rate_limit_event`s when the run ends. Those events carry no time, so per window the newest window wins, and within one window the highest use: an early event read late never lowers a newer reading. and `<config dir>/statusline-rate-limits.json` is read when your own status line writes one. `tempo_usage.py show` prints what it has. A reading older than `usage_stale_minutes` (15) means the use now is unknown: the campaign starts one node at a time until a fresh reading comes, for `hold_max_minutes` (30) at most. A headless worker may never bring one, so after that the campaign goes on without it; the fleet still waits out a real limit. With `usage_max_pct: null` the usage rules are off, this one too. The panel and the dashboard mark a stale reading `unknown now`, and add `one node at a time` only while that rule holds. A window past its reset counts as 0%. With no reading at all (an API-key account gets no `rate_limits`), the threshold rule is off and only the fleet's own limits count.
+
+**Pause, stop, resume.**
+
+- `pause <ID>`: nothing new starts, no retry, no resume after a usage limit. Running nodes go on to their next stop. It works from RUNNING, LIMIT or CAPPED, and wins over LIMIT until you resume.
+- `resume <ID>`: a PAUSED or CAPPED campaign runs again (`resumed by you`). If a limit still holds, the next poll makes it LIMIT again.
+- `stop <ID>`: the supervisor ends and every worker is stopped (`--keep-workers` keeps them).
+
+**A crash, a reboot, a closed laptop.** Every decision is written to the registry before it is acted on. When the supervisor is gone, the campaign shows ORPHANED with a `campaign-orphaned` need; the workers keep running under their own fleet supervisors. `repair <ID>` (or `resume <ID>`) starts a new supervisor, which picks up from the saved state and never starts a node twice. After a sleep, the hold timers start over.
+
+**What you are told.** The watcher prints one line, and the panel gives one notification, for each of these:
+
+- `CAMPAIGN: <ID> LIMIT 3/12 usage five_hour 96% (max 95); resumes at 15:00`
+- `CAMPAIGN: <ID> RUNNING 3/12 resumed: the five_hour window reset`
+- `CAMPAIGN: <ID> PAUSED 3/12 paused by you`, and `RUNNING ... resumed by you`
+- `CAMPAIGN: <ID> ORPHANED 3/12 its supervisor died; its workers keep running: repair <ID>`, and `RUNNING ... repaired: a new supervisor took over`
+
+The panel and the dashboard show a LIMIT campaign's window, percentage, reset time and how long until it, and the last usage reading of each window with its age.
+
+## Caps
+
+`campaign.max_usd` and `campaign.max_hours` stop new starts once reached; running nodes finish. The USD comes from the fleet's records, and only headless runs report it: hc and tmux workers count as `$-`, so on those backends `max_usd` counts nothing. `resume <ID> --max-usd N --max-hours N` raises a cap and goes on.
+
+## The progress view
+
+- `/tempo:campaign status` in the terminal: a line per campaign with done and total, running, needs, weight, USD, elapsed hours and ETA; with an ID, a line per node in wave order, then a `NEED:` line per thing that waits on you, with its question file or PR.
+- The panel's Campaign tab (hotkey `c`) and the dashboard's Campaigns section: a progress bar, the ETA and weight, a usage limit with its window, percentage and reset, the last usage reading, NEEDS YOU first with a button per action, then the waves as columns of nodes with their PR and CI. See [dashboard.md](dashboard.md).
+- At the end, `summary.md` beside the plan lists every PR with its state and CI, and the order to merge them: stacked PRs from the bottom up, retargeting each to the base once the one below merges.
+
+## Config
+
+The keys are in [config.md](config.md#campaign) and, with their exact rules, in `skills/config/SKILL.md` §2.12. They are read from the repo at `start` and kept in the campaign, so a later edit does not reach a campaign that runs; raise its caps with `resume <ID> --max-usd N --max-hours N`. Most describe this machine and belong in `config.local.yaml`.
+
+## Inside
+
+- **Supervisor.** `tempo_campaign.py _supervise <ID>` is a detached process. Each poll it reads the fleet's records once, marks which edges are met, propagates failures, checks the caps and the machine, and starts what fits through `tempo_fleet.py start`. It starts nothing any other way, so every node is a plain fleet worker.
+- **Registry.** `~/.cache/tempo/campaigns/<ID>/campaign.json` holds the campaign and its nodes (`$TEMPO_CACHE` moves it), with `campaign.lock` and `supervisor.log` beside it. Every write goes through one lock. The watcher's memory is `campaigns/watcher.<ID>.state` (`campaigns/watcher.state` for the one that watches every campaign).
+- **The plan folder.** `<repo>/.tempo/campaigns/<ID>/` holds `plan.json`, `plan.md`, old plans and `summary.md`. It has no `state.json`, so the dashboard and other tools do not take it for a task.
+- **ORPHANED and repair.** When the supervisor dies, the workers keep running under their own fleet supervisors. `status` shows the campaign ORPHANED; `repair` starts a new supervisor, which rebuilds every node from the fleet's records and starts nothing twice. A node left starting with no fleet record after 2 minutes goes back to READY.

@@ -34,6 +34,27 @@ const LIST = {
 }
 const PRS = { asked: 1, answered: 1, prs: [{ url: 'https://github.com/o/a/pull/7', repo: 'o/a', number: 7, task: 'T-2', tag: 'r00000000001', depth: 0, live: { state: 'OPEN', checks: { fail: 1 } }, trouble: ['CI red'], unverified: false }] }
 
+// `tempo_dash.py campaigns --json`: none unless a test sets one (contract section 5 shape, trimmed).
+const NO_CAMPAIGN = { version: 1, at: 1000, campaigns: [] }
+let campaigns: unknown = NO_CAMPAIGN
+const CAMPAIGN = {
+  version: 1,
+  at: 1000,
+  campaigns: [{
+    id: 'av-42', title: 'AV sprint 42', repo: '/app', state: 'RUNNING', reason: '', hold: null, summary: null,
+    plan_md: '/app/.tempo/campaigns/av-42/plan.md',
+    counts: { total: 3, done: 1, running: 1, waiting: 1, needs_you: 1, pending: 0, ready: 0, failed: 0, blocked_by: 0, skipped: 0 },
+    progress: 0.33, weight: { used: 2, max: 6 }, usd: null, eta: null, eta_hours: null, critical_path: [],
+    waves: [
+      [{ id: 'AV-1', key: 'AV-1', status: 'DONE', wave: 0, weight: 2, waits_on: [], prs: [{ url: 'https://github.com/o/app/pull/12', state: 'OPEN', ci: 'green' }] }],
+      [{ id: 'AV-2', key: 'AV-2', status: 'WAITING', wave: 1, weight: 2, waits_on: [{ id: 'AV-1', kind: 'after-pr', met: true, why: '' }], prs: [] },
+       { id: 'AV-3', key: 'AV-3', status: 'RUNNING', wave: 1, weight: 2, waits_on: [], prs: [] }],
+    ],
+    needs_you: [{ node: 'AV-2', key: 'AV-2', kind: 'question', text: 'AV-2 waits at GATE-SPEC', question: '/app/.tempo/AV-2/esc-1.md', pr: null,
+                  actions: [{ label: 'Answer', fill: '/tempo:campaign answer av-42 AV-2 ' }] }],
+  }],
+}
+
 const RUN = { command: 'tempo:panel', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 // Stands for the engine: the scripts are there, no dashboard runs, and tempo_dash.py answers from canned JSON.
@@ -62,9 +83,10 @@ function engine(on: On, runs: string[][], status: (string | undefined)[], script
     ? { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }
     : { deny: 'ENOENT' }))
   on('fs.read', () => ({ deny: 'ENOENT' }))
+  campaigns = NO_CAMPAIGN
   on('process.run', (_, e) => {
     runs.push([...e.argv].slice(2))
-    const out = e.argv.includes('prs') ? PRS : list()
+    const out = e.argv.includes('prs') ? PRS : e.argv.includes('campaigns') ? campaigns : list()
     return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return clock
@@ -151,7 +173,8 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
     await clock.settle()
     expect(runs.some(r => r[0] === 'prs')).toBe(true)
     expect(await ui.find({ type: 'Button', text: /#7 T-2\s+CI red/ })).toBeDefined()
-    expect(runs.every(r => r[0] === 'list' || r[0] === 'prs')).toBe(true) // reads only
+    expect(runs.every(r => ['list', 'prs', 'campaigns'].includes(r[0] ?? ''))).toBe(true) // reads only
+    expect(await ui.find({ key: 'tab-campaign' })).toBeUndefined() // no campaign, no tab
     await ui.press({ key: 'tab-tasks' })
     await ui.unmount()
   }
@@ -295,5 +318,110 @@ test("a finished workspace child's Follow-up stays on the child, in its own fold
   expect(filled).toEqual(['/tempo:resume C-1 fix PR #7: CI red. '])
   expect(await ui.find({ key: 'resume' })).toBeUndefined() // its parent runs it, from /ws
   expect((await ui.find({ type: 'Text', text: /open a session in \/ws/ }))?.text).toContain('open a session in /ws and run /tempo:resume W-1')
+  await ui.unmount()
+})
+
+test('the Campaign tab: a bar, NEEDS YOU with its action filling the prompt, waves as columns, a note per new need', async ($, on) => {
+  const filled: string[] = []
+  const sent: string[] = []
+  const runs: string[][] = []
+  const clock = engine(on, runs, [], true, () => LIST, sent)
+  campaigns = CAMPAIGN
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  expect(runs).toContainEqual(['campaigns', '--json'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'tab-campaign' }))?.text).toBe('Campaign 1/3 · 1 !')
+  await ui.press({ key: 'tab-campaign' })
+  expect((await ui.find({ type: 'Text', text: /^\[#/ }))?.text).toBe('[###-------] 1/3  ETA -  w2/6')
+  expect(await ui.find({ type: 'Text', text: /AV-2 waits at GATE-SPEC/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /AV-1 #12/ }))?.text).toBe('✔ done AV-1 #12 green')
+  expect((await ui.find({ type: 'Text', text: /waiting AV-2/ }))?.text).toBe('■ waiting AV-2')
+  expect((await ui.find({ type: 'Text', text: /^wave 1/ }))?.text).toBe('wave 1')
+  await ui.press({ key: 'act:av-42:0:0' })
+  expect(filled).toEqual(['/tempo:campaign answer av-42 AV-2 '])
+  expect(sent).toEqual([]) // the first read is a baseline
+
+  // a new need gives one note; the same need on the next read gives none
+  const next = structuredClone(CAMPAIGN)
+  next.campaigns[0]!.needs_you.push({ node: 'AV-3', key: 'AV-3', kind: 'stalled', text: 'AV-3 stalled', question: '', pr: null,
+    actions: [{ label: 'Resume', fill: '/tempo:campaign resume av-42 AV-3 ' }] })
+  campaigns = next
+  await clock.advance(20_000)
+  await clock.advance(20_000)
+  expect(sent).toEqual(['campaign av-42: AV-3 stalled'])
+
+  // no campaign left: the tab goes and the view falls back to the tasks
+  campaigns = NO_CAMPAIGN
+  await clock.advance(20_000)
+  expect(await ui.find({ key: 'tab-campaign' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /NEEDS YOU/ }))?.text).toBe('NEEDS YOU · 1')
+  await ui.unmount()
+})
+
+test('the Campaign tab: a usage limit shows its window, percentage and reset, with one note in and one out', async ($, on) => {
+  const sent: string[] = []
+  const clock = engine(on, [], [], true, () => LIST, sent)
+  campaigns = CAMPAIGN
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-campaign' })
+
+  const limited = structuredClone(CAMPAIGN) as typeof CAMPAIGN & { campaigns: Record<string, unknown>[] }
+  Object.assign(limited.campaigns[0]!, {
+    state: 'LIMIT', reason: 'usage five_hour 96% (max 95); resumes at 15:00',
+    limit: { window: 'five_hour', used_pct: 96, resets_at: 1_000_000, reason: 'usage five_hour 96% (max 95); resumes at 15:00', source: 'usage', since: 900 },
+    usage: { state: 'fresh', age_s: 60, five_hour: { used_pct: 96, resets_at: 1_000_000, age_s: 60, source: 'statusline' }, seven_day: null },
+  })
+  campaigns = limited
+  await clock.advance(20_000)
+  await clock.advance(20_000)
+  expect(sent).toEqual(['campaign av-42 waits out a usage limit: usage five_hour 96% (max 95); resumes at 15:00; it resumes by itself'])
+  expect((await ui.find({ type: 'Text', text: /^limit: / }))?.text).toBe('limit: usage five_hour 96% (max 95); resumes at 15:00')
+  expect((await ui.find({ type: 'Text', text: /^5h window 96%/ }))?.text).toMatch(/^5h window 96% · resets .+ \(in .+\) · resumes by itself$/)
+  expect((await ui.find({ type: 'Text', text: /^usage 5h 96%/ }))?.text).toMatch(/^usage 5h 96% @.+ · read 1 min ago$/)
+  // no Resume for a usage limit: it lifts by itself
+  expect(await ui.find({ type: 'Text', text: /NEEDS YOU · 2/ })).toBeUndefined()
+
+  const back = structuredClone(CAMPAIGN) as typeof CAMPAIGN & { campaigns: Record<string, unknown>[] }
+  Object.assign(back.campaigns[0]!, { reason: 'resumed: the five_hour window reset' })
+  campaigns = back
+  await clock.advance(20_000)
+  await clock.advance(20_000)
+  expect(sent.slice(1)).toEqual(['campaign av-42 running again: resumed: the five_hour window reset'])
+  expect(await ui.find({ type: 'Text', text: /^5h window/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test("another repo's campaign fills nothing: the tab says where to run each action and copies that folder", async ($, on) => {
+  const filled: string[] = []
+  const copied: string[] = []
+  const clock = engine(on, [], [])
+  campaigns = CAMPAIGN
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true } }
+  })
+  await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-campaign' })
+  expect(await ui.find({ key: 'act:av-42:0:0' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /open a session in/ }))?.text).toContain('open a session in /app and run /tempo:campaign answer av-42 AV-2')
+  await ui.press({ key: 'camp-where:av-42' })
+  expect(copied).toEqual(['/app'])
+  expect(filled).toEqual([])
   await ui.unmount()
 })

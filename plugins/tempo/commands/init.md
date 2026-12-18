@@ -162,6 +162,23 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.stall_minutes` | machine | default |  |
 | `fleet.poll_seconds` | machine | default |  |
 | `fleet.notify` | machine | default |  |
+| `campaign.max_weight` | machine | default | weights of a campaign's nodes started at once (config 2.12) |
+| `campaign.lane_weight` | machine | default |  |
+| `campaign.heavy_weight` | machine | default |  |
+| `campaign.lane_hours` | machine | default | the estimate until the fleet ledger has 3 DONE rows per lane |
+| `campaign.retries` | machine | default |  |
+| `campaign.max_usd` | machine | default | headless runs only report USD |
+| `campaign.max_hours` | machine | default |  |
+| `campaign.poll_seconds` | machine | default |  |
+| `campaign.pr_poll_seconds` | machine | default |  |
+| `campaign.min_free_pct` | machine | default |  |
+| `campaign.swap_growth_mb` | machine | default |  |
+| `campaign.max_load` | machine | default |  |
+| `campaign.max_emulators` | machine | default |  |
+| `campaign.hold_max_minutes` | machine | default |  |
+| `campaign.usage_max_pct` | machine | default | plan usage percent per window at which the campaign waits (LIMIT) |
+| `campaign.usage_stale_minutes` | machine | default |  |
+| `campaign.limit_max_waits` | machine | default |  |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |
 | `distill.archive_days` | style | default | |

@@ -10,8 +10,8 @@ that is still open, see tempo_procs.py) this hook denies such a command with a r
 that gives the exact `tempo_procs.py start` line instead. Commands through
 tempo_procs.py or tempo_run.py pass, and so does a command with TEMPO_ALLOW_DETACH=1
 in it (something Jorge asked for outside the task). TEMPO's background watchers (tempo_state.py watch,
-tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`) pass only when one is the
-whole command.
+tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`, the campaign watcher
+`tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command.
 
 It also denies pkill, killall and a kill fed by pgrep. They stop processes by name anywhere on the machine,
 and several TEMPO tasks share it: on 2026-11-11 a builder ran `pkill -f flutter_tester`
@@ -49,7 +49,7 @@ SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "orchestrator", "scripts
 WORDS = re.compile(r"(^|[;&|(\s])(nohup|setsid|disown)(\s|;|$)")
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 AMP = re.compile(r"(?<![&>|<])&(?![&>])")
-WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.py["']?\s+(?:watch|settle)|tempo_fleet\.py["']?\s+status)\s[^;&|`$()<>\n]*""")
+WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.py["']?\s+(?:watch|settle)|tempo_fleet\.py["']?\s+status|tempo_campaign\.py["']?\s+status)\s[^;&|`$()<>\n]*""")
 # pkill, killall, and the same thing spelled with pgrep: kill $(pgrep ...), kill `pgrep ...`, pgrep ... | xargs kill
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
@@ -430,8 +430,9 @@ def main():
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
                 return 0
             # The stall watcher (orchestrator 2.7.0), the CI watcher (3.12.1), the end-of-run `settle` (3.12.3) and the
-            # fleet watcher (`tempo_fleet.py status --wait`/`--watch`, /tempo:fleet step 9) run as background Bash commands; only
-            # when one is the whole command. The fleet's supervisors are spawned by the script, not by a Bash command.
+            # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
+            # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
+            # scripts, not by a Bash command.
             if bg and not detaches(command) and WATCH.fullmatch(command.strip()):
                 return 0
         sys.path.insert(0, SCRIPTS)

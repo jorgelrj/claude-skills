@@ -11,6 +11,8 @@ Read this when you want several TEMPO tasks to run at once, each in its own Clau
 | One task, and you will answer its stops as they come | `/tempo:feature`, `/tempo:bug` or `/tempo:plan` in your session |
 | A batch of tickets or requests, approved once, run side by side on autopilot | `/tempo:fleet` |
 
+For a larger batch with dependencies between tickets (a sprint, an epic, a board), planned once and run to the end in order, use `/tempo:campaign` ([campaign.md](campaign.md)). It runs every node as a fleet worker.
+
 A fleet worker is a normal TEMPO task: the same stages, gates, guard hooks and documents in `.tempo/<task-id>/`. The difference is who runs the session. The fleet starts one Claude Code session per task, watches it, sends your answers into it, waits out usage limits and resumes it.
 
 ## Start a batch
@@ -80,6 +82,10 @@ After you answer, the worker keeps running. It is not reported as waiting again 
 ## Usage limits
 
 When the account hits its usage limit, a worker waits for the reset and resumes by itself (an hc or tmux session in a CI round, or parked at its CI watch, included: a parked session whose watcher's verdict woke it into a refused turn would otherwise wait forever), up to `fleet.limit_retries` times (default 4), unless the reset is more than `fleet.limit_max_hours` away (default 6). A limit with no reset time waits `fleet.limit_wait_minutes` (default 15). Queued workers wait behind the same limit.
+
+A worker that gives up (STALLED with a `usage limit` reason) keeps `limit_reset_at`, when that limit resets, in its record. A campaign resumes such a worker at that reset ([campaign.md](campaign.md#stops-resumes-and-usage-limits)).
+
+Each worker's status line is `tempo_usage.py record`. Claude Code hands a status line the account's `rate_limits` (the 5-hour and 7-day windows, each with the percentage used and its reset time; subscription accounts only, after the session's first reply). The recorder keeps them in `~/.cache/tempo/usage.json` (the fleet passes its `$TEMPO_CACHE` on to each worker, so the file is the fleet's), one entry per `CLAUDE_CONFIG_DIR`, and prints a short line such as `TEMPO AV-101  5h 42% @15:00 · 7d 59% @Mon 09:00` (a reset within 20 hours shows its time only, a later one its weekday and time). A headless worker has no status line: the fleet keeps the `rate_limit_event`s of its run log in the same file when the run ends. Those events carry no time, so the file keeps, per window, the newest window and within it the highest use: an early event read late never lowers a newer reading. `tempo_usage.py show` prints the readings. The fleet itself does not use them; a campaign does, to stop starting nodes before the limit hits.
 
 `fleet.on_limit` is an optional shell command run at each limit, with `TEMPO_FLEET_KEY` and `TEMPO_FLEET_RESETS_AT` in its environment. Exit 0 resumes the worker at once (for example after switching `CLAUDE_CONFIG_DIR` to another account); any other exit waits for the reset.
 

@@ -62,14 +62,98 @@ export type PanelPrRow = {
 
 export type PanelPrs = { at: number; error: string; rows: PanelPrRow[]; answered: number; asked: number }
 
+// A campaign as `tempo_dash.py campaigns --json` (tempo_campaign.py status_body) gives it, trimmed to what the tab draws.
+export type CampaignAction = { label: string; fill: string }
+
+export type CampaignNeed = {
+  // null for a need of the whole campaign (cap, campaign-orphaned)
+  node: string | null
+  key: string | null
+  kind: string
+  text: string
+  question: string | null
+  pr: string | null
+  actions: CampaignAction[]
+}
+
+export type CampaignPr = { url: string; number: string; state: string; ci: string }
+
+export type CampaignNode = {
+  id: string
+  key: string
+  title: string
+  status: string
+  reason: string
+  wave: number
+  weight: number
+  waitsOn: { id: string; kind: string; met: boolean; why: string }[]
+  prs: CampaignPr[]
+  question: string | null
+  onCriticalPath: boolean
+}
+
+// The usage limit a campaign waits out (state LIMIT), or the one a PAUSED or CAPPED campaign would wait on.
+export type CampaignLimit = {
+  // five_hour, seven_day, or account (a fleet worker waits out the account's limit, or fleet gave up on one)
+  window: string
+  // null for an account limit
+  usedPct: number | null
+  // seconds since the epoch, null when the engine gave none
+  resetsAt: number | null
+  reason: string
+  // usage, fleet or gave-up
+  source: string
+}
+
+export type CampaignWindow = { usedPct: number; resetsAt: number | null; ageS: number; source: string }
+
+// The supervisor's last usage reading: fresh, stale (unknown now) or none (no reading at all). oneAtATime: admission
+// starts one node at a time now for want of a fresh reading (off with the usage rules off, or once stale too long).
+export type CampaignUsage = {
+  state: string
+  ageS: number | null
+  oneAtATime: boolean
+  fiveHour: CampaignWindow | null
+  sevenDay: CampaignWindow | null
+}
+
+export type Campaign = {
+  id: string
+  title: string
+  // the checkout or workspace root it runs in, as a real path once the panel resolved it
+  repo: string
+  state: string
+  reason: string
+  hold: string | null
+  // done and skipped nodes, as progress counts them
+  done: number
+  total: number
+  progress: number
+  running: number
+  // seconds since the epoch, null when the engine gave none
+  eta: number | null
+  weightUsed: number
+  weightMax: number
+  usd: number | null
+  planMd: string
+  summary: string | null
+  waves: CampaignNode[][]
+  needs: CampaignNeed[]
+  limit: CampaignLimit | null
+  usage: CampaignUsage
+}
+
+export type PanelCampaigns = { at: number; error: string; list: Campaign[] }
+
 declare module 'claude-code' {
   interface PluginState {
     tempo: {
       tasks: Shaped<PanelTask[]>
       meta: Shaped<PanelMeta>
       selected: string | null
-      view: 'tasks' | 'prs'
+      view: 'tasks' | 'prs' | 'campaign'
       prs: Shaped<PanelPrs>
+      campaigns: Shaped<PanelCampaigns>
     }
   }
 }

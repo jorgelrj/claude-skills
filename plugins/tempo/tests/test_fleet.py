@@ -432,6 +432,9 @@ class Backend(Base):
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["enabledPlugins"], {"roast@x": False})  # tempo and the kept plugin stay on
         self.assertEqual(settings["outputStyle"], "default")
+        # its status line keeps the account's usage readings for a campaign
+        self.assertEqual(settings["statusLine"]["type"], "command")
+        self.assertTrue(settings["statusLine"]["command"].endswith("tempo_usage.py record"))
         self.assertNotIn("--max-budget-usd", argv)  # interactive sessions take no budget
         headless = tempo_fleet.worker_argv(rec, "m", headless=True)
         self.assertEqual(headless[:3], ["claude", "-p", "m"])
@@ -442,6 +445,13 @@ class Backend(Base):
                           env["ENABLE_CLAUDEAI_MCP_SERVERS"], env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"]),
                          ("K-1", "detach", "0", "false", "1"))
         self.assertNotIn("TEMPO_FLEET_CI", tempo_fleet.worker_env(rec, headless=False))  # a live session watches CI itself
+        # an hc or tmux worker gets no os.environ: its status line must write the usage reading to the fleet's cache,
+        # never to ~/.cache/tempo, so a campaign under TEMPO_CACHE reads it
+        live = tempo_fleet.worker_env(rec, headless=False)
+        self.assertEqual((live["TEMPO_CACHE"], live["CLAUDE_CONFIG_DIR"]),
+                         (str(self.tmp / "cache"), str(self.tmp / "claude-home")))
+        with mock.patch.dict(os.environ, {"TEMPO_CACHE": ""}):
+            self.assertNotIn("TEMPO_CACHE", tempo_fleet.worker_env(rec, headless=False))
         plain = self.record(key="K-2", lane="M")  # a lane with no pin passes no --model or --effort
         self.assertNotIn("--model", tempo_fleet.worker_argv(plain, "m", False))
         self.assertNotIn("--effort", tempo_fleet.worker_argv(plain, "m", False))
@@ -757,10 +767,13 @@ class Hc(Base):
         rec = self.record(terminal="t1", fleet={**tempo_fleet.DEFAULTS, "limit_wait_minutes": 600, "limit_max_hours": 1})
         self.assertIsNone(tempo_fleet.tick(rec))
         self.assertIn("past the 1 h cap", tempo_fleet.load("K-1")["reason"])
+        # when that limit resets, for a campaign that resumes the worker then (no reset read: the 600 min wait)
+        self.assertAlmostEqual(tempo_fleet.load("K-1")["limit_reset_at"], time.time() + 600 * 60, delta=60)
         rec = self.record(terminal="t1", limit_retries_used=4)
         tempo_fleet.tick(rec)
         self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
         self.assertIn("gave up after 4", tempo_fleet.load("K-1")["reason"])
+        self.assertIsNone(tempo_fleet.load("K-1")["limit_reset_at"])  # the screen gave no reset time
 
     def test_on_limit_exit_0_resumes_at_once(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
@@ -991,6 +1004,20 @@ class RunLog(Base):
         self.assertEqual(tempo_fleet.read_run_log(rec), {"limit": False, "resets_at": None, "usd": 0.5, "turns": 3,
                                                          "denied": 1, "error": "boom"})
         self.assertEqual(tempo_fleet.read_run_log({"key": "nope"})["turns"], 0)
+
+    def test_rate_limit_events_are_kept_as_usage_readings(self):
+        import tempo_usage
+        rec = self.log({"type": "rate_limit_event", "rate_limit_info": {
+                           "status": "allowed_warning", "resetsAt": 1900000000, "rateLimitType": "seven_day",
+                           "utilization": 0.91}},
+                       {"type": "rate_limit_event", "rate_limit_info": {
+                           "status": "rejected", "resetsAt": 1800000000, "rateLimitType": "five_hour"}},
+                       {"type": "result", "is_error": True, "result": "x"})
+        self.assertTrue(tempo_fleet.read_run_log(rec)["limit"])
+        got = tempo_usage.readings()
+        self.assertEqual((got["five_hour"]["used_pct"], got["five_hour"]["resets_at"], got["five_hour"]["source"]),
+                         (100.0, 1800000000.0, "stream"))
+        self.assertEqual(got["seven_day"]["used_pct"], 91.0)
 
     def test_a_refused_run_is_a_limit_and_a_turn_or_cost_cap_is_not(self):
         rec = self.log({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1}},
@@ -1766,6 +1793,19 @@ class PrStatus(Base):
         self.assertTrue(lines[0].startswith("K-1  WAITING  T-001"), lines)
         self.assertTrue(lines[1].startswith("TEMPO WAITING: T-001"), lines)  # the line you act on stays second
         self.assertEqual(lines[2:], [f"  PR: {u}  state OPEN  ci green"])
+
+    def test_status_key_json_gives_the_waiting_line(self):
+        # the campaign reads a node's question from it, without parsing the text status
+        u = "https://github.com/o/r/pull/7"
+        self.gh(prs={u: {"state": "OPEN", "checks": ["pass"]}})
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(status="WAITING", task="T-001", task_dir=str(d))
+        data = json.loads(self.fleet("status", "K-1", "--json"))
+        self.assertEqual(data["waiting_line"], f"TEMPO WAITING: T-001 {data['task_state']['stage']} {(d / 'esc-1.md').as_posix()}")
+        self.record(key="K-2", status="RUNNING")
+        self.assertIsNone(json.loads(self.fleet("status", "K-2", "--json"))["waiting_line"])
 
     def test_a_slow_gh_times_out(self):
         self.gh(sleep=5, prs={})

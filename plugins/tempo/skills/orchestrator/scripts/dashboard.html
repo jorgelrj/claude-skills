@@ -85,6 +85,20 @@ h1 span { font-weight: 400; letter-spacing: 0; }
 #prs:empty { display: none; }
 #prs h2 { display: flex; gap: 10px; margin: 0 2px 4px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
 #prs h2 .dim { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400; }
+#campaigns { display: grid; gap: 8px; margin: 6px 16px 0; }
+#campaigns:empty { display: none; }
+.camp { min-width: 0; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.camp h2 { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin: 0 2px 6px; font-size: 13px; }
+.camp h3 { margin: 0 2px 4px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+.bar { flex: 0 1 200px; height: 6px; overflow: hidden; background: var(--bg); border: 1px solid var(--line); border-radius: 3px; }
+.bar i { display: block; height: 100%; background: var(--ok); }
+.needs { display: grid; gap: 4px; margin: 0 2px 8px; }
+.need { display: flex; flex-wrap: wrap; gap: 3px 8px; align-items: center; }
+.waves { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(180px, 1fr); gap: 8px; overflow-x: auto; }
+.node { display: flex; flex-wrap: wrap; gap: 3px 6px; align-items: center; margin-top: 4px; padding: 4px 6px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+.node.crit { border-left: 3px solid var(--info); }
+.camp .limit { margin: 0 2px 6px; }
 .repo { margin: 6px 2px 2px; font-family: var(--mono); font-size: 11px; color: var(--dim); }
 .prrow { display: flex; flex-wrap: wrap; gap: 3px 6px; align-items: center; padding: 1px 2px; }
 
@@ -156,6 +170,7 @@ h1 span { font-weight: 400; letter-spacing: 0; }
     <span id="counts"></span>
     <span id="status" class="dim">connecting…</span>
   </header>
+  <section id="campaigns" aria-label="Campaigns"></section>
   <nav id="filters" aria-label="Filters"></nav>
   <section id="prs" aria-label="Open pull requests"></section>
   <main id="board"><p class="empty">Loading…</p></main>
@@ -649,10 +664,99 @@ function mdBlocks(L, depth) {
 }
 function md(src) { return mdBlocks(String(src).replace(/\r\n?/g, '\n').split('\n')); }
 
+// Campaigns (/api/campaigns, tempo_campaign.py status_body). The engine judges every node and orders the needs; the page
+// only draws them. An action is text to copy into a session, never run from here.
+const NODE = {DONE: 'ok', STARTING: 'run', QUEUED: 'run', RUNNING: 'run', 'CI-WAIT': 'run', WAITING: 'need', BLOCKED: 'warn', STALLED: 'warn',
+              LIMIT: 'warn', ORPHANED: 'warn', FAILED: 'bad', ABORTED: 'bad', 'BLOCKED-BY': 'bad', SKIPPED: 'off'};
+const CI = {green: 'ok', pending: 'run', red: 'bad', '?': 'off'};
+const CAMP = {RUNNING: 'run', DONE: 'ok', PAUSED: 'warn', LIMIT: 'warn', CAPPED: 'warn', ORPHANED: 'bad', PARTIAL: 'bad', STOPPED: 'off'};
+function hhmm(sec) {
+  if (typeof sec !== 'number' || !isFinite(sec)) return '–';
+  const d = new Date(sec * 1000);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+// A reset time as the engine writes it: HH:MM within the next 20 hours, else the weekday and date too.
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function whenAt(sec, now) {
+  if (typeof sec !== 'number' || !isFinite(sec)) return '–';
+  if (sec - now < 20 * 3600) return hhmm(sec);
+  const d = new Date(sec * 1000);
+  return DAYS[d.getDay()] + ' ' + String(d.getDate()).padStart(2, '0') + ' ' + MONTHS[d.getMonth()] + ' ' + hhmm(sec);
+}
+function untilText(sec, now) {
+  const m = Math.ceil((sec - now) / 60);
+  if (!(m > 0)) return 'now';
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
+  return d ? `in ${d}d ${h}h` : h ? `in ${h}h ${m % 60}m` : `in ${m}m`;
+}
+const WINDOW = {five_hour: '5h', seven_day: '7d'};
+// The usage limit a campaign waits out (LIMIT: it resumes by itself), or the one a PAUSED or CAPPED one would; and the
+// last usage reading of each window. A stale reading means the use is unknown; one node at a time only while the
+// supervisor says admission applies that rule (one_at_a_time: off with the usage rules off, or once stale too long).
+function limitLine(c, now) {
+  const l = c.limit, u = c.usage || {};
+  const bits = [];
+  if (l) {
+    const what = l.window === 'account' || typeof l.used_pct !== 'number' ? 'account usage limit'
+      : (WINDOW[l.window] || l.window) + ' window ' + Math.round(l.used_pct) + '%';
+    const reset = typeof l.resets_at === 'number' ? `resets ${whenAt(l.resets_at, now)} (${untilText(l.resets_at, now)})` : 'reset unknown';
+    bits.push(chip('warn', c.state === 'LIMIT' ? 'limit' : 'limit holds too', l.reason) + `<span>${esc(what + ' · ' + reset)}</span>` +
+      (c.state === 'LIMIT' ? '<span class="dim">resumes by itself</span>' : ''));
+  }
+  const ws = ['five_hour', 'seven_day'].filter(w => u[w] && typeof u[w].used_pct === 'number').map(w =>
+    WINDOW[w] + ' ' + Math.round(u[w].used_pct) + '%' + (typeof u[w].resets_at === 'number' ? ' @' + whenAt(u[w].resets_at, now) : ''));
+  if (ws.length && u.state !== 'none') {
+    const age = typeof u.age_s === 'number' ? ` · read ${Math.round(u.age_s / 60)} min ago` : '';
+    bits.push(`<span class="${u.state === 'stale' ? 'warn' : 'dim'}">usage ${esc(ws.join(' · ') + age)}${u.state !== 'stale' ? '' : u.one_at_a_time === true ? ': unknown now, one node at a time' : ': unknown now'}</span>`);
+  }
+  return bits.length ? `<div class="need limit">${bits.join('')}</div>` : '';
+}
+function nodePrs(n) {
+  return (n.prs || []).map(p => prLink(p.url) + (p.state && p.state !== 'OPEN' ? chip('info', p.state.toLowerCase())
+    : p.ci && p.ci !== '-' ? chip(pick(CI, p.ci, 'plain'), 'ci ' + p.ci) : '')).join('');
+}
+function renderNode(n) {
+  const waits = (n.waits_on || []).filter(w => !w.met).map(w => chip('plain', 'waits ' + w.id + (w.why ? ': ' + w.why : ''), w.kind)).join('');
+  return `<div class="node${n.on_critical_path ? ' crit' : ''}"${n.reason ? ` title="${esc(n.reason)}"` : ''}>` +
+    chip(pick(NODE, n.status, 'plain'), String(n.status || '?').toLowerCase()) + `<span class="id">${esc(n.key || n.id)}</span>` +
+    nodePrs(n) + waits + '</div>';
+}
+// A question file opens in the task's drawer when that task is listed; else its path shows as text.
+function needRow(c, need, i, nodes, byDir) {
+  const node = need.node ? nodes.get(need.node) : null, t = node && byDir.get(norm(node.task_dir));
+  const qp = t && need.question ? relPath(t, need.question) : null;
+  const q = qp ? `<button type="button" class="lnk" data-open="${esc(t.tag)}" data-qfile="${esc(qp)}" data-f="q${esc(c.id)}-${i}">${esc(qp)}</button>`
+    : need.question ? `<span class="mono dim">${esc(need.question)}</span>` : '';
+  const acts = (need.actions || []).filter(a => a && a.fill).map((a, j) =>
+    `<code class="cmd">${esc(a.fill)}</code><button type="button" class="chip tog" data-copy="${esc(a.fill)}" data-f="a${esc(c.id)}-${i}-${j}" title="Copy ${esc(a.label)}">copy</button>`).join('');
+  return `<div class="need">${chip('need', need.kind || 'needs you')}<span>${esc(need.text)}</span>${q}${need.pr ? prLink(need.pr) : ''}${acts}</div>`;
+}
+function renderCampaign(c, tasks, now) {
+  const k = c.counts || {}, w = c.weight || {}, done = (k.done || 0) + (k.skipped || 0), total = k.total || 0;
+  const pct = Math.round(Math.max(0, Math.min(1, total ? done / total : 0)) * 100);
+  const nodes = new Map((c.waves || []).flat().filter(n => n && n.id).map(n => [n.id, n]));
+  const byDir = new Map((tasks || []).map(t => [norm(t.dir), t]));
+  const needs = c.needs_you || [];
+  const away = c.repo ? ` <span class="dim">run in a session in</span> <span class="mono">${esc(c.repo)}</span>` : '';
+  return `<div class="camp"><h2><span class="id">${esc(c.title || c.id)}</span><span class="dim mono">${esc(c.id)}</span>` +
+    chip(pick(CAMP, c.state, 'plain'), String(c.state || '?').toLowerCase(), c.reason) +
+    `<span class="bar" role="img" aria-label="${pct}% done"><i style="width:${pct}%"></i></span><span class="mono">${done}/${total}</span>` +
+    `<span class="meta">ETA ${esc(hhmm(c.eta))} · w${esc(w.used == null ? '–' : w.used)}/${esc(w.max == null ? '–' : w.max)}` +
+    `${typeof c.usd === 'number' ? ' · $' + esc(c.usd.toFixed(2)) : ''}</span>` +
+    (c.hold ? chip('warn', 'held: ' + c.hold) : '') + (c.reason && c.state !== 'RUNNING' ? `<span class="warn">${esc(c.reason)}</span>` : '') + '</h2>' + limitLine(c, now) +
+    (needs.length ? `<div class="needs"><h3>Needs you · ${needs.length}${away}</h3>${needs.map((x, i) => needRow(c, x, i, nodes, byDir)).join('')}</div>` : '') +
+    `<div class="waves">${(c.waves || []).map((wave, i) => `<section aria-label="Wave ${i}"><h3>Wave ${i}</h3>${(wave || []).filter(n => n && n.id).map(renderNode).join('')}</section>`).join('')}</div></div>`;
+}
+function renderCampaigns(body, tasks) {
+  const now = body && typeof body.at === 'number' ? body.at : Date.now() / 1000;
+  return ((body && body.campaigns) || []).filter(c => c && c.id).map(c => renderCampaign(c, tasks, now)).join('');
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {esc, safeUrl, offsetOf, parseTime, fmtDur, columnOf, nest, counts, rel, relPath, defaultFile, verdicts, newestRun,
                     renderCard, renderFilters, renderBoard, renderHead, renderSide, renderFileHead, renderFile, md, COLS,
-                    openPrs, liveChips, critChip, issueChips, renderPrs};
+                    openPrs, liveChips, critChip, issueChips, renderPrs, renderCampaigns, hhmm, whenAt, untilText};
 }
 
 // Part 2: the page. Poll, replace only the containers whose HTML changed, keep focus and scroll.
@@ -662,6 +766,7 @@ if (typeof document !== 'undefined') (function () {
   const ui = {checkouts: [], finished: true};
   let data = null, seen = '', lastOk = 0, skew = 0, timer = 0, busy = false;
   let open = '', opener = '', file = null, fileOf = '', shown = null;
+  let camps = null;  // /api/campaigns, asked with every /api/tasks poll (it reads only the campaign registry)
   let prs = null, prsAt = 0, prsBusy = false;  // /api/prs: asked only while a listed task has an open PR, every 120 s
 
   try {
@@ -721,6 +826,7 @@ if (typeof document !== 'undefined') (function () {
     document.title = (c.waiting ? `(${c.waiting} waiting) ` : '') + 'TEMPO';
     swap($('counts'), `<b>${c.running}</b> running · <b${c.waiting ? ' class="bad"' : ''}>${c.waiting}</b> waiting on Jorge · <b>${c.finished}</b> finished`);
     swap($('filters'), tasks.length ? renderFilters(tasks, ui) : '');
+    swap($('campaigns'), renderCampaigns(camps, tasks));
     swap($('board'), tasks.length ? renderBoard(tasks, n, ui, ctx) : EMPTY);
     swap($('prs'), renderPrs(prs, ctx));
     const t = tasks.find(x => x.tag === open);  // a tag that is not listed (yet) keeps its hash and shows nothing
@@ -744,12 +850,15 @@ if (typeof document !== 'undefined') (function () {
     busy = true;
     clearTimeout(timer);
     try {
-      const r = await fetch('/api/tasks' + location.search, {cache: 'no-store', signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined});
+      const opts = {cache: 'no-store', signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined};
+      const [r, rc] = await Promise.all([fetch('/api/tasks' + location.search, opts), fetch('/api/campaigns' + location.search, opts).catch(() => null)]);
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      const d = JSON.parse(await r.text()), key = JSON.stringify([d.host, d.tasks]);  // "now" changes on every poll, the rest decides
+      let cb = camps;  // a failed campaigns read keeps the last one
+      if (rc && rc.ok) { try { cb = JSON.parse(await rc.text()); } catch (e) { /* keep the last */ } }
+      const d = JSON.parse(await r.text()), key = JSON.stringify([d.host, d.tasks, cb && cb.campaigns]);  // "now" and "at" change on every poll, the rest decides
       lastOk = Date.now();
       skew = (Date.parse(d.now) || lastOk) - lastOk;
-      if (key !== seen) { data = d; render(); seen = key; }  // seen only once it rendered: a failed render is retried
+      if (key !== seen) { data = d; camps = cb; render(); seen = key; }  // seen only once it rendered: a failed render is retried
       else { const t = open && d.tasks.find(x => x.tag === open); if (t) loadFile(t); }  // a log or progress file grows without the task changing
       status('');
       pollPrs();
@@ -801,6 +910,13 @@ if (typeof document !== 'undefined') (function () {
     if (!el || el.tagName === 'A') return;
     const d = el.dataset;
     if ('close' in d) closeDrawer();
+    else if ('copy' in d) {
+      const done = () => { el.textContent = 'copied'; setTimeout(() => { el.textContent = 'copy'; }, 1500); };
+      if (navigator.clipboard) navigator.clipboard.writeText(d.copy).then(done, () => undefined);  // the command stays selectable either way
+    } else if ('qfile' in d) {
+      fileOf = d.open; file = d.qfile;  // the drawer opens on the question, not on the task's default file
+      go(d.open);
+    }
     else if ('file' in d) {
       file = d.file;
       render();

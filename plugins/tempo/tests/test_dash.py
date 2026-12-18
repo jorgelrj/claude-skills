@@ -3,7 +3,9 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders; TEMPO_CACHE points at one, so the real ~/.cache/tempo is never touched.
 """
+import contextlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -818,6 +820,163 @@ class PagePrs(unittest.TestCase):
             self.assertIn(want, red)
         self.assertIn("merged", merged)
         self.assertEqual((n1, n2), ("1", "1"))
+
+
+# The body of /api/campaigns in the shape tempo_campaign.status_body gives (the campaign contract, section 5), trimmed.
+def campaign_body(task_dir="/repo/.tempo/AV-101"):
+    def node(nid, status, wave, **extra):
+        return {"id": nid, "key": nid, "ticket": nid, "title": f"Node {nid}", "flow": "feature", "lane": "M", "heavy": False,
+                "weight": 2, "wave": wave, "status": status, "reason": "", "waits_on": [], "blocked_by": None, "retries": 0,
+                "task": nid, "task_dir": f"/repo/.tempo/{nid}", "stage": "BUILD", "prs": [], "question": None, "started": None,
+                "ended": None, "minutes": None, "usd": None, "estimate_hours": 2.0, "on_critical_path": False, **extra}
+    return {"version": 1, "at": 1765000000.0, "campaigns": [{
+        "id": "av-42", "title": "AV <sprint> 42", "repo": "/repo", "plan": "/repo/.tempo/campaigns/av-42/plan.json",
+        "plan_md": "/repo/.tempo/campaigns/av-42/plan.md", "summary": None, "state": "RUNNING", "reason": "",
+        "hold": "memory: 6% free (min 10)", "started": 1764990000.0, "ended": None, "elapsed_hours": 2.8,
+        "counts": {"total": 4, "done": 1, "running": 1, "waiting": 1, "needs_you": 2, "pending": 1, "ready": 0, "failed": 0,
+                   "blocked_by": 0, "skipped": 1},
+        "progress": 0.5, "weight": {"used": 4, "max": 6}, "fleet": {"busy": 2, "cap": 3}, "usd": None,
+        "caps": {"max_usd": None, "max_hours": None}, "eta": None, "eta_hours": None, "critical_path": ["AV-100", "AV-101"],
+        "waves": [[node("AV-100", "DONE", 0, on_critical_path=True,
+                        prs=[{"url": "https://github.com/o/r/pull/12", "state": "OPEN", "ci": "green"}])],
+                  [node("AV-101", "WAITING", 1, task_dir=task_dir, question=task_dir + "/esc-1.md",
+                        waits_on=[{"id": "AV-100", "kind": "after-pr", "met": True, "why": ""}]),
+                   node("AV-102", "PENDING", 1, waits_on=[{"id": "AV-100", "kind": "after-merge", "met": False,
+                                                           "why": "waits for your merge"}])]],
+        "needs_you": [
+            {"node": "AV-101", "key": "AV-101", "kind": "question", "text": "AV-101 waits at GATE-SPEC",
+             "question": task_dir + "/esc-1.md", "pr": None,
+             "actions": [{"label": "Answer", "fill": "/tempo:campaign answer av-42 AV-101 "}]},
+            {"node": "AV-100", "key": "AV-100", "kind": "merge", "text": "AV-102 waits for your merge of PR #12", "question": None,
+             "pr": "https://github.com/o/r/pull/12",
+             "actions": [{"label": "Resume", "fill": "/tempo:campaign resume av-42 AV-100"}]}]}]}
+
+
+class Campaigns(Base):
+    """/api/campaigns and `campaigns` hand on tempo_campaign.status_body; a missing or broken engine never breaks the page."""
+
+    def engine(self, status_body):
+        fake = type(sys)("tempo_campaign")
+        fake.status_body = status_body
+        patch = mock.patch.dict(sys.modules, {"tempo_campaign": fake})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_endpoint_and_the_cli_give_the_engine_body(self):
+        asked = []
+        self.engine(lambda cid=None, hours=24: asked.append((cid, hours)) or campaign_body())
+        self.serve()
+        status, body, r = self.get("/api/campaigns?hours=6")
+        self.assertEqual((status, r.getheader("Content-Type")), (200, "application/json"))
+        self.assertEqual(json.loads(body), campaign_body())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tempo_dash.main(["campaigns", "--json"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), campaign_body())
+        self.assertEqual(asked, [(None, 6.0), (None, 24.0)])
+
+    def test_a_missing_or_broken_engine_gives_no_campaign_and_why(self):
+        def broken(cid=None, hours=24):
+            raise ValueError("bad record")
+        with mock.patch.dict(sys.modules, {"tempo_campaign": None}):  # an import that fails
+            missing = tempo_dash.campaigns_body()
+        self.engine(broken)
+        for body, why in ((missing, "ModuleNotFoundError"), (tempo_dash.campaigns_body(), "ValueError: bad record")):
+            self.assertEqual((body["version"], body["campaigns"]), (1, []))
+            self.assertIn("tempo_campaign: " + why, body["error"])
+        self.serve()
+        status, body, _ = self.get("/api/campaigns")
+        self.assertEqual((status, json.loads(body)["campaigns"]), (200, []))
+
+    def test_the_text_is_what_tempo_campaign_status_prints(self):
+        fake = self.tmp / "tempo_campaign.py"
+        fake.write_text("import sys\nprint('CAMPAIGN: av-42  RUNNING  args ' + ' '.join(sys.argv[1:]))\n")
+        with mock.patch.object(tempo_dash, "CAMPAIGN_SCRIPT", fake):
+            self.assertEqual(tempo_dash.campaigns_text(6), ("CAMPAIGN: av-42  RUNNING  args status --hours 6", 0))
+        with mock.patch.object(tempo_dash, "CAMPAIGN_SCRIPT", self.tmp / "gone.py"):
+            self.assertEqual(tempo_dash.campaigns_text(), ("CAMPAIGN: none (tempo_campaign.py is missing)", 0))
+
+
+class PageCampaigns(unittest.TestCase):
+    def test_needs_first_then_waves_and_a_question_opens_in_its_task(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        task = {"tag": "aaaaaaaaaaaa", "task": "AV-101", "dir": "/repo/.tempo/AV-101", "files": ["esc-1.md"]}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns(" + json.dumps(campaign_body()) + ", [" + json.dumps(task) + "]), "
+                     "renderCampaigns(" + json.dumps(campaign_body()) + ", []), renderCampaigns(null, []), "
+                     "renderCampaigns({campaigns: [], error: 'tempo_campaign: ImportError'}, []), hhmm(null)])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        listed, unlisted, none, broken, eta = json.loads(out)
+        self.assertEqual((none, broken, eta), ("", "", "–"))
+        self.assertIn("&lt;sprint&gt;", listed)
+        self.assertNotIn("<sprint>", listed)
+        self.assertIn('aria-label="50% done"><i style="width:50%">', listed)  # done and skipped count, as progress does
+        self.assertIn("2/4", listed)
+        self.assertIn("w4/6", listed)
+        self.assertIn("held: memory: 6% free (min 10)", listed)
+        # NEEDS YOU before the waves, in the engine's order
+        self.assertLess(listed.index("Needs you · 2"), listed.index("Wave 0"))
+        self.assertLess(listed.index("AV-101 waits at GATE-SPEC"), listed.index("AV-102 waits for your merge"))
+        self.assertIn('data-open="aaaaaaaaaaaa" data-qfile="esc-1.md"', listed)
+        self.assertNotIn("data-qfile", unlisted)
+        self.assertIn("/repo/.tempo/AV-101/esc-1.md", unlisted)
+        self.assertIn('<code class="cmd">/tempo:campaign answer av-42 AV-101 </code>', listed)
+        self.assertIn('data-copy="/tempo:campaign answer av-42 AV-101 "', listed)
+        self.assertIn("run in a session in</span> <span class=\"mono\">/repo</span>", listed)
+        # waves as columns of node chips: status, key, PR and CI, what a node still waits on
+        self.assertLess(listed.index("Wave 0"), listed.index("Wave 1"))
+        self.assertIn('<div class="node crit">', listed)
+        self.assertIn("PR #12</a><span class=\"chip ok\">✓ ci green</span>", listed)
+        self.assertIn("waits AV-100: waits for your merge", listed)
+        self.assertNotIn("waits AV-100</span>", listed)  # a met edge is not shown
+
+    def test_a_usage_limit_shows_its_window_percentage_and_reset_and_the_usage_reading(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        at = 1765000000.0
+        limited = campaign_body()
+        limited["campaigns"][0].update(
+            state="LIMIT", reason="usage five_hour 96% (max 95); resumes at 15:00",
+            limit={"window": "five_hour", "used_pct": 96.4, "resets_at": at + 4320, "reason": "usage five_hour 96% (max 95); resumes at 15:00",
+                   "source": "usage", "since": at - 600},
+            usage={"state": "fresh", "age_s": 120.0, "seven_day": None,
+                   "five_hour": {"used_pct": 96.4, "resets_at": at + 4320, "age_s": 120.0, "source": "statusline"}})
+        paused = campaign_body()
+        paused["campaigns"][0].update(
+            state="PAUSED", reason="paused by you",
+            limit={"window": "account", "used_pct": None, "resets_at": at + 3 * 86400 + 7200, "reason": "account usage limit",
+                   "source": "fleet", "since": at},
+            usage={"state": "stale", "age_s": 1320.0, "five_hour": None,
+                   "seven_day": {"used_pct": 59.0, "resets_at": None, "age_s": 1320.0, "source": "stream"}})
+        # RUNNING on a stale reading: one node at a time only when the supervisor says admission applies the rule
+        slow = campaign_body()
+        slow["campaigns"][0]["usage"] = {**paused["campaigns"][0]["usage"], "one_at_a_time": True}
+        free = campaign_body()
+        free["campaigns"][0]["usage"] = {**paused["campaigns"][0]["usage"], "one_at_a_time": False}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns(" + json.dumps(limited) + ", []), renderCampaigns("
+                     + json.dumps(paused) + ", []), renderCampaigns(" + json.dumps(campaign_body()) + ", []), hhmm("
+                     + str(at + 4320) + "), whenAt(" + str(at + 4320) + ", " + str(at) + "), renderCampaigns("
+                     + json.dumps(slow) + ", []), renderCampaigns(" + json.dumps(free) + ", [])])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        lim, pau, plain, reset, when, slow, free = json.loads(out)
+        self.assertIn("usage 7d 59% · read 22 min ago: unknown now, one node at a time</span>", slow)
+        self.assertIn("usage 7d 59% · read 22 min ago: unknown now</span>", free)
+        self.assertEqual(when, reset)  # within 20 hours: the time of day only
+        self.assertIn('<span class="chip warn"', lim)
+        self.assertIn(f"5h window 96% · resets {reset} (in 1h 12m)", lim)
+        self.assertIn("resumes by itself", lim)
+        self.assertIn(f"usage 5h 96% @{reset} · read 2 min ago", lim)
+        self.assertNotIn("unknown now", lim)
+        # PAUSED: the limit it would wait on, days away, with the weekday; a stale reading says the use is unknown
+        self.assertIn("limit holds too", pau)
+        self.assertRegex(pau, r"account usage limit · resets (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d [A-Z][a-z]{2} \d\d:\d\d \(in 3d 2h\)")
+        self.assertNotIn("resumes by itself", pau)
+        # (admission does not run while PAUSED: no one-at-a-time rule to tell of)
+        self.assertIn("usage 7d 59% · read 22 min ago: unknown now</span>", pau)
+        # no limit and no reading: no line
+        self.assertNotIn('class="need limit"', plain)
 
 
 class StartStop(Base):
