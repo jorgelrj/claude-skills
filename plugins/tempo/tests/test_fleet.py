@@ -10,6 +10,8 @@ The fakes keep their state in JSON files under $FAKE: hc.json (terminals, sends,
 `absent`), claude-scenarios.json (what each headless run does, in order) and claude-calls.jsonl (each run's argv and
 fleet env). A headless "worker" drives the real tempo_state.py, so the task folder it leaves is the real thing.
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -260,6 +262,9 @@ NOTIFY = r'''#!PY
 import json, os, sys
 open(os.path.join(os.environ["FAKE"], "notify.txt"), "a").write(json.dumps(sys.argv[1:]) + "\n")
 '''
+
+NO_WATCHER = ("NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; arm it "
+              f"again when it expires or exits): python3 {SCRIPTS / 'tempo_fleet.py'} status --watch")
 
 
 class Base(unittest.TestCase):
@@ -623,9 +628,8 @@ class Hc(Base):
         out = self.fleet("answer", "PD-2", "--", "take option a")
         self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 take option a"]])
         self.assertEqual(tempo_fleet.load("PD-2")["status"], "RUNNING")
-        # #183: the last line names the notifier to arm again, the whole command, so nobody has to remember it
-        self.assertEqual(out.strip().splitlines()[-1],
-                         f"NOTIFY: run in the background now: python3 {SCRIPTS / 'tempo_fleet.py'} status --wait PD-2")
+        # #200: no watcher runs, so the last line gives the fleet watcher's whole command to start
+        self.assertEqual(out.strip().splitlines()[-1], NO_WATCHER)
         self.state("wait", d, "--clear")
         self.state("set", d, "--pr", "https://github.com/o/r/pull/3")
         self.state("set", d, "--stage", "DONE")
@@ -915,8 +919,7 @@ class Hc(Base):
                     reason="usage limit; resumes at 15:00")
         out = self.fleet("resume", "K-1", "--", "skip the flaky test")
         self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 skip the flaky test"]])
-        self.assertEqual(out.strip().splitlines()[-1],
-                         f"NOTIFY: run in the background now: python3 {SCRIPTS / 'tempo_fleet.py'} status --wait K-1")
+        self.assertEqual(out.strip().splitlines()[-1], NO_WATCHER)
         rec = tempo_fleet.load("K-1")
         self.assertIsNone(rec.get("limit_until"))
         self.assertNotEqual(rec["status"], "LIMIT")
@@ -1483,6 +1486,121 @@ class SessionEdges(Base):
         self.assertNotIn("does not answer", self.notes())
 
 
+class Watch(Base):
+    """#200: one long-lived fleet-wide watcher (`status --watch`) prints one line per change of any worker, survives
+    answers and resumes, and never exits on a change. Driven in-process: each poll's sleep applies the next scripted
+    change, so nothing really sleeps."""
+
+    def run_watch(self, steps, **kw):
+        steps = list(steps)
+
+        def sleep(_s):
+            if not steps:
+                raise AssertionError("the watcher did not exit")
+            steps.pop(0)()
+
+        out = io.StringIO()
+        with mock.patch.object(tempo_fleet.time, "sleep", side_effect=sleep), contextlib.redirect_stdout(out):
+            code = tempo_fleet.watch(**kw)
+        self.assertEqual(code, 0)
+        return out.getvalue().splitlines()
+
+    def worker(self, key, tid):
+        d = self.task(key, tid)
+        self.record(key, task=tid, task_dir=str(d), terminal="t1")
+        return d
+
+    def set(self, key, **fields):
+        tempo_fleet.update(key, **fields)
+
+    def test_every_change_of_every_worker_is_one_event_and_an_answer_needs_no_rearm(self):
+        a = self.worker("A-1", "T-001")
+        self.worker("B-2", "T-002")
+        (a / "esc-1.md").write_text("# Escalation\n")
+        (a / "esc-2.md").write_text("# Escalation\n")
+
+        def ask(f):
+            def go():
+                self.state("wait", a, f)
+                self.set("A-1", status="WAITING")
+            return go
+
+        def answer():  # what `answer` leaves behind: the wait cleared, the worker running again
+            self.state("wait", a, "--clear")
+            self.set("A-1", status="RUNNING")
+
+        def ask_again_and_stall():
+            ask("esc-2.md")()
+            self.set("B-2", status="STALLED", reason="quiet for 45 min")
+
+        def finish():
+            self.state("wait", a, "--clear")
+            self.set("A-1", status="DONE")
+            self.set("B-2", status="DONE")
+
+        lines = self.run_watch([ask("esc-1.md"), lambda: None, answer, lambda: None, ask_again_and_stall, finish])
+        heads = [x.split("  ")[:2] for x in lines if not x.startswith(("TEMPO WAITING", "FLEET"))]
+        self.assertEqual(heads, [["A-1", "WAITING"], ["A-1", "WAITING"], ["B-2", "STALLED"], ["A-1", "DONE"],
+                                 ["B-2", "DONE"]])
+        waits = [x for x in lines if x.startswith("TEMPO WAITING")]
+        self.assertEqual(waits, [f"TEMPO WAITING: T-001 TRIAGE {a.as_posix()}/esc-1.md",
+                                 f"TEMPO WAITING: T-001 TRIAGE {a.as_posix()}/esc-2.md"])
+        self.assertTrue(lines[-1].startswith("FLEET: no worker is live"), lines)
+        # each WAITING line comes right before its question
+        self.assertTrue(lines[lines.index(waits[0]) - 1].startswith("A-1  WAITING"))
+
+    def test_a_watcher_started_again_reports_what_changed_meanwhile_and_nothing_twice(self):
+        self.record("OLD", status="DONE", created=time.time() - 3600)  # ended before any watcher: not news
+        self.record("A-1", status="WAITING", reason="a question")
+        self.record("B-2", status="RUNNING")
+        first = self.run_watch([], once=True)
+        self.assertEqual([x.split("  ")[0] for x in first], ["A-1"])
+        # between two watchers (a Monitor expired), B stalls and a new worker starts and fails
+        self.set("B-2", status="STALLED")
+        self.record("C-3", status="FAILED", created=time.time())
+        second = self.run_watch([], once=True)
+        self.assertEqual(sorted(x.split("  ")[0] for x in second), ["B-2", "C-3"])
+        # a key used again is a new worker: its end is reported even if the old one ended the same way
+        self.set("B-2", status="DONE")
+        self.set("A-1", status="DONE")
+        third = self.run_watch([])
+        self.assertEqual([x.split("  ")[:2] for x in third[:-1]], [["A-1", "DONE"], ["B-2", "DONE"]])
+        self.record("A-1", status="DONE", created=time.time())
+        fourth = self.run_watch([])
+        self.assertEqual([x.split("  ")[:2] for x in fourth[:-1]], [["A-1", "DONE"]])
+
+    def test_a_newer_watcher_takes_over_and_the_older_one_ends(self):
+        self.record("A-1", status="RUNNING")
+
+        def newer():
+            w = tempo_fleet.watch_file()
+            w["pid"] = os.getpid() + 1
+            tempo_fleet._save_watch(w)
+
+        lines = self.run_watch([newer])
+        self.assertEqual(lines, [f"FLEET: a newer watcher (pid {os.getpid() + 1}) took over; this one ends"])
+
+    def test_notify_says_whether_the_watcher_runs(self):
+        self.record("A-1", status="RUNNING")
+        self.assertEqual(tempo_fleet.rearm_line("A-1"), NO_WATCHER)
+        tempo_fleet._save_watch({"pid": os.getpid(), "beat": time.time(), "since": 0, "seen": {}})
+        self.assertEqual(tempo_fleet.rearm_line("A-1"),
+                         f"NOTIFY: the fleet watcher (pid {os.getpid()}) reports A-1's next change; nothing to start")
+        tempo_fleet._save_watch({"pid": os.getpid(), "beat": time.time() - 600, "since": 0, "seen": {}})
+        self.assertEqual(tempo_fleet.rearm_line("A-1"), NO_WATCHER)  # a watcher that stopped beating is gone
+
+    def test_the_command_line(self):
+        self.record("A-1", status="WAITING", reason="a question")
+        self.record("B-2", status="RUNNING")
+        out = self.fleet("status", "--wait")  # fleet-wide, one-shot: returns at the first change
+        self.assertEqual([x.split("  ")[:2] for x in out.splitlines()], [["A-1", "WAITING"]])
+        out = self.fleet("status", "--watch", "--max", "0.1")  # nothing new: it ends only at --max
+        self.assertEqual(out.splitlines(), ["FLEET: the watcher ends after 0.1 s; start it again to keep watching"])
+        self.assertIn("takes no KEY", self.fleet("status", "--watch", "A-1", code=1))
+        out = self.fleet("status", "--wait", "A-1")  # the per-worker wait still works
+        self.assertTrue(out.startswith("A-1  WAITING"), out)
+
+
 class Tmux(Base):
     def test_tmux_session_is_labelled_answered_and_ended(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
@@ -1649,6 +1767,8 @@ class Wiring(Base):
             return r.stdout
         self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_fleet.py status --wait PD-1"), "")
         self.assertEqual(hook(f"python3 '{SCRIPTS}/tempo_fleet.py' status --wait PD-1"), "")
+        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_fleet.py status --wait"), "")  # #200: the fleet-wide one
+        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_fleet.py status --watch"), "")
         # only when the notifier is the whole command: a server started next to it is still caught
         self.assertIn("deny", hook(f"npm run dev & python3 {SCRIPTS}/tempo_fleet.py status"))
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_fleet.py status; sleep 999"))
@@ -1658,6 +1778,10 @@ class Wiring(Base):
         cmd = (PLUGIN / "commands" / "fleet.md").read_text()
         for want in ("tempo_fleet.py", "--wait", "NEEDS-JORGE", "--explain", "bypassPermissions", "answer"):
             self.assertIn(want, cmd)
+        # #200: one fleet watcher, streamed by the Monitor tool, not a notifier per worker re-armed after each answer
+        self.assertIn("`<fleet> status --watch`", cmd)
+        self.assertIn("Monitor tool", cmd)
+        self.assertNotIn("arms the worker's notifier again", cmd)
         # #187: the fleet session loads only the rubric, not the whole stage machine, and names its own paths
         self.assertNotIn("Load the TEMPO `orchestrator` skill", cmd)
         self.assertIn("Load the TEMPO `triage-rubric` skill", cmd)
