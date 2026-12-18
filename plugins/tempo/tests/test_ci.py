@@ -16,7 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 import tempo_ci  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
-# runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
+# log.fail (the next `run view` fails once), runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
 # protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
 # (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
@@ -43,6 +43,8 @@ if a[:1] == ["api"] and "/commits/" in a[1] and a[1].endswith(("/check-runs", "/
     if (d / "base.err").exists():
         sys.stderr.write((d / "base.err").read_text()); sys.exit(1)
     out(f)
+if a[:2] == ["run", "view"] and (d / "log.fail").exists():  # one failed read (a network blip), then the log
+    (d / "log.fail").unlink(); sys.stderr.write("failed to get run log: dial tcp: i/o timeout\\n"); sys.exit(1)
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
@@ -404,6 +406,10 @@ class Stub(StubBase):
         self.assertIn("HIGH lib/a.dart:4 Null crash: x is null on logout", text)
         self.assertNotIn("Naming", text)
         self.assertIn("run view --job 11 --log-failed", (self.tmp / "calls.txt").read_text())
+        self.put("log.fail", "")  # #202: one failed log read is tried again, not counted as NO-EVIDENCE
+        self.assertIn("NO-EVIDENCE: NIL", self.ci("collect", "--out", out, "--lines", "5"))
+        self.assertIn("Expected: 2 Actual: 3", out.read_text())
+        self.assertNotIn("log not read", out.read_text())
         (self.tmp / "review.json").unlink()  # an indeterminate review: red, and nothing to fix
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
         self.assertIn("no run of this PR has an artifact named ai-review", out.read_text())
@@ -443,6 +449,46 @@ class Stub(StubBase):
         self.put("job-11.json", {"steps": [{"name": "Run pnpm test:int", "conclusion": "cancelled"}]})
         self.assertEqual(self.ci("collect", "--out", out),
                          f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0{NONE}\n")
+
+    def test_collect_keeps_the_failed_steps_own_lines_not_a_noisy_neighbour(self):
+        # Issue 197: lint passed with many warnings in the same second typecheck started; typecheck then died of
+        # out-of-memory (no test failure line, only its exit code) and its fail-fast step cancelled the run.
+        # The round file showed the lint warnings ("0 errors"), and the round was read as all-cancelled.
+        self.put("checks.json", [
+            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"},
+            {"name": "client", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/12"}])
+        self.put("checks.exit", "1")
+        self.put("job-11.json", {"steps": [
+            {"name": "Run pnpm lint", "conclusion": "success", "started_at": "2026-12-18T08:55:34Z", "completed_at": "2026-12-18T08:55:35Z"},
+            {"name": "Run pnpm typecheck", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
+            {"name": "Run gh run cancel 9", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:36Z"}]})
+        self.put("job-12.json", {"steps": [{"name": "Test the shard", "conclusion": "cancelled"}]})
+        row = "server\tUNKNOWN STEP\t{} {}\n"
+        log = row.format("2026-12-18T08:55:34.1Z", "##[group]Run pnpm lint")
+        log += "".join(row.format("2026-12-18T08:55:35.3Z", f"##[warning]src/a{i}.ts:1:1: Unused variable") for i in range(60))
+        log += row.format("2026-12-18T08:55:35.3Z", "Found 60 warnings and 0 errors.")
+        log += row.format("2026-12-18T08:55:35.4Z", "##[group]Run pnpm typecheck")
+        log += row.format("2026-12-18T08:55:35.7Z", "$ node --max-old-space-size=4096 tsc --noEmit")
+        log += row.format("2026-12-18T08:57:08.7Z", "FATAL ERROR: Ineffective mark-compacts near heap limit")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[error]Process completed with exit code 134.")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[group]Run gh run cancel 9")
+        log += row.format("2026-12-18T08:58:36.1Z", "Request to cancel workflow 9 submitted.")
+        self.put("joblog.txt", log)
+        out = self.tmp / "r.md"
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
+        text = out.read_text()
+        self.assertIn("failed step: Run pnpm typecheck (this job failed on its own", text)
+        self.assertIn("FATAL ERROR: Ineffective mark-compacts near heap limit", text)
+        self.assertIn("exit code 134", text)
+        self.assertNotIn("Unused variable", text)
+        self.assertNotIn("0 errors", text)
+        self.assertNotIn("Request to cancel", text)
+        # no header names the step (an older runner): the part with the runner's error still wins over the longer one
+        self.put("joblog.txt", log.replace("##[group]Run pnpm typecheck", "##[group]Run typecheck"))
+        self.ci("collect", "--out", out)
+        text = out.read_text()
+        self.assertIn("FATAL ERROR", text)
+        self.assertNotIn("Unused variable", text)
 
     def test_collect_finds_the_review_run_off_the_head(self):
         # pull_request_target runs on the base's head commit, so no run on the PR head holds the review

@@ -88,9 +88,13 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         last --lines lines). UNTIL is the newest time read: pass it to `ack` once each
                                         one is handled.
                                         A job that cancelled its own run after a failed step (a fail-fast step)
-                                        still gives that step's log, read through the job's steps. A job cancelled
+                                        still gives that step's log, read through the job's steps (the part of the
+                                        job log under that step's own header, not a passing step that ended in the
+                                        same second), under a `- failed step:` line: that job failed on its own. A job cancelled
                                         with no failed step of its own counts under CANCELLED, not NO-EVIDENCE,
                                         unless no check in the round failed on its own (a runner died).
+                                        A log gh fails to read is tried once more; only a second failure writes
+                                        `- log not read: <error>` and counts the check under NO-EVIDENCE.
   ack --file FILE --until TIME          record that the reviews and comments up to TIME (collect's UNTIL) are handled:
                                         writes TIME to FILE unless FILE already holds a later one. Prints `ACK: <time>`.
   approvals --base BRANCH              how many approving reviews a PR into BRANCH needs, from the branch's rulesets
@@ -583,14 +587,20 @@ def failed_step_log(cwd, job):
         if start <= line[:19] <= end:
             text.append(line.split(" ", 1)[1] if " " in line else "")
     # The times are whole seconds, so a neighbouring step can share an edge second: split at each step's
-    # `##[group]Run` header and keep the part that holds the failure (else the longest).
+    # `##[group]Run` header and keep the failed step's own part, the one its header names. Without that header,
+    # the part that holds the failure: test failure lines first, then the runner's `##[error]` (an out-of-memory
+    # kill prints no test failure, only its exit code), else the longest. A passing lint step that ends in the
+    # same second prints many lines and must not stand in for the step that failed (issue 197).
     parts, cur = [], []
     for t in text:
         if t.startswith("##[group]Run ") and cur:
             parts.append(cur); cur = []
         cur.append(t)
     parts.append(cur)
-    text = max(parts, key=lambda p: (sum(any(m in t for m in MARKS[:3]) for t in p), len(p)))
+    name = (bad[0].get("name") or "").strip()
+    own = [p for p in parts if name and p and p[0].startswith("##[group]") and p[0][len("##[group]"):].strip() == name]
+    text = own[0] if own else max(parts, key=lambda p: (sum(any(m in t for m in MARKS[:3]) for t in p),
+                                                         sum(MARKS[3] in t for t in p), len(p)))
     marked = [t for t in text if any(m in t for m in MARKS) and not t.startswith("\x1b[36;1m")][:20]  # not the echoed script
     return "\n".join(marked + (["..."] if marked else []) + text), bad[0].get("name")
 
@@ -624,11 +634,14 @@ def collect(cwd, pr, out, lines, artifact, ack=None):
         if m:
             try:
                 args = ["--job", m.group(2)] if m.group(2) else [m.group(1)]
-                log = gh(cwd, "run", "view", *args, "--log-failed")
+                try:
+                    log = gh(cwd, "run", "view", *args, "--log-failed")
+                except RuntimeError:  # one network blip is no reason to call the check NO-EVIDENCE (#202)
+                    log = gh(cwd, "run", "view", *args, "--log-failed")
                 if not log.strip() and m.group(2):
                     log, step = failed_step_log(cwd, m.group(2))
                     if step:
-                        md.append(f"- failed step: {step} (the job then cancelled its own run, so it shows as cancelled)")
+                        md.append(f"- failed step: {step} (this job failed on its own, then cancelled its own run, so it shows as cancelled)")
             except RuntimeError as e:
                 log = ""
                 md.append(f"- log not read: {e}")
