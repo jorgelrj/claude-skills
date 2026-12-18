@@ -56,7 +56,7 @@ class Reorient(unittest.TestCase):
     def test_running_task_at_review_names_its_section(self):
         d = self.task("T-001", "REVIEW", next="REVIEW round 2")
         text = self.context(self.run_hook())
-        self.assertIn("T-001", text)
+        self.assertIn("- T-001 (", text)
         self.assertIn("stage REVIEW", text)
         self.assertIn("§3.10", text)
         self.assertIn("§2 and §4", text)
@@ -96,7 +96,7 @@ class Reorient(unittest.TestCase):
         text = self.context(self.run_hook(cwd=self.repo / "src"))
         self.assertIn("§3.12.1", text)
         self.assertIn("§6.7", text)
-        self.assertLess(text.index("T-001"), text.index("W-1"))  # nearest first
+        self.assertLess(text.index("- T-001 ("), text.index("- W-1 ("))  # nearest first
 
     def test_only_on_compact(self):
         self.task("T-001", "BUILD")
@@ -114,7 +114,7 @@ class Reorient(unittest.TestCase):
         (sessions / f"{owner}.json").write_text(json.dumps([str(mine)]))
         text = self.context(self.run_hook())
         self.assertIn("T-009", text)
-        self.assertNotIn("T-001", text)
+        self.assertFalse([l for l in text.splitlines() if l.startswith("- T-001 (")])
 
     def test_session_registry_check_holds_from_a_tree_whose_path_holds_the_task_id(self):
         """GH-216: the suite runs from a TEMPO worktree such as .tempo/worktrees/T-001-int, and the hook's note names
