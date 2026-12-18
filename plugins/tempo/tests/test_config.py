@@ -1375,7 +1375,7 @@ class Notify(unittest.TestCase):
         self.assertEqual(n["pushover"], {"enabled": True, "user_key": None, "app_token": None, "priority": 0, "sound": None,
                                          "emergency_after_minutes": None, "emergency_retry_seconds": 300,
                                          "emergency_expire_seconds": 3600})
-        self.assertEqual(n["slack"], {"enabled": True, "webhook_url": None, "bot_token": None, "channel": None, "mention": None})
+        self.assertEqual(n["slack"], {"enabled": True, "destination": None, "webhook_url": None, "bot_token": None, "channel": None, "mention": None})
         self.assertEqual(n["kinds"], {"question": {"alert": True, "ladder": [15, 60, 240]},
                                       "external": {"alert": True, "ladder": [240]}, "pause": {"alert": False, "ladder": []}})
         self.assertEqual(n["fleet"], {"remote_statuses": ["BLOCKED", "STALLED", "FAILED"]})
@@ -1441,59 +1441,61 @@ class Notify(unittest.TestCase):
         self.assertNotIn("aQA", (self.repo / ".tempo" / "init-answers.yaml").read_text())
 
     def test_layer_order_user_file_local_file_env(self):
-        self.write("version: 1\nnotify:\n  slack: {channel: C0REPO}\n")
-        self.assertEqual(self.settings()["notify"]["slack"]["channel"], "C0REPO")
-        self.nfile.write_text("slack:\n  channel: C0USER\npushover:\n  app_token: aQA\n")
+        self.write("version: 1\nnotify:\n  tick_minutes: 7\n")
+        self.assertEqual(self.settings()["notify"]["tick_minutes"], 7)
+        self.nfile.write_text("tick_minutes: 9\npushover:\n  app_token: aQA\n")
         self.nfile.chmod(0o600)
         s = self.settings()
-        self.assertEqual(s["notify"]["slack"]["channel"], "C0USER")
+        self.assertEqual(s["notify"]["tick_minutes"], 9)
         self.assertEqual(s["files"][-1], str(self.nfile))
-        self.write("notify:\n  slack: {channel: C0LOCAL}\n", "config.local.yaml")
+        self.write("notify:\n  tick_minutes: 11\n", "config.local.yaml")
         s = self.settings()
-        self.assertEqual(s["notify"]["slack"]["channel"], "C0LOCAL")
+        self.assertEqual(s["notify"]["tick_minutes"], 11)
         self.assertEqual(s["files"][-2:], [str(self.nfile), str(self.repo / ".tempo" / "config.local.yaml")])
-        s = self.settings(env={"TEMPO_SLACK_CHANNEL": "C0ENV"})
-        self.assertEqual(s["notify"]["slack"]["channel"], "C0ENV")
+        s = self.settings(env={"TEMPO_PUSHOVER_USER_KEY": "uE"})
+        self.assertEqual(s["notify"]["pushover"]["user_key"], "<set>")
         self.assertEqual(s["notify"]["pushover"]["app_token"], "<set>")
         self.assertNotIn("aQA", json.dumps(s))
-        # every env var lands on its key, over every file
+        # the Pushover env vars land on their keys, over every file; the Slack ones are not read
         env = {"TEMPO_PUSHOVER_USER_KEY": "uE", "TEMPO_PUSHOVER_APP_TOKEN": "aE", "TEMPO_SLACK_WEBHOOK_URL": "wE",
-               "TEMPO_SLACK_BOT_TOKEN": "bE"}
+               "TEMPO_SLACK_BOT_TOKEN": "bE", "TEMPO_SLACK_CHANNEL": "C0ENV"}
         r = self.run_cfg("notify-settings", "--reveal", env=env)
         n = json.loads(r.stdout)["notify"]
-        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"], n["slack"]["webhook_url"], n["slack"]["bot_token"]),
-                         ("uE", "aE", "wE", "bE"))
+        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"]), ("uE", "aE"))
+        self.assertEqual((n["slack"]["webhook_url"], n["slack"]["bot_token"], n["slack"]["channel"]), (None, None, None))
         # the repo's resolve and the other commands read the same layers
-        doc = json.loads(self.ok("resolve", env={"TEMPO_SLACK_CHANNEL": "C0ENV"}))
-        self.assertEqual(doc["config"]["notify"]["slack"]["channel"], "C0ENV")
+        doc = json.loads(self.ok("resolve", env={"TEMPO_PUSHOVER_USER_KEY": "uE"}))
+        self.assertEqual(doc["config"]["notify"]["pushover"]["user_key"], "<set>")
         # a missing file adds nothing
         self.nfile.unlink()
         s = self.settings()
         self.assertNotIn(str(self.nfile), s["files"])
-        self.assertEqual(s["notify"]["slack"]["channel"], "C0LOCAL")
+        self.assertEqual(s["notify"]["tick_minutes"], 11)
         # an empty env var is no override
-        self.assertEqual(self.settings(env={"TEMPO_SLACK_CHANNEL": ""})["notify"]["slack"]["channel"], "C0LOCAL")
+        self.assertIsNone(self.settings(env={"TEMPO_PUSHOVER_USER_KEY": ""})["notify"]["pushover"]["user_key"])
         # the file location: XDG_CONFIG_HOME, then the home folder, when TEMPO_NOTIFY_FILE is absent
         env = {k: v for k, v in self.env.items() if k != "TEMPO_NOTIFY_FILE"}
         (self.tmp / "xdg" / "tempo").mkdir(parents=True)
-        (self.tmp / "xdg" / "tempo" / "notify.yaml").write_text("slack:\n  channel: C0XDG\n")
+        (self.tmp / "xdg" / "tempo" / "notify.yaml").write_text("tick_minutes: 13\n")
         self.write("version: 1\n", "config.local.yaml")
         r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), "notify-settings"],
                            capture_output=True, text=True, env=env)
-        self.assertEqual(json.loads(r.stdout)["notify"]["slack"]["channel"], "C0XDG", r.stderr)
+        self.assertEqual(json.loads(r.stdout)["notify"]["tick_minutes"], 13, r.stderr)
 
     def test_no_repo_merges_defaults_user_file_and_env_only(self):
-        self.nfile.write_text("slack:\n  channel: C0USER\n")
+        self.nfile.write_text("tick_minutes: 13\nslack_destinations:\n  acme: {channel: C0USER}\n")
         self.nfile.chmod(0o600)
         bare = self.tmp / "bare"
         bare.mkdir()
         r = self.run_cfg("notify-settings", repo=False, cwd=bare, env={"TEMPO_PUSHOVER_USER_KEY": "uQA"})
         self.assertEqual(r.returncode, 0, r.stderr)
         s = json.loads(r.stdout)
-        self.assertEqual(s["notify"]["slack"]["channel"], "C0USER")
+        self.assertEqual(s["notify"]["tick_minutes"], 13)
+        self.assertIsNone(s["notify"]["slack"]["channel"])  # a destination reaches no folder that names none
         self.assertEqual(s["notify"]["pushover"]["user_key"], "<set>")
         self.assertNotIn("uQA", r.stdout)
         self.assertEqual(s["files"][-1], str(self.nfile))
+        self.assertIsNone(s["project"])
 
     def test_user_file_errors_name_file_and_key(self):
         for text, key in (("tick_minutes: 0\n", "tick_minutes"), ("pushover:\n  priority: 9\n", "pushover.priority"),
@@ -1548,17 +1550,17 @@ class Notify(unittest.TestCase):
 
     def test_an_unset_env_ref_in_the_user_file_fails_check_only(self):
         base = self._usual()
-        self.nfile.write_text("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\nslack:\n  channel: C0DROPPED\n")
+        self.nfile.write_text("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\ntick_minutes: 99\n")
         self.assertEqual(self.run_cfg("check").returncode, 1)
         r = self.run_cfg("bars")
         self.assertEqual((r.returncode, r.stdout), (base[("bars",)].returncode, base[("bars",)].stdout))
         # the layer is left out whole: nothing of it reaches a command that runs on, and no source is named
         for text, _ in self.BAD_FILES:
-            self.nfile.write_text(text + "slack:\n  channel: C0DROPPED\n" if text.startswith("pushover") else text)
-            r = self.run_cfg("keys", "notify.slack.channel", "--format", "json")
+            self.nfile.write_text(text + "tick_minutes: 99\n" if text.startswith("pushover") else text)
+            r = self.run_cfg("keys", "notify.tick_minutes", "--format", "json")
             self.assertEqual(r.returncode, 0, r.stderr)
             row = json.loads(r.stdout)[0]
-            self.assertIsNone(row["value"])
+            self.assertEqual(row["value"], 5)
             self.assertEqual(row["file"], "default")  # only the default sets it
         # with the variable set, the same file passes
         self.nfile.write_text("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\n")
@@ -1568,7 +1570,7 @@ class Notify(unittest.TestCase):
         self.write("version: 1\nlanguage: pt-BR\n")
         good = json.loads(self.ok("resolve", "--format", "json"))["config"]
         for text, key in self.BAD_FILES:
-            self.nfile.write_text(text + ("slack:\n  channel: C0DROPPED\n" if text.startswith("pushover") else ""))
+            self.nfile.write_text(text + ("tick_minutes: 99\n" if text.startswith("pushover") else ""))
             r = self.run_cfg("resolve", "--format", "json")
             self.assertEqual(r.returncode, 0, (text, r.stdout, r.stderr))
             cfg = json.loads(r.stdout)["config"]
@@ -1654,8 +1656,9 @@ class Notify(unittest.TestCase):
         self.assertIn("U123ABC", [l for l in text.splitlines() if "mention:" in l][0])
 
     def test_notify_settings_hides_secrets_unless_reveal(self):
-        self.nfile.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\nslack:\n  webhook_url: https://hooks.example/QA\n")
+        self.nfile.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\nslack_destinations:\n  acme:\n    webhook_url: https://hooks.example/QA\n")
         self.nfile.chmod(0o600)
+        self.write("version: 1\nnotify:\n  slack: {destination: acme}\n")
         out = self.ok("notify-settings")
         for secret in ("uQA", "aQA", "hooks.example"):
             self.assertNotIn(secret, out)
@@ -1670,7 +1673,7 @@ class Notify(unittest.TestCase):
         self.nfile.write_text("pushover:\n  app_token: aQA\n")
         self.nfile.chmod(0o600)
         self.write("version: 1\nnotify:\n  slack: {bot_token: '${env:QA_BOT}'}\n")
-        s = self.settings(env={"TEMPO_PUSHOVER_USER_KEY": "uQA", "QA_BOT": "bQA", "TEMPO_SLACK_CHANNEL": "C0ENV"})
+        s = self.settings(env={"TEMPO_PUSHOVER_USER_KEY": "uQA", "QA_BOT": "bQA"})
         self.assertEqual(s["sources"], {"pushover.app_token": f"file:{self.nfile}",
                                         "pushover.user_key": "env:TEMPO_PUSHOVER_USER_KEY",
                                         "slack.bot_token": "envref:QA_BOT"})
@@ -1696,6 +1699,438 @@ class Notify(unittest.TestCase):
         self.assertEqual(self.settings()["warnings"], [])
         self.nfile.unlink()  # no file, no warning
         self.assertEqual(self.settings()["warnings"], [])
+
+    # ---- named Slack destinations ----
+
+    def mkrepo(self, name, config=None, local=None, parent=None):
+        d = (parent or self.tmp) / name
+        (d / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (d / ".tempo" / "config.yaml").write_text(config or "version: 1\n")
+        if local:
+            (d / ".tempo" / "config.local.yaml").write_text(local)
+        return d
+
+    def named(self, repo, *args, env=None):
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), "notify-settings",
+                            *map(str, args)], capture_output=True, text=True, env={**self.env, **(env or {})})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def user_file(self, text):
+        self.nfile.write_text(text)
+        self.nfile.chmod(0o600)
+
+    DESTS = ("pushover: {user_key: uQA}\nquiet_hours: {start: '22:00', end: '07:00'}\nslack_destinations:\n"
+             "  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n  beta: {webhook_url: 'http://127.0.0.1:9/hooks/B'}\n"
+             "  ws: {webhook_url: 'http://127.0.0.1:9/hooks/W'}\n")
+
+    def workspace(self, defaults="", repos=("x", "y")):
+        ws = self.tmp / "w"
+        (ws / ".tempo").mkdir(parents=True)
+        (ws / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\n" + defaults + "repos:\n" + "".join(f"  {r}: {{path: {r}}}\n" for r in repos))
+        return ws
+
+    def test_a_repo_names_a_user_level_slack_destination(self):
+        self.user_file(self.DESTS)
+        self.write("version: 1\nnotify:\n  slack: {destination: acme}\n")
+        self.assertIn("PASS: ", self.ok("check"))  # a destination name is no secret
+        s = self.settings()
+        self.assertEqual(s["notify"]["slack"]["destination"], "acme")
+        self.assertEqual(s["notify"]["slack"]["webhook_url"], "<set>")
+        self.assertEqual(s["sources"]["slack.webhook_url"], f"file:{self.nfile}")
+        self.assertEqual(s["project"], str(self.repo))
+        self.assertNotIn("hooks/A", json.dumps(s))
+        s = self.settings("--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/A"))
+        # a destination's bot and mention replace the repo's own keys
+        self.user_file("slack_destinations:\n  bot: {bot_token: xoxb-QA, channel: C0D, mention: U123ABC}\n")
+        self.write("version: 1\nnotify:\n  slack: {destination: bot, channel: C0REPO, mention: U0REPO}\n")
+        n = self.settings("--reveal")["notify"]["slack"]
+        self.assertEqual((n["bot_token"], n["channel"], n["mention"], n["webhook_url"]), ("xoxb-QA", "C0D", "U123ABC", None))
+        # the destination may keep its secret in an env var
+        self.user_file("slack_destinations:\n  envd: {webhook_url: '${env:QA_HOOK}'}\n")
+        self.write("version: 1\nnotify:\n  slack: {destination: envd}\n")
+        s = self.settings(env={"QA_HOOK": "http://127.0.0.1:9/hooks/E"})
+        self.assertEqual(s["sources"]["slack.webhook_url"], "envref:QA_HOOK")
+        self.assertEqual(s["notify"]["slack"]["webhook_url"], "<set>")
+        # a destination that is off keeps Slack off for the repo
+        self.user_file("slack_destinations:\n  paused: {enabled: false, webhook_url: 'http://127.0.0.1:9/hooks/O'}\n")
+        self.write("version: 1\nnotify:\n  slack: {destination: paused}\n")
+        self.assertIs(self.settings()["notify"]["slack"]["enabled"], False)
+
+    def test_a_repo_that_names_no_destination_gets_no_slack(self):
+        self.user_file(self.DESTS + "slack: {webhook_url: 'http://127.0.0.1:9/hooks/L'}\n")
+        s = self.settings("--reveal")
+        n = s["notify"]
+        self.assertEqual((n["slack"]["webhook_url"], n["slack"]["bot_token"], n["slack"]["destination"]), (None, None, None))
+        self.assertEqual(n["pushover"]["user_key"], "uQA")
+        self.assertEqual(n["quiet_hours"], {"start": "22:00", "end": "07:00"})
+        self.assertEqual(s["warnings"], [])
+        self.assertNotIn("slack.webhook_url", s["sources"])
+
+    def test_an_unknown_destination_warns_and_sends_no_slack(self):
+        self.write("version: 1\nnotify:\n  slack: {destination: nope}\n")
+        self.user_file(self.DESTS)
+        line = (f"WARN: notify.slack.destination: no Slack destination 'nope' in {self.nfile}: "
+                f"nothing is sent to Slack for {self.repo}")
+        s = self.settings("--reveal")
+        self.assertIsNone(s["notify"]["slack"]["webhook_url"])
+        self.assertIn(line, s["warnings"])
+        self.assertEqual(s["notify"]["slack"]["destination"], "nope")
+        self.assertIn(line, self.ok("check").splitlines())  # check warns, it does not fail
+        self.nfile.unlink()  # a missing file is the same
+        self.assertIn(line, self.settings()["warnings"])
+        # a repo's own inline secret does not rescue an unknown name
+        self.write("notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/I'}\n", "config.local.yaml")
+        self.assertIsNone(self.settings("--reveal")["notify"]["slack"]["destination"])
+
+    def test_a_workspace_child_falls_back_to_the_workspace_destination(self):
+        self.user_file(self.DESTS)
+        ws = self.workspace("defaults:\n  notify:\n    slack: {destination: ws}\n")
+        self.mkrepo("x", parent=ws)
+        self.mkrepo("y", "version: 1\nnotify:\n  slack: {destination: beta}\n", parent=ws)
+        got = [self.named(p)["notify"]["slack"]["destination"] for p in (ws, ws / "x", ws / "y")]
+        self.assertEqual(got, ["ws", "ws", "beta"])
+        s = self.named(ws, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/W"))
+        self.assertEqual(s["project"], str(ws))
+        self.assertEqual(self.named(ws / "y")["project"], str(ws / "y"))
+        # a workspace entry's own notify counts as the repo's
+        (ws / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndefaults:\n  notify:\n    slack: {destination: ws}\nrepos:\n"
+            "  x: {path: x, notify: {slack: {destination: acme}}}\n  y: {path: y}\n")
+        self.assertEqual(self.named(ws / "x")["notify"]["slack"]["destination"], "acme")
+
+    def test_the_legacy_user_slack_block_is_the_default_destination(self):
+        legacy = "slack: {webhook_url: 'http://127.0.0.1:9/hooks/L'}\n"
+        self.user_file(self.DESTS + legacy)
+        c = self.mkrepo("c")
+        f = self.mkrepo("f", "version: 1\nnotify:\n  slack: {destination: default}\n")
+        self.assertIsNone(self.named(c, "--reveal")["notify"]["slack"]["webhook_url"])
+        s = self.named(f, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/L"))
+        self.assertEqual(s["sources"]["slack.webhook_url"], f"file:{self.nfile}")
+        self.assertEqual(s["warnings"], [])
+        # the kill switch: enabled false in the legacy block turns every repo's Slack off, named or inline
+        self.user_file(self.DESTS + "slack: {enabled: false, webhook_url: 'http://127.0.0.1:9/hooks/L'}\n")
+        named = self.mkrepo("g", "version: 1\nnotify:\n  slack: {destination: acme}\n")
+        inline = self.mkrepo("h", local="notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/I'}\n")
+        for r in (f, named, inline, c):
+            self.assertIs(self.named(r)["notify"]["slack"]["enabled"], False, r)
+        # slack_destinations.default wins over the legacy block, with a warning
+        self.user_file(self.DESTS + "  default: {webhook_url: 'http://127.0.0.1:9/hooks/D'}\n" + legacy)
+        s = self.named(f, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/D"))
+        self.assertIn(f"WARN: {self.nfile}: slack: ignored, slack_destinations.default is set", s["warnings"])
+
+    def test_slack_env_vars_are_not_read_and_warn(self):
+        self.user_file(self.DESTS)
+        self.write("version: 1\nnotify:\n  slack: {destination: acme}\n")
+        env = {"TEMPO_SLACK_WEBHOOK_URL": "http://127.0.0.1:9/x", "TEMPO_SLACK_BOT_TOKEN": "xoxb-E",
+               "TEMPO_SLACK_CHANNEL": "C0ENV", "TEMPO_PUSHOVER_USER_KEY": "uE", "TEMPO_PUSHOVER_APP_TOKEN": "aE"}
+        r = self.run_cfg("notify-settings", "--reveal", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        n = s["notify"]
+        self.assertTrue(n["slack"]["webhook_url"].endswith("/hooks/A"))  # as the files resolve it
+        self.assertEqual((n["slack"]["bot_token"], n["slack"]["channel"]), (None, None))
+        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"]), ("uE", "aE"))
+        for var in ("TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL"):
+            self.assertIn(f"WARN: {var} is not read: Slack is set per repo; name a destination of {self.nfile} in the repo "
+                          f"and put ${{env:{var}}} in that destination", s["warnings"])
+        self.assertEqual(len(s["warnings"]), 3)
+        self.assertEqual(self.settings(env={"TEMPO_SLACK_CHANNEL": ""})["warnings"], [])  # empty: not set
+
+    def test_slack_destinations_are_validated_without_values(self):
+        self.user_file("slack_destinations:\n  'bad name': {webhook_url: 'http://127.0.0.1:9/hooks/SECRET'}\n"
+                       "  acme: {webhook_url: 'http://127.0.0.1:9/hooks/SECRET', colour: red}\n")
+        r = self.run_cfg("check", self.nfile)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("FAIL:", out)
+        self.assertRegex(out, r"slack_destinations: .*bad name.*does not match")
+        self.assertIn(f"{self.nfile}: slack_destinations.acme: unknown key(s): colour", out)
+        for banned in ("SECRET", "hooks", "red"):
+            self.assertNotIn(banned, out)
+        for cmd in (("check",), ("notify-settings",)):  # the same through the layer
+            r = self.run_cfg(*cmd)
+            self.assertEqual(r.returncode, 1, cmd)
+            self.assertNotIn("SECRET", r.stdout + r.stderr)
+        # the repo file does not take the map
+        bad = self.mkrepo("bad-repo", "version: 1\nnotify:\n  slack_destinations:\n    acme: {webhook_url: 'http://127.0.0.1:9/hooks/SECRET'}\n")
+        r = self.run_cfg("check", bad / ".tempo" / "config.yaml")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notify: unknown key(s): slack_destinations", r.stdout)
+        self.assertNotIn("SECRET", r.stdout + r.stderr)
+        # a value that is not a mapping, and a map that is none
+        for text in ("slack_destinations: [a]\n", "slack_destinations:\n  acme: 'http://127.0.0.1:9/hooks/SECRET'\n"):
+            self.user_file(text)
+            r = self.run_cfg("check", self.nfile)
+            self.assertEqual(r.returncode, 1, text)
+            self.assertNotIn("SECRET", r.stdout)
+        # a literal destination name passes the committed-secret check
+        self.write("version: 1\nnotify:\n  slack: {destination: acme}\n")
+        self.nfile.unlink()
+        self.assertIn("PASS: ", self.ok("check", self.repo / ".tempo" / "config.yaml"))
+
+    def test_the_last_layer_with_slack_decides_named_or_inline(self):
+        self.user_file(self.DESTS)
+        ws = self.workspace("defaults:\n  notify:\n    slack: {destination: ws}\n", repos=("x", "y", "z"))
+        self.mkrepo("x", parent=ws)
+        self.mkrepo("z", local="notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/Z'}\n", parent=ws)
+        s = self.named(ws / "z", "--reveal")
+        self.assertIsNone(s["notify"]["slack"]["destination"])
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/Z"))
+        self.assertEqual(s["sources"]["slack.webhook_url"], f"file:{ws / 'z' / '.tempo' / 'config.local.yaml'}")
+        # a repo's name over an inline ${env:NAME} from the workspace defaults
+        (ws / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndefaults:\n  notify:\n    slack: {webhook_url: '${env:QA_HOOK_W}'}\n"
+            "repos: {x: {path: x}, z: {path: z}, y: {path: y}}\n")
+        self.mkrepo("y", "version: 1\nnotify:\n  slack: {destination: beta}\n", parent=ws)
+        env = {"QA_HOOK_W": "http://127.0.0.1:9/hooks/WI"}
+        s = self.named(ws / "y", "--reveal", env=env)
+        self.assertEqual(s["notify"]["slack"]["destination"], "beta")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/B"))
+        self.assertEqual(s["sources"]["slack.webhook_url"], f"file:{self.nfile}")
+        s = self.named(ws / "x", "--reveal", env=env)  # a child that names none inherits the inline one
+        self.assertIsNone(s["notify"]["slack"]["destination"])
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/WI"))
+        self.assertEqual(s["sources"]["slack.webhook_url"], "envref:QA_HOOK_W")
+        # a repo with only an inline webhook in config.local.yaml still resolves it
+        s = self.named(self.mkrepo("only", local="notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/O'}\n"), "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/O"))
+        self.assertIsNone(s["notify"]["slack"]["destination"])
+
+    def test_notify_destinations_lists_modes_and_sources_without_values(self):
+        legacy = "slack: {bot_token: xoxb-SECRET, channel: C0L}\n"
+        self.user_file(self.DESTS + "  envd: {webhook_url: '${env:QA_HOOK}'}\n  paused: {enabled: false}\n" + legacy)
+        r = self.run_cfg("notify-destinations", repo=False, env={"QA_HOOK": "http://127.0.0.1:9/hooks/SECRET"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["file"], str(self.nfile))
+        self.assertEqual(out["errors"], [])
+        d = out["destinations"]
+        self.assertEqual(sorted(d), ["acme", "beta", "default", "envd", "paused", "ws"])
+        self.assertEqual(d["acme"], {"mode": "webhook", "job_mode": "webhook", "enabled": True, "sources": {"slack.webhook_url": f"file:{self.nfile}"}})
+        self.assertEqual(d["envd"]["sources"], {"slack.webhook_url": "envref:QA_HOOK"})
+        self.assertEqual((d["default"]["mode"], d["default"]["enabled"]), ("bot", True))
+        self.assertEqual(d["default"]["sources"], {"slack.bot_token": f"file:{self.nfile}"})
+        self.assertEqual((d["paused"]["mode"], d["paused"]["enabled"]), (None, False))
+        self.assertNotIn("SECRET", r.stdout)
+        # a map entry named default hides the legacy block
+        self.user_file(self.DESTS + "  default: {webhook_url: 'http://127.0.0.1:9/hooks/D'}\n" + legacy)
+        d = json.loads(self.run_cfg("notify-destinations", repo=False).stdout)["destinations"]
+        self.assertEqual(d["default"]["mode"], "webhook")
+        # a missing and a broken file: exit 0, the errors say why, no values
+        self.nfile.unlink()
+        r = self.run_cfg("notify-destinations", repo=False)
+        out = json.loads(r.stdout)
+        self.assertEqual((r.returncode, out["destinations"]), (0, {}))
+        self.assertTrue(out["errors"] and str(self.nfile) in out["errors"][0], out)
+        self.nfile.write_text("slack_destinations:\n  acme: {webhook_url: 'http://127.0.0.1:9/hooks/SECRET', colour: red}\n")
+        r = self.run_cfg("notify-destinations", repo=False)
+        out = json.loads(r.stdout)
+        self.assertEqual((r.returncode, out["destinations"]), (0, {}))
+        self.assertIn("colour", out["errors"][0])
+        self.assertNotIn("SECRET", r.stdout)
+
+    def test_a_destination_name_that_yaml_does_not_read_as_a_string_fails_check(self):
+        for name in ("off", "on", "123"):
+            self.user_file(f"slack_destinations:\n  {name}: {{webhook_url: 'http://127.0.0.1:9/hooks/SECRET'}}\n")
+            r = self.run_cfg("check", self.nfile)
+            self.assertEqual(r.returncode, 1, (name, r.stdout))
+            self.assertRegex(r.stdout, r"slack_destinations: name '.*' does not match")
+            self.assertNotIn("SECRET", r.stdout)
+            self.assertEqual(self.run_cfg("notify-settings").returncode, 1, name)
+            self.assertEqual(json.loads(self.run_cfg("notify-destinations", repo=False).stdout)["destinations"], {}, name)
+        self.user_file("slack_destinations:\n  'off': {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n")  # quoted: a string
+        self.assertEqual(self.run_cfg("check", self.nfile).returncode, 0)
+
+    def test_notify_destinations_keeps_the_destinations_that_resolved(self):
+        self.user_file("slack_destinations:\n  a: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n"
+                       "  b: {webhook_url: '${env:QA_NOPE_UNSET}'}\n")
+        r = self.run_cfg("notify-destinations", repo=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["destinations"]["a"]["mode"], "webhook")
+        self.assertEqual(out["destinations"]["b"]["mode"], None)
+        self.assertEqual(out["destinations"]["b"]["sources"], {"slack.webhook_url": "envref:QA_NOPE_UNSET"})
+        self.assertEqual(len(out["errors"]), 1)
+        self.assertIn("QA_NOPE_UNSET", out["errors"][0])
+        self.assertNotIn("SECRET", r.stdout)
+        # with the variable set, both are fine and no error remains
+        out = json.loads(self.run_cfg("notify-destinations", repo=False, env={"QA_NOPE_UNSET": "http://x"}).stdout)
+        self.assertEqual((out["destinations"]["b"]["mode"], out["errors"]), ("webhook", []))
+
+    def test_an_unset_env_in_one_destination_costs_only_that_destination(self):
+        pre = "pushover: {user_key: uQA, app_token: aQA}\n"
+        acme = "  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n"
+        for label, text in (("destination", pre + "slack_destinations:\n" + acme + "  beta: {webhook_url: '${env:QA_HOOK_B_UNSET}'}\n"),
+                            ("legacy", pre + "slack_destinations:\n" + acme + "slack: {webhook_url: '${env:QA_HOOK_B_UNSET}'}\n")):
+            self.user_file(text)
+            name = "beta" if label == "destination" else "default"
+            r = self.mkrepo("r" + label, "version: 1\nnotify:\n  slack: {destination: acme}\n")
+            s = self.mkrepo("s" + label, f"version: 1\nnotify:\n  slack: {{destination: {name}}}\n")
+            t = self.mkrepo("t" + label)
+            got = self.named(r, "--reveal")
+            self.assertEqual(got["notify"]["pushover"]["user_key"], "uQA", label)
+            self.assertTrue(got["notify"]["slack"]["webhook_url"].endswith("/hooks/A"), label)
+            self.assertFalse([w for w in got["warnings"] if "QA_HOOK_B_UNSET" in w], label)
+            got = self.named(s, "--reveal")
+            self.assertEqual(got["notify"]["pushover"]["user_key"], "uQA", label)
+            self.assertEqual(got["notify"]["slack"]["destination"], name)
+            self.assertIsNone(got["notify"]["slack"]["webhook_url"], label)
+            self.assertEqual(got["warnings"], [f"WARN: Slack destination '{name}': webhook_url comes from "
+                                               f"${{env:QA_HOOK_B_UNSET}}, which is not set: nothing is sent to Slack for {s}"], label)
+            self.assertNotIn("${env:", json.dumps(got["notify"]), label)
+            self.assertEqual(self.named(t, "--reveal")["notify"]["pushover"]["user_key"], "uQA", label)
+            out = json.loads(self.run_cfg("notify-destinations", repo=False).stdout)
+            self.assertIn("acme", out["destinations"])
+            self.assertIn(name, out["destinations"])
+            self.assertIn("QA_HOOK_B_UNSET", " ".join(out["errors"]), label)
+
+    def test_a_slack_env_var_read_through_a_destination_gives_no_warning(self):
+        self.user_file("slack_destinations:\n  acme: {webhook_url: '${env:TEMPO_SLACK_WEBHOOK_URL}'}\n")
+        env = {"TEMPO_SLACK_WEBHOOK_URL": "http://127.0.0.1:9/hooks/V", "TEMPO_SLACK_CHANNEL": "C0ENV"}
+        named = self.mkrepo("named", "version: 1\nnotify:\n  slack: {destination: acme}\n")
+        inline = self.mkrepo("inline", local="notify:\n  slack: {webhook_url: '${env:TEMPO_SLACK_WEBHOOK_URL}'}\n")
+        for repo in (named, inline):
+            s = self.named(repo, "--reveal", env=env)
+            self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/V"), repo)
+            self.assertEqual(len(s["warnings"]), 1, s["warnings"])
+            self.assertIn("TEMPO_SLACK_CHANNEL is not read", s["warnings"][0])
+            self.assertFalse([w for w in s["warnings"] if "TEMPO_SLACK_WEBHOOK_URL is not read" in w])
+
+    def test_a_channel_read_from_the_environment_is_read_and_listed(self):
+        self.user_file("slack_destinations:\n  bot: {bot_token: '${env:TEMPO_SLACK_BOT_TOKEN}', channel: '${env:TEMPO_SLACK_CHANNEL}'}\n")
+        env = {"TEMPO_SLACK_BOT_TOKEN": "xoxb-QA", "TEMPO_SLACK_CHANNEL": "C0QA"}
+        named = self.mkrepo("named", "version: 1\nnotify:\n  slack: {destination: bot}\n")
+        inline = self.mkrepo("inline", local="notify:\n  slack: {bot_token: xoxb-L, channel: '${env:TEMPO_SLACK_CHANNEL}'}\n")
+        for repo in (named, inline):
+            s = self.named(repo, "--reveal", env=env)
+            self.assertEqual(s["notify"]["slack"]["channel"], "C0QA", repo)
+            self.assertEqual(s["warnings"], [], repo)
+            self.assertNotIn("slack.channel", s["sources"])  # sources name secrets only
+        out = json.loads(self.run_cfg("notify-destinations", repo=False, env=env).stdout)
+        self.assertEqual(out["destinations"]["bot"]["sources"], {"slack.bot_token": "envref:TEMPO_SLACK_BOT_TOKEN",
+                                                                  "slack.channel": "envref:TEMPO_SLACK_CHANNEL"})
+        self.assertNotIn("C0QA", json.dumps(out))
+
+    def test_an_unset_mention_does_not_say_slack_is_off(self):
+        self.user_file("slack_destinations:\n  beta: {webhook_url: 'http://127.0.0.1:9/hooks/B', mention: '${env:QA_MENTION_UNSET}'}\n"
+                       "  bot: {bot_token: xoxb-QA, channel: '${env:QA_CHANNEL_UNSET}'}\n")
+        r = self.mkrepo("r", "version: 1\nnotify:\n  slack: {destination: beta}\n")
+        s = self.named(r, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/B"))
+        self.assertIsNone(s["notify"]["slack"]["mention"])
+        self.assertEqual(s["warnings"], [f"WARN: Slack destination 'beta': mention comes from ${{env:QA_MENTION_UNSET}}, "
+                                         f"which is not set: Slack is sent for {r} without it"])
+        b = self.mkrepo("b", "version: 1\nnotify:\n  slack: {destination: bot}\n")  # no mode left: nothing is sent
+        self.assertEqual(self.named(b)["warnings"], [f"WARN: Slack destination 'bot': channel comes from ${{env:QA_CHANNEL_UNSET}}, "
+                                                     f"which is not set: nothing is sent to Slack for {b}"])
+
+    def test_an_unset_key_of_a_disabled_destination_says_nothing_is_sent(self):
+        self.user_file("slack_destinations:\n  beta: {enabled: false, webhook_url: 'http://127.0.0.1:9/hooks/B', mention: '${env:QA_MENTION_UNSET}'}\n"
+                       "  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A', mention: '${env:QA_MENTION_UNSET}'}\n")
+        line = "WARN: Slack destination '{}': mention comes from ${{env:QA_MENTION_UNSET}}, which is not set: {} {}"
+        for name, cfg, dest in (("q", "slack: {destination: beta}", "beta"),
+                                ("r", "slack: {destination: acme, enabled: false}", "acme"),
+                                ("s", "enabled: false\n  slack: {destination: acme}", "acme")):
+            repo = self.mkrepo(name, f"version: 1\nnotify:\n  {cfg}\n")
+            self.assertEqual(self.named(repo)["warnings"], [line.format(dest, "nothing is sent to Slack for", repo)], name)
+        t = self.mkrepo("t", "version: 1\nnotify:\n  slack: {destination: acme}\n")
+        self.assertEqual(self.named(t)["warnings"], [f"WARN: Slack destination 'acme': mention comes from ${{env:QA_MENTION_UNSET}}, "
+                                                     f"which is not set: Slack is sent for {t} without it"])
+
+    def cfg_run(self, repo, *args, env=None):
+        return subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), *map(str, args)],
+                              capture_output=True, text=True, env={**self.env, **(env or {})})
+
+    def test_an_unset_env_in_the_repos_own_slack_costs_only_that_key(self):
+        self.user_file("pushover: {user_key: uQA, app_token: aQA}\nslack_destinations:\n  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n")
+        def warn(key, var, tail, project):
+            return f"WARN: notify.slack.{key} comes from ${{env:{var}}}, which is not set: {tail} {project}"
+        r = self.mkrepo("r", local="notify:\n  slack: {bot_token: xoxb-L, channel: '${env:TEMPO_SLACK_CHANNEL}'}\n")
+        s = self.named(r, "--reveal")
+        self.assertEqual((s["notify"]["slack"]["channel"], s["notify"]["slack"]["bot_token"], s["notify"]["pushover"]["user_key"]),
+                         (None, "xoxb-L", "uQA"))
+        self.assertEqual(s["warnings"], [warn("channel", "TEMPO_SLACK_CHANNEL", "nothing is sent to Slack for", r)])
+        self.assertEqual(self.cfg_run(r, "resolve", "--format", "json").returncode, 0)
+        c = self.cfg_run(r, "check")
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertIn(warn("channel", "TEMPO_SLACK_CHANNEL", "nothing is sent to Slack for", r), c.stdout)
+        s = self.named(r, "--reveal", env={"TEMPO_SLACK_CHANNEL": "C0QA"})
+        self.assertEqual((s["notify"]["slack"]["channel"], s["warnings"]), ("C0QA", []))
+        m = self.mkrepo("m", local="notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/M', mention: '${env:QA_MENTION_UNSET}'}\n")
+        self.assertEqual(self.named(m)["warnings"], [warn("mention", "QA_MENTION_UNSET", "Slack is sent for", f"{m} without it")])
+        o = self.mkrepo("o", local="notify:\n  slack: {enabled: false, bot_token: xoxb-L, channel: '${env:QA_C_UNSET}'}\n")
+        self.assertEqual(self.named(o)["warnings"], [warn("channel", "QA_C_UNSET", "nothing is sent to Slack for", o)])
+        committed = "version: 1\nnotify:\n  slack: {webhook_url: '${env:QA_HOOK_UNSET}'}\n"
+        c = self.mkrepo("c", committed, "notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/C'}\n")
+        s = self.named(c, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/C"))
+        self.assertNotIn("QA_HOOK_UNSET", json.dumps(s["warnings"]))
+        n = self.mkrepo("n", committed, "notify:\n  slack: {destination: acme}\n")
+        s = self.named(n, "--reveal")
+        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/A"))
+        self.assertNotIn("QA_HOOK_UNSET", json.dumps(s["warnings"]))
+        u = self.mkrepo("u", committed)
+        self.assertEqual(self.cfg_run(u, "resolve", "--format", "json").returncode, 0)
+        self.assertEqual(self.named(u)["warnings"], [warn("webhook_url", "QA_HOOK_UNSET", "nothing is sent to Slack for", u)])
+
+    def test_notify_settings_names_each_env_referenced_slack_key(self):
+        self.user_file("slack_destinations:\n  bot: {bot_token: '${env:TEMPO_SLACK_BOT_TOKEN}', channel: '${env:TEMPO_SLACK_CHANNEL}'}\n"
+                       "  lit: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n")
+        both = {"bot_token": "TEMPO_SLACK_BOT_TOKEN", "channel": "TEMPO_SLACK_CHANNEL"}
+        setenv = {"TEMPO_SLACK_BOT_TOKEN": "xoxb-V", "TEMPO_SLACK_CHANNEL": "C0V"}
+        bot = self.mkrepo("bot", "version: 1\nnotify:\n  slack: {destination: bot}\n")
+        inline = self.mkrepo("inline", local="notify:\n  slack: {bot_token: xoxb-L, channel: '${env:TEMPO_SLACK_CHANNEL}'}\n")
+        for env in ({}, setenv):
+            self.assertEqual(self.named(bot, env=env)["slack_env"], both)
+            self.assertEqual(self.named(inline, env=env)["slack_env"], {"channel": "TEMPO_SLACK_CHANNEL"})
+        lit = self.mkrepo("lit", "version: 1\nnotify:\n  slack: {destination: lit}\n")
+        none = self.mkrepo("none")
+        self.assertEqual((self.named(lit)["slack_env"], self.named(none)["slack_env"]), ({}, {}))
+        mix = self.mkrepo("mix", "version: 1\nnotify:\n  slack: {destination: bot}\n", "notify:\n  slack: {mention: '${env:QA_M}'}\n")
+        self.assertEqual(self.named(mix)["slack_env"], both)
+        for repo in (bot, inline):
+            got = self.named(repo, env=setenv)  # redacted: a variable's value is nowhere in it
+            self.assertNotIn("xoxb-V", json.dumps(got))
+            self.assertNotIn("C0V", json.dumps(got["slack_env"]) + json.dumps(got["sources"]))
+            self.assertFalse({"slack.channel", "slack.mention"} & set(got["sources"]))
+
+    def test_notify_destinations_gives_the_mode_left_without_env_values(self):
+        self.user_file("slack_destinations:\n  w1: {webhook_url: 'http://127.0.0.1:9/hooks/1', mention: '${env:QA_M}'}\n"
+                       "  w2: {webhook_url: 'http://127.0.0.1:9/hooks/2', bot_token: '${env:QA_T}', channel: C1}\n"
+                       "  n1: {bot_token: xoxb-QA, channel: '${env:QA_C}'}\n  n2: {webhook_url: '${env:QA_H}'}\n"
+                       "  b1: {bot_token: xoxb-QA, channel: C1}\n")
+        want = {"w1": "webhook", "w2": "webhook", "n1": None, "n2": None, "b1": "bot"}
+        for env in ({}, {"QA_M": "m", "QA_T": "xoxb-T", "QA_C": "C2", "QA_H": "http://127.0.0.1:9/hooks/H"}):
+            out = json.loads(self.run_cfg("notify-destinations", repo=False, env=env).stdout)
+            self.assertEqual({k: v["job_mode"] for k, v in out["destinations"].items()}, want)
+            self.assertNotIn("xoxb-T", json.dumps(out))
+        out = json.loads(self.run_cfg("notify-destinations", repo=False, env={"QA_C": "C2"}).stdout)
+        self.assertEqual((out["destinations"]["n1"]["mode"], out["destinations"]["n1"]["job_mode"]), ("bot", None))
+
+    def test_a_legacy_block_without_a_secret_is_no_destination(self):
+        acme = "slack_destinations:\n  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n"
+        self.user_file("slack: {enabled: false}\n" + acme)
+        out = json.loads(self.run_cfg("notify-destinations", repo=False).stdout)
+        self.assertEqual(list(out["destinations"]), ["acme"])
+        r = self.mkrepo("r", "version: 1\nnotify:\n  slack: {destination: acme}\n")
+        s = self.named(r)
+        self.assertIs(s["notify"]["slack"]["enabled"], False)  # the kill switch still works
+        self.assertFalse([w for w in s["warnings"] if "slack: ignored" in w])
+        self.user_file("slack: {enabled: false}\n" + acme + "  default: {webhook_url: 'http://127.0.0.1:9/hooks/D'}\n")
+        self.assertFalse([w for w in self.named(r)["warnings"] if "slack: ignored" in w])
+        self.user_file("slack: {mention: U123ABC}\n" + acme)
+        out = json.loads(self.run_cfg("notify-destinations", repo=False).stdout)
+        self.assertEqual(list(out["destinations"]), ["acme"])
+        self.user_file("slack: {webhook_url: 'http://127.0.0.1:9/hooks/L'}\n" + acme)
+        out = json.loads(self.run_cfg("notify-destinations", repo=False).stdout)
+        self.assertEqual(sorted(out["destinations"]), ["acme", "default"])
 
 
 QA = """\
