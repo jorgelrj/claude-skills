@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1997,6 +1998,29 @@ class Body(Base):
         self.assertEqual(len(self.run_main("status").splitlines()), 1)
         shutil.rmtree(self.tmp / "cache" / "campaigns")
         self.assertEqual(self.run_main("status").strip(), "CAMPAIGN: none")
+
+    def test_status_eta_is_not_the_start_time_when_the_critical_path_spans_days(self):
+        # GitHub issue #214: the plan's shape (estimate_hours 18, 24, 6, 14, 10, 6, weight null, 3 waves); the
+        # critical path A > B > C is 48 h. Two nodes run since the start; status is read 85 minutes later.
+        est = {"A": 18, "B": 24, "C": 6, "D": 14, "E": 10, "F": 6}
+        plan = self.plan([node(i, estimate_hours=h) for i, h in est.items()],
+                         [edge("A", "B"), edge("B", "C"), edge("D", "E"), edge("E", "F")])
+        self.campaign(plan)
+        start = self.clock
+        r = self.rec()
+        r["started"] = start
+        for i in ("A", "D"):
+            r["nodes"][i].update(status="RUNNING", started_at=start)
+        tc._save(r)
+        self.at(start + 85 * 60)
+        c = tc.status_body("camp-1")["campaigns"][0]
+        self.assertGreaterEqual(c["eta"], start + 48 * 3600 - 60)  # the value: start plus the remaining path
+        line = self.run_main("status", "camp-1").splitlines()[0]
+        shown = re.search(r"  ETA (\S+(?: \S+)*)(?:  |$)", line).group(1)
+        self.assertNotEqual(shown, tc.hhmm(start),
+                            f"the ETA, about 48 h ahead, prints as the start time: it reads as already past: {line}")
+        self.assertIsNone(re.fullmatch(r"\d\d:\d\d", shown),
+                          f"an ETA on a later day prints as a bare HH:MM, with no day: {line}")
 
     def test_an_ended_campaign_is_listed_for_hours(self):
         self.campaign(self.plan([node("A")]))
