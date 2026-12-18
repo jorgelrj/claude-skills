@@ -87,6 +87,10 @@ class Base(unittest.TestCase):
         patch = mock.patch.dict(os.environ, env)
         patch.start()
         self.addCleanup(patch.stop)
+        for k in ("TEMPO_NOTIFY", "TEMPO_NOTIFY_SYNC", "TEMPO_NOTIFY_NOW", "TEMPO_FLEET", "TEMPO_FLEET_NOTIFY", "CLAUDE_CONFIG_DIR",
+                  "TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN",
+                  "TEMPO_SLACK_CHANNEL"):
+            os.environ.pop(k, None)  # a key another test module left in os.environ must not reach these tests
         for p in (mock.patch.object(tempo_procs, "HOME_CACHE", self.cache), mock.patch.object(N, "_AT", None),
                   mock.patch.dict(N._SETTINGS, clear=True), mock.patch.dict(N._REPOS, clear=True)):
             p.start()
@@ -133,8 +137,9 @@ class Base(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
-    def task(self, name="T-QA", f="esc-1.md", since=NOW0, text=None, fleet=None, flow="FEATURE", extra=(), wait=True):
-        d = self.repo / ".tempo" / name
+    def task(self, name="T-QA", f="esc-1.md", since=NOW0, text=None, fleet=None, flow="FEATURE", extra=(), wait=True,
+             repo=None):
+        d = (repo or self.repo) / ".tempo" / name
         self.st(d, "init", "--task", name, "--flow", flow, "--title", "t", "--base-branch", "main", "--base-commit", "abc",
                 *extra, **({"TEMPO_FLEET": fleet} if fleet else {}))
         if f:
@@ -296,7 +301,8 @@ class Close(Base):
         self.assertIn("no longer waits on seq 1", out[0])
         self.assertEqual((self.reqs(), self.banners()), ([], []))
         self.tick(at(21))  # the reminder is for seq 2 only
-        self.assertEqual([s for s, _, _ in self.via(d, "pushover")], ["15"])  # seq 2's own 15 step; seq 1 sent nothing
+        self.assertEqual([s for s, _, _ in self.via(d, "pushover", "alert")], ["alert"])  # seq 2's catch-up alert; seq 1 sent nothing
+        self.assertEqual(len(self.po()), 1)
 
 
 class Ledger(Base):
@@ -347,6 +353,42 @@ class Ledger(Base):
         self.assertEqual(len(self.po()), 1, out)
         self.alert(d)
         self.assertEqual(len(self.po()), 1)  # once
+
+    def test_a_new_task_at_a_reused_folder_gets_its_alert(self):
+        d = self.task()
+        self.alert(d)
+        self.st(d, "wait", "--clear")
+        (d / "esc-2.md").write_text(ESC.format(q="Second?"))
+        self.st(d, "wait", "esc-2.md")
+        self.alert(d)
+        self.assertEqual(self.ledger(d)["seq"], 2)
+        before = len(self.po())
+        shutil.rmtree(d)  # the folder is cleared and a new task takes the path
+        d = self.task()
+        st = self.state(d)
+        st["started"] = "2026-01-01 09:00"  # another task: another start (the minute may be the same in a test)
+        (d / "state.json").write_text(json.dumps(st))
+        out = self.alert(d)
+        self.assertEqual(len(self.po()), before + 1, out)
+        led = self.ledger(d)
+        self.assertEqual((led["seq"], led["owner"]), (1, {"task": "T-QA", "started": "2026-01-01 09:00"}))
+
+    def test_an_old_ledger_without_owner_is_adopted_or_reset(self):
+        d = self.task()
+        self.alert(d)
+        led = self.ledger(d)
+        del led["owner"]  # written before owners existed
+        N.Ledger(d).path.write_text(json.dumps(led))
+        self.assertIn("alert: pushover already sent for seq 1", self.alert(d))  # kept
+        self.assertEqual(self.ledger(d)["owner"]["task"], "T-QA")
+        led = self.ledger(d)
+        del led["owner"]
+        led["seq"] = 3  # higher than the state's wait_seq 1: it belongs to another task
+        N.Ledger(d).path.write_text(json.dumps(led))
+        before = len(self.po())
+        self.alert(d)
+        self.assertEqual(len(self.po()), before + 1)
+        self.assertEqual(self.ledger(d)["seq"], 1)
 
     def test_a_stale_claim_is_taken_over_by_a_tick(self):
         d = self.task()
@@ -475,6 +517,13 @@ class TestCommand(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("slack (bot, DM to U0QA): FAILED: not_in_channel — invite the bot: /invite @<app>", r.stdout)
 
+    def test_the_test_message_carries_the_configured_sound_and_priority(self):
+        self.yaml("pushover:\n  user_key: uQA\n  app_token: aQA\n  sound: siren\n  priority: 1\n")
+        r = self.cli("test", "--repo", self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (m,) = self.po()
+        self.assertEqual((m["form"]["sound"], m["form"]["priority"]), ("siren", "1"))
+
     def test_no_remote_channel_names_the_readme_section(self):
         r = self.cli("test", "--repo", self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -565,6 +614,27 @@ class Text(Base):
         self.assertIn("/tempo:resume T-QA <answer>", text)
         self.assertNotIn("resume T-QA yes", text)
         self.assertNotIn("Recommendation", text)
+
+    def test_desktop_keeps_the_recommendation_and_the_yes_line(self):
+        d = self.files(**{"esc-1.md": ESC.format(q=" ".join(["word"] * 400))})
+        queue = "3 waiting, oldest 2 h 0 min (T-QA2)"
+        _, text = N.alert_text(d, self.st_for("esc-1.md"), "question", "desktop", queue)
+        self.assertLessEqual(len(text), 240)
+        lines = text.splitlines()
+        self.assertIn("recommended: (a)", lines)
+        self.assertEqual(lines[-3:], ["/tempo:resume T-QA <answer>", "/tempo:resume T-QA yes", queue])
+        self.assertNotIn("TEMPO WAITING", text)
+        self.assertNotIn("- (a)", text)  # no options on the desktop
+        self.assertTrue(text.startswith("word"))
+
+    def test_a_long_recommendation_is_cut_before_the_resume_lines(self):
+        d = self.files(**{"esc-1.md": ESC.format(q="Q?").replace("a, because it is cheaper.", "x" * 1200)})
+        queue = "2 waiting, oldest 2 h 0 min (T-QA2)"
+        _, text = N.alert_text(d, self.st_for("esc-1.md"), "question", "pushover", queue)
+        self.assertLessEqual(len(text), 1024)
+        self.assertEqual(text.splitlines()[-3:], ["/tempo:resume T-QA <answer>", "/tempo:resume T-QA yes", queue])
+        (rec,) = [l for l in text.splitlines() if l.startswith("Recommendation: ")]
+        self.assertTrue(rec.endswith("…"))
 
     def test_pushover_cut_keeps_the_resume_line(self):
         q = " ".join(["word"] * 400)  # 2000 chars
@@ -678,6 +748,20 @@ class Kinds(Base):
         self.assertEqual(words, {"question": "TEMPO T-QA: asks you", "external": "TEMPO T-QA: waits on a merge or someone else",
                                  "pause": "TEMPO T-QA: is paused, as you asked"})
 
+    def test_a_kind_with_alert_off_still_gets_its_ladder(self):
+        self.notify["kinds"]["external"] = {"alert": False, "ladder": [240]}
+        b = self.task("T-QAB", f="pr.md", text="# PR\n", since="2026-12-18 08:00", wait=False)
+        self.st(b, "set", "--stage", "SHIP")
+        self.st(b, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
+        self.st(b, "wait", "pr.md", now="2026-12-18 08:00")
+        self.tick("2026-12-18 08:05")
+        self.assertEqual(self.reqs(), [])  # alert off: no alert step, not even from the tick
+        self.assertEqual(self.via(b), [])
+        self.tick("2026-12-18 12:10")
+        (m,) = self.po()
+        self.assertIn("(waiting 4 h 10 min)", m["form"]["title"])
+        self.assertEqual([s for s, _, r in self.via(b, "pushover") if r == "ok"], ["240"])
+
 
 class Tick(Base):
     def test_ladder_steps_once_each_and_latest_after_a_sleep(self):
@@ -710,11 +794,30 @@ class Tick(Base):
         r = self.cli("tick", "--at", at(16), CLAUDE_CONFIG_DIR=str(self.tmp / "elsewhere"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"skip {b}: gone", r.stdout.splitlines())
+        self.assertFalse(any(f"skip {b}" in l for l in self.cli("tick", "--at", at(17)).stdout.splitlines()))
         self.assertEqual(len(self.po()), 2)  # a's alert and its 15 reminder
         (self.repo / ".tempo" / "T-QA" / "state.json").write_text("{not json")
         r = self.cli("tick", "--at", at(300))
         self.assertEqual(r.returncode, 0)
-        self.assertIn("gone", r.stdout)
+        self.assertIn("unreadable", r.stdout)
+
+    def test_a_gone_task_is_reported_once_and_dropped(self):
+        a = self.task("T-QA")
+        b = self.task("T-QB")
+        c = self.task("T-QC")
+        shutil.rmtree(b)
+        (c / "state.json").write_text("{not json")
+        records = lambda: sorted(p.name for p in (self.cache / "tasks").glob("*.json"))  # noqa: E731
+        self.assertEqual(len(records()), 3)
+        out = self.tick(at(2))
+        self.assertIn(f"skip {b}: gone", out)
+        self.assertIn(f"skip {c}: unreadable", out)
+        self.assertEqual(len(records()), 2)  # b's record is dropped, c's stays
+        out = self.tick(at(3))
+        self.assertNotIn(f"skip {b}: gone", out)
+        self.assertIn(f"skip {c}: unreadable", out)
+        self.assertEqual(len(records()), 2)
+        self.assertTrue(a.exists())
 
     def test_a_retryable_failure_is_tried_again_three_times(self):
         d = self.task()
@@ -739,6 +842,107 @@ class Tick(Base):
         self.tick(at(2))
         self.assertEqual(len(self.po()), 1)
         self.assertEqual(self.via(d, "pushover"), [("alert", "pushover", "failed: user key is invalid")])
+
+    def test_a_wait_never_alerted_gets_its_alert_from_the_tick(self):
+        d = self.task()  # its detached alert never ran
+        self.tick(at(2))
+        (m,) = self.po()
+        self.assertEqual(m["form"]["title"], "TEMPO T-QA: asks you")  # no "(waiting" part
+        self.assertEqual(self.via(d, "pushover"), [("alert", "pushover", "ok")])
+        self.assertEqual(len(self.banners()), 1)
+        self.tick(at(3))
+        self.assertEqual((len(self.po()), len(self.banners())), (1, 1))
+
+    def test_the_catch_up_alert_passes_the_ladder_step_due_with_it(self):
+        d = self.task()
+        self.tick(at(70))
+        (m,) = self.po()
+        self.assertNotIn("(waiting", m["form"]["title"])
+        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert"])
+        self.tick(at(71))
+        self.assertEqual(len(self.po()), 1)
+        self.tick(at(250))
+        self.assertEqual(len(self.po()), 2)
+        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert", "240"])
+
+    def drop_since(self, d, events=False):
+        st = self.state(d)
+        st.pop("waiting_since"), st.pop("wait_kind")  # what an older plugin's `wait` leaves
+        (d / "state.json").write_text(json.dumps(st))
+        if events:
+            keep = [l for l in (d / "events.jsonl").read_text().splitlines() if json.loads(l).get("ev") != "wait"]
+            (d / "events.jsonl").write_text("\n".join(keep) + "\n")
+
+    def wait_event_time(self, d):
+        e = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines() if '"wait"' in l][-1]
+        return dt.datetime.fromisoformat(e["at"]).astimezone().replace(tzinfo=None)
+
+    def test_a_wait_without_waiting_since_takes_its_wait_event(self):
+        d = self.task()
+        self.drop_since(d)
+        t = self.wait_event_time(d)
+        stamp = lambda m: (t + dt.timedelta(minutes=m)).strftime(N.FMT)  # noqa: E731
+        self.tick(stamp(70))
+        (m,) = self.po()
+        self.assertNotIn("(waiting", m["form"]["title"])  # the catch-up alert
+        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert"])  # the 60 step passed
+        self.assertNotIn("seen", self.ledger(d))  # the event told when the wait began
+        rows = []
+        N._AT = stamp(70)
+        N.cmd_list(False, say=rows.append)
+        self.assertEqual(rows, ["T-QA  question  1 h 10 min  esc-1.md"])
+
+    def test_an_old_wait_without_waiting_since_is_stale_not_alerted(self):
+        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+        self.notify["slack"]["webhook_url"] = self.webhook()
+        d = self.task()
+        self.drop_since(d)
+        old = dt.datetime(2026, 12, 14, 9, 0).astimezone().isoformat()
+        lines = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines()]
+        for e in lines:
+            if e.get("ev") == "wait":
+                e["at"] = old
+        (d / "events.jsonl").write_text("\n".join(json.dumps(e) for e in lines) + "\n")
+        self.tick("2026-12-19 07:05")  # five days: stale (3), so no alert and no ladder step, but the digest says so
+        (dg,) = self.po()
+        self.assertEqual(dg["form"]["title"], "TEMPO digest")
+        self.assertIn("stale:", dg["form"]["message"])
+        self.assertIn("/tempo:notify dismiss T-QA", dg["form"]["message"])
+        self.assertEqual(self.via(d), [])
+
+    def test_a_wait_without_waiting_since_is_timed_from_the_first_tick(self):
+        d = self.task()
+        self.drop_since(d, events=True)
+        st = self.state(d)
+        rows = []
+        N._AT = "2026-12-18 12:00"
+        N.cmd_list(False, say=rows.append)
+        self.assertEqual(rows, ["list: no open waits"])  # not seen yet
+        self.tick("2026-12-18 12:00")
+        self.assertEqual(self.ledger(d)["seen"], {"seq": 1, "at": "2026-12-18 12:00"})
+        self.assertEqual(len(self.po()), 1)  # its alert, from the tick
+        self.tick("2026-12-18 12:10")
+        self.assertEqual(self.ledger(d)["seen"]["at"], "2026-12-18 12:00")  # recorded once per seq
+        self.tick("2026-12-18 12:20")
+        rows = []
+        N._AT = "2026-12-18 12:30"
+        N.cmd_list(False, say=rows.append)
+        self.assertEqual(rows, ["T-QA  question  30 min  esc-1.md"])
+        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert", "15"])
+
+    def test_a_retryable_ladder_or_emergency_step_is_tried_once_per_tick(self):
+        self.notify["pushover"]["emergency_after_minutes"] = 20
+        d = self.task()
+        self.at(NOW0)
+        self.alert(d)
+        self.mode("http-500")
+        base = len(self.po())
+        counts = []
+        for m in (21, 22, 23, 24):
+            self.tick(at(m))
+            counts.append(len(self.po()) - base)
+        # step 15 and the emergency step: one POST each per tick, three attempts each, then none
+        self.assertEqual(counts, [2, 4, 6, 6])
 
     def test_the_tick_log_gets_one_line_per_tick(self):
         d = self.task()
@@ -828,6 +1032,49 @@ class Quiet(Base):
             self.tick(ts)
         self.assertEqual(self.po(priority="2"), [])
 
+    def test_the_digest_does_not_hold_an_emergency(self):
+        self.notify["pushover"]["emergency_after_minutes"] = 30
+        d = self.task("T-QA", since="2026-12-19 06:30")
+        self.at("2026-12-19 06:30")
+        self.alert(d)  # held: quiet hours
+        self.tick("2026-12-19 07:00")
+        self.assertEqual(len(self.po(priority="2")), 1)
+        self.assertEqual([r["form"]["title"] for r in self.po(priority="0")], ["TEMPO digest"])
+
+    def test_a_digest_goes_out_for_held_events_alone(self):
+        rec = {"key": "QA-3", "cwd": str(self.repo), "fleet": {}}
+        self.at("2026-12-18 23:30")
+        N.event(rec, "STALLED", "worker QA-3 stalled")
+        self.assertEqual(self.reqs(), [])
+        self.tick("2026-12-19 07:05")
+        (dg,) = self.po()
+        for w in ("QA-3", "STALLED", "worker QA-3 stalled", "fleet, during quiet hours:"):
+            self.assertIn(w, dg["form"]["message"])
+        self.assertEqual(len(self.hooks()), 1)
+        self.tick("2026-12-19 07:10")
+        self.assertEqual((len(self.po()), len(self.hooks())), (1, 1))
+        self.assertEqual(json.loads((self.cache / "notify" / "held.json").read_text())[0]["listed"], ["pushover", "slack"])
+
+    def test_the_digest_uses_the_first_repos_settings(self):
+        repo2 = self.tmp / "repo2"
+        repo2.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo2)], check=True)
+        n2 = copy.deepcopy(self.notify)
+        self.notify["pushover"]["sound"], n2["pushover"]["sound"] = "first", "second"
+        by_repo = {str(self.repo.resolve()): self.notify, str(repo2.resolve()): n2}
+        with mock.patch.object(N, "settings_for", lambda r: {"notify": by_repo[str(Path(r).resolve())], "files": [],
+                                                              "warnings": [], "error": None}):
+            for name, repo in (("T-QA", self.repo), ("T-QB", repo2)):
+                d = self.task(name, since="2026-12-18 23:10", repo=repo)
+                self.at("2026-12-18 23:10")
+                self.alert(d)
+            self.tick("2026-12-19 07:05")
+            (dg,) = self.po()
+            self.assertEqual((dg["form"]["title"], dg["form"]["sound"]), ("TEMPO digest", "first"))
+            self.assertIn("T-QB", dg["form"]["message"])  # it lists the other repo's wait too
+            self.tick("2026-12-19 07:10")
+            self.assertEqual(len(self.po()), 1)
+
     def test_quiet_hours_across_a_day_without_waits_send_no_digest(self):
         self.tick("2026-12-19 07:05")
         self.assertEqual(self.reqs(), [])
@@ -877,6 +1124,47 @@ class Dismiss(Base):
         self.assertFalse(rows[0].endswith("dismissed"))
         self.assertEqual(N.cmd_dismiss(str(d / "nowhere"), say=lambda *_: None), 1)
 
+    def two_repos(self, both_wait=True):
+        repo2 = self.tmp / "repo2"
+        repo2.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo2)], check=True)
+        a = self.task("T-001", wait=both_wait)  # the same id in two repos; one of them waits, or both do
+        b = self.task("T-001", repo=repo2)
+        return a, b
+
+    def test_a_shared_id_picks_the_waiting_folder(self):
+        a, b = self.two_repos(both_wait=False)  # a is RUNNING; b waits
+        self.assertEqual(self.state(b)["status"], "WAITING-ON-JORGE")
+        self.assertEqual(self.state(a)["status"], "RUNNING")
+        out = []
+        self.assertEqual(N.cmd_dismiss("T-001", say=out.append), 0)
+        self.assertEqual(out, ["dismissed T-001 seq 1"])
+        self.assertTrue(self.ledger(b)["dismissed"])
+        self.assertFalse(N.Ledger(a).path.exists())
+        o = []
+        self.assertEqual(N.cmd_preview("T-001", say=o.append), 0)
+
+    def test_two_waiting_tasks_with_one_id_are_refused(self):
+        a, b = self.two_repos()
+        for fn in (N.cmd_dismiss, N.cmd_preview):
+            out = []
+            self.assertEqual(fn("T-001", say=out.append), 1)
+            self.assertEqual(out[0], "T-001 names several waiting tasks; give the folder:")
+            self.assertEqual(sorted(out[1:]), sorted([str(a), str(b)]))
+        self.assertFalse(N.Ledger(a).path.exists() or N.Ledger(b).path.exists())
+        rows = []
+        N._AT = at(10)
+        N.cmd_list(False, say=rows.append)
+        self.assertEqual(sorted(r.split("  ")[0] for r in rows), sorted([str(a), str(b)]))
+        self.assertEqual(N.cmd_dismiss(str(b), say=lambda *_: None), 0)  # the folder always works
+        self.assertTrue(self.ledger(b)["dismissed"])
+        self.mode("ok")
+
+    def test_the_digest_line_of_a_shared_id_gives_the_folder(self):
+        a, b = self.two_repos()
+        ws = [w for w in N.open_waits(N.scan(N.clock()))]
+        self.assertEqual(sorted(w["label"] for w in ws), sorted([str(a), str(b)]))
+
     def test_stale_waits_get_no_reminders(self):
         d = self.task(since="2026-12-10 09:00")
         self.tick("2026-12-14 09:00")  # four days
@@ -911,6 +1199,24 @@ class Event(Base):
         N.event(self.rec(), "DONE", "finished")
         self.assertEqual(len(self.po()), 1)  # a finished worker is news: the desktop only
         self.assertEqual(len(self.banners()), 2)
+        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+        self.at("2026-12-18 23:30")
+        N.event(self.rec(), "DONE", "finished")
+        self.assertFalse((self.cache / "notify" / "held.json").exists())  # not a remote status: nothing held
+
+    def test_a_remote_event_in_quiet_hours_goes_into_the_digest(self):
+        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+        self.at("2026-12-18 23:30")
+        N.event(self.rec(), "STALLED", "no output for 30 min")
+        self.assertEqual(self.reqs(), [])  # nothing remote
+        (call,) = self.banners()
+        self.assertTrue(sys.platform != "darwin" or "sound name" not in call["argv"][-1])  # the banner is silent
+        (e,) = json.loads((self.cache / "notify" / "held.json").read_text())
+        self.assertEqual((e["at"], e["key"], e["status"], e["text"], e["listed"]),
+                         ("2026-12-18 23:30", "QA-2", "STALLED", "no output for 30 min", []))
+        self.assertEqual(e["repo"], str(self.repo))
+        N._AT = "2026-12-26 08:00"  # a week later the event is gone
+        self.assertEqual(N.held_events(N.clock()), [])
 
     def test_fleet_switches_silence_it(self):
         N.event(self.rec(fleet={"notify": False}), "STALLED", "x")

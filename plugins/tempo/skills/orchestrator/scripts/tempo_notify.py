@@ -227,12 +227,39 @@ class Ledger:
         self._park_receipt()
         self.data.update({"seq": seq, "task": task, "dir": str(self.dir), "steps": {}, "dismissed": False, "logged": False})
 
+    def sync(self, st):
+        """The ledger belongs to one task instance (state.json `task` and `started`). A different owner, or none with a `seq`
+        above the state's wait_seq (one task's seq never goes down), is another task that had this folder: reset it as a new
+        seq does. A ledger with no owner and a seq the state has reached is adopted. True when something changed."""
+        D, own = self.data, owner_of(st)
+        if D.get("owner") == own:
+            return False
+        if D.get("owner") is None and D["seq"] <= _int(st.get("wait_seq")):
+            D["owner"] = own
+            return True
+        self._park_receipt()
+        D.update({"seq": 0, "steps": {}, "dismissed": False, "logged": False, "owner": own, "task": st.get("task"),
+                  "dir": str(self.dir)})
+        D.pop("seen", None)
+        return True
+
     def settle(self, st):
         """The wait this ledger is for ended (cleared, ended with the task, dismissed): park its receipt."""
         if self.data.get("receipt") and (not waits_on(st, self.data["seq"]) or self.data.get("dismissed")):
             self._park_receipt()
             return True
         return False
+
+
+def owner_of(st):
+    return {"task": st.get("task"), "started": st.get("started")}
+
+
+def peek(d, st):
+    """The task's ledger as a reader sees it, without the lock: {} when it belongs to another task that had the folder."""
+    D = read_json(Ledger(d).path, {})
+    own = D.get("owner")
+    return D if (own == owner_of(st) if own is not None else _int(D.get("seq")) <= _int(st.get("wait_seq"))) else {}
 
 
 def ordkey(step):
@@ -253,6 +280,8 @@ def claim(d, seq, task, step, channel, hold=False):
         if not waits_on(st, seq):
             return "gone", f"{task} no longer waits on seq {seq}"
         D = L.data
+        if L.sync(st):
+            L.save()
         if D["seq"] > seq:
             return "gone", f"{task} is past seq {seq} (ledger at {D['seq']})"
         if D["seq"] < seq:
@@ -355,8 +384,22 @@ def failed_cancels():
 
 # ---------------------------------------------------------------- the registry and the queue
 
-def scan(now):
-    """One entry per registered task folder: {"dir", "st", "wait"}; "st" None when the folder or its state.json is gone."""
+def mark_seen(d, st, now):
+    """A wait with no waiting_since (its `wait` ran under an older plugin): the ledger keeps when a tick first saw its seq."""
+    seq = _int(st.get("wait_seq"))
+    with Ledger(d) as L:
+        changed = L.sync(st)
+        if (L.data.get("seen") or {}).get("seq") != seq:
+            L.data["seen"] = {"seq": seq, "at": now.strftime(FMT)}
+            changed = True
+        if changed:
+            L.save()
+
+
+def scan(now, mark=False):
+    """One entry per registered task folder: {"dir", "st", "wait", "why"}; "st" None when the folder or its state.json is gone
+    or unreadable ("why"). `mark` (a tick): note the first sight of a wait that has no waiting_since, and drop the registry
+    record of a gone task."""
     out, seen = [], set()
     reg = Path(tempo_procs.HOME_CACHE) / "tasks"
     for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
@@ -369,18 +412,59 @@ def scan(now):
             continue
         seen.add(key)
         st = read_state(d)
-        out.append({"dir": d, "st": st, "wait": wait_info(d, st, now) if st else None})
+        why = "" if st else ("gone" if not (d / "state.json").exists() else "unreadable")
+        if mark and why == "gone":
+            try:
+                f.unlink()  # reported once: the next tick does not read it again
+            except OSError:
+                pass
+        if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
+                and event_start(d, st) is None:
+            mark_seen(d, st, now)
+        out.append({"dir": d, "st": st, "why": why, "wait": wait_info(d, st, now) if st else None})
+    ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
+    for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
+        if e["wait"]:
+            e["wait"]["label"] = str(e["dir"].resolve()) if ids.count(e["wait"]["task"]) > 1 else e["wait"]["task"]
     return out
+
+
+def event_start(d, st):
+    """When the wait the state shows began, from the task's events.jsonl: the `at` of the first `wait` event that names the
+    waited file after the last `wait` event that cleared or named another file. A bad line is skipped. None when there is none."""
+    try:
+        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    waits = []
+    for l in lines:
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("ev") == "wait":
+            waits.append(e)
+    f = st.get("waiting")
+    last = max((i for i, e in enumerate(waits) if e.get("clear") or e.get("file") != f), default=-1)
+    for e in waits[last + 1:]:
+        if e.get("file") == f:
+            try:
+                return dt.datetime.fromisoformat(str(e["at"])).astimezone().replace(tzinfo=None, second=0, microsecond=0)
+            except (KeyError, ValueError):
+                return None
+    return None
 
 
 def wait_info(d, st, now):
     if st.get("status") != "WAITING-ON-JORGE" or not st.get("waiting"):
         return None
-    since = parse_ts(st.get("waiting_since"))
+    seq = _int(st.get("wait_seq"))
+    led = peek(d, st)
+    since = parse_ts(st.get("waiting_since")) or event_start(d, st)
+    if since is None and (led.get("seen") or {}).get("seq") == seq:
+        since = parse_ts(led["seen"].get("at"))
     if since is None:
         return None
-    seq = _int(st.get("wait_seq"))
-    led = read_json(Ledger(d).path, {})
     age = max(0.0, (now - since).total_seconds() / 60)
     stale_days = (settings_for(repo_of(d))["notify"].get("stale_after_days") or 3)
     return {"task": st.get("task") or Path(d).name, "seq": seq, "kind": derive_kind(st), "since": since, "age": age,
@@ -425,7 +509,7 @@ def waiting_line(d, st):
 
 
 def parts(d, st):
-    """{"question", "options", "rec", "extra"}: what the wait's file says (AC-21, AC-22). All empty when it cannot be read."""
+    """{"question", "options", "rec", "extra"}: what the wait's file says (esc question, options and recommendation, or the fallback text). All empty when it cannot be read."""
     f = st.get("waiting") or ""
     try:
         text = (Path(d) / f).read_text(encoding="utf-8")
@@ -460,31 +544,36 @@ def pr_url(st):
     return st.get("pr") or ""
 
 
-def fit(head, body, tail, limit):
-    """head + body + tail as lines in `limit` characters. The body (question, then options) is cut first, ending `…`; the tail
-    (recommendation, resume, queue) is kept; the head goes last."""
-    def join(h, b, t):
-        return "\n".join(x for x in ("\n".join(h), b, "\n".join(t)) if x)
+def fit(head, body, tail, limit, rec=""):
+    """head + body + rec + tail as lines in `limit` characters. The body (question, then options) is cut first, ending `…`;
+    then the recommendation line `rec`; the tail (resume, queue) is never cut; the head goes before the recommendation."""
+    def join(h, b, r, t):
+        return "\n".join(x for x in ("\n".join(h), b, r, "\n".join(t)) if x)
     q, opts = body
     ot = "\n".join(opts)
     b = "\n".join(x for x in (q, ot) if x)
-    text = join(head, b, tail)
+    text = join(head, b, rec, tail)
     if len(text) <= limit:
         return text
-    room = limit - len(join(head, "", tail)) - 1
+    room = limit - len(join(head, "", rec, tail)) - 1
     if room > 0:
         if ot and len(ot) < room:
             qroom = room - len(ot) - 1
             b = "\n".join(x for x in (cut(q, qroom) if qroom >= 20 else "", ot) if x)
         else:
             b = cut(b, room)
-        text = join(head, b, tail)
+        text = join(head, b, rec, tail)
         if len(text) <= limit:
             return text
-    text = join([], "", tail)
-    if len(text) <= limit:
-        return text
-    return cut(text, limit)
+    for h in (head, []):
+        text = join(h, "", rec, tail)
+        if len(text) <= limit:
+            return text
+    rroom = limit - len(join([], "", "", tail)) - 1
+    if rec and rroom >= 20:
+        return join([], "", cut(rec, rroom), tail)
+    text = join([], "", "", tail)
+    return text if len(text) <= limit else cut(text, limit)
 
 
 def alert_text(d, st, kind, channel, queue="", age=None):
@@ -495,21 +584,25 @@ def alert_text(d, st, kind, channel, queue="", age=None):
         title += f" (waiting {fmt_age(age)})"
     p = parts(d, st)
     resume = [f"/tempo:resume {task} <answer>"]
-    rec = []
+    rec = ""
     if p["rec"]:
-        rec = [f"Recommendation: {p['rec']}"]
+        rec = f"Recommendation: {p['rec']}"
         resume.append(f"/tempo:resume {task} yes")
-    tail = rec + resume + ([queue] if queue else [])
+    tail = resume + ([queue] if queue else [])
     if p["extra"]:
         body = (p["extra"], [])
     else:
         body = (p["question"], p["options"])
-    if channel == "desktop":
+    if channel == "desktop":  # 240 chars: no WAITING line, no options; the question is cut before anything else
         head = []
-        tail = resume[:1] + ([queue] if queue else [])
+        body = (p["extra"] or p["question"], [])
+        m = re.match(r"\s*\(?([a-z])\)?(?=[,.:;\s]|$)", p["rec"]) if p["rec"] else None
+        letters = {x.group(1) for o in p["options"] for x in [re.match(r"\s*-\s*\(([a-z])\)", o)] if x}
+        if m and (not letters or m.group(1) in letters):
+            rec = f"recommended: ({m.group(1)})"
     else:
         head = [waiting_line(d, st)]
-    return cut(title, TITLE_LIMIT), fit(head, body, tail, LIMITS.get(channel, 1024))
+    return cut(title, TITLE_LIMIT), fit(head, body, tail, LIMITS.get(channel, 1024), rec)
 
 
 def first_line(d, st):
@@ -518,17 +611,20 @@ def first_line(d, st):
     return (text.strip().splitlines() or [""])[0]
 
 
-def digest_text(waits, channel, now):
+def digest_text(waits, channel, now, events=()):
     live = [w for w in waits if not w["dismissed"]]
     rows, stale = [], []
     for w in sorted(live, key=lambda w: -w["age"]):
         st = read_state(w["dir"]) or {}
         if w["stale"]:
-            stale.append(f"{w['task']} {w['kind']} {fmt_age(w['age'])}: /tempo:notify dismiss {w['task']}")
+            stale.append(f"{w['task']} {w['kind']} {fmt_age(w['age'])}: /tempo:notify dismiss {w.get('label', w['task'])}")
         else:
             rows.append(f"{w['task']} {w['kind']} {fmt_age(w['age'])}: {cut(first_line(w['dir'], st), 120)} "
                         f"— /tempo:resume {w['task']} <answer>")
     body = rows + (["stale:"] + stale if stale else [])
+    if events:
+        body += ["fleet, during quiet hours:"] + [f"{e['at'][11:16]} {e['key']} {e['status']}: {cut(str(e['text']), 120)}"
+                                                  for e in events]
     q = queue_line(waits)
     return "TEMPO digest", fit([q] if q else [], ("\n".join(body), []), [], LIMITS[channel])
 
@@ -574,6 +670,7 @@ def deliver(c, step, channel, msg, quiet, emergency=None, hold=False):
     covers it, and every earlier step counts as passed."""
     notify = c["notify"]
     msg = {**msg, "silent": bool(quiet)}
+    c.setdefault("tried", set()).add((step, channel))  # a retry in the same tick would send it twice
     if channel in REMOTE and (quiet or hold):
         how, why = claim(c["dir"], c["seq"], c["task"], step, channel, hold=True)
         if how == "held":
@@ -611,18 +708,25 @@ def active_channels(c):
     return out
 
 
+def base_msg(notify, channel, title, text, silent=False):
+    """The one message shape every send uses (alert, reminder, digest, fleet event, `test`): the configured Pushover sound,
+    and no priority of its own, so the channel applies `notify.pushover.priority`."""
+    p = notify.get("pushover") or {}
+    return {"title": title, "text": text, "priority": None, "sound": p.get("sound") if channel == "pushover" else None,
+            "silent": silent}
+
+
 def message(c, queue, age=None, channel="pushover"):
     title, text = alert_text(c["dir"], c["st"], c["kind"], channel, queue, age)
-    p = c["notify"].get("pushover") or {}
-    return {"title": title, "text": text, "priority": None, "sound": p.get("sound") if channel == "pushover" else None}
+    return base_msg(c["notify"], channel, title, text)
 
 
-def send_step(c, step, queue, age=None, emergency=False, only=None, say=None, hold=()):
-    """The step on every active channel (or `only`). Returns the number sent ok."""
+def send_step(c, step, queue, age=None, emergency=False, only=None, say=None, hold=(), skip=(), out=None):
+    """The step on every active channel (or `only`, minus `skip`). Returns the number sent ok; `out` gets each channel's outcome."""
     quiet = in_quiet(c["now"], c["notify"].get("quiet_hours"))
     sent = 0
     for ch in active_channels(c):
-        if only and ch not in only:
+        if (only and ch not in only) or ch in skip:
             continue
         msg = message(c, queue, age, channel=ch if ch in LIMITS else "desktop")
         em = None
@@ -636,6 +740,8 @@ def send_step(c, step, queue, age=None, emergency=False, only=None, say=None, ho
             continue
         outcome, text = deliver(c, step, ch, msg, quiet, emergency=em, hold=ch in hold)
         sent += outcome == "ok"
+        if out is not None:
+            out[ch] = outcome
         if say:
             say(outcome, text)
     return sent
@@ -692,6 +798,8 @@ def cmd_close(d, seq, say=print):
         say(f"close: seq {seq} still waits")
         return 0
     with Ledger(d) as L:
+        if st:
+            L.sync(st)  # another task's ledger at a reused folder is reset, its receipt parked
         ledger_seq = L.data["seq"]
         if ledger_seq <= seq:  # this wait's receipt (or an older one's) goes to the cancels list; a newer seq's stays
             L._park_receipt()
@@ -709,22 +817,22 @@ def cmd_tick(say=print):
     if _off():
         return 0
     now = clock()
-    entries = scan(now)
+    entries = scan(now, mark=True)
     waits = open_waits(entries)
     queue = queue_line(waits)
     sent = 0
     for e in entries:
         d = e["dir"]
         if e["st"] is None:
-            say(f"skip {d}: gone")
+            say(f"skip {d}: {e['why']}")
             continue
         st, w = e["st"], e["wait"]
-        peek = read_json(Ledger(d).path, {})
-        if not w and not (peek.get("receipt") or any(x.get("state") == "pending" for x in peek.get("cancels", []))):
+        led = peek(d, st)
+        if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
             continue  # most registered tasks wait on nothing and have no receipt: they cost one file read
         c = context(d, st, now)
         with Ledger(d) as L:  # a wait that ended or was dismissed: its receipt goes to the cancels list
-            if L.data["seq"] and L.settle(st):
+            if (L.sync(st) | bool(L.data["seq"] and L.settle(st))):
                 L.save()
         if not c["error"]:
             for line in process_cancels(d, c["notify"]):
@@ -749,6 +857,18 @@ def said(say, c, step, outcome, text, prefix=""):
         say(f"tick: {c['task']} {step} {prefix}{text}")
 
 
+def catch_up(c, queue, hold, say):
+    """The alert of a wait the detached alert never reached (no `alert` step and no later step on a channel): {channel: outcome}."""
+    D = peek(c["dir"], c["st"])
+    steps = D.get("steps", {}) if D.get("seq") == c["seq"] else {}
+    todo = {ch for ch in active_channels(c) if ch != "config" and not steps.get("alert", {}).get(ch)
+            and not any(ordkey(s2) is not None and per.get(ch) for s2, per in steps.items())}
+    out = {}
+    if todo:
+        send_step(c, "alert", queue, only=todo, hold=hold, out=out, say=lambda o, t: said(say, c, "alert", o, t))
+    return out
+
+
 def tick_wait(c, w, queue, say):
     notify, kind, age = c["notify"], w["kind"], w["age"]
     pol = kind_policy(notify, kind)
@@ -758,12 +878,17 @@ def tick_wait(c, w, queue, say):
     em = pv.get("emergency_after_minutes")
     hold = digest_pending(c["now"], notify)
     if kind == "question" and "pushover" in channels.active(notify) and em is not None and age >= float(em):
-        sent += send_step(c, "emergency", queue, age, emergency=True, hold=hold,
-                         say=lambda o, t: said(say, c, "emergency", o, t))
+        sent += send_step(c, "emergency", queue, age, emergency=True,  # only quiet hours hold it, never the digest
+                          say=lambda o, t: said(say, c, "emergency", o, t))
+    caught = catch_up(c, queue, hold, say) if pol["alert"] else {}  # alert off: no alert step, the ladder still runs
+    sent += sum(1 for o in caught.values() if o == "ok")
     due = [m for m in pol["ladder"] if m <= age]
-    if due and pol["alert"]:
+    if due:
         step = str(max(due))
-        sent += send_step(c, step, queue, age, hold=hold, say=lambda o, t: said(say, c, step, o, t))
+        for ch, o in caught.items():  # the alert took this tick's place: the due step counts as passed
+            if o in ("ok", "held") and claim(c["dir"], c["seq"], c["task"], step, ch, hold=True)[0] == "held":
+                record(c, step, ch, "skipped: covered by the alert", None)
+        sent += send_step(c, step, queue, age, hold=hold, skip=set(caught), say=lambda o, t: said(say, c, step, o, t))
     sent += retries(c, queue, age, quiet, say)
     return sent
 
@@ -772,6 +897,8 @@ def retries(c, queue, age, quiet, say):
     """Steps that failed on a retryable class (at most 3 attempts), or whose claim is older than 2 minutes."""
     with Ledger(c["dir"]) as L:
         D = L.data
+        if L.sync(c["st"]):
+            L.save()
         if D["seq"] != c["seq"]:
             return 0
         ts = time.time()
@@ -781,7 +908,7 @@ def retries(c, queue, age, quiet, say):
     sent = 0
     active = active_channels(c)
     for step, ch in sorted(todo, key=lambda x: (ordkey(x[0]) is None, ordkey(x[0]) or 0)):
-        if ch not in active or ch == "config" or (ch in REMOTE and quiet):
+        if ch not in active or ch == "config" or (ch in REMOTE and quiet) or (step, ch) in c.get("tried", ()):
             continue
         em = step == "emergency"
         sent += send_step(c, step, queue, None if step == "alert" else age, emergency=em, only={ch},
@@ -800,10 +927,13 @@ def digest_pending(now, notify):
 
 def tick_digest(waits, now, say):
     """One digest per active remote channel, at the first tick at or after quiet_hours.end each day (claimed per day and
-    channel, so a day's later tick sends none). Settings: those of the waits' repos, else of the working directory's."""
+    channel, so a day's later tick sends none). Settings: those of the waits' repos and of the held events' repos, else
+    of the working directory's."""
     sent = 0
-    repos = {repo_of(w["dir"]) for w in waits} or {repo_of(Path.cwd())}
-    for repo in sorted(repos):
+    # One digest per day and channel: the first repo in sorted order that has a wait or a held event gives that channel's
+    # settings for the day's digest, and it lists every repo's waits. A later repo's settings for the channel are not used.
+    repos = {repo_of(w["dir"]) for w in waits} | {e["repo"] for e in held_events(now) if e.get("repo")}
+    for repo in sorted(repos or {repo_of(Path.cwd())}):
         s = settings_for(repo)
         n = s["notify"]
         t = _quiet_times(n.get("quiet_hours"))
@@ -815,6 +945,42 @@ def tick_digest(waits, now, say):
             if ch in REMOTE:
                 sent += send_digest(waits, n, ch, now, say)
     return sent
+
+
+def _held_lock():
+    ndir().mkdir(parents=True, exist_ok=True)
+    f = open(ndir() / "digest.lock", "a+", encoding="utf-8")
+    tempo_os.lock(f)
+    return f
+
+
+def held_events(now):
+    """The fleet events held in quiet hours, newer than 7 days (<cache>/notify/held.json)."""
+    keep = now - dt.timedelta(days=7)
+    return [e for e in read_json(ndir() / "held.json", []) if isinstance(e, dict) and (parse_ts(e.get("at")) or now) >= keep]
+
+
+def hold_event(now, key, status, text, repo):
+    f = _held_lock()
+    try:
+        data = held_events(now) + [{"at": now.strftime(FMT), "key": key, "status": status, "text": str(text), "repo": repo,
+                                    "listed": []}]
+        write_json(ndir() / "held.json", data)
+    finally:
+        f.close()
+
+
+def mark_listed(now, channel, events):
+    f = _held_lock()
+    try:
+        ids = {(e["at"], e["key"], e["status"], e["text"]) for e in events}
+        data = held_events(now)
+        for e in data:
+            if (e.get("at"), e.get("key"), e.get("status"), e.get("text")) in ids and channel not in e.setdefault("listed", []):
+                e["listed"].append(channel)
+        write_json(ndir() / "held.json", data)
+    finally:
+        f.close()
 
 
 def digest_claim(date, channel):
@@ -862,14 +1028,15 @@ def send_digest(waits, notify, channel, now, say):
     if not digest_claim(date, channel):
         return 0
     live = [w for w in waits if not w["dismissed"]]
-    if not live:  # nothing waits at the first tick of the day: no digest, and the day's claim is spent
+    events = [e for e in held_events(now) if channel not in e.get("listed", [])]
+    if not live and not events:  # nothing to say at the first tick of the day: no digest, and the day's claim is spent
         digest_finish(date, channel, {"ok": True, "final": True, "reason": "", "receipt": None})
         return 0
-    title, text = digest_text(waits, channel, now)
-    p = notify.get("pushover") or {}
-    res = channels.send(channel, notify, {"title": title, "text": text, "priority": None,
-                                          "sound": p.get("sound") if channel == "pushover" else None, "silent": False})
+    title, text = digest_text(waits, channel, now, events)
+    res = channels.send(channel, notify, base_msg(notify, channel, title, text))
     digest_finish(date, channel, res)
+    if res["ok"] and events:
+        mark_listed(now, channel, events)
     say(f"tick: digest {channel} {result_text(res, notify)}")
     if not res["ok"] and res["final"]:
         try:
@@ -902,8 +1069,7 @@ def cmd_test(repo, say=print):
         say('no Pushover or Slack channel is set: see the README section "Notifications"')
     bad = 0
     for ch in act:
-        res = channels.send(ch, n, {"title": "TEMPO notification test", "text": "TEMPO notification test",
-                                    "priority": None, "sound": None, "silent": False})
+        res = channels.send(ch, n, base_msg(n, ch, "TEMPO notification test", "TEMPO notification test"))
         lab = channels.label(ch, n)
         if res["ok"]:
             say(f"{lab}: OK")
@@ -916,19 +1082,32 @@ def cmd_test(repo, say=print):
     return 1 if bad else 0
 
 
-def find_task(arg, now):
+def find_tasks(arg, now):
+    """The task folders `arg` names: a folder wins; else every registered task whose id or folder name is `arg`. Several of them
+    (ids restart per repo): the ones that wait, or the first when none does."""
     p = Path(arg)
     if p.is_dir() and (p / "state.json").exists():
-        return p.resolve()
-    for e in scan(now):
-        if e["st"] and (e["st"].get("task") == arg or e["dir"].name == arg):
-            return e["dir"].resolve()
-    return None
+        return [p.resolve()]
+    hits = [e for e in scan(now) if e["st"] and (e["st"].get("task") == arg or e["dir"].name == arg)]
+    if len(hits) > 1:
+        waiting = [e for e in hits if e["wait"]]
+        hits = waiting if waiting else hits[:1]
+    return [e["dir"].resolve() for e in hits]
+
+
+def refuse_several(arg, dirs, say):
+    say(f"{arg} names several waiting tasks; give the folder:")
+    for d in dirs:
+        say(str(d))
+    return 1
 
 
 def cmd_preview(arg, say=print):
     now = clock()
-    d = find_task(arg, now)
+    dirs = find_tasks(arg, now)
+    if len(dirs) > 1:
+        return refuse_several(arg, dirs, say)
+    d = dirs[0] if dirs else None
     st = read_state(d) if d else None
     if not st or not st.get("waiting"):
         say(f"{arg} waits on nothing")
@@ -945,7 +1124,7 @@ def cmd_preview(arg, say=print):
 def cmd_list(as_json, say=print):
     now = clock()
     ws = open_waits(scan(now))
-    rows = [{"task": w["task"], "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
+    rows = [{"task": w["task"], "label": w.get("label", w["task"]), "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
              "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else "")} for w in ws]
     fails = failed_cancels()
     if as_json:
@@ -954,7 +1133,7 @@ def cmd_list(as_json, say=print):
     if not rows:
         say("list: no open waits")
     for r in rows:
-        say("  ".join(x for x in (r["task"], r["kind"], r["age"], r["file"], r["mark"]) if x))
+        say("  ".join(x for x in (r["label"], r["kind"], r["age"], r["file"], r["mark"]) if x))
     for line in fails:
         say(line)
     return 0
@@ -962,7 +1141,10 @@ def cmd_list(as_json, say=print):
 
 def cmd_dismiss(arg, say=print):
     now = clock()
-    d = find_task(arg, now)
+    dirs = find_tasks(arg, now)
+    if len(dirs) > 1:
+        return refuse_several(arg, dirs, say)
+    d = dirs[0] if dirs else None
     st = read_state(d) if d else None
     if not st:
         say(f"dismiss: no task {arg}")
@@ -972,6 +1154,7 @@ def cmd_dismiss(arg, say=print):
         return 1
     seq = _int(st.get("wait_seq"))
     with Ledger(d) as L:
+        L.sync(st)
         if L.data["seq"] < seq:
             L.reset(seq, st.get("task"))
         L.data["task"] = st.get("task")
@@ -995,14 +1178,15 @@ def event(rec, status, text):
         n = s["notify"]
         if n.get("enabled") is False:
             return
-        quiet = in_quiet(clock(), n.get("quiet_hours"))
+        now = clock()
+        quiet = in_quiet(now, n.get("quiet_hours"))
         remote = str(status).upper() in [str(x).upper() for x in (n.get("fleet") or {}).get("remote_statuses", [])]
+        if remote and quiet and any(ch in REMOTE for ch in channels.active(n)):  # held for the next digest, not sent
+            hold_event(now, rec["key"], str(status).upper(), text, repo_of(rec.get("cwd") or os.getcwd()))
         for ch in channels.active(n):
             if ch in REMOTE and (not remote or quiet):
                 continue
-            p = n.get("pushover") or {}
-            channels.send(ch, n, {"title": f"TEMPO fleet {rec['key']}", "text": str(text), "priority": None,
-                                  "sound": p.get("sound") if ch == "pushover" else None, "silent": quiet})
+            channels.send(ch, n, base_msg(n, ch, f"TEMPO fleet {rec['key']}", str(text), quiet))
     except Exception:
         pass
 

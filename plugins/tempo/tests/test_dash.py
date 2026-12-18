@@ -22,7 +22,6 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
 os.environ["TEMPO_CACHE"] = CACHE  # before the import: tempo_procs reads it once
-os.environ["TEMPO_NOTIFY"] = "0"  # a `wait` here starts no notifier
 sys.path.insert(0, str(SCRIPTS))
 import tempo_dash  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -38,7 +37,7 @@ def tearDownModule():
 def script(name, *args, cache, **env):
     """Run one of the scripts as a subprocess, on a temp cache and with no owning session."""
     return subprocess.run([sys.executable, str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True,
-                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", **env})
+                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env})
 
 
 def make_task(d, status="RUNNING", **extra):

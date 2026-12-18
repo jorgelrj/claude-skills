@@ -601,8 +601,12 @@ class Waiting(Base):
         bindir = self.tmp / "bin"
         notify_standin.write_stubs(str(bindir), str(self.tmp / "stubs.jsonl"))
         env = {**self.env, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "TEMPO_NOTIFY_SYNC": "1",
-               "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"), **extra}
+               "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"), "TEMPO_PUSHOVER_API": "http://127.0.0.1:9",
+               "TEMPO_SLACK_API": "http://127.0.0.1:9/api", **extra}  # a stray key in the env never reaches a real api
         del env["TEMPO_NOTIFY"]
+        for k in ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN",
+                  "TEMPO_SLACK_CHANNEL"):
+            env.pop(k, None)
         return env
 
     def stub_calls(self):
