@@ -14,7 +14,8 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
             more than once (per-area ADR folders): the first is the default. Every other command works on one
             folder: a second --adr is exit 2.
   A LOCAL home (or ADR folder) is one git does not track: under a .tempo folder (.tempo/docs, the default home
-  TEMPO's config gives) or gitignored, and holding no tracked file (a committed .tempo/docs is TRACKED). Its docs
+  TEMPO's config gives) or gitignored, and holding no tracked file (a committed .tempo/docs is TRACKED: one that a
+  .gitignore re-includes, with !.tempo/, .tempo/*, !.tempo/config.yaml and !.tempo/docs/). Its docs
   are read from the disk. It may lie outside R: a task worktree has
   no .tempo/docs, so a task runs --repo <worktree> --home <main checkout>/.tempo/docs. Citations stay relative to
   R: a doc of a home outside R resolves its links from where the home sits in its own checkout. Every command
@@ -159,10 +160,13 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       MOVED <from> -> <to>                          per file: git mv (an untracked file: renamed). Exit 2 when
                                                     --to exists, a path is outside the repo, --from or --to is a
                                                     LOCAL folder (git mv cannot move into or out of it), or a moved
-                                                    file
-                                                    has uncommitted changes that no earlier move or adr merge
+                                                    file has uncommitted changes that no earlier move or adr merge
                                                     made (each records the files it renames or edits in
-                                                    <git dir>/tempo-docs-touched; stamp clears that list)
+                                                    <git dir>/tempo-docs-touched; stamp clears that list).
+                                                    --to may be a tracked .tempo/docs (a .gitignore
+                                                    re-includes it: git mv moves into it); an ignored .tempo
+                                                    target is refused, the message naming the .gitignore lines
+                                                    it needs. .gitignore is never edited
       RELINKED <file>:<line>                        a rewritten markdown link (inline, angled, reference
                                                     definition, image; anchor kept) in a tracked *.md or *.mdx
                                                     file that resolved to a moved path, a link inside a moved
@@ -481,6 +485,17 @@ def is_local(p):
                                                   capture_output=True).returncode != 0:
         return False
     return not (git(anc, "ls-files", "-z", "--", str(p)) or "").strip("\0")
+
+
+def tracked_target(ctx, p):
+    """True for a move target under a .tempo folder that git does not ignore (a .gitignore re-includes it): a file
+    inside it is probed, as a folder rule such as !.tempo/docs/ matches only a folder that exists."""
+    p = Path(p)
+    if not inside(p.as_posix(), ctx.repo.as_posix()) or ".tempo" not in Path(rel(ctx.repo, p)).parts:
+        return False
+    r = subprocess.run(["git", "-C", str(ctx.repo), "check-ignore", "-q", "--", str(p / "index.md")],
+                       capture_output=True)
+    return r.returncode == 1
 
 
 def home_position(home):
@@ -2138,8 +2153,9 @@ def move_local(ctx, a):
                            or "").strip())
                 ex.parent.mkdir(parents=True, exist_ok=True)
                 have = ex.read_text(encoding="utf-8") if ex.is_file() else ""
-                ex.write_text(have + ("" if not have or have.endswith("\n") else "\n") + exclude + "\n",
-                              encoding="utf-8")
+                if exclude not in [l.strip() for l in have.splitlines()]:
+                    ex.write_text(have + ("" if not have or have.endswith("\n") else "\n") + exclude + "\n",
+                                  encoding="utf-8")
         except OSError as e:
             raise Fail(f"cannot move: {e}")
         if tracked and git(ctx.repo, "--literal-pathspecs", "rm", "-r", "-q", "--cached", "--", *tracked) is None:
@@ -2158,9 +2174,14 @@ def cmd_move(ctx, a):
     if a.local:
         return move_local(ctx, a)
     src, dst = ctx.inner("--from", a.src), ctx.inner("--to", a.to)
-    if ctx.local(src) or ctx.local(dst):
-        raise Fail(f"{'--from ' + a.src if ctx.local(src) else '--to ' + a.to} is a local folder (git does not "
-                   "track it): git mv cannot move into or out of it. move --local moves tracked docs into one")
+    dst_local = ctx.local(dst) and not tracked_target(ctx, dst)
+    if ctx.local(src) or dst_local:
+        msg = (f"{'--from ' + a.src if ctx.local(src) else '--to ' + a.to} is a local folder (git does not "
+               "track it): git mv cannot move into or out of it. move --local moves tracked docs into one")
+        if not ctx.local(src) and ".tempo" in Path(rel(ctx.repo, dst)).parts:
+            msg += (". To keep it tracked instead, add these lines to .gitignore (this command never edits it): "
+                    "!.tempo/, .tempo/*, !.tempo/config.yaml, !.tempo/docs/")
+        raise Fail(msg)
     s, d = rel(ctx.repo, src), rel(ctx.repo, dst)
     if not src.exists():
         raise Fail(f"--from {a.src} does not exist")
