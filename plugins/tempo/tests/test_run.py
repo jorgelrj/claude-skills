@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-run-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
-                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"),
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0",
                     "TEMPO_HEAVY_MAX_LOAD": "0"}  # a heavy run here never waits on the machine's real load (class Load fakes it)
 
     def run_py(self, path, *args, stdin=None, **env):

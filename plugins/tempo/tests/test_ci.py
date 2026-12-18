@@ -128,7 +128,7 @@ class StubBase(unittest.TestCase):
         (self.tmp / "bin").mkdir()
         (self.tmp / "bin" / "gh").write_text(GH)
         (self.tmp / "bin" / "gh").chmod(0o755)
-        self.env = {**os.environ, "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        self.env = {**os.environ, "TEMPO_NOTIFY": "0", "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
         self.put("pr.json", PR)
 
     def put(self, name, data):

@@ -14,9 +14,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # notify_standin.py
 import tempo_os  # noqa: E402
 
 # A state.json as 0.21.0 left it: a finished M feature on autopilot, with the shape of a real one
@@ -54,7 +56,8 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-state-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
-                    "TEMPO_LOCK_DIR": str(self.tmp / "locks")}
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"),
+                    "TEMPO_NOTIFY": "0"}  # `wait` starts no notifier here: no test sends a banner (tests below turn it on)
         self.d = self.tmp / "repo" / ".tempo" / "T-001"
 
     def cmd(self, *args):
@@ -591,12 +594,147 @@ class Waiting(Base):
         self.state("wait", "esc-1.md")
         self.assertEqual(self.json()["wait_seq"], 3)
 
+    def notifier_env(self, **extra):
+        """The env of a `wait` that runs the notifier to its end, with a recording stub for the desktop banner."""
+        import notify_standin
+        subprocess.run(["git", "init", "-q", str(self.tmp / "repo")], check=True)
+        bindir = self.tmp / "bin"
+        notify_standin.write_stubs(str(bindir), str(self.tmp / "stubs.jsonl"))
+        env = {**self.env, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "TEMPO_NOTIFY_SYNC": "1",
+               "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"), **extra}
+        del env["TEMPO_NOTIFY"]
+        return env
+
+    def stub_calls(self):
+        p = self.tmp / "stubs.jsonl"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def test_a_new_wait_starts_the_notifier_and_records_waiting_since(self):
+        self.init()
+        env = self.notifier_env()
+        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\n\n## 1 Question\nGo on?\n")
+        started = time.time()
+        r = subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1], f"TEMPO WAITING: T-001 TRIAGE {self.d.as_posix()}/esc-1.md")
+        s = self.json()
+        self.assertRegex(s["waiting_since"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+        self.assertEqual(s["wait_kind"], "question")
+        self.assertEqual([(v["step"], v["channel"], v["result"]) for v in s["notified_via"]], [("alert", "desktop", "ok")])
+        (call,) = self.stub_calls()  # one banner, from the stub, with the title and the sound of the alert
+        self.assertIn("TEMPO T-001: asks you", json.dumps(call))
+        if sys.platform == "darwin":
+            self.assertIn('sound name "Glass"', call["argv"][2])
+        self.assertLess(time.time() - started, 120)
+
+    def test_wait_returns_before_a_detached_notifier_ends(self):
+        self.init()
+        env = self.notifier_env()
+        del env["TEMPO_NOTIFY_SYNC"]
+        (self.d / "esc-1.md").write_text("# E\n\n## 1 Question\nQ?\n")
+        started = time.time()
+        r = subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.time() - started, 5)  # it does not wait for the notifier (which runs `uv` for its settings)
+        for _ in range(100):  # the detached alert ends by itself
+            if self.stub_calls():
+                break
+            time.sleep(0.2)
+        self.assertEqual(len(self.stub_calls()), 1)
+
+    def test_a_spawn_that_fails_leaves_wait_unharmed(self):
+        self.init()
+        import tempo_state
+        with mock.patch.object(tempo_state.tempo_os, "spawn", side_effect=OSError("no fork")):
+            tempo_state.start_notifier(self.d, "alert", 1)  # an error starting the notifier is swallowed
+
+    def test_a_repeated_wait_sends_nothing_and_clear_removes_the_wait_keys(self):
+        self.init()
+        env = self.notifier_env()
+        (self.d / "esc-1.md").write_text("# E\n\n## 1 Question\nQ?\n")
+        for args in (("wait", "esc-1.md"), ("wait", "esc-1.md"), ("wait",)):
+            r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.stub_calls()), 1)  # the repeat and the bare wait sent nothing new
+        before = self.json()
+        self.assertEqual(len(before["notified_via"]), 1)
+        r = subprocess.run(self.cmd("wait", "--clear"), capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after = self.json()
+        for k in ("waiting_since", "wait_kind", "notified_via"):
+            self.assertNotIn(k, after)
+        self.assertEqual(after["wait_seq"], before["wait_seq"])
+        self.assertEqual(len(self.stub_calls()), 1)  # a clear sends no banner either
+
+    def test_wait_kind_flag_and_derivation(self):
+        self.init()
+        self.state("wait", "esc-1.md")
+        self.assertEqual(self.json()["wait_kind"], "question")
+        for kind in ("pause", "external", "question"):
+            self.state("wait", "--clear")
+            self.state("wait", "esc-1.md", "--kind", kind)
+            self.assertEqual(self.json()["wait_kind"], kind)
+        self.state("wait", "--clear")
+        self.state("set", "--stage", "SHIP")
+        self.state("set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
+        self.state("wait", "pr.md")
+        self.assertEqual(self.json()["wait_kind"], "external")  # pr.md at CI-WAIT
+        self.state("wait", "--clear")
+        self.state("wait", "esc-2.md")
+        self.assertEqual(self.json()["wait_kind"], "question")  # any other file at CI-WAIT
+        self.state("wait", "--clear")
+        self.state("wait", "pr.md", "--kind", "question")
+        self.assertEqual(self.json()["wait_kind"], "question")
+        r = subprocess.run(self.cmd("wait", "x.md", "--kind", "bogus"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 2)
+
+    def test_the_test_clock_stamps_waiting_since(self):
+        self.init()
+        subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, check=True,
+                       env={**self.env, "TEMPO_NOTIFY_NOW": "2026-12-18 23:10"})
+        self.assertEqual(self.json()["waiting_since"], "2026-12-18 23:10")
+
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")
         r = subprocess.run(self.cmd("decide", "ASK", "--question", "Another branch works the ticket. Go on?",
                                     "--choice", "(a) go on", "--why", "w"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("does not accept ASK", r.stderr)
+
+
+class Notified(Base):
+    """`notified`: the notifier's record of one send, kept only while the task waits on that wait."""
+
+    def record(self, seq, step="alert", channel="pushover", result="ok"):
+        return self.state("notified", "--seq", seq, "--step", step, "--channel", channel, "--result", result)
+
+    def test_notified_records_only_the_current_wait(self):
+        self.init()
+        self.state("wait", "esc-1.md")
+        self.assertEqual(self.record(1).strip(), "ok")
+        self.assertEqual(self.record(1, "15", "slack", "failed: server error 500").strip(), "ok")
+        via = self.json()["notified_via"]
+        self.assertEqual([(v["seq"], v["step"], v["channel"], v["result"]) for v in via],
+                         [(1, "alert", "pushover", "ok"), (1, "15", "slack", "failed: server error 500")])
+        self.assertRegex(via[0]["at"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        notified = [e for e in events if e["ev"] == "notified"]
+        self.assertEqual([(e["seq"], e["step"], e["channel"], e["result"]) for e in notified],
+                         [(1, "alert", "pushover", "ok"), (1, "15", "slack", "failed: server error 500")])
+        self.assertEqual(self.record(2).strip(), "stale")  # another seq: dropped
+        self.state("wait", "--clear")
+        self.assertEqual(self.record(1).strip(), "stale")  # the task no longer waits
+        self.state("wait", "esc-2.md")  # seq 2: the record of seq 1 arrives late
+        self.assertEqual(self.record(1).strip(), "stale")
+        self.assertEqual(self.json().get("notified_via", []), [])
+        self.assertEqual(len([e for e in (json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines())
+                              if e["ev"] == "notified"]), 2)
+
+    def test_a_result_that_starts_with_a_dash_or_holds_a_colon_is_kept_whole(self):
+        self.init()
+        self.state("wait", "esc-1.md")
+        self.record(1, "alert", "desktop", "skipped: no desktop notifier")
+        self.assertEqual(self.json()["notified_via"][0]["result"], "skipped: no desktop notifier")
 
 
 class Explain(Base):

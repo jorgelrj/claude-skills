@@ -289,7 +289,7 @@ class Base(unittest.TestCase):
         for n in ("hc", "herdr-app"):
             self.assertEqual(shutil.which(n, path=path), str(self.bin / n))
         self.env = {**os.environ, "PATH": path, "FAKE": str(self.fake),
-                    "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "STATE_PY": str(SCRIPTS / "tempo_state.py"),
+                    "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_NOTIFY": "0", "TEMPO_OWNER": "0", "STATE_PY": str(SCRIPTS / "tempo_state.py"),
                     "TEMPO_FLEET_POLL": "0.2", "TEMPO_FLEET_LIMIT_MARGIN": "0", "TEMPO_FLEET_CI_MAX": "5",
                     "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home")}
         self.env.pop("TEMPO_FLEET", None)

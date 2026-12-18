@@ -22,6 +22,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
 os.environ["TEMPO_CACHE"] = CACHE  # before the import: tempo_procs reads it once
+os.environ["TEMPO_NOTIFY"] = "0"  # a `wait` here starts no notifier
 sys.path.insert(0, str(SCRIPTS))
 import tempo_dash  # noqa: E402
 import tempo_procs  # noqa: E402
