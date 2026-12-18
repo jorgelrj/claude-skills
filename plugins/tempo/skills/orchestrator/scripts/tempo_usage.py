@@ -4,7 +4,7 @@
 Claude Code sends `rate_limits` to a status-line command as JSON on stdin, shaped like
 {"five_hour": {"used_percentage": 42, "resets_at": 1765000000}, "seven_day": {...}} (subscription accounts only,
 after the session's first reply). Fleet gives each worker `tempo_usage.py record` as its status line, so every
-worker keeps the reading fresh. A headless run has no status line: fleet records the `rate_limit_event`s of its
+worker keeps the reading fresh (chained behind the user's own status line when they have one). A headless run has no status line: fleet records the `rate_limit_event`s of its
 stream-json log here too (`record_events`).
 
 The readings go to <cache>/usage.json (<cache> = $TEMPO_CACHE or ~/.cache/tempo), keyed by the account's config
@@ -16,8 +16,10 @@ only, its age the file's time). Per window the newest window wins, and within on
 grows until the reset), so an old event read late never lowers a newer reading.
 
 Usage: tempo_usage.py <command>
-  record               read the status-line JSON on stdin, keep its rate_limits, print a short status line
-                       (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). Never fails: a bad input prints the line anyway.
+  record [--chain <cmd>]  read the status-line JSON on stdin, keep its rate_limits, print a short status line
+                       (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). With --chain, run <cmd> (the user's own status
+                       line) through a shell with the same input and print its output unchanged instead; if it
+                       fails, prints nothing or runs past a few seconds, print the TEMPO line. Never fails.
   show [--json]        the readings for this config dir: one `USAGE: <window> <pct>% resets <time> age <s> s
                        (<source>)` line per window, or `USAGE: none`. --json prints them as an object.
 Exit 0 always for record; show exits 0.
@@ -25,6 +27,7 @@ Exit 0 always for record; show exits 0.
 import datetime as dt
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -34,6 +37,7 @@ import tempo_os  # noqa: E402
 
 WINDOWS = ("five_hour", "seven_day")
 SAME_WINDOW_S = 600  # two readings whose resets are this close are of the same window
+CHAIN_TIMEOUT_S = 3  # a chained status line slower than this is dropped for the TEMPO line
 LABELS = {"five_hour": "5h", "seven_day": "7d"}
 
 
@@ -182,10 +186,15 @@ def line(values):
     return head + ("  " + " · ".join(parts) if parts else "")
 
 
-def cmd_record():
+def cmd_record(chain=None):
     values = {}
+    raw = ""
     try:
-        data = json.loads(sys.stdin.read() or "{}")
+        raw = sys.stdin.read()
+    except Exception:
+        pass
+    try:
+        data = json.loads(raw or "{}")
         values = from_rate_limits(data.get("rate_limits") if isinstance(data, dict) else None)
         store(values, time.time(), "statusline")
     except Exception:  # a status line must print, whatever came in
@@ -195,6 +204,14 @@ def cmd_record():
             values = readings()
         except Exception:
             values = {}
+    if chain:  # the user's own status line: same input, its output unchanged; any failure falls back to ours
+        try:
+            r = subprocess.run(chain, shell=True, input=raw, capture_output=True, text=True, timeout=CHAIN_TIMEOUT_S)
+            if r.returncode == 0 and r.stdout:
+                sys.stdout.write(r.stdout)
+                return 0
+        except Exception:
+            pass
     print(line(values))
     return 0
 
@@ -216,7 +233,8 @@ def cmd_show(as_json):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["record"]:
-        return cmd_record()
+        chain = argv[argv.index("--chain") + 1] if "--chain" in argv[:-1] else None
+        return cmd_record(chain)
     if argv[:1] == ["show"]:
         return cmd_show("--json" in argv[1:])
     print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)

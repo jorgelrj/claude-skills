@@ -88,6 +88,7 @@ fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at on
   models: {}              # --model per lane, e.g. {S: sonnet}; unlisted lanes use the account default
   effort: {}              # --effort per lane, e.g. {L: high}; unlisted lanes use the account default
   keep_plugins: []        # plugins a worker keeps besides tempo; every other enabled plugin is off in it
+  chain_status_line: true # a worker shows your own status line; TEMPO records the usage readings behind it (false: the TEMPO line)
   ci_detach: true         # a headless worker ends its run at CI-WAIT; the fleet watches the PR and resumes it
   limit_retries: 4        # resumes after a usage limit before the worker stops for you
   limit_max_hours: 6      # a limit that resets later than this stops the worker for you

@@ -153,6 +153,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.models` | style | default | per lane; unset uses the account default |
 | `fleet.effort` | style | default | per lane; unset uses the account default |
 | `fleet.keep_plugins` | machine | default |  |
+| `fleet.chain_status_line` | machine | default |  |
 | `fleet.ci_detach` | ci | default |  |
 | `fleet.limit_retries` | machine | default |  |
 | `fleet.limit_max_hours` | machine | default |  |

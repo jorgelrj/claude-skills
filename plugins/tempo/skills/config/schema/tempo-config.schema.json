@@ -386,6 +386,10 @@
           "items": {"type": "string"},
           "description": "Plugins a worker keeps besides tempo (name or name@marketplace). Every other plugin you enabled is off in a worker."
         },
+        "chain_status_line": {
+          "type": "boolean",
+          "description": "true (default) a worker shows your own status line and TEMPO records the usage readings behind it; false gives workers the TEMPO line."
+        },
         "ci_detach": {
           "type": "boolean",
           "description": "true (default): a headless worker ends its run at CI-WAIT, and the fleet watches the PR and resumes it with the verdict. hc and tmux workers keep their own watcher. At CI-WAIT no worker holds a slot."

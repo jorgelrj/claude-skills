@@ -60,6 +60,7 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.permission_mode` | `bypassPermissions` | the workers' `--permission-mode`; `acceptEdits` or `default` keeps the prompts ([fleet.md](fleet.md#permission-mode)) |
 | `fleet.models`, `fleet.effort` | empty | per lane (`S`, `M`, `L`): `--model` and `--effort`; a lane not listed uses the account's default |
 | `fleet.keep_plugins` | empty | plugins a worker keeps besides tempo; every other one is turned off |
+| `fleet.chain_status_line` | `true` | a worker shows your own status line (its `statusLine` command) and TEMPO records the usage readings behind it; `false` gives workers the TEMPO status line |
 | `fleet.ci_detach` | `true` | a headless worker ends its run at CI-WAIT and the fleet watches its PR |
 | `fleet.limit_retries`, `limit_max_hours`, `limit_wait_minutes` | 4, 6, 15 | how usage limits are waited out |
 | `fleet.on_limit` | unset | a shell command run at each limit; exit 0 resumes at once |
