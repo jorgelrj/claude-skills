@@ -27,6 +27,7 @@ Issued by: orchestrator
 
 ## 8 Autopilot decisions
 - {{D-n | kind | question | choice | why, copied from decisions.md, with its SUPERSEDED note when it has one}}, or NIL
+- {{A-n | check 6 | head | Autopilot accepted (D-n): the files and their classes, copied from decisions.md §2; only for an autopilot check-6 accept (orchestrator 4.5.2), drop the line otherwise}}
 
 ## 9 Questions for the reporter
 - {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL

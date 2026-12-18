@@ -81,7 +81,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
 | REPRO-TEST | the reproduction test changed in a way the guard cannot judge | accept its current content, or treat the change as a finding |
 | COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
-| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6) | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head |
+| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6) | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |
 
 TEMPO has one approver by design: you answer every gate and escalation, merge, and run distill, sweep and config. Deploys and operations after merge, design and user-facing copy have no TEMPO agent; you or the named sources own them.
@@ -92,7 +92,7 @@ Bug reporters: TEMPO cannot reach them. The investigator's questions go into the
 
 With `--auto` (or `task.autopilot: true`), TEMPO answers its own questions with its recommendation and keeps going. Each accepted stop is logged with `tempo_state.py decide` into `decisions.md`, and Ship copies the list into the PR body, so you review them at the PR.
 
-It no longer stops for: clarify questions that have a recommendation, the Spec and the workspace plan, review loop limits, the first fix chain, and small config asks.
+It no longer stops for: clarify questions that have a recommendation, the Spec and the workspace plan, review loop limits, the first fix chain, small config asks, and an AUDIT whose only mismatches are files no review saw that a conflict resolution changed by adding only the base's lines (ADDS-ONLY) or that are bookkeeping (BOOKKEEPING), on a head QA and the integrate passed.
 
 It still stops for:
 
@@ -100,7 +100,7 @@ It still stops for:
 - NO-REPRO, BEHAVIOUR-CHANGE, OUT-OF-ORDER-DECISION and HARD-TO-UNDO;
 - a COSTLY decision, and GATE-SPEC or GATE-PLAN while the Spec or plan holds one;
 - MISSING-SOURCE, including a missing secret or test account a live check needs. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
-- a second fix chain, CI-STUCK, CHILD-STOPPED, REPRO-TEST, AUDIT, a QA loop limit, an integrate that is red at the round limit, and any open decision with no recommended option;
+- a second fix chain, CI-STUCK, CHILD-STOPPED, REPRO-TEST, any other AUDIT, a QA loop limit, an integrate that is red at the round limit, and any open decision with no recommended option;
 - GATE-EXPLAIN, when you asked for it;
 - GATE-PR: you always review and merge. A HIGH known risk opens the PR as draft and waits on you.
 

@@ -66,7 +66,13 @@ Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions aut
 - A lens counts as run only when its `review/<lens>-<round>.md` exists and an `agent start` with a known subagent id wrote it.
 - The newest reviewed head must cover H. After a rebase no reviewed head is H's ancestor, so the newest round counts, compared from where it left the base. A rebase, a doc-only change, or a CI round that changed only tests, test helpers, fixtures or CI configuration still passes, with a `NOTE:` line. Production code changed since is `UNREVIEWED`.
 
-A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). In a workspace task the accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
+Each `UNREVIEWED` file gets a `RESOLUTION:` line, from its change against the newest reviewed head:
+
+- `BOOKKEEPING`: on its own the file runs no bars (`bars` prints NONE): docs text and images, LICENSE, the docs home's `.acks.json`, `gates.no_code_paths`.
+- `ADDS-ONLY`: every line of the reviewed file is still there, byte for byte and in the same order, and every added line is one the base added to that file. A merge that keeps both sides' new tests is ADDS-ONLY.
+- `REWRITES`: anything else. A dropped, edited, re-indented or moved line, a line the resolution wrote itself, a deleted or binary file.
+
+A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`). On autopilot TEMPO does not ask when every mismatch is a check-6 file that is ADDS-ONLY or BOOKKEEPING, no lens is missing, and QA and the integrate passed on that head: the verifier replies `AUTOPILOT: ACCEPT-6`, and TEMPO records the accept as a `SMALL-ASK` decision (`--from "3.12 check 6"`), which the PR body lists. `decide` runs the review audit again and refuses it for any REWRITES file or missing lens. In a workspace task the accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into `state.json` `review_audit`, which `state.md` §4 and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
 
 
 ## QA

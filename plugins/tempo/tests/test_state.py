@@ -1305,6 +1305,102 @@ Inputs: review files · Issued by: {by}
         (child / "state.json").write_text(json.dumps(st))
         self.assertIn("REVIEWS: FAIL", self.audit(code=1))
 
+    # #198: a conflict the merge of the base resolved, classed from the file at the reviewed head.
+    COMMON = "def f():\n    return 1\n"
+    TASK = "\n\ndef task():\n    return 2\n"
+    BASE = "\n\ndef base():\n    return 3\n"
+
+    def merged(self, resolved):
+        """lib.py at the base; the task appends TASK (r1 FULL reviews it), the base appends BASE, and the merge of
+        the base into the task branch conflicts and is resolved as `resolved`; docs/.acks.json, the docs home's acks
+        file, conflicts too. Returns the merge commit."""
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\n")
+        self.git("checkout", "-q", "-b", "task", self.base)
+        (self.repo / "lib.py").write_text(self.COMMON)
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 1}\n')
+        self.base = self.commit("base with lib.py")
+        self.git("branch", "-f", "main", self.base)
+        (self.repo / "lib.py").write_text(self.COMMON + self.TASK)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 2}\n')
+        self.head = self.commit("task")
+        self.state("set", "--base-commit", self.base)
+        self.full_round(1)
+        self.git("checkout", "-q", "main")
+        (self.repo / "lib.py").write_text(self.COMMON + self.BASE)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 3}\n')
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t",
+                        "merge", "-q", "--no-ff", "--no-commit", "main"], capture_output=True, text=True)
+        (self.repo / "lib.py").write_text(resolved)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 4}\n')
+        merge = self.commit("merge the base")
+        self.assertEqual(len(self.git("rev-list", "--parents", "-n", "1", merge).split()), 3)  # a merge commit
+        self.state("set", "--base-commit", new_base)
+        return merge
+
+    def test_a_resolution_that_only_adds_the_bases_lines_is_adds_only_and_autopilot_can_accept_it(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: ADDS-ONLY lib.py | keeps all 6 reviewed lines in order and adds 4 lines, each one the base added", out)
+        self.assertIn("RESOLUTION: BOOKKEEPING docs/.acks.json | no code: alone it runs BARS: NONE", out)
+        self.assertIn("AUTOPILOT: ACCEPTABLE", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: FAIL")
+        ask = ("decide", "SMALL-ASK", "--question", "AUDIT check 6 at the merge", "--choice", "accept it",
+               "--why", "every unreviewed file is ADDS-ONLY or BOOKKEEPING")
+        self.assertIn("only an AUDIT check 6", self.refused(*ask, "--from", "1.4", "--accept-audit", "6", "--hash", merge))
+        self.assertIn("only with --accept-audit 6", self.refused(*ask, "--from", "3.12 check 6"))
+        self.state(*ask, "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge[:10])
+        dec = (self.d / "decisions.md").read_text()
+        self.assertIn("| SMALL-ASK | AUDIT check 6 at the merge | Chose: accept it |", dec)
+        self.assertIn("| From: 3.12 check 6", dec)
+        self.assertIn(f"- A-1 | ", dec)
+        self.assertIn(f"| check 6 | head {merge} | Autopilot accepted (D-1): BOOKKEEPING docs/.acks.json; ADDS-ONLY lib.py", dec)
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
+        (self.repo / "lib.py").write_text(self.COMMON + self.TASK + self.BASE + "# later\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))  # that head only
+
+    def refused(self, *args):
+        r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        return r.stderr
+
+    def assert_rewrites(self, resolved, why):
+        merge = self.merged(resolved)
+        out = self.audit(head=merge, code=1)
+        self.assertIn(f"RESOLUTION: REWRITES lib.py | {why}", out)
+        self.assertIn("AUTOPILOT: ASK (lib.py", out)
+        r = self.refused("decide", "SMALL-ASK", "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge,
+                         "--question", "q", "--choice", "c", "--why", "w")
+        self.assertIn("autopilot does not accept check 6", r)
+        self.assertFalse(self.json().get("audit_accepts"))
+        self.assertFalse(self.json().get("decisions"))
+
+    def test_a_dropped_task_line_rewrites(self):
+        self.assert_rewrites(self.COMMON + "\n\ndef task():\n" + self.BASE, "removes or changes 1 of the 6 reviewed lines")
+
+    def test_an_edit_that_keeps_the_line_count_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK.replace("return 2", "return 5") + self.BASE,
+                             "removes or changes 1 of the 6 reviewed lines")
+
+    def test_a_whitespace_only_change_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK.replace("    return 2", "\treturn 2") + self.BASE,
+                             "removes or changes 1 of the 6 reviewed lines")
+
+    def test_moved_lines_rewrite(self):
+        self.assert_rewrites(self.TASK.lstrip("\n") + "\n\n" + self.COMMON + self.BASE, "moves reviewed lines")
+
+    def test_a_line_of_the_resolutions_own_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK + self.BASE + "f = None\n", "adds 1 line the base did not add")
+
+    def test_a_missing_lens_is_never_acceptable(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        (self.d / "review" / "spec-r1.md").unlink()
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: ADDS-ONLY lib.py", out)
+        self.assertIn("AUTOPILOT: ASK (a review lens is missing)", out)
+
     def test_a_workspace_parent_owes_no_review(self):
         d = self.tmp / "repo" / ".tempo" / "W-1"
         self.d = d
