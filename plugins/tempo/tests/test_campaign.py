@@ -87,6 +87,11 @@ r["status"] = "ABORTED" if a[0] == "stop" else "RUNNING"
 r["moves"] = r.get("moves", 0) + 1
 save()
 print("STOP: %s ABORTED" % key if a[0] == "stop" else "%s  RUNNING" % key)
+if a[0] in ("answer", "resume"):
+    if len(a) > 2:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
+        print("SENT: %s %d chars to tmux:t" % (key, len(a[-1])))
+    if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") != "0":
+        print("NOTIFY: the fleet watcher runs")
 sys.exit(0)
 '''
 
@@ -1210,6 +1215,22 @@ class Failures(Base):
         self.campaign(self.plan([node("A"), node("Z")], [edge("A", "Z")], cid="camp-3"))
         self.run_main("answer", "camp-3", "Z", "--", "x", code=1)  # not started
         self.run_main("answer", "camp-3", "NOPE", "--", "x", code=3)
+
+
+    def test_answer_and_node_resume_drop_the_notify_line(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        out = self.run_main("answer", "camp-1", "A", "--", "use it")
+        self.assertNotIn("NOTIFY:", out)
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A 6 chars to tmux:t")
+        out = self.run_main("resume", "camp-1", "A", "--", "go on")
+        self.assertNotIn("NOTIFY:", out)
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A 5 chars to tmux:t")
+        out = self.run_main("resume", "camp-1", "A")  # no words: no SENT line, still no NOTIFY line
+        self.assertNotIn("NOTIFY:", out)
+        # the supervisor's own calls carry no switch: fleet's start still prints its NOTIFY line to it
+        r = tc.fleet("start", "Q-1", "--repo", self.repo)
+        self.assertIn("NOTIFY:", r.stdout)
 
 
 class Caps(Base):

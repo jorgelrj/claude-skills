@@ -12,6 +12,7 @@ fleet env). A headless "worker" drives the real tempo_state.py, so the task fold
 """
 import contextlib
 import io
+import argparse
 import json
 import os
 import re
@@ -821,8 +822,8 @@ class Hc(Base):
             tempo_fleet.tick(tempo_fleet.load("K-1"))
             self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING", status)
         self.assertEqual(self.notes().count(ASKED), 1)
-        self.fleet("answer", "K-1", "--", "again", code=1)  # not waiting: no second answer goes in
-        self.assertEqual(len(self.hc()["sent"]), 1)
+        self.fleet("answer", "K-1", "--", "again")  # a running interactive worker takes a new decision
+        self.assertEqual(len(self.hc()["sent"]), 2)
         # A new question (another file) is reported as usual.
         (d / "esc-2.md").write_text("# Escalation\n")
         self.state("wait", d, "esc-2.md")
@@ -1085,6 +1086,244 @@ class Hc(Base):
         rec = tempo_fleet.load("K-1")
         self.assertIsNone(rec.get("limit_until"))
         self.assertNotEqual(rec["status"], "LIMIT")
+
+    def live_hc(self, status="idle"):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": status, "turn": 4, "screen": ""}}}))
+
+    def test_resume_on_a_running_worker_prints_sent(self):
+        self.live_hc()
+        d = self.task("K-1")
+        self.record(terminal="t1", task="T-001", task_dir=str(d))
+        out = self.fleet("resume", "K-1", "--", "use the new path")
+        message = "/tempo:resume T-001 use the new path"
+        self.assertEqual(self.hc()["sent"], [["t1", message]])
+        lines = out.strip().splitlines()
+        self.assertTrue(lines[0].startswith("K-1  RUNNING"), lines)
+        self.assertEqual(lines[-2], f"SENT: K-1 {len(message)} chars to hc:t1")
+        self.assertEqual(lines[-1], NO_WATCHER)
+
+    def test_resume_not_sent_when_send_fails(self):
+        self.live_hc(status="blocked")  # a dialog is open: hc refuses to type into it
+        d = self.task("K-1")
+        self.record(terminal="t1", task="T-001", task_dir=str(d))
+        out = self.fleet("resume", "K-1", "--", "use the new path", code=1)
+        self.assertIn("NOT SENT: K-1 the session shows a dialog", out)
+        self.assertEqual(self.hc()["sent"], [])
+        self.assertNotIn("SENT: K-1 ", out.replace("NOT SENT: K-1", ""))
+
+    def test_resume_not_sent_when_no_live_session(self):
+        self.record(backend="headless", status="WAITING", reason="waits", session_id=None)
+        out = self.fleet("resume", "K-1", "--", "use the new path")
+        self.assertIn("NOT SENT: K-1 no live session took the words; a new run starts with them", out)
+        self.assertNotIn("\nSENT:", "\n" + out)
+
+    def test_answer_on_a_running_worker_sends_the_words(self):
+        self.live_hc()
+        d = self.task("K-1")
+        self.record(terminal="t1", task="T-001", task_dir=str(d))
+        out = self.fleet("answer", "K-1", "--", "go with b")
+        message = "/tempo:resume T-001 go with b"
+        self.assertEqual(self.hc()["sent"], [["t1", message]])
+        lines = out.strip().splitlines()
+        self.assertEqual(lines[-2], f"SENT: K-1 {len(message)} chars to hc:t1")
+        self.assertEqual(lines[-1], NO_WATCHER)
+        self.fleet("answer", "K-1", "--", "and c")  # a second decision on a running worker goes in too
+        self.assertEqual(len(self.hc()["sent"]), 2)
+        self.record(key="K-2", backend="headless", terminal=None, status="RUNNING")
+        out = self.fleet("answer", "K-2", "--", "go", code=1)
+        self.assertIn("headless", out)
+        self.assertEqual(len(self.hc()["sent"]), 2)
+
+    def test_answer_on_a_waiting_worker_prints_sent_before_notify(self):
+        self.live_hc(status="done")
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
+        out = self.fleet("answer", "K-1", "--", "take a").strip().splitlines()
+        self.assertTrue(out[-2].startswith("SENT: K-1 "), out)
+        self.assertEqual(out[-1], NO_WATCHER)
+
+    def test_answer_typed_but_supervisor_fails_is_not_reported_as_not_sent(self):
+        self.live_hc(status="done")
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
+        with mock.patch.object(tempo_fleet, "spawn_supervisor", side_effect=RuntimeError("the supervisor did not answer")):
+            with self.assertRaises(SystemExit) as cm:
+                tempo_fleet.cmd_answer(argparse.Namespace(key="K-1", text=["go"]))
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 go"]])  # the words did land
+        self.assertEqual(cm.exception.code, "tempo_fleet: the supervisor did not answer")
+
+    def test_answer_not_sent_when_send_fails(self):
+        self.live_hc(status="blocked")
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
+        out = self.fleet("answer", "K-1", "--", "go", code=1)
+        self.assertTrue(out.startswith("NOT SENT: K-1 the session shows a dialog"), out)
+
+    def test_status_row_drops_the_old_wait_text_after_an_answer(self):
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        st = tempo_fleet.task_state({"task_dir": str(d), "cwd": str(self.repo)})
+        old = "GATE-PLAN: wait for you"
+        st["next"] = old
+        stamp = time.mktime(time.strptime("2026-01-02 09:41", "%Y-%m-%d %H:%M"))
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), status="RUNNING", reason=None,
+                          answered=tempo_fleet.asked(st), answer="go", answer_at=stamp, answer_next=old)
+        row = tempo_fleet.line_of(rec, st)  # typed in; state.json still shows the question
+        self.assertTrue(row.endswith("answer sent 09:41"), row)
+        self.assertNotIn("wait for", row)
+        cleared = {**st, "status": "RUNNING", "waiting": None}  # the worker's resume ran `wait --clear`: next is kept
+        self.assertTrue(tempo_fleet.line_of(rec, cleared).endswith("answer sent 09:41"))
+        # a relaunch carries the answer: the old reason stays on the record until the launch clears it
+        queued = {**rec, "status": "RELAUNCH", "reason": "TEMPO WAITING: old question"}
+        row = tempo_fleet.line_of(queued, st)
+        self.assertTrue(row.endswith("answer queued 09:41"), row)
+        self.assertNotIn("old question", row)
+        # the worker wrote its next state: shown as before
+        moved = {**cleared, "next": "BUILD: step 2"}
+        self.assertTrue(tempo_fleet.line_of(rec, moved).endswith("BUILD: step 2"))
+        # a new question (another wait) and a reason set by stop_for_jorge show as before
+        again = {**st, "wait_seq": 5, "next": "GATE-PLAN: new question"}
+        self.assertTrue(tempo_fleet.line_of(rec, again).endswith("GATE-PLAN: new question"))
+        waiting = {**rec, "status": "WAITING", "reason": "the new reason"}
+        self.assertTrue(tempo_fleet.line_of(waiting, cleared).endswith("the new reason"))
+        # the record ended: no answer text
+        for end in ("DONE", "FAILED", "ABORTED"):
+            self.assertTrue(tempo_fleet.line_of({**rec, "status": end}, st).endswith(old), end)
+        # words given to a RUNNING worker that had no open question: its current next, never `answer sent`
+        decision = {**rec, "answered": None, "answer_next": None}
+        self.assertTrue(tempo_fleet.line_of(decision, {**cleared, "next": "BUILD: step 2"}).endswith("BUILD: step 2"))
+        # no answer on the record: the old text, as before
+        bare = {**rec, "answered": None, "answer_at": None, "answer_next": None}
+        self.assertTrue(tempo_fleet.line_of(bare, st).endswith(old))
+
+    def held_worker(self):
+        """A worker whose answer went in (typed) while state.json still shows the answered question."""
+        self.live_hc(status="done")
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
+        tempo_fleet.wake(rec, "take a", by_you=True)
+        return d
+
+    def test_status_key_details_do_not_show_the_answered_question_as_open(self):
+        d = self.held_worker()
+        st = tempo_fleet.task_state(tempo_fleet.load("K-1"))
+        out = self.fleet("status", "K-1")
+        self.assertRegex(out, r"next: answer sent \d\d:\d\d, the worker has not picked it up yet")
+        self.assertNotIn("TEMPO WAITING:", out)
+        self.assertNotIn("wait for", out)
+        self.assertIsNone(json.loads(self.fleet("status", "K-1", "--json"))["waiting_line"])
+        # a reason set since (the worker stopped on a new question): the old lines
+        tempo_fleet.update("K-1", status="WAITING", reason="TEMPO WAITING: a new one")
+        out = self.fleet("status", "K-1")
+        self.assertNotIn("has not picked it up yet", out)
+        self.assertIn("TEMPO WAITING:", out)
+        self.assertIsNotNone(json.loads(self.fleet("status", "K-1", "--json"))["waiting_line"])
+        # a new wait_seq on the state: a new question
+        tempo_fleet.update("K-1", status="RUNNING", reason=None)
+        self.state("wait", d, "--clear")
+        (d / "esc-2.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-2.md")
+        out = self.fleet("status", "K-1")
+        self.assertNotIn("has not picked it up yet", out)
+        self.assertIn("TEMPO WAITING:", out)
+        # a relaunch carries the answer
+        tempo_fleet.update("K-1", status="RELAUNCH", reason="old")
+        tempo_fleet.update("K-1", answered=tempo_fleet.asked(tempo_fleet.task_state(tempo_fleet.load("K-1"))),
+                           answer_next=tempo_fleet.task_state(tempo_fleet.load("K-1")).get("next") or "")
+        self.assertRegex(self.fleet("status", "K-1"), r"next: answer queued \d\d:\d\d, the worker has not picked it up yet")
+
+    def test_answer_hold_text_is_one_rule_for_row_and_detail(self):
+        self.held_worker()
+        rec = tempo_fleet.load("K-1")
+        st = tempo_fleet.task_state(rec)
+        hold = tempo_fleet.answer_hold(rec, st)
+        self.assertRegex(hold, r"^answer sent \d\d:\d\d$")
+        self.assertTrue(tempo_fleet.line_of(rec, st).endswith(hold))
+        self.assertIn(f"next: {hold}, the worker has not picked it up yet", self.fleet("status", "K-1"))
+        self.assertIsNone(tempo_fleet.answer_hold({**rec, "status": "DONE"}, st))
+        self.assertIsNone(tempo_fleet.answer_hold({**rec, "reason": "x"}, st))
+        self.assertIsNone(tempo_fleet.answer_hold({**rec, "answered": None}, st))
+
+    def test_wake_records_the_next_text_the_answer_went_in_with(self):
+        self.live_hc(status="done")
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), status="WAITING", reason="waits")
+        want = tempo_fleet.task_state(rec).get("next") or ""
+        tempo_fleet.wake(rec, "take a", by_you=True)
+        self.assertEqual(tempo_fleet.load("K-1")["answer_next"], want)
+        tempo_fleet.wake(tempo_fleet.load("K-1"))  # a bare wake is no answer
+        self.assertIsNone(tempo_fleet.load("K-1")["answer_next"])
+
+    def test_a_later_decision_keeps_the_hold_and_a_first_one_sets_none(self):
+        self.live_hc(status="done")
+        d = self.task("K-1")
+        rec = self.record(terminal="t1", task="T-001", task_dir=str(d), status="RUNNING")
+        tempo_fleet.wake(rec, "use the new path", by_you=True)  # no open question, no hold: nothing to hold
+        got = tempo_fleet.load("K-1")
+        self.assertIsNone(got["answered"])
+        self.assertIsNone(got["answer_next"])
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        tempo_fleet.wake(tempo_fleet.load("K-1"), "take a", by_you=True)  # answers the question: the hold is set
+        held = tempo_fleet.load("K-1")
+        self.assertTrue(held["answered"])
+        self.state("wait", d, "--clear")  # the worker's resume cleared the wait; `next` stays
+        tempo_fleet.wake(tempo_fleet.load("K-1"), "and also this", by_you=True)  # a new decision, no question open
+        again = tempo_fleet.load("K-1")
+        self.assertEqual((again["answered"], again["answer_next"]), (held["answered"], held["answer_next"]))
+        self.assertEqual(again["answer"], "and also this")
+        row = tempo_fleet.line_of(again)
+        self.assertRegex(row, r"answer sent \d\d:\d\d$")
+
+    def test_notify_line_can_be_switched_off(self):
+        # start and resume run through the CLI (their supervisors only matter for the lines they print). The answer
+        # runs in this process on its own worker with no supervisor started: a supervisor ticking on the WAITING
+        # record would move it to STALLED (the fake session is done) before the answer ran.
+        for value, shown in (("0", False), (None, True)):
+            with self.subTest(value=value):
+                key = "N-1" if shown else "N-0"
+                if value is None:
+                    self.env.pop("TEMPO_FLEET_NOTIFY_LINE", None)
+                else:
+                    self.env["TEMPO_FLEET_NOTIFY_LINE"] = value
+                self.live_hc()
+                self.record(key=key, terminal="t1", task=None, status="RUNNING")
+                started = self.fleet("start", f"S-{key}", "--repo", self.repo, "--", "add a thing")
+                resumed = self.fleet("resume", key, "--", "some words")
+                self.live_hc(status="done")
+                d = self.task(key, tid="T-" + key)
+                (d / "esc-1.md").write_text("# Escalation\n")
+                self.state("wait", d, "esc-1.md")
+                akey = "A-" + key
+                self.record(key=akey, terminal="t1", task="T-" + key, task_dir=str(d), status="WAITING", reason="waits",
+                            run_id="run1")
+                buf = io.StringIO()
+                with mock.patch.object(tempo_fleet, "spawn_supervisor", return_value=None), \
+                        mock.patch.dict(os.environ, {k: v for k, v in self.env.items()
+                                                     if k in ("TEMPO_FLEET_NOTIFY_LINE",)}), \
+                        contextlib.redirect_stdout(buf):
+                    if value is None:
+                        os.environ.pop("TEMPO_FLEET_NOTIFY_LINE", None)
+                    tempo_fleet.cmd_answer(argparse.Namespace(key=akey, text=["take a"]))
+                answered = buf.getvalue()
+                self.assertIn("SENT: ", answered)
+                for out in (started, resumed, answered):
+                    self.assertEqual("NOTIFY:" in out, shown, out)
+                    if shown:
+                        self.assertTrue(out.strip().splitlines()[-1].startswith("NOTIFY:"), out)
 
     def test_two_keys_never_share_a_terminal_name(self):
         for impl, limit in ((tempo_fleet.Hc, 32), (tempo_fleet.Tmux, None)):
