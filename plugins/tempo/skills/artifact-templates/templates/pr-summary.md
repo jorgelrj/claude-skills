@@ -4,6 +4,7 @@ Issued by: orchestrator
 ## 1 Summary
 - {{What this PR does, one line}}
 - Type: {{FEATURE | BUG-KNOWN | BUG-FEEDBACK}}
+- Not built: {{each Task Card DW-n marked NOT BUILT, one line each, as `DW-n "<the ticket's words>", because <why> (Jorge's answer)` (orchestrator 3.12), or NIL}}
 
 ## 2 Assumptions
 - {{Every assumption from the Task Card §5 and Spec §1, and each Set aside line the orchestrator kept (orchestrator 3.10.4), as "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>", or NIL}}

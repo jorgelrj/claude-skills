@@ -446,6 +446,11 @@ class Visibility(Base):
         t = tempo_dash.tasks([str(self.root)], 24)[0]
         self.assertEqual(t["criteria"], {"file": "qa/qa-r2.md", "round": 2, "met": 3, "total": 4, "unmet": ["AC-3 BLOCKED"]})
         self.assertEqual((t["section"], t["reason"]), ("needs", "done, with criteria 3/4: AC-3 BLOCKED"))
+        # #199: a Done-when step Jorge chose not to build is not met
+        (d / "qa" / "qa-r2.md").write_text(QA3.format(n=2, ac2="PASS").replace("- DW-1: STAGE. By: Ship.",
+                                                                          "- DW-1: NOT BUILT. By: Jorge's answer Q-1."))
+        self.assertEqual(tempo_dash.tasks([str(self.root)], 24)[0]["criteria"]["unmet"], ["AC-3 BLOCKED", "DW-1 NOT BUILT"])
+        (d / "qa" / "qa-r2.md").write_text(QA3.format(n=2, ac2="PASS"))
         (d / "qa-joint-r3.md").write_text("## 3 Criteria results\n- AC-1: PASS. ok\n")
         t = tempo_dash.tasks([str(self.root)], 24)[0]
         self.assertEqual((t["criteria"]["met"], t["criteria"]["total"], t["section"]), (1, 1, "done"))
