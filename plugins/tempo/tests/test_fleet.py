@@ -311,12 +311,13 @@ class Base(unittest.TestCase):
                   "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL"):
             self.env.pop(k, None)
         self.env.pop("HC_TERMINAL_ID", None)
-        self.addCleanup(self.kill_supervisors)
         # in this process too: the module functions read the registry and run the fakes
         for p in (mock.patch.dict(os.environ, self.env, clear=True),
                   mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache")):
             p.start()
             self.addCleanup(p.stop)
+        # after the patches, so it runs before they stop: while the registry is still this test's (#222)
+        self.addCleanup(self.kill_supervisors)
         tempo_fleet.Headless.proc = None
 
     def notifier_on(self):
@@ -339,7 +340,10 @@ class Base(unittest.TestCase):
     def kill_supervisors(self):
         """End this test's supervisors and workers, and only those. A record keeps the pid of a run that ended long
         ago; on a busy machine that pid soon names another process group (another test run's supervisor, or one of
-        yours), so each pid is checked against its command line before its group is killed."""
+        yours), so each pid is checked against its command line before its group is killed. It reads only this
+        test's registry: run with the patches stopped, it would kill every live supervisor of the real one (#222)."""
+        if not tempo_fleet.home().resolve().is_relative_to(self.tmp):
+            return
         for r in tempo_fleet.records():
             mine = []
             if r.get("supervisor_pid") and tempo_fleet.sup_alive(r):
@@ -436,6 +440,35 @@ class Base(unittest.TestCase):
     def calls(self):
         p = self.fake / "claude-calls.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+class CleanupKeepsTheRealRegistry(unittest.TestCase):
+    """#222: Base's cleanup ends only its own test's supervisors. Its kill_supervisors once ran after the patches
+    stopped, read the real registry and killed every live fleet supervisor on the machine."""
+
+    def test_a_live_supervisor_in_the_outer_registry_survives_a_test(self):
+        outer = Path(tempfile.mkdtemp(prefix="tempo-fleet-outer-")).resolve()
+        self.addCleanup(shutil.rmtree, outer, True)
+        sup = subprocess.Popen([PY, "-c", "import time; time.sleep(120)", "_supervise", "REAL-1"],
+                               start_new_session=True)
+        self.addCleanup(sup.wait)
+        self.addCleanup(lambda: sup.poll() is None and sup.kill())
+        (outer / "cache" / "fleet").mkdir(parents=True)
+        (outer / "cache" / "fleet" / "REAL-1.json").write_text(json.dumps(
+            {"key": "REAL-1", "status": "RUNNING", "supervisor_pid": sup.pid}))
+        with mock.patch.dict(os.environ, {"TEMPO_CACHE": str(outer / "cache")}), \
+                mock.patch.object(tempo_procs, "HOME_CACHE", outer / "cache"):
+            self.assertTrue(tempo_fleet.sup_alive(tempo_fleet.load("REAL-1")))
+
+            class Inner(Base):
+                def test_nothing(self):
+                    pass
+
+            result = unittest.TestResult()
+            Inner("test_nothing").run(result)
+            self.assertEqual(result.errors + result.failures, [])
+            time.sleep(0.2)
+            self.assertIsNone(sup.poll(), "a test's cleanup killed a supervisor of the outer (real) registry")
 
 
 class Notify(Base):
