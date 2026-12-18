@@ -15,8 +15,16 @@ Files, later wins:
                                       it: the nearest folder below the toplevel holding .tempo/config.yaml or
                                       .tempo/docs. Its docs: paths and excludes are relative to the package; its
                                       docs.home and docs.adr too (they resolve to toplevel-relative folders)
+  5c. the user notify file            ~/.config/tempo/notify.yaml ($XDG_CONFIG_HOME/tempo/notify.yaml; $TEMPO_NOTIFY_FILE
+                                      overrides both): the keys of the notify: section at its top level, secrets
+                                      included. Read after the repo layers, before the machine file
+                                      An error in it fails check and notify-settings only; any other command, resolve included, drops
+                                      the layer and prints a WARN line on stderr
   6. <repo>/.tempo/config.local.yaml  this machine's own overrides (git-ignored; a linked worktree without one
                                       uses the main checkout's), e.g. limits.max_parallel_builders: 1
+  7. env TEMPO_PUSHOVER_USER_KEY, TEMPO_PUSHOVER_APP_TOKEN, TEMPO_SLACK_WEBHOOK_URL, TEMPO_SLACK_BOT_TOKEN and
+     TEMPO_SLACK_CHANNEL set notify.pushover.user_key, .app_token, notify.slack.webhook_url, .bot_token and .channel,
+     over every file
 
 Run with `uv run tempo_config.py ...` (installs pyyaml and jsonschema on the fly)
 or `python3 tempo_config.py ...` when both are installed.
@@ -135,6 +143,13 @@ Commands:
                                          flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -
   record  --source S KEY ... [--note N]  record each key's resolved value and where it came from in
                                          .tempo/init-answers.yaml; an unchanged entry keeps its date
+  notify-settings [--reveal]             print, as JSON, {notify, files, sources, warnings}: the merged notify: block
+                                         (each secret as "<set>" unless --reveal, which only the notifier passes, through
+                                         a pipe), the files read, where each set secret came from (file:<path>,
+                                         env:<VAR> or envref:<NAME>) and warnings (the user notify file readable by
+                                         others). With no repo at --repo or the working directory it merges the defaults,
+                                         the user notify file and the env only. An invalid file or an unset ${env:NAME}:
+                                         the file and key on stderr, exit 1
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
@@ -191,6 +206,11 @@ LEGACY_HOME = "docs"  # the default before 0.46.0: still the home when no block 
 REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file's top-level docs
 HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
 BUILDING_MARK = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")  # a build in progress: the home is not active yet
+NOTIFY_SECRETS = (("pushover", "user_key"), ("pushover", "app_token"), ("slack", "webhook_url"), ("slack", "bot_token"))
+NOTIFY_ENV = {"TEMPO_PUSHOVER_USER_KEY": ("pushover", "user_key"), "TEMPO_PUSHOVER_APP_TOKEN": ("pushover", "app_token"),
+              "TEMPO_SLACK_WEBHOOK_URL": ("slack", "webhook_url"), "TEMPO_SLACK_BOT_TOKEN": ("slack", "bot_token"),
+              "TEMPO_SLACK_CHANNEL": ("slack", "channel")}
+ENV_REF = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -218,6 +238,32 @@ def schema():
         return json.load(f)
 
 
+def rule_text(err):
+    """What an error about a notify key says: the rule broken, never jsonschema's message, which quotes the
+    offending value (and that may be a secret)."""
+    v, val = err.validator, err.validator_value
+    if v == "type":
+        return "not of type " + " or ".join(f"'{t}'" for t in ([val] if isinstance(val, str) else val))
+    if v == "pattern":
+        return f"does not match {val}"
+    if v == "enum":
+        return "is not one of " + ", ".join(repr(x) for x in val)
+    if v == "minimum":
+        return f"is below {val}"
+    if v == "maximum":
+        return f"is above {val}"
+    if v in ("anyOf", "oneOf"):
+        return "is not valid under any of the given schemas"
+    if v == "additionalProperties" and isinstance(err.instance, dict):
+        props = err.schema.get("properties", {})
+        return "unknown key(s): " + ", ".join(str(k) for k in err.instance if k not in props)
+    if v == "unevaluatedProperties":
+        return "unknown key(s): " + err.message.split("(")[-1].rstrip(")").replace(" were unexpected", "").replace(" was unexpected", "")
+    if v == "required" and isinstance(err.instance, dict):
+        return "misses " + ", ".join(str(k) for k in val if k not in err.instance)
+    return f"fails {v}"
+
+
 def validate(data, path):
     """Return a list of 'path: location: message' strings."""
     full = schema()
@@ -228,16 +274,117 @@ def validate(data, path):
     for err in sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path)):
         loc = ".".join(str(p) for p in err.absolute_path) or "(top)"
         msg = err.message
-        if err.validator == "unevaluatedProperties":
+        if "notify" in [str(x) for x in err.absolute_path]:
+            msg = rule_text(err)
+        elif err.validator == "unevaluatedProperties":
             msg = "unknown key(s): " + msg.split("(")[-1].rstrip(")").replace(" were unexpected", "").replace(" was unexpected", "")
         errors.append(f"{path}: {loc}: {msg}")
     errors.extend(lint(data, path))
     return errors
 
 
+def notify_file():
+    """The user notify file: $TEMPO_NOTIFY_FILE, else $XDG_CONFIG_HOME/tempo/notify.yaml, else ~/.config/tempo/notify.yaml."""
+    given = os.environ.get("TEMPO_NOTIFY_FILE")
+    if given:
+        return Path(given).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo" / "notify.yaml"
+
+
+def validate_notify_file(data, path):
+    """The user notify file holds the keys of notify: at its top level. Return 'path: key: message' strings."""
+    full = schema()
+    validator = jsonschema.Draft202012Validator({"$schema": full["$schema"], "$defs": full["$defs"], "$ref": "#/$defs/notify"})
+    out = []
+    for err in sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.absolute_path]):
+        loc = ".".join(str(p) for p in err.absolute_path) or "(top)"
+        out.append(f"{path}: {loc}: {rule_text(err)}")
+    return out
+
+
+def load_notify_yaml(path):
+    """(data, None), or (None, error line) for the user notify file. A YAML error gives the line and column only:
+    PyYAML's snippet would quote the file, which holds secrets."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        return None, f"{path}: not valid YAML{where}"
+    except (OSError, UnicodeDecodeError):
+        return None, f"{path}: cannot be read"
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return None, f"{path}: top level SHALL be a mapping"
+    return data, None
+
+
+def notify_perm_warning(path):
+    """The WARN text (no prefix) when the user notify file is readable by group or others; POSIX only."""
+    if os.name != "posix" or not Path(path).is_file():
+        return None
+    if Path(path).stat().st_mode & 0o077:
+        return f"{path} holds secrets and is readable by others: chmod 600 {path}"
+    return None
+
+
+def committed_secrets(data, path):
+    """A literal secret under notify: in a committed file (.tempo/config.yaml, .tempo/workspace.yaml) is a finding;
+    a ${env:NAME} value passes."""
+    if Path(path).name not in (REPO_FILE.name, WORKSPACE_FILE.name):
+        return []
+    blocks = [data.get("notify")]
+    if isinstance(data.get("defaults"), dict):
+        blocks.append(data["defaults"].get("notify"))
+    if isinstance(data.get("repos"), dict):
+        blocks += [e.get("notify") for e in data["repos"].values() if isinstance(e, dict)]
+    out = []
+    for b in blocks:
+        for ch, key in NOTIFY_SECRETS:
+            v = b.get(ch, {}).get(key) if isinstance(b, dict) and isinstance(b.get(ch), dict) else None
+            if v not in (None, "") and not (isinstance(v, str) and ENV_REF.fullmatch(v)):
+                out.append(f"{path}: notify.{ch}.{key}: a secret in a committed file; put it in ~/.config/tempo/notify.yaml, "
+                           ".tempo/config.local.yaml or an env var")
+    return out
+
+
+def notify_layer(holder, path, srcs, errors, ctx):
+    """holder is a layer's mapping that may carry notify:. Note where each secret it sets comes from (a later layer
+    wins), then fill its ${env:NAME} values here, so an unset one names this file. Replaces holder['notify']."""
+    block = holder.get("notify") if isinstance(holder, dict) else None
+    if not isinstance(block, dict):
+        return
+    for ch, key in NOTIFY_SECRETS:
+        sub = block.get(ch)
+        if isinstance(sub, dict) and key in sub:
+            v = sub[key]
+            if v is None:
+                srcs.pop(f"{ch}.{key}", None)
+            elif isinstance(v, str):
+                m = ENV_REF.fullmatch(v)
+                srcs[f"{ch}.{key}"] = f"envref:{m.group(1)}" if m else f"file:{path}"
+    errs = []
+    holder["notify"] = interpolate(block, ctx, "notify", errs)
+    errors.extend(f"{path}: {e}" for e in errs)
+
+
+def redact_notify(cfg):
+    """A copy of cfg with each set secret under notify: shown as <set>."""
+    out = copy.deepcopy(cfg)
+    n = out.get("notify")
+    if isinstance(n, dict):
+        for ch, key in NOTIFY_SECRETS:
+            if isinstance(n.get(ch), dict) and n[ch].get(key) is not None:
+                n[ch][key] = "<set>"
+    return out
+
+
 def lint(data, path):
     """Rules the schema cannot express."""
-    out = []
+    out = committed_secrets(data, path)
     blocks = []
     if "workspace" in data:
         blocks.append(("defaults", data.get("defaults") or {}))
@@ -878,6 +1025,8 @@ def resolve(repo_arg):
     info = {"repo": str(repo) if repo else None, "workspace": str(ws_root) if ws_root else None,
             "repo_name": None, "files": [str(DEFAULTS_PATH)], "warnings": []}
     errors = []
+    nctx = {"workspace": info["workspace"], "repo": info["repo"]}
+    nsrc = {}  # secret key -> where it was set last; filled layer by layer, in merge order
 
     defaults = load_yaml(DEFAULTS_PATH)
     defaults.pop("version", None)
@@ -891,6 +1040,7 @@ def resolve(repo_arg):
         ws = load_yaml(wpath)
         errors += validate(ws, wpath)
         info["files"].append(str(wpath))
+        notify_layer(ws.get("defaults"), wpath, nsrc, errors, nctx)
         layers_before_tc.append(ws.get("defaults") or {})
         wdocs = {**((ws.get("defaults") or {}).get("docs") or {}), **(ws.get("docs") or {})}
         labeled.append(("workspace", copy.deepcopy({**(ws.get("defaults") or {}), **({"docs": wdocs} if wdocs else {})})))
@@ -903,6 +1053,7 @@ def resolve(repo_arg):
                 if (ws_root / entry.get("path", "")).resolve() == repo:
                     info["repo_name"] = name
                     e = {k: v for k, v in entry.items() if k not in ("path", "depends_on", "description", "docs")}
+                    notify_layer(e, wpath, nsrc, errors, nctx)
                     if entry.get("docs"):
                         doc_layers.append((repo, entry["docs"]))
                     layers_after_tc.append(e)
@@ -919,6 +1070,7 @@ def resolve(repo_arg):
             errors += validate(rc, rpath)
             rc.pop("version", None)
             labeled.append(("config", copy.deepcopy(rc)))
+            notify_layer(rc, rpath, nsrc, errors, nctx)
             if rc.get("docs"):
                 doc_layers.append((repo, rc.pop("docs")))
             layers_after_tc.append(rc)
@@ -945,10 +1097,28 @@ def resolve(repo_arg):
             if isinstance(pc.get("docs"), dict):
                 pc["docs"] = package_docs(pc["docs"], package.relative_to(repo).as_posix())
             labeled.append(("config", copy.deepcopy(pc)))
+            notify_layer(pc, ppath, nsrc, errors, nctx)
             if pc.get("docs"):
                 doc_layers.append((package, pc.pop("docs")))
             layers_after_tc.append(pc)
             info["files"].append(str(ppath))
+    upath = notify_file()  # the user's notify file: after the repo layers, before this machine's config.local.yaml
+    info["_notify_errors"] = []  # its own list: a typo in an optional notification file stops no other command
+    if upath.is_file():
+        uc, uerr = load_notify_yaml(upath)
+        uerrs = [uerr] if uerr else validate_notify_file(uc, upath)
+        layer, usrc = {"notify": uc}, dict(nsrc)
+        if not uerrs:
+            notify_layer(layer, upath, usrc, uerrs, nctx)
+        if uerrs:  # the layer is left out whole
+            info["_notify_errors"] = uerrs
+        else:
+            nsrc.clear()
+            nsrc.update(usrc)
+            labeled.append(("local", copy.deepcopy(layer)))
+            layers_after_tc.append(layer)
+        info["files"].append(str(upath))
+        info["_notify_perm"] = notify_perm_warning(upath)
     # the workspace root (no git repo) has its own machine file: the parent reads limits.max_parallel_children there
     mpath = local_file(repo) if repo else ws_root and (ws_root / LOCAL_FILE).is_file() and ws_root / LOCAL_FILE
     if mpath:
@@ -960,6 +1130,7 @@ def resolve(repo_arg):
             info["warnings"].append(f"{mpath}: docs: ignored here; the docs are shared, not per machine. "
                                     "Move the block to .tempo/config.yaml or delete it.")
         labeled.append(("local", copy.deepcopy(mc)))
+        notify_layer(mc, mpath, nsrc, errors, nctx)
         layers_after_tc.append(mc)
         info["files"].append(str(mpath))
         tracked = subprocess.run(["git", "-C", str(mpath.parents[1]), "ls-files", "--error-unmatch", str(LOCAL_FILE)],
@@ -1010,6 +1181,13 @@ def resolve(repo_arg):
         errors += adr_home_clash(merged["docs"])
     ctx ={"workspace": info["workspace"], "repo": info["repo"]}
     merged = interpolate(merged, ctx, "", errors, info["warnings"])
+    for var, (ch, key) in NOTIFY_ENV.items():  # env wins over every file; an empty variable is no override
+        if os.environ.get(var):
+            merged.setdefault("notify", {}).setdefault(ch, {})[key] = os.environ[var]
+            if (ch, key) in NOTIFY_SECRETS:  # sources names secrets only: the channel is no secret
+                nsrc[f"{ch}.{key}"] = f"env:{var}"
+    info["_notify_sources"] = {k: v for k, v in nsrc.items()
+                               if (merged.get("notify", {}).get(k.split(".")[0], {}) or {}).get(k.split(".")[1]) is not None}
     if ws and not repo:
         info["repos"] = [{"name": n, "path": str((ws_root / ws["repos"][n]["path"]).resolve()),
                           "depends_on": ws["repos"][n].get("depends_on", []) or []}
@@ -1959,6 +2137,8 @@ def key_value(cfg, key, info=None):
     if key == "docs.adr" and (cfg.get("docs") or {}).get("adr_map"):
         return cfg["docs"]["adr_map"]
     v = get_path(cfg, key)
+    if key in ("notify.%s.%s" % sk for sk in NOTIFY_SECRETS) and v not in (_UNSET, None):
+        return "<set>"  # never a secret in `keys` output or in the init record
     return None if v is _UNSET else v
 
 
@@ -2201,6 +2381,7 @@ def main(argv=None):
     rc = add("record"); rc.add_argument("keys", nargs="+")
     rc.add_argument("--source", required=True, choices=INIT_SOURCES)
     rc.add_argument("--note", help="why: the evidence for a detected value, or what a guess rests on")
+    ns = add("notify-settings"); ns.add_argument("--reveal", action="store_true", help="print the secrets (the notifier only)")
     mh = add("machine"); mh.add_argument("--format", choices=["lines", "json"], default="lines")
     a = p.parse_args(argv)
 
@@ -2209,6 +2390,12 @@ def main(argv=None):
             if a.files:
                 errs = []
                 for f in a.files:
+                    if Path(f).resolve() == notify_file().resolve():  # the user notify file: not a repo file
+                        data, yerr = load_notify_yaml(f)
+                        errs += [yerr] if yerr else validate_notify_file(data, f)
+                        if notify_perm_warning(f):
+                            print("WARN: " + notify_perm_warning(f))
+                        continue
                     data = load_yaml(f)
                     errs += validate(data, f)
                     if Path(f).name == LOCAL_FILE.name and "docs" in data:
@@ -2218,12 +2405,16 @@ def main(argv=None):
                     print("\n".join(errs)); print(f"FAIL: {len(errs)} finding(s)"); return 1
                 print(f"PASS: {len(a.files)} file(s)"); return 0
             cfg, info = resolve(a.repo)
+            if info["_notify_errors"]:
+                print("\n".join(info["_notify_errors"])); print(f"FAIL: {len(info['_notify_errors'])} finding(s)"); return 1
             if " " in (info.get("repo") or ""):
                 info["warnings"].append(f"repo path '{info['repo']}' contains a space: melos splits it on Windows; "
                                         "a checkout path without spaces avoids that")
             if info.get("repo") and sparse_checkout(info["repo"]):
                 info["warnings"].append("the checkout uses sparse-checkout: `setup` turns it off in every TEMPO worktree, "
                                         "so builders and QA see every file; a large repo's worktree takes longer to add")
+            if info.get("_notify_perm"):
+                info["warnings"].append(info["_notify_perm"])
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
             print("PASS: " + ", ".join(info["files"])); return 0
@@ -2272,12 +2463,31 @@ def main(argv=None):
                 sys.stderr.write(e + "\n")
             return 1 if errs else 0
 
+        if a.cmd == "notify-settings":
+            try:
+                cfg, info = resolve(a.repo)
+            except ConfigError as e:
+                sys.stderr.write(str(e) + "\n")
+                return 1
+            if info["_notify_errors"]:
+                sys.stderr.write("\n".join(info["_notify_errors"]) + "\n")
+                return 1
+            for w in info["warnings"]:
+                sys.stderr.write("WARN: " + w + "\n")
+            warns = ["WARN: " + info["_notify_perm"]] if info.get("_notify_perm") else []
+            block = cfg.get("notify", {}) if a.reveal else redact_notify(cfg).get("notify", {})
+            print(json.dumps({"notify": block, "files": info["files"], "sources": info["_notify_sources"],
+                              "warnings": warns}, indent=2, ensure_ascii=False))
+            return 0
+
         cfg, info = resolve(a.repo)
+        for e in info["_notify_errors"]:  # every other command runs on without the file's layer
+            sys.stderr.write(f"WARN: {e}; the notify file is ignored until fixed (tempo_config.py check)\n")
         for w in info["warnings"]:
             sys.stderr.write("WARN: " + w + "\n")
 
         if a.cmd == "resolve":
-            doc = {"config": cfg, "sources": {k: v for k, v in info.items() if not k.startswith("_")}}
+            doc = {"config": redact_notify(cfg), "sources": {k: v for k, v in info.items() if not k.startswith("_")}}
             if a.format == "json":
                 print(json.dumps(doc, indent=2, ensure_ascii=False))
             else:

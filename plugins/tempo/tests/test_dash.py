@@ -37,7 +37,7 @@ def tearDownModule():
 def script(name, *args, cache, **env):
     """Run one of the scripts as a subprocess, on a temp cache and with no owning session."""
     return subprocess.run([sys.executable, str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True,
-                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", **env})
+                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env})
 
 
 def make_task(d, status="RUNNING", **extra):

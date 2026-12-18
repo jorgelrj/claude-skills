@@ -111,7 +111,7 @@ class Ledger(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-001"
         d.mkdir(parents=True)
-        env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache")}
+        env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache"), "TEMPO_NOTIFY": "0"}
         procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_procs.py"), "adopt", "--task", str(d), "--label",
                                    f"svc{i}", "--stop", "true"], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

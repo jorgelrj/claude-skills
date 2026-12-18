@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+"""TEMPO notifier: tells Jorge, through the channels he set up, that a run waits on him. Standard library only.
+
+`tempo_state.py wait` starts `alert` detached; a scheduler (or a person) runs `tick` for the reminders.
+Channels (tempo_notify_channels.py): Pushover, Slack, the desktop banner. Settings come from
+`tempo_config.py notify-settings --reveal`, read through a pipe and never printed.
+
+Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
+  alert    <task-dir> [--seq N] [--source wait|fleet]   the first message of a wait: one per active channel, once per seq
+  close    <task-dir> --seq N                           the wait ended: cancel the Pushover receipt held for seq N only
+  tick                                                  reminders (ladder), the emergency step, retries, receipt cancels,
+                                                        the daily digest after quiet hours; one line in tick.log
+  test     [--repo R]                                   send one test message per active channel; exit 1 when one failed
+  preview  <task-dir>                                   print the alert text of the task's open wait
+  list     [--json]                                     one row per open wait, and the receipts that could not be cancelled
+  dismiss  <task-dir|task-id>                           no more reminders for this wait (a new wait alerts again)
+  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]   schedule `tick` (tempo_notify_install.py)
+  uninstall [--label L] [--scheduler launchd|systemd|cron]                           remove the scheduled job
+  status [--label L]                                    installed or not, last tick, secrets the job cannot see, failed cancels
+Python API (tempo_fleet.py): alert(task_dir, seq=None, source="wait"), event(rec, status, text), failed_cancels().
+
+Kill switches: TEMPO_NOTIFY=0 (no notifier runs), notify.enabled: false, TEMPO_FLEET_NOTIFY=0 (fleet sends only).
+Test aids: TEMPO_NOTIFY_NOW="YYYY-MM-DD HH:MM" is the clock (--at wins); TEMPO_PUSHOVER_API and TEMPO_SLACK_API move the
+channels to a stand-in server.
+Files under <cache> (TEMPO_CACHE or ~/.cache/tempo): notify/waits/<tag>.json (the wait ledger, one per task, lock <tag>.lock),
+notify/digest.json, notify/runner.json (this script and its python, rewritten by every run), notify/tick.log.
+No secret is written to any file or printed: reasons pass through channels.redact().
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_notify_channels as channels  # noqa: E402
+import tempo_os  # noqa: E402
+import tempo_procs  # noqa: E402
+
+FMT = "%Y-%m-%d %H:%M"
+STALE_CLAIM = 120      # seconds: a claim older than this belongs to a process that died
+MAX_ATTEMPTS = 3       # sends of one step on one channel, retryable failures included
+REMOTE = ("pushover", "slack")
+KIND_WORDS = {"question": "asks you", "external": "waits on a merge or someone else", "pause": "is paused, as you asked"}
+LIMITS = {"pushover": 1024, "slack": 3000, "desktop": 240}
+TITLE_LIMIT = 250
+DEFAULT_KINDS = {"question": {"alert": True, "ladder": [15, 60, 240]}, "external": {"alert": True, "ladder": [240]},
+                 "pause": {"alert": False, "ladder": []}}
+FALLBACK = {"enabled": True, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
+            "desktop": {"enabled": True}, "pushover": {"enabled": False}, "slack": {"enabled": False},
+            "kinds": DEFAULT_KINDS, "fleet": {"remote_statuses": ["BLOCKED", "STALLED", "FAILED"]}}
+_AT = None
+_SETTINGS = {}
+_REPOS = {}
+
+
+# ---------------------------------------------------------------- clock
+
+def parse_ts(s):
+    try:
+        return dt.datetime.strptime(str(s), FMT)
+    except (TypeError, ValueError):
+        return None
+
+
+def clock():
+    return parse_ts(_AT) or parse_ts(os.environ.get("TEMPO_NOTIFY_NOW")) or dt.datetime.now()
+
+
+def fmt_age(minutes):
+    m = max(0, int(minutes))
+    return f"{m} min" if m < 60 else f"{m // 60} h {m % 60} min"
+
+
+def in_quiet(now, qh):
+    """True while `now` is inside quiet_hours {start, end} (local, may cross midnight)."""
+    t = _quiet_times(qh)
+    if not t:
+        return False
+    start, end = t
+    cur = now.hour * 60 + now.minute
+    return start <= cur < end if start < end else (cur >= start or cur < end)
+
+
+def _quiet_times(qh):
+    try:
+        out = []
+        for k in ("start", "end"):
+            h, m = str(qh[k]).split(":")
+            out.append(int(h) * 60 + int(m))
+        return None if out[0] == out[1] else tuple(out)
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- paths, files
+
+def ndir():
+    return Path(tempo_procs.HOME_CACHE) / "notify"
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    tempo_os.replace(tmp, path)
+
+
+def read_json(path, default):
+    try:
+        v = json.loads(Path(path).read_text(encoding="utf-8"))
+        return v if isinstance(v, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def write_runner():
+    try:
+        write_json(ndir() / "runner.json", {"script": os.path.abspath(__file__), "python": sys.executable})
+    except OSError:
+        pass
+
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------- state and settings
+
+def read_state(d):
+    try:
+        v = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def waits_on(st, seq):
+    return bool(st) and st.get("status") == "WAITING-ON-JORGE" and bool(st.get("waiting")) \
+        and _int(st.get("wait_seq")) == _int(seq)
+
+
+def derive_kind(st):
+    k = st.get("wait_kind")
+    if k in KIND_WORDS:
+        return k
+    return "external" if st.get("waiting") == "pr.md" and st.get("stage") == "CI-WAIT" else "question"
+
+
+def repo_of(d):
+    d = str(Path(d).resolve())
+    if d not in _REPOS:
+        try:
+            r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                               timeout=15, stdin=subprocess.DEVNULL)
+            _REPOS[d] = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else d
+        except (OSError, subprocess.SubprocessError):
+            _REPOS[d] = d
+    return _REPOS[d]
+
+
+def settings_for(repo):
+    """{"notify", "files", "warnings", "error"} for `repo`, cached for this run. The JSON comes through a pipe and is never
+    printed. When it cannot be read the answer is the defaults with the desktop only, and `error` says why."""
+    key = str(repo)
+    if key not in _SETTINGS:
+        try:
+            j = json.loads(tempo_procs.cfg(repo, "notify-settings", "--reveal"))
+            if not isinstance(j.get("notify"), dict):
+                raise ValueError("no notify block")
+            _SETTINGS[key] = {"notify": j["notify"], "files": j.get("files") or [], "warnings": j.get("warnings") or [],
+                              "error": None}
+        except Exception as e:
+            why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines()
+            why = (why[-1] if why else type(e).__name__)[:300]
+            _SETTINGS[key] = {"notify": FALLBACK, "files": [], "warnings": [], "error": f"config: {why}"}
+    return _SETTINGS[key]
+
+
+def kind_policy(notify, kind):
+    d = DEFAULT_KINDS.get(kind, DEFAULT_KINDS["question"])
+    k = ((notify.get("kinds") or {}).get(kind)) or {}
+    ladder = k.get("ladder", d["ladder"])
+    return {"alert": k.get("alert", d["alert"]) is not False,
+            "ladder": sorted({int(x) for x in ladder if str(x).lstrip("-").isdigit() and int(x) > 0}) if isinstance(ladder, list) else d["ladder"]}
+
+
+# ---------------------------------------------------------------- the wait ledger
+
+class Ledger:
+    """<cache>/notify/waits/<tag>.json under <tag>.lock. Held for a read-modify-write only, never across a network call."""
+
+    def __init__(self, task_dir):
+        self.dir = Path(task_dir).resolve()
+        tag = tempo_procs.tag(self.dir)
+        self.path = ndir() / "waits" / f"{tag}.json"
+        self.lockpath = ndir() / "waits" / f"{tag}.lock"
+
+    def __enter__(self):
+        self.lockpath.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.lockpath, "a+", encoding="utf-8")
+        tempo_os.lock(self.f)
+        self.data = read_json(self.path, {})
+        for k, v in (("seq", 0), ("steps", {}), ("dismissed", False), ("receipt", None), ("cancels", []), ("logged", False)):
+            self.data.setdefault(k, v)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+    def save(self):
+        write_json(self.path, self.data)
+
+    def _park_receipt(self):
+        r = self.data.get("receipt")
+        if r and r.get("id"):
+            self.data["cancels"].append({"seq": r.get("seq", self.data["seq"]), "receipt": r["id"], "expire": r.get("expire"),
+                                         "attempts": 0, "state": "pending", "reason": ""})
+        self.data["receipt"] = None
+
+    def reset(self, seq, task):
+        """A new seq: the old receipt goes to the cancels list, everything else of the old wait is dropped."""
+        self._park_receipt()
+        self.data.update({"seq": seq, "task": task, "dir": str(self.dir), "steps": {}, "dismissed": False, "logged": False})
+
+    def sync(self, st):
+        """The ledger belongs to one task instance (state.json `task` and `started`). A different owner, or none with a `seq`
+        above the state's wait_seq (one task's seq never goes down), is another task that had this folder: reset it as a new
+        seq does. A ledger with no owner and a seq the state has reached is adopted. True when something changed."""
+        D, own = self.data, owner_of(st)
+        if D.get("owner") == own:
+            return False
+        if D.get("owner") is None and D["seq"] <= _int(st.get("wait_seq")):
+            D["owner"] = own
+            return True
+        self._park_receipt()
+        D.update({"seq": 0, "steps": {}, "dismissed": False, "logged": False, "owner": own, "task": st.get("task"),
+                  "dir": str(self.dir)})
+        D.pop("seen", None)
+        return True
+
+    def settle(self, st):
+        """The wait this ledger is for ended (cleared, ended with the task, dismissed): park its receipt."""
+        if self.data.get("receipt") and (not waits_on(st, self.data["seq"]) or self.data.get("dismissed")):
+            self._park_receipt()
+            return True
+        return False
+
+
+def owner_of(st):
+    return {"task": st.get("task"), "started": st.get("started")}
+
+
+def peek(d, st):
+    """The task's ledger as a reader sees it, without the lock: {} when it belongs to another task that had the folder."""
+    D = read_json(Ledger(d).path, {})
+    own = D.get("owner")
+    return D if (own == owner_of(st) if own is not None else _int(D.get("seq")) <= _int(st.get("wait_seq"))) else {}
+
+
+def ordkey(step):
+    """alert comes before every ladder step; a ladder step is its minute value; emergency and digest are not ordered."""
+    if step == "alert":
+        return -1
+    return int(step) if str(step).isdigit() else None
+
+
+def _live(entry, ts):
+    return entry["state"] in ("sent", "held") or (entry["state"] == "sending" and ts - entry.get("at", 0) < STALE_CLAIM)
+
+
+def claim(d, seq, task, step, channel, hold=False):
+    """(how, why): "go" (marked sending), "held" (marked held, quiet hours), or "gone" / "done" / "skip" with the reason."""
+    with Ledger(d) as L:
+        st = read_state(d)
+        if not waits_on(st, seq):
+            return "gone", f"{task} no longer waits on seq {seq}"
+        D = L.data
+        if L.sync(st):
+            L.save()
+        if D["seq"] > seq:
+            return "gone", f"{task} is past seq {seq} (ledger at {D['seq']})"
+        if D["seq"] < seq:
+            L.reset(seq, task)
+        if D["dismissed"]:
+            return "skip", f"{task} seq {seq} is dismissed"
+        ts = time.time()
+        per = D["steps"].setdefault(step, {})
+        e = per.get(channel)
+        if e:
+            if e["state"] == "sent":
+                return "done", f"{channel} already sent for seq {seq}"
+            if e["state"] == "held":
+                return "done", f"{channel} already held for seq {seq}"
+            if e["state"] == "final":
+                return "done", f"{channel} failed for good for seq {seq}"
+            if e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM:
+                return "done", f"{channel} already claimed for seq {seq}"
+            if e.get("attempts", 0) >= MAX_ATTEMPTS:
+                return "done", f"{channel} gave up after {MAX_ATTEMPTS} attempts for seq {seq}"
+        k = ordkey(step)
+        if k is not None:
+            later = [ordkey(s2) for s2, p2 in D["steps"].items() if s2 != step and ordkey(s2) is not None
+                     and p2.get(channel) and _live(p2[channel], ts)]
+            if later and k <= max(later):
+                return "done", f"{channel} step {step} is passed (step {max(later)} came first)"
+        attempts = (e or {}).get("attempts", 0)
+        if hold:
+            per[channel] = {"state": "held", "at": ts, "attempts": attempts}
+            L.save()
+            return "held", ""
+        per[channel] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": attempts}
+        L.save()
+        return "go", ""
+
+
+def finish(d, seq, step, channel, res, fleet=False, expire_in=None):
+    """Record a send's end in the ledger. Returns None when the ledger moved on, else {"first": bool}: the first record of
+    this wait for a fleet task (its log gets the WAITING since line once)."""
+    with Ledger(d) as L:
+        D = L.data
+        if D["seq"] != seq:
+            return None
+        e = D["steps"].setdefault(step, {}).setdefault(channel, {"attempts": 0})
+        e["attempts"] = e.get("attempts", 0) + 1
+        e["at"] = time.time()
+        e.pop("pid", None)
+        e["state"] = "sent" if res["ok"] else ("final" if res["final"] else "failed")
+        e["reason"] = res["reason"]
+        if res["ok"] and step == "emergency" and res.get("receipt"):
+            D["receipt"] = {"id": res["receipt"], "seq": seq,
+                            "expire": time.time() + expire_in if expire_in else None}
+        first = fleet and not D["logged"]
+        if fleet:
+            D["logged"] = True
+        L.save()
+        return {"first": first}
+
+
+def process_cancels(d, notify, only_seq=None):
+    """Cancel every pending receipt of the task's ledger (only seq N's when given). A refused cancel (4xx) is final; no network,
+    timeout, 5xx and 429 stay pending for the next tick; an expired receipt needs none. Returns the lines to show."""
+    with Ledger(d) as L:
+        todo = [dict(c) for c in L.data["cancels"] if c["state"] == "pending" and (only_seq is None or c["seq"] == only_seq)]
+    out = []
+    for c in todo:
+        if c.get("expire") and time.time() > c["expire"]:
+            new = {"state": "expired", "reason": ""}
+        else:
+            res = channels.cancel_receipt(notify, c["receipt"])
+            if res["ok"]:
+                new = {"state": "cancelled", "reason": ""}
+            elif res["final"]:
+                new = {"state": "failed", "reason": res["reason"]}
+            else:
+                new = {"state": "pending", "reason": res["reason"], "attempts": c.get("attempts", 0) + 1}
+        with Ledger(d) as L:
+            for x in L.data["cancels"]:
+                if x["receipt"] == c["receipt"] and x["seq"] == c["seq"] and x["state"] == "pending":
+                    x.update(new)
+            L.save()
+        out.append(f"cancel seq {c['seq']}: {new['state']}" + (f" ({new['reason']})" if new["reason"] else ""))
+    return out
+
+
+def failed_cancels():
+    """`<task-id> seq <N>: cancel failed: <errors> — acknowledge it in the Pushover app` for every refused cancel."""
+    out = []
+    try:
+        for f in sorted((ndir() / "waits").glob("*.json")):
+            D = read_json(f, {})
+            for c in D.get("cancels", []):
+                if c.get("state") == "failed":
+                    out.append(f"{D.get('task', f.stem)} seq {c.get('seq')}: cancel failed: {c.get('reason')} "
+                               "— acknowledge it in the Pushover app")
+    except OSError:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------- the registry and the queue
+
+def mark_seen(d, st, now):
+    """A wait with no waiting_since (its `wait` ran under an older plugin): the ledger keeps when a tick first saw its seq."""
+    seq = _int(st.get("wait_seq"))
+    with Ledger(d) as L:
+        changed = L.sync(st)
+        if (L.data.get("seen") or {}).get("seq") != seq:
+            L.data["seen"] = {"seq": seq, "at": now.strftime(FMT)}
+            changed = True
+        if changed:
+            L.save()
+
+
+def scan(now, mark=False):
+    """One entry per registered task folder: {"dir", "st", "wait", "why"}; "st" None when the folder or its state.json is gone
+    or unreadable ("why"). `mark` (a tick): note the first sight of a wait that has no waiting_since, and drop the registry
+    record of a gone task."""
+    out, seen = [], set()
+    reg = Path(tempo_procs.HOME_CACHE) / "tasks"
+    for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
+        try:
+            d = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        key = str(d.resolve()) if d.exists() else str(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        st = read_state(d)
+        why = "" if st else ("gone" if not (d / "state.json").exists() else "unreadable")
+        if mark and why == "gone":
+            try:
+                f.unlink()  # reported once: the next tick does not read it again
+            except OSError:
+                pass
+        if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
+                and event_start(d, st) is None:
+            mark_seen(d, st, now)
+        out.append({"dir": d, "st": st, "why": why, "wait": wait_info(d, st, now) if st else None})
+    ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
+    for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
+        if e["wait"]:
+            e["wait"]["label"] = str(e["dir"].resolve()) if ids.count(e["wait"]["task"]) > 1 else e["wait"]["task"]
+    return out
+
+
+def event_start(d, st):
+    """When the wait the state shows began, from the task's events.jsonl: the `at` of the first `wait` event that names the
+    waited file after the last `wait` event that cleared or named another file. A bad line is skipped. None when there is none."""
+    try:
+        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    waits = []
+    for l in lines:
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("ev") == "wait":
+            waits.append(e)
+    f = st.get("waiting")
+    last = max((i for i, e in enumerate(waits) if e.get("clear") or e.get("file") != f), default=-1)
+    for e in waits[last + 1:]:
+        if e.get("file") == f:
+            try:
+                return dt.datetime.fromisoformat(str(e["at"])).astimezone().replace(tzinfo=None, second=0, microsecond=0)
+            except (KeyError, ValueError):
+                return None
+    return None
+
+
+def wait_info(d, st, now):
+    if st.get("status") != "WAITING-ON-JORGE" or not st.get("waiting"):
+        return None
+    seq = _int(st.get("wait_seq"))
+    led = peek(d, st)
+    since = parse_ts(st.get("waiting_since")) or event_start(d, st)
+    if since is None and (led.get("seen") or {}).get("seq") == seq:
+        since = parse_ts(led["seen"].get("at"))
+    if since is None:
+        return None
+    age = max(0.0, (now - since).total_seconds() / 60)
+    stale_days = (settings_for(repo_of(d))["notify"].get("stale_after_days") or 3)
+    return {"task": st.get("task") or Path(d).name, "seq": seq, "kind": derive_kind(st), "since": since, "age": age,
+            "file": st["waiting"], "dismissed": bool(led.get("dismissed")) and led.get("seq") == seq,
+            "stale": age > float(stale_days) * 1440, "dir": Path(d)}
+
+
+def open_waits(entries):
+    return [e["wait"] for e in entries if e["wait"]]
+
+
+def queue_line(waits):
+    live = [w for w in waits if not w["dismissed"]]
+    if not live:
+        return ""
+    o = max(live, key=lambda w: w["age"])
+    return f"{len(live)} waiting, oldest {fmt_age(o['age'])} ({o['task']})"
+
+
+# ---------------------------------------------------------------- text
+
+def section(text, n):
+    m = re.search(rf"^##\s+{n}\b[^\n]*\n(.*?)(?=^##\s|\Z)", text or "", re.M | re.S)
+    return clean(m.group(1)) if m else ""
+
+
+def clean(s):
+    """The text without template placeholders ({{...}}) and blank edges."""
+    return "\n".join(l.rstrip() for l in (s or "").splitlines() if "{{" not in l).strip()
+
+
+def first_paragraph(s):
+    return (re.split(r"\n\s*\n", s.strip(), maxsplit=1)[0] if s.strip() else "").strip()
+
+
+def cut(s, n):
+    return s if len(s) <= n else s[:max(n - 1, 0)].rstrip() + "…"
+
+
+def waiting_line(d, st):
+    return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(d) / st['waiting']).as_posix()}"
+
+
+def parts(d, st):
+    """{"question", "options", "rec", "extra"}: what the wait's file says (esc question, options and recommendation, or the fallback text). All empty when it cannot be read."""
+    f = st.get("waiting") or ""
+    try:
+        text = (Path(d) / f).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        text = None
+    out = {"question": "", "options": [], "rec": "", "extra": ""}
+    if text is None:
+        return out
+    if re.match(r"esc-\d+\.md$", f):
+        out["question"] = section(text, 1)
+        out["options"] = [l.strip() for l in section(text, 4).splitlines() if re.match(r"\s*-\s*\([a-z]\)", l)]
+        out["rec"] = " ".join(section(text, 5).split())
+    elif f == "explain.md":
+        out["extra"] = first_paragraph(section(text, 2))
+    elif f == "plan.md":
+        out["extra"] = "\n".join(l.strip() for l in section(text, 7).splitlines() if l.strip())
+    elif f == "spec.md":
+        ds = [l.strip() for l in section(text, 1).splitlines() if re.match(r"\s*-\s*D-\d+", l)]
+        out["extra"] = "\n".join(ds) if ds else "approve the Spec"
+    elif f == "pr.md":
+        out["extra"] = pr_url(st)
+    else:
+        body = text.split("\n", 1)[1] if "\n" in text else ""
+        out["extra"] = clean(body)[:300].strip()
+    return out
+
+
+def pr_url(st):
+    for e in st.get("prs") or []:
+        if e.get("main"):
+            return e.get("url") or ""
+    return st.get("pr") or ""
+
+
+def fit(head, body, tail, limit, rec=""):
+    """head + body + rec + tail as lines in `limit` characters. The body (question, then options) is cut first, ending `…`;
+    then the recommendation line `rec`; the tail (resume, queue) is never cut; the head goes before the recommendation."""
+    def join(h, b, r, t):
+        return "\n".join(x for x in ("\n".join(h), b, r, "\n".join(t)) if x)
+    q, opts = body
+    ot = "\n".join(opts)
+    b = "\n".join(x for x in (q, ot) if x)
+    text = join(head, b, rec, tail)
+    if len(text) <= limit:
+        return text
+    room = limit - len(join(head, "", rec, tail)) - 1
+    if room > 0:
+        if ot and len(ot) < room:
+            qroom = room - len(ot) - 1
+            b = "\n".join(x for x in (cut(q, qroom) if qroom >= 20 else "", ot) if x)
+        else:
+            b = cut(b, room)
+        text = join(head, b, rec, tail)
+        if len(text) <= limit:
+            return text
+    for h in (head, []):
+        text = join(h, "", rec, tail)
+        if len(text) <= limit:
+            return text
+    rroom = limit - len(join([], "", "", tail)) - 1
+    if rec and rroom >= 20:
+        return join([], "", cut(rec, rroom), tail)
+    text = join([], "", "", tail)
+    return text if len(text) <= limit else cut(text, limit)
+
+
+def alert_text(d, st, kind, channel, queue="", age=None):
+    """(title, text) of the alert for one channel; `age` (minutes) marks a reminder."""
+    task = st.get("task") or Path(d).name
+    title = f"TEMPO {task}: {KIND_WORDS.get(kind, KIND_WORDS['question'])}"
+    if age is not None:
+        title += f" (waiting {fmt_age(age)})"
+    p = parts(d, st)
+    resume = [f"/tempo:resume {task} <answer>"]
+    rec = ""
+    if p["rec"]:
+        rec = f"Recommendation: {p['rec']}"
+        resume.append(f"/tempo:resume {task} yes")
+    tail = resume + ([queue] if queue else [])
+    if p["extra"]:
+        body = (p["extra"], [])
+    else:
+        body = (p["question"], p["options"])
+    if channel == "desktop":  # 240 chars: no WAITING line, no options; the question is cut before anything else
+        head = []
+        body = (p["extra"] or p["question"], [])
+        m = re.match(r"\s*\(?([a-z])\)?(?=[,.:;\s]|$)", p["rec"]) if p["rec"] else None
+        letters = {x.group(1) for o in p["options"] for x in [re.match(r"\s*-\s*\(([a-z])\)", o)] if x}
+        if m and (not letters or m.group(1) in letters):
+            rec = f"recommended: ({m.group(1)})"
+    else:
+        head = [waiting_line(d, st)]
+    return cut(title, TITLE_LIMIT), fit(head, body, tail, LIMITS.get(channel, 1024), rec)
+
+
+def first_line(d, st):
+    p = parts(d, st)
+    text = p["question"] or p["extra"] or st.get("waiting") or ""
+    return (text.strip().splitlines() or [""])[0]
+
+
+def digest_text(waits, channel, now, events=()):
+    live = [w for w in waits if not w["dismissed"]]
+    rows, stale = [], []
+    for w in sorted(live, key=lambda w: -w["age"]):
+        st = read_state(w["dir"]) or {}
+        if w["stale"]:
+            stale.append(f"{w['task']} {w['kind']} {fmt_age(w['age'])}: /tempo:notify dismiss {w.get('label', w['task'])}")
+        else:
+            rows.append(f"{w['task']} {w['kind']} {fmt_age(w['age'])}: {cut(first_line(w['dir'], st), 120)} "
+                        f"— /tempo:resume {w['task']} <answer>")
+    body = rows + (["stale:"] + stale if stale else [])
+    if events:
+        body += ["fleet, during quiet hours:"] + [f"{e['at'][11:16]} {e['key']} {e['status']}: {cut(str(e['text']), 120)}"
+                                                  for e in events]
+    q = queue_line(waits)
+    return "TEMPO digest", fit([q] if q else [], ("\n".join(body), []), [], LIMITS[channel])
+
+
+# ---------------------------------------------------------------- sending one step on one channel
+
+def result_text(res, notify):
+    if res["ok"]:
+        return "ok"
+    why = channels.redact(res["reason"] or "failed", notify)
+    why = why[:240]
+    return why if why.startswith("skipped:") else f"failed: {why}"
+
+
+def record(c, step, channel, result, fin):
+    """tempo_state.py notified (state.json and events.jsonl), and for a fleet task its log."""
+    try:
+        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), "notified", str(c["dir"]),
+                        "--seq", str(c["seq"]), "--step", step, "--channel", channel, "--result", result],
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                       env={**os.environ, "TEMPO_NOTIFY": "0"})
+    except (OSError, subprocess.SubprocessError):
+        pass
+    key = c["st"].get("fleet")
+    if key and fin is not None:
+        try:
+            lines = []
+            if fin["first"]:
+                lines.append(f"WAITING since {c['st'].get('waiting_since')} (seq {c['seq']}, {c['kind']})")
+            lines.append(f"notified via {channel} {step} {result}")
+            p = Path(tempo_procs.HOME_CACHE) / "fleet" / "logs" / f"{key}.log"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            stamp = dt.datetime.now().astimezone().strftime(FMT)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("".join(f"{stamp} {l}\n" for l in lines))
+        except OSError:
+            pass
+
+
+def deliver(c, step, channel, msg, quiet, emergency=None, hold=False):
+    """Claim, send and record one step on one channel. Returns (outcome, text): outcome ok | failed | held | skip.
+    A remote channel inside quiet hours holds the step; so does one whose digest is about to go out (`hold`): the digest
+    covers it, and every earlier step counts as passed."""
+    notify = c["notify"]
+    msg = {**msg, "silent": bool(quiet)}
+    c.setdefault("tried", set()).add((step, channel))  # a retry in the same tick would send it twice
+    if channel in REMOTE and (quiet or hold):
+        how, why = claim(c["dir"], c["seq"], c["task"], step, channel, hold=True)
+        if how == "held":
+            record(c, step, channel, "skipped: quiet hours" if quiet else "skipped: covered by the digest", None)
+            return "held", f"{channel} held ({'quiet hours' if quiet else 'the digest covers it'})"
+        return "skip", why
+    how, why = claim(c["dir"], c["seq"], c["task"], step, channel)
+    if how != "go":
+        return "skip", why
+    if channel == "config":
+        res = {"ok": False, "final": True, "reason": c["error"], "receipt": None}
+    else:
+        res = channels.send(channel, notify, msg)
+    fin = finish(c["dir"], c["seq"], step, channel, res, fleet=bool(c["st"].get("fleet")), expire_in=emergency)
+    result = result_text(res, notify)
+    record(c, step, channel, result, fin)
+    return ("ok" if res["ok"] else "failed"), f"{channel} {result}"
+
+
+def context(d, st, now, seq=None):
+    d = Path(d).resolve()
+    s = settings_for(repo_of(d))
+    seq = _int(seq if seq is not None else st.get("wait_seq"))
+    return {"dir": d, "st": st, "seq": seq, "task": st.get("task") or d.name, "kind": derive_kind(st),
+            "notify": s["notify"], "error": s["error"], "now": now}
+
+
+def active_channels(c):
+    n = c["notify"]
+    if n.get("enabled") is False:
+        return []
+    out = channels.active(n)
+    if c["error"]:
+        out = out + ["config"]
+    return out
+
+
+def base_msg(notify, channel, title, text, silent=False):
+    """The one message shape every send uses (alert, reminder, digest, fleet event, `test`): the configured Pushover sound,
+    and no priority of its own, so the channel applies `notify.pushover.priority`."""
+    p = notify.get("pushover") or {}
+    return {"title": title, "text": text, "priority": None, "sound": p.get("sound") if channel == "pushover" else None,
+            "silent": silent}
+
+
+def message(c, queue, age=None, channel="pushover"):
+    title, text = alert_text(c["dir"], c["st"], c["kind"], channel, queue, age)
+    return base_msg(c["notify"], channel, title, text)
+
+
+def send_step(c, step, queue, age=None, emergency=False, only=None, say=None, hold=(), skip=(), out=None):
+    """The step on every active channel (or `only`, minus `skip`). Returns the number sent ok; `out` gets each channel's outcome."""
+    quiet = in_quiet(c["now"], c["notify"].get("quiet_hours"))
+    sent = 0
+    for ch in active_channels(c):
+        if (only and ch not in only) or ch in skip:
+            continue
+        msg = message(c, queue, age, channel=ch if ch in LIMITS else "desktop")
+        em = None
+        if emergency and ch == "pushover":
+            p = c["notify"].get("pushover") or {}
+            msg["priority"] = 2
+            msg["retry"] = max(30, _int(p.get("emergency_retry_seconds"), 300))
+            msg["expire"] = min(10800, _int(p.get("emergency_expire_seconds"), 3600))
+            em = msg["expire"]
+        elif emergency:
+            continue
+        outcome, text = deliver(c, step, ch, msg, quiet, emergency=em, hold=ch in hold)
+        sent += outcome == "ok"
+        if out is not None:
+            out[ch] = outcome
+        if say:
+            say(outcome, text)
+    return sent
+
+
+# ---------------------------------------------------------------- commands
+
+def _off():
+    return os.environ.get("TEMPO_NOTIFY") == "0"
+
+
+def cmd_alert(d, seq=None, source="wait", say=print):
+    if _off() or (source == "fleet" and os.environ.get("TEMPO_FLEET_NOTIFY") == "0"):
+        return 0
+    d = Path(d).resolve()
+    st = read_state(d)
+    if not st:
+        say(f"alert: {d} has no state.json")
+        return 1
+    seq = _int(seq if seq is not None else st.get("wait_seq"))
+    if not waits_on(st, seq):
+        say(f"alert: {st.get('task')} no longer waits on seq {seq}")
+        return 0
+    now = clock()
+    c = context(d, st, now, seq)
+    if not kind_policy(c["notify"], c["kind"])["alert"]:
+        say(f"alert: kind {c['kind']} sends no alert")
+        return 0
+    if c["notify"].get("enabled") is False:
+        say("alert: notify.enabled is false")
+        return 0
+    q = queue_line(open_waits(scan(now))) or ""
+    send_step(c, "alert", q, say=lambda o, t: say(f"alert: {t}"))
+    if not c["error"]:  # a new seq cancels the receipt of the one before it
+        for line in process_cancels(d, c["notify"]):
+            say(f"alert: {line}")
+    return 0
+
+
+def alert(task_dir, seq=None, source="wait"):
+    """For tempo_fleet.py: the alert of a task's wait. Never raises."""
+    try:
+        cmd_alert(task_dir, seq, source, say=lambda *_: None)
+    except Exception:
+        pass
+
+
+def cmd_close(d, seq, say=print):
+    if _off():
+        return 0
+    d = Path(d).resolve()
+    st = read_state(d)
+    if waits_on(st, seq):
+        say(f"close: seq {seq} still waits")
+        return 0
+    with Ledger(d) as L:
+        if st:
+            L.sync(st)  # another task's ledger at a reused folder is reset, its receipt parked
+        ledger_seq = L.data["seq"]
+        if ledger_seq <= seq:  # this wait's receipt (or an older one's) goes to the cancels list; a newer seq's stays
+            L._park_receipt()
+            L.save()
+    if ledger_seq > seq:
+        say(f"close: seq {seq} is past (ledger at {ledger_seq})")
+    s = settings_for(repo_of(d))
+    if not s["error"]:
+        for line in process_cancels(d, s["notify"], only_seq=seq):
+            say(f"close: {line}")
+    return 0
+
+
+def cmd_tick(say=print):
+    if _off():
+        return 0
+    now = clock()
+    entries = scan(now, mark=True)
+    waits = open_waits(entries)
+    queue = queue_line(waits)
+    sent = 0
+    for e in entries:
+        d = e["dir"]
+        if e["st"] is None:
+            say(f"skip {d}: {e['why']}")
+            continue
+        st, w = e["st"], e["wait"]
+        led = peek(d, st)
+        if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
+            continue  # most registered tasks wait on nothing and have no receipt: they cost one file read
+        c = context(d, st, now)
+        with Ledger(d) as L:  # a wait that ended or was dismissed: its receipt goes to the cancels list
+            if (L.sync(st) | bool(L.data["seq"] and L.settle(st))):
+                L.save()
+        if not c["error"]:
+            for line in process_cancels(d, c["notify"]):
+                say(f"tick: {c['task']} {line}")
+        if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
+            continue
+        sent += tick_wait(c, w, queue, say)
+    sent += tick_digest(waits, now, say)
+    try:
+        ndir().mkdir(parents=True, exist_ok=True)
+        with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now().strftime(FMT)} tick: {len(waits)} waits, {sent} sent\n")
+    except OSError:
+        pass
+    say(f"tick: {len(waits)} waits, {sent} sent")
+    return 0
+
+
+def said(say, c, step, outcome, text, prefix=""):
+    """A tick line for what was sent, held or failed; a step already sent or passed is not worth a line."""
+    if outcome != "skip":
+        say(f"tick: {c['task']} {step} {prefix}{text}")
+
+
+def catch_up(c, queue, hold, say):
+    """The alert of a wait the detached alert never reached (no `alert` step and no later step on a channel): {channel: outcome}."""
+    D = peek(c["dir"], c["st"])
+    steps = D.get("steps", {}) if D.get("seq") == c["seq"] else {}
+    todo = {ch for ch in active_channels(c) if ch != "config" and not steps.get("alert", {}).get(ch)
+            and not any(ordkey(s2) is not None and per.get(ch) for s2, per in steps.items())}
+    out = {}
+    if todo:
+        send_step(c, "alert", queue, only=todo, hold=hold, out=out, say=lambda o, t: said(say, c, "alert", o, t))
+    return out
+
+
+def tick_wait(c, w, queue, say):
+    notify, kind, age = c["notify"], w["kind"], w["age"]
+    pol = kind_policy(notify, kind)
+    sent = 0
+    quiet = in_quiet(c["now"], notify.get("quiet_hours"))
+    pv = notify.get("pushover") or {}
+    em = pv.get("emergency_after_minutes")
+    hold = digest_pending(c["now"], notify)
+    if kind == "question" and "pushover" in channels.active(notify) and em is not None and age >= float(em):
+        sent += send_step(c, "emergency", queue, age, emergency=True,  # only quiet hours hold it, never the digest
+                          say=lambda o, t: said(say, c, "emergency", o, t))
+    caught = catch_up(c, queue, hold, say) if pol["alert"] else {}  # alert off: no alert step, the ladder still runs
+    sent += sum(1 for o in caught.values() if o == "ok")
+    due = [m for m in pol["ladder"] if m <= age]
+    if due:
+        step = str(max(due))
+        for ch, o in caught.items():  # the alert took this tick's place: the due step counts as passed
+            if o in ("ok", "held") and claim(c["dir"], c["seq"], c["task"], step, ch, hold=True)[0] == "held":
+                record(c, step, ch, "skipped: covered by the alert", None)
+        sent += send_step(c, step, queue, age, hold=hold, skip=set(caught), say=lambda o, t: said(say, c, step, o, t))
+    sent += retries(c, queue, age, quiet, say)
+    return sent
+
+
+def retries(c, queue, age, quiet, say):
+    """Steps that failed on a retryable class (at most 3 attempts), or whose claim is older than 2 minutes."""
+    with Ledger(c["dir"]) as L:
+        D = L.data
+        if L.sync(c["st"]):
+            L.save()
+        if D["seq"] != c["seq"]:
+            return 0
+        ts = time.time()
+        todo = [(s2, ch) for s2, per in D["steps"].items() for ch, e in per.items()
+                if (e["state"] == "failed" and e.get("attempts", 0) < MAX_ATTEMPTS)
+                or (e["state"] == "sending" and ts - e.get("at", 0) >= STALE_CLAIM)]
+    sent = 0
+    active = active_channels(c)
+    for step, ch in sorted(todo, key=lambda x: (ordkey(x[0]) is None, ordkey(x[0]) or 0)):
+        if ch not in active or ch == "config" or (ch in REMOTE and quiet) or (step, ch) in c.get("tried", ()):
+            continue
+        em = step == "emergency"
+        sent += send_step(c, step, queue, None if step == "alert" else age, emergency=em, only={ch},
+                          say=lambda o, t, s=step: said(say, c, s, o, t, "retry "))
+    return sent
+
+
+def digest_pending(now, notify):
+    """The remote channels whose digest of today goes out at this tick (the first at or after quiet_hours.end)."""
+    t = _quiet_times(notify.get("quiet_hours"))
+    if not t or in_quiet(now, notify["quiet_hours"]) or now.hour * 60 + now.minute < t[1]:
+        return ()
+    day = read_json(ndir() / "digest.json", {}).get(now.strftime("%Y-%m-%d"), {})
+    return tuple(ch for ch in channels.active(notify) if ch in REMOTE and ch not in day)
+
+
+def tick_digest(waits, now, say):
+    """One digest per active remote channel, at the first tick at or after quiet_hours.end each day (claimed per day and
+    channel, so a day's later tick sends none). Settings: those of the waits' repos and of the held events' repos, else
+    of the working directory's."""
+    sent = 0
+    # One digest per day and channel: the first repo in sorted order that has a wait or a held event gives that channel's
+    # settings for the day's digest, and it lists every repo's waits. A later repo's settings for the channel are not used.
+    repos = {repo_of(w["dir"]) for w in waits} | {e["repo"] for e in held_events(now) if e.get("repo")}
+    for repo in sorted(repos or {repo_of(Path.cwd())}):
+        s = settings_for(repo)
+        n = s["notify"]
+        t = _quiet_times(n.get("quiet_hours"))
+        if not t or n.get("enabled") is False or s["error"]:
+            continue
+        if in_quiet(now, n["quiet_hours"]) or now.hour * 60 + now.minute < t[1]:
+            continue
+        for ch in channels.active(n):
+            if ch in REMOTE:
+                sent += send_digest(waits, n, ch, now, say)
+    return sent
+
+
+def _held_lock():
+    ndir().mkdir(parents=True, exist_ok=True)
+    f = open(ndir() / "digest.lock", "a+", encoding="utf-8")
+    tempo_os.lock(f)
+    return f
+
+
+def held_events(now):
+    """The fleet events held in quiet hours, newer than 7 days (<cache>/notify/held.json)."""
+    keep = now - dt.timedelta(days=7)
+    return [e for e in read_json(ndir() / "held.json", []) if isinstance(e, dict) and (parse_ts(e.get("at")) or now) >= keep]
+
+
+def hold_event(now, key, status, text, repo):
+    f = _held_lock()
+    try:
+        data = held_events(now) + [{"at": now.strftime(FMT), "key": key, "status": status, "text": str(text), "repo": repo,
+                                    "listed": []}]
+        write_json(ndir() / "held.json", data)
+    finally:
+        f.close()
+
+
+def mark_listed(now, channel, events):
+    f = _held_lock()
+    try:
+        ids = {(e["at"], e["key"], e["status"], e["text"]) for e in events}
+        data = held_events(now)
+        for e in data:
+            if (e.get("at"), e.get("key"), e.get("status"), e.get("text")) in ids and channel not in e.setdefault("listed", []):
+                e["listed"].append(channel)
+        write_json(ndir() / "held.json", data)
+    finally:
+        f.close()
+
+
+def digest_claim(date, channel):
+    path = ndir() / "digest.json"
+    ndir().mkdir(parents=True, exist_ok=True)
+    lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
+    try:
+        tempo_os.lock(lock)
+        data = read_json(path, {})
+        for k in [k for k in data if k < (dt.datetime.strptime(date, "%Y-%m-%d") - dt.timedelta(days=7)).strftime("%Y-%m-%d")]:
+            del data[k]
+        e = data.setdefault(date, {}).get(channel)
+        ts = time.time()
+        if e:
+            if e["state"] in ("sent", "final") or (e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM) \
+                    or e.get("attempts", 0) >= MAX_ATTEMPTS:
+                return False
+        data[date][channel] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": (e or {}).get("attempts", 0),
+                               "reason": ""}
+        write_json(path, data)
+        return True
+    finally:
+        lock.close()
+
+
+def digest_finish(date, channel, res):
+    lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
+    try:
+        tempo_os.lock(lock)
+        path = ndir() / "digest.json"
+        data = read_json(path, {})
+        e = data.setdefault(date, {}).setdefault(channel, {"attempts": 0})
+        e["attempts"] = e.get("attempts", 0) + 1
+        e["at"] = time.time()
+        e.pop("pid", None)
+        e["state"] = "sent" if res["ok"] else ("final" if res["final"] else "failed")
+        e["reason"] = res["reason"]
+        write_json(path, data)
+    finally:
+        lock.close()
+
+
+def send_digest(waits, notify, channel, now, say):
+    date = now.strftime("%Y-%m-%d")
+    if not digest_claim(date, channel):
+        return 0
+    live = [w for w in waits if not w["dismissed"]]
+    events = [e for e in held_events(now) if channel not in e.get("listed", [])]
+    if not live and not events:  # nothing to say at the first tick of the day: no digest, and the day's claim is spent
+        digest_finish(date, channel, {"ok": True, "final": True, "reason": "", "receipt": None})
+        return 0
+    title, text = digest_text(waits, channel, now, events)
+    res = channels.send(channel, notify, base_msg(notify, channel, title, text))
+    digest_finish(date, channel, res)
+    if res["ok"] and events:
+        mark_listed(now, channel, events)
+    say(f"tick: digest {channel} {result_text(res, notify)}")
+    if not res["ok"] and res["final"]:
+        try:
+            with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
+                f.write(f"{dt.datetime.now().strftime(FMT)} digest {channel}: {result_text(res, notify)}\n")
+        except OSError:
+            pass
+    return 1 if res["ok"] else 0
+
+
+def cmd_test(repo, say=print):
+    repo = repo or repo_of(Path.cwd())
+    s = settings_for(repo)
+    if s["error"]:
+        say(f"FAILED: {s['error']}")
+        return 1
+    n = s["notify"]
+    for line in s["warnings"]:
+        say(line)
+    for f in s["files"]:
+        say(f"read {f}")
+    sl = n.get("slack") or {}
+    if channels.slack_mode(n) == "bot" and sl.get("webhook_url"):
+        say("slack: both webhook_url and bot_token are set; the bot is used")
+    if n.get("enabled") is False:
+        say("notify.enabled is false: nothing is sent")
+        return 0
+    act = channels.active(n)
+    if not any(ch in REMOTE for ch in act):
+        say('no Pushover or Slack channel is set: see the README section "Notifications"')
+    bad = 0
+    for ch in act:
+        res = channels.send(ch, n, base_msg(n, ch, "TEMPO notification test", "TEMPO notification test"))
+        lab = channels.label(ch, n)
+        if res["ok"]:
+            say(f"{lab}: OK")
+        elif res["reason"].startswith("skipped:"):
+            say(f"{lab}: {res['reason']}")
+        else:
+            h = channels.hint(res["reason"])
+            say(f"{lab}: FAILED: {res['reason']}" + (f" — {h}" if h else ""))
+            bad += 1
+    return 1 if bad else 0
+
+
+def find_tasks(arg, now):
+    """The task folders `arg` names: a folder wins; else every registered task whose id or folder name is `arg`. Several of them
+    (ids restart per repo): the ones that wait, or the first when none does."""
+    p = Path(arg)
+    if p.is_dir() and (p / "state.json").exists():
+        return [p.resolve()]
+    hits = [e for e in scan(now) if e["st"] and (e["st"].get("task") == arg or e["dir"].name == arg)]
+    if len(hits) > 1:
+        waiting = [e for e in hits if e["wait"]]
+        hits = waiting if waiting else hits[:1]
+    return [e["dir"].resolve() for e in hits]
+
+
+def refuse_several(arg, dirs, say):
+    say(f"{arg} names several waiting tasks; give the folder:")
+    for d in dirs:
+        say(str(d))
+    return 1
+
+
+def cmd_preview(arg, say=print):
+    now = clock()
+    dirs = find_tasks(arg, now)
+    if len(dirs) > 1:
+        return refuse_several(arg, dirs, say)
+    d = dirs[0] if dirs else None
+    st = read_state(d) if d else None
+    if not st or not st.get("waiting"):
+        say(f"{arg} waits on nothing")
+        return 1
+    w = wait_info(d, st, now)
+    q = queue_line(open_waits(scan(now))) if w else ""
+    title, text = alert_text(d, st, derive_kind(st), "pushover", q)
+    say(title)
+    say("")
+    say(text)
+    return 0
+
+
+def cmd_list(as_json, say=print):
+    now = clock()
+    ws = open_waits(scan(now))
+    rows = [{"task": w["task"], "label": w.get("label", w["task"]), "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
+             "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else "")} for w in ws]
+    fails = failed_cancels()
+    if as_json:
+        say(json.dumps({"waits": rows, "cancel_failed": fails}, indent=1))
+        return 0
+    if not rows:
+        say("list: no open waits")
+    for r in rows:
+        say("  ".join(x for x in (r["label"], r["kind"], r["age"], r["file"], r["mark"]) if x))
+    for line in fails:
+        say(line)
+    return 0
+
+
+def cmd_dismiss(arg, say=print):
+    now = clock()
+    dirs = find_tasks(arg, now)
+    if len(dirs) > 1:
+        return refuse_several(arg, dirs, say)
+    d = dirs[0] if dirs else None
+    st = read_state(d) if d else None
+    if not st:
+        say(f"dismiss: no task {arg}")
+        return 1
+    if not st.get("waiting") or st.get("status") != "WAITING-ON-JORGE":
+        say(f"dismiss: {st.get('task')} waits on nothing")
+        return 1
+    seq = _int(st.get("wait_seq"))
+    with Ledger(d) as L:
+        L.sync(st)
+        if L.data["seq"] < seq:
+            L.reset(seq, st.get("task"))
+        L.data["task"] = st.get("task")
+        L.data["dismissed"] = True
+        L._park_receipt()
+        L.save()
+    s = settings_for(repo_of(d))
+    if not s["error"]:
+        process_cancels(d, s["notify"])
+    say(f"dismissed {st.get('task')} seq {seq}")
+    return 0
+
+
+def event(rec, status, text):
+    """For tempo_fleet.py: a fleet event. The desktop banner always, Pushover and Slack for the statuses of
+    notify.fleet.remote_statuses. Never raises."""
+    try:
+        if _off() or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" or not (rec.get("fleet") or {}).get("notify", True):
+            return
+        s = settings_for(repo_of(rec.get("cwd") or os.getcwd()))
+        n = s["notify"]
+        if n.get("enabled") is False:
+            return
+        now = clock()
+        quiet = in_quiet(now, n.get("quiet_hours"))
+        remote = str(status).upper() in [str(x).upper() for x in (n.get("fleet") or {}).get("remote_statuses", [])]
+        if remote and quiet and any(ch in REMOTE for ch in channels.active(n)):  # held for the next digest, not sent
+            hold_event(now, rec["key"], str(status).upper(), text, repo_of(rec.get("cwd") or os.getcwd()))
+        for ch in channels.active(n):
+            if ch in REMOTE and (not remote or quiet):
+                continue
+            channels.send(ch, n, base_msg(n, ch, f"TEMPO fleet {rec['key']}", str(text), quiet))
+    except Exception:
+        pass
+
+
+def main(argv=None):
+    global _AT
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ("install", "uninstall", "status"):
+        import tempo_notify_install
+        code = tempo_notify_install.main(argv)
+        if code == 0 and (argv[0] == "status" or (argv[0] == "install" and "--dry-run" not in argv)):
+            write_runner()  # a refused install, a dry run and an uninstall write nothing
+        return code
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--at", help='the clock, "YYYY-MM-DD HH:MM" (beats TEMPO_NOTIFY_NOW)')
+    p = argparse.ArgumentParser(prog="tempo_notify.py", description="TEMPO notifier")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    x = sp.add_parser("alert", parents=[common]); x.add_argument("dir"); x.add_argument("--seq", type=int)
+    x.add_argument("--source", choices=["wait", "fleet"], default="wait")
+    x = sp.add_parser("close", parents=[common]); x.add_argument("dir"); x.add_argument("--seq", type=int, required=True)
+    sp.add_parser("tick", parents=[common])
+    x = sp.add_parser("test", parents=[common]); x.add_argument("--repo")
+    x = sp.add_parser("preview", parents=[common]); x.add_argument("dir")
+    x = sp.add_parser("list", parents=[common]); x.add_argument("--json", action="store_true")
+    x = sp.add_parser("dismiss", parents=[common]); x.add_argument("task")
+    a = p.parse_args(argv)
+    write_runner()
+    _AT = a.at
+    try:
+        if a.cmd == "alert":
+            return cmd_alert(a.dir, a.seq, a.source)
+        if a.cmd == "close":
+            return cmd_close(a.dir, a.seq)
+        if a.cmd == "tick":
+            return cmd_tick()
+        if a.cmd == "test":
+            return cmd_test(a.repo)
+        if a.cmd == "preview":
+            return cmd_preview(a.dir)
+        if a.cmd == "list":
+            return cmd_list(a.json)
+        return cmd_dismiss(a.task)
+    except Exception as e:
+        print(f"tempo_notify: {a.cmd}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

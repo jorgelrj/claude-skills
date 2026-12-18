@@ -179,6 +179,31 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.usage_max_pct` | machine | default | plan usage percent per window at which the campaign waits (LIMIT) |
 | `campaign.usage_stale_minutes` | machine | default |  |
 | `campaign.limit_max_waits` | machine | default |  |
+| `notify.enabled` | machine | default |  |
+| `notify.tick_minutes` | machine | default |  |
+| `notify.quiet_hours` | machine | default |  |
+| `notify.stale_after_days` | machine | default |  |
+| `notify.desktop.enabled` | machine | default |  |
+| `notify.pushover.enabled` | machine | default |  |
+| `notify.pushover.user_key` | machine | default |  |
+| `notify.pushover.app_token` | machine | default |  |
+| `notify.pushover.priority` | machine | default |  |
+| `notify.pushover.sound` | machine | default |  |
+| `notify.pushover.emergency_after_minutes` | machine | default |  |
+| `notify.pushover.emergency_retry_seconds` | machine | default |  |
+| `notify.pushover.emergency_expire_seconds` | machine | default |  |
+| `notify.slack.enabled` | machine | default |  |
+| `notify.slack.webhook_url` | machine | default |  |
+| `notify.slack.bot_token` | machine | default |  |
+| `notify.slack.channel` | machine | default |  |
+| `notify.slack.mention` | machine | default |  |
+| `notify.kinds.question.alert` | machine | default |  |
+| `notify.kinds.question.ladder` | machine | default |  |
+| `notify.kinds.external.alert` | machine | default |  |
+| `notify.kinds.external.ladder` | machine | default |  |
+| `notify.kinds.pause.alert` | machine | default |  |
+| `notify.kinds.pause.ladder` | machine | default |  |
+| `notify.fleet.remote_statuses` | machine | default |  |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |
 | `distill.archive_days` | style | default | |

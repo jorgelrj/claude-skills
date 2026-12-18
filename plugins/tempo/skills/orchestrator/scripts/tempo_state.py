@@ -166,7 +166,13 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  (an order issued again after DONE starts a new timed run)
   wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
                                                  and prints, last, the line the question to Jorge starts with:
-                                                 TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>)
+                                                 TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>).
+                                                 A new wait sets waiting_since and wait_kind (--kind question|external|pause;
+                                                 else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
+                                                 alert, detached; --clear removes them and notified_via, and starts close
+  notified  <dir> --seq N --step S --channel C --result R
+                                                 (tempo_notify.py's record of one send: notified_via and events.jsonl; prints
+                                                 `stale` and records nothing when the task no longer waits on seq N)
   wait      <dir>                              (print that line again for the open wait, changing nothing: a reminder
                                                  repeats it. Exit 1 when the task waits on nothing)
   agent     <dir> start ID --label L --output PATH [--prompt FILE]
@@ -187,6 +193,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -220,6 +227,7 @@ STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE"]
 ENDED = ("DONE", "FAILED", "ABORTED")
 RESULTS = ["PASS", "FAIL", "BLOCKED"]
 WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
+WAIT_KINDS = ["question", "external", "pause"]  # what a wait is for: the notifier words and paces each one
 # A label or output left with a template hole: "scout-", "explore/.md", "<LENS>".
 UNFILLED = re.compile(r"<[A-Za-z_-]+>|\{[A-Za-z_]+\}|[-_/]$|(^|/)\.md$|[-_]\.md$")
 # Stops autopilot never accepts (orchestrator 4.5.1). decide refuses them, a LOOP-LIMIT while the last log is a QA
@@ -1228,6 +1236,22 @@ def claim_more(root, key, owner=0):
         n += 1
 
 
+def start_notifier(d, what, seq):
+    """Start `tempo_notify.py alert|close <dir> --seq N` and return at once: `wait` never blocks on a channel. Nothing it
+    does or prints reaches this command's output, and an error starting it is swallowed. TEMPO_NOTIFY=0: no notifier;
+    TEMPO_NOTIFY_SYNC=1: it runs to its end first (tests)."""
+    if os.environ.get("TEMPO_NOTIFY") == "0":
+        return
+    args = [sys.executable, str(Path(__file__).resolve().with_name("tempo_notify.py")), what, str(d), "--seq", str(seq)]
+    try:
+        if os.environ.get("TEMPO_NOTIFY_SYNC") == "1":
+            subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        else:
+            tempo_os.spawn(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -1285,6 +1309,10 @@ def main(argv=None):
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
+    wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
+    nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
+    nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
+    nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
     ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
@@ -1334,6 +1362,7 @@ def main(argv=None):
             looked = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None, e["url"])
                                         for e in todo])["prs"]
     closed = None  # agent ids this command took off the in-flight list
+    notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
     note = None  # the limit line `log` prints after the STATE line
     try:  # one command at a time reads, changes and writes a task's state: parallel updates lost each other's change
         lock = open(d / ".state.lock", "w", encoding="utf-8")
@@ -1386,6 +1415,13 @@ def main(argv=None):
         if not st.get("waiting"):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
         print(waiting_line(d, st)); return 0
+    if a.cmd == "notified":  # the notifier's record of one send (tempo_notify.py); a wait that moved on drops it
+        if (st.get("status") != "WAITING-ON-JORGE" or not st.get("waiting")
+                or int(st.get("wait_seq") or 0) != a.seq):
+            print("stale"); return 0
+        st.setdefault("notified_via", []).append({"at": now(), "seq": a.seq, "step": a.step,
+                                                  "channel": a.channel, "result": a.result})
+        save(d, st); emit(st); print("ok"); return 0
     if a.cmd == "set":
         past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
@@ -1569,11 +1605,20 @@ def main(argv=None):
             cur.pop("finished", None)
     elif a.cmd == "wait":
         if a.clear:
+            if st.get("waiting") and int(st.get("wait_seq") or 0):
+                notify_job = ("close", int(st["wait_seq"]))
+            for k in ("waiting_since", "wait_kind", "notified_via"):
+                st.pop(k, None)
             st["waiting"], st["status"] = None, "RUNNING"
         elif a.file:
             if st.get("status") != "WAITING-ON-JORGE" or st.get("waiting") != a.file:
                 # a new question (or the same file asked again after an answer): the fleet tells them apart by it
                 st["wait_seq"] = int(st.get("wait_seq") or 0) + 1
+                at = os.environ.get("TEMPO_NOTIFY_NOW", "")  # the notifier's test clock stamps the wait too
+                st["waiting_since"] = at if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at) else now()
+                st["wait_kind"] = a.kind or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
+                st.pop("notified_via", None)  # the history of an earlier question is not this one's
+                notify_job = ("alert", st["wait_seq"])
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
             sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
@@ -1788,6 +1833,8 @@ def main(argv=None):
     emit(st)
     if lock:
         lock.close()  # a teardown can take 90 s: never under the lock
+    if notify_job:
+        start_notifier(d, *notify_job)
     print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
     if note:
         print(note)
