@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Local stand-in for Pushover and Slack, a dev fixture for the notifier tests and QA.
+
+  python3 notify_standin.py --port <n|0> --log <jsonl> [--mode <mode>]
+      prints `STANDIN READY <port>` once listening (--port 0 picks a free port)
+  python3 notify_standin.py --write-stubs <bin> --log <jsonl>
+      writes executable `osascript` and `notify-send` stubs that append {"argv": [...]} to the log
+
+Paths: /1/messages.json and /1/receipts/<r>/cancel.json (Pushover), /api/chat.postMessage (Slack bot),
+anything else (e.g. /hooks/T0/B0/QA) is a Slack webhook; mode `redirect` answers every endpoint 302 to
+/_elsewhere, which logs whatever it gets. POST /_mode with {"mode": m, "only": prefix|null}
+switches the mode, for every path or only the paths starting with `only`.
+Each request appends one JSON line {at, method, path, headers, form, json, body, mode}; the Authorization
+header is logged as `Bearer <redacted>` and the form fields token and user as `<redacted>`.
+"""
+import argparse
+import json
+import os
+import stat
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+MODES = ("ok", "pushover-4xx", "http-500", "http-429", "slow", "slack-not-in-channel",
+         "slack-invalid-auth", "webhook-no-service", "redirect")
+STATE = {"mode": "ok", "only": None}
+LOCK = threading.Lock()
+LOG = None
+SLOW_SECONDS = 15
+
+
+def kind(path):
+    if path.startswith("/1/"):
+        return "pushover"
+    if path.startswith("/api/"):
+        return "slack"
+    return "webhook"
+
+
+def effective_mode(path):
+    mode, only = STATE["mode"], STATE["only"]
+    if path == "/_elsewhere":
+        return "ok"
+    if only and not path.startswith(only):
+        return "ok"
+    applies = {"pushover-4xx": "pushover", "slack-not-in-channel": "slack",
+               "slack-invalid-auth": "slack", "webhook-no-service": "webhook"}
+    if mode in applies and applies[mode] != kind(path):
+        return "ok"
+    return mode
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body, ctype="application/json", extra=None):
+        data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply(404, "not found", "text/plain")
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        path = urlsplit(self.path).path
+        if path == "/_mode":
+            try:
+                req = json.loads(raw)
+                if req.get("mode") not in MODES:
+                    raise ValueError("unknown mode")
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            with LOCK:
+                STATE["mode"], STATE["only"] = req["mode"], req.get("only")
+            return self.reply(200, {"ok": True})
+        ctype = self.headers.get("Content-Type", "")
+        form, js = None, None
+        if "application/x-www-form-urlencoded" in ctype:
+            form = {k: (v[0] if len(v) == 1 else v) for k, v in parse_qs(raw, keep_blank_values=True).items()}
+            for k in ("token", "user"):
+                if k in form:
+                    form[k] = "<redacted>"
+        elif "json" in ctype:
+            try:
+                js = json.loads(raw)
+            except ValueError:
+                js = None
+        headers = {k: v for k, v in self.headers.items()}
+        for k in list(headers):
+            if k.lower() == "authorization":
+                headers[k] = "Bearer <redacted>"
+        mode = effective_mode(path)
+        body_log = raw
+        if form is not None:
+            body_log = "&".join(f"{k}={v}" for k, v in form.items() if isinstance(v, str))
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "method": "POST", "path": path, "headers": headers,
+                 "form": form, "json": js, "body": body_log, "mode": mode}
+        with LOCK:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        self.answer(path, mode, raw, ctype)
+
+    def answer(self, path, mode, raw, ctype):
+        k = kind(path)
+        if mode == "redirect":
+            return self.reply(302, "moved", "text/plain", extra={"Location": "/_elsewhere"})
+        if mode == "http-500":
+            return self.reply(500, {"error": "server error"})
+        if mode == "http-429":
+            return self.reply(429, {"error": "rate limited"}, extra={"Retry-After": "1"})
+        if mode == "slow":
+            time.sleep(SLOW_SECONDS)
+        if mode == "pushover-4xx":
+            return self.reply(400, {"status": 0, "errors": ["user key is invalid"]})
+        if mode == "slack-not-in-channel":
+            return self.reply(200, {"ok": False, "error": "not_in_channel"})
+        if mode == "slack-invalid-auth":
+            return self.reply(200, {"ok": False, "error": "invalid_auth"})
+        if mode == "webhook-no-service":
+            return self.reply(404, "no_service", "text/plain")
+        if k == "pushover":
+            if "/receipts/" in path:
+                return self.reply(200, {"status": 1})
+            fields = parse_qs(raw)
+            out = {"status": 1, "request": "rQA"}
+            if (fields.get("priority") or [""])[0] == "2":
+                out["receipt"] = "rcQA"
+            return self.reply(200, out)
+        if k == "slack":
+            return self.reply(200, {"ok": True, "channel": "D0QA", "ts": "1.1"})
+        return self.reply(200, "ok", "text/plain")
+
+
+def write_stubs(bindir, log):
+    os.makedirs(bindir, exist_ok=True)
+    for name in ("osascript", "notify-send"):
+        p = os.path.join(bindir, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(f"#!{sys.executable}\nimport json, sys\n"
+                    f"open({log!r}, 'a').write(json.dumps({{'argv': [{name!r}] + sys.argv[1:]}}) + '\\n')\n")
+        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def main():
+    global LOG
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--log", required=True)
+    ap.add_argument("--mode", default="ok", choices=MODES)
+    ap.add_argument("--write-stubs", metavar="BIN")
+    a = ap.parse_args()
+    LOG = a.log
+    if a.write_stubs:
+        write_stubs(a.write_stubs, a.log)
+        return 0
+    STATE["mode"] = a.mode
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv.daemon_threads = True
+    print(f"STANDIN READY {srv.server_address[1]}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
