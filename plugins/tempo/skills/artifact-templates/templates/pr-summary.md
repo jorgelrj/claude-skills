@@ -4,6 +4,7 @@ Issued by: orchestrator
 ## 1 Summary
 - {{What this PR does, one line}}
 - Type: {{FEATURE | BUG-KNOWN | BUG-FEEDBACK}}
+- Not built: {{each Task Card DW-n marked NOT BUILT, one line each, as `DW-n "<the ticket's words>", because <why> (Jorge's answer)` (orchestrator 3.12), or NIL}}
 
 ## 2 Assumptions
 - {{Every assumption from the Task Card §5 and Spec §1, and each Set aside line the orchestrator kept (orchestrator 3.10.4), as "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>", or NIL}}
@@ -16,6 +17,7 @@ Issued by: orchestrator
 
 ## 5 Findings left open
 - {{F-n, severity, reason; known risks after the review hard stop with their follow-up}}, or NIL
+- Review rounds: {{the `Review rounds:` line of state.md §4, copied whole, its `(<n> failed only on fix-introduced findings)` part included (orchestrator 3.10.1)}}
 
 ## 6 How to verify
 - {{exact command or manual step}}
@@ -27,6 +29,7 @@ Issued by: orchestrator
 
 ## 8 Autopilot decisions
 - {{D-n | kind | question | choice | why, copied from decisions.md, with its SUPERSEDED note when it has one}}, or NIL
+- {{A-n | check 6 | head | Autopilot accepted (D-n): the files and their classes, copied from decisions.md §2; only for an autopilot check-6 accept (orchestrator 4.5.2), drop the line otherwise}}
 
 ## 9 Questions for the reporter
 - {{Each question from hypotheses.md §6 not yet answered, for Jorge to relay}}, or NIL

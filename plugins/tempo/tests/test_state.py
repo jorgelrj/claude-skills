@@ -217,6 +217,37 @@ class Counters(Base):
         self.state("set", "--stage", "DONE")
         self.assertEqual(set(self.json()["counters"]), set(OLD_STATE["counters"]))
 
+    @staticmethod
+    def findings(*found, left=()):
+        """A findings file with the given (severity, problem) §2 findings; `left` names the F-n left open in §5."""
+        body = "\n".join(f"### F-{i}: {sev} · `app.py:1` · Lens: CORRECTNESS · Owner: WO-01\n- Problem: {problem}\n"
+                         for i, (sev, problem) in enumerate(found, 1))
+        return (f"# Findings: T-001 / R1\n\n## 2 Confirmed findings\n{body}\n## 5 Left open\n"
+                + "".join(f"- {f}: a docs finding\n" for f in left) + "\n## 6 Result\n- FAIL\n")
+
+    def test_a_round_failed_only_on_fix_introduced_findings_counts_and_is_reported_apart(self):
+        self.init()  # #201: limit 3, one extension; round 3 fails only on what the round 2 fix introduced
+        self.state("set", "--stage", "REVIEW")
+        (self.d / "findings-r1.md").write_text(self.findings(("MEDIUM", "a design gap. NIL")))
+        (self.d / "findings-r2.md").write_text(self.findings(("MEDIUM", "a missed check. NIL"), ("LOW", "INTRODUCED BY r1 F-1")))
+        (self.d / "findings-r3.md").write_text(self.findings(("MEDIUM", "the r2 fix broke Save. INTRODUCED BY r2 F-1"),
+                                                             ("LOW", "a docs list. NIL"), left=["F-2"]))
+        for n in (1, 2, 3):
+            self.review_round()
+            self.state("log", "REVIEW", f"findings-r{n}.md", "FAIL")
+        self.assertEqual(self.json()["counters"]["review_fix_only"], [3])  # r2's introduced finding is only LOW
+        self.assertEqual(self.state("bump", "review", code=1),
+                         "LIMIT: review rounds 4 of 3 (1 failed only on fix-introduced findings); raise LOOP-LIMIT\n")
+        self.assertIn("- Review rounds: 4 of 3 (1 failed only on fix-introduced findings). Extensions: 1",
+                      (self.d / "state.md").read_text())
+        self.review_round()  # the extension round still counts the fix-introduced round
+        self.state("log", "REVIEW", "findings-r4.md", "PASS")
+        self.assertEqual(self.json()["counters"]["review_fix_only"], [3])
+        (self.d / "findings-r3.md").write_text(self.findings(("HIGH", "an original defect. NIL")))
+        self.state("log", "REVIEW", "findings-r3.md", "FAIL")  # the round logged again after its findings changed
+        self.assertNotIn("review_fix_only", self.json()["counters"])
+        self.assertIn("- Review rounds: 4 of 3. Extensions: 1", (self.d / "state.md").read_text())
+
     def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
         self.init()
         self.state("set", "--stage", "REVIEW")
@@ -1304,6 +1335,191 @@ Inputs: review files · Issued by: {by}
         st["parent"] = str(par)
         (child / "state.json").write_text(json.dumps(st))
         self.assertIn("REVIEWS: FAIL", self.audit(code=1))
+
+    # #198: a conflict the merge of the base resolved, classed from the file at the reviewed head.
+    COMMON = "def f():\n    return 1\n"
+    TASK = "\n\ndef task():\n    return 2\n"
+    BASE = "\n\ndef base():\n    return 3\n"
+
+    def merged(self, resolved):
+        return self._merged_files(self.COMMON, self.COMMON + self.TASK, self.COMMON + self.BASE, resolved)
+
+    def _merged_files(self, common, task, base, resolved):
+        """lib.py at the base; the task appends TASK (r1 FULL reviews it), the base appends BASE, and the merge of
+        the base into the task branch conflicts and is resolved as `resolved`; docs/.acks.json, the docs home's acks
+        file, conflicts too. Returns the merge commit."""
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\n")
+        self.git("checkout", "-q", "-b", "task", self.base)
+        (self.repo / "lib.py").write_text(common)
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 1}\n')
+        self.base = self.commit("base with lib.py")
+        self.git("branch", "-f", "main", self.base)
+        (self.repo / "lib.py").write_text(task)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 2}\n')
+        self.head = self.commit("task")
+        self.state("set", "--base-commit", self.base)
+        self.full_round(1)
+        self.git("checkout", "-q", "main")
+        (self.repo / "lib.py").write_text(base)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 3}\n')
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@example.test", "-c", "user.name=t",
+                        "merge", "-q", "--no-ff", "--no-commit", "main"], capture_output=True, text=True)
+        (self.repo / "lib.py").write_text(resolved)
+        (self.repo / "docs" / ".acks.json").write_text('{"a": 4}\n')
+        merge = self.commit("merge the base")
+        self.assertEqual(len(self.git("rev-list", "--parents", "-n", "1", merge).split()), 3)  # a merge commit
+        self.state("set", "--base-commit", new_base)
+        return merge
+
+    def test_a_resolution_that_only_adds_the_bases_lines_is_adds_only_and_autopilot_can_accept_it(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: ADDS-ONLY lib.py | keeps all 6 reviewed lines in order and adds 4 lines, each one the base added", out)
+        self.assertIn("RESOLUTION: BOOKKEEPING docs/.acks.json | no code: alone it runs BARS: NONE", out)
+        self.assertIn("AUTOPILOT: ACCEPTABLE", out)
+        self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: FAIL")
+        ask = ("decide", "SMALL-ASK", "--question", "AUDIT check 6 at the merge", "--choice", "accept it",
+               "--why", "every unreviewed file is ADDS-ONLY or BOOKKEEPING")
+        self.assertIn("only an AUDIT check 6", self.refused(*ask, "--from", "1.4", "--accept-audit", "6", "--hash", merge))
+        self.assertIn("only with --accept-audit 6", self.refused(*ask, "--from", "3.12 check 6"))
+        self.state(*ask, "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge[:10])
+        dec = (self.d / "decisions.md").read_text()
+        self.assertIn("| SMALL-ASK | AUDIT check 6 at the merge | Chose: accept it |", dec)
+        self.assertIn("| From: 3.12 check 6", dec)
+        self.assertIn(f"- A-1 | ", dec)
+        self.assertIn(f"| check 6 | head {merge} | Autopilot accepted (D-1): BOOKKEEPING docs/.acks.json; ADDS-ONLY lib.py", dec)
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
+        (self.repo / "lib.py").write_text(self.COMMON + self.TASK + self.BASE + "# later\n")
+        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))  # that head only
+
+    def refused(self, *args):
+        r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        return r.stderr
+
+    def assert_rewrites(self, resolved, why):
+        merge = self.merged(resolved)
+        out = self.audit(head=merge, code=1)
+        self.assertIn(f"RESOLUTION: REWRITES lib.py | {why}", out)
+        self.assertIn("AUTOPILOT: ASK (lib.py", out)
+        r = self.refused("decide", "SMALL-ASK", "--from", "3.12 check 6", "--accept-audit", "6", "--hash", merge,
+                         "--question", "q", "--choice", "c", "--why", "w")
+        self.assertIn("autopilot does not accept check 6", r)
+        self.assertFalse(self.json().get("audit_accepts"))
+        self.assertFalse(self.json().get("decisions"))
+
+    def test_a_dropped_task_line_rewrites(self):
+        self.assert_rewrites(self.COMMON + "\n\ndef task():\n" + self.BASE, "removes or changes 1 of the 6 reviewed lines")
+
+    def test_an_edit_that_keeps_the_line_count_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK.replace("return 2", "return 5") + self.BASE,
+                             "removes or changes 1 of the 6 reviewed lines")
+
+    def test_a_whitespace_only_change_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK.replace("    return 2", "\treturn 2") + self.BASE,
+                             "removes or changes 1 of the 6 reviewed lines")
+
+    def test_moved_lines_rewrite(self):
+        self.assert_rewrites(self.TASK.lstrip("\n") + "\n\n" + self.COMMON + self.BASE, "moves reviewed lines")
+
+    def test_a_line_of_the_resolutions_own_rewrites(self):
+        self.assert_rewrites(self.COMMON + self.TASK + self.BASE + "f = None\n", "adds 1 line the base did not add")
+
+    def test_a_base_line_put_inside_the_reviewed_code_rewrites(self):
+        # Review of #198: the base's `    return 3` as the first line of the reviewed task(), and the rest of the base's
+        # hunk after it. Every reviewed line is kept and every added line is the base's, yet task() now returns 3.
+        self.assert_rewrites(self.COMMON + "\n\ndef task():\n    return 3\n    return 2\n" + "\n\ndef base():\n",
+                             "is not the task's side then the base's inserted lines")
+
+    def test_a_base_first_resolution_is_unreviewed_and_rewrites(self):
+        # Review of #198 (N1) and #206: the task adds a guard before the return, the base changes the return. Resolved
+        # base first, get() returns before check(user). Its diff lines equal the task's, yet it is no reviewed file.
+        self.COMMON, self.TASK, self.BASE = "def get(user):\n", "    check(user)\n    return load(user)\n", "    return load_cached(user)\n"
+        self.assert_rewrites(self.COMMON + self.BASE + self.TASK, "is not the task's side then the base's inserted lines")
+
+    def test_a_conflict_where_the_base_changed_a_line_rewrites(self):
+        # The base changed the line the task put its guard in front of: keeping every line is still a rewrite.
+        merge = self._merged_files("def get(user):\n    return load(user)\n",
+                                   "def get(user):\n    check(user)\n    return load(user)\n",
+                                   "def get(user):\n    return load_cached(user)\n",
+                                   "def get(user):\n    check(user)\n    return load(user)\n    return load_cached(user)\n")
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: REWRITES lib.py", out)
+        self.assertIn("AUTOPILOT: ASK (lib.py", out)
+
+    def test_a_file_without_a_final_newline_rewrites(self):
+        self.BASE = "\n\ndef base():\n    return 3"
+        self.assert_rewrites(self.COMMON + self.TASK + self.BASE, "git cannot merge it line by line")
+
+    def rebased(self, start, task, base):
+        """lib.py at the base; the task changes it (r1 FULL reviews that), the base changes it elsewhere, and the task
+        is rebased cleanly onto the base. Returns the rebased head."""
+        self.git("checkout", "-q", "-b", "task", self.base)
+        (self.repo / "lib.py").write_bytes(start)
+        self.base = self.commit("lib")
+        self.git("branch", "-f", "main", self.base)
+        (self.repo / "lib.py").write_bytes(task)
+        self.head = self.commit("task")
+        self.state("set", "--base-commit", self.base)
+        self.full_round(1)
+        self.git("checkout", "-q", "main")
+        (self.repo / "lib.py").write_bytes(base)
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", new_base)
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_clean_rebase_of_a_file_without_a_final_newline_is_reviewed(self):
+        # #206 review (N3): the re-apply check must not stop on a file that lacks a final newline.
+        head = self.rebased(b"a = 1\nb = 1\nc = 1\nd = 1", b"a = 1\nb = 1\nc = 1\nd = 2", b"import os\na = 1\nb = 1\nc = 1\nd = 1")
+        self.assertIn("REVIEWS: OK", self.audit(head=head))
+
+    def test_a_clean_rebase_git_merges_with_histogram_is_reviewed(self):
+        # #206 review (N4): repeated lines that git's merge (histogram) applies cleanly, and myers would call a conflict.
+        head = self.rebased(b"}\n}\n}\n\n}\n{\n\n{\n\nx();\n",
+                            b"}\n}\n}\n\n}\nw();\n\n{\n\nreturn 0;\nz();\nx();\n",
+                            b"}\n}\n}\nw();\n}\n{\n{\n}\n{\n\nq();\n\nx();\n")
+        self.assertIn("REVIEWS: OK", self.audit(head=head))
+
+    ASK = ("decide", "SMALL-ASK", "--from", "3.12 check 6", "--question", "q", "--choice", "c", "--why", "w",
+           "--accept-audit", "6", "--hash")
+
+    def test_the_autopilot_accept_reads_order_check_from_the_config(self):
+        # Review of #198: an accept without --order-check hid a missing order check; decide reads the config itself.
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)  # its config leaves limits.order_check at true
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertIn("AUTOPILOT: ASK (a review lens is missing)", self.audit("--order-check", head=merge, code=1))
+        self.assertIn("autopilot does not accept check 6", self.refused(*self.ASK, merge))
+        self.assertFalse(self.json().get("audit_accepts"))
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\nlimits:\n  order_check: false\n")
+        self.state(*self.ASK, merge)
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
+
+    def test_an_autopilot_accept_says_so(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        self.state(*self.ASK, merge)
+        out = self.audit(head=merge)
+        self.assertIn("NOTE: accepted by autopilot: A-1 in decisions.md", out)
+        self.assertNotIn("accepted by Jorge", out)
+
+    def test_a_workspace_child_is_never_accepted_by_autopilot(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        st = self.json()
+        st["parent"] = str(self.tmp / "repo" / ".tempo" / "W-1")
+        (self.d / "state.json").write_text(json.dumps(st))
+        self.assertIn("is Jorge's to accept", self.refused(*self.ASK, merge))
+        self.assertFalse(self.json().get("audit_accepts"))
+
+    def test_a_missing_lens_is_never_acceptable(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        (self.d / "review" / "spec-r1.md").unlink()
+        out = self.audit(head=merge, code=1)
+        self.assertIn("RESOLUTION: ADDS-ONLY lib.py", out)
+        self.assertIn("AUTOPILOT: ASK (a review lens is missing)", out)
 
     def test_a_workspace_parent_owes_no_review(self):
         d = self.tmp / "repo" / ".tempo" / "W-1"

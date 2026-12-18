@@ -225,6 +225,22 @@ class DoneWhenRules(unittest.TestCase):
         (self.dir / "task.md").unlink()
         self.assertEqual(self.dw(), [])
 
+    def test_a_step_jorge_chose_not_to_build_is_walked_not_built(self):
+        # #199: a ticket's line Jorge set aside (rubric 2.10.3) is NOT BUILT, not PASS, and does not fail the report.
+        (self.dir / "task.md").write_text("## 4 Clarity\n- DW-1: a table per card is posted on #92\n"
+                                          "- DW-2: An ADR records the model. NOT BUILT: the project writes no ADR "
+                                          "for a feature's own tables (Jorge, Q-1)\n", encoding="utf-8")
+        self.assertEqual(self.dw("- DW-1: PASS. By: AC-1.", "- DW-2: NOT BUILT. By: Jorge's answer Q-1. "
+                                 "Observed: no ADR file."), [])
+        f = self.dw("- DW-1: PASS. By: AC-1.", "- DW-2: PASS. By: AC-1. Observed: held per A-1.")
+        self.assertTrue(any("DW-2" in x and "walk it as" in x for x in f), f)
+
+    def test_not_built_needs_jorges_mark_on_the_task_card(self):
+        # The #199 run: an assumption set the step aside, so it is walked like any other step.
+        f = self.dw("- DW-1: PASS. By: AC-1.", "- DW-2: NOT BUILT. By: A-1. Observed: no PR body line.")
+        self.assertTrue(any("DW-2" in x and "not marked" in x for x in f), f)
+        self.assertTrue(any("RESULT" in x and "DW-2" in x for x in f), f)
+
 
 FINDINGS = """\
 # Findings: T-1 / R1
@@ -521,6 +537,106 @@ class AssumptionRules(unittest.TestCase):
         taken = spec.replace("- Assumption: x", "- Assumption: admins only export — instead of every member — if wrong: "
                                                 "AC-3 and the role check change. (COSTLY ACCESS, taken without words)")
         self.assertEqual(check_text(taken), [])
+
+
+class NotBuiltRules(unittest.TestCase):
+    """NOTBUILT (#199): only Jorge sets aside a ticket's Done-when line; the Spec and the PR Summary carry it."""
+
+    MARKED = ("- DW-2: An ADR records the sync model. NOT BUILT: the project writes no ADR for a "
+              "feature's own tables (Jorge, Q-1)")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def filled(self, name):
+        return check_doc.PLACEHOLDER_RE.sub("x", (Path(check_doc.TEMPLATE_DIR) / name).read_text(encoding="utf-8"))
+
+    def card(self, *dw):
+        return re.sub(r"^- DW-x:.*$", "\n".join(dw), self.filled("task.md"), flags=re.M)
+
+    def write(self, name, text):
+        p = self.dir / name
+        p.write_text(text, encoding="utf-8")
+        findings, _ = check_doc.check_file(str(p), check_doc.load_templates())
+        return [x for x in findings if "NOTBUILT" in x]
+
+    def test_task_card_marks_only_with_jorges_answer(self):
+        self.assertEqual(self.write("task.md", self.card("- DW-1: sessions are created", self.MARKED)), [])
+        for bad in ('- DW-2: T-9 "An ADR records the sync model" is not built as written; '
+                    "see assumption A-1 (standing decision 2 wins).",
+                    "- DW-2: An ADR records the model, see A-1.",
+                    "- DW-2: An ADR records the model. NOT BUILT: the project writes none."):
+            with self.subTest(line=bad):
+                f = self.write("task.md", self.card("- DW-1: sessions are created", bad))
+                self.assertTrue(any("DW-2" in x for x in f), f)
+
+    def test_ordinary_ticket_wording_is_not_a_set_aside(self):
+        # Review of #199: a ticket's own words that say "not built" of something else, or use a value an assumption
+        # fixed, are no set-aside; the forms triage writes when it sets a line aside still fail.
+        for line in ("- DW-1: The search page reads 'Index not built yet' until the first sync finishes",
+                     "- DW-1: A preview that is not built from main is never deployed",
+                     "- DW-1: Exports use the delimiter per A-1 and include every row",
+                     "- DW-1: Exports follow the format, per A-1 and the spec, and include every row",
+                     "- DW-1: Exports use a semicolon delimiter (per A-1).",
+                     "- DW-2: Weekend runs are skipped per A-2's calendar"):
+            with self.subTest(line=line):
+                self.assertEqual(self.write("task.md", self.card(line)), [])
+        for line in ("- DW-1: An ADR records the model; see A-1.",
+                     "- DW-1: An ADR records the model, see assumption A-1 (standing decision 2 wins).",
+                     "- DW-1: An ADR records the model is not built as stated."):
+            with self.subTest(line=line):
+                self.assertTrue(self.write("task.md", self.card(line)))
+
+    def test_a_criterion_whose_value_an_assumption_sets_still_meets_its_step(self):
+        (self.dir / "task.md").write_text(self.card("- DW-1: sessions are created"), encoding="utf-8")
+        spec = self.filled("spec.md").replace("- Done-when map: x", "- Done-when map: DW-1 \u2192 AC-1, AC-2 "
+                                              "(covered by the retry test; the 30s timeout is set by A-1).")
+        self.assertEqual(self.write("spec.md", spec), [])
+
+    def test_a_pr_summary_from_before_the_new_lines_still_passes(self):
+        # pr.md written before `- Not built:` and `- Review rounds:` were in the template (a resumed task)
+        pr = re.sub(r"^- (?:Not built|Review rounds):.*\n", "", self.filled("pr-summary.md"), flags=re.M)
+        p = self.dir / "pr.md"
+        p.write_text(pr, encoding="utf-8")
+        self.assertEqual(check_doc.check_file(str(p), check_doc.load_templates())[0], [])
+
+    def test_spec_map_follows_the_task_card(self):
+        (self.dir / "task.md").write_text(self.card("- DW-1: sessions are created", self.MARKED), encoding="utf-8")
+        spec = self.filled("spec.md")
+
+        def mapped(m):
+            return self.write("spec.md", spec.replace("- Done-when map: x", "- Done-when map: " + m))
+        self.assertEqual(mapped("DW-1 \u2192 AC-1, AC-2. DW-2 \u2192 NOT BUILT: no ADR for a feature's own tables (Jorge, Q-1)."), [])
+        f = mapped("DW-1 \u2192 AC-1. DW-2 \u2192 AC-25 (an import writes no row), held in code and tests per A-1.")
+        self.assertTrue(any("DW-2" in x and "NOT BUILT in the Task Card" in x for x in f), f)
+        f = mapped("DW-1 -> NOT BUILT: too hard. DW-2 -> NOT BUILT: no ADR (Jorge, Q-1).")
+        self.assertTrue(any("DW-1 maps to NOT BUILT" in x for x in f), f)
+        f = mapped("DW-1 \u2192 AC-1.")
+        self.assertTrue(any("no entry for DW-2" in x for x in f), f)
+
+    def test_spec_never_meets_a_step_per_an_assumption(self):
+        # The #199 run's Spec, with a Task Card that did not mark the step.
+        (self.dir / "task.md").write_text(self.card("- DW-6: An ADR records the sync model"), encoding="utf-8")
+        spec = self.filled("spec.md").replace(
+            "- Done-when map: x", "- Done-when map: DW-6 \u2192 AC-25 (an import writes no audit row), "
+            "held in code and tests per A-1.")
+        f = self.write("spec.md", spec)
+        self.assertTrue(any("DW-6" in x and "per' an assumption" in x for x in f), f)
+
+    def test_pr_summary_names_every_step_not_built(self):
+        (self.dir / "task.md").write_text(self.card("- DW-1: sessions are created", self.MARKED), encoding="utf-8")
+        pr = self.filled("pr-summary.md")
+        f = self.write("pr.md", pr.replace("- Not built: x", "- Not built: NIL"))
+        self.assertTrue(any("DW-2" in x for x in f), f)
+        self.assertEqual(self.write("pr.md", pr.replace(
+            "- Not built: x", '- Not built: DW-2 "An ADR records the sync model", because the project '
+            "writes no ADR for a feature's own tables (Jorge's answer)")), [])
+        (self.dir / "task.md").write_text(self.card("- DW-1: sessions are created"), encoding="utf-8")
+        self.assertEqual(self.write("pr.md", pr.replace("- Not built: x", "- Not built: NIL")), [])
 
 
 class CostlyRules(unittest.TestCase):

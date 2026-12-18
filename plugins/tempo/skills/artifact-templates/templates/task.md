@@ -16,7 +16,7 @@ Lane: {{S|M|L}} · Issued by: triage
 ## 4 Clarity
 - Target: {{the thing that changes}}. Status: {{PRESENT | ASKED | ANSWERED}}
 - Outcome: {{what is true afterwards}}. Status: {{PRESENT | ASKED | ANSWERED}}
-- DW-{{n}}: {{one step of the request's Done-when, or of the Outcome when it has none, in the request's words: a result or an action, outside ones too (a comment posted on #92, an issue closed). No assumption drops, shrinks or reassigns one (rubric 2.10).}}
+- DW-{{n}}: {{one step of the request's Done-when, or of the Outcome when it has none, in the request's words: a result or an action, outside ones too (a comment posted on #92, an issue closed). No assumption drops, shrinks or reassigns one (rubric 2.10). A step Jorge chose not to build keeps its words and ends `NOT BUILT: <why> (Jorge, Q-n or D-n)` (rubric 2.10.3). When the ticket has child cards (a Story with Sub-tasks), the step starts with the key of the card whose Done-when it comes from, in brackets: `- DW-3: [<card key>] <words>`; a step of the ticket's own card carries `[<ticket key>]`.}}
 - Anchor: {{screen, error, file or NIL}}. Status: {{PRESENT | EXPLORE WILL FIND}}
 - Check: {{how we know it worked, or NIL}}. Status: {{PRESENT | ARCHITECT WILL DRAFT}}
 - Sources: {{each source of truth the request or ticket names: FOUND <path> or MISSING; NIL when none}}
@@ -26,7 +26,7 @@ Lane: {{S|M|L}} · Issued by: triage
 - {{Each assumption triage made, as "<the reading chosen> — instead of <the other reading> — if wrong: <what changes>". The Spec and PR repeat these at the top.}}
 
 ## 6 Questions for Jorge
-- Q-{{n}}: {{Question}} Options: (a) {{option found in code}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{NEEDS-JORGE, only when no option can be recommended; NEEDS-JORGE MISSING-SOURCE when the only options are stand-ins for a missing source; COSTLY: DATA | ACCESS | CONTRACT, rubric 2.11}}
+- Q-{{n}}: {{Question}} Options: (a) {{option found in code}} (b) {{option}}. Recommended: {{a}}, because {{reason}}. {{NEEDS-JORGE, only when no option can be recommended; NEEDS-JORGE MISSING-SOURCE when the only options are stand-ins for a missing source; NEEDS-JORGE DONE-WHEN DW-n when a rule argues against a step, rubric 2.10.3; COSTLY: DATA | ACCESS | CONTRACT, rubric 2.11}}
 
 ## 7 Route
 - Next stages: {{for example Explore, Spec, Handoff, Build, Integrate, Review, QA, PR}}

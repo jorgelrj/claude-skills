@@ -710,6 +710,14 @@ class Units(unittest.TestCase):
         for text in ("invoice INV-2024-001", "the QA-joint report", "ticket AV-12", "QA: PASS"):
             self.assertEqual(leaks(text), [], text)
 
+    def test_a_step_not_built_is_a_result(self):
+        # #199: a Done-when step Jorge chose not to build reaches the PR comment as NOT BUILT, not dropped.
+        rep = tempo_evidence.parse_report(REPORT.replace(
+            "- DW-1: PASS. By: AC-1, AC-2. Observed: sign-in works end to end",
+            "- DW-1: NOT BUILT. By: Jorge's answer Q-1. Observed: no ADR file"))
+        self.assertIn({"tag": "DW-1", "status": "NOT BUILT", "By": "Jorge's answer Q-1", "Observed": "no ADR file"},
+                      rep["results"])
+
     def test_fields_keep_their_order(self):
         f = tempo_evidence.fields("Method: LIVE-API. Steps: curl x. Observed: 200. Evidence: qa/AC-1.http.txt. Supporting: NIL")
         self.assertEqual(f, {"Method": "LIVE-API", "Steps": "curl x", "Observed": "200",
