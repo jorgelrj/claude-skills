@@ -20,7 +20,7 @@ Rendered by tempo_state.py from state.json. Do not edit.
 - {{start YYYY-MM-DD HH:MM}} → {{end HH:MM}} ({{minutes}} min) | {{stage}} | {{artifact}} | {{PASS | FAIL | BLOCKED}}
 
 ## 4 Loop counters
-- Review rounds: {{0}} of {{3}}
+- Review rounds: {{0}} of {{3}}{{ (<n> failed only on fix-introduced findings), only when a round did}}. Extensions: {{1}}
 - QA rounds: {{0}} of {{3}}
 - Document re-issues: {{0}}
 

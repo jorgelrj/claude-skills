@@ -121,7 +121,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
                                                    --to DONE is refused: `set` ends a task.
-                                                   logging findings-rN.md raises the review count to N, and
+                                                   logging findings-rN.md raises the review count to N (a FAIL
+                                                   whose every HIGH or MEDIUM not left open is INTRODUCED BY a fix
+                                                   still counts, and is kept in `review_fix_only`, which state.md
+                                                   §4 and the LIMIT and HARD STOP lines report apart), and
                                                    qa-rN.md under QA or CI-WAIT (qa-joint-rN.md under JOINT-QA) the QA count; a QA
                                                    or joint QA FAIL past the limit prints the line `bump` prints, and exit 0;
                                                    records start and end, closes the agent that wrote ARTIFACT
@@ -355,7 +358,7 @@ def render(s):
             [f"{g['at']} | {g['stage']} | GATE {g['gate']} | Jorge: {g['answer']}" for g in s.get("gates", [])] +
             ([f"{s['stage']} running since {s['stage_since']}"] if s.get("stage_since") and s["status"] == "RUNNING" else []))
     c = s["counters"]
-    section(4, "Loop counters", [f"Review rounds: {c['review']} of {c['review_limit']}. Extensions: {c.get('review_extensions', 1)}"
+    section(4, "Loop counters", [f"Review rounds: {c['review']} of {c['review_limit']}{fix_only_note(c)}. Extensions: {c.get('review_extensions', 1)}"
                                  f"{'. Round counted, not yet reviewed' if c.get('review_held') else ''}",
                                  f"QA rounds: {c['qa']} of {c['qa_limit']}",
                                  f"Document re-issues: {c['reissue']}"] +
@@ -560,6 +563,25 @@ def watch(d, path, idle, poll, agent=None):
         time.sleep(min(poll, max(0.1, idle - quiet)))
 
 
+def fix_only_note(c):
+    """` (<n> failed only on fix-introduced findings)` when review rounds did, else '' (#201). The rounds still count."""
+    n = len(c.get("review_fix_only") or [])  # a task from before 0.46.7 lacks the key
+    return f" ({n} failed only on fix-introduced findings)" if n else ""
+
+
+def failed_on_fixes_only(path):
+    """True when every finding a FAIL findings file fails on (a §2 HIGH or MEDIUM not left open in §5) is marked
+    INTRODUCED BY the last round's fix (verifier 6.1): the round failed on the fix, not on the design (#201)."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return False
+    left = set(re.findall(r"^-\s*(F-\d+)\b", section(text, 5), re.M))
+    failing = [f for f in re.split(r"^###\s+", section(text, 2), flags=re.M)[1:]
+               if re.match(r"(F-\d+):\s*(HIGH|MEDIUM)\b", f) and re.match(r"F-\d+", f).group(0) not in left]
+    return bool(failing) and all("INTRODUCED BY" in f for f in failing)
+
+
 def past_limit(c, counter):
     """(exit code, line) when a loop counter is past its limit, else (0, None)."""
     lim = c.get(counter + "_limit")
@@ -567,9 +589,10 @@ def past_limit(c, counter):
         return (1, f"LIMIT: ci rounds {c['ci']} of {lim}; raise CI-STUCK") if lim and c["ci"] > lim else (0, None)
     ext = c.get("review_extensions", 1) if counter == "review" else 0  # tasks from before 0.4.0 lack the key
     if lim and c[counter] > lim + ext:
-        return 2, f"HARD STOP: {counter} rounds {c[counter]} of {lim} plus {ext} extensions; ship open findings as known risks"
+        return 2, (f"HARD STOP: {counter} rounds {c[counter]} of {lim} plus {ext} extensions"
+                   f"{fix_only_note(c) if counter == 'review' else ''}; ship open findings as known risks")
     if lim and c[counter] > lim:
-        return 1, f"LIMIT: {counter} rounds {c[counter]} of {lim}; raise LOOP-LIMIT"
+        return 1, f"LIMIT: {counter} rounds {c[counter]} of {lim}{fix_only_note(c) if counter == 'review' else ''}; raise LOOP-LIMIT"
     return 0, None
 
 
@@ -1284,6 +1307,17 @@ def main(argv=None):
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
             st["counters"].pop("review_open", None)
+            # A FAIL on fix-introduced findings only still counts; it is kept apart for whoever reads the limit (#201).
+            n, fix_only = int(m.group(1)), set(st["counters"].get("review_fix_only") or [])
+            art = Path(a.artifact)
+            if a.result == "FAIL" and failed_on_fixes_only(art if art.is_absolute() else d / art):
+                fix_only.add(n)
+            else:
+                fix_only.discard(n)  # the same round logged again (an amend) after its findings changed
+            if fix_only:
+                st["counters"]["review_fix_only"] = sorted(fix_only)
+            else:
+                st["counters"].pop("review_fix_only", None)  # absent unless a round did: older readers see the keys they know
         m = re.search(r"(^|/)qa-(joint-)?r(\d+)\.md$", a.artifact)
         if m and a.stage in (("JOINT-QA",) if m.group(2) else ("QA", "CI-WAIT")):  # nothing bumps qa (3.11, 6.7): the report counts, a CI round's too (3.12.1)
             c = st["counters"]

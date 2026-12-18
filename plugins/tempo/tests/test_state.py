@@ -217,6 +217,37 @@ class Counters(Base):
         self.state("set", "--stage", "DONE")
         self.assertEqual(set(self.json()["counters"]), set(OLD_STATE["counters"]))
 
+    @staticmethod
+    def findings(*found, left=()):
+        """A findings file with the given (severity, problem) §2 findings; `left` names the F-n left open in §5."""
+        body = "\n".join(f"### F-{i}: {sev} · `app.py:1` · Lens: CORRECTNESS · Owner: WO-01\n- Problem: {problem}\n"
+                         for i, (sev, problem) in enumerate(found, 1))
+        return (f"# Findings: T-001 / R1\n\n## 2 Confirmed findings\n{body}\n## 5 Left open\n"
+                + "".join(f"- {f}: a docs finding\n" for f in left) + "\n## 6 Result\n- FAIL\n")
+
+    def test_a_round_failed_only_on_fix_introduced_findings_counts_and_is_reported_apart(self):
+        self.init()  # #201: limit 3, one extension; round 3 fails only on what the round 2 fix introduced
+        self.state("set", "--stage", "REVIEW")
+        (self.d / "findings-r1.md").write_text(self.findings(("MEDIUM", "a design gap. NIL")))
+        (self.d / "findings-r2.md").write_text(self.findings(("MEDIUM", "a missed check. NIL"), ("LOW", "INTRODUCED BY r1 F-1")))
+        (self.d / "findings-r3.md").write_text(self.findings(("MEDIUM", "the r2 fix broke Save. INTRODUCED BY r2 F-1"),
+                                                             ("LOW", "a docs list. NIL"), left=["F-2"]))
+        for n in (1, 2, 3):
+            self.review_round()
+            self.state("log", "REVIEW", f"findings-r{n}.md", "FAIL")
+        self.assertEqual(self.json()["counters"]["review_fix_only"], [3])  # r2's introduced finding is only LOW
+        self.assertEqual(self.state("bump", "review", code=1),
+                         "LIMIT: review rounds 4 of 3 (1 failed only on fix-introduced findings); raise LOOP-LIMIT\n")
+        self.assertIn("- Review rounds: 4 of 3 (1 failed only on fix-introduced findings). Extensions: 1",
+                      (self.d / "state.md").read_text())
+        self.review_round()  # the extension round still counts the fix-introduced round
+        self.state("log", "REVIEW", "findings-r4.md", "PASS")
+        self.assertEqual(self.json()["counters"]["review_fix_only"], [3])
+        (self.d / "findings-r3.md").write_text(self.findings(("HIGH", "an original defect. NIL")))
+        self.state("log", "REVIEW", "findings-r3.md", "FAIL")  # the round logged again after its findings changed
+        self.assertNotIn("review_fix_only", self.json()["counters"])
+        self.assertIn("- Review rounds: 4 of 3. Extensions: 1", (self.d / "state.md").read_text())
+
     def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
         self.init()
         self.state("set", "--stage", "REVIEW")
