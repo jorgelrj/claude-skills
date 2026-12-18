@@ -14,6 +14,9 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
   preview  <task-dir>                                   print the alert text of the task's open wait
   list     [--json]                                     one row per open wait, and the receipts that could not be cancelled
   dismiss  <task-dir|task-id>                           no more reminders for this wait (a new wait alerts again)
+  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]   schedule `tick` (tempo_notify_install.py)
+  uninstall [--label L] [--scheduler launchd|systemd|cron]                           remove the scheduled job
+  status [--label L]                                    installed or not, last tick, secrets the job cannot see, failed cancels
 Python API (tempo_fleet.py): alert(task_dir, seq=None, source="wait"), event(rec, status, text), failed_cancels().
 
 Kill switches: TEMPO_NOTIFY=0 (no notifier runs), notify.enabled: false, TEMPO_FLEET_NOTIFY=0 (fleet sends only).
@@ -1193,6 +1196,13 @@ def event(rec, status, text):
 
 def main(argv=None):
     global _AT
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ("install", "uninstall", "status"):
+        import tempo_notify_install
+        code = tempo_notify_install.main(argv)
+        if code == 0 and (argv[0] == "status" or (argv[0] == "install" and "--dry-run" not in argv)):
+            write_runner()  # a refused install, a dry run and an uninstall write nothing
+        return code
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--at", help='the clock, "YYYY-MM-DD HH:MM" (beats TEMPO_NOTIFY_NOW)')
     p = argparse.ArgumentParser(prog="tempo_notify.py", description="TEMPO notifier")
