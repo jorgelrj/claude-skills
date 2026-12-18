@@ -17,6 +17,7 @@ Issued by: orchestrator
 
 ## 5 Findings left open
 - {{F-n, severity, reason; known risks after the review hard stop with their follow-up}}, or NIL
+- Review rounds: {{the `Review rounds:` line of state.md §4, copied whole, its `(<n> failed only on fix-introduced findings)` part included (orchestrator 3.10.1)}}
 
 ## 6 How to verify
 - {{exact command or manual step}}

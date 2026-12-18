@@ -102,7 +102,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  (autopilot accepts check 6 at head H, orchestrator 4.5.2: it re-runs
                                                   the review audit and refuses unless it FAILs only on UNREVIEWED
                                                   files that are each ADDS-ONLY or BOOKKEEPING, with no lens
-                                                  MISSING; then writes the D-n and an A-n that names it)
+                                                  MISSING (the order check on when --order-check or the config's
+                                                  limits.order_check says so); refused on a workspace task, parent
+                                                  or child. Then writes the D-n and an A-n that names it)
   reviews   <dir> --head H [--repo R] [--order-check] [--record] [--accepts DIR ...]
                                                  (the review audit, verifier AUDIT check 6: whether every review
                                                   lens the task owes ran, and whether the newest reviewed head
@@ -120,8 +122,10 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   lines, a `RESOLUTION: BOOKKEEPING|ADDS-ONLY|REWRITES <path> | why`
                                                   line per unreviewed file (its change against the reviewed head:
                                                   ADDS-ONLY keeps every reviewed line, byte for byte and in order,
-                                                  and adds only lines the base added; BOOKKEEPING alone runs BARS:
-                                                  NONE), on FAIL `AUTOPILOT: ACCEPTABLE` (only such files, no lens
+                                                  and adds only the base's hunks, each whole, in the base's order,
+                                                  where merging the base puts them (each conflict resolved by taking
+                                                  both sides, never a line inside a reviewed hunk); BOOKKEEPING
+                                                  alone runs BARS: NONE), on FAIL `AUTOPILOT: ACCEPTABLE` (only such files, no lens
                                                   missing) or `AUTOPILOT: ASK (why)`,
                                                   then REVIEWS: OK|ACCEPTED|FAIL; exit 1 on FAIL. ACCEPTED:
                                                   a check-6 accept of H in this folder, in each --accepts folder, or
@@ -761,6 +765,56 @@ def kept_in_order(old, new):
     return all(any(x == y for y in it) for x in old)
 
 
+MERGE_MARK = 31  # conflict markers this long are never a line of the file
+
+
+def both_sides_merges(ours, base, theirs):
+    """The files a merge of `theirs` into `ours` (both from `base`) gives when each conflict is resolved by taking
+    both sides whole, ours then theirs or theirs then ours, and nothing else: `git merge-file --diff3` (no
+    conflict trimming, so each side is its own hunk as the base or the task wrote it). Returns a list of segments,
+    each a tuple of line lists to choose from, or None when git cannot merge the three."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        names = []
+        for n, lines in (("ours", ours), ("base", base), ("theirs", theirs)):
+            Path(tmp, n).write_bytes(b"".join(lines))
+            names.append(str(Path(tmp, n)))
+        r = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={MERGE_MARK}", *names],
+                           capture_output=True)
+    if r.returncode < 0 or r.returncode > 127:
+        return None
+    segs, plain, side, cur = [], [], None, {}
+    for line in r.stdout.splitlines(keepends=True):
+        mark = line[:MERGE_MARK + 1]
+        if mark == b"<" * MERGE_MARK + b" " and side is None:
+            segs.append((plain,)); plain, side, cur = [], "ours", {"ours": [], "base": [], "theirs": []}
+        elif mark == b"|" * MERGE_MARK + b" " and side == "ours":
+            side = "base"
+        elif line.rstrip(b"\r\n") == b"=" * MERGE_MARK and side == "base":
+            side = "theirs"
+        elif mark == b">" * MERGE_MARK + b" " and side == "theirs":
+            segs.append((cur["ours"] + cur["theirs"], cur["theirs"] + cur["ours"])); side = None
+        elif side:
+            cur[side].append(line)
+        else:
+            plain.append(line)
+    if side:
+        return None
+    segs.append((plain,))
+    return segs
+
+
+def fits(segs, new):
+    """True when new is one choice per segment, joined in order."""
+    at = {0}
+    for options in segs:
+        at = {p + len(o) for p in at for o in options if new[p:p + len(o)] == o}
+        if not at:
+            return False
+    return len(new) in at
+
+
 # How a file changed since the newest reviewed head (verifier AUDIT check 6, #198). Only the first two let autopilot
 # accept the head (orchestrator 4.5.2): neither removes, moves or edits a line the review saw.
 RESOLUTION_CLASSES = ("BOOKKEEPING", "ADDS-ONLY", "REWRITES")
@@ -772,8 +826,11 @@ def resolution_class(repo, path, rbase, rhead, now_base, head):
     BOOKKEEPING: the path alone runs `bars` NONE (docs text and images, LICENSE, the docs home's .acks.json,
       gates.no_code_paths; never a gates.full_paths file): the audit would pass it if it were the only change.
     ADDS-ONLY: the file at the reviewed head is kept whole and in order at H, byte for byte (an indent, a line ending,
-      a moved, edited or dropped line breaks it), and each line H adds is one the base added to that file
-      (rbase..now_base, as a multiset): the resolution put both sides' lines together and wrote none of its own.
+      a moved, edited or dropped line breaks it), each line H adds is one the base added to that file
+      (rbase..now_base, as a multiset), and H is what merging the base into the reviewed file gives when each
+      conflict takes both sides whole, one after the other (both_sides_merges): the base's hunks, each contiguous,
+      in the base's order, where the merge puts them, never inside a reviewed hunk. The resolution wrote nothing of
+      its own and put nothing where the base did not.
     REWRITES: anything else, a file missing or binary on either side included."""
     try:
         if tempo_procs.cfg(repo, "bars", "--paths", path).startswith("BARS: NONE"):
@@ -796,9 +853,21 @@ def resolution_class(repo, path, rbase, rhead, now_base, head):
     own = sum((added - by_base).values())
     if own:
         return "REWRITES", f"adds {own} line{'s' if own > 1 else ''} the base did not add"
+    segs = both_sides_merges(old, b_old if isinstance(b_old, list) else [], b_new if isinstance(b_new, list) else [])
+    if segs is None or not fits(segs, new):
+        return "REWRITES", ("puts the base's lines where merging the base would not (inside a reviewed hunk, split, "
+                            "or out of the base's order)")
     n = sum(added.values())
     return "ADDS-ONLY", (f"keeps all {len(old)} reviewed lines in order and adds {n} line{'s' if n != 1 else ''}, "
                          f"each one the base added")
+
+
+def order_check_on(repo):
+    """limits.order_check as the repo's config resolves it; True when the config cannot be read (the stricter audit)."""
+    try:
+        return json.loads(tempo_procs.cfg(repo, "resolve"))["config"]["limits"].get("order_check", True) is not False
+    except Exception:
+        return True
 
 
 def autopilot_verdict(result, missing, unreviewed, classes):
@@ -1012,7 +1081,8 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             if acc:
                 result = "ACCEPTED"
                 where = "decisions.md" if src == Path(d) else f"{(src / 'decisions.md').as_posix()}"
-                notes.append(f"accepted by Jorge: A-{acc[-1]} in {where}")
+                who = "autopilot" if (sst["audit_accepts"][acc[-1] - 1] or {}).get("by") == "autopilot" else "Jorge"
+                notes.append(f"accepted by {who}: A-{acc[-1]} in {where}")
                 break
     return result, missing, unreviewed, notes, classes
 
@@ -1163,7 +1233,8 @@ def main(argv=None):
     dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
     dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test's blob (4) or the head commit (6)")
     dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
-    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is true")
+    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
+                    "true (decide also reads it from the config; either one turns the order check on)")
     dc.add_argument("--from", dest="source")
     dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
     dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
@@ -1476,13 +1547,15 @@ def main(argv=None):
                      "Every other accept is Jorge's: --accept-audit N --hash H --gate '<his answer>', no KIND.")
         if not all((x or "").strip() for x in (a.question, a.choice, a.why)):
             sys.exit("tempo_state: decide needs --question, --choice and --why")
-        if st.get("flow") == "WORKSPACE":
-            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8) is Jorge's to accept: raise AUDIT and ask him.")
+        if st.get("flow") == "WORKSPACE" or st.get("parent"):
+            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8), on the parent or on a child's head, is Jorge's "
+                     "to accept: raise AUDIT and ask him.")
         repo = review_repo(d, a.repo)
         full = (git(repo, "rev-parse", "--verify", "--quiet", f"{(a.hash or '').strip()}^{{commit}}") or "").strip()
         if not full:
             sys.exit(f"tempo_state: --hash {a.hash!r} is not a commit in {repo}: check 6 is accepted at the head commit")
-        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check)
+        # limits.order_check from the config itself: a missing --order-check must not hide a missing order check.
+        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check or order_check_on(repo))
         verdict = autopilot_verdict(result, missing, unreviewed, classes)
         if verdict != "ACCEPTABLE":
             sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "

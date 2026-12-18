@@ -1425,6 +1425,41 @@ Inputs: review files · Issued by: {by}
     def test_a_line_of_the_resolutions_own_rewrites(self):
         self.assert_rewrites(self.COMMON + self.TASK + self.BASE + "f = None\n", "adds 1 line the base did not add")
 
+    def test_a_base_line_put_inside_the_reviewed_code_rewrites(self):
+        # Review of #198: the base's `    return 3` as the first line of the reviewed task(), and the rest of the base's
+        # hunk after it. Every reviewed line is kept and every added line is the base's, yet task() now returns 3.
+        self.assert_rewrites(self.COMMON + "\n\ndef task():\n    return 3\n    return 2\n" + "\n\ndef base():\n",
+                             "puts the base's lines where merging the base would not")
+
+    ASK = ("decide", "SMALL-ASK", "--from", "3.12 check 6", "--question", "q", "--choice", "c", "--why", "w",
+           "--accept-audit", "6", "--hash")
+
+    def test_the_autopilot_accept_reads_order_check_from_the_config(self):
+        # Review of #198: an accept without --order-check hid a missing order check; decide reads the config itself.
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)  # its config leaves limits.order_check at true
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertIn("AUTOPILOT: ASK (a review lens is missing)", self.audit("--order-check", head=merge, code=1))
+        self.assertIn("autopilot does not accept check 6", self.refused(*self.ASK, merge))
+        self.assertFalse(self.json().get("audit_accepts"))
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\ndocs:\n  home: docs\nlimits:\n  order_check: false\n")
+        self.state(*self.ASK, merge)
+        self.assertIn("REVIEWS: ACCEPTED", self.audit(head=merge))
+
+    def test_an_autopilot_accept_says_so(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        self.state(*self.ASK, merge)
+        out = self.audit(head=merge)
+        self.assertIn("NOTE: accepted by autopilot: A-1 in decisions.md", out)
+        self.assertNotIn("accepted by Jorge", out)
+
+    def test_a_workspace_child_is_never_accepted_by_autopilot(self):
+        merge = self.merged(self.COMMON + self.TASK + self.BASE)
+        st = self.json()
+        st["parent"] = str(self.tmp / "repo" / ".tempo" / "W-1")
+        (self.d / "state.json").write_text(json.dumps(st))
+        self.assertIn("is Jorge's to accept", self.refused(*self.ASK, merge))
+        self.assertFalse(self.json().get("audit_accepts"))
+
     def test_a_missing_lens_is_never_acceptable(self):
         merge = self.merged(self.COMMON + self.TASK + self.BASE)
         (self.d / "review" / "spec-r1.md").unlink()

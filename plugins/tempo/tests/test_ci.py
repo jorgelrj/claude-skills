@@ -16,7 +16,8 @@ sys.path.insert(0, str(SCRIPTS))
 import tempo_ci  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
-# log.fail (the next `run view` fails once), runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
+# log.fail (the next `run view` fails once), joblog.fail and job.fail (the next N reads of a whole job log, or of a
+# job's steps, fail; N is the file's content), runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
 # protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
 # (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
@@ -45,6 +46,12 @@ if a[:1] == ["api"] and "/commits/" in a[1] and a[1].endswith(("/check-runs", "/
     out(f)
 if a[:2] == ["run", "view"] and (d / "log.fail").exists():  # one failed read (a network blip), then the log
     (d / "log.fail").unlink(); sys.stderr.write("failed to get run log: dial tcp: i/o timeout\\n"); sys.exit(1)
+def blip(name):  # name holds how many more reads fail
+    p = d / name
+    if p.exists() and int(p.read_text() or 0) > 0:
+        p.write_text(str(int(p.read_text()) - 1)); sys.stderr.write("dial tcp: i/o timeout\\n"); sys.exit(1)
+if a[:2] == ["run", "view"] and "--log" in a: blip("joblog.fail")
+if a[:1] == ["api"] and "/actions/jobs/" in a[1]: blip("job.fail")
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
@@ -489,6 +496,58 @@ class Stub(StubBase):
         text = out.read_text()
         self.assertIn("FATAL ERROR", text)
         self.assertNotIn("Unused variable", text)
+
+    def put_composite(self):
+        """A fail-fast job whose failed step is a composite action: its inner steps print their own `##[group]Run`
+        headers inside the step's span, and the failure is in an inner one (review of #197)."""
+        self.put("checks.json", [
+            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"}])
+        self.put("checks.exit", "1")
+        self.put("job-11.json", {"steps": [
+            {"name": "Run ./.github/actions/test", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
+            {"name": "Run gh run cancel 9", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:36Z"}]})
+        row = "server\tUNKNOWN STEP\t{} {}\n"
+        log = row.format("2026-12-18T08:55:35.1Z", "##[group]Run ./.github/actions/test")
+        log += row.format("2026-12-18T08:55:35.1Z", "with:")
+        log += row.format("2026-12-18T08:55:35.1Z", "  shard: 1")
+        log += row.format("2026-12-18T08:55:35.1Z", "##[endgroup]")
+        log += row.format("2026-12-18T08:55:35.2Z", "##[group]Run pnpm test")
+        log += row.format("2026-12-18T08:55:35.2Z", "pnpm test")
+        log += row.format("2026-12-18T08:55:35.2Z", "##[endgroup]")
+        log += row.format("2026-12-18T08:57:08.7Z", " FAIL  src/a.test.ts > saves")
+        log += row.format("2026-12-18T08:58:33.9Z", "##[error]Process completed with exit code 1.")
+        log += row.format("2026-12-18T08:58:34.5Z", "##[group]Run gh run cancel 9")
+        log += row.format("2026-12-18T08:58:34.6Z", "Request to cancel workflow 9 submitted.")
+        self.put("joblog.txt", log)
+
+    def test_collect_keeps_a_composite_steps_inner_failure(self):
+        self.put_composite()
+        out = self.tmp / "r.md"
+        self.ci("collect", "--out", out)
+        text = out.read_text()
+        self.assertIn("failed step: Run ./.github/actions/test (this job failed on its own", text)
+        self.assertIn("FAIL  src/a.test.ts > saves", text)
+        self.assertIn("exit code 1", text)
+        self.assertNotIn("Request to cancel", text)
+
+    def test_collect_tries_each_job_read_again_and_never_calls_an_unread_job_cancelled(self):
+        # #202 review: the job's steps and its whole log are read twice too; a job whose log was never read is
+        # NO-EVIDENCE, not "cancelled with no failed step of its own" (the #197 misreading).
+        self.put_composite()
+        out = self.tmp / "r.md"
+        for blip in ("job.fail", "joblog.fail"):
+            with self.subTest(blip=blip):
+                self.put(blip, "1")
+                self.assertIn("NO-EVIDENCE: NIL  CANCELLED: 0", self.ci("collect", "--out", out))
+                self.assertIn("failed step: Run ./.github/actions/test", out.read_text())
+                self.assertNotIn("log not read", out.read_text())
+        for blip in ("job.fail", "joblog.fail"):
+            with self.subTest(blip=blip, twice=True):
+                self.put(blip, "2")
+                self.assertIn("NO-EVIDENCE: server  CANCELLED: 0", self.ci("collect", "--out", out))
+                text = out.read_text()
+                self.assertIn("- log not read:", text)
+                self.assertNotIn("cancelled with no failed step of its own", text)
 
     def test_collect_finds_the_review_run_off_the_head(self):
         # pull_request_target runs on the base's head commit, so no run on the PR head holds the review
