@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -598,6 +599,33 @@ class Backend(Base):
         plain = self.record(key="K-2", lane="M")  # a lane with no pin passes no --model or --effort
         self.assertNotIn("--model", tempo_fleet.worker_argv(plain, "m", False))
         self.assertNotIn("--effort", tempo_fleet.worker_argv(plain, "m", False))
+
+    def test_a_worker_keeps_the_users_status_line_and_still_records_usage(self):
+        import tempo_usage
+        home = self.tmp / "claude-home"
+        home.mkdir()
+        # the user's own status line: it reads the same stdin Claude Code sends and prints from it
+        mine = home / "my-statusline.py"
+        mine.write_text("import json, sys\nd = json.load(sys.stdin)\n"
+                        "print('MINE ' + d['model']['display_name'] + ' in ' + d['workspace']['current_dir'])\n")
+        user_cmd = shlex.join([PY, str(mine)])
+        (home / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": user_cmd}}))
+        rec = self.record(lane="S")
+        argv = tempo_fleet.worker_argv(rec, "m", headless=False)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        status = {"model": {"display_name": "Opus"}, "workspace": {"current_dir": "/w/repo"},
+                  "rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": 1900000000},
+                                  "seven_day": {"used_percentage": 59, "resets_at": 1900500000}}}
+        given = json.dumps(status)
+        want = subprocess.run(user_cmd, shell=True, input=given, capture_output=True, text=True, env=self.env).stdout
+        self.assertEqual(want, "MINE Opus in /w/repo\n")
+        # Claude Code runs the worker's status line through a shell, the status JSON on stdin
+        r = subprocess.run(settings["statusLine"]["command"], shell=True, input=given, capture_output=True, text=True,
+                           env={**self.env, "TEMPO_FLEET": "K-1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, want, "the worker's status line must print the user's own status line unchanged")
+        got = tempo_usage.readings()  # and TEMPO still keeps the account's usage reading
+        self.assertEqual((got["five_hour"]["used_pct"], got["seven_day"]["used_pct"]), (42.0, 59.0))
 
     def test_first_message_always_runs_on_autopilot_and_names_its_dependency(self):
         self.record(key="A-1", task="A-1", task_dir=str(self.repo / ".tempo" / "A-1"))
