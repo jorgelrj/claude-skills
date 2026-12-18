@@ -250,5 +250,89 @@ class LedgerTrigger(unittest.TestCase):
         self.assertIn("IF `<KEY>` has a ledger too", rule)
 
 
+class SubTaskCards(Base):
+    """A Story with Sub-task children moves each Sub-task card once its work ships (#196): a single run (one Sub-task)
+    and a split run (three Sub-tasks built as slices S-1 to S-3, written back by the parent at SHIP)."""
+
+    def tk(self, cmd, *args, code=0):
+        return self.run_script("tempo_ticket.py", cmd, self.root, "PD-1", *args, code=code)
+
+    def story(self, subs):
+        self.tk("init", "--title", "Story", "--tracker", "jira")
+        ids = {}
+        for s in subs:
+            ids[s] = self.tk("add", "--kind", "STORY", "--card", s, "--text", f"sub-task {s}").split()[-1]
+            self.tk("add", "--kind", "CRITERION", "--card", s, "--text", f"{s} done-when line")
+        return ids
+
+    def ready(self, event, subs):
+        out = self.tk("cards", "--event", event, *[x for s in subs for x in ("--card", s)])
+        return {l.split()[1] for l in out.splitlines() if l.startswith("READY:")}, out
+
+    def ship(self, subs, pr="https://x.test/pull/9"):
+        """1.6.4.3 at the (parent's) SHIP: every item of the cards the PR holds DONE, with the task and the PR."""
+        for i in json.loads(self.tk("show", "--json"))["items"]:
+            if i["card"] in subs:
+                self.tk("set", i["id"], "--state", "DONE", "--task", "PD-1", "--pr", pr)
+
+    def test_a_single_run_moves_its_one_sub_task_and_the_story(self):
+        self.story(["PD-2"])
+        before, out = self.ready("pr", ["PD-2"])
+        self.assertEqual(before, set())
+        self.assertIn("HOLD: PD-2 2 item(s) not done", out)
+        self.ship(["PD-2"])
+        ready, _ = self.ready("pr", ["PD-2"])
+        self.assertEqual(ready, {"PD-1", "PD-2"})
+        for c in ready:
+            self.tk("moved", "--card", c, "--event", "pr")
+        self.assertEqual(self.ready("pr", ["PD-2"])[0], set())
+        self.assertEqual(self.ready("merged", ["PD-2"])[0], {"PD-1", "PD-2"})
+
+    def test_a_split_parent_moves_every_sub_task_card_its_slices_built(self):
+        subs = ["PD-2", "PD-3", "PD-4"]
+        self.story(subs)
+        # The slices never touch the ledger (9.4.2): with S-1 to S-3 DONE and no SHIP yet, every card holds.
+        self.assertEqual(self.ready("pr", subs)[0], set())
+        self.ship(subs)
+        ready, out = self.ready("pr", subs)
+        self.assertEqual(ready, {"PD-1", *subs}, out)
+        for c in sorted(ready):
+            self.assertIn(f"MOVED: {c} pr", self.tk("moved", "--card", c, "--event", "pr"))
+        _, out = self.ready("pr", subs)
+        self.assertEqual(out.count("MOVED:"), 4, out)
+        self.assertEqual(self.ready("merged", subs)[0], {"PD-1", *subs})
+
+    def test_a_sub_task_the_pr_only_partly_holds_keeps_its_card_and_the_story(self):
+        subs = ["PD-2", "PD-3", "PD-4"]
+        self.story(subs)
+        self.ship(["PD-2", "PD-3"])
+        crit = next(i["id"] for i in json.loads(self.tk("show", "--json"))["items"]
+                    if i["card"] == "PD-4" and i["kind"] == "CRITERION")
+        self.tk("set", crit, "--state", "PARTLY")
+        ready, out = self.ready("pr", subs)
+        self.assertEqual(ready, {"PD-2", "PD-3"})
+        self.assertIn("HOLD: PD-4", out)
+        self.assertIn("HOLD: PD-1", out)
+
+
+class SubTaskCardsRule(unittest.TestCase):
+    """The orchestrator text that drives the moves above (#196)."""
+
+    def line(self, start):
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        return next(l for l in text.splitlines() if start in l)
+
+    def test_a_split_parent_sets_each_sub_task_item_from_its_slices_at_ship(self):
+        rule = self.line("9.4.2 Ledger.")
+        self.assertIn("slices do not touch it", rule)
+        self.assertIn("each slice names the ledger items", rule)
+        self.assertIn("1.10.2.2", rule)
+
+    def test_a_card_move_is_recorded_only_when_the_tracker_moved_it(self):
+        rule = self.line("1.10.2.2 Cards.")
+        self.assertIn("`SYNC: OFF`", rule)
+        self.assertIn("record nothing", rule)
+
+
 if __name__ == "__main__":
     unittest.main()
