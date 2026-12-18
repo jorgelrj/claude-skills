@@ -126,3 +126,21 @@ task:
   #     sync: {assign: true, start: In Progress}
   # autopilot: true             # accept TEMPO's own recommendations; stop only where orchestrator §4.5 says
   # explain: true               # stop once before the build with a plain-words what, how and why (orchestrator 3.6.1)
+
+# Alerts when a run waits on you. Every key is optional; the values below are the defaults.
+# Secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) never go in this file:
+# put them in ~/.config/tempo/notify.yaml, .tempo/config.local.yaml or env vars (TEMPO_PUSHOVER_USER_KEY,
+# TEMPO_PUSHOVER_APP_TOKEN, TEMPO_SLACK_WEBHOOK_URL, TEMPO_SLACK_BOT_TOKEN).
+# notify:
+#   enabled: true
+#   tick_minutes: 5
+#   quiet_hours: {start: "22:00", end: "07:00"}   # null: off
+#   stale_after_days: 3
+#   desktop: {enabled: true}
+#   pushover: {enabled: true, priority: 0, sound: null, emergency_after_minutes: null}
+#   slack: {enabled: true, channel: null, mention: null}   # channel: a channel id, or a user id for a direct message
+#   kinds:
+#     question: {alert: true, ladder: [15, 60, 240]}
+#     external: {alert: true, ladder: [240]}
+#     pause: {alert: false, ladder: []}
+#   fleet: {remote_statuses: [BLOCKED, STALLED, FAILED]}

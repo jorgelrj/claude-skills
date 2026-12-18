@@ -115,6 +115,40 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   usage_max_pct: {five_hour: 95, seven_day: 95}  # at or above this plan usage: LIMIT, nothing new starts until the reset (a number: both; null = off)
   usage_stale_minutes: 15 # a usage reading older than this is unknown: one node at a time until a fresh one (hold_max_minutes at most)
   limit_max_waits: 3      # resets the campaign waits out for a worker fleet gave up on, before it needs you
+notify:                   # alerts when a run waits on you; secrets go in ~/.config/tempo/notify.yaml, config.local.yaml or env vars
+  enabled: true           # false: no alert is sent at all
+  tick_minutes: 5         # how often the scheduled check for due reminders runs
+  quiet_hours: null       # {start: "22:00", end: "07:00"}: Pushover and Slack hold sends inside it; the desktop banner is silent
+  stale_after_days: 3     # a wait open longer than this gets no reminders; the digest lists it as stale
+  desktop:
+    enabled: true         # the OS banner
+  pushover:
+    enabled: true         # on once user_key and app_token are set
+    user_key: null        # secret
+    app_token: null       # secret
+    priority: 0           # -2 to 1
+    sound: null           # a Pushover sound name; null uses the app's default
+    emergency_after_minutes: null  # null: off; a question open this long is re-sent at emergency priority
+    emergency_retry_seconds: 300   # emergency priority: seconds between repeats
+    emergency_expire_seconds: 3600 # emergency priority: seconds until Pushover stops repeating
+  slack:
+    enabled: true         # on once webhook_url, or bot_token and channel, are set
+    webhook_url: null     # secret
+    bot_token: null       # secret
+    channel: null         # a channel id, or a user id for a direct message; used with bot_token
+    mention: null         # a Slack member ID, e.g. U123ABC; TEMPO adds the mention markup itself
+  kinds:
+    question:
+      alert: true         # a question waiting on you
+      ladder: [15, 60, 240]  # minutes after the wait began at which a reminder is due
+    external:
+      alert: true         # a wait on CI, a reviewer or another outside party
+      ladder: [240]       # minutes after the wait began at which a reminder is due
+    pause:
+      alert: false        # a pause you asked for sends nothing
+      ladder: []          # minutes after the wait began at which a reminder is due
+  fleet:
+    remote_statuses: [BLOCKED, STALLED, FAILED]  # fleet statuses also sent to Pushover and Slack
 distill:
   suggest_after: 10       # finished sessions under .tempo/ before the orchestrator suggests /tempo:distill once (0 = never)
   abandoned_after_days: 30  # FAILED, ABORTED, closed-unmerged or no-PR sessions idle this long are offered to clear, with approval (0 = never)

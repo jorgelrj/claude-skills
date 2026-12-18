@@ -83,7 +83,8 @@ class Config(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.repo = self.tmp / "repo"
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
-                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude")}  # HOME stays: uv keeps its packages there
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml")}  # HOME stays: uv keeps its packages there
         for f in ("app/pubspec.yaml", "app/lib/foo.dart", "app/test/foo_test.dart", ".tempo/config.yaml"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("")
@@ -1323,6 +1324,378 @@ class Config(unittest.TestCase):
         self.assertEqual(sug["limits"]["heavy_min_free_mb"], 1024)
         self.assertTrue(any("no load average" in n for n in sug["notes"]), sug["notes"])
 
+
+
+NOTIFY_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL",
+               "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL")
+SECRETS = ("pushover.user_key", "pushover.app_token", "slack.webhook_url", "slack.bot_token")
+
+
+@unittest.skipIf(SKIP, SKIP)
+class Notify(unittest.TestCase):
+    """The notify: section, the user notify file, notify-settings, the committed-secret check and redaction.
+    Fake secrets only; TEMPO_NOTIFY_FILE always points into the test's temp folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-notify-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.nfile = self.tmp / "notify.yaml"
+        self.env = {k: v for k, v in os.environ.items() if k not in NOTIFY_VARS}
+        self.env.update({"TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
+                         "TEMPO_NOTIFY_FILE": str(self.nfile), "XDG_CONFIG_HOME": str(self.tmp / "xdg")})
+        self.write("version: 1\n")
+
+    def write(self, text, name="config.yaml"):
+        (self.repo / ".tempo" / name).write_text(text)
+
+    def run_cfg(self, *args, env=None, repo=True, cwd=None):
+        cmd = [*RUN, str(CONFIG / "scripts" / "tempo_config.py")]
+        if repo:
+            cmd += ["--repo", str(self.repo)]
+        return subprocess.run([*cmd, *map(str, args)], capture_output=True, text=True,
+                              env={**self.env, **(env or {})}, cwd=cwd)
+
+    def ok(self, *args, **kw):
+        r = self.run_cfg(*args, **kw)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def settings(self, *args, **kw):
+        return json.loads(self.ok("notify-settings", *args, **kw))
+
+    def test_defaults_validate(self):
+        self.assertIn("PASS: ", self.ok("check"))
+        s = self.settings()
+        n = s["notify"]
+        self.assertEqual((n["enabled"], n["tick_minutes"], n["quiet_hours"], n["stale_after_days"]), (True, 5, None, 3))
+        self.assertEqual(n["desktop"], {"enabled": True})
+        self.assertEqual(n["pushover"], {"enabled": True, "user_key": None, "app_token": None, "priority": 0, "sound": None,
+                                         "emergency_after_minutes": None, "emergency_retry_seconds": 300,
+                                         "emergency_expire_seconds": 3600})
+        self.assertEqual(n["slack"], {"enabled": True, "webhook_url": None, "bot_token": None, "channel": None, "mention": None})
+        self.assertEqual(n["kinds"], {"question": {"alert": True, "ladder": [15, 60, 240]},
+                                      "external": {"alert": True, "ladder": [240]}, "pause": {"alert": False, "ladder": []}})
+        self.assertEqual(n["fleet"], {"remote_statuses": ["BLOCKED", "STALLED", "FAILED"]})
+        self.assertEqual(s["sources"], {})
+        self.assertEqual(s["warnings"], [])
+        self.write("version: 1\nnotify:\n  quiet_hours: {start: '22:00', end: '07:00'}\n  tick_minutes: 10\n"
+                   "  kinds: {question: {ladder: [5]}}\n  slack: {channel: C0X}\nfleet:\n  notify: false\n")
+        self.assertIn("PASS: ", self.ok("check"))
+        # the shipped template and a repo file with every layer accept it
+        self.assertIn("PASS: ", self.ok("check", CONFIG / "templates" / "config.yaml"))
+        for bad in ("tick_minutes: 0", "quiet_hours: {start: '25:00', end: '07:00'}", "bogus: 1", "pushover: {priority: 3}",
+                    "pushover: {emergency_retry_seconds: 10}", "pushover: {emergency_expire_seconds: 20000}",
+                    "kinds: {question: {ladder: [0]}}", "kinds: {other: {alert: true}}", "fleet: {remote_statuses: [LOST]}",
+                    "stale_after_days: 0"):
+            self.write(f"version: 1\nnotify:\n  {bad}\n")
+            r = self.run_cfg("check")
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("notify", r.stdout, bad)
+        self.write("version: 1\nfleet:\n  notify: sometimes\n")  # fleet.notify stays a boolean
+        self.assertEqual(self.run_cfg("check").returncode, 1)
+
+    def test_a_literal_secret_in_a_committed_file_fails_check(self):
+        cfg = self.repo / ".tempo" / "config.yaml"
+        for key, block in (("pushover.app_token", "pushover: {app_token: aQA}"), ("pushover.user_key", "pushover: {user_key: uQA}"),
+                           ("slack.webhook_url", "slack: {webhook_url: 'https://hooks.example/x'}"),
+                           ("slack.bot_token", "slack: {bot_token: xoxb-QA}")):
+            self.write(f"version: 1\nnotify:\n  {block}\n")
+            r = self.run_cfg("check")
+            self.assertEqual(r.returncode, 1, key)
+            self.assertIn(f"{cfg}: notify.{key}: a secret in a committed file; put it in ~/.config/tempo/notify.yaml, "
+                          ".tempo/config.local.yaml or an env var", r.stdout)
+            self.assertNotIn("aQA", r.stdout + r.stderr)
+        self.write("version: 1\nnotify:\n  pushover: {app_token: '${env:QA_TOKEN}'}\n")
+        self.assertIn("PASS: ", self.ok("check", env={"QA_TOKEN": "aQA"}))
+        r = self.run_cfg("check")  # QA_TOKEN unset: 2.1 still fails check
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("QA_TOKEN", r.stdout)
+        # the machine file takes a literal
+        self.write("version: 1\n")
+        self.write("notify:\n  pushover: {app_token: aQA}\n", "config.local.yaml")
+        self.assertIn("PASS: ", self.ok("check"))
+        # the workspace file is committed too, in defaults: and in a repo entry
+        ws = self.tmp / "ws"
+        (ws / ".tempo").mkdir(parents=True)
+        (ws / ".tempo" / "workspace.yaml").write_text(
+            "version: 1\nworkspace: {name: w}\ndefaults:\n  notify:\n    slack: {bot_token: xoxb-QA}\nrepos: {}\n")
+        r = self.run_cfg("check", ws / ".tempo" / "workspace.yaml", repo=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"workspace.yaml: notify.slack.bot_token: a secret in a committed file", r.stdout)
+
+    def test_resolve_redacts_secrets(self):
+        self.write("version: 1\nnotify:\n  pushover: {app_token: '${env:QA_TOKEN}'}\n")
+        for fmt in ("json", "yaml"):
+            out = self.ok("resolve", "--format", fmt, env={"QA_TOKEN": "aQA"})
+            self.assertNotIn("aQA", out)
+        doc = json.loads(self.ok("resolve", "--format", "json", env={"QA_TOKEN": "aQA"}))
+        self.assertEqual(doc["config"]["notify"]["pushover"]["app_token"], "<set>")
+        self.assertIsNone(doc["config"]["notify"]["pushover"]["user_key"])
+        # keys and record never carry a secret either
+        rows = {r["key"]: r for r in json.loads(self.ok("keys", "notify.pushover", "--format", "json", env={"QA_TOKEN": "aQA"}))}
+        self.assertEqual(rows["notify.pushover.app_token"]["value"], "<set>")
+        self.ok("record", "--source", "default", "notify.pushover.app_token", env={"QA_TOKEN": "aQA"})
+        self.assertNotIn("aQA", (self.repo / ".tempo" / "init-answers.yaml").read_text())
+
+    def test_layer_order_user_file_local_file_env(self):
+        self.write("version: 1\nnotify:\n  slack: {channel: C0REPO}\n")
+        self.assertEqual(self.settings()["notify"]["slack"]["channel"], "C0REPO")
+        self.nfile.write_text("slack:\n  channel: C0USER\npushover:\n  app_token: aQA\n")
+        self.nfile.chmod(0o600)
+        s = self.settings()
+        self.assertEqual(s["notify"]["slack"]["channel"], "C0USER")
+        self.assertEqual(s["files"][-1], str(self.nfile))
+        self.write("notify:\n  slack: {channel: C0LOCAL}\n", "config.local.yaml")
+        s = self.settings()
+        self.assertEqual(s["notify"]["slack"]["channel"], "C0LOCAL")
+        self.assertEqual(s["files"][-2:], [str(self.nfile), str(self.repo / ".tempo" / "config.local.yaml")])
+        s = self.settings(env={"TEMPO_SLACK_CHANNEL": "C0ENV"})
+        self.assertEqual(s["notify"]["slack"]["channel"], "C0ENV")
+        self.assertEqual(s["notify"]["pushover"]["app_token"], "<set>")
+        self.assertNotIn("aQA", json.dumps(s))
+        # every env var lands on its key, over every file
+        env = {"TEMPO_PUSHOVER_USER_KEY": "uE", "TEMPO_PUSHOVER_APP_TOKEN": "aE", "TEMPO_SLACK_WEBHOOK_URL": "wE",
+               "TEMPO_SLACK_BOT_TOKEN": "bE"}
+        r = self.run_cfg("notify-settings", "--reveal", env=env)
+        n = json.loads(r.stdout)["notify"]
+        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"], n["slack"]["webhook_url"], n["slack"]["bot_token"]),
+                         ("uE", "aE", "wE", "bE"))
+        # the repo's resolve and the other commands read the same layers
+        doc = json.loads(self.ok("resolve", env={"TEMPO_SLACK_CHANNEL": "C0ENV"}))
+        self.assertEqual(doc["config"]["notify"]["slack"]["channel"], "C0ENV")
+        # a missing file adds nothing
+        self.nfile.unlink()
+        s = self.settings()
+        self.assertNotIn(str(self.nfile), s["files"])
+        self.assertEqual(s["notify"]["slack"]["channel"], "C0LOCAL")
+        # an empty env var is no override
+        self.assertEqual(self.settings(env={"TEMPO_SLACK_CHANNEL": ""})["notify"]["slack"]["channel"], "C0LOCAL")
+        # the file location: XDG_CONFIG_HOME, then the home folder, when TEMPO_NOTIFY_FILE is absent
+        env = {k: v for k, v in self.env.items() if k != "TEMPO_NOTIFY_FILE"}
+        (self.tmp / "xdg" / "tempo").mkdir(parents=True)
+        (self.tmp / "xdg" / "tempo" / "notify.yaml").write_text("slack:\n  channel: C0XDG\n")
+        self.write("version: 1\n", "config.local.yaml")
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), "notify-settings"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(json.loads(r.stdout)["notify"]["slack"]["channel"], "C0XDG", r.stderr)
+
+    def test_no_repo_merges_defaults_user_file_and_env_only(self):
+        self.nfile.write_text("slack:\n  channel: C0USER\n")
+        self.nfile.chmod(0o600)
+        bare = self.tmp / "bare"
+        bare.mkdir()
+        r = self.run_cfg("notify-settings", repo=False, cwd=bare, env={"TEMPO_PUSHOVER_USER_KEY": "uQA"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(s["notify"]["slack"]["channel"], "C0USER")
+        self.assertEqual(s["notify"]["pushover"]["user_key"], "<set>")
+        self.assertNotIn("uQA", r.stdout)
+        self.assertEqual(s["files"][-1], str(self.nfile))
+
+    def test_user_file_errors_name_file_and_key(self):
+        for text, key in (("tick_minutes: 0\n", "tick_minutes"), ("pushover:\n  priority: 9\n", "pushover.priority"),
+                          ("slack:\n  chanel: C0\n", "chanel"), ("bogus: 1\n", "bogus")):
+            self.nfile.write_text(text)
+            r = self.run_cfg("notify-settings")
+            self.assertEqual(r.returncode, 1, text)
+            self.assertIn(str(self.nfile), r.stderr + r.stdout)
+            self.assertIn(key, r.stderr + r.stdout)
+        self.nfile.write_text("notify:\n  tick_minutes: 5\n")  # no wrapper in this file
+        self.assertEqual(self.run_cfg("notify-settings").returncode, 1)
+        self.nfile.write_text("pushover:\n  app_token: '${env:QA_NOPE}'\n")
+        r = self.run_cfg("notify-settings")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(str(self.nfile), r.stderr)
+        self.assertIn("pushover.app_token", r.stderr)
+        self.assertIn("QA_NOPE", r.stderr)
+        self.nfile.write_text("")  # an empty file is no error
+        self.assertEqual(self.run_cfg("notify-settings").returncode, 0)
+
+    BAD_FILES = (("quiet_hours: {start: '22:00', end: '7:00'}\n", "quiet_hours"),
+                 ("slack: [unclosed\n", "not valid YAML"),
+                 ("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\n", "pushover.app_token"))
+
+    def _usual(self):
+        self.write("version: 1\ncommands:\n  test: make test\n  test_one: make test-one {tests}\n  run_app: make run\n")
+        return {c: self.run_cfg(*c) for c in (("qa",), ("cmd", "test_one"), ("bars",))}
+
+    def test_a_bad_user_file_fails_check_and_notify_settings_only(self):
+        base = self._usual()
+        for c, r in base.items():
+            self.assertEqual(r.returncode, 0, (c, r.stderr))
+        for text, key in self.BAD_FILES:  # resolve is in test_resolve_leaves_a_bad_user_file_out
+            self.nfile.write_text(text)
+            for cmd in (("check",), ("notify-settings",)):
+                r = self.run_cfg(*cmd)
+                self.assertEqual(r.returncode, 1, (text, cmd, r.stdout, r.stderr))
+                self.assertIn(str(self.nfile), r.stdout + r.stderr)
+                self.assertIn(key, r.stdout + r.stderr)
+            self.assertIn(str(self.nfile), self.run_cfg("notify-settings").stderr)  # notify-settings writes its errors to stderr
+            for c, was in base.items():
+                r = self.run_cfg(*c)
+                self.assertEqual(r.returncode, was.returncode, (text, c, r.stdout, r.stderr))
+                self.assertEqual(r.stdout, was.stdout, (text, c))
+                warn = [l for l in r.stderr.splitlines() if l.startswith("WARN: ") and str(self.nfile) in l]
+                self.assertEqual(len(warn), 1, (text, c, r.stderr))
+                self.assertIn(key, warn[0])
+                self.assertTrue(warn[0].endswith("; the notify file is ignored until fixed (tempo_config.py check)"), warn[0])
+        self.nfile.write_text("slack:\n  channel: C0OK\n")  # fixed: no warning, no failure
+        self.assertEqual(self.run_cfg("qa").stderr, "")
+        self.assertEqual(self.run_cfg("check").returncode, 0)
+
+    def test_an_unset_env_ref_in_the_user_file_fails_check_only(self):
+        base = self._usual()
+        self.nfile.write_text("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\nslack:\n  channel: C0DROPPED\n")
+        self.assertEqual(self.run_cfg("check").returncode, 1)
+        r = self.run_cfg("bars")
+        self.assertEqual((r.returncode, r.stdout), (base[("bars",)].returncode, base[("bars",)].stdout))
+        # the layer is left out whole: nothing of it reaches a command that runs on, and no source is named
+        for text, _ in self.BAD_FILES:
+            self.nfile.write_text(text + "slack:\n  channel: C0DROPPED\n" if text.startswith("pushover") else text)
+            r = self.run_cfg("keys", "notify.slack.channel", "--format", "json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            row = json.loads(r.stdout)[0]
+            self.assertIsNone(row["value"])
+            self.assertEqual(row["file"], "default")  # only the default sets it
+        # with the variable set, the same file passes
+        self.nfile.write_text("pushover:\n  app_token: '${env:TEMPO_QA_UNSET}'\n")
+        self.assertEqual(self.run_cfg("check", env={"TEMPO_QA_UNSET": "aQA"}).returncode, 0)
+
+    def test_resolve_leaves_a_bad_user_file_out(self):
+        self.write("version: 1\nlanguage: pt-BR\n")
+        good = json.loads(self.ok("resolve", "--format", "json"))["config"]
+        for text, key in self.BAD_FILES:
+            self.nfile.write_text(text + ("slack:\n  channel: C0DROPPED\n" if text.startswith("pushover") else ""))
+            r = self.run_cfg("resolve", "--format", "json")
+            self.assertEqual(r.returncode, 0, (text, r.stdout, r.stderr))
+            cfg = json.loads(r.stdout)["config"]
+            self.assertEqual(cfg["language"], "pt-BR")
+            self.assertEqual(cfg["notify"], good["notify"], text)  # nothing of the file's values
+            warn = [l for l in r.stderr.splitlines() if l.startswith("WARN: ") and str(self.nfile) in l]
+            self.assertEqual(len(warn), 1, (text, r.stderr))
+            self.assertIn(key, warn[0])
+            self.assertTrue(warn[0].endswith("; the notify file is ignored until fixed (tempo_config.py check)"))
+            for cmd in (("check",), ("notify-settings",)):
+                self.assertEqual(self.run_cfg(*cmd).returncode, 1, (text, cmd))
+
+    def test_a_task_run_resolves_its_config_with_a_bad_user_file(self):
+        main = self.tmp / "main"
+        main.mkdir()
+        git = lambda *a: subprocess.run(["git", "-C", str(main), *a], check=True, capture_output=True)
+        git("init", "-q")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        git("worktree", "add", "-q", "--detach", str(self.tmp / "wt"))
+        d = main / ".tempo" / "T-001"
+        d.mkdir(parents=True)
+        (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run: [touch ran]\n")
+        run = CONFIG.parents[1] / "skills" / "orchestrator" / "scripts" / "tempo_run.py"
+        for text, _ in self.BAD_FILES:
+            self.nfile.write_text(text)
+            (self.tmp / "wt" / "ran").unlink(missing_ok=True)
+            r = subprocess.run([sys.executable, str(run), "--task", str(d), "--max", "0", "--", "test -e ran"],
+                               cwd=self.tmp / "wt", capture_output=True, text=True, env={**self.env, "TEMPO_NOTIFY": "0"})
+            self.assertEqual(r.returncode, 0, (text, r.stdout, r.stderr))
+            self.assertNotIn("CONFIG: not resolved", r.stdout, text)
+
+    def test_config_errors_never_quote_a_value(self):
+        cases = (("slack: https://hooks.slack.com/services/T0/B0/SECRETXYZ\n", "slack"),
+                 ("pushover: {app_token: 12345}\n", "pushover.app_token"),
+                 ("pushover: {priority: 9}\n", "pushover.priority"),
+                 ("quiet_hours: {start: SECRETXYZ, end: '07:00'}\n", "quiet_hours"),
+                 ("slack: {channel: C0, mention: [SECRETXYZ]}\n", "slack.mention"),
+                 ("slack:\n  channel: a\n bad: SECRETXYZ\n", "line"))
+        banned = ("SECRETXYZ", "12345", "42SECRET", "B0/QA")
+        for text, key in cases:
+            self.nfile.write_text(text)
+            for cmd in (("check",), ("notify-settings", "--reveal"), ("qa",), ("resolve",)):
+                r = self.run_cfg(*cmd)
+                out = r.stdout + r.stderr
+                for b in banned:
+                    self.assertNotIn(b, out, (text, cmd))
+                self.assertIn(str(self.nfile), out, (text, cmd))
+                self.assertIn(key, out, (text, cmd))
+        self.nfile.unlink()
+        self.write("notify:\n  slack: {webhook_url: [42SECRET]}\n", "config.local.yaml")
+        for cmd in (("check",), ("notify-settings", "--reveal"), ("qa",)):
+            r = self.run_cfg(*cmd)
+            self.assertEqual(r.returncode, 1, (cmd, r.stdout))
+            self.assertNotIn("42SECRET", r.stdout + r.stderr)
+            self.assertIn("notify.slack.webhook_url", r.stdout + r.stderr)
+        # the same in a committed file and in a workspace file
+        self.write("version: 1\nnotify:\n  slack: {bot_token: [42SECRET]}\n")
+        self.write("", "config.local.yaml")
+        r = self.run_cfg("check")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("42SECRET", r.stdout + r.stderr)
+        # a YAML error gives line and column, no snippet
+        self.write("version: 1\n")
+        self.nfile.write_text("slack:\n  channel: a\n bad: SECRETXYZ\n")
+        r = self.run_cfg("check")
+        self.assertRegex(r.stdout, r"not valid YAML at line \d+, column \d+")
+
+    def test_no_criterion_tags_in_the_files_this_part_ships(self):
+        import re
+        tag = re.compile("A" + "C-[0-9]+")  # built in two parts so this line is no hit itself
+        files = [CONFIG / "scripts" / "tempo_config.py", CONFIG / "defaults.yaml", CONFIG / "templates" / "config.yaml",
+                 CONFIG / "schema" / "tempo-config.schema.json", CONFIG / "SKILL.md", Path(__file__)]
+        for f in files:
+            for n, line in enumerate(f.read_text().splitlines(), 1):
+                self.assertIsNone(tag.search(line), f"{f.name}:{n}: {line.strip()}")
+
+    def test_mention_is_described_as_a_member_id(self):
+        for f in ("defaults.yaml", "schema/tempo-config.schema.json", "templates/config.yaml", "../../commands/init.md"):
+            for line in (CONFIG / f).read_text().splitlines():
+                if "mention" in line:
+                    self.assertNotIn("<@", line, (f, line))
+        text = (CONFIG / "defaults.yaml").read_text()
+        self.assertIn("U123ABC", [l for l in text.splitlines() if "mention:" in l][0])
+
+    def test_notify_settings_hides_secrets_unless_reveal(self):
+        self.nfile.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\nslack:\n  webhook_url: https://hooks.example/QA\n")
+        self.nfile.chmod(0o600)
+        out = self.ok("notify-settings")
+        for secret in ("uQA", "aQA", "hooks.example"):
+            self.assertNotIn(secret, out)
+        n = json.loads(out)["notify"]
+        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"], n["slack"]["webhook_url"]), ("<set>",) * 3)
+        self.assertIsNone(n["slack"]["bot_token"])
+        n = json.loads(self.ok("notify-settings", "--reveal"))["notify"]
+        self.assertEqual((n["pushover"]["user_key"], n["pushover"]["app_token"], n["slack"]["webhook_url"]),
+                         ("uQA", "aQA", "https://hooks.example/QA"))
+
+    def test_notify_settings_names_each_secret_source(self):
+        self.nfile.write_text("pushover:\n  app_token: aQA\n")
+        self.nfile.chmod(0o600)
+        self.write("version: 1\nnotify:\n  slack: {bot_token: '${env:QA_BOT}'}\n")
+        s = self.settings(env={"TEMPO_PUSHOVER_USER_KEY": "uQA", "QA_BOT": "bQA", "TEMPO_SLACK_CHANNEL": "C0ENV"})
+        self.assertEqual(s["sources"], {"pushover.app_token": f"file:{self.nfile}",
+                                        "pushover.user_key": "env:TEMPO_PUSHOVER_USER_KEY",
+                                        "slack.bot_token": "envref:QA_BOT"})
+        self.assertNotIn("bQA", json.dumps(s))
+        # a later layer wins the source; a secret nobody sets has none
+        self.write("notify:\n  pushover: {app_token: lQA}\n", "config.local.yaml")
+        s = self.settings(env={"QA_BOT": "bQA"})
+        self.assertEqual(s["sources"]["pushover.app_token"], f"file:{self.repo / '.tempo' / 'config.local.yaml'}")
+        self.assertNotIn("pushover.user_key", s["sources"])
+        self.assertEqual(set(s["sources"]) - set(SECRETS), set())
+
+    def test_a_world_readable_user_file_warns(self):
+        if os.name != "posix":
+            self.skipTest("POSIX modes")
+        self.nfile.write_text("pushover:\n  app_token: aQA\n")
+        line = f"{self.nfile} holds secrets and is readable by others: chmod 600 {self.nfile}"
+        for mode in (0o644, 0o640, 0o604):
+            self.nfile.chmod(mode)
+            self.assertIn("WARN: " + line, self.ok("check").splitlines(), oct(mode))
+            self.assertIn("WARN: " + line, self.settings()["warnings"], oct(mode))
+        self.nfile.chmod(0o600)
+        self.assertNotIn("WARN: " + line, self.ok("check").splitlines())
+        self.assertEqual(self.settings()["warnings"], [])
+        self.nfile.unlink()  # no file, no warning
+        self.assertEqual(self.settings()["warnings"], [])
 
 
 QA = """\

@@ -270,6 +270,92 @@
         }
       }
     },
+    "notify": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Alerts when a run waits on you: the desktop banner, Pushover and Slack. The four secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) belong in ~/.config/tempo/notify.yaml, .tempo/config.local.yaml or env vars, never in a committed file. The user notify file holds these keys at its top level.",
+      "properties": {
+        "enabled": {"type": "boolean", "description": "false: no alert is sent at all."},
+        "tick_minutes": {"type": "integer", "minimum": 1, "description": "How often the scheduled check for due reminders runs."},
+        "quiet_hours": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["start", "end"],
+              "properties": {
+                "start": {"type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"},
+                "end": {"type": "string", "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"}
+              }
+            }
+          ],
+          "description": "null: off. {start, end} as HH:MM, local time, may cross midnight. Pushover and Slack hold every send inside it; the desktop banner still shows, silent."
+        },
+        "stale_after_days": {"type": "integer", "minimum": 1, "description": "A wait open longer than this gets no reminders; the digest lists it as stale with its dismiss command."},
+        "desktop": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "description": "The OS banner. On by default."}
+          }
+        },
+        "pushover": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "description": "false turns this channel off even when its secrets are set."},
+            "user_key": {"type": ["string", "null"], "description": "Secret. Your Pushover user key."},
+            "app_token": {"type": ["string", "null"], "description": "Secret. The Pushover application token."},
+            "priority": {"type": "integer", "minimum": -2, "maximum": 1, "description": "Pushover priority of a normal alert, -2 to 1."},
+            "sound": {"type": ["string", "null"], "description": "Pushover sound name; null uses the app's default."},
+            "emergency_after_minutes": {"type": ["integer", "null"], "minimum": 1, "description": "null: never. A question open this long is re-sent at emergency priority."},
+            "emergency_retry_seconds": {"type": "integer", "minimum": 30, "description": "Emergency priority: seconds between repeats."},
+            "emergency_expire_seconds": {"type": "integer", "minimum": 1, "maximum": 10800, "description": "Emergency priority: seconds until Pushover stops repeating."}
+          }
+        },
+        "slack": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "description": "false turns this channel off even when its secrets are set."},
+            "webhook_url": {"type": ["string", "null"], "description": "Secret. An incoming webhook URL."},
+            "bot_token": {"type": ["string", "null"], "description": "Secret. A bot token (xoxb-...); sends with chat.postMessage."},
+            "channel": {"type": ["string", "null"], "description": "A channel id, or a user id for a direct message; with a bot token."},
+            "mention": {"type": ["string", "null"], "description": "A Slack member ID, e.g. U123ABC; TEMPO adds the mention markup itself."}
+          }
+        },
+        "kinds": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Per kind of wait: whether it alerts, and the minutes after it began at which a reminder is due.",
+          "properties": {
+            "question": {"$ref": "#/$defs/notifyKind"},
+            "external": {"$ref": "#/$defs/notifyKind"},
+            "pause": {"$ref": "#/$defs/notifyKind"}
+          }
+        },
+        "fleet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "remote_statuses": {
+              "type": "array",
+              "items": {"enum": ["STARTING", "RUNNING", "WAITING", "BLOCKED", "STALLED", "RELAUNCH", "CI-WAIT", "DONE", "FAILED", "ABORTED"]},
+              "description": "Fleet statuses that are also sent to Pushover and Slack."
+            }
+          }
+        }
+      }
+    },
+    "notifyKind": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "alert": {"type": "boolean", "description": "false: this kind of wait sends no alert."},
+        "ladder": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Minutes after the wait began at which a reminder is due."}
+      }
+    },
     "fleet": {
       "type": "object",
       "additionalProperties": false,
@@ -771,6 +857,9 @@
         },
         "campaign": {
           "$ref": "#/$defs/campaign"
+        },
+        "notify": {
+          "$ref": "#/$defs/notify"
         }
       }
     },
@@ -867,6 +956,9 @@
         },
         "campaign": {
           "$ref": "#/$defs/campaign"
+        },
+        "notify": {
+          "$ref": "#/$defs/notify"
         }
       }
     },
@@ -946,6 +1038,9 @@
             },
             "campaign": {
               "$ref": "#/$defs/campaign"
+            },
+            "notify": {
+              "$ref": "#/$defs/notify"
             }
           },
           "description": "Settings every repo in the workspace starts from."
