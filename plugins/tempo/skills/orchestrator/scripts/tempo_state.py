@@ -768,22 +768,32 @@ def kept_in_order(old, new):
 MERGE_MARK = 31  # conflict markers this long are never a line of the file
 
 
-def merge3(ours, base, theirs):
-    """`git merge-file --diff3` of three line lists (no conflict trimming, so each side is its own hunk as the base
-    or the task wrote it): a list of ("plain", lines) and ("conflict", ours, base, theirs) segments, or None when git
-    cannot merge them or a side does not end in a newline (its last line would run into a marker)."""
+def merge_file(ours, base, theirs, *opts):
+    """`git merge-file -p` of three line lists with git's own merge diff (histogram, as ort uses; a git older than 2.44
+    rejects the option, and then the default is used): the CompletedProcess, its returncode the number of conflicts
+    (0: clean), or None when git failed."""
     import subprocess
     import tempfile
-    if any(x and not x[-1].endswith(b"\n") for x in (ours, base, theirs)):
-        return None
     with tempfile.TemporaryDirectory() as tmp:
         names = []
         for n, lines in (("ours", ours), ("base", base), ("theirs", theirs)):
             Path(tmp, n).write_bytes(b"".join(lines))
             names.append(str(Path(tmp, n)))
-        r = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={MERGE_MARK}", *names],
-                           capture_output=True)
-    if r.returncode < 0 or r.returncode > 127:
+        for alg in (["--diff-algorithm=histogram"], []):
+            r = subprocess.run(["git", "merge-file", "-p", *alg, *opts, *names], capture_output=True)
+            if not (alg and (r.returncode == 129 or b"diff-algorithm" in r.stderr)):
+                break
+    return None if r.returncode < 0 or r.returncode > 127 else r
+
+
+def merge3(ours, base, theirs):
+    """`git merge-file --diff3` of three line lists (no conflict trimming, so each side is its own hunk as the base
+    or the task wrote it): a list of ("plain", lines) and ("conflict", ours, base, theirs) segments, or None when git
+    cannot merge them or a side does not end in a newline (its last line would run into a marker)."""
+    if any(x and not x[-1].endswith(b"\n") for x in (ours, base, theirs)):
+        return None
+    r = merge_file(ours, base, theirs, "--diff3", f"--marker-size={MERGE_MARK}")
+    if r is None:
         return None
     segs, plain, side, cur = [], [], None, {}
     for line in r.stdout.splitlines(keepends=True):
@@ -833,10 +843,10 @@ def carried(repo, rbase, rhead, now_base, head, path):
     old, cur, b_old, b_new = (blob_lines(repo, r, path) if r else None for r in (rhead, head, rbase, now_base))
     if old is None or cur is None or "binary" in (old, cur, b_old, b_new):
         return None
-    segs = merge3(b_new or [], b_old or [], old)
-    if segs is None or any(x[0] == "conflict" for x in segs):
-        return False
-    return [line for x in segs for line in x[1]] == cur
+    r = merge_file(b_new or [], b_old or [], old)  # no newline guard: only the exit code and the bytes count here
+    if r is None:
+        return None
+    return r.returncode == 0 and r.stdout == b"".join(cur)
 
 
 # How a file changed since the newest reviewed head (verifier AUDIT check 6, #198). Only the first two let autopilot

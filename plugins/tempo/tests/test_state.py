@@ -1454,6 +1454,37 @@ Inputs: review files · Issued by: {by}
         self.BASE = "\n\ndef base():\n    return 3"
         self.assert_rewrites(self.COMMON + self.TASK + self.BASE, "git cannot merge it line by line")
 
+    def rebased(self, start, task, base):
+        """lib.py at the base; the task changes it (r1 FULL reviews that), the base changes it elsewhere, and the task
+        is rebased cleanly onto the base. Returns the rebased head."""
+        self.git("checkout", "-q", "-b", "task", self.base)
+        (self.repo / "lib.py").write_bytes(start)
+        self.base = self.commit("lib")
+        self.git("branch", "-f", "main", self.base)
+        (self.repo / "lib.py").write_bytes(task)
+        self.head = self.commit("task")
+        self.state("set", "--base-commit", self.base)
+        self.full_round(1)
+        self.git("checkout", "-q", "main")
+        (self.repo / "lib.py").write_bytes(base)
+        new_base = self.commit("base moved")
+        self.git("checkout", "-q", "task")
+        self.git("rebase", "-q", "main")
+        self.state("set", "--base-commit", new_base)
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_clean_rebase_of_a_file_without_a_final_newline_is_reviewed(self):
+        # #206 review (N3): the re-apply check must not stop on a file that lacks a final newline.
+        head = self.rebased(b"a = 1\nb = 1\nc = 1\nd = 1", b"a = 1\nb = 1\nc = 1\nd = 2", b"import os\na = 1\nb = 1\nc = 1\nd = 1")
+        self.assertIn("REVIEWS: OK", self.audit(head=head))
+
+    def test_a_clean_rebase_git_merges_with_histogram_is_reviewed(self):
+        # #206 review (N4): repeated lines that git's merge (histogram) applies cleanly, and myers would call a conflict.
+        head = self.rebased(b"}\n}\n}\n\n}\n{\n\n{\n\nx();\n",
+                            b"}\n}\n}\n\n}\nw();\n\n{\n\nreturn 0;\nz();\nx();\n",
+                            b"}\n}\n}\nw();\n}\n{\n{\n}\n{\n\nq();\n\nx();\n")
+        self.assertIn("REVIEWS: OK", self.audit(head=head))
+
     ASK = ("decide", "SMALL-ASK", "--from", "3.12 check 6", "--question", "q", "--choice", "c", "--why", "w",
            "--accept-audit", "6", "--hash")
 
