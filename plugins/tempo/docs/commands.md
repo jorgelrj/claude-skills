@@ -56,5 +56,5 @@ The task id is the ticket key when the request names one (`AV-5696`), else `T-NN
 | `tempo_state.py decide <dir> SMALL-ASK --from "3.12 check 6" --accept-audit 6 --hash <head> --question Q --choice C --why W` | Autopilot's accept of a check-6 FAIL whose unreviewed files are each ADDS-ONLY or BOOKKEEPING, for that head only. Re-runs the review audit (the order check on when the config's `limits.order_check` is) and refuses anything else, a workspace task included. |
 | `tempo_state.py decide <dir> KIND --question Q --choice C --why W --instead-of <other> --if-wrong <what changes>` | Records an autopilot decision in the three-part form. A COSTLY decision is refused. |
 | `tempo_state.py pr <dir> refresh` | Asks GitHub once per open PR and records MERGED or CLOSED. |
-| `tempo_fleet.py status [KEY] [--wait]` | The fleet's workers ([fleet.md](fleet.md)). |
+| `tempo_fleet.py status [KEY] [--wait] [--watch]` | The fleet's workers; `--watch` is the fleet watcher, one line per worker change ([fleet.md](fleet.md)). |
 | `tempo_inv.py find <.tempo> --ticket <KEY>`, `tempo_inv.py check <inv dir> --repo R --head H` | A ticket's investigations, and whether an investigation's answers are still fresh at H (`FRESH`, `STALE` with a `STALE: Q-n <file>` line per answer, or `NOT-READY`). |

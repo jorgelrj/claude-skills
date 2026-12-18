@@ -10,7 +10,7 @@ that is still open, see tempo_procs.py) this hook denies such a command with a r
 that gives the exact `tempo_procs.py start` line instead. Commands through
 tempo_procs.py or tempo_run.py pass, and so does a command with TEMPO_ALLOW_DETACH=1
 in it (something Jorge asked for outside the task). TEMPO's background watchers (tempo_state.py watch,
-tempo_ci.py watch and settle, the fleet's `tempo_fleet.py status --wait` notifier) pass only when one is the
+tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`) pass only when one is the
 whole command.
 
 It also denies pkill, killall and a kill fed by pgrep. They stop processes by name anywhere on the machine,
@@ -430,7 +430,7 @@ def main():
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
                 return 0
             # The stall watcher (orchestrator 2.7.0), the CI watcher (3.12.1), the end-of-run `settle` (3.12.3) and the
-            # fleet notifier (`tempo_fleet.py status --wait`, /tempo:fleet step 9) run as background Bash commands; only
+            # fleet watcher (`tempo_fleet.py status --wait`/`--watch`, /tempo:fleet step 9) run as background Bash commands; only
             # when one is the whole command. The fleet's supervisors are spawned by the script, not by a Bash command.
             if bg and not detaches(command) and WATCH.fullmatch(command.strip()):
                 return 0

@@ -34,18 +34,30 @@ Usage: tempo_fleet.py <command> ...
                        on autopilot and cannot stop to explain; run that task by hand), --no-auto, or --onto (it
                        starts no task the fleet can follow). --auto and --no-explain are always added (--no-explain
                        overrides config `task.explain`, so no worker stops at GATE-EXPLAIN). It prints the worker's
-                       line, where to see its session, and the notifier to run in the background.
+                       line, where to see its session, and the NOTIFY line (whether the fleet watcher runs).
                        --after waits until each named worker's task reached CI-WAIT or DONE with a PR (a workspace
                        task's PRs are its children's; PLANNED for a plan), and fails this one when a dependency ended FAILED or ABORTED. --stack-on K (implies
                        --after K) also tells the worker that K's branch and PR are not merged yet.
                        --repo is a git checkout or a TEMPO workspace root (.tempo/workspace.yaml, no git repo):
                        the worker runs in it (or in --cwd), and its config resolves there.
                        Exit 0 queued or running, 1 refused (the reason on stderr).
-  status [KEY] [--json] [--wait] [--max S]
+  status [KEY] [--json] [--wait] [--watch] [--max S]
                        one line per worker: status, task, stage, backend and session, minutes, turns, USD, PR, and
                        the reason or next step. With KEY: the detail, the open question (`TEMPO WAITING:` line) and
-                       how to attach. --wait (with KEY) blocks until the worker needs you or ended, then prints its
-                       line: run it as a background command, one per worker, to be told.
+                       how to attach.
+                       --watch (no KEY) is the fleet watcher: one long-lived command for the whole fleet. Each time a
+                       worker's state changes into WAITING (a new question too), BLOCKED, STALLED, ORPHANED, DONE,
+                       FAILED or ABORTED it prints that worker's line, then its `TEMPO WAITING:` line when it waits
+                       on a question, then its PR lines, flushed at once. It does not exit on a change, and an
+                       answer or a resume needs nothing armed again: the worker runs, and its next change is
+                       printed too. It exits when no worker is live, after --max S, or when a newer watcher started
+                       (one runs at a time). Run it with Claude Code's Monitor tool, which turns each stdout line into
+                       a notification. What it reported is kept in <registry>/watcher.state: started again (its Monitor
+                       expired), it prints what changed meanwhile and nothing twice.
+                       --wait without KEY is the same watcher but exits after the first poll that printed anything
+                       (for a caller with no Monitor tool: a background command, run again each time it returns).
+                       --wait KEY blocks until that worker needs you or ended (or --max S ran out), then prints its
+                       line; kept for callers that used it before the fleet watcher.
                        With KEY (--wait or not), each of the task's PRs (a workspace task's: each child's) gets a
                        line under the worker's, read now with gh:
                          PR: <url>  state OPEN|MERGED|CLOSED|?  ci green|pending|red|none|-|?
@@ -56,8 +68,9 @@ Usage: tempo_fleet.py <command> ...
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
-                       Its last line (and resume's) is `NOTIFY: run in the background now: <status --wait KEY>`:
-                       the notifier that fired for the question is spent, so arm it again.
+                       Its last line (and start's and resume's) is a `NOTIFY:` line: the fleet watcher's pid when
+                       one runs (nothing to start), else `NOTIFY: no fleet watcher runs: start it now with the
+                       Monitor tool ...: <status --watch>`.
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
                        Words go to `/tempo:resume <task> <words>`. A live hc or tmux session gets them typed in; a
                        headless worker that is running takes none (refused: wait for it or stop it), and one at
@@ -190,7 +203,12 @@ def records():
 
 
 def _save(rec):
+    """Write the record. `moves` counts its status changes and is never cleared, so the fleet watcher tells a worker
+    that ended, was resumed and ended the same way again from one that did not move (#200)."""
     home().mkdir(parents=True, exist_ok=True)
+    old = load(rec["key"]) or {}
+    moves = max(int(old.get("moves") or 0), int(rec.get("moves") or 0))
+    rec["moves"] = moves + 1 if old and old.get("status") != rec.get("status") else moves
     tmp = rec_path(rec["key"]).with_suffix(f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
     tempo_os.replace(tmp, rec_path(rec["key"]))
@@ -1850,11 +1868,152 @@ def cmd_start(a):
     return 0
 
 
+def watch_cmd(*args):
+    return shlex.join(["python3", str(Path(__file__).resolve()), "status", *args])
+
+
+def watcher_pid():
+    """The pid of the fleet watcher (`status --watch`, or a fleet-wide `status --wait`) that runs now, else None: its
+    pid is alive and it wrote its heartbeat within the last minute (it writes one each poll, at most 15 s apart)."""
+    w = watch_file()
+    if not w.get("pid") or not tempo_os.alive(w["pid"]):
+        return None
+    if now() - float(w.get("beat") or 0) > max(60.0, 4 * min(15.0, poll_seconds())):
+        return None
+    return w["pid"]
+
+
 def rearm_line(key):
-    """The notifier to run as a background command: printed last by start, answer and resume, because the one that
-    fired for the question is spent and nothing else would tell you when the worker stops again."""
-    cmd = shlex.join(["python3", str(Path(__file__).resolve()), "status", "--wait", key])
-    return f"NOTIFY: run in the background now: {cmd}"
+    """The NOTIFY line start, answer and resume print last: the one fleet-wide watcher reports every worker's changes
+    and survives answers and resumes, so the line only says whether it runs, and the whole command when it does not
+    (#200). Before, a notifier per worker fired once and had to be armed again after every answer (#183)."""
+    with Locked("watch"):  # the watcher decides to end under this lock, after a last look at the records
+        pid = watcher_pid()
+    if pid:
+        return f"NOTIFY: the fleet watcher (pid {pid}) reports {key}'s next change; nothing to start"
+    return (f"NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; "
+            f"arm it again when it expires or exits): {watch_cmd('--watch')}")
+
+
+# ---------------------------------------------------------------- the fleet watcher (#200)
+
+def watch_path():
+    return home() / "watcher.state"  # not *.json: records() reads every *.json as a worker
+
+
+def watch_file():
+    try:
+        return json.loads(watch_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_watch(w):
+    home().mkdir(parents=True, exist_ok=True)
+    tmp = watch_path().with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(w, indent=1, sort_keys=True), encoding="utf-8")
+    tempo_os.replace(tmp, watch_path())
+
+
+def shown_status(rec):
+    return "ORPHANED" if orphaned(rec) else rec["status"]
+
+
+def tells(status):
+    """The statuses the watcher reports: the ones status --wait KEY returns at."""
+    return status in ENDED or status in NEEDS_YOU or status == "ORPHANED"
+
+
+def watch_sig(rec, st, status):
+    """What the watcher remembers of a worker: its run (a key used again is a new worker), how many times its status
+    changed (a worker resumed that ends the same way again moved twice, even when no poll saw it run), its status,
+    and the question it waits on (the same file asked again after an answer is a new one)."""
+    return (f"{rec.get('created')}|{rec.get('moves') or 0}|{status}|"
+            f"{(asked(st) or '') if status == 'WAITING' else ''}")
+
+
+def worker_lines(rec, st, status=None):
+    """The worker's line, its `TEMPO WAITING:` line when it waits on a question, and one line per PR."""
+    out = [line_of(rec, st)]
+    if (status or rec["status"]) == "WAITING" and waiting_line(rec, st):
+        out.append(waiting_line(rec, st))
+    out += pr_lines(pr_status(st))
+    return out
+
+
+def watch_step(seen, since):
+    """One look at every worker: the lines to print for each one whose state changed into one the watcher reports
+    (WAITING with its question, BLOCKED, STALLED, ORPHANED, DONE with its PRs, FAILED, ABORTED), and whether any
+    worker is still live. `seen` (key -> watch_sig) is updated in place. A worker the watcher never saw is reported
+    when it needs you, or when it ended after the watcher's memory began (`since`); one that ended before is not."""
+    lines, live, recs = [], False, records()
+    for rec in recs:
+        key = rec["key"]
+        st = task_state(rec) if rec.get("cwd") else None
+        status = shown_status(rec)
+        sig = watch_sig(rec, st, status)
+        live = live or status not in ENDED
+        prev = seen.get(key)
+        seen[key] = sig
+        if prev == sig or not tells(status):
+            continue
+        if prev is None and status in ENDED and float(rec.get("created") or 0) < since:
+            continue
+        lines += worker_lines(rec, st, status)
+    for key in set(seen) - {r["key"] for r in recs}:
+        del seen[key]
+    return lines, live
+
+
+def watch(once=False, max_s=None):
+    """The fleet watcher. Every poll it prints the lines of each worker whose state changed (watch_step), flushed at
+    once: under Claude Code's Monitor tool each stdout line is a notification. It never exits on a change (once:
+    after the first poll that printed something, the fleet-wide `status --wait`). It exits when no worker is live,
+    when max_s ran out, or when a newer watcher took over. What it reported is kept in <registry>/watcher.state, so a
+    watcher started again (after its Monitor expired, or a compaction) reports what changed meanwhile, and nothing
+    twice."""
+    me = os.getpid()
+    deadline = now() + max_s if max_s else None
+    with Locked("watch"):
+        w = watch_file()
+        w.update(pid=me, beat=now())
+        w.setdefault("since", now())
+        w.setdefault("seen", {})
+        _save_watch(w)
+    while True:
+        w = watch_file()
+        if w.get("pid") != me:
+            print(f"FLEET: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
+            return 0
+        seen = w.get("seen") or {}
+        # outside the lock: the PR lines call gh (up to 10 s each), and start, answer and resume wait on this lock
+        lines, live = watch_step(seen, float(w.get("since") or 0))
+        with Locked("watch"):
+            w = watch_file()
+            if w.get("pid") != me:  # the newer watcher reports these changes from the memory it read
+                print(f"FLEET: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
+                return 0
+            if lines:
+                print("\n".join(lines), flush=True)
+            w.update(seen=seen, beat=now())
+            # A worker started or resumed since this poll read the records is live: its start or resume printed
+            # that this watcher runs, so it must not end now (it is looked at again under the lock NOTIFY reads).
+            live = live or any(r.get("status") not in ENDED for r in records())
+            end = None
+            if not live:
+                end = "FLEET: no worker is live; the watcher ends (a start or resume says to start it again)"
+            elif once and lines:
+                end = ""
+            elif deadline and now() > deadline:
+                end = f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching"
+            if end is not None:
+                w.update(pid=None, beat=None)  # from now on start, answer and resume say no watcher runs
+            _save_watch(w)
+        if end is not None:
+            if end:
+                print(end, flush=True)
+            return 0
+        time.sleep(min(15.0, poll_seconds()))
 
 
 def line_of(rec, st=None):
@@ -1868,9 +2027,13 @@ def line_of(rec, st=None):
 
 
 def cmd_status(a):
+    if a.watch or (a.wait and not a.key):
+        if a.key:
+            sys.exit("tempo_fleet: --watch watches every worker; it takes no KEY (status --wait KEY waits on one)")
+        if a.json:
+            sys.exit("tempo_fleet: --watch and --wait print lines, not --json")
+        return watch(once=not a.watch, max_s=a.max)
     if a.wait:
-        if not a.key:
-            sys.exit("tempo_fleet: --wait needs a KEY")
         deadline = now() + a.max if a.max else None
         while True:
             rec = load(a.key)
@@ -2100,6 +2263,7 @@ def main(argv=None):
     st.add_argument("key", nargs="?")
     st.add_argument("--json", action="store_true")
     st.add_argument("--wait", action="store_true")
+    st.add_argument("--watch", action="store_true")
     st.add_argument("--max", type=float)
     an = sp.add_parser("answer")
     an.add_argument("key")
