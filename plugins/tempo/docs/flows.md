@@ -96,7 +96,7 @@ It no longer stops for: clarify questions that have a recommendation, the Spec a
 
 It still stops for:
 
-- a clarify question triage marks NEEDS-JORGE (the outcome is missing, or the code offers nothing to recommend);
+- a clarify question triage marks NEEDS-JORGE (the outcome is missing, or the code offers nothing to recommend), and one that would set aside a line the ticket's "done when" states because a project rule argues against it (`NEEDS-JORGE DONE-WHEN DW-n`): only you drop a ticket line;
 - NO-REPRO, BEHAVIOUR-CHANGE, OUT-OF-ORDER-DECISION and HARD-TO-UNDO;
 - a COSTLY decision, and GATE-SPEC or GATE-PLAN while the Spec or plan holds one;
 - MISSING-SOURCE, including a missing secret or test account a live check needs. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;

@@ -14,7 +14,7 @@ Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}}
 
 ## 3 Criteria results
 - {{AC tag}}: {{PASS | FAIL | BLOCKED}}. Method: {{LIVE-API | LIVE-WEB | LIVE-MOBILE | LIVE-CLI | TEST (<class>)}}{{ + DESIGN | + DESIGN-FLOW}}. Steps: {{exact curl or UI steps}}. Observed: {{status and body excerpt, or what the screen showed}}. Evidence: {{qa/... paths}}. Supporting: {{test name, or NIL}}{{; a LIVE FAIL adds `. Reproduced: 2/2` or `. Reproduced: 1/2 INTERMITTENT`; a BLOCKED one names `FLAKY: <what varies>`, `MOCKED: <service>` or `KNOWN-LIMIT <name>` when that is why}}
-- DW-{{n}}: {{PASS | FAIL | BLOCKED | STAGE}}. By: {{AC tags that prove it | the later stage that does it}}. Observed: {{what shows the step was done, or what is missing}}
+- DW-{{n}}: {{PASS | FAIL | BLOCKED | STAGE | NOT BUILT}}. By: {{AC tags that prove it | the later stage that does it | Jorge's answer Q-n, only for a Task Card line marked NOT BUILT}}. Observed: {{what shows the step was done, or what is missing}}
 
 ## 4 Regression check
 - Integrate at {{head}}, bars {{FULL | NARROW | LOCAL}}: {{result}}. {{Commands run for commits after that head, or NIL}}{{; STANDALONE mode: the test-one runs on the packages the PR changes, or `NOT RUN: <why>`}}
@@ -23,7 +23,7 @@ Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}}
 - {{AC tag}} to {{WO-nn | PR author (STANDALONE)}}: {{evidence}}. NIL if none.
 
 ## 6 Result
-{{PASS | FAIL}}. PASS only when every criterion is PASS with its saved evidence file and every Done-when step is PASS or STAGE.
+{{PASS | FAIL}}. PASS only when every criterion is PASS with its saved evidence file and every Done-when step is PASS, STAGE or NOT BUILT (a step Jorge chose not to build, rubric 2.10.3).
 
 ## 7 Docs
 - `{{doc path}}`: {{what was wrong in a doc QA followed (command fails, step missing) and what worked}}, or NIL

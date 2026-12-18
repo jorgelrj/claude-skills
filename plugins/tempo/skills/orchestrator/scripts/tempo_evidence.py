@@ -128,7 +128,7 @@ def placeholders(text):
     return sorted(out)
 ZW = "\u200b"
 LABELS = ("Method", "By", "Steps", "Observed", "Evidence", "Supporting")
-RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE)\b\.?\s*(.*)$", re.S)
+RESULT_LINE = re.compile(r"^((?:AC|DW)-\d+[a-z]?):\s*(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b\.?\s*(.*)$", re.S)
 EVIDENCE_PATH = re.compile(r"qa/[\w./@+%=-]+")
 BRANCH_LINE = re.compile(r"Branch:\s*(\S+)\s+at\s+([0-9a-f]{7,40})\b")
 LOCAL_MEDIA = re.compile(r"!\[[^\]\n]*\]\((?!https?://)([^)\s]+)\)")
