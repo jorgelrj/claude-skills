@@ -11,7 +11,8 @@ YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later fil
 1. `skills/config/defaults.yaml`, built in. Do not edit it per project.
 2. `<workspace>/.tempo/workspace.yaml`: shared defaults, named toolchains, and the repos of a multi-repo workspace with their `depends_on` order ([workspaces.md](workspaces.md)).
 3. `<repo>/.tempo/config.yaml`: this repo.
-4. `<repo>/.tempo/config.local.yaml`: this machine. Kept out of git, merged last, and read from the main checkout by a worktree that has none. Concurrency, heavy-run limits and local commands belong here.
+4. The user notify file, `~/.config/tempo/notify.yaml` (`$XDG_CONFIG_HOME/tempo/notify.yaml` when set; `$TEMPO_NOTIFY_FILE` overrides both): the keys of `notify:` at its top level, secrets included. It is read after the repo layers and before `config.local.yaml`; a missing file adds nothing ([Notify](#notify)).
+5. `<repo>/.tempo/config.local.yaml`: this machine. Kept out of git, merged last, and read from the main checkout by a worktree that has none. Concurrency, heavy-run limits and local commands belong here.
 
 `/tempo:init` writes them ([commands.md](commands.md)). It infers what it can from the code, the CI files, the remote branches and the machine, asks about the rest, and records each value's source in `.tempo/init-answers.yaml`, so a rerun asks only about what is new, guessed or contradicted.
 
@@ -46,6 +47,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs` for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
+| `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 
 ## Fleet
@@ -64,6 +66,44 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.max_usd` | unset | `--max-budget-usd` per headless run |
 | `fleet.stall_minutes`, `poll_seconds`, `notify` | 45, 30, `true` | when a quiet worker is STALLED, how often the supervisor looks, and OS notifications |
 | `limits.max_parallel_tasks` | 3 | workers holding a slot at once, machine-wide |
+
+## Notify
+
+Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time it runs. The README's [Notifications](../README.md#notifications) section says how to set each channel up; the exact rules are in `skills/config/SKILL.md` §2.13.
+
+| Key | Default | Sets |
+|---|---|---|
+| `notify.enabled` | `true` | `false`: no alert is sent at all |
+| `notify.tick_minutes` | 5 | how often the scheduled check for due reminders runs |
+| `notify.quiet_hours` | `null` | `{start: "22:00", end: "07:00"}`, local time, may cross midnight: Pushover and Slack hold sends inside it, the desktop banner is silent; the digest goes out after `end` |
+| `notify.stale_after_days` | 3 | a wait open longer than this gets no reminders; the digest lists it as stale |
+| `notify.desktop.enabled` | `true` | the OS banner |
+| `notify.pushover.enabled` | `true` | on once `user_key` and `app_token` are set |
+| `notify.pushover.user_key` | `null` | secret: the user key from the Pushover dashboard |
+| `notify.pushover.app_token` | `null` | secret: the token of the application you created |
+| `notify.pushover.priority` | 0 | -2 to 1 |
+| `notify.pushover.sound` | `null` | a Pushover sound name; `null` uses the app's default |
+| `notify.pushover.emergency_after_minutes` | `null` | off; a question open this long is re-sent at emergency priority |
+| `notify.pushover.emergency_retry_seconds` | 300 | emergency priority: seconds between repeats |
+| `notify.pushover.emergency_expire_seconds` | 3600 | emergency priority: seconds until Pushover stops repeating |
+| `notify.slack.enabled` | `true` | on once `webhook_url`, or `bot_token` and `channel`, are set |
+| `notify.slack.webhook_url` | `null` | secret: an Incoming Webhook URL |
+| `notify.slack.bot_token` | `null` | secret: a bot's `xoxb-` token; with `channel` it takes the place of the webhook |
+| `notify.slack.channel` | `null` | a channel ID (`C...`) or a member ID (`U...`, a direct message); used with `bot_token` |
+| `notify.slack.mention` | `null` | added to the message, a bare Slack member ID, for example `U123ABC`; TEMPO adds the `<@...>` itself |
+| `notify.kinds.question.alert` | `true` | a question waiting on you |
+| `notify.kinds.question.ladder` | `[15, 60, 240]` | minutes after the wait began at which a reminder is due |
+| `notify.kinds.external.alert` | `true` | a wait on CI, a reviewer or another outside party |
+| `notify.kinds.external.ladder` | `[240]` | minutes after the wait began at which a reminder is due |
+| `notify.kinds.pause.alert` | `false` | a pause you asked for sends nothing |
+| `notify.kinds.pause.ladder` | `[]` | minutes after the wait began at which a reminder is due |
+| `notify.fleet.remote_statuses` | `[BLOCKED, STALLED, FAILED]` | fleet statuses also sent to Pushover and Slack |
+
+- **Several repos.** When several repos wait, the day's digest on a channel uses the notify settings of one repo (the first in path order), so keep the remote channel settings in `~/.config/tempo/notify.yaml` rather than per repo.
+- **Secrets.** `notify.pushover.user_key`, `notify.pushover.app_token`, `notify.slack.webhook_url` and `notify.slack.bot_token` are the only secrets. They may sit in the user notify file, in `config.local.yaml`, in an env var, or as `${env:NAME}`; never as a literal in `.tempo/config.yaml` or `.tempo/workspace.yaml`: `tempo_config.py check` fails with `notify.<key>: a secret in a committed file` and says where to put it. `resolve`, `keys` and `notify-settings` show a set secret as `<set>`. The user notify file readable by group or others gets a `WARN:`; run `chmod 600` on it.
+- **Env vars.** `TEMPO_PUSHOVER_USER_KEY`, `TEMPO_PUSHOVER_APP_TOKEN`, `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` set the key of the same name; they are read last and win. A scheduled check does not see your shell's env vars: put secrets in the user notify file (`install` warns when one comes only from the env).
+- **`notify-settings [--reveal]`.** `tempo_config.py --repo <repo> notify-settings` prints the merged `notify:` block as JSON, with each secret as `<set>`, the files it came from and any warnings. `--reveal` is for the notifier only.
+- **Kill switches.** `TEMPO_NOTIFY=0` (no notifier runs, for tests), `notify.enabled: false`, and for the fleet only `TEMPO_FLEET_NOTIFY=0` and `fleet.notify: false`. For tests: `TEMPO_NOTIFY_SYNC=1` runs the alert inline at `wait`, `TEMPO_NOTIFY_NOW="YYYY-MM-DD HH:MM"` is the notifier's clock.
 
 ## Campaign
 

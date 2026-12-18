@@ -86,6 +86,46 @@ Details, updates and loading from a checkout: [install.md](docs/install.md).
 
 Escalations stop it too, on autopilot as well for the ones that need you: a COSTLY decision (a wrong reading that would cost data, access or a cross-repo contract), a bug that will not reproduce, a fix that changes intended behaviour, anything hard to undo, a source it cannot open, a loop past its limit. The full table, and what autopilot changes, is in [flows.md](docs/flows.md#where-you-are-needed).
 
+## Notifications
+
+A run that stops for you can go unseen. When a run waits on you, TEMPO's own script sends the alert, so it reaches your phone with or without a push tool in the session. Nothing is sent until you set a channel up, except the desktop banner.
+
+- **What is sent.** An alert the moment a run waits on a question, then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on CI, a merge or a reviewer is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover and Slack too.
+- **Quiet hours.** With `quiet_hours`, nothing goes to Pushover or Slack inside it (the desktop banner is silent). At the first check after it ends, one digest per channel lists the open questions, the stale ones with their dismiss command, and the fleet workers blocked, stalled or failed overnight. It is sent even when no question is open, replaces the reminders due at that moment, and never replaces a Pushover emergency alert.
+
+Put your settings, secrets included, in the user notify file `~/.config/tempo/notify.yaml` (the keys of `notify:` at its top level), then `chmod 600 ~/.config/tempo/notify.yaml`. A mistake in that file does not stop runs (TEMPO ignores it and warns); `tempo_config.py check` and `/tempo:notify test` show the error. Never in `.tempo/config.yaml`: `tempo_config.py check` refuses a secret there.
+
+```yaml
+pushover: {user_key: "u...", app_token: "a..."}
+slack: {bot_token: "xoxb-...", channel: "U123ABC", mention: U123ABC}
+quiet_hours: {start: "22:00", end: "07:00"}
+```
+
+**Pushover.** Create an application at pushover.net/apps/build and copy its API token (`app_token`). Copy your user key from the dashboard (`user_key`). Optional: `pushover.emergency_after_minutes: 60` re-sends a question that long open at emergency priority, repeating until you acknowledge it.
+
+**Slack: a webhook or a bot.** Each sends to a place you choose once.
+
+| | Webhook | Bot |
+|---|---|---|
+| Sends to | the one channel you pick when you create it | a channel, or you as a direct message |
+| Set up | api.slack.com/apps, create an app, turn on **Incoming Webhooks**, add a webhook to the workspace, pick the channel, copy the URL | create an app; under **OAuth & Permissions** add the scope `chat:write` (plus `chat:write.public` for public channels the bot has not joined); install it; copy the `xoxb-` token |
+| Keys | `slack.webhook_url` | `slack.bot_token` and `slack.channel` |
+| Channel | fixed by the webhook | `channel` is a member ID `U...` for a direct message, or a channel ID `C...`; for a private channel, `/invite @yourapp` first |
+
+Find a member ID in Slack: open the profile, then the menu (⋮), then **Copy member ID**. Find a channel ID: open the channel details; the ID is at the bottom. Set `slack.mention: U123ABC` (a bare member ID; TEMPO adds the `<@...>`) to ping you in a channel. With a token and a channel set, the bot is used; otherwise the webhook.
+
+**One channel, or both.** Set only what you want: Pushover alone, Slack alone, or both (each message goes to every active channel). A channel is active when its secrets are set and its `enabled` is not false.
+
+**Env vars.** `TEMPO_PUSHOVER_USER_KEY`, `TEMPO_PUSHOVER_APP_TOKEN`, `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` work too, as does `${env:NAME}` in the file. A secret given only as an env var or `${env:NAME}` reaches the alert at `wait` time but not the scheduled reminders, which run outside your shell, so `install` warns: put it in the user notify file. Windows gets the alert at `wait` time, and `install` refuses there: for reminders, schedule the command `install` prints (`python <plugin>/skills/orchestrator/scripts/tempo_notify.py tick`) every few minutes with Task Scheduler.
+
+| Command | Does |
+|---|---|
+| `/tempo:notify test` | sends one test message to each active channel |
+| `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest; `status` shows it, `uninstall` removes it |
+| `/tempo:notify list`, `dismiss <task>` | shows open waits; stops the reminders for one (a task id two repos share needs the task folder, `dismiss <path>/.tempo/T-001`; TEMPO lists the folders when it cannot tell) |
+
+To turn it all off: `notify.enabled: false`, or `enabled: false` on one channel (`pushover`, `slack`, `desktop`). Every key is in [docs/config.md](docs/config.md#notify).
+
 ## What a task leaves
 
 Everything for a task lives in `.tempo/<task-id>/` in the target repo, which TEMPO keeps out of git. The id is the ticket key when the request names one (`AV-5696`), else a local `T-NNN`.
