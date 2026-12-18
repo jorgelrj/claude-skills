@@ -1019,5 +1019,30 @@ class StartStop(Base):
         self.assertFalse((self.tmp / "cache" / "dash.json").exists())
 
 
+class PageWithAStubEngine(unittest.TestCase):
+    """GH-216: the notifier QA puts tests/notify_standin.py's recording `osascript` stub first on PATH, with no node.
+    The stub prints nothing and exits 0, so it is no JavaScript engine: the page tests skip, they do not error."""
+
+    def test_page_tests_skip_when_the_only_osascript_is_the_recording_stub(self):
+        self.maxDiff = None
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import notify_standin
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        notify_standin.write_stubs(str(tmp / "bin"), str(tmp / "stubs.jsonl"))
+        cases = [PageResume("test_the_resume_line_names_the_task_folder_and_where_to_run_it"),
+                 PagePrs("test_open_prs_strip_and_chips"),
+                 PageCampaigns("test_needs_first_then_waves_and_a_question_opens_in_its_task"),
+                 PageCampaigns("test_a_usage_limit_shows_its_window_percentage_and_reset_and_the_usage_reading")]
+        result = unittest.TestResult()
+        with mock.patch.dict(os.environ, {"PATH": str(tmp / "bin")}):  # the stub first, and no node anywhere
+            self.assertIsNone(shutil.which("node"))
+            self.assertEqual(shutil.which("osascript"), str(tmp / "bin" / "osascript"))
+            unittest.TestSuite(cases).run(result)
+        errors = [f"{t.id()}: {tb.strip().splitlines()[-1]}" for t, tb in result.errors + result.failures]
+        self.assertEqual(errors, [], "page tests errored instead of skipping with a stub osascript and no node")
+        self.assertEqual(len(result.skipped), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

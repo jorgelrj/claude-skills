@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parents[1]
 HOOK = PLUGIN / "hooks" / "reorient.py"
@@ -114,6 +115,24 @@ class Reorient(unittest.TestCase):
         text = self.context(self.run_hook())
         self.assertIn("T-009", text)
         self.assertNotIn("T-001", text)
+
+    def test_session_registry_check_holds_from_a_tree_whose_path_holds_the_task_id(self):
+        """GH-216: the suite runs from a TEMPO worktree such as .tempo/worktrees/T-001-int, and the hook's note names
+        the SKILL.md of the tree it runs from, so the output holds that path. test_session_registry_wins_over_the_checkout
+        still passes there. The tree is a copy of this plugin under such a path; the owner is this run's Claude Code
+        process, or a TEMPO_OWNER mark when there is none, so the test does not skip."""
+        self.maxDiff = None
+        tree = self.tmp / ".tempo" / "worktrees" / "T-001-int" / "plugins" / "tempo"
+        shutil.copytree(PLUGIN, tree, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        owner = tempo_procs.find_owner() or 424242
+        result = unittest.TestResult()
+        with mock.patch(f"{__name__}.HOOK", tree / "hooks" / "reorient.py"), \
+                mock.patch.object(tempo_procs, "find_owner", return_value=owner), \
+                mock.patch.dict(os.environ, {"TEMPO_OWNER": str(owner)}):
+            Reorient("test_session_registry_wins_over_the_checkout").run(result)
+        self.assertEqual(result.skipped, [])
+        failures = [tb.strip().splitlines()[-1] for _, tb in result.errors + result.failures]
+        self.assertEqual(failures, [], "the registry test fails when the tree's path holds T-001")
 
     def test_bad_input_and_broken_state_print_nothing(self):
         d = self.repo / ".tempo" / "T-001"
