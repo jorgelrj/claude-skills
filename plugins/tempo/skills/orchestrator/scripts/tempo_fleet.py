@@ -25,6 +25,9 @@ logs/<KEY>.jsonl a headless worker's stream-json, ledger.tsv one row per finishe
 
 Each worker has a supervisor: a detached copy of this script (`_supervise KEY`) that queues the task, launches it,
 watches it, waits out usage limits, and records the end. `start` returns once the supervisor answered.
+Each worker's status line is `tempo_usage.py record`, and a headless run's rate-limit events are read at its end:
+both keep the account's usage readings (<cache>/usage.json) for tempo_campaign.py. A worker that gives up on a
+usage limit (STALLED) keeps `limit_reset_at`, when that limit resets, so a campaign can resume it then.
 
 Usage: tempo_fleet.py <command> ...
   start KEY --repo DIR [--flow feature|bug|plan] [--lane S|M|L] [--plan-only] [--after K1,K2] [--stack-on K]
@@ -538,14 +541,18 @@ def user_settings():
 
 def worker_settings(keep):
     """--settings for a worker: every enabled plugin off but tempo and fleet.keep_plugins, the default output
-    style, and no confirmation dialog for the permission mode the fleet chose."""
+    style, no confirmation dialog for the permission mode the fleet chose, and `tempo_usage.py record` as its status
+    line, which keeps the account's usage readings fresh for the campaign."""
     keep = set(keep or [])
     plugins = {}
     for pid, on in (user_settings().get("enabledPlugins") or {}).items():
         name = pid.split("@")[0]
         if on and name != "tempo" and name not in keep and pid not in keep:
             plugins[pid] = False
-    return {"enabledPlugins": plugins, "outputStyle": "default", "skipDangerousModePermissionPrompt": True}
+    # the worker's status line keeps the account's usage readings (rate_limits) for the campaign (tempo_usage.py)
+    usage = shlex.join([sys.executable, str(Path(__file__).resolve().with_name("tempo_usage.py")), "record"])
+    return {"enabledPlugins": plugins, "outputStyle": "default", "skipDangerousModePermissionPrompt": True,
+            "statusLine": {"type": "command", "command": usage}}
 
 
 def first_message(rec):
@@ -598,8 +605,9 @@ def worker_argv(rec, message, headless):
 
 def worker_env(rec, headless):
     env = {"TEMPO_FLEET": rec["key"], "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
+    for k in ("CLAUDE_CONFIG_DIR", "TEMPO_CACHE"):  # the worker's status line keeps its usage reading in this cache
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     if headless:
         env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
         if rec["fleet"].get("ci_detach", True):
@@ -994,7 +1002,14 @@ def read_run_log(rec):
     except OSError:
         return out
     events = [e for e in events if isinstance(e, dict)]
-    refused = [e.get("rate_limit_info") or {} for e in events if e.get("type") == "rate_limit_event"]
+    infos = [e.get("rate_limit_info") or {} for e in events if e.get("type") == "rate_limit_event"]
+    if infos:  # a headless run has no status line: its rate-limit events are the campaign's usage reading
+        try:
+            import tempo_usage
+            tempo_usage.record_events(infos, os.path.getmtime(log_path(rec["key"], "jsonl")))
+        except Exception as e:  # the reading is a help, never a reason to lose the run's end
+            log(rec["key"], f"usage reading not kept: {e}")
+    refused = list(infos)
     refused = [i for i in refused if i.get("status") == "rejected"]
     if refused:
         out["limit"], out["resets_at"] = True, next((i["resetsAt"] for i in reversed(refused) if i.get("resetsAt")), None)
@@ -1222,15 +1237,16 @@ def handle_limit(rec, resets_at):
     f = rec["fleet"]
     n = (rec.get("limit_retries_used") or 0) + 1
     hits = (rec.get("limits_hit") or 0) + 1
-    if n > int(f.get("limit_retries", 4)):
-        rec = update(rec["key"], status="STALLED", reason=f"usage limit: gave up after {n - 1} resumes",
-                     limits_hit=hits) or rec
-        tell(rec, "STALLED", rec["reason"])
-        return None
     margin = float(os.environ.get("TEMPO_FLEET_LIMIT_MARGIN", "60"))  # a minute past the reset: its clock and ours differ
     until = (float(resets_at) + margin) if resets_at else now() + float(f.get("limit_wait_minutes", 15)) * 60
+    # limit_reset_at: when the limit a worker gave up on resets (none when unknown); a campaign resumes it then
+    if n > int(f.get("limit_retries", 4)):
+        rec = update(rec["key"], status="STALLED", reason=f"usage limit: gave up after {n - 1} resumes",
+                     limits_hit=hits, limit_reset_at=(float(resets_at) + margin) if resets_at else None) or rec
+        tell(rec, "STALLED", rec["reason"])
+        return None
     if until - now() > float(f.get("limit_max_hours", 6)) * 3600:
-        rec = update(rec["key"], status="STALLED", limits_hit=hits,
+        rec = update(rec["key"], status="STALLED", limits_hit=hits, limit_reset_at=until,
                      reason=f"usage limit resets at {stamp(until)}, past the {f.get('limit_max_hours', 6)} h cap") or rec
         tell(rec, "STALLED", rec["reason"])
         return None
@@ -2061,7 +2077,8 @@ def cmd_status(a):
         st = task_state(rec)
         looks = pr_status(st)
         if a.json:
-            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st), "pr_status": looks}, indent=1))
+            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
+                              "waiting_line": waiting_line(rec, st)}, indent=1))
             return 0
         print(line_of(rec, st))
         for x in pr_lines(looks):

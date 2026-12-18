@@ -32,9 +32,9 @@ class Packaging(unittest.TestCase):
         self.assertIn("interface PluginState", (PLUGIN / "types" / "index.d.ts").read_text(encoding="utf-8"))
 
     def test_the_panel_only_reads(self):
-        """Its processes are tempo_dash.py list and prs; its actions fill the prompt or copy, never run a stage."""
+        """Its processes are tempo_dash.py list, prs and campaigns; its actions fill the prompt or copy, never run a stage."""
         src = (PANEL / "register.tsx").read_text(encoding="utf-8")
-        self.assertEqual(sorted(set(re.findall(r"python\(\$, \['(\w+)'", src))), ["list", "prs"])
+        self.assertEqual(sorted(set(re.findall(r"python\(\$, \['(\w+)'", src))), ["campaigns", "list", "prs"])
         self.assertEqual(src.count("$.process.run("), 1)
         self.assertNotIn("$.prompt.submit", src)
         self.assertNotIn("$.command.run(", src)
@@ -70,6 +70,17 @@ class Contract(unittest.TestCase):
             self.assertIn(key, t["criteria"])
         self.assertIn("unreadable", body)
         self.assertIn(t["section"], ("needs", "running", "done"))
+
+    def test_campaigns_json_is_an_envelope_on_an_empty_machine(self):
+        """The Campaign tab reads `tempo_dash.py campaigns --json`: always {version, at, campaigns}, never a crash."""
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-panel-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_dash.py"), "campaigns", "--json"],
+                           capture_output=True, text=True, env={**os.environ, "TEMPO_CACHE": str(tmp / "cache")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = json.loads(r.stdout)
+        self.assertEqual((body["version"], body["campaigns"]), (1, []))
+        self.assertIsInstance(body["at"], (int, float))
 
 
 @unittest.skipUnless(shutil.which("claude"), "the claude CLI is not installed")

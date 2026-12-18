@@ -1,8 +1,8 @@
 // The TEMPO panel: a pane beside the chat with the TEMPO tasks on this machine (NEEDS YOU, RUNNING, DONE), a status
 // line count, notifications for changes seen while it watches, and a read-only `tasks` tool for the model.
 //
-// It reads only: `tempo_dash.py list --json --lite` every 20 s (or the dashboard's /api/tasks when one runs), and
-// `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
+// It reads only: `tempo_dash.py list --json --lite` and `tempo_dash.py campaigns --json` every 20 s (or the dashboard's
+// /api/tasks and /api/campaigns when one runs), and `tempo_dash.py prs --json` while its PRs view is on screen (the one read that asks GitHub, cached 120 s by the
 // script). Its actions only fill the prompt box or copy a path; nothing runs until the person sends it. They fill it only
 // for a task whose .tempo/ is in the session's folder (a workspace child: its parent's); else the pane says where to run it.
 // It does nothing in a session no person sits at (`claude -p`, a fleet worker), and stays quiet when the tempo
@@ -11,9 +11,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { PanelMeta, PanelTask } from '../../types'
+import type { Campaign, PanelMeta, PanelTask } from '../../types'
 import {
   SECTIONS,
+  barText,
+  campaignNote,
+  campaignNotes,
+  campaignTab,
+  limitText,
+  needsSeen,
+  nodeLook,
+  nodeText,
+  toCampaigns,
+  usageText,
   canResume,
   childrenOf,
   describe,
@@ -59,12 +69,18 @@ const prsAtom = atom(
   { at: 0, error: '', rows: [], asked: 0, answered: 0 },
   { shape: 'prs-1' },
 )
+const campaignsAtom = atom(
+  { plugin: 'tempo', key: 'campaigns' } as const,
+  { at: 0, error: '', list: [] },
+  { shape: 'campaigns-2' },
+)
 
 type Shell = EngineInterface
 
 // Module state: a reload starts it over, which only means the next read is a first read again (no notification).
 const run = { isOn: false, isBusy: false, isPrsBusy: false, prsSeenAt: 0, script: '' }
 let prev: Record<string, Seen> | null = null
+let prevNeeds: Set<string> | null = null
 
 async function python($: Shell, args: string[]) {
   for (const exe of ['python3', 'python']) {
@@ -122,12 +138,12 @@ async function sessionFolder($: Shell): Promise<string> {
   }
 }
 
-// The dashboard's /api/tasks when its server runs (one read for every session), else null.
-async function fromDashboard($: Shell): Promise<unknown | null> {
+// The dashboard's /api/tasks (or /api/campaigns) when its server runs (one read for every session), else null.
+async function fromDashboard($: Shell, path = '/api/tasks'): Promise<unknown | null> {
   try {
     const port = Number(JSON.parse(await $.fs.read(`${await cacheDir($)}/dash.json`)).port)
     if (!port) return null
-    const r = await $.http.fetch(`http://127.0.0.1:${port}/api/tasks`, { timeoutMs: 10_000 })
+    const r = await $.http.fetch(`http://127.0.0.1:${port}${path}`, { timeoutMs: 10_000 })
     return r.ok ? JSON.parse(r.text) : null
   } catch {
     return null
@@ -138,12 +154,39 @@ function failure(r: { exitCode: number; stdout: string; stderr: string }): strin
   return (r.stderr || r.stdout).trim().split('\n').pop() || `exit ${r.exitCode}`
 }
 
+// The campaigns (tempo_campaign.py status_body, through tempo_dash.py): the engine reads only its registry, so this is
+// cheap. A new need gives one notification; the first read is a baseline.
+async function refreshCampaigns($: Shell, viaDashboard: boolean) {
+  const now = Math.floor((await $.clock.now()) / 1000)
+  try {
+    let body = viaDashboard ? await fromDashboard($, '/api/campaigns') : null
+    if (body === null) {
+      const r = await python($, ['campaigns', '--json'])
+      if (r.exitCode !== 0) throw new Error(failure(r))
+      body = JSON.parse(r.stdout)
+    }
+    const list = toCampaigns(body)
+    for (const c of list) if (c.repo) c.repo = await real($, c.repo)
+    for (const n of campaignNotes(prevNeeds, list)) {
+      void $.ui.notify(n.text, { title: TITLE, key: `tempo-${n.key}` }).catch(() => undefined)
+    }
+    prevNeeds = needsSeen(list)
+    const said = (body as { error?: unknown } | null)?.error
+    await update($, campaignsAtom, () => ({ at: now, error: typeof said === 'string' ? fit(said, 200) : '', list }))
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err)
+    await update($, campaignsAtom, c => ({ ...c, at: now, error: fit(error, 200) }))
+  }
+}
+
 async function refresh($: Shell) {
   if (!run.isOn || run.isBusy) return
   run.isBusy = true
+  let viaDashboard = false
   try {
     let body = await fromDashboard($)
     let source: PanelMeta['source'] = 'dashboard'
+    viaDashboard = body !== null
     if (body === null) {
       const r = await python($, ['list', '--json', '--lite'])
       if (r.exitCode !== 0) throw new Error(failure(r))
@@ -164,6 +207,9 @@ async function refresh($: Shell) {
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     await update($, metaAtom, m => ({ ...m, error: fit(error, 200) }))
+  }
+  try {
+    await refreshCampaigns($, viaDashboard)
   } finally {
     run.isBusy = false
   }
@@ -270,12 +316,13 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button, Link } = ui
-    const [tasks, meta, selected, view, prs] = await Promise.all([
+    const [tasks, meta, selected, view, prs, camps] = await Promise.all([
       read($, tasksAtom),
       read($, metaAtom),
       read($, selectedAtom),
       read($, viewAtom),
       read($, prsAtom),
+      read($, campaignsAtom),
     ])
     const now = await $.clock.now()
 
@@ -471,6 +518,8 @@ export const register: Register = on => {
     }
 
     const needs = topLevel(tasks, 'needs').length
+    // The Campaign tab shows only while the last read had a campaign; once none is left, its view falls back to the tasks.
+    const isCampaign = view === 'campaign' && camps.list.length > 0
     const shown = tasks.length // every row the list draws, children included, as Ships counts every ship
     const troubled = prs.rows.filter(r => r.trouble.length > 0 || whatTone(r.what, r.trouble) === 'error').length
     const tabs = (
@@ -483,6 +532,11 @@ export const register: Register = on => {
             <Button key="tab-prs" hotkey="p" variant={view === 'prs' ? 'primary' : undefined} dimColor={view !== 'prs'} onPress={() => showPrs($)}>
               {`PRs${prs.at ? ' ' + prs.rows.length : ''}${troubled ? ` · ${troubled} !` : ''}`}
             </Button>
+            {camps.list.length ? (
+              <Button key="tab-campaign" hotkey="c" variant={isCampaign ? 'primary' : undefined} dimColor={!isCampaign} onPress={() => update($, viewAtom, () => 'campaign')}>
+                {campaignTab(camps.list)}
+              </Button>
+            ) : null}
           </Box>
           {run.isBusy || (view === 'prs' && run.isPrsBusy) ? (
             <Text dimColor>reading…</Text>
@@ -535,6 +589,107 @@ export const register: Register = on => {
               </Box>
             ))}
             {prs.at ? <Text dimColor>{`${prs.answered} of ${prs.asked} answered by GitHub`}</Text> : null}
+          </Box>
+        </Box>
+      )
+    }
+
+    // A campaign: its bar, why it holds, NEEDS YOU with one button per action (filled only where the campaign's repo is
+    // this session's folder, as for a task), then its waves as columns, a node per line.
+    const campaignItem = (c: Campaign) => {
+      const l = nodeLook(c.state === 'DONE' ? 'DONE' : c.state === 'RUNNING' ? 'RUNNING' : ['PARTIAL', 'STOPPED'].includes(c.state) ? 'FAILED' : 'WAITING')
+      const note = campaignNote(c)
+      const limit = limitText(c, camps.at)
+      const usage = usageText(c.usage, camps.at)
+      const isAway = !isHere(c, meta.here)
+      return (
+        <Box key={`camp-${c.id}`} flexDirection="column" marginBottom={1}>
+          {line(
+            <Text>
+              <Text color={l.tone}>{l.icon}</Text> <Text weight="bold">{c.title || c.id}</Text>
+            </Text>,
+            c.title ? c.id : '',
+            { text: c.state.toLowerCase(), tone: l.tone },
+          )}
+          <Text key={`bar-${c.id}`}>{barText(c)}</Text>
+          {note ? (
+            <Text color="warning" wrap="wrap">
+              {note}
+            </Text>
+          ) : null}
+          {limit ? (
+            <Text key={`limit-${c.id}`} color={c.state === 'LIMIT' ? 'warning' : undefined} dimColor={c.state !== 'LIMIT'} wrap="wrap">
+              {limit}
+            </Text>
+          ) : null}
+          {usage ? (
+            <Text key={`usage-${c.id}`} dimColor={c.usage.state !== 'stale'} color={c.usage.state === 'stale' ? 'warning' : undefined} wrap="wrap">
+              {usage}
+            </Text>
+          ) : null}
+          {c.needs.length ? (
+            <Box flexDirection="column" marginTop={1}>
+              <Text weight="bold" color="warning">
+                {`NEEDS YOU · ${c.needs.length}`}
+              </Text>
+              {c.needs.map((n, i) => (
+                <Box key={`need-${c.id}-${i}`} flexDirection="column">
+                  <Text wrap="wrap">
+                    <Text color="warning">■</Text> {n.text || n.kind}
+                  </Text>
+                  {isAway ? (
+                    n.actions.map((a, j) => (
+                      <Text key={`away-${c.id}-${i}-${j}`} dimColor wrap="wrap">
+                        {'  '}
+                        {runIn(c, a.fill)}
+                      </Text>
+                    ))
+                  ) : (
+                    <Box flexDirection="row" gap={1} paddingLeft={2}>
+                      {n.actions.map((a, j) => (
+                        <Button key={`act:${c.id}:${i}:${j}`} onPress={() => fill(a.fill)}>
+                          {a.label}
+                        </Button>
+                      ))}
+                      {n.pr ? <Link href={n.pr} label="Open PR" /> : null}
+                    </Box>
+                  )}
+                </Box>
+              ))}
+              {isAway ? (
+                <Box paddingLeft={2}>
+                  <Button key={`camp-where:${c.id}`} label={`Copy ${c.repo}`} onPress={press => $.ui.copy({ text: c.repo, surface: press.surface })}>
+                    Copy its folder
+                  </Button>
+                </Box>
+              ) : null}
+            </Box>
+          ) : null}
+          <Box flexDirection="row" gap={2} marginTop={1}>
+            {c.waves.map((w, i) => (
+              <Box key={`wave-${c.id}-${i}`} flexDirection="column" flexShrink={1}>
+                <Text dimColor weight="bold" wrap="truncate-end">{`wave ${i}`}</Text>
+                {w.map(n => {
+                  const nl = nodeLook(n.status)
+                  return (
+                    <Text key={`node-${c.id}-${n.id}`} wrap="truncate-end" color={nl.tone} dimColor={nl.tone === undefined}>
+                      {`${nl.icon} ${nodeText(n)}`}
+                    </Text>
+                  )
+                })}
+              </Box>
+            ))}
+          </Box>
+        </Box>
+      )
+    }
+
+    if (isCampaign) {
+      return (
+        <Box flexDirection="column">
+          {tabs}
+          <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
+            {camps.list.map(c => campaignItem(c))}
           </Box>
         </Box>
       )

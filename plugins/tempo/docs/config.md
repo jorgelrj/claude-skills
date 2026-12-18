@@ -46,6 +46,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs` for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
+| `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 
 ## Fleet
 
@@ -63,6 +64,28 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.max_usd` | unset | `--max-budget-usd` per headless run |
 | `fleet.stall_minutes`, `poll_seconds`, `notify` | 45, 30, `true` | when a quiet worker is STALLED, how often the supervisor looks, and OS notifications |
 | `limits.max_parallel_tasks` | 3 | workers holding a slot at once, machine-wide |
+
+## Campaign
+
+Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the campaign: a later edit does not reach a campaign that runs. Raise its caps with `/tempo:campaign resume <ID> --max-usd N --max-hours N`. Most describe this machine, so they belong in `config.local.yaml`. The fleet's `limits.max_parallel_tasks` still caps the workers underneath. The exact rules are in `skills/config/SKILL.md` §2.12; the campaign itself is in [campaign.md](campaign.md).
+
+| Key | Default | Sets |
+|---|---|---|
+| `campaign.max_weight` | 6 | the weight the campaign's running nodes may hold together |
+| `campaign.lane_weight` | `{S: 1, M: 2, L: 3}` | a node's weight by lane |
+| `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
+| `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
+| `campaign.retries` | 1 | automatic retries of a failed node |
+| `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (headless runs only report it) and wall-clock hours |
+| `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
+| `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory, over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |
+| `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work included (0 turns it off) |
+| `campaign.hold_max_minutes` | 30 | after this long held with nothing of the campaign running, start one node anyway (a usage limit is the LIMIT state, which starts nothing). It also ends the one-at-a-time rule of an unknown usage this long after the readings went stale while the campaign ran |
+| `campaign.usage_max_pct` | `{five_hour: 95, seven_day: 95}` | at or above this plan usage the campaign is LIMIT: nothing new starts, running nodes finish, and it goes on at that window's reset (one number sets both; null turns the usage rules off, the unknown-usage rule too) |
+| `campaign.usage_stale_minutes` | 15 | a usage reading older than this is unknown: one node at a time until a fresh one comes, for `hold_max_minutes` at most |
+| `campaign.limit_max_waits` | 3 | resets the campaign waits out for a worker the fleet gave up on (usage limit), resuming it at each, before it needs you |
+
+How the campaign uses these three is in [campaign.md](campaign.md#stops-resumes-and-usage-limits). The usage readings come from the fleet workers' status line (`tempo_usage.py record`); an API-key account gets none, and then only the fleet's own limits count.
 
 ## Placeholders
 

@@ -3,7 +3,8 @@ run: final targets, tests.always and tests.slow, dupes and the space WARN, the c
 machine override file, sync merged, the qa surfaces, docs.home (listed when active or set), docs.adr and docs.update,
 worktree links kept out of commits and checked to resolve (with
 the Windows junction and copy fallbacks run through fake uname, cmd and cygpath), distill.suggest_after, and the
-scoped build and lint commands, and the keys, record and machine commands /tempo:init uses.
+scoped build and lint commands, the keys, record and machine commands /tempo:init uses, and tickets, the
+listing /tempo:campaign reads (through a fake atl.py in the plugin cache and a fake gh).
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 The script needs PyYAML and jsonschema. It runs the way tempo_procs.py runs it: `uv run --quiet` when uv is
@@ -110,6 +111,36 @@ class Config(unittest.TestCase):
             self.assertIn("PASS: ", self.cfg("check"))
         self.write(OLD + "gates:\n  full_bars: never\n")
         self.assertIn("gates.full_bars: 'never' is not one of", self.cfg("check", code=1))
+
+    def test_campaign_keys_have_defaults_and_are_checked(self):
+        cfg = json.loads(self.cfg("resolve"))["config"]["campaign"]
+        self.assertEqual(cfg, {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
+                               "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
+                               "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512,
+                               "max_load": 2.0, "max_emulators": 1, "hold_max_minutes": 30,
+                               "usage_max_pct": {"five_hour": 95, "seven_day": 95}, "usage_stale_minutes": 15,
+                               "limit_max_waits": 3})
+        (self.repo / ".tempo" / "config.local.yaml").write_text("campaign:\n  max_weight: 4\n  lane_weight: {L: 4}\n  max_usd: 50\n"
+                                                                "  usage_max_pct: 90\n")
+        self.assertIn("PASS: ", self.cfg("check"))
+        cfg = json.loads(self.cfg("resolve"))["config"]["campaign"]
+        self.assertEqual((cfg["max_weight"], cfg["lane_weight"], cfg["max_usd"]), (4, {"S": 1, "M": 2, "L": 4}, 50))
+        self.assertEqual(cfg["usage_max_pct"], 90)  # one number for both windows
+        for bad, why in (("max_weight: 0", "campaign.max_weight"), ("lane_weight: {XL: 5}", "campaign.lane_weight"),
+                         ("retries: 9", "campaign.retries"), ("poll_seconds: 1", "campaign.poll_seconds"), ("speed: 2", "speed"),
+                         ("usage_max_pct: {five_hour: 101}", "campaign.usage_max_pct"),
+                         ("usage_max_pct: {daily: 90}", "campaign.usage_max_pct"),
+                         ("usage_stale_minutes: 0", "campaign.usage_stale_minutes")):
+            (self.repo / ".tempo" / "config.local.yaml").write_text(f"campaign:\n  {bad}\n")
+            self.assertIn(why, self.cfg("check", code=1))
+        (self.repo / ".tempo" / "config.local.yaml").unlink()
+        ws = self.tmp / "ws"
+        (ws / ".tempo").mkdir(parents=True)
+        (ws / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\ndefaults:\n  campaign: {max_weight: 9}\n"
+                                                      "repos:\n  app: {path: app, campaign: {retries: 0}}\n")
+        self.assertEqual(self.cfg("check", ws / ".tempo" / "workspace.yaml"), "PASS: 1 file(s)\n")
+        keys = self.cfg("keys", "campaign")
+        self.assertIn("campaign.hold_max_minutes\t30\tdefault", keys)
 
     def test_bars_are_full_under_on_demand_and_deferred_under_verify(self):
         lock = "app/pubspec.lock"
@@ -1305,6 +1336,220 @@ qa:
     - {role: coach, user: c@x.io}
   seed: pnpm seed
 """
+
+FIELDS = "summary,status,issuetype,parent,subtasks,issuelinks,description,labels,priority"
+BLOCKS = {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}
+JIRA_ISSUES = [
+    {"key": "AV-101", "self": "https://acme.atlassian.net/rest/api/2/issue/1", "fields": {
+        "summary": "Export  CSV", "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+        "issuetype": {"name": "Story"}, "parent": {"key": "AV-100"}, "subtasks": [{"key": "AV-102"}],
+        "issuelinks": [{"type": BLOCKS, "inwardIssue": {"key": "AV-99"}}, {"type": BLOCKS, "outwardIssue": {"key": "AV-103"}},
+                       {"type": {"name": "Relates", "inward": "relates to", "outward": "relates to"}, "outwardIssue": {"key": "AV-5"}}],
+        "description": "Add a CSV download.", "labels": ["reports"], "priority": {"name": "High"}}},
+    {"key": "AV-102", "self": "https://acme.atlassian.net/rest/api/2/issue/2", "fields": {
+        "summary": "CSV button", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+        "issuetype": {"name": "Sub-task"}, "parent": {"key": "AV-101"}, "subtasks": [], "issuelinks": [],
+        "description": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Put it top right."}]}]},
+        "labels": [], "priority": None}},
+    {"key": "AV-104", "self": "https://acme.atlassian.net/rest/api/2/issue/4", "fields": {
+        "summary": "Old one", "status": {"name": "Done", "statusCategory": {"key": "done"}},
+        "issuetype": {"name": "Task"}, "parent": None, "subtasks": [], "issuelinks": [], "description": None,
+        "labels": [], "priority": {"name": "Low"}}},
+]
+# A stand-in for atlassian-multi's atl.py: logs its argv, answers search with FAKE_ATL_ISSUES (cut to -n) and the
+# agile board API with pages of 2, honouring startAt and dropping done issues when a jql param is given.
+FAKE_ATL = r"""
+import json, os, sys
+a = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps(["atl"] + a) + "\n")
+if os.environ.get("FAKE_ATL_FAIL"):
+    sys.exit("atl: " + os.environ["FAKE_ATL_FAIL"])
+issues = json.load(open(os.environ["FAKE_ATL_ISSUES"]))
+if a[:2] == ["jira", "search"]:
+    print(json.dumps(issues[:int(a[a.index("-n") + 1])]))
+elif a[0] == "api":
+    params = dict(a[i + 1].split("=", 1) for i, x in enumerate(a) if x == "--param")
+    if "jql" in params:
+        issues = [i for i in issues if i["fields"]["status"]["statusCategory"]["key"] != "done"]
+    start = int(params["startAt"])
+    print(json.dumps({"startAt": start, "maxResults": 2, "total": len(issues), "issues": issues[start:start + 2]}))
+"""
+# A stand-in for gh: logs its argv and answers from FAKE_GH (a JSON map of the argv joined by spaces to
+# [exit code, stdout]); an argv it does not know exits 1 with a 404, as an old GHES does for sub-issues.
+FAKE_GH = r"""
+import json, os, sys
+a = " ".join(sys.argv[1:])
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps(["gh"] + sys.argv[1:]) + "\n")
+code, out = json.load(open(os.environ["FAKE_GH"])).get(a, [1, None])
+if code:
+    sys.exit("HTTP 404: Not Found (" + a + ")")
+print(out if isinstance(out, str) else json.dumps(out))
+"""
+
+
+def gh_issue(repo, n, title, state="OPEN", body=""):
+    return {"number": n, "title": title, "body": body, "labels": [{"name": "bug"}] if n == 1 else [],
+            "state": state, "url": f"https://github.com/{repo}/issues/{n}"}
+
+
+@unittest.skipIf(SKIP, SKIP)
+class Tickets(unittest.TestCase):
+    """tickets: a source's tickets for /tempo:campaign, through atl.py from the plugin cache and gh."""
+    setUp, write, cfg = Config.setUp, Config.write, Config.cfg
+
+    def fakes(self, issues=JIRA_ISSUES, gh=None):
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.3.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "atl.py").write_text(FAKE_ATL)
+        (self.tmp / "issues.json").write_text(json.dumps(issues))
+        (self.tmp / "gh.json").write_text(json.dumps(gh or {}))
+        (self.tmp / "fake_gh.py").write_text(FAKE_GH)
+        bin_ = self.tmp / "bin"
+        bin_.mkdir(exist_ok=True)
+        (bin_ / "gh").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.tmp / "fake_gh.py"}" "$@"\n')
+        (bin_ / "gh").chmod(0o755)
+        self.log = self.tmp / "calls.log"
+        self.env.update(FAKE_LOG=str(self.log), FAKE_ATL_ISSUES=str(self.tmp / "issues.json"), FAKE_GH=str(self.tmp / "gh.json"),
+                        PATH=f"{bin_}{os.pathsep}{self.env['PATH']}")
+
+    def calls(self, tool):
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        self.log.write_text("")
+        return [c[1:] for c in map(json.loads, lines) if c[0] == tool]
+
+    def test_jql_lists_through_atl_with_the_done_filter_before_order_by(self):
+        self.fakes(JIRA_ISSUES[:2])
+        out = self.cfg("tickets", "--jql", "project = AV OR labels = x ORDER BY created", "--project", "AV")
+        self.assertEqual(self.calls("atl"), [["jira", "search", "(project = AV OR labels = x) AND statusCategory != Done ORDER BY created",
+                                              "-p", "AV", "-n", "101", "--fields", FIELDS, "--json"]])
+        self.assertEqual(out, "TICKET: AV-101\tStory\tTo Do\tExport CSV\tparent=AV-100\tsubtasks=AV-102\tblocks=AV-103\tblocked_by=AV-99\n"
+                              "TICKET: AV-102\tSub-task\tIn Progress\tCSV button\tparent=AV-101\tsubtasks=-\tblocks=-\tblocked_by=-\n"
+                              "TICKETS: 2 from jira jql project = AV OR labels = x ORDER BY created\n")
+        self.cfg("tickets", "--jql", "assignee = currentUser()", "--all", "--account", "work")
+        self.assertEqual(self.calls("atl"), [["jira", "search", "assignee = currentUser()", "-n", "101", "--fields", FIELDS,
+                                              "--json", "-a", "work"]])  # no -p: atl uses its project file
+
+    def test_jql_json_normalises_links_subtasks_and_bodies(self):
+        self.fakes()
+        t = json.loads(self.cfg("tickets", "--jql", "project = AV", "--all", "--json"))
+        self.assertEqual([x["key"] for x in t], ["AV-101", "AV-102", "AV-104"])
+        self.assertEqual(t[0], {"key": "AV-101", "tracker": "jira", "title": "Export  CSV", "type": "Story", "status": "To Do",
+                                "status_category": "todo", "url": "https://acme.atlassian.net/browse/AV-101",
+                                "parent": "AV-100", "subtasks": ["AV-102"],
+                                "links": [{"kind": "blocked_by", "rel": "is blocked by", "key": "AV-99"},
+                                          {"kind": "blocks", "rel": "blocks", "key": "AV-103"},
+                                          {"kind": "other", "rel": "relates to", "key": "AV-5"}],
+                                "labels": ["reports"], "priority": "High", "description": "Add a CSV download."})
+        self.assertEqual((t[1]["status_category"], t[1]["description"], t[1]["priority"]), ("in-progress", "Put it top right.", None))
+        self.assertEqual((t[2]["status_category"], t[2]["description"], t[2]["parent"]), ("done", "", None))
+
+    def test_limit_warns_when_more_are_available(self):
+        self.fakes()
+        out = self.cfg("tickets", "--jql", "project = AV", "--all", "--limit", "2")
+        self.assertIn("-n", self.calls("atl")[0])
+        self.assertEqual(out.splitlines()[-2:], ["TICKETS: 2 from jira jql project = AV", "WARN: more than 2 tickets; raise --limit"])
+        self.assertEqual(len(json.loads(self.cfg("tickets", "--jql", "project = AV", "--all", "--limit", "2", "--json"))), 2)
+
+    def test_epic_and_sprint_build_their_jql(self):
+        self.fakes(JIRA_ISSUES[:1])
+        self.assertIn("TICKETS: 1 from jira epic AV-100\n", self.cfg("tickets", "--epic", "AV-100"))
+        self.assertEqual(self.calls("atl")[0][:5], ["jira", "search", "(parent = AV-100) AND statusCategory != Done ORDER BY rank", "-p", "AV"])
+        self.cfg("tickets", "--sprint", "42", "--project", "AV", "--all")
+        self.assertEqual(self.calls("atl")[0][:5], ["jira", "search", "sprint = 42 ORDER BY rank", "-p", "AV"])
+
+    def test_board_pages_the_agile_api_and_leaves_done_out(self):
+        self.fakes()
+        out = self.cfg("tickets", "--board", "7", "--account", "work")
+        calls = self.calls("atl")
+        self.assertEqual(calls[0], ["api", "GET", "/rest/agile/1.0/board/7/issue", "--param", f"fields={FIELDS}", "--param",
+                                    "maxResults=50", "--param", "startAt=0", "--param", "jql=statusCategory != Done", "-a", "work", "--json"])
+        self.assertEqual(len(calls), 1)  # the fake's total, 2, is reached on the first page
+        self.assertEqual(out.splitlines()[-1], "TICKETS: 2 from jira board 7")
+        out = self.cfg("tickets", "--board", "7", "--all")
+        self.assertEqual([c[8] for c in self.calls("atl")], ["startAt=0", "startAt=2"])
+        self.assertEqual(out.splitlines()[-2:], ["TICKET: AV-104\tTask\tDone\tOld one\tparent=-\tsubtasks=-\tblocks=-\tblocked_by=-",
+                                                 "TICKETS: 3 from jira board 7"])
+        self.assertIn("WARN: more than 2 tickets", self.cfg("tickets", "--board", "7", "--all", "--limit", "2"))
+
+    def test_zero_tickets_is_not_an_error(self):
+        self.fakes([])
+        self.assertEqual(self.cfg("tickets", "--jql", "project = AV"), "TICKETS: 0 from jira jql project = AV\n")
+        self.assertEqual(self.cfg("tickets", "--jql", "project = AV", "--json"), "[]\n")
+
+    def test_missing_atl_bad_flags_and_atl_errors_fail_loudly(self):
+        out = self.cfg("tickets", "--epic", "AV-100", code=2)  # CLAUDE_CONFIG_DIR has no plugin
+        self.assertEqual(out, "TICKETS: FAILED atlassian-multi is not installed. Fix: claude plugin install "
+                              "atlassian-multi@jorgelrj-skills, then atl init\n")
+        self.fakes()
+        self.env["FAKE_ATL_FAIL"] = "no account for project AV"
+        self.assertEqual(self.cfg("tickets", "--jql", "x", code=2), "TICKETS: FAILED atl: no account for project AV. Fix: atl doctor\n")
+        for flags, why in ((("--all",), "give exactly one source"), (("--epic", "AV-1", "--board", "3"), "(got --epic, --board)"),
+                           (("--epic", "av"), "--epic takes a Jira key"), (("--board", "x"), "--board takes a number"),
+                           (("--epic", "AV-1", "--project", "AV"), "--project goes with --jql or --sprint"),
+                           (("--gh-project", "acme"), "--gh-project takes OWNER/NUMBER"), (("--jql", "x", "--limit", "0"), "--limit")):
+            self.assertIn(why, self.cfg("tickets", *flags, code=1))
+        self.assertEqual(self.calls("atl"), [["jira", "search", "(x) AND statusCategory != Done", "-n", "101", "--fields", FIELDS, "--json"]])
+
+    @unittest.skipIf(os.name == "nt", "the gh stub is a shell script")
+    def test_gh_issues_read_sub_issues_and_blocked_by_and_survive_a_missing_endpoint(self):
+        fields = "number,title,body,labels,state,url"
+        api = "api repos/o/r/issues/"
+        self.fakes(gh={
+            "repo view --json nameWithOwner -q .nameWithOwner": [0, "o/r"],
+            f"issue list --state open --limit 101 --json {fields} --search label:sprint":
+                [0, [gh_issue("o/r", 1, "Epic-ish", body="Do it all"), gh_issue("o/r", 2, "Part"), gh_issue("o/r", 3, "Later")]],
+            f"issue list --state all --limit 3 --json {fields}": [0, [gh_issue("o/r", 1, "A"), gh_issue("o/r", 2, "B", "CLOSED"),
+                                                                      gh_issue("o/r", 3, "C")]],
+            api + "1/sub_issues": [0, [{"number": 2, "html_url": "https://github.com/o/r/issues/2"}]],
+            api + "1/dependencies/blocked_by": [0, []],
+            api + "3/sub_issues": [0, []],
+            api + "3/dependencies/blocked_by": [0, [{"number": 1, "html_url": "https://github.com/o/r/issues/1"},
+                                                    {"number": 9, "html_url": "https://github.com/x/y/issues/9"}]],
+        })  # issue 2's endpoints 404, as on an old GHES
+        t = json.loads(self.cfg("tickets", "--gh-issues", "label:sprint", "--repo", self.repo, "--json"))
+        self.assertEqual([x["key"] for x in t], ["#1", "#2", "#3"])
+        self.assertEqual(t[0], {"key": "#1", "tracker": "github", "title": "Epic-ish", "type": "issue", "status": "OPEN",
+                                "status_category": "todo", "url": "https://github.com/o/r/issues/1", "parent": None,
+                                "subtasks": ["#2"], "links": [{"kind": "blocks", "rel": "blocks", "key": "#3"}],
+                                "labels": ["bug"], "priority": None, "description": "Do it all"})
+        self.assertEqual((t[1]["parent"], t[1]["subtasks"], t[1]["links"]), ("#1", [], []))
+        self.assertEqual(t[2]["links"], [{"kind": "blocked_by", "rel": "is blocked by", "key": "#1"},
+                                         {"kind": "blocked_by", "rel": "is blocked by", "key": "x/y#9"}])
+        out = self.cfg("tickets", "--gh-issues", "--all", "--limit", "2")
+        self.assertEqual(out.splitlines(), ["TICKET: #1\tissue\tOPEN\tA\tparent=-\tsubtasks=#2\tblocks=-\tblocked_by=-",  # #3 was cut
+                                            "TICKET: #2\tissue\tCLOSED\tB\tparent=#1\tsubtasks=-\tblocks=-\tblocked_by=-",
+                                            "TICKETS: 2 from github issues", "WARN: more than 2 tickets; raise --limit"])
+
+    @unittest.skipIf(os.name == "nt", "the gh stub is a shell script")
+    def test_gh_project_keeps_issues_and_keys_other_repos_with_their_name(self):
+        fields = "number,title,body,labels,state,url"
+        items = [{"content": {"type": "Issue", "number": 1, "repository": "o/r", "url": "https://github.com/o/r/issues/1"}},
+                 {"content": {"type": "DraftIssue", "title": "an idea"}},
+                 {"content": {"type": "PullRequest", "number": 5, "url": "https://github.com/o/r/pull/5"}},
+                 {"content": {"type": "Issue", "number": 7, "repository": "x/y", "url": "https://github.com/x/y/issues/7"}},
+                 {"content": {"type": "Issue", "number": 8, "repository": "x/y", "url": "https://github.com/x/y/issues/8"}}]
+        self.fakes(gh={
+            "repo view --json nameWithOwner -q .nameWithOwner": [0, "o/r"],
+            "project item-list 4 --owner acme --format json --limit 101": [0, {"items": items, "totalCount": 5}],
+            f"issue view 1 --repo o/r --json {fields}": [0, gh_issue("o/r", 1, "Here")],
+            f"issue view 7 --repo x/y --json {fields}": [0, gh_issue("x/y", 7, "There")],
+            f"issue view 8 --repo x/y --json {fields}": [0, gh_issue("x/y", 8, "Shut", "CLOSED")],
+            "api repos/x/y/issues/7/dependencies/blocked_by": [0, [{"number": 1, "html_url": "https://github.com/o/r/issues/1"}]],
+        })
+        t = json.loads(self.cfg("tickets", "--gh-project", "acme/4", "--json"))
+        self.assertEqual([x["key"] for x in t], ["#1", "x/y#7"])
+        self.assertEqual(t[0]["links"], [{"kind": "blocks", "rel": "blocks", "key": "x/y#7"}])
+        self.assertEqual(t[1]["links"], [{"kind": "blocked_by", "rel": "is blocked by", "key": "#1"}])
+        self.assertIn(["api", "repos/x/y/issues/7/sub_issues"], self.calls("gh"))
+        self.assertEqual(self.cfg("tickets", "--gh-project", "acme/4", "--all").splitlines()[-1], "TICKETS: 3 from github project acme/4")
+        self.env["FAKE_GH"] = str(self.tmp / "none.json")
+        (self.tmp / "none.json").write_text("{}")
+        out = self.cfg("tickets", "--gh-project", "acme/4", code=2)
+        self.assertTrue(out.startswith("TICKETS: FAILED HTTP 404"), out)
+        self.assertIn("Fix: gh auth status", out)
+
 
 TRACKERS = """\
 task:

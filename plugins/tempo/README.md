@@ -50,6 +50,7 @@ TEMPO's agents read the project's own docs before they read the code: scouts sta
 | A change to an open TEMPO PR | `/tempo:feature --onto <task-id> <change>` |
 | Work that must build on another branch, or stay a draft | `--base <branch>`, `--draft` on `/tempo:feature`, `/tempo:bug` or `/tempo:plan` |
 | Several tickets to run at once | `/tempo:fleet <one per line>`: one session each, on autopilot ([fleet.md](docs/fleet.md)) |
+| A sprint, epic or board with dependencies | `/tempo:campaign --sprint <ID>` (or `--epic`, `--jql`, `--board`, a GitHub project): planned once, run to the end on the fleet, waiting out usage limits by itself ([campaign.md](docs/campaign.md)) |
 
 Triage sizes each task into a lane, and the lane decides which stages run:
 
@@ -143,6 +144,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 | [review-and-qa.md](docs/review-and-qa.md) | you want to know what checks a change, and CI-WAIT |
 | [dashboard.md](docs/dashboard.md) | watching several tasks at once, in the browser or the `/tempo:panel` pane |
 | [fleet.md](docs/fleet.md) | running several tasks at once, each in its own session |
+| [campaign.md](docs/campaign.md) | running a whole batch with dependencies, planned once |
 | [safety.md](docs/safety.md) | before installing: hooks, network, cleanup |
 | [internals.md](docs/internals.md) | changing TEMPO: agents, skills, scripts, state, tests |
 | [CHANGELOG.md](CHANGELOG.md) | what changed in each version, and why |

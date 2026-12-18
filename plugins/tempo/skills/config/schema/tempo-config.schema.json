@@ -349,6 +349,116 @@
         }
       }
     },
+    "campaign": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
+      "properties": {
+        "max_weight": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The sum of the weights of the campaign's nodes that may hold a start at once. A node heavier than this runs alone."
+        },
+        "lane_weight": {
+          "type": "object",
+          "propertyNames": {"enum": ["S", "M", "L"]},
+          "additionalProperties": {"type": "integer", "minimum": 1},
+          "description": "A node's weight by lane, when the plan gives it none. Default {S: 1, M: 2, L: 3}."
+        },
+        "heavy_weight": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Added to the weight of a node that needs an emulator, a simulator or live QA."
+        },
+        "lane_hours": {
+          "type": "object",
+          "propertyNames": {"enum": ["S", "M", "L"]},
+          "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
+          "description": "The time estimate per node by lane, used while the fleet ledger has fewer than 3 DONE rows for that lane. Default {S: 0.75, M: 2, L: 4}."
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "description": "Automatic retries of a FAILED node before it waits for you."
+        },
+        "max_usd": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "The campaign stops starting nodes (CAPPED) once its runs cost this much. Only headless runs report USD; hc and tmux runs count as nothing."
+        },
+        "max_hours": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "The campaign stops starting nodes (CAPPED) this many wall-clock hours after it started."
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600,
+          "description": "How often the campaign's supervisor looks at its nodes."
+        },
+        "pr_poll_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 3600,
+          "description": "How often one node's PRs are read through the fleet."
+        },
+        "min_free_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "New starts wait while free memory is under this percent. 0 turns it off."
+        },
+        "swap_growth_mb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "New starts wait while used swap grew this much over the last 5 minutes. 0 turns it off."
+        },
+        "max_load": {
+          "type": "number",
+          "minimum": 0,
+          "description": "New starts wait while the 1-minute load per CPU is above this. 0 turns it off."
+        },
+        "max_emulators": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Heavy nodes wait while this many emulators or simulators run. 0 turns it off."
+        },
+        "hold_max_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "After new starts have been held this long with no node of the campaign running, one node starts anyway. An unknown usage (usage_stale_minutes) holds one node at a time this long at most. 0 never forces one."
+        },
+        "usage_max_pct": {
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 100},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "five_hour": {"type": "number", "minimum": 0, "maximum": 100},
+                "seven_day": {"type": "number", "minimum": 0, "maximum": 100}
+              }
+            },
+            {"type": "null"}
+          ],
+          "description": "The campaign starts nothing new (LIMIT) while the account's plan usage is at or above this percent, and goes on by itself at that window's reset; running nodes finish. One number for both windows, or one per window (five_hour, seven_day). Default {five_hour: 95, seven_day: 95}; null turns the usage rules off (the unknown-usage rule too)."
+        },
+        "usage_stale_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "description": "A usage reading older than this is unknown: the campaign then runs one node at a time until a fresh one comes, for hold_max_minutes at most."
+        },
+        "limit_max_waits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "description": "How often the campaign resumes a worker the fleet gave up on for a usage limit (limit_retries used, or a reset past fleet.limit_max_hours), at the limit's reset, before it waits for you."
+        }
+      }
+    },
     "distill": {
       "type": "object",
       "additionalProperties": false,
@@ -658,6 +768,9 @@
         },
         "fleet": {
           "$ref": "#/$defs/fleet"
+        },
+        "campaign": {
+          "$ref": "#/$defs/campaign"
         }
       }
     },
@@ -751,6 +864,9 @@
         },
         "fleet": {
           "$ref": "#/$defs/fleet"
+        },
+        "campaign": {
+          "$ref": "#/$defs/campaign"
         }
       }
     },
@@ -827,6 +943,9 @@
             },
             "fleet": {
               "$ref": "#/$defs/fleet"
+            },
+            "campaign": {
+              "$ref": "#/$defs/campaign"
             }
           },
           "description": "Settings every repo in the workspace starts from."

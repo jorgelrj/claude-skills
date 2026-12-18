@@ -17,6 +17,9 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
            --only-roots lists only the --root folders' tasks (and their children), not every registered one.
   prs      [--json]                        the open PRs of the listed tasks in merge order (depends_on), with what GitHub
            says now: the body of /api/prs. The only command that calls gh (tempo_ci.py snapshot), cached 120 s.
+  campaigns [--json] [--hours N]           the /tempo:campaign campaigns, live or ended in the last N hours (24; 0: all):
+           the lines of `tempo_campaign.py status`, or with --json the body of /api/campaigns. It reads only the campaign
+           registry.
   start    start the server detached from this shell, or find the one already running.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
            (<cache> is $TEMPO_CACHE or ~/.cache/tempo). Exit 1 when the port is taken by something else.
@@ -34,6 +37,10 @@ Endpoints:
                              (met x of y in the latest QA report's §3) and `pr_live` (the cached GitHub look, never a new one)
   /api/prs                   the open PRs in merge order with their live state: gh runs only for this request, only for
                              PRs not recorded MERGED or CLOSED, at most once per PR every 120 s (tempo_ci.py snapshot)
+  /api/campaigns[?hours=N]   the campaigns, as `tempo_campaign.py status --json` gives them: their nodes by wave, what
+                             each needs from you and the action to fill, the usage limit one waits out (its window,
+                             percentage and reset) and the last usage reading. When tempo_campaign.py is missing or fails it
+                             answers {"version": 1, "at": T, "campaigns": [], "error": "<why>"}, never a 500
   /api/file?tag=T&path=P     one document of a listed task, as text (the last 512 KB)
 Exit 0 ok, 1 error.
 """
@@ -525,6 +532,28 @@ def tasks_body(roots, hours, lite=False, registered=True):
             "tasks": found, "unreadable": bad}
 
 
+CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
+
+
+def campaigns_body(hours=24):
+    """The body of /api/campaigns and `campaigns --json`: tempo_campaign.status_body, which reads only its registry.
+    A missing or broken tempo_campaign gives no campaign and the reason, never an exception."""
+    try:
+        import tempo_campaign
+        return tempo_campaign.status_body(hours=hours)
+    except Exception as e:  # noqa: BLE001 - the page and the panel must keep their task view
+        return {"version": 1, "at": time.time(), "campaigns": [], "error": f"tempo_campaign: {type(e).__name__}: {e}"}
+
+
+def campaigns_text(hours=24):
+    """`campaigns` in the terminal: what `tempo_campaign.py status` prints, and its exit code."""
+    if not CAMPAIGN_SCRIPT.is_file():
+        return "CAMPAIGN: none (tempo_campaign.py is missing)", 0
+    r = subprocess.run([sys.executable, str(CAMPAIGN_SCRIPT), "status", "--hours", f"{hours:g}"], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL)
+    return (r.stdout + r.stderr).rstrip("\n"), r.returncode
+
+
 SECTIONS = (("needs", "NEEDS YOU"), ("running", "RUNNING"), ("done", "DONE"))
 
 
@@ -618,6 +647,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(body, ensure_ascii=False), "application/json")
         if u.path == "/api/prs":
             return self.reply(200, json.dumps(prs_body(self.server.roots, hours), ensure_ascii=False), "application/json")
+        if u.path == "/api/campaigns":
+            return self.reply(200, json.dumps(campaigns_body(hours), ensure_ascii=False), "application/json")
         if u.path == "/api/file":
             d = self.server.tags.get(q.get("tag", [""])[0])
             p = inside(Path(d), q.get("path", [""])[0]) if d else None
@@ -699,18 +730,27 @@ def start(port, roots, hosts=()):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_dash.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs"])
+    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs", "campaigns"])
     p.add_argument("--port", type=int, default=4310)
     p.add_argument("--root", nargs="+", action="extend", default=[])
     p.add_argument("--allow-host", action="append", default=[])
-    p.add_argument("--json", action="store_true", help="list, prs: print JSON")
-    p.add_argument("--hours", type=float, default=24, help="list, prs: also tasks changed in the last N hours (0: all)")
+    p.add_argument("--json", action="store_true", help="list, prs, campaigns: print JSON")
+    p.add_argument("--hours", type=float, default=24,
+                   help="list, prs: also tasks changed in the last N hours (0: all); campaigns: ended in the last N hours "
+                        "(0: all)")
     p.add_argument("--lite", action="store_true", help="list: leave out agent models, files and processes")
     p.add_argument("--only-roots", action="store_true",
                    help="list: only the --root folders' tasks, not the other registered ones on this machine")
     a = p.parse_args(argv)
     if a.only_roots and not a.root:
         sys.exit("tempo_dash: --only-roots needs --root")
+    if a.cmd == "campaigns":
+        if a.json:
+            print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
+            return 0
+        out, code = campaigns_text(a.hours)
+        print(out)
+        return code
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
         body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)

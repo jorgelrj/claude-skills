@@ -1,7 +1,20 @@
 // Pure functions of the TEMPO panel: tempo_dash.py's JSON in, rows, texts and notifications out.
 // tempo_dash.py decides each task's section (needs, running, done) and reason; nothing here judges a task again.
 
-import type { PanelMeta, PanelPr, PanelPrRow, PanelPrs, PanelSection, PanelTask } from '../../types'
+import type {
+  Campaign,
+  CampaignLimit,
+  CampaignNeed,
+  CampaignNode,
+  CampaignUsage,
+  CampaignWindow,
+  PanelMeta,
+  PanelPr,
+  PanelPrRow,
+  PanelPrs,
+  PanelSection,
+  PanelTask,
+} from '../../types'
 
 export const SECTIONS: readonly [PanelSection, string][] = [
   ['needs', 'NEEDS YOU'],
@@ -392,4 +405,241 @@ export function describe(tasks: PanelTask[], meta: PanelMeta, id?: string): stri
     }
   }
   return (out.length ? out.join('\n') : 'No TEMPO task running or changed in the last 24 hours.') + age
+}
+
+// Campaigns: the body of `tempo_dash.py campaigns --json` (or /api/campaigns), tempo_campaign.py's status_body. The engine
+// judges every node and orders the needs; nothing here judges them again. A malformed campaign or node is skipped.
+const num = (v: unknown): number => (typeof v === 'number' && isFinite(v) ? v : 0)
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' && isFinite(v) ? v : null)
+
+function toNode(v: unknown): CampaignNode | null {
+  const n = obj(v)
+  if (!str(n.id)) return null
+  return {
+    id: str(n.id),
+    key: str(n.key) || str(n.id),
+    title: str(n.title),
+    status: str(n.status),
+    reason: str(n.reason),
+    wave: num(n.wave),
+    weight: num(n.weight),
+    waitsOn: list(n.waits_on).map(obj).map(w => ({ id: str(w.id), kind: str(w.kind), met: w.met === true, why: str(w.why) })),
+    prs: list(n.prs).map(obj).filter(p => str(p.url)).map(p => ({ url: str(p.url), number: prNumber(str(p.url)), state: str(p.state), ci: str(p.ci) })),
+    question: str(n.question) || null,
+    onCriticalPath: n.on_critical_path === true,
+  }
+}
+
+function toNeed(v: unknown): CampaignNeed {
+  const n = obj(v)
+  return {
+    node: str(n.node) || null,
+    key: str(n.key) || null,
+    kind: str(n.kind),
+    text: str(n.text),
+    question: str(n.question) || null,
+    pr: str(n.pr) || null,
+    actions: list(n.actions).map(obj).filter(a => str(a.label) && str(a.fill)).map(a => ({ label: str(a.label), fill: str(a.fill) })),
+  }
+}
+
+function toLimit(v: unknown): CampaignLimit | null {
+  const l = obj(v)
+  if (!str(l.window) && !str(l.reason)) return null
+  return { window: str(l.window), usedPct: numOrNull(l.used_pct), resetsAt: numOrNull(l.resets_at), reason: str(l.reason), source: str(l.source) }
+}
+
+function toWindow(v: unknown): CampaignWindow | null {
+  const w = obj(v)
+  if (numOrNull(w.used_pct) === null) return null
+  return { usedPct: num(w.used_pct), resetsAt: numOrNull(w.resets_at), ageS: num(w.age_s), source: str(w.source) }
+}
+
+function toUsage(v: unknown): CampaignUsage {
+  const u = obj(v)
+  return { state: str(u.state) || 'none', ageS: numOrNull(u.age_s), oneAtATime: u.one_at_a_time === true, fiveHour: toWindow(u.five_hour), sevenDay: toWindow(u.seven_day) }
+}
+
+export function toCampaigns(body: unknown): Campaign[] {
+  const out: Campaign[] = []
+  for (const c of list(obj(body).campaigns).map(obj)) {
+    if (!str(c.id)) continue
+    const counts = obj(c.counts)
+    const weight = obj(c.weight)
+    out.push({
+      id: str(c.id),
+      title: str(c.title),
+      repo: str(c.repo),
+      state: str(c.state),
+      reason: str(c.reason),
+      hold: str(c.hold) || null,
+      done: num(counts.done) + num(counts.skipped),
+      total: num(counts.total),
+      progress: num(c.progress),
+      running: num(counts.running),
+      eta: numOrNull(c.eta),
+      weightUsed: num(weight.used),
+      weightMax: num(weight.max),
+      usd: numOrNull(c.usd),
+      planMd: str(c.plan_md),
+      summary: str(c.summary) || null,
+      waves: list(c.waves).map(w => list(w).map(toNode).filter((n): n is CampaignNode => n !== null)),
+      needs: list(c.needs_you).map(toNeed).filter(n => n.text || n.actions.length),
+      limit: toLimit(c.limit),
+      usage: toUsage(c.usage),
+    })
+  }
+  return out
+}
+
+// A time of day (HH:MM, the machine's own clock) of seconds since the epoch; '-' when there is none.
+export function clockAt(at: number | null): string {
+  if (at === null) return '-'
+  const d = new Date(at * 1000)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+// A reset time as the engine writes it: HH:MM within the next 20 hours, else `Mon 21 Dec HH:MM`; '-' when there is none.
+export function whenAt(at: number | null, now: number): string {
+  if (at === null) return '-'
+  if (at - now < 20 * 3600) return clockAt(at)
+  const d = new Date(at * 1000)
+  return `${DAYS[d.getDay()]} ${String(d.getDate()).padStart(2, '0')} ${MONTHS[d.getMonth()]} ${clockAt(at)}`
+}
+
+// How long until a time: `in 2d 3h`, `in 1h 12m`, `in 40m`, `now` once it passed.
+export function untilText(at: number, now: number): string {
+  const m = Math.ceil((at - now) / 60)
+  if (m <= 0) return 'now'
+  const d = Math.floor(m / 1440)
+  const h = Math.floor((m % 1440) / 60)
+  if (d) return `in ${d}d ${h}h`
+  return h ? `in ${h}h ${m % 60}m` : `in ${m}m`
+}
+
+const WINDOW_WORD: Record<string, string> = { five_hour: '5h', seven_day: '7d' }
+
+// The usage limit the campaign waits on: its window and percentage, when it resets and how long that is. A LIMIT
+// campaign resumes by itself; a PAUSED or CAPPED one only shows the limit it would wait on. '' with no limit.
+export function limitText(c: Pick<Campaign, 'state' | 'limit'>, now: number): string {
+  const l = c.limit
+  if (!l) return ''
+  const what = l.window === 'account' || l.usedPct === null
+    ? 'account usage limit'
+    : `${WINDOW_WORD[l.window] ?? l.window} window ${Math.round(l.usedPct)}%`
+  const reset = l.resetsAt === null ? 'reset unknown' : `resets ${whenAt(l.resetsAt, now)} (${untilText(l.resetsAt, now)})`
+  return c.state === 'LIMIT' ? `${what} · ${reset} · resumes by itself` : `a usage limit holds too: ${what} · ${reset}`
+}
+
+// The last usage reading, as the workers' status line writes it: `usage 5h 42% @15:00 · 7d 59% @Mon 21 Dec 09:00`.
+// A stale reading says the use is unknown, and one node at a time only while admission applies that rule (the
+// supervisor's one_at_a_time); '' with no reading at all (an API-key account).
+export function usageText(u: CampaignUsage, now: number): string {
+  if (u.state === 'none') return ''
+  const parts: string[] = []
+  for (const [word, w] of [['5h', u.fiveHour], ['7d', u.sevenDay]] as const) {
+    if (w) parts.push(`${word} ${Math.round(w.usedPct)}%${w.resetsAt === null ? '' : ` @${whenAt(w.resetsAt, now)}`}`)
+  }
+  if (!parts.length) return ''
+  const age = u.ageS === null ? '' : ` · read ${Math.round(u.ageS / 60)} min ago`
+  return `usage ${parts.join(' · ')}${age}${u.state !== 'stale' ? '' : u.oneAtATime ? ': unknown now, one node at a time' : ': unknown now'}`
+}
+
+// The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40  w4/6`. Done counts skipped nodes, as progress does.
+export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10): string {
+  const share = c.total ? Math.min(1, c.done / c.total) : 0
+  const full = Math.round(share * width)
+  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${clockAt(c.eta)}  w${c.weightUsed}/${c.weightMax}`
+}
+
+// The Campaign tab's label: done of total over every listed campaign, and how many needs wait on you.
+export function campaignTab(camps: Campaign[]): string {
+  const done = camps.reduce((a, c) => a + c.done, 0)
+  const total = camps.reduce((a, c) => a + c.total, 0)
+  const needs = camps.reduce((a, c) => a + c.needs.length, 0)
+  return `Campaign ${done}/${total}${needs ? ` · ${needs} !` : ''}`
+}
+
+// A node's icon, word and color, as look() does for a task.
+export function nodeLook(status: string): { icon: string; word: string; tone: Tone | undefined } {
+  const word = (status || '?').toLowerCase()
+  switch (status) {
+    case 'DONE':
+      return { icon: '✔', word, tone: 'success' }
+    case 'STARTING':
+    case 'QUEUED':
+    case 'RUNNING':
+    case 'CI-WAIT':
+      return { icon: '●', word, tone: 'suggestion' }
+    case 'WAITING':
+      return { icon: '■', word, tone: 'warning' }
+    case 'BLOCKED':
+    case 'STALLED':
+    case 'LIMIT':
+    case 'ORPHANED':
+      return { icon: '◌', word, tone: 'warning' }
+    case 'FAILED':
+    case 'ABORTED':
+    case 'BLOCKED-BY':
+      return { icon: '✖', word, tone: 'error' }
+    case 'SKIPPED':
+      return { icon: '–', word, tone: undefined }
+    default:
+      return { icon: '○', word, tone: undefined }
+  }
+}
+
+// A node in its wave's column: status word, key, and each PR as `#n ci`.
+export function nodeText(n: CampaignNode): string {
+  const prs = n.prs.map(p => `#${p.number}${p.state === 'MERGED' ? ' merged' : p.state === 'CLOSED' ? ' closed' : p.ci && p.ci !== '-' ? ' ' + p.ci : ''}`)
+  return [nodeLook(n.status).word, n.key, ...prs].join(' ')
+}
+
+// The line under the bar: why the campaign is not simply running (a hold, a cap, a pause), else nothing.
+export function campaignNote(c: Pick<Campaign, 'state' | 'reason' | 'hold'>): string {
+  const bits = []
+  if (c.state !== 'RUNNING') bits.push(c.state.toLowerCase() + (c.reason ? `: ${c.reason}` : ''))
+  if (c.hold) bits.push(`new starts held: ${c.hold}`)
+  return bits.join(' · ')
+}
+
+export function needKey(c: Pick<Campaign, 'id'>, n: Pick<CampaignNeed, 'node' | 'kind'>): string {
+  return `${c.id}/${n.node ?? '-'}/${n.kind}`
+}
+
+// What the last read saw: each need, and each campaign's state (as `<id>#<STATE>`).
+export function needsSeen(camps: Campaign[]): Set<string> {
+  return new Set(camps.flatMap(c => [`${c.id}#${c.state}`, ...c.needs.map(n => needKey(c, n))]))
+}
+
+// One note when a campaign turns LIMIT or PAUSED, or RUNNING again after one of those, a cap or ORPHANED. ORPHANED
+// and CAPPED get theirs from their need (campaign-orphaned, cap). None for a campaign the last read did not list.
+function stateNote(prev: ReadonlySet<string>, c: Campaign): Note | null {
+  const was = [...prev].find(k => k.startsWith(`${c.id}#`))?.slice(c.id.length + 1)
+  if (!was || was === c.state) return null
+  const why = c.reason ? `: ${c.reason}` : ''
+  const key = `campaign-${c.id}#${c.state}`
+  if (c.state === 'LIMIT') return { key, text: `campaign ${c.id} waits out a usage limit${why}; it resumes by itself` }
+  if (c.state === 'PAUSED') return { key, text: `campaign ${c.id} paused${why}` }
+  if (c.state === 'RUNNING' && ['LIMIT', 'PAUSED', 'CAPPED', 'ORPHANED'].includes(was)) return { key, text: `campaign ${c.id} running again${why}` }
+  return null
+}
+
+// One note per need that appeared since the last read (by campaign, node and kind), and one per state change above;
+// none on the first read.
+export function campaignNotes(prev: ReadonlySet<string> | null, camps: Campaign[]): Note[] {
+  if (!prev) return []
+  const out: Note[] = []
+  for (const c of camps) {
+    const s = stateNote(prev, c)
+    if (s) out.push(s)
+    for (const n of c.needs) {
+      const key = needKey(c, n)
+      if (!prev.has(key)) out.push({ key: `campaign-${key}`, text: `campaign ${c.id}: ${n.text || n.kind}` })
+    }
+  }
+  return out
 }

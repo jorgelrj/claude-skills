@@ -1,6 +1,19 @@
 import { expect, test } from 'claude-code/testing'
 
 import {
+  barText,
+  campaignNote,
+  campaignNotes,
+  campaignTab,
+  clockAt,
+  limitText,
+  needsSeen,
+  nodeLook,
+  nodeText,
+  toCampaigns,
+  untilText,
+  usageText,
+  whenAt,
   childrenOf,
   describe,
   factOf,
@@ -245,4 +258,158 @@ test('prFact and whatTone color what GitHub said', () => {
   expect(whatTone('draft, CI pending', [])).toBe('warning')
   expect(whatTone('CI green', [])).toBe('success')
   expect(whatTone('CI green', ['conflict'])).toBe('error')
+})
+
+// The body of `tempo_dash.py campaigns --json`, in the shape tempo_campaign.py's status_body gives (contract section 5).
+function campaignBody() {
+  const node = (id: string, status: string, wave: number, extra: Record<string, unknown> = {}) => ({
+    id, key: id, ticket: id, title: `Node ${id}`, flow: 'feature', lane: 'M', heavy: false, weight: 2, wave, status, reason: '',
+    waits_on: [], blocked_by: null, retries: 0, task: id, task_dir: `/repo/.tempo/${id}`, stage: 'BUILD', prs: [], question: null,
+    started: null, ended: null, minutes: null, usd: null, estimate_hours: 2.0, on_critical_path: false, ...extra,
+  })
+  return {
+    version: 1,
+    at: 1765000000.0,
+    campaigns: [
+      {
+        id: 'av-sprint-42', title: 'AV sprint 42', repo: '/repo', plan: '/repo/.tempo/campaigns/av-sprint-42/plan.json',
+        plan_md: '/repo/.tempo/campaigns/av-sprint-42/plan.md', summary: null, state: 'RUNNING', reason: '', hold: 'memory: 6% free (min 10)',
+        started: 1764990000.0, ended: null, elapsed_hours: 2.8,
+        counts: { total: 12, done: 4, running: 2, waiting: 1, needs_you: 2, pending: 4, ready: 0, failed: 0, blocked_by: 0, skipped: 1 },
+        progress: 0.42, weight: { used: 4, max: 6 }, fleet: { busy: 2, cap: 3 }, usd: 12.4, caps: { max_usd: 50, max_hours: null },
+        eta: 1765020000.0, eta_hours: 5.5, critical_path: ['AV-100', 'AV-101'],
+        waves: [
+          [node('AV-100', 'DONE', 0, { prs: [{ url: 'https://github.com/o/r/pull/12', state: 'OPEN', ci: 'green' }], on_critical_path: true })],
+          [
+            node('AV-101', 'WAITING', 1, { reason: 'GATE-SPEC', question: '/repo/.tempo/AV-101/esc-1.md', waits_on: [{ id: 'AV-100', kind: 'after-pr', met: true, why: '' }] }),
+            node('AV-102', 'PENDING', 1, { waits_on: [{ id: 'AV-100', kind: 'after-merge', met: false, why: 'waits for your merge' }] }),
+            { title: 'no id: skipped' },
+          ],
+        ],
+        needs_you: [
+          { node: 'AV-101', key: 'AV-101', kind: 'question', text: 'AV-101 waits at GATE-SPEC', question: '/repo/.tempo/AV-101/esc-1.md', pr: null,
+            actions: [{ label: 'Answer', fill: '/tempo:campaign answer av-sprint-42 AV-101 ' }] },
+          { node: 'AV-100', key: 'AV-100', kind: 'merge', text: 'AV-102 waits for your merge of PR #12', question: null, pr: 'https://github.com/o/r/pull/12',
+            actions: [{ label: 'Resume', fill: '/tempo:campaign resume av-sprint-42 AV-100' }, { label: 'broken' }] },
+        ],
+      },
+      { title: 'no id: skipped' },
+    ],
+  }
+}
+
+test('campaigns keep the engine verdicts, its need order and its waves', () => {
+  const [c, ...rest] = toCampaigns(campaignBody())
+  expect(rest).toEqual([])
+  expect(c?.id).toBe('av-sprint-42')
+  expect([c?.done, c?.total, c?.weightUsed, c?.weightMax, c?.usd, c?.eta]).toEqual([5, 12, 4, 6, 12.4, 1765020000])
+  expect(c?.waves.map(w => w.map(n => n.id))).toEqual([['AV-100'], ['AV-101', 'AV-102']])
+  expect(c?.waves[0]?.[0]?.prs).toEqual([{ url: 'https://github.com/o/r/pull/12', number: '12', state: 'OPEN', ci: 'green' }])
+  expect(c?.waves[1]?.[1]?.waitsOn).toEqual([{ id: 'AV-100', kind: 'after-merge', met: false, why: 'waits for your merge' }])
+  expect(c?.needs.map(n => n.kind)).toEqual(['question', 'merge'])
+  expect(c?.needs[1]?.actions).toEqual([{ label: 'Resume', fill: '/tempo:campaign resume av-sprint-42 AV-100' }]) // a half action is dropped
+  expect(toCampaigns(null)).toEqual([])
+  expect(toCampaigns({ campaigns: 'no', error: 'tempo_campaign.py is missing' })).toEqual([])
+})
+
+test('a campaign reads as one bar line, a note when it holds, and a tab label', () => {
+  const [c] = toCampaigns(campaignBody())
+  if (!c) throw new Error('no campaign')
+  expect(barText(c)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`)
+  expect(barText({ done: 0, total: 0, eta: null, weightUsed: 0, weightMax: 6 })).toBe('[----------] 0/0  ETA -  w0/6')
+  expect(barText({ done: 3, total: 3, eta: null, weightUsed: 0, weightMax: 6 }, 4)).toBe('[####] 3/3  ETA -  w0/6')
+  expect(clockAt(null)).toBe('-')
+  expect(clockAt(1765020000)).toMatch(/^\d\d:\d\d$/)
+  expect(campaignNote(c)).toBe('new starts held: memory: 6% free (min 10)')
+  expect(campaignNote({ state: 'CAPPED', reason: 'cap: max_usd 50 reached ($51.20)', hold: null })).toBe('capped: cap: max_usd 50 reached ($51.20)')
+  expect(campaignNote({ state: 'RUNNING', reason: '', hold: null })).toBe('')
+  expect(campaignTab([c])).toBe('Campaign 5/12 · 2 !')
+  expect(campaignTab([{ ...c, needs: [] }, { ...c, needs: [] }])).toBe('Campaign 10/24')
+})
+
+test('a node in its wave: status word, key, and each PR as #n ci', () => {
+  const [c] = toCampaigns(campaignBody())
+  const [done] = c?.waves[0] ?? []
+  const [waiting] = c?.waves[1] ?? []
+  if (!done || !waiting) throw new Error('no node')
+  expect(nodeText(done)).toBe('done AV-100 #12 green')
+  expect(nodeText(waiting)).toBe('waiting AV-101')
+  expect(nodeText({ ...done, prs: [{ url: 'u/7', number: '7', state: 'MERGED', ci: 'green' }, { url: 'u/8', number: '8', state: 'OPEN', ci: '-' }] })).toBe('done AV-100 #7 merged #8')
+  expect(nodeLook('FAILED').tone).toBe('error')
+  expect(nodeLook('WAITING').tone).toBe('warning')
+  expect(nodeLook('CI-WAIT').tone).toBe('suggestion')
+  expect(nodeLook('PENDING').tone).toBeUndefined()
+  expect(nodeLook('').word).toBe('?')
+})
+
+test('campaign notes: none on the first read, one per new need by campaign, node and kind', () => {
+  const list = toCampaigns(campaignBody())
+  expect(campaignNotes(null, list)).toEqual([])
+  expect(campaignNotes(needsSeen(list), list)).toEqual([])
+  const before = needsSeen(list)
+  before.delete('av-sprint-42/AV-101/question')
+  expect(campaignNotes(before, list)).toEqual([{ key: 'campaign-av-sprint-42/AV-101/question', text: 'campaign av-sprint-42: AV-101 waits at GATE-SPEC' }])
+})
+
+test('a campaign keeps the usage limit it waits on and the last usage reading', () => {
+  const [c] = toCampaigns(campaignBody())
+  if (!c) throw new Error('no campaign')
+  expect(c.limit).toBeNull()
+  expect(c.usage).toEqual({ state: 'none', ageS: null, oneAtATime: false, fiveHour: null, sevenDay: null })
+  const body = campaignBody()
+  Object.assign(body.campaigns[0]!, {
+    state: 'LIMIT',
+    limit: { window: 'five_hour', used_pct: 96.4, resets_at: 1765004500, reason: 'usage five_hour 96% (max 95); resumes at 15:00', source: 'usage', since: 1765000000 },
+    usage: { state: 'stale', age_s: 42, one_at_a_time: true, five_hour: { used_pct: 96.4, resets_at: 1765004500, age_s: 42, source: 'statusline' }, seven_day: null },
+  })
+  const [l] = toCampaigns(body)
+  expect(l?.limit).toEqual({ window: 'five_hour', usedPct: 96.4, resetsAt: 1765004500, reason: 'usage five_hour 96% (max 95); resumes at 15:00', source: 'usage' })
+  expect(l?.usage.fiveHour).toEqual({ usedPct: 96.4, resetsAt: 1765004500, ageS: 42, source: 'statusline' })
+  expect(l?.usage.sevenDay).toBeNull()
+  expect(l?.usage.oneAtATime).toBe(true)
+})
+
+test('a usage limit reads as its window, percentage, reset time and countdown; usage as the status line shows it', () => {
+  const now = 1765000000
+  const five = { window: 'five_hour', usedPct: 96.4, resetsAt: now + 4320, reason: 'r', source: 'usage' }
+  expect(limitText({ state: 'LIMIT', limit: five }, now)).toBe(`5h window 96% · resets ${clockAt(now + 4320)} (in 1h 12m) · resumes by itself`)
+  expect(limitText({ state: 'PAUSED', limit: five }, now)).toBe(`a usage limit holds too: 5h window 96% · resets ${clockAt(now + 4320)} (in 1h 12m)`)
+  const account = { window: 'account', usedPct: null, resetsAt: now + 2400, reason: 'r', source: 'fleet' }
+  expect(limitText({ state: 'LIMIT', limit: account }, now)).toBe(`account usage limit · resets ${clockAt(now + 2400)} (in 40m) · resumes by itself`)
+  expect(limitText({ state: 'LIMIT', limit: { ...account, resetsAt: null } }, now)).toBe('account usage limit · reset unknown · resumes by itself')
+  expect(limitText({ state: 'RUNNING', limit: null }, now)).toBe('')
+  // the weekly window: days away, so the weekday and date come too
+  const week = { window: 'seven_day', usedPct: 95, resetsAt: now + 3 * 86400 + 7200, reason: 'r', source: 'usage' }
+  expect(limitText({ state: 'LIMIT', limit: week }, now)).toMatch(/^7d window 95% · resets (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d [A-Z][a-z]{2} \d\d:\d\d \(in 3d 2h\) · resumes by itself$/)
+  expect(whenAt(now + 3600, now)).toBe(clockAt(now + 3600))
+  expect(whenAt(null, now)).toBe('-')
+  expect(untilText(now - 5, now)).toBe('now')
+  expect(untilText(now + 30, now)).toBe('in 1m')
+
+  const fresh = { state: 'fresh', ageS: 120, oneAtATime: false, fiveHour: { usedPct: 42, resetsAt: now + 3600, ageS: 120, source: 'statusline' }, sevenDay: { usedPct: 59.4, resetsAt: null, ageS: 300, source: 'stream' } }
+  expect(usageText(fresh, now)).toBe(`usage 5h 42% @${clockAt(now + 3600)} · 7d 59% · read 2 min ago`)
+  expect(usageText({ ...fresh, state: 'stale', ageS: 1320, oneAtATime: true }, now)).toBe(`usage 5h 42% @${clockAt(now + 3600)} · 7d 59% · read 22 min ago: unknown now, one node at a time`)
+  // stale, but admission does not apply the rule (usage rules off, or stale past hold_max_minutes): no such claim
+  expect(usageText({ ...fresh, state: 'stale', ageS: 1320, oneAtATime: false }, now)).toBe(`usage 5h 42% @${clockAt(now + 3600)} · 7d 59% · read 22 min ago: unknown now`)
+  expect(usageText({ state: 'none', ageS: null, oneAtATime: false, fiveHour: null, sevenDay: null }, now)).toBe('')
+})
+
+test('campaign notes: one when a campaign turns LIMIT or PAUSED, and one when it runs again', () => {
+  const [c] = toCampaigns(campaignBody())
+  if (!c) throw new Error('no campaign')
+  const running = needsSeen([c])
+  const limited = { ...c, state: 'LIMIT', reason: 'usage five_hour 96% (max 95); resumes at 15:00' }
+  expect(campaignNotes(running, [limited])).toEqual([
+    { key: 'campaign-av-sprint-42#LIMIT', text: 'campaign av-sprint-42 waits out a usage limit: usage five_hour 96% (max 95); resumes at 15:00; it resumes by itself' },
+  ])
+  expect(campaignNotes(needsSeen([limited]), [limited])).toEqual([]) // once
+  const back = { ...c, state: 'RUNNING', reason: 'resumed: the five_hour window reset' }
+  expect(campaignNotes(needsSeen([limited]), [back])).toEqual([
+    { key: 'campaign-av-sprint-42#RUNNING', text: 'campaign av-sprint-42 running again: resumed: the five_hour window reset' },
+  ])
+  const paused = { ...c, state: 'PAUSED', reason: 'paused by you' }
+  expect(campaignNotes(running, [paused])).toEqual([{ key: 'campaign-av-sprint-42#PAUSED', text: 'campaign av-sprint-42 paused: paused by you' }])
+  // ORPHANED and CAPPED get their note from their need; a campaign not seen before gets none for its state
+  expect(campaignNotes(running, [{ ...c, state: 'CAPPED' }])).toEqual([])
+  expect(campaignNotes(new Set(['other#RUNNING']), [{ ...c, needs: [] }])).toEqual([])
 })
