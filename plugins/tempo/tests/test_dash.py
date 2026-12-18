@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import notify_standin
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
 os.environ["TEMPO_CACHE"] = CACHE  # before the import: tempo_procs reads it once
@@ -749,14 +751,14 @@ def run_js(code):
         if shutil.which("node"):
             f.write_text(code + ";\nconsole.log(RESULT)", encoding="utf-8")
             r = subprocess.run(["node", str(f)], capture_output=True, text=True, encoding="utf-8")
-        elif shutil.which("osascript"):
+        elif notify_standin.real_tool("osascript"):
             f.write_text(code + ";\nRESULT", encoding="utf-8")
-            r = subprocess.run(["osascript", "-l", "JavaScript", str(f)], capture_output=True, text=True, encoding="utf-8")
+            r = subprocess.run([notify_standin.real_tool("osascript"), "-l", "JavaScript", str(f)], capture_output=True, text=True, encoding="utf-8")
         else:
             return None
         if r.returncode:
             raise AssertionError(r.stderr[-600:])
-        return r.stdout.strip()
+        return r.stdout.strip() or None
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
