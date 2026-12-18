@@ -120,6 +120,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tempo_ci  # noqa: E402
+import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 
@@ -274,23 +275,20 @@ def run(cmd, timeout=60, **kw):
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
-def notify(rec, text):
-    """One OS notification. Never fails the caller."""
-    if not (rec.get("fleet") or {}).get("notify", True) or os.environ.get("TEMPO_FLEET_NOTIFY") == "0":
-        return
-    title = f"TEMPO fleet {rec['key']}"
-    if sys.platform == "darwin" and shutil.which("osascript"):
-        run(["osascript", "-e", f"display notification {json.dumps(text)} with title {json.dumps(title)}"], timeout=10)
-    elif shutil.which("notify-send"):
-        run(["notify-send", title, text], timeout=10)
-
-
 def tell(rec, status, text):
-    """Notify once per (status, text): the supervisor polls, and a repeat would nag."""
+    """Notify once per (status, text): the supervisor polls, and a repeat would nag. A WAITING worker whose task
+    waits goes through the notifier's alert (the worker's own `wait` may have sent it already: the ledger then
+    sends nothing); every other status is a fleet event."""
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
         return rec
-    notify(rec, text)
+    if (rec.get("fleet") or {}).get("notify", True) and os.environ.get("TEMPO_FLEET_NOTIFY") != "0":
+        st = task_state(rec) if status == "WAITING" else None
+        tempo_notify._SETTINGS.clear()  # the supervisor lives for hours: a failed or old settings read must not stay
+        if st and st.get("status") == "WAITING-ON-JORGE":
+            tempo_notify.alert(task_dir(rec), st.get("wait_seq"), source="fleet")
+        else:
+            tempo_notify.event(rec, status, text)
     return update(rec["key"], notified=mark) or rec
 
 

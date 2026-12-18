@@ -4,7 +4,11 @@
   python3 notify_standin.py --port <n|0> --log <jsonl> [--mode <mode>]
       prints `STANDIN READY <port>` once listening (--port 0 picks a free port)
   python3 notify_standin.py --write-stubs <bin> --log <jsonl>
-      writes executable `osascript` and `notify-send` stubs that append {"argv": [...]} to the log
+      writes executable `osascript`, `notify-send` and `claude` stubs; the first two append {"argv": [...]} to the log.
+      The `claude` stub is a headless fleet worker: its first run claims and inits a task in the repo it runs in, writes
+      a sample esc-1.md and runs `tempo_state.py wait` on it, then exits (the fleet shows WAITING); a later run
+      clears the wait and exits at once without finishing the task (the fleet marks it STALLED: the session ended;
+      a headless run that sleeps counts as working, so it never stalls). It counts its runs in <bin>/claude-runs.
 
 Paths: /1/messages.json and /1/receipts/<r>/cancel.json (Pushover), /api/chat.postMessage (Slack bot),
 anything else (e.g. /hooks/T0/B0/QA) is a Slack webhook; mode `redirect` answers every endpoint 302 to
@@ -153,6 +157,41 @@ def write_stubs(bindir, log):
         os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+CLAUDE_STUB = r'''#!{py}
+import json, os, subprocess, sys, time
+RUNS = os.path.join({bindir!r}, "claude-runs")
+n = int(open(RUNS).read()) if os.path.exists(RUNS) else 0
+open(RUNS, "w").write(str(n + 1))
+def out(o):
+    print(json.dumps(o), flush=True)
+def st(*a):
+    return subprocess.run([sys.executable, {state!r}] + list(a), capture_output=True, text=True, check=True).stdout
+out({{"type": "system", "subtype": "init", "session_id": "s"}})
+if n == 0:
+    tid = st("claim", ".tempo").split("TASK: ")[1].split()[0]
+    td = os.path.join(".tempo", tid)
+    st("init", td, "--task", tid, "--flow", "FEATURE", "--title", "t", "--base-branch", "main", "--base-commit", "abc")
+    open(os.path.join(td, "esc-1.md"), "w").write(
+        "# Escalation\n\n## 1. Question\n\nWhich of the two ways should the thing take?\n\n"
+        "## 4. Options\n\n- (a) the short way\n- (b) the long way\n\n## 5. Recommendation\n\n(a): it is short.\n")
+    st("wait", td, "esc-1.md")
+    out({{"type": "result", "is_error": False, "num_turns": 1, "total_cost_usd": 0.01}})
+else:
+    td = [os.path.join(".tempo", x) for x in os.listdir(".tempo") if os.path.exists(os.path.join(".tempo", x, "state.json"))][0]
+    st("wait", td, "--clear")
+    out({{"type": "result", "is_error": False, "num_turns": 1, "total_cost_usd": 0.01}})
+'''
+
+
+def write_claude_stub(bindir):
+    state = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "skills", "orchestrator", "scripts",
+                         "tempo_state.py")
+    p = os.path.join(bindir, "claude")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(CLAUDE_STUB.format(py=sys.executable, bindir=os.path.abspath(bindir), state=os.path.abspath(state)))
+    os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
 def main():
     global LOG
     ap = argparse.ArgumentParser()
@@ -164,6 +203,7 @@ def main():
     LOG = a.log
     if a.write_stubs:
         write_stubs(a.write_stubs, a.log)
+        write_claude_stub(a.write_stubs)
         return 0
     STATE["mode"] = a.mode
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
