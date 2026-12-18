@@ -394,11 +394,13 @@ function verdicts(t) {
 }
 function verdictRows(t) {
   const v = verdicts(t), row = (k, chips) => `<div class="vr"><span class="vl">${k}</span>${chips}</div>`;
+  const fixOnly = (st(t).counters || {}).review_fix_only || [];  // rounds that failed only on what a fix introduced (#201)
   let h = '';
   if (v.int || v.intRun) h += row('INT', v.intRun ? chip('run', 'integrating') : chip(vClass(v.int), v.int));
   for (const r of v.rounds) {
     h += row('R' + r.n, r.lenses.map(l => chip(l.run ? 'run' : l.verdict ? vClass(l.verdict) : 'plain', l.name, l.verdict || (l.run ? 'in progress' : 'written'))).join('') +
-      (r.verdict ? chip(vClass(r.verdict), r.verdict) : r.run ? chip('run', 'reviewing') : chip('off', r.lenses.length ? 'no verdict' : 'not started')));
+      (r.verdict ? chip(vClass(r.verdict), r.verdict) : r.run ? chip('run', 'reviewing') : chip('off', r.lenses.length ? 'no verdict' : 'not started')) +
+      (fixOnly.includes(r.n) ? chip('plain', 'fix-introduced', 'failed only on findings the previous fix introduced; the round still counts') : ''));
   }
   if (v.qa.length || v.qaRun || v.qaTodo) {
     h += row('QA', v.qa.map(q => chip(vClass(q.verdict), 'r' + q.n + ' ' + q.verdict)).join('') +
