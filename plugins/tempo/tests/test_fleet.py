@@ -1569,6 +1569,54 @@ class Watch(Base):
         fourth = self.run_watch([])
         self.assertEqual([x.split("  ")[:2] for x in fourth[:-1]], [["A-1", "DONE"]])
 
+    def test_a_worker_resumed_that_ends_the_same_way_again_is_reported_again(self):
+        """Review of #200: finish() clears resumed_at, so a worker that ended FAILED, was resumed and failed again
+        before any poll saw it run looked unchanged. Every status change now counts (`moves`)."""
+        self.record("A-1", status="FAILED", created=time.time() + 5)  # ended after the watcher's memory began
+        first = self.run_watch([])
+        self.assertEqual([x.split("  ")[:2] for x in first[:-1]], [["A-1", "FAILED"]])
+        # between two watchers: resumed, and its new run fails within the gap
+        self.set("A-1", status="RELAUNCH", resumed_from="FAILED", resumed_at=time.time())
+        self.set("A-1", status="FAILED", resumed_from=None, resumed_at=None)
+        second = self.run_watch([])
+        self.assertEqual([x.split("  ")[:2] for x in second[:-1]], [["A-1", "FAILED"]])
+        # and within one poll of a live watcher
+        self.record("B-2", status="RUNNING", created=time.time())
+
+        def resume_and_fail_again():
+            self.set("A-1", status="RELAUNCH", resumed_at=time.time())
+            self.set("A-1", status="FAILED", resumed_at=None)
+
+        lines = self.run_watch([resume_and_fail_again, lambda: self.set("B-2", status="DONE")])
+        heads = [x.split("  ")[:2] for x in lines if not x.startswith("FLEET")]
+        self.assertEqual(heads, [["A-1", "FAILED"], ["B-2", "DONE"]])
+        self.assertEqual(tempo_fleet.load("A-1")["moves"], 4)
+        self.set("A-1", reason="same status")  # a write that moves nothing counts nothing
+        self.assertEqual(tempo_fleet.load("A-1")["moves"], 4)
+
+    def test_a_worker_started_while_the_watcher_is_about_to_end_keeps_it_running(self):
+        """Review of #200: a start or resume during the watcher's last poll printed that the watcher runs, then the
+        watcher ended on records read before it. It now looks again under the lock NOTIFY reads, and clears its pid
+        when it ends."""
+        self.record("A-1", status="RUNNING", created=time.time())
+        notify = []
+        real = tempo_fleet.pr_status
+
+        def slow_gh(st):  # while the poll reads A-1's PRs, `start NEW` runs
+            if not notify:
+                self.record("NEW", status="QUEUED", created=time.time())
+                notify.append(tempo_fleet.rearm_line("NEW"))
+            return real(st)
+
+        with mock.patch.object(tempo_fleet, "pr_status", side_effect=slow_gh):
+            lines = self.run_watch([lambda: self.set("A-1", status="DONE"), lambda: self.set("NEW", status="DONE")])
+        self.assertTrue(notify[0].endswith("nothing to start"), notify)
+        heads = [x.split("  ")[:2] for x in lines if not x.startswith("FLEET")]
+        self.assertEqual(heads, [["A-1", "DONE"], ["NEW", "DONE"]])  # NEW was not left silent
+        self.assertTrue(lines[-1].startswith("FLEET: no worker is live"))
+        self.assertIsNone(tempo_fleet.watch_file().get("pid"))
+        self.assertEqual(tempo_fleet.rearm_line("NEW"), NO_WATCHER)  # an ended watcher is never named as running
+
     def test_a_newer_watcher_takes_over_and_the_older_one_ends(self):
         self.record("A-1", status="RUNNING")
 

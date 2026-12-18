@@ -203,7 +203,12 @@ def records():
 
 
 def _save(rec):
+    """Write the record. `moves` counts its status changes and is never cleared, so the fleet watcher tells a worker
+    that ended, was resumed and ended the same way again from one that did not move (#200)."""
     home().mkdir(parents=True, exist_ok=True)
+    old = load(rec["key"]) or {}
+    moves = max(int(old.get("moves") or 0), int(rec.get("moves") or 0))
+    rec["moves"] = moves + 1 if old and old.get("status") != rec.get("status") else moves
     tmp = rec_path(rec["key"]).with_suffix(f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
     tempo_os.replace(tmp, rec_path(rec["key"]))
@@ -1882,7 +1887,8 @@ def rearm_line(key):
     """The NOTIFY line start, answer and resume print last: the one fleet-wide watcher reports every worker's changes
     and survives answers and resumes, so the line only says whether it runs, and the whole command when it does not
     (#200). Before, a notifier per worker fired once and had to be armed again after every answer (#183)."""
-    pid = watcher_pid()
+    with Locked("watch"):  # the watcher decides to end under this lock, after a last look at the records
+        pid = watcher_pid()
     if pid:
         return f"NOTIFY: the fleet watcher (pid {pid}) reports {key}'s next change; nothing to start"
     return (f"NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; "
@@ -1919,9 +1925,10 @@ def tells(status):
 
 
 def watch_sig(rec, st, status):
-    """What the watcher remembers of a worker: its run (a key used again is a new worker; an ended task resumed is a
-    new run), its status, and the question it waits on (the same file asked again after an answer is a new one)."""
-    return (f"{rec.get('created')}|{rec.get('resumed_at') or ''}|{status}|"
+    """What the watcher remembers of a worker: its run (a key used again is a new worker), how many times its status
+    changed (a worker resumed that ends the same way again moved twice, even when no poll saw it run), its status,
+    and the question it waits on (the same file asked again after an answer is a new one)."""
+    return (f"{rec.get('created')}|{rec.get('moves') or 0}|{status}|"
             f"{(asked(st) or '') if status == 'WAITING' else ''}")
 
 
@@ -1974,25 +1981,37 @@ def watch(once=False, max_s=None):
         w.setdefault("seen", {})
         _save_watch(w)
     while True:
+        w = watch_file()
+        if w.get("pid") != me:
+            print(f"FLEET: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
+            return 0
+        seen = w.get("seen") or {}
+        # outside the lock: the PR lines call gh (up to 10 s each), and start, answer and resume wait on this lock
+        lines, live = watch_step(seen, float(w.get("since") or 0))
         with Locked("watch"):
             w = watch_file()
-            if w.get("pid") != me:
+            if w.get("pid") != me:  # the newer watcher reports these changes from the memory it read
                 print(f"FLEET: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
                 return 0
-            seen = w.get("seen") or {}
-            lines, live = watch_step(seen, float(w.get("since") or 0))
             if lines:
                 print("\n".join(lines), flush=True)
             w.update(seen=seen, beat=now())
+            # A worker started or resumed since this poll read the records is live: its start or resume printed
+            # that this watcher runs, so it must not end now (it is looked at again under the lock NOTIFY reads).
+            live = live or any(r.get("status") not in ENDED for r in records())
+            end = None
+            if not live:
+                end = "FLEET: no worker is live; the watcher ends (a start or resume says to start it again)"
+            elif once and lines:
+                end = ""
+            elif deadline and now() > deadline:
+                end = f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching"
+            if end is not None:
+                w.update(pid=None, beat=None)  # from now on start, answer and resume say no watcher runs
             _save_watch(w)
-        if not live:
-            print("FLEET: no worker is live; the watcher ends (a start or resume says to start it again)",
-                  flush=True)
-            return 0
-        if once and lines:
-            return 0
-        if deadline and now() > deadline:
-            print(f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching", flush=True)
+        if end is not None:
+            if end:
+                print(end, flush=True)
             return 0
         time.sleep(min(15.0, poll_seconds()))
 
