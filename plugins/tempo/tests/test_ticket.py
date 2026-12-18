@@ -212,5 +212,43 @@ class Claim(Base):
         self.assertIn("TASK: T-001", self.run_script("tempo_state.py", "claim", self.root))
 
 
+class LedgerTrigger(unittest.TestCase):
+    """Orchestrator 1.6.4.1 builds a ledger for any ticket with child cards, not only child stories (#193)."""
+
+    def rule(self):
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if "1.6.4.1 Build it once" in l)
+        return line
+
+    def test_the_trigger_is_any_child_card(self):
+        rule = self.rule()
+        self.assertIn("the ticket has child cards or this is a second task on the key", rule)
+        self.assertNotIn("has child stories", rule)
+
+    def test_a_story_with_sub_tasks_gets_one_story_item_per_sub_task(self):
+        rule = self.rule()
+        self.assertIn("one item per child card (`STORY`, `--card <child key>`)", rule)
+        self.assertIn("A Story whose children are Sub-tasks gets a ledger", rule)
+
+    def test_a_child_already_done_starts_done_and_is_never_moved_back(self):
+        self.assertIn("one already done or closed `--state DONE`", self.rule())
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        sync = next(l for l in text.splitlines() if "1.10.2.2 Cards." in l)
+        self.assertIn("a child that was done before the task started is never moved back", sync)
+
+    def test_a_task_on_a_child_card_uses_its_parents_ledger(self):
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
+        self.assertIn("`<ticket> show .tempo <PARENT>` finds a ledger", rule)
+        self.assertIn("`<ticket> cards .tempo <PARENT> --event <event> --card <KEY>`", rule)
+
+    def test_the_parents_ledger_comes_before_the_second_task_trigger(self):
+        self.assertIn("this is a second task on the key (1.6.0) whose parent has no ledger (1.6.4.5)", self.rule())
+        text = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(l for l in text.splitlines() if "1.6.4.5 A task on a child card" in l)
+        self.assertIn("this rule comes before 1.6.4.1", rule)
+        self.assertIn("IF `<KEY>` has a ledger too", rule)
+
+
 if __name__ == "__main__":
     unittest.main()
