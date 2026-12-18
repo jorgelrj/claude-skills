@@ -5,7 +5,7 @@ Newest first. Each release says what changed and why, usually with the runs that
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
 <!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
-## Unreleased
+## test_fleet no longer kills real fleet supervisors (0.48.1)
 
 - **Running the fleet tests no longer kills your real fleet supervisors (#222).** `tests/test_fleet.py` registered its supervisor cleanup before its registry patches, so the cleanup ran after them, read the real `~/.cache/tempo` registry and SIGKILLed every live fleet supervisor on the machine. Any worker or agent running `test_fleet` orphaned every fleet worker and campaign node. The cleanup now runs while the registry is still the test's, refuses a registry outside the test's folder, and a regression test keeps a live supervisor of an outer registry alive across a test.
 
