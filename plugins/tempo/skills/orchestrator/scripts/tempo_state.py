@@ -49,6 +49,15 @@ Usage: tempo_state.py <command> <task-dir> [args]
              1.9.1)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
+  drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
+                                                 (ends the task as DROPPED, keeping its stage: the drop record `dropped`
+                                                  in state.json, the wait and next action cleared, OPEN follow-ups
+                                                  DROPPED, a full teardown. Refused with `REFUSED: <reason>` and nothing
+                                                  written when there is no --why, the task is DONE or DROPPED, --expect
+                                                  differs from its status, or a live Claude session other than the
+                                                  caller's lists the folder, unless a --guard starts with `session
+                                                  running`. `set --status RUNNING` revives it; `set --status DROPPED`
+                                                  is refused)
   pr        <dir> add URL [--base B] [--checkout DIR] [--depends-on URL]... | merged URL | closed URL | list
                                                  (the task's pull requests, in one repo or several: `state.json` `prs`,
                                                   each with repo, number, base branch, the local checkout the CI script
@@ -223,8 +232,8 @@ BUILT_STAGES = {"BUILD", "SLICES", "REPOS", "INTEGRATE", "REVIEW", "QA", "SHIP",
 START_STAGES = {"BUILD", "SLICES", "REPOS"}
 # Flows that report and build nothing (orchestrator 12, 13): the stage they start in, and the only stages they reach.
 REPORT_FLOWS = {"QA": ("QA", {"QA", "DONE"}), "INV": ("INVESTIGATE", {"INVESTIGATE", "DONE"})}
-STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE"]
-ENDED = ("DONE", "FAILED", "ABORTED")
+STATUSES = ["RUNNING", "WAITING-ON-JORGE", "FAILED", "ABORTED", "DONE", "DROPPED"]
+ENDED = ("DONE", "FAILED", "ABORTED", "DROPPED")
 RESULTS = ["PASS", "FAIL", "BLOCKED"]
 WO_STATUSES = ["ISSUED", "BUILDING", "DONE", "BLOCKED"]
 WAIT_KINDS = ["question", "external", "pause"]  # what a wait is for: the notifier words and paces each one
@@ -380,7 +389,8 @@ def render(s):
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
-    section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"])
+    section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
+            + ([f"Dropped: {s['dropped']['why']}"] if s.get("dropped") else []))
     section(3, "Stage log", [log_line(e) for e in s["log"]] +
             [f"{g['at']} | {g['stage']} | GATE {g['gate']} | Jorge: {g['answer']}" for g in s.get("gates", [])] +
             ([f"{s['stage']} running since {s['stage_since']}"] if s.get("stage_since") and s["status"] == "RUNNING" else []))
@@ -1252,6 +1262,31 @@ def start_notifier(d, what, seq):
         pass
 
 
+def drop_refusal(why, lock=None):
+    print(f"REFUSED: {why}", file=sys.stderr)
+    if lock:
+        lock.close()  # a refusal writes nothing and frees the lock at once
+    return 1
+
+
+def live_session(folders):
+    """True when a live Claude session other than the caller's own lists one of the task folders `folders`
+    (tempo_procs.register): the check `drop` repeats under the state lock, on the task and its child folders."""
+    if not folders or not tempo_procs.SESSIONS.exists():
+        return False
+    table = tempo_procs.snapshot()
+    me, here = tempo_procs.find_owner(table), {Path(x).resolve() for x in folders}
+    for f in tempo_procs.SESSIONS.glob("*.json"):
+        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+            continue
+        try:
+            if any(Path(x).resolve() in here for x in json.loads(f.read_text(encoding="utf-8"))):
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -1326,6 +1361,10 @@ def main(argv=None):
     fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
     sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
     sy.add_argument("--result", help="what the sync printed")
+    dr = sp.add_parser("drop"); dr.add_argument("dir"); dr.add_argument("--why")
+    dr.add_argument("--evidence", action="append", default=[]); dr.add_argument("--guard", action="append", default=[])
+    dr.add_argument("--child", action="append", default=[]); dr.add_argument("--by", choices=["sweep", "jorge"], default="jorge")
+    dr.add_argument("--expect", metavar="STATUS", help="refuse unless the task has this status now")
     sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
     ad = sp.add_parser("adopt"); ad.add_argument("dir")
     rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
@@ -1364,6 +1403,7 @@ def main(argv=None):
     closed = None  # agent ids this command took off the in-flight list
     notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
     note = None  # the limit line `log` prints after the STATE line
+    event_extra = {}  # fields the event carries beyond the arguments (the old reason of a revive)
     try:  # one command at a time reads, changes and writes a task's state: parallel updates lost each other's change
         lock = open(d / ".state.lock", "w", encoding="utf-8")
         tempo_os.lock(lock)
@@ -1385,9 +1425,10 @@ def main(argv=None):
         given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
         if closed is not None:
             given["closed"] = closed
+        given.update(event_extra)  # `ev` there renames the event (a revive is a `set`)
         if a.cmd == "reviews":  # the dashboard reads the audit from the event too
             given.update({k: st["review_audit"][k] for k in ("result", "missing", "unreviewed")})
-        tempo_procs.event(d, ev=a.cmd, **given, state=f"{st['stage']}/{st['status']}")
+        tempo_procs.event(d, **{"ev": a.cmd, **given}, state=f"{st['stage']}/{st['status']}")
 
     if a.cmd == "init":
         if (d / "state.json").exists():
@@ -1411,6 +1452,10 @@ def main(argv=None):
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
     st = load(d)
+    if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
+        if lock:
+            lock.close()
+        sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
     if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: read-only, no event
         if not st.get("waiting"):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
@@ -1422,7 +1467,51 @@ def main(argv=None):
         st.setdefault("notified_via", []).append({"at": now(), "seq": a.seq, "step": a.step,
                                                   "channel": a.channel, "result": a.result})
         save(d, st); emit(st); print("ok"); return 0
-    if a.cmd == "set":
+    if a.cmd == "drop":
+        if not (a.why or "").strip():
+            return drop_refusal("no --why", lock)
+        if st["status"] == "DONE":
+            return drop_refusal("task is DONE", lock)
+        if st["status"] == "DROPPED":
+            return drop_refusal("already DROPPED", lock)
+        if a.expect and st["status"] != a.expect:
+            return drop_refusal(f"status changed to {st['status']}", lock)
+        kids = {k: c["folder"] for k, c in (st.get("children") or {}).items() if c.get("folder")}
+        waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
+        for g in a.guard:
+            m = re.match(r"^child (\S+): ", g)
+            if (g[m.end():] if m else g).startswith("session running"):
+                if not m:
+                    waived.add(Path(d).resolve())
+                elif m.group(1) in kids:
+                    waived.add(Path(kids[m.group(1)]).resolve())
+        if live_session([x for x in [d, *kids.values()] if Path(x).resolve() not in waived]):
+            return drop_refusal("guard: session running", lock)
+        if st.get("waiting") and int(st.get("wait_seq") or 0):
+            notify_job = ("close", int(st["wait_seq"]))
+        dropped = [f for f in st["followups"] if f["status"] == "OPEN"]
+        for f in dropped:
+            f["status"], f["why"] = "DROPPED", f"task dropped: {a.why}"
+        st["dropped"] = {"at": now(), "why": a.why, "by": a.by, "evidence": list(a.evidence), "guards": list(a.guard),
+                         "followups": [f["id"] for f in dropped], "children": list(a.child)}
+        for k in ("waiting_since", "wait_kind", "notified_via"):
+            st.pop(k, None)
+        st["waiting"], st["next"], st["agents"], st["status"] = None, None, {}, "DROPPED"
+        st["counters"].pop("review_held", None)
+        st["counters"].pop("review_open", None)
+        event_extra.update(why=a.why)
+    elif a.cmd == "set":
+        if a.status == "DROPPED":
+            sys.exit("tempo_state: DROPPED is written only by `drop --why TEXT`; `set --status RUNNING` revives a dropped task")
+        if st["status"] == "DROPPED" and a.status != "RUNNING":
+            sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
+        if st["status"] == "DROPPED" and a.status == "RUNNING":  # the revive: its follow-ups come back, the record goes
+            old = st.pop("dropped", None) or {}
+            for f in st["followups"]:
+                if f["id"] in old.get("followups", []) and f["status"] == "DROPPED":
+                    f["status"] = "OPEN"
+                    f.pop("why", None)
+            event_extra.update(ev="revive", why=old.get("why"))
         past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
             if not a.gate:
@@ -1835,10 +1924,12 @@ def main(argv=None):
         lock.close()  # a teardown can take 90 s: never under the lock
     if notify_job:
         start_notifier(d, *notify_job)
+    if a.cmd == "drop":
+        print(f"DROPPED: {d.as_posix()}  WHY: {a.why}")
     print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
     if note:
         print(note)
-    if a.cmd == "set" and st["status"] in ENDED:
+    if a.cmd in ("set", "drop") and st["status"] in ENDED:
         teardown(d, services_only=False)
     elif a.cmd == "wait" and a.file:
         teardown(d, services_only=True)
