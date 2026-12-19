@@ -35,11 +35,14 @@ Usage: tempo_campaign.py <command> ...
                          CAMPAIGN: <ID>  <STATE>  <done>/<total> done  <r> running  <n> need you  w<held>/<max>
                                    $<usd|->  <h>h  ETA <HH:MM|->  <reason or hold>
                            <node>  <STATUS>  w<weight>  wave <n>  <key>  $<usd|->  <pr url|->  ci <word|->  <reason>
-                       $ is the node's cost, read from the fleet record's runs: only headless workers report it, so
-                       an hc or tmux node shows `$-`. ci is `merged` or `closed` when the node's first PR is, the
-                       CI word (green, pending, red, none, ?) while it is open, and `-` with no PR read; a PR is
-                       read when the node parks at CI-WAIT, WAITING or DONE, so a RUNNING node shows `ci -`
-                       (for example `ci merged`).
+                       $ is the node's cost: the fleet record's runs when a headless run reported usd, else the sum of
+                       the worker's sessions that its status line kept (tempo_usage.py record, hc and tmux too);
+                       `$-` with neither. ci is `merged` or `closed` when the node's first PR is, the CI word
+                       (green, pending, red, none, ?) while it is open, and `-` with no PR read. A PR is read when
+                       the node parks at CI-WAIT, WAITING or DONE, and a DONE node's open PR is read on every
+                       pr_poll_seconds until it is merged or closed, and while a node that waits on it has not
+                       started (for example `ci merged`); a running node shows its last read, `-` before the
+                       first. Reads last while the supervisor runs.
                        then one line per need, in the order of the body's needs_you:
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
@@ -316,7 +319,9 @@ def fleet_stage(r):
 
 def fleet_usd(r):
     vals = [x["usd"] for x in r.get("runs") or [] if isinstance(x, dict) and x.get("usd") is not None]
-    return round(sum(vals), 2) if vals else None
+    if vals:
+        return round(sum(vals), 2)
+    return tempo_usage.worker_usd(r.get("key"))  # no headless run reported: the worker's status-line cost
 
 
 # ---------------------------------------------------------------- registry
@@ -1168,8 +1173,9 @@ def poll_due(rec, nid, n, t):
     if n["status"] != "WAITING":
         if prs and all(p.get("state") == "MERGED" for p in prs):
             return False
-        if prs and n["status"] == "DONE" and not waited_on(rec, nid):
-            return False  # a CI-WAIT one is read on: a headless worker parks there at your merge
+        if (prs and n["status"] == "DONE" and all(p.get("state") in ("MERGED", "CLOSED") for p in prs)
+                and not waited_on(rec, nid)):
+            return False  # a DONE node is read on while a PR is open or a dependent still waits on it
     if n.get("polled_moves") != n.get("fleet_moves"):
         return True  # it moved since the last read: read it now
     return t - float(n.get("prs_at") or 0) >= float(rec["settings"].get("pr_poll_seconds") or 120)
@@ -1333,6 +1339,7 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
     got = {}
 
     def fresh(m):
+        tempo_usage.forget_worker_usd(key)  # `prior` holds its sum; the new worker starts at 0
         if closed:
             m["closed_prs"] = list(dict.fromkeys((m.get("closed_prs") or []) + closed))
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,

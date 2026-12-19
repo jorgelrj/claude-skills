@@ -17,7 +17,10 @@ grows until the reset), so an old event read late never lowers a newer reading.
 
 Usage: tempo_usage.py <command>
   record               read the status-line JSON on stdin, keep its rate_limits, print a short status line
-                       (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). Never fails: a bad input prints the line anyway.
+                       (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). With TEMPO_FLEET=<KEY> it also keeps the session's
+                       cost (`cost.total_cost_usd`) in <cache>/fleet/usd/<KEY>.json as {"sessions": {"<session_id>":
+                       <usd>}}: the campaign shows its sum as the node's cost when the fleet has no run cost.
+                       Never fails: a bad input prints the line anyway.
   show [--json]        the readings for this config dir: one `USAGE: <window> <pct>% resets <time> age <s> s
                        (<source>)` line per window, or `USAGE: none`. --json prints them as an object.
 Exit 0 always for record; show exits 0.
@@ -182,12 +185,60 @@ def line(values):
     return head + ("  " + " · ".join(parts) if parts else "")
 
 
+def worker_usd_path(key):
+    return cache() / "fleet" / "usd" / f"{key}.json"
+
+
+def _worker_sessions(key):
+    try:
+        d = json.loads(worker_usd_path(key).read_text(encoding="utf-8"))
+        s = d.get("sessions") if isinstance(d, dict) else None
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_worker_usd(data):
+    """Keep the status line's session cost for the worker TEMPO_FLEET names. Never raises."""
+    try:
+        key = os.environ.get("TEMPO_FLEET")
+        sid = data.get("session_id")
+        usd = (data.get("cost") or {}).get("total_cost_usd")
+        if not key or not isinstance(sid, str) or not sid or isinstance(usd, bool) or not isinstance(usd, (int, float)):
+            return
+        sessions = _worker_sessions(key)
+        sessions[sid] = float(usd)
+        p = worker_usd_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps({"sessions": sessions}, sort_keys=True), encoding="utf-8")
+        tempo_os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def worker_usd(key):
+    """The worker's cost, the sum of its sessions rounded to cents; None with no file or no number."""
+    if not key:
+        return None
+    vals = [v for v in _worker_sessions(key).values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return round(sum(vals), 2) if vals else None
+
+
+def forget_worker_usd(key):
+    try:
+        worker_usd_path(key).unlink()
+    except OSError:
+        pass
+
+
 def cmd_record():
     values = {}
     try:
         data = json.loads(sys.stdin.read() or "{}")
         values = from_rate_limits(data.get("rate_limits") if isinstance(data, dict) else None)
         store(values, time.time(), "statusline")
+        note_worker_usd(data)
     except Exception:  # a status line must print, whatever came in
         pass
     if not values:
