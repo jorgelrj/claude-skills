@@ -154,6 +154,7 @@ notify:                   # alerts when a run waits on you; secrets go in ~/.con
 distill:
   suggest_after: 10       # finished sessions under .tempo/ before the orchestrator suggests /tempo:distill once (0 = never)
   abandoned_after_days: 30  # FAILED, ABORTED, closed-unmerged or no-PR sessions idle this long are offered to clear, with approval (0 = never)
+  stale_after_days: 14    # idle days before /tempo:stale counts a task as idle (0 = off)
   archive_days: 90        # folders in .tempo/archive/ this old are offered for deletion, with approval (0 = never)
 task:
   id: ticket

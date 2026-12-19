@@ -45,7 +45,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers at once, across every repo on the machine. |
 | `task` | `id`, `trackers` with their `ticket_pattern` and opt-in `sync`, `standing_decisions` (answers you already gave, applied instead of asking), `autopilot`, `explain`. |
 | `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs`, or a tracked `.tempo/docs` that `.gitignore` re-includes, for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
-| `distill` | `suggest_after`, `abandoned_after_days`, `archive_days`. |
+| `distill` | `suggest_after`, `abandoned_after_days`, `stale_after_days` (idle days before `/tempo:stale` counts a task as idle, 0 = off), `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |

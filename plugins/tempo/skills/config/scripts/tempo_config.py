@@ -690,6 +690,47 @@ def read_ticket(cfg, cwd, key):
     return 1, f"TICKET-READ: FAILED no reader for tracker type {tr['type']}"
 
 
+JIRA_CLOSED = {"done", "closed", "resolved", "cancelled", "won't do"}
+
+
+def ticket_state(cfg, cwd, task_id):
+    """One TICKET-STATE line for the task's ticket; every failure to read it is UNKNOWN, never an error exit."""
+    tid = task_id.strip()
+    if LOCAL_ID.fullmatch(tid):
+        return f"TICKET-STATE: NONE {tid}"
+    plain = tid.lstrip("#")
+    key, tr = None, None
+    for form in dict.fromkeys([plain, re.sub(r"-\d+$", "", plain)]):
+        for text in (form, "#" + form):  # a capture-group pattern drops the # it matched with
+            k, t = find_ticket(cfg, text)
+            if k == form:  # a hit for another key (a longer id, a digit inside) is no match
+                key, tr = k, t
+                break
+        if key:
+            break
+    if not key or tr.get("type") == "none":
+        return f"TICKET-STATE: NONE {tid}"
+    try:
+        if tr["type"] == "github":
+            state = (json.loads(_run(["gh", "issue", "view", key.lstrip("#"), "--json", "state"], cwd)).get("state") or "").strip()
+            if not state:
+                return f"TICKET-STATE: UNKNOWN {key} gh gave no state"
+            return f"TICKET-STATE: {key} {'CLOSED' if state.upper() == 'CLOSED' else 'OPEN'} {state}"
+        if tr["type"] == "jira":
+            atl = atl_script()
+            if not atl:
+                return f"TICKET-STATE: UNKNOWN {key} atlassian-multi is not installed"
+            body = _run([sys.executable, str(atl), "jira", "get", key], cwd)
+            m = re.search(r"^type: .*?\| status: (.*?) \| priority: ", body, re.M)
+            if not m:
+                return f"TICKET-STATE: UNKNOWN {key} atl printed no status line"
+            status = m.group(1).strip()
+            return f"TICKET-STATE: {key} {'CLOSED' if status.lower() in JIRA_CLOSED else 'OPEN'} {status}"
+    except Exception as e:
+        return f"TICKET-STATE: UNKNOWN {key} {' '.join(str(e).split()) or type(e).__name__}"
+    return f"TICKET-STATE: UNKNOWN {key} no reader for tracker type {tr['type']}"
+
+
 def github_move(cwd, number, project, status):
     owner, num = project.rsplit("/", 1)
     url = _run(["gh", "issue", "view", number, "--json", "url", "-q", ".url"], cwd).strip()
@@ -2576,6 +2617,7 @@ def main(argv=None):
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("key", nargs="?", help="read this ticket's full body (the plugin's atl.py is found by itself; no PATH needed)")
     tk.add_argument("--text", help="find the ticket named first in this text")
+    ts = add("ticket-state"); ts.add_argument("task_id", help="the task id: its ticket key, with or without the -<n> a second claim adds")
     tl = add("tickets")
     tl.add_argument("--jql", help="Jira: the tickets this JQL finds")
     tl.add_argument("--epic", help="Jira: the epic's children (parent = KEY), not the epic itself")
@@ -2968,6 +3010,9 @@ def main(argv=None):
         if a.cmd == "ticket" and a.key:
             code, text = read_ticket(cfg, info.get("repo") or a.repo, a.key)
             print(text); return code
+
+        if a.cmd == "ticket-state":
+            print(ticket_state(cfg, info.get("repo") or a.repo, a.task_id)); return 0
 
         if a.cmd == "ticket":
             if a.text is None:

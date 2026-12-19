@@ -208,6 +208,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `notify.fleet.remote_statuses` | machine | default |  |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |
+| `distill.stale_after_days` | style | default | |
 | `distill.archive_days` | style | default | |
 | `task.id` | task | infer | 5.11 |
 | `task.ticket_pattern` | task | ask | 5.11, 6.2 |

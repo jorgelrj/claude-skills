@@ -584,9 +584,19 @@ class Config(unittest.TestCase):
         self.write(OLD + QA.replace("needs: [stack]", "needs: [coach-web]"))
         self.assertIn("qa.surfaces.api.needs: 'coach-web' is not a surface listed before it", self.cfg("check", code=1))
 
+    def test_stale_after_days_schema(self):
+        self.write(OLD + "distill:\n  stale_after_days: 0\n")
+        self.assertIn("PASS", self.cfg("check"))
+        self.write(OLD + "distill:\n  stale_after_days: 3650\n")
+        self.assertIn("PASS", self.cfg("check"))
+        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["distill"]["stale_after_days"], 3650)
+        for bad in ("-1", "3651", "soon"):
+            self.write(OLD + f"distill:\n  stale_after_days: {bad}\n")
+            self.assertIn("stale_after_days", self.cfg("check", code=1))
+
     def test_distill_suggest_after(self):
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["distill"],
-                         {"suggest_after": 10, "abandoned_after_days": 30, "archive_days": 90})
+                         {"suggest_after": 10, "abandoned_after_days": 30, "stale_after_days": 14, "archive_days": 90})
         self.write(OLD + "distill:\n  suggest_after: 0\n")
         self.assertIn("PASS", self.cfg("check"))
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["distill"]["suggest_after"], 0)
@@ -1246,7 +1256,7 @@ class Config(unittest.TestCase):
         self.assertEqual(rows["docs.rules"]["file"], "default")
         self.assertEqual({r["flag"] for r in rows.values()}, {"UNRECORDED"})
         self.cfg("keys", "limits.qa", code=1)  # a prefix matches whole parts: limits.qa is not limits.qa_rounds
-        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 12)
+        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 13)
         self.assertEqual(self.cfg("keys", "limits.qa_rounds"), "limits.qa_rounds\t3\tdefault\t-\tUNRECORDED\n")
         self.cfg("keys", "nothing", code=1)
 
@@ -2269,6 +2279,61 @@ print(out if isinstance(out, str) else json.dumps(out))
 def gh_issue(repo, n, title, state="OPEN", body=""):
     return {"number": n, "title": title, "body": body, "labels": [{"name": "bug"}] if n == 1 else [],
             "state": state, "url": f"https://github.com/{repo}/issues/{n}"}
+
+
+FAKE_STATE_GH = """import json, os, sys
+if os.environ.get("GH_STUB_FAIL"):
+    print("gh: no network", file=sys.stderr); sys.exit(1)
+print(json.dumps({"state": os.environ.get("GH_STUB_STATE", "CLOSED")}))
+"""
+FAKE_STATE_ATL = """import os, sys
+print("# " + sys.argv[-1] + ": a title")
+print("https://x/browse/" + sys.argv[-1] + "  [work]")
+print("type: Story | status: " + os.environ["FAKE_STATUS"] + " | priority: High")
+"""
+
+
+@unittest.skipIf(SKIP, SKIP)
+class TicketStateTest(unittest.TestCase):
+    """ticket-state: whether a task's ticket is closed, read through gh and atl."""
+    setUp, write, cfg = Config.setUp, Config.write, Config.cfg
+
+    def stubs(self):
+        bin_ = self.tmp / "bin"
+        bin_.mkdir(exist_ok=True)
+        (self.tmp / "gh.py").write_text(FAKE_STATE_GH)
+        (bin_ / "gh").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.tmp / "gh.py"}" "$@"\n')
+        (bin_ / "gh").chmod(0o755)
+        self.env["PATH"] = f"{bin_}{os.pathsep}{self.env['PATH']}"
+
+    def atl(self, status):
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.3.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "atl.py").write_text(FAKE_STATE_ATL)
+        self.env["FAKE_STATUS"] = status
+
+    def test_github_and_none_and_unknown(self):
+        self.stubs()
+        self.assertEqual(self.cfg("ticket-state", "7"), "TICKET-STATE: 7 CLOSED CLOSED\n")
+        self.assertEqual(self.cfg("ticket-state", "7-2"), "TICKET-STATE: 7 CLOSED CLOSED\n")  # the suffix claim --more adds
+        self.assertEqual(self.cfg("ticket-state", "#7"), "TICKET-STATE: 7 CLOSED CLOSED\n")
+        self.env["GH_STUB_STATE"] = "OPEN"
+        self.assertEqual(self.cfg("ticket-state", "7-2"), "TICKET-STATE: 7 OPEN OPEN\n")
+        self.assertEqual(self.cfg("ticket-state", "T-005"), "TICKET-STATE: NONE T-005\n")
+        self.assertEqual(self.cfg("ticket-state", "slug-name"), "TICKET-STATE: NONE slug-name\n")
+        self.env["GH_STUB_FAIL"] = "1"
+        out = self.cfg("ticket-state", "7-2")
+        self.assertRegex(out, r"^TICKET-STATE: UNKNOWN 7 .*no network.*\n$")
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_jira_status_line(self):
+        self.write('version: 1\ntask:\n  trackers:\n    - type: jira\n      ticket_pattern: "\\\\b(AV-\\\\d+)\\\\b"\n')
+        for status, state in (("Done", "CLOSED"), ("closed", "CLOSED"), ("RESOLVED", "CLOSED"), ("Cancelled", "CLOSED"),
+                              ("Won't Do", "CLOSED"), ("In Progress", "OPEN"), ("To Do", "OPEN")):
+            self.atl(status)
+            self.assertEqual(self.cfg("ticket-state", "AV-12-2"), f"TICKET-STATE: AV-12 {state} {status}\n")
+        shutil.rmtree(self.tmp / "claude")
+        self.assertRegex(self.cfg("ticket-state", "AV-12"), r"^TICKET-STATE: UNKNOWN AV-12 .*atlassian-multi is not installed")
 
 
 @unittest.skipIf(SKIP, SKIP)
