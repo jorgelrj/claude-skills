@@ -672,6 +672,21 @@ class Backend(Base):
             self.assertIn(word, reshow)
         self.assertTrue("GATE-EXPLAIN" in reshow or "Explain: PENDING" in reshow)
 
+    def test_resume_reshow_states_the_order_message_then_dialog_then_end(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        one, two, three = reshow.find("(1)"), reshow.find("(2)"), reshow.find("(3)")
+        self.assertTrue(0 <= one < two < three)
+        self.assertTrue(0 <= reshow.find("own text reply") < two)
+        self.assertTrue(0 <= reshow.find("TEMPO WAITING:") < two)
+        self.assertIn("AskUserQuestion", reshow[two:])
+        self.assertIn("end the turn", reshow[three:])
+        self.assertIn("same turn", reshow)
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        for word in ("after the message", "same turn", "end the turn"):
+            self.assertIn(word, step)
+
     def test_resume_reads_a_retry_note_as_no_answer(self):
         # #245: the campaign's retry words open with `retry:`, a note and never the answer to an open question
         resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
