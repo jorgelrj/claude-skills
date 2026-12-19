@@ -198,7 +198,7 @@ const COLS = [
   ['needs', 'Needs Jorge', []],
   ['done', 'Done', []],
 ];
-const ENDED = ['DONE', 'FAILED', 'ABORTED'];
+const ENDED = ['DONE', 'FAILED', 'ABORTED', 'DROPPED'];
 const WAIT = 'WAITING-ON-JORGE';
 const SYM = {ok: '✓', bad: '✗', warn: '△', need: '!', run: '◌', off: '○'};
 const WO = {DONE: 'ok', BUILDING: 'run', BLOCKED: 'bad'};
@@ -305,7 +305,7 @@ function chip(cls, text, title, html) {
   return `<span class="chip ${cls}"${title ? ` title="${esc(title)}"` : ''}>${SYM[cls] ? SYM[cls] + ' ' : ''}${esc(text)}${html ? ' ' + html : ''}</span>`;
 }
 function statusChip(x) {
-  return !x ? '' : x === 'RUNNING' ? chip('run', 'running') : x === WAIT ? chip('need', 'waiting on Jorge') : x === 'DONE' ? chip('ok', 'done') : chip('bad', x);
+  return !x ? '' : x === 'RUNNING' ? chip('run', 'running') : x === WAIT ? chip('need', 'waiting on Jorge') : x === 'DONE' ? chip('ok', 'done') : x === 'DROPPED' ? chip('off', 'dropped') : chip('bad', x);
 }
 function prLink(u) {
   if (!u) return '';

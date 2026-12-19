@@ -223,13 +223,17 @@ test('open PRs keep the merge order the script gave', () => {
 
 test('look: an icon, a word and a tone per state, after the Ships panel', () => {
   expect(look({ status: 'RUNNING', section: 'running', reason: 'BUILD' })).toEqual({ icon: '●', word: 'running', tone: 'suggestion' })
-  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume it' }).word).toBe('stalled')
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume or drop it' }).word).toBe('stalled')
   // a workspace parent still runs; one of its children waits on Jorge
   expect(look({ status: 'RUNNING', section: 'needs', reason: 'child api: waiting on you: esc-1.md' })).toEqual({ icon: '●', word: 'a child needs you', tone: 'warning' })
   expect(look({ status: 'WAITING-ON-JORGE', section: 'needs', reason: '' }).icon).toBe('■')
   expect(look({ status: 'FAILED', section: 'needs', reason: '' }).tone).toBe('error')
   expect(look({ status: 'DONE', section: 'done', reason: '' }).icon).toBe('✔')
   expect(look({ status: 'DONE', section: 'needs', reason: '' }).icon).toBe('!')
+})
+
+test('look: dropped', () => {
+  expect(look({ status: 'DROPPED', section: 'done', reason: 'dropped: done in PR #9' })).toEqual({ icon: '○', word: 'dropped', tone: 'suggestion' })
 })
 
 test('since reads tempo_state.py local times', () => {

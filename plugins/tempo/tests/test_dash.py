@@ -500,6 +500,15 @@ class Visibility(Base):
         self.assertEqual(got["F"]["section"], "done")
         self.assertEqual(got["F"]["issues"], [{"text": "ended without a PR", "needs": False}])
 
+    def test_a_dropped_parent_stays_done_whatever_its_child_needs(self):
+        tempo = self.root / ".tempo"
+        child = make_task(tempo / "C-1", status="FAILED")
+        make_task(tempo / "W-1", status="DROPPED", dropped={"why": "gave up"}, children={"api": {"folder": str(child)}})
+        make_task(tempo / "W-2", status="RUNNING", children={"api": {"folder": str(child)}})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 0)}
+        self.assertEqual((got["W-1"]["section"], got["W-1"]["reason"]), ("done", "dropped: gave up"))
+        self.assertEqual(got["W-2"]["section"], "needs")  # a live parent still follows its child
+
     def test_sections(self):
         tempo = self.root / ".tempo"
         child = make_task(self.tmp / "ws" / "app" / ".tempo" / "C-1", status="WAITING-ON-JORGE", waiting=".tempo/C-1/esc-1.md")
@@ -695,6 +704,23 @@ class ReviewAudit(Base):
         self.assertEqual(got["T-2"]["reviews_missing"], [])
 
 
+class JudgeTest(unittest.TestCase):
+    def test_dropped_is_done(self):
+        st = {"status": "DROPPED", "stage": "BUILD", "dropped": {"why": "done in PR #9"},
+              "followups": [{"id": "F-1", "status": "OPEN"}], "prs": [{"url": "https://github.com/o/a/pull/9"}]}
+        looks = {"https://github.com/o/a/pull/9": {"state": "OPEN", "mergeStateStatus": "DIRTY"}}
+        crit = {"met": 0, "total": 2, "unmet": ["AC-1"]}
+        section, reason, issues = tempo_dash.judge(st, False, crit, looks, ["R1"])
+        self.assertEqual((section, reason), ("done", "dropped: done in PR #9"))
+        self.assertTrue(issues)
+        self.assertFalse(any(i["needs"] for i in issues))
+        self.assertEqual(tempo_dash.judge({"status": "DROPPED", "stage": "PLANNED"}, None, None, {})[:2], ("done", "dropped: "))
+
+    def test_session_gone_reason(self):
+        self.assertEqual(tempo_dash.judge({"status": "RUNNING", "stage": "BUILD"}, False, None, {})[:2],
+                         ("needs", "session gone: resume or drop it"))
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class Page(unittest.TestCase):
     def test_markdown_never_nests_a_link_in_an_href(self):
@@ -761,6 +787,23 @@ def run_js(code):
         return r.stdout.strip() or None
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+class PageDropped(unittest.TestCase):
+    def test_dropped_column_and_chip(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        out = run_js(js + "\nvar RESULT = JSON.stringify([['BUILD', 'DROPPED'], ['PLANNED', 'DROPPED'], ['BUILD', 'DROPPED']].map(a => "
+                     "[columnOf({state: {stage: a[0], status: a[1]}}), statusChip(a[1])]).concat([[columnOf({state: {stage: 'BUILD', status: 'FAILED'}})]]))")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        got = json.loads(out)
+        for col, chip in got[:3]:
+            self.assertEqual(col, "done")
+            self.assertIn('class="chip off"', chip)
+            self.assertIn("dropped", chip)
+            self.assertNotIn("bad", chip)
+        self.assertEqual(got[3], ["done"])  # FAILED is an ended status too: a task dropped from it reads done, not failed
 
 
 class PageResume(unittest.TestCase):
