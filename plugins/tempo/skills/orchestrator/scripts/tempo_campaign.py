@@ -38,8 +38,10 @@ Usage: tempo_campaign.py <command> ...
                        $ is the node's cost: the fleet record's runs when a headless run reported usd, else the sum of
                        the worker's sessions that its status line kept (tempo_usage.py record, hc and tmux too);
                        `$-` with neither. ci is `merged` or `closed` when the node's first PR is, the CI word
-                       (green, pending, red, none, ?) while it is open, and `-` with no PR read. A PR is read when
-                       the node parks at CI-WAIT, WAITING or DONE, and a DONE node's open PR is read on every
+                       (green, pending, red, none, ?) while it is open, and `-` with no PR read. The row's PR and
+                       ci cell come from the node's first OPEN PR, else its first. A PR is read when
+                       the node parks at CI-WAIT, WAITING or DONE, and also every pr_poll_seconds while the node
+                       is RUNNING at stage CI-WAIT; a DONE node's open PR is read on every
                        pr_poll_seconds until it is merged or closed, and while a node that waits on it has not
                        started (for example `ci merged`); a running node shows its last read, `-` before the
                        first. Reads last while the supervisor runs.
@@ -53,7 +55,8 @@ Usage: tempo_campaign.py <command> ...
                        `  PR:` lines) when a node starts, or turns BLOCKED, STALLED, ORPHANED, CI-WAIT, DONE, FAILED,
                        ABORTED, BLOCKED-BY or SKIPPED; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
-                       BEHIND base or changes request) whose node finished and waits on your merge (` (resume it once merged)` after it when the worker is
+                       BEHIND base or changes request) whose node finished and waits on your merge, or whose
+                       RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
                        parked at WAITING and needs `resume ID NODE`); `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
                        PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
@@ -316,6 +319,11 @@ def fleet_shown(r):
     """Fleet's shown status: the second field of its line (fleet prints ORPHANED there), else the stored one."""
     parts = (r.get("line") or "").split()
     return parts[1] if len(parts) > 1 else r.get("status") or "?"
+
+
+# a task's next line that says it waits only on a merge: 3.12.1 step 2.3 ("CI-WAIT: green, waiting on merge") and
+# 6.8.1's park ("CI-WAIT 6.8.1: o/r#8 green and approved, waiting on merge"), not "waiting on their re-review"
+MERGE_NEXT_RE = re.compile(r"^CI-WAIT(?: 6\.8\.1)?: .*\bwaiting on merge\b")
 
 
 def fleet_stage(r):
@@ -921,6 +929,9 @@ def edge_met(rec, e):
         return (True, "") if dep.get("prs_at") else (False, f"{label}: reading its PRs")
     if not prs:
         return False, f"{label}: no PR yet ({st})"
+    if st == "RUNNING" and dep.get("wait_kind") != "merge" and any(p.get("state") != "MERGED" for p in prs):
+        # a worker still at work counts only once its task says it waits on a merge (read at CI-WAIT)
+        return False, f"{label}: back at work ({st}); its PR is read again at its next stop"
     if not dep.get("prs_at") and any(p.get("state") != "MERGED" for p in prs):
         # read before its last status change (it went back to work: a review round, a resume with words): its CI
         # may be pending or red by now, so it counts again only once read at its next stop
@@ -1157,8 +1168,19 @@ def sync(rec, by_key, t):
         n["limit_reset"] = r.get("limit_reset_at") if st == "STALLED" else None
         if st == "STALLED" and not n.get("stalled_at"):
             n["stalled_at"] = t
-        if st != n["status"] or st not in ("WAITING", "CI-WAIT"):
-            n.update(question=None, wait_kind=None)  # read again by the next poll (it moved)
+        n["stage"] = fleet_stage(r) or (n.get("stage") if st != "RUNNING" else None)
+        n["fleet_next"] = r.get("task_next")
+        n["fleet_next_known"] = "task_next" in r
+        # `apply_poll` alone sets a node's wait. A RUNNING worker at CI-WAIT leaves its merge wait inside its session
+        # with no fleet move, so the wait is kept between reads only while the fleet list's task_next still says it
+        # waits on a merge (a fleet without that key keeps nothing: poll_due reads the node every tick); in every
+        # other case (status, stage or moves changed) it is cleared here and read again by the next poll
+        keep = st in ("WAITING", "CI-WAIT")
+        if st == "RUNNING" and n["status"] == "RUNNING" and n["stage"] == "CI-WAIT" \
+                and n.get("polled_moves") == n["fleet_moves"]:
+            keep = not n["fleet_next_known"] or bool(MERGE_NEXT_RE.match(str(n["fleet_next"] or "")))
+        if st != n["status"] or not keep:
+            n.update(question=None, wait_kind=None)
         n["status"] = st
         n["reason"] = r.get("reason") or ""
         n["fleet_reason"] = r.get("reason") or ""
@@ -1175,7 +1197,16 @@ def waited_on(rec, nid):
 
 def poll_due(rec, nid, n, t):
     """Step 3: whether to read this node's PRs and question now through `fleet status KEY --json`."""
-    if n["status"] not in ("CI-WAIT", "WAITING", "DONE"):
+    if n["status"] == "RUNNING":
+        # a worker at any other stage is not read. One at CI-WAIT with an unmerged PR is read when the fleet list has
+        # no task_next (an older fleet: every tick), it moved, it was never read, or pr_poll_seconds passed; between
+        # reads sync keeps its merge wait while task_next still says it
+        if n.get("stage") != "CI-WAIT" or (n.get("prs") and all(p.get("state") == "MERGED" for p in n["prs"])):
+            return False
+        return (not n.get("fleet_next_known") or n.get("polled_moves") != n.get("fleet_moves")
+                or not n.get("prs_at")
+                or t - float(n["prs_at"]) >= float(rec["settings"].get("pr_poll_seconds") or 120))
+    elif n["status"] not in ("CI-WAIT", "WAITING", "DONE"):
         return False
     if n["status"] == "DONE" and plan_node(rec, nid).get("flow") == "plan":
         return False  # a plan has no PR, and its edges are met at DONE
@@ -1195,9 +1226,13 @@ def question_of(j, status):
     """(wait_kind, question path) from a `status KEY --json` object. A green PR waiting on Jorge's merge is `merge`
     at WAITING (an hc or tmux worker) and at CI-WAIT (a headless one: fleet's merge_watch parks it there). A pr.md
     wait whose next line says changes were requested is `review`: it waits on the re-review, raises no merge need."""
+    ts = j.get("task_state") or {}
+    if status == "RUNNING":  # an hc, tmux or older worker that watches its PRs in its own session
+        waits = (ts.get("status") == "RUNNING" and ts.get("stage") == "CI-WAIT"
+                 and MERGE_NEXT_RE.match(str(ts.get("next") or "")))
+        return ("merge", None) if waits else (None, None)
     if status not in ("WAITING", "CI-WAIT"):
         return None, None
-    ts = j.get("task_state") or {}
     changes = str(ts.get("next") or "").startswith("CI-WAIT: changes requested")
     wl = (j.get("waiting_line") or "").splitlines()
     path = None
@@ -1221,6 +1256,7 @@ def apply_poll(rec, nid, j, t):
     n["task"] = j.get("task") or n.get("task")
     n["task_dir"] = j.get("task_dir") or n.get("task_dir")
     n["stage"] = (j.get("task_state") or {}).get("stage") or n.get("stage")
+    n["next"] = (j.get("task_state") or {}).get("next") or None
     if j.get("usd") is None and j.get("runs") is not None:
         n["usd"] = fleet_usd(j)
     n["wait_kind"], n["question"] = question_of(j, n["status"])
@@ -2064,15 +2100,21 @@ def needs_of(rec, nodes, state):
     retry_skip = lambda nid: (act("Retry", f"/tempo:campaign retry {cid} {nid}"),  # noqa: E731
                               act("Skip", f"/tempo:campaign skip {cid} {nid}"))
     # a merge need: the node finished its work (DONE, or parked at your merge: WAITING for an hc or tmux worker,
-    # CI-WAIT for a headless one) and its PR is green. Never for a PR whose CI is pending or red, or a node still
-    # at work. edge_met says "waits for your merge of" only once every unmerged PR is OPEN and green.
+    # CI-WAIT for a headless one) and its PR is green, or a RUNNING worker whose next line says it waits on a merge
+    # in its own session, and then only while every unmerged PR is OPEN with green CI (a PR inside a round, pending
+    # or red, is no merge to make). Never for a node still at work. edge_met says "waits for your merge of" only
+    # once every unmerged PR is OPEN and green.
     def read(x):  # some PR of the node has a state the fleet could read (not `?`)
         return any(p.get("state") not in (None, "?") for p in x["prs"])
+
+    def running_green(x):  # every unmerged PR is OPEN with green CI, as an after-pr edge counts it
+        return pr_not_green(rec["nodes"][x["id"]], [p for p in x["prs"] if p.get("state") != "MERGED"], x["id"]) is None
 
     def finished(x):
         kind = rec["nodes"][x["id"]].get("wait_kind")
         return x["status"] == "DONE" or (x["status"] in ("WAITING", "CI-WAIT")
-                                         and (kind == "merge" or (kind == "review" and read(x))))
+                                         and (kind == "merge" or (kind == "review" and read(x)))) \
+            or (x["status"] == "RUNNING" and kind == "merge" and running_green(x))  # a worker that still watches
     def blocked(x):  # an open PR with a conflict, a BEHIND base or a standing changes request waits on no merge
         return any(p.get("state") == "OPEN" and (p.get("merge") or p.get("review") == "changes-requested") for p in x["prs"])
     def blockers(x):
@@ -2083,7 +2125,8 @@ def needs_of(rec, nodes, state):
     for x in nodes:
         n = rec["nodes"][x["id"]]
         open_pr = next((p["url"] for p in x["prs"] if p.get("state") == "OPEN"), None)
-        if (x["status"] in ("WAITING", "CI-WAIT") and not blocked(x)
+        if (x["status"] in ("WAITING", "CI-WAIT", "RUNNING") and not blocked(x)
+                and (x["status"] != "RUNNING" or running_green(x))
                 and (n.get("wait_kind") == "merge" or (n.get("wait_kind") == "review" and read(x)))):  # a request that ended
             merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge or approval", open_pr))
         for w in x["waits_on"]:
@@ -2130,7 +2173,7 @@ def needs_of(rec, nodes, state):
                 elif closed and st not in NOT_STARTED:
                     need(kind, x, f"{x['id']}'s PR {closed} was closed without a merge; its worker still runs",
                          pr=closed, actions=[act("Skip", f"/tempo:campaign skip {cid} {x['id']} --stop")])
-            elif kind == "blocked-pr" and blockers(x) and (st == "DONE" or (st in ("WAITING", "CI-WAIT")
+            elif kind == "blocked-pr" and blockers(x) and (st == "DONE" or (st in ("WAITING", "CI-WAIT", "RUNNING")
                                                           and n.get("wait_kind") in ("merge", "review"))):
                 url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
                 need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url,
@@ -2257,11 +2300,16 @@ def campaign_line(c):
             f"{c['elapsed_hours']:g}h  ETA {eta}  {tail}").rstrip()
 
 
+def open_first(prs):
+    """The PR a node row shows: the first OPEN one, else the first."""
+    return next((p for p in prs if p.get("state") == "OPEN"), prs[0])
+
+
 def ci_cell(prs):
-    """The ci word of a node row, from its first PR: merged, closed, the CI word of an open one, else -."""
+    """The ci word of a node row, from the row's PR (the first OPEN one, else the first): merged, closed, the CI word of an open one, else -."""
     if not prs:
         return "-"
-    pr = prs[0]
+    pr = open_first(prs)
     if pr.get("state") == "MERGED":
         return "merged"
     if pr.get("state") == "CLOSED":
@@ -2270,7 +2318,7 @@ def ci_cell(prs):
 
 
 def node_line(x):
-    pr = x["prs"][0] if x["prs"] else None
+    pr = open_first(x["prs"]) if x["prs"] else None
     usd = "-" if x.get("usd") is None else f"{x['usd']:.2f}"
     return (f"  {x['id']}  {x['status']}  w{x['weight']}  wave {x['wave']}  {x['key']}  ${usd}  "
             f"{pr['url'] if pr else '-'}  ci {ci_cell(x['prs'])}  {x['reason']}").rstrip()

@@ -2240,6 +2240,18 @@ class PrStatus(Base):
             {"url": "https://github.com/o/app/pull/6", "state": "OPEN", "ci": "pending"}])
         self.assertIn("  PR: https://github.com/o/app/pull/6  state OPEN  ci pending", self.fleet("status", "WS"))
 
+    def test_the_status_list_gives_each_record_the_tasks_next_line_with_no_gh_call(self):
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--next", "CI-WAIT: green, waiting on merge")
+        self.record(key="K-1", status="RUNNING", task="T-001", task_dir=str(d))
+        self.record(key="K-2", status="RUNNING", cwd="", task=None, task_dir=None)
+        self.gh(down=True)
+        got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
+        self.assertEqual(got["K-1"]["task_next"], "CI-WAIT: green, waiting on merge")
+        self.assertIsNone(got["K-2"]["task_next"])
+        self.assertIn("task_next", got["K-2"])
+        self.assertNotIn("pr_status", got["K-1"])
+
     def test_a_task_with_several_prs_of_its_own_lists_each(self):
         a, b = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"
         st = {"pr": a, "prs": [{"url": a}, {"url": b}]}
@@ -2451,6 +2463,42 @@ class StateMachine(Base):
         (p / "state.json").write_text(json.dumps(st))
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
         self.assertEqual(tempo_fleet.dep_state("WS")[:2], (True, False))
+
+    def test_a_headless_workspace_parent_watches_with_green_max_from_the_config(self):
+        ws, p, c = self.workspace()
+        fake_ci = self.tmp / "fake_ci.py"
+        fake_ci.write_text("import json, os, sys\nopen(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a')"
+                           ".write(json.dumps(sys.argv[1:]) + '\\n')\nprint('RED: lint failed')\n")
+        for minutes, want in ((10, ["--green-max", "600"]), (0, None), (None, None)):
+            (self.fake / "ci-calls.jsonl").unlink(missing_ok=True)
+            fields = {} if minutes is None else {"merge_wait_minutes": minutes}  # a record from before the key: off
+            rec = self.record(key="WS", backend="headless", status="CI-WAIT", repo=str(ws), cwd=str(ws), task="W-1",
+                              task_dir=str(p), runs=[{"start": 1, "end": 2}], **fields)
+            st = json.loads((p / "state.json").read_text())
+            with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), mock.patch.object(tempo_fleet, "wake", lambda *a, **k: None):
+                tempo_fleet.ci_step(rec, st)
+            (call,) = [json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines()]
+            if want:
+                self.assertEqual(call[call.index("--green-max"):call.index("--green-max") + 2], want)
+            else:
+                self.assertNotIn("--green-max", call)
+
+    def test_a_parked_workspace_parent_names_the_child_pr_that_waits_on_the_merge(self):
+        r1, r2 = self.tmp / "r1", self.tmp / "r2"
+        for d, state in ((r1, {"status": "DONE", "stage": "DONE",
+                               "prs": [{"url": "https://github.com/o/r1/pull/5", "state": "MERGED", "main": True}]}),
+                         (r2, {"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": str(r2 / "pr.md"),
+                               "prs": [{"url": "https://github.com/o/r2/pull/8", "state": "OPEN", "main": True}]})):
+            d.mkdir()
+            (d / "state.json").write_text(json.dumps(state))
+        nxt = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
+        st = {"flow": "WORKSPACE", "status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md", "prs": [],
+              "next": nxt, "children": {"r1": {"folder": str(r1)}, "r2": {"folder": str(r2)}}}
+        self.assertEqual(tempo_fleet.pr_of(st), "https://github.com/o/r1/pull/5")  # pr_of is the first child's, as before
+        rec = self.record(key="WS", backend="headless", status="CI-WAIT", task="W-1")
+        text = tempo_fleet.wait_text(rec, st)
+        self.assertTrue(text.startswith("PR https://github.com/o/r2/pull/8 waits on you (a merge or an approval)"), text)
+        self.assertNotIn("r1/pull/5", text)
 
     def test_a_workspace_parent_whose_child_is_inside_a_round_is_not_parked(self):
         ws, p, c = self.workspace(child_next="CI round 1: fix F-1 in WO-01")
