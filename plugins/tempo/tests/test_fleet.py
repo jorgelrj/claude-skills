@@ -1795,6 +1795,195 @@ class Queue(Base):
         rec = self.until("D-4", {"FAILED"})
         self.assertIn("dependency: C-3 ended ABORTED", rec["reason"])
 
+    def test_an_orphaned_worker_whose_session_lives_keeps_its_slot(self):
+        # #223: three workers fill the cap (3), their supervisors die, their sessions keep running
+        terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
+                           "state": "live", "status": "working", "turn": 2, "screen": ""} for i in (1, 2, 3)}
+        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": terms}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", supervisor_pid=dead.pid)
+        self.assertTrue(all(tempo_fleet.orphaned(tempo_fleet.load(f"K-{i}")) for i in (1, 2, 3)))
+        q = self.record(key="Q-1", status="QUEUED")
+        why = tempo_fleet.slot_wait(q)
+        self.assertIsNotNone(why, "a 4th worker got a slot while 3 orphaned workers' sessions still run (cap 3)")
+        self.assertIn("slot: 3 of 3 tasks running", why)
+
+    def orphans(self, n=3, hc=None):
+        terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
+                           "state": "live", "status": "working", "turn": 2, "screen": ""} for i in range(1, n + 1)}
+        (self.fake / "hc.json").write_text(json.dumps({"next": n + 1, "sent": [], "terms": terms, **(hc or {})}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in range(1, n + 1):
+            self.record(key=f"K-{i}", terminal=f"t{i}", supervisor_pid=dead.pid)
+
+    def test_an_orphaned_worker_whose_session_ended_frees_its_slot(self):
+        self.orphans()
+        h = self.hc()
+        del h["terms"]["t1"]
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_worker_whose_terminal_is_another_runs_frees_its_slot(self):
+        self.orphans()
+        h = self.hc()
+        h["terms"]["t1"]["labels"]["tempo-fleet-run"] = "run0"
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_worker_that_cannot_be_probed_keeps_its_slot(self):
+        for fault in ("flaky", "down"):
+            with self.subTest(fault):
+                self.orphans(hc={fault: True})
+                self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+                why = tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED"))
+                self.assertIsNotNone(why)
+                self.assertIn("slot: 3 of 3 tasks running", why)
+
+    def test_an_orphaned_record_with_no_terminal_has_no_worker_and_frees_its_slot(self):
+        # its supervisor died after it took a slot (STARTING) and before the launch stored a terminal
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i, backend in enumerate(("hc", "tmux"), 1):
+            self.record(key=f"N-{i}", backend=backend, status="STARTING", supervisor_pid=dead.pid)
+            self.assertTrue(tempo_fleet.orphaned(tempo_fleet.load(f"N-{i}")))
+            self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load(f"N-{i}")), backend)
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED", fleet={
+            **tempo_fleet.DEFAULTS, "limit_wait_minutes": 0}, cap=2)))
+
+    def test_an_orphaned_worker_whose_terminal_exited_frees_its_slot(self):
+        # F-3: hc still lists the terminal, but its process ended (Hc.probe reads that as the session's end)
+        for state in ("exited", "finished"):
+            with self.subTest(state):
+                self.orphans()
+                h = self.hc()
+                h["terms"]["t1"]["state"] = state
+                (self.fake / "hc.json").write_text(json.dumps(h))
+                self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+                self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+                self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def tmux_orphans(self, live):
+        sess = {f"tempo-fleet-K-{i}": {"cwd": str(self.repo), "argv": [], "screen": "",
+                                       "opts": {"@tempo-fleet": f"K-{i}", "@tempo-fleet-run": "run1"}}
+                for i in (1, 2, 3) if i in live}
+        (self.fake / "tmux.json").write_text(json.dumps({"sessions": sess, "sent": [], "absent": False}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", backend="tmux", terminal=f"tempo-fleet-K-{i}", supervisor_pid=dead.pid)
+
+    def test_an_orphaned_tmux_worker_whose_session_is_gone_frees_its_slot(self):
+        self.tmux_orphans(live=(2, 3))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_tmux_worker_whose_session_lives_keeps_its_slot(self):
+        self.tmux_orphans(live=(1, 2, 3))
+        self.assertIn("slot: 3 of 3 tasks running", tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_the_slot_reason_names_the_orphaned_workers(self):
+        self.orphans()
+        self.assertEqual(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")),
+                         "slot: 3 of 3 tasks running (K-1, K-2, K-3)")
+
+    def test_an_orphaned_relaunch_record_keeps_its_slot_whatever_its_terminal_does(self):
+        # a RELAUNCH worker comes back by design (its old session may be gone): it still fills the cap
+        self.orphans()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": {}}))
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", status="RELAUNCH", supervisor_pid=tempo_fleet.load("K-1")["supervisor_pid"])
+        self.assertIn("slot: 3 of 3 tasks running", tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+        # a RUNNING one whose terminal is gone frees it (the same setup, stored RUNNING)
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", status="RUNNING", supervisor_pid=tempo_fleet.load("K-1")["supervisor_pid"])
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def faulty(self, match, code, out=""):
+        """tempo_fleet.run, except that a command `match` accepts answers with exit `code` and `out` (127: a timeout)."""
+        real = tempo_fleet.run
+
+        def run(cmd, *a, **k):
+            if match(cmd):
+                return subprocess.CompletedProcess(cmd, code, out, "")
+            return real(cmd, *a, **k)
+        return mock.patch.object(tempo_fleet, "run", run)
+
+    def three_workers(self, backend):
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        if backend == "hc":
+            self.orphans()
+        elif backend == "tmux":
+            self.tmux_orphans(live=(1, 2, 3))
+        else:
+            for i in (1, 2, 3):
+                self.record(key=f"K-{i}", backend="headless", pid=os.getpid(), terminal=str(os.getpid()),
+                            session_id="sid", supervisor_pid=dead.pid)
+
+    def test_a_probe_that_could_not_ask_reads_the_worker_as_alive_and_one_that_answered_as_ended(self):
+        # F-2: run() turns a timeout or OSError into exit 127; only a positive answer frees a slot
+        is_ = lambda *w: (lambda cmd: list(cmd[:len(w)]) == list(w))  # noqa: E731
+        cases = [  # (name, backend, command matched, exit, output, worker alive)
+            ("hc garbled reply", "hc", is_("hc", "get"), 0, "not json", True),
+            ("hc reply that is no object", "hc", is_("hc", "get"), 0, "[1]", True),
+            ("hc timeout", "hc", is_("hc", "get"), 127, "", True),
+            ("hc terminal not_found", "hc", is_("hc", "get"), 1, '{"error": "not_found"}', False),
+            ("tmux has-session timeout", "tmux", is_("tmux", "has-session"), 127, "", True),
+            ("tmux show-options timeout", "tmux", is_("tmux", "show-options"), 127, "", True),
+            ("tmux has-session says no session", "tmux", is_("tmux", "has-session"), 1, "", False),
+            ("headless ps timeout", "headless", is_("ps"), 127, "", True),
+            ("headless ps answers nothing", "headless", is_("ps"), 0, "", True),
+            ("headless ps shows another process", "headless", is_("ps"), 0, "vim notes.txt\n", False),
+            ("headless ps says no such pid", "headless", is_("ps"), 1, "", False),
+        ]
+        for name, backend, match, code, out, alive in cases:
+            with self.subTest(name):
+                self.three_workers(backend)
+                with self.faulty(match, code, out):
+                    self.assertIs(tempo_fleet.worker_alive(tempo_fleet.load("K-1")), alive)
+                    why = tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED"))
+                if alive:
+                    self.assertIn("slot: 3 of 3 tasks running", why)
+                else:
+                    self.assertIsNone(why)
+
+    def test_the_default_tmux_probe_still_reads_a_failed_has_session_as_gone(self):
+        # the supervisor, wake, send, end and stop read it as before: only worker_alive asks strictly
+        self.tmux_orphans(live=(1, 2, 3))
+        rec = tempo_fleet.load("K-1")
+        with self.faulty(lambda c: c[:2] == ["tmux", "has-session"], 127):
+            self.assertIsNone(tempo_fleet.Tmux().info(rec))
+            with self.assertRaises(tempo_fleet.Unreachable):
+                tempo_fleet.Tmux().info(rec, strict=True)
+
+    def test_a_headless_worker_is_alive_while_its_pid_runs_its_session(self):
+        mine = self.record(key="H-1", backend="headless", pid=os.getpid(), session_id="sid")
+        with mock.patch.object(tempo_fleet.Headless, "ours", staticmethod(lambda r, **kw: True)):
+            self.assertTrue(tempo_fleet.worker_alive(mine))
+        with mock.patch.object(tempo_fleet.Headless, "ours", staticmethod(lambda r, **kw: False)):
+            self.assertFalse(tempo_fleet.worker_alive(mine))
+
+    def test_status_json_tells_an_orphaned_record_whether_its_worker_lives(self):
+        self.orphans(n=2)
+        h = self.hc()
+        del h["terms"]["t2"]
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.record(key="R-1", status="DONE")  # ended: not orphaned
+        got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
+        self.assertIs(got["K-1"]["worker_alive"], True)
+        self.assertIs(got["K-2"]["worker_alive"], False)
+        one = json.loads(self.fleet("status", "K-2", "--json"))
+        self.assertIs(one["worker_alive"], False)
+        self.assertIs(json.loads(self.fleet("status", "K-1", "--json"))["worker_alive"], True)
+        self.assertNotIn("worker_alive", got["R-1"])
+
     def test_a_usage_limit_holds_the_queue(self):
         self.record(key="L-1", status="LIMIT", limit_until=time.time() + 600)
         rec = self.record(key="Q-1", status="QUEUED")

@@ -127,9 +127,11 @@ build that is Jorge's to give, so the campaign stops following it there.
 Own workers: a node follows the fleet record it adopted, or while its start runs one created since it started; a node
 whose `fleet start` was refused never had a worker, and no later record under its key is taken as its own.
 Admission: READY nodes start by priority, the critical path first, while the weights held stay within
-`campaign.max_weight` (an oversized node runs alone), the fleet has free slots (a fleet record shown ORPHANED holds
-none, as in fleet), and the machine is not short of memory,
-swapping or overloaded. With only usage readings older than campaign.usage_stale_minutes (15), the usage is
+`campaign.max_weight` (an oversized node runs alone), the fleet has free slots (a node whose fleet supervisor died,
+shown ORPHANED, keeps the weight and slot its record's stored status held; a node at work frees them only when its
+worker is known to have ended, one at a usage limit, queued or relaunching keeps them until repair or its end), and
+the machine is not short of memory, swapping or overloaded. With only usage readings older than
+campaign.usage_stale_minutes (15), the usage is
 unknown: one node at a time until a fresh reading comes, for at most hold_max_minutes (then it goes on without
 one), and never with campaign.usage_max_pct null. Heavy nodes also wait while
 `max_emulators` emulators are in use (those running, or the campaign's heavy nodes at work when more, plus those
@@ -200,6 +202,7 @@ FINAL_STATES = {"DONE", "PARTIAL", "STOPPED"}
 NOT_STARTED = {"PENDING", "READY", "SKIPPED", "BLOCKED-BY"}
 FLEET_ENDED = {"DONE", "FAILED", "ABORTED"}
 FLEET_SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}  # tempo_fleet.SLOT
+PROBED = FLEET_SLOT - {"RELAUNCH"}  # tempo_fleet.PROBED: the stored statuses whose worker should be running now
 NODE_STATES = {"PENDING", "READY", "STARTING", "QUEUED", "RUNNING", "WAITING", "BLOCKED", "STALLED", "LIMIT",
                "CI-WAIT", "ORPHANED", "DONE", "FAILED", "ABORTED", "BLOCKED-BY", "SKIPPED"}
 # nodes whose weight is held. LIMIT too: fleet brings that worker back by itself (after its own slot_wait), so
@@ -983,8 +986,13 @@ def machine():
             return ""
     try:
         if sys.platform == "darwin":
-            m = re.search(r"free percentage:\s*(\d+)%", sh(["memory_pressure"]))
-            out["free_pct"] = int(m.group(1)) if m else None
+            # free + inactive + speculative pages over the installed memory, as tempo_run.free_mb reads it (not
+            # memory_pressure's "free percentage", the kernel's distance from killing processes)
+            vm, total = sh(["vm_stat"]), sh(["sysctl", "-n", "hw.memsize"]).strip()
+            ps = re.search(r"page size of (\d+) bytes", vm)
+            pages = [re.search(rf"Pages {k}:\s*(\d+)", vm) for k in ("free", "inactive", "speculative")]
+            if ps and total.isdigit() and int(total) > 0 and all(pages):
+                out["free_pct"] = int(100 * sum(int(x.group(1)) for x in pages) * int(ps.group(1)) / int(total))
             m = re.search(r"used\s*=\s*([\d.]+)([MG])", sh(["sysctl", "vm.swapusage"]))
             if m:
                 out["swap_mb"] = int(float(m.group(1)) * (1024 if m.group(2) == "G" else 1))
@@ -1133,6 +1141,8 @@ def sync(rec, by_key, t):
         n["usd"] = fleet_usd(r)
         n["task"] = r.get("task") or n.get("task")
         n["task_dir"] = r.get("task_dir") or n.get("task_dir")
+        n["worker_alive"] = r.get("worker_alive")  # fleet gives it to an ORPHANED record; None when absent
+        n["fleet_status"] = r.get("status")  # the stored status: the node's own shows ORPHANED and hides it
         shown = fleet_shown(r)
         if (n["status"] == "STARTING" and n.get("retry_moves") is not None and n["fleet_moves"] == n["retry_moves"]
                 and shown in FLEET_ENDED and t - float(n.get("retry_at") or 0) < START_LOST_S):
@@ -1681,10 +1691,47 @@ def unknown_usage(rec, use, t):
     return not (mx > 0 and since is not None and t - float(since) >= mx * 60)
 
 
+def orphan_raw(n):
+    """An ORPHANED node's fleet record's stored status (RUNNING when the node kept none): it decides what the node
+    holds, as before its supervisor died. A dead supervisor changes who watches the worker, not what it holds."""
+    return n.get("fleet_status") or "RUNNING"
+
+
+def orphan_status(n):
+    """The stored status as `sync` reads a shown one (RELAUNCH counts as RUNNING)."""
+    return {"RELAUNCH": "RUNNING"}.get(orphan_raw(n), orphan_raw(n))
+
+
+def orphan_gone(n):
+    """The worker of an ORPHANED node is known to have ended, and it should be running now (PROBED): only then does
+    the node free its weight and slot. LIMIT, QUEUED, RELAUNCH and a resumed STALLED come back by design whatever
+    their old process does; a missing `worker_alive` counts as alive."""
+    return orphan_raw(n) in PROBED and n.get("worker_alive") is False
+
+
 def holds(rec, n):
     """The node's weight is held: it is at work (HOLDING), parked by fleet at a usage limit (LIMIT), or a worker
-    fleet gave up on that the campaign resumes at the reset (its `fleet resume` ignores the fleet cap)."""
+    fleet gave up on that the campaign resumes at the reset (its `fleet resume` ignores the fleet cap). An ORPHANED
+    node (its fleet supervisor died) holds what its stored status held, unless its worker is known to have ended."""
+    if n["status"] == "ORPHANED":
+        eff = orphan_status(n)
+        return not orphan_gone(n) and (
+            eff in HOLDING or (eff == "STALLED" and campaign_resumes(rec, {**n, "status": "STALLED"})))
     return n["status"] in HOLDING or (n["status"] == "STALLED" and campaign_resumes(rec, n))
+
+
+def counts_running(rec, n):
+    """Whether status counts the node as running (RUNNING_COUNT); an ORPHANED one by its stored status."""
+    if n["status"] == "ORPHANED":
+        return not orphan_gone(n) and orphan_status(n) in RUNNING_COUNT
+    return n["status"] in RUNNING_COUNT
+
+
+def slot_records(fl):
+    """The fleet records that hold a fleet slot (fleet's SLOT). One shown ORPHANED keeps it unless its worker is
+    known to have ended (`worker_alive` false, and only for a stored status that should be running)."""
+    return [r for r in fl if r.get("status") in FLEET_SLOT
+            and not (fleet_shown(r) == "ORPHANED" and r.get("status") in PROBED and r.get("worker_alive") is False)]
 
 
 def held_weight(rec):
@@ -1697,7 +1744,12 @@ def reserved_slots(rec, by_key):
     so admission would give it away and the worker would come back over the cap, or wait behind newer nodes."""
     k = 0
     for nid, n in rec["nodes"].items():
-        if n["status"] not in ("LIMIT", "STALLED") or not holds(rec, n):
+        if not holds(rec, n):
+            continue
+        if n["status"] == "ORPHANED":
+            if orphan_status(n) not in ("LIMIT", "STALLED"):
+                continue  # RUNNING and the like: its record is in FLEET_SLOT, so `busy` counts it
+        elif n["status"] not in ("LIMIT", "STALLED"):
             continue
         r = by_key.get(plan_node(rec, nid).get("key"))
         if r is None or r.get("status") not in FLEET_SLOT:
@@ -1717,8 +1769,9 @@ def admit(cid, fl, t):
         return
     s = rec["settings"]
     ready = order_ready(rec, t)
-    # as fleet's slot_wait: a record whose fleet supervisor died (shown ORPHANED) holds no slot
-    busy = [r for r in fl if r.get("status") in FLEET_SLOT and fleet_shown(r) != "ORPHANED"]
+    # as fleet's slot_wait: a record whose fleet supervisor died (shown ORPHANED) keeps its slot while its worker
+    # lives; only one fleet reports as ended (`worker_alive` false) frees it. A missing field counts as alive.
+    busy = slot_records(fl)
     nbusy = len(busy) + reserved_slots(rec, {r.get("key"): r for r in fl})
     free = slots = int(rec.get("cap") or 3) - nbusy
     hold, idle_since = None, rec.get("idle_since")
@@ -2169,7 +2222,7 @@ def campaign_body(rec, t=None):
     for x in nodes:
         st = x["status"]
         counts["done"] += st == "DONE"
-        counts["running"] += st in RUNNING_COUNT
+        counts["running"] += counts_running(rec, rec["nodes"][x["id"]])
         counts["waiting"] += st == "WAITING"
         counts["pending"] += st == "PENDING"
         counts["ready"] += st == "READY"

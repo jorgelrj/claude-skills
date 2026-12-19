@@ -610,11 +610,256 @@ class Admission(Base):
 
     def test_an_orphaned_fleet_record_holds_no_slot(self):
         for k in ("OTHER-1", "OTHER-2", "OTHER-3"):  # stale after a crash: their fleet supervisors are dead
-            self.fleet_set(k, status="RUNNING", shown="ORPHANED")
+            self.fleet_set(k, status="RUNNING", shown="ORPHANED", worker_alive=False)  # and their workers ended
         self.campaign(self.plan([node("A", lane="S")]))
         self.tick()
         self.assertEqual(self.started(), ["A"])
         self.assertEqual(tc.status_body()["campaigns"][0]["fleet"], {"busy": 0, "cap": 3})
+
+    def orphan_live(self, key):
+        """#223: the node's fleet supervisor died (fleet shows ORPHANED) while its worker keeps running: the record
+        still says RUNNING and nothing says the worker ended (its pid, here this test's own, is alive)."""
+        self.fleet_set(key, status="RUNNING", shown="ORPHANED", terminal=f"t-{key}", pid=os.getpid())
+
+    def test_an_orphaned_node_whose_worker_lives_keeps_its_weight(self):
+        # #223: weight 4 of 4 at work, then every supervisor died; the workers still run
+        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), ("RUNNING", "RUNNING"))
+        self.orphan_live("A")
+        self.orphan_live("B")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"], "C and D started while A and B's workers still run")
+        r = self.rec()
+        self.assertEqual([k for k in "AB" if tc.holds(r, r["nodes"][k])], ["A", "B"],
+                         "an ORPHANED node with a live worker holds its weight")
+        self.assertEqual(tc.held_weight(r), 4)
+
+    def test_an_orphaned_node_whose_worker_lives_keeps_its_fleet_slot(self):
+        # #223: the fleet cap (3) full with the campaign's own workers, then every supervisor died
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.tick()
+        for k in "ABC":
+            self.orphan_live(k)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"], "D started past the fleet cap while 3 workers still run")
+        self.assertIn("waits for a fleet slot (3 of 3 busy)", self.rec()["nodes"]["D"]["reason"])
+
+    def test_an_orphaned_node_whose_worker_ended_frees_its_weight(self):
+        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+        self.tick()
+        self.tick()
+        self.orphan_live("A")
+        self.orphan_live("B")
+        self.fleet_set("A", worker_alive=False)
+        self.fleet_set("B", worker_alive=False)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C", "D"])
+        r = self.rec()
+        self.assertEqual([k for k in "AB" if tc.holds(r, r["nodes"][k])], [])
+
+    def test_an_orphaned_node_whose_worker_ended_frees_its_fleet_slot(self):
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.tick()
+        for k in "ABC":
+            self.orphan_live(k)
+        self.fleet_set("A", worker_alive=False)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C", "D"])
+        self.assertEqual(tc.status_body()["campaigns"][0]["fleet"]["busy"], 2)  # B and C, read before D started
+
+    def test_a_record_without_worker_alive_counts_as_alive(self):
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.tick()
+        for k in "ABC":
+            self.orphan_live(k)  # no worker_alive field
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+
+    def test_status_counts_an_orphaned_node_as_running_only_while_its_worker_lives(self):
+        self.campaign(self.plan([node(x) for x in "AB"]), max_weight=4)
+        self.tick()
+        self.tick()
+        self.orphan_live("A")
+        self.orphan_live("B")
+        self.fleet_set("B", worker_alive=False)
+        self.tick()
+        body = tc.status_body()["campaigns"][0]
+        self.assertEqual(body["counts"]["running"], 1)
+        self.assertEqual(body["weight"]["used"], 2)
+
+    def test_an_orphaned_node_that_waited_on_you_holds_no_weight_and_does_not_run(self):
+        # F-1: a node WAITING on a question held nothing before its supervisor died; ORPHANED does not give it weight
+        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+        self.tick()
+        self.tick()
+        for k in "AB":
+            self.fleet_set(k, status="WAITING", shown="ORPHANED", terminal=f"t-{k}", pid=os.getpid(), worker_alive=True)
+        self.tick()
+        r = self.rec()
+        self.assertEqual((r["nodes"]["A"]["status"], r["nodes"]["A"]["fleet_status"]), ("ORPHANED", "WAITING"))
+        self.assertEqual([k for k in "AB" if tc.holds(r, r["nodes"][k])], [])
+        self.assertEqual(self.started(), ["A", "B", "C", "D"])  # C and D fit: A and B hold no weight
+        self.assertEqual(tc.status_body()["campaigns"][0]["counts"]["running"], 2)  # C and D, not A and B
+
+    def test_an_orphaned_ci_wait_node_holds_no_weight(self):
+        self.campaign(self.plan([node(x) for x in "AB"]), max_weight=2)
+        self.tick()
+        self.fleet_set("A", status="CI-WAIT", shown="ORPHANED", terminal="t-A", pid=os.getpid(), worker_alive=True)
+        self.tick()
+        r = self.rec()
+        self.assertFalse(tc.holds(r, r["nodes"]["A"]))
+        self.assertEqual(self.started(), ["A", "B"])  # B fits: A holds nothing
+
+    def test_an_orphaned_node_with_a_running_record_still_holds_its_weight(self):
+        self.campaign(self.plan([node(x) for x in "AB"]), max_weight=2)
+        self.tick()
+        self.orphan_live("A")
+        self.tick()
+        r = self.rec()
+        self.assertEqual(r["nodes"]["A"]["fleet_status"], "RUNNING")
+        self.assertTrue(tc.holds(r, r["nodes"]["A"]))
+        self.assertEqual(self.started(), ["A"])
+
+    def test_the_waiting_nodes_of_a_full_orphaned_weight_say_they_wait_for_weight(self):
+        # AC-1's reason, in a sibling of the reproduction test
+        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+        self.tick()
+        self.tick()
+        self.orphan_live("A")
+        self.orphan_live("B")
+        self.tick()
+        for k in "CD":
+            self.assertTrue(self.rec()["nodes"][k]["reason"].startswith("waits for weight ("), k)
+        self.assertEqual(self.rec()["nodes"]["C"]["reason"], "waits for weight (w4+2 over 4)")
+
+    def limit_orphans(self, alive=True):
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.tick()
+        self.fleet_set("A", status="LIMIT", shown="ORPHANED", terminal="t-A", pid=os.getpid(), worker_alive=alive)
+        self.orphan_live("B")
+        self.orphan_live("C")
+        self.tick()
+
+    def test_an_orphaned_limit_node_counts_its_slot_once(self):
+        # F-2: parked at LIMIT, its supervisor died, its session lives: its slot is reserved once, as before the crash
+        self.limit_orphans()
+        r = self.rec()
+        self.assertEqual(r["nodes"]["A"]["status"], "ORPHANED")
+        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+
+    def test_a_full_fleet_of_orphaned_workers_with_one_at_limit_keeps_a_ready_node_waiting(self):
+        self.limit_orphans()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.assertIn("waits for a fleet slot (3 of 3 busy)", self.rec()["nodes"]["D"]["reason"])
+
+    def test_an_orphaned_limit_node_keeps_its_slot_whatever_its_probe_says(self):
+        # a LIMIT worker comes back by design (fleet wakes it at the reset): its old process says nothing
+        self.limit_orphans(alive=False)
+        r = self.rec()
+        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.assertIn("waits for a fleet slot (3 of 3 busy)", self.rec()["nodes"]["D"]["reason"])
+
+    def test_an_orphaned_ci_wait_node_counts_as_running(self):
+        self.campaign(self.plan([node("A")]), max_weight=2)
+        self.tick()
+        self.fleet_set("A", status="CI-WAIT", shown="ORPHANED", terminal="t-A", pid=os.getpid(), worker_alive=True)
+        self.tick()
+        self.assertEqual(tc.status_body()["campaigns"][0]["counts"]["running"], 1)
+
+    def relaunch_orphans(self, alive):
+        # F-1: sync reads RELAUNCH as RUNNING while the supervisor lives, so the orphan holds its weight too
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4)
+        self.tick()
+        self.tick()
+        for k in "AB":
+            self.fleet_set(k, status="RELAUNCH", shown="ORPHANED", terminal=f"t-{k}", pid=os.getpid(), worker_alive=alive)
+        self.tick()
+        r = self.rec()
+        self.assertEqual(tc.held_weight(r), 4)
+        self.assertEqual(r["nodes"]["C"]["reason"], "waits for weight (w4+2 over 4)")
+        self.assertEqual(self.started(), ["A", "B"])
+
+    def test_orphaned_nodes_stored_relaunch_keep_their_weight(self):
+        self.relaunch_orphans(True)
+
+    def test_orphaned_nodes_stored_relaunch_keep_their_weight_whatever_their_probe_says(self):
+        self.relaunch_orphans(False)
+
+    def stalled_orphan(self, alive):
+        # F-3: stored STALLED with a usage limit reason, orphaned: the campaign resumes it; the probe says nothing
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.tick()
+        self.fleet_set("A", status="STALLED", shown="ORPHANED", reason="usage limit resets at X, past the 6 h cap",
+                       terminal="t-A", pid=os.getpid(), worker_alive=alive)
+        self.orphan_live("B")
+        self.orphan_live("C")
+        self.tick()
+        r = self.rec()
+        self.assertEqual(r["nodes"]["A"]["status"], "ORPHANED")
+        self.assertTrue(tc.holds(r, r["nodes"]["A"]))
+        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.assertIn("waits for a fleet slot (3 of 3 busy)", r["nodes"]["D"]["reason"])
+
+    def test_an_orphaned_stalled_node_the_campaign_resumes_holds_its_weight_and_reserves_a_slot(self):
+        self.stalled_orphan(True)
+
+    def test_an_orphaned_stalled_node_the_campaign_resumes_keeps_both_whatever_its_probe_says(self):
+        self.stalled_orphan(False)
+
+    def test_an_orphaned_heavy_node_keeps_a_heavy_ready_node_waiting_for_an_emulator(self):
+        self.campaign(self.plan([node("A", lane="S", heavy=True), node("B", lane="S", heavy=True)]),
+                      max_weight=10, max_emulators=1)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+        self.orphan_live("A")
+        self.tick()
+        r = self.rec()
+        self.assertTrue(tc.holds(r, r["nodes"]["A"]))
+        self.assertEqual(self.started(), ["A"])
+        self.assertEqual(r["nodes"]["B"]["reason"], "waits: 1 emulators in use (max 1)")
+
+    def test_an_orphaned_record_or_node_follows_its_stored_status(self):
+        # the whole state table: (holds, reserved slots, busy, running) for each stored status and probe
+        rows = [  # name, stored status (None: none kept), reason, expected for a worker that is not gone, and gone
+            ("STARTING", "STARTING", "", (True, 0, True, True), (False, 0, False, False)),
+            ("RUNNING", "RUNNING", "", (True, 0, True, True), (False, 0, False, False)),
+            ("BLOCKED", "BLOCKED", "", (True, 0, True, True), (False, 0, False, False)),
+            ("missing", None, "", (True, 0, True, True), (False, 0, False, False)),
+            ("RELAUNCH", "RELAUNCH", "", (True, 0, True, True), (True, 0, True, True)),
+            ("LIMIT", "LIMIT", "", (True, 1, False, True), (True, 1, False, True)),
+            ("STALLED resumed", "STALLED", "usage limit resets at X, past the 6 h cap", (True, 1, False, False),
+             (True, 1, False, False)),
+            ("STALLED not resumed", "STALLED", "quiet", (False, 0, False, False), (False, 0, False, False)),
+            ("QUEUED", "QUEUED", "", (True, 0, False, True), (True, 0, False, True)),
+            ("WAITING", "WAITING", "", (False, 0, False, False), (False, 0, False, False)),
+            ("CI-WAIT", "CI-WAIT", "", (False, 0, False, True), (False, 0, False, True)),
+        ]
+        self.campaign(self.plan([node("A", lane="S")]))
+        for name, raw, reason, alive_row, gone_row in rows:
+            for probe, want in (("true", alive_row), ("none", alive_row), ("absent", alive_row), ("false", gone_row)):
+                with self.subTest(row=name, worker_alive=probe):
+                    rec = self.rec()
+                    n = rec["nodes"]["A"]
+                    n.update(status="ORPHANED", fleet_status=raw, fleet_reason=reason, fleet_moves=1)
+                    r = {"key": "A", "status": raw or "RUNNING", "line": "A  ORPHANED  A  -"}
+                    if probe != "absent":
+                        n["worker_alive"] = r["worker_alive"] = {"true": True, "none": None, "false": False}[probe]
+                    else:
+                        n.pop("worker_alive", None)
+                    got = (tc.holds(rec, n), tc.reserved_slots(rec, {"A": r}), bool(tc.slot_records([r])),
+                           bool(tc.counts_running(rec, n)))
+                    self.assertEqual(got, want)
 
     def test_an_account_limit_starts_nothing(self):
         self.fleet_set("OTHER", status="LIMIT", limit_until=self.clock + 600)
@@ -658,6 +903,31 @@ class Admission(Base):
         self.assertIsNone(tc.machine_hold({"free_pct": 1, "swap_mb": 99999, "load_per_cpu": 99},
                                           tc.merge_settings({"min_free_pct": 0, "swap_growth_mb": 0, "max_load": 0}),
                                           [[t - 400, 0]], t))
+
+    def test_macos_free_memory_is_free_inactive_and_speculative_pages(self):
+        # #223: memory_pressure says 67% while vm_stat shows about 4% in free + inactive + speculative pages
+        vm = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+              "Pages free:                               5169.\n"
+              "Pages active:                           339591.\n"
+              "Pages inactive:                          30000.\n"
+              "Pages speculative:                       10000.\n")
+        said = {"vm_stat": vm, "sysctl -n hw.memsize": str(16 * 2 ** 30) + "\n",
+                "sysctl vm.swapusage": "vm.swapusage: total = 2048.00M  used = 595.75M  free = 1452.25M  (encrypted)\n",
+                "memory_pressure": "System-wide memory free percentage: 67%\n"}
+
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, stdout=said.get(" ".join(cmd), ""), stderr="")
+        env = {k: v for k, v in os.environ.items() if k != "TEMPO_CAMPAIGN_MACHINE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tc.sys, "platform", "darwin"), \
+                mock.patch.object(tc.subprocess, "run", fake_run):
+            m = tc.machine()
+        self.assertEqual(m["free_pct"], 4)  # (5169 + 30000 + 10000) * 16384 / 16 GiB
+        self.assertEqual(m["swap_mb"], 595)
+        self.assertEqual(tc.machine_hold(m, tc.merge_settings({}), [], 1000), "memory: 4% free (min 10)")
+        said.pop("vm_stat")  # a probe that fails leaves it unread: no hold from it
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tc.sys, "platform", "darwin"), \
+                mock.patch.object(tc.subprocess, "run", fake_run):
+            self.assertIsNone(tc.machine()["free_pct"])
 
     def test_an_oversized_node_runs_alone(self):
         self.campaign(self.plan([node("A", lane="S"), node("BIG", weight=9)]))

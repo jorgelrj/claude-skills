@@ -137,6 +137,7 @@ FLOWS = {"feature": "/tempo:feature", "bug": "/tempo:bug", "plan": "/tempo:plan"
 BACKENDS = ("hc", "tmux", "headless")
 ENDED = {"DONE", "FAILED", "ABORTED"}
 SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}
+PROBED = SLOT - {"RELAUNCH"}  # the stored statuses whose worker should be running in its session now
 NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
 TASK_ENDED = {"DONE", "FAILED", "ABORTED"}
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
@@ -738,8 +739,9 @@ class Hc:
             run(["hc", "kill", terminal], timeout=60)
         return None, why
 
-    def info(self, rec):
-        """`hc get` of the worker's terminal, None when it is gone. NotOurs when its labels are not this run's."""
+    def info(self, rec, strict=False):
+        """`hc get` of the worker's terminal, None when it is gone. NotOurs when its labels are not this run's.
+        strict: a reply that is no JSON object is Unreachable (could not ask), not "gone"."""
         r = run(["hc", "get", rec["terminal"], "--json"], timeout=30)
         if r.returncode != 0:
             if '"not_found"' in (r.stderr or "") + (r.stdout or ""):
@@ -749,7 +751,11 @@ class Hc:
         try:
             info = json.loads(r.stdout)
         except ValueError:
+            if strict:
+                raise Unreachable(f"hc get {rec['terminal']} gave a reply that is not JSON")
             return None
+        if strict and not isinstance(info, dict):
+            raise Unreachable(f"hc get {rec['terminal']} gave a reply that is not a JSON object")
         labels = info.get("labels") or {}
         if labels.get("tempo-fleet") != rec["key"] or labels.get("tempo-fleet-run") != rec["run_id"]:
             raise NotOurs(f"terminal {rec['terminal']} does not carry tempo-fleet={rec['key']} of this run")
@@ -872,12 +878,21 @@ class Tmux:
             run(["tmux", "set-option", "-t", f"={name}", k, v])
         return {"terminal": name, "name": name}
 
-    def info(self, rec):
+    def info(self, rec, strict=False):
+        """None when the session is gone, NotOurs when its labels are not this run's. strict: tmux that cannot be
+        asked (run()'s exit 127: a timeout, or no tmux to run) is Unreachable, not "gone"."""
         name = rec["terminal"]
-        if run(["tmux", "has-session", "-t", f"={name}"]).returncode != 0:
+        has = run(["tmux", "has-session", "-t", f"={name}"])
+        if strict and has.returncode == 127:
+            raise Unreachable(f"tmux has-session {name} did not answer: {(has.stderr or '').strip()[:200]}")
+        if has.returncode != 0:
             return None
-        got = {k: run(["tmux", "show-options", "-v", "-t", f"={name}", k]).stdout.strip()
-               for k in ("@tempo-fleet", "@tempo-fleet-run")}
+        got = {}
+        for k in ("@tempo-fleet", "@tempo-fleet-run"):
+            r = run(["tmux", "show-options", "-v", "-t", f"={name}", k])
+            if strict and r.returncode == 127:
+                raise Unreachable(f"tmux show-options {name} did not answer: {(r.stderr or '').strip()[:200]}")
+            got[k] = r.stdout.strip()
         if got["@tempo-fleet"] != rec["key"] or got["@tempo-fleet-run"] != rec["run_id"]:
             raise NotOurs(f"tmux session {name} does not carry tempo-fleet={rec['key']} of this run")
         return {"state": "live"}
@@ -930,14 +945,17 @@ class Headless:
         return {"terminal": str(Headless.proc.pid), "pid": Headless.proc.pid, "log_offset": offset}
 
     @staticmethod
-    def ours(rec):
-        """The recorded pid still runs the worker this run started (its session id is on the command line)."""
+    def ours(rec, strict=False):
+        """The recorded pid still runs the worker this run started (its session id is on the command line).
+        strict: a `ps` that could not be asked (exit 127) or answered nothing is Unreachable, not "not ours"."""
         pid = rec.get("pid")
         if not pid or not tempo_os.alive(pid):
             return False
         if tempo_os.WINDOWS:
             return True
         r = run(["ps", "-o", "command=", "-p", str(pid)], timeout=10)
+        if strict and (r.returncode == 127 or (r.returncode == 0 and not r.stdout.strip())):
+            raise Unreachable(f"ps -p {pid} did not answer")
         return r.returncode == 0 and rec["session_id"] in r.stdout
 
     def probe(self, rec):
@@ -1156,13 +1174,37 @@ def orphaned(rec):
     return rec["status"] not in ENDED and bool(rec.get("supervisor_pid")) and not sup_alive(rec)
 
 
+def worker_alive(rec):
+    """False only on a positive answer that the worker ended: no session stored, its hc terminal gone, not live or
+    carrying another run's labels, its tmux session gone or not this run's, its headless pid gone or running
+    something else. True when it runs and whenever the probe could not ask (a timeout, a garbled reply, any other
+    error): only a worker known to have ended frees its slot."""
+    try:
+        b = backend_of(rec)
+        if isinstance(b, Headless):
+            return bool(rec.get("pid")) and bool(Headless.ours(rec, strict=True))
+        if not rec.get("terminal"):  # its launch stored no session: nothing runs (as _session_step reads it)
+            return False
+        info = b.info(rec, strict=True)
+        if info is None:
+            return False
+        # an hc terminal still listed whose process ended (state exited, finished): the session's end, as Hc.probe reads it
+        return not (isinstance(b, Hc) and info.get("state") not in (None, "live"))
+    except NotOurs:
+        return False
+    except Exception:  # Unreachable or any other probe error: not known ended
+        return True
+
+
 def slot_wait(rec):
     """Why the worker may not take a slot now (the account's usage limit, or the cap), else None. Call it under
-    Locked("slots") and take the slot (status STARTING) in the same lock."""
+    Locked("slots") and take the slot (status STARTING) in the same lock. An orphaned worker (its supervisor died)
+    keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one always."""
     lim = limit_until()
     if lim:
         return f"account usage limit until {hhmm(lim)}"
-    busy = [r["key"] for r in records() if r["key"] != rec["key"] and r.get("status") in SLOT and sup_alive(r)]
+    busy = [r["key"] for r in records() if r["key"] != rec["key"] and r.get("status") in SLOT
+            and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))]
     cap = rec.get("cap") or 3
     if len(busy) >= cap:
         return f"slot: {len(busy)} of {cap} tasks running ({', '.join(busy)})"
@@ -2145,7 +2187,8 @@ def cmd_status(a):
         st = task_state(rec)
         looks = pr_status(st)
         if a.json:
-            print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
+            extra = {"worker_alive": worker_alive(rec)} if orphaned(rec) else {}
+            print(json.dumps({**rec, **extra, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
                               "waiting_line": None if answer_hold(rec, st) else waiting_line(rec, st)},
                              indent=1))
             return 0
@@ -2167,7 +2210,8 @@ def cmd_status(a):
         return 0
     recs = records()
     if a.json:
-        print(json.dumps([{**r, "line": line_of(r)} for r in recs], indent=1))
+        print(json.dumps([{**r, **({"worker_alive": worker_alive(r)} if orphaned(r) else {}), "line": line_of(r)}
+                          for r in recs], indent=1))
         return 0
     if not recs:
         print("FLEET: no workers")
