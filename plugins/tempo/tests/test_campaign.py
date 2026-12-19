@@ -616,6 +616,39 @@ class Admission(Base):
         self.assertEqual(self.started(), ["A"])
         self.assertEqual(tc.status_body()["campaigns"][0]["fleet"], {"busy": 0, "cap": 3})
 
+    def orphan_live(self, key):
+        """#223: the node's fleet supervisor died (fleet shows ORPHANED) while its worker keeps running: the record
+        still says RUNNING and nothing says the worker ended (its pid, here this test's own, is alive)."""
+        self.fleet_set(key, status="RUNNING", shown="ORPHANED", terminal=f"t-{key}", pid=os.getpid())
+
+    def test_an_orphaned_node_whose_worker_lives_keeps_its_weight(self):
+        # #223: weight 4 of 4 at work, then every supervisor died; the workers still run
+        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), ("RUNNING", "RUNNING"))
+        self.orphan_live("A")
+        self.orphan_live("B")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"], "C and D started while A and B's workers still run")
+        r = self.rec()
+        self.assertEqual([k for k in "AB" if tc.holds(r, r["nodes"][k])], ["A", "B"],
+                         "an ORPHANED node with a live worker holds its weight")
+        self.assertEqual(tc.held_weight(r), 4)
+
+    def test_an_orphaned_node_whose_worker_lives_keeps_its_fleet_slot(self):
+        # #223: the fleet cap (3) full with the campaign's own workers, then every supervisor died
+        self.campaign(self.plan([node(x, lane="S") for x in "ABCD"]), max_weight=10)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.tick()
+        for k in "ABC":
+            self.orphan_live(k)
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"], "D started past the fleet cap while 3 workers still run")
+        self.assertIn("waits for a fleet slot (3 of 3 busy)", self.rec()["nodes"]["D"]["reason"])
+
     def test_an_account_limit_starts_nothing(self):
         self.fleet_set("OTHER", status="LIMIT", limit_until=self.clock + 600)
         self.campaign(self.plan([node("A")]))

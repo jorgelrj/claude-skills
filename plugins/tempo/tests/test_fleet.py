@@ -1795,6 +1795,21 @@ class Queue(Base):
         rec = self.until("D-4", {"FAILED"})
         self.assertIn("dependency: C-3 ended ABORTED", rec["reason"])
 
+    def test_an_orphaned_worker_whose_session_lives_keeps_its_slot(self):
+        # #223: three workers fill the cap (3), their supervisors die, their sessions keep running
+        terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
+                           "state": "live", "status": "working", "turn": 2, "screen": ""} for i in (1, 2, 3)}
+        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": terms}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", supervisor_pid=dead.pid)
+        self.assertTrue(all(tempo_fleet.orphaned(tempo_fleet.load(f"K-{i}")) for i in (1, 2, 3)))
+        q = self.record(key="Q-1", status="QUEUED")
+        why = tempo_fleet.slot_wait(q)
+        self.assertIsNotNone(why, "a 4th worker got a slot while 3 orphaned workers' sessions still run (cap 3)")
+        self.assertIn("slot: 3 of 3 tasks running", why)
+
     def test_a_usage_limit_holds_the_queue(self):
         self.record(key="L-1", status="LIMIT", limit_until=time.time() + 600)
         rec = self.record(key="Q-1", status="QUEUED")
