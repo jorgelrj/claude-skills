@@ -138,7 +138,7 @@ class Launchd(Base):
         self.assertEqual(self.called()[-1], f"launchctl bootout gui/{uid}/tempo.notify")
         self.assertIn("installed: no", self.cli("status").stdout)
 
-    def test_job_env_carries_xdg_and_the_slack_channel(self):
+    def test_job_env_carries_xdg_and_no_slack_channel(self):
         extra = {"XDG_CONFIG_HOME": str(self.tmp / "xdg"), "TEMPO_SLACK_CHANNEL": "C0QA", "TEMPO_SLACK_BOT_TOKEN": "xoxb-QA",
                  "TEMPO_PUSHOVER_USER_KEY": "uQA", "TEMPO_PUSHOVER_APP_TOKEN": "aQA", "TEMPO_SLACK_WEBHOOK_URL": "https://h/B0/QA"}
         for sched in ("launchd", "systemd", "cron"):
@@ -146,20 +146,21 @@ class Launchd(Base):
         e = plistlib.loads(self.plist().read_bytes())["EnvironmentVariables"]
         svc = (self.home / ".config" / "systemd" / "user" / "tempo-notify.service").read_text()
         (cron,) = [x for x in self.crontab.read_text().splitlines() if "tempo-notify" in x]
-        self.assertEqual((e["XDG_CONFIG_HOME"], e["TEMPO_SLACK_CHANNEL"]), (extra["XDG_CONFIG_HOME"], "C0QA"))
+        self.assertEqual(e["XDG_CONFIG_HOME"], extra["XDG_CONFIG_HOME"])
+        self.assertNotIn("TEMPO_SLACK_CHANNEL", e)
         for text in (svc, cron):
             self.assertIn(extra["XDG_CONFIG_HOME"], text)
-            self.assertIn("TEMPO_SLACK_CHANNEL", text)
+            self.assertNotIn("TEMPO_SLACK_CHANNEL", text)
         for v in SECRET_VARS:
             self.assertNotIn(v, e)
             self.assertNotIn(v, svc + cron)
         for text in (svc, cron, json.dumps(e)):
             for sec in SECRETS:
                 self.assertNotIn(sec, text)
-        # unset: none of the two is baked
+        # unset: the XDG folder is not baked
         self.assertEqual(self.cli("install", "--scheduler", "launchd").returncode, 0)
         e = plistlib.loads(self.plist().read_bytes())["EnvironmentVariables"]
-        self.assertFalse({"XDG_CONFIG_HOME", "TEMPO_SLACK_CHANNEL"} & set(e))
+        self.assertNotIn("XDG_CONFIG_HOME", e)
 
     def test_dry_run_writes_no_runner_record(self):
         r = self.cli("install", "--scheduler", "launchd", "--dry-run")
@@ -218,8 +219,9 @@ class Launchd(Base):
         nf = str(self.notify_file)
         self.assertEqual(sorted(lines), sorted([
             f"WARN: notify.pushover.user_key comes from env TEMPO_PUSHOVER_USER_KEY, which the scheduled job does not have: reminders will skip pushover; put it in {nf}",
-            f"WARN: notify.pushover.app_token comes from env TEMPO_PUSHOVER_APP_TOKEN, which the scheduled job does not have: reminders will skip pushover; put it in {nf}",
-            f"WARN: notify.slack.webhook_url comes from env TEMPO_SLACK_WEBHOOK_URL, which the scheduled job does not have: reminders will skip slack; put it in {nf}"]))
+            f"WARN: notify.pushover.app_token comes from env TEMPO_PUSHOVER_APP_TOKEN, which the scheduled job does not have: reminders will skip pushover; put it in {nf}"]))
+        # TEMPO_SLACK_WEBHOOK_URL is no longer read: no Slack WARN
+        self.assertFalse([x for x in r.stdout.splitlines() if x.startswith("WARN: notify.slack.")])
         s = self.cli("status", env=env)
         self.assertEqual([x for x in s.stdout.splitlines() if x.startswith("WARN: notify.")], lines)
 
@@ -237,6 +239,200 @@ class Launchd(Base):
         self.notify_file.chmod(0o600)
         r = self.cli("install", "--scheduler", "launchd", "--dry-run", env={"TEMPO_SLACK_WEBHOOK_URL": "https://h/B0/QA"})
         self.assertNotIn("WARN: notify.", r.stdout)
+
+
+class Destinations(Base):
+    def project(self, name, dest=None):
+        d = self.tmp / name
+        (d / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        body = "version: 1\n" + (f"notify:\n  slack: {{destination: {dest}}}\n" if dest else "")
+        (d / ".tempo" / "config.yaml").write_text(body)
+        return d
+
+    def register(self, key, folder):
+        (self.cache / "tasks").mkdir(parents=True, exist_ok=True)
+        (self.cache / "tasks" / f"{key}.json").write_text(json.dumps({"dir": str(folder)}))
+
+    def write(self, text):
+        self.notify_file.write_text(text)
+        self.notify_file.chmod(0o600)
+
+    def lines(self, r):
+        return [x for x in r.stdout.splitlines() if x.startswith("WARN: Slack destination '")]
+
+    def runs(self):
+        return self.runs_env({})
+
+    def runs_env(self, env):
+        return (self.cli("status", env=env), self.cli("install", "--dry-run", "--scheduler", "cron", env=env))
+
+    def test_status_and_install_warn_for_an_unreferenced_destination(self):
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A}\n  ws: {webhook_url: https://h/W}\n"
+                   "slack:\n  webhook_url: https://h/L\n")
+        self.register("t1", self.project("pa", "acme"))
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            nf = str(self.notify_file)
+            self.assertEqual(self.lines(r), [
+                f"WARN: Slack destination 'default' in {nf} is named by no repo TEMPO knows, so nothing is sent to it. "
+                "To use it, add to the repo's .tempo/config.yaml: notify: {slack: {destination: default}}",
+                f"WARN: Slack destination 'ws' in {nf} is named by no repo TEMPO knows, so nothing is sent to it. "
+                "To use it, add to the repo's .tempo/config.yaml: notify: {slack: {destination: ws}}"])
+        # the current repo names default: no line for it
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: default}\n")
+        for r in self.runs():
+            self.assertEqual([x.split("'")[1] for x in self.lines(r) if "is named by no repo" in x], ["ws"])
+
+    def test_an_env_only_destination_secret_warns(self):
+        self.write("slack_destinations:\n  beta: {webhook_url: \"${env:QA_HOOK_B}\"}\n")
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: beta}\n")
+        env = {"QA_HOOK_B": "https://h/B0/QA", "TEMPO_SLACK_CHANNEL": "C0QA"}
+        for r in (self.cli("status", env=env), self.cli("install", "--dry-run", "--scheduler", "cron", env=env)):
+            self.assertIn("WARN: Slack destination 'beta': webhook_url comes from ${env:QA_HOOK_B}, which the scheduled job does not "
+                          f"have: reminders and digests send nothing to it; put it in {self.notify_file}", r.stdout)
+            self.assertEqual([x for x in r.stdout.splitlines() if "is named by no repo" in x], [])
+            self.assertNotIn("WARN: notify.slack.", r.stdout)
+            self.assertNotIn("https://h/B0/QA", r.stdout)
+        out = self.cli("install", "--dry-run", "--scheduler", "cron", env=env).stdout
+        (cron,) = [x for x in out.splitlines() if x.startswith("*/")]
+        self.assertNotIn("TEMPO_SLACK_CHANNEL", cron)  # the WARN may name the variable: it says it is not read
+
+    def test_the_env_only_line_says_what_the_job_still_sends(self):
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A, mention: \"${env:QA_MENTION}\"}\n"
+                   "  both: {webhook_url: https://h/W, bot_token: \"${env:QA_BOT}\", channel: C1}\n"
+                   "  bot: {bot_token: xoxb-QA, channel: \"${env:QA_CH}\"}\n"
+                   "  \"off\": {enabled: false, webhook_url: \"${env:QA_HOOK_OFF}\"}\n")
+        nf = self.notify_file
+        still = "reminders and digests still reach Slack without it"
+        none = "reminders and digests send nothing to it"
+        want = sorted([
+            f"WARN: Slack destination 'acme': mention comes from ${{env:QA_MENTION}}, which the scheduled job does not have: {still}; put it in {nf}",
+            f"WARN: Slack destination 'both': bot_token comes from ${{env:QA_BOT}}, which the scheduled job does not have: {still}; put it in {nf}",
+            f"WARN: Slack destination 'bot': channel comes from ${{env:QA_CH}}, which the scheduled job does not have: {none}; put it in {nf}"])
+        for env in ({"QA_MENTION": "U0QA", "QA_BOT": "xoxb-QA2", "QA_CH": "C0QA"}, {}):
+            for r in self.runs_env(env):
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = sorted(x for x in r.stdout.splitlines() if "comes from ${env:" in x and x.startswith("WARN: Slack destination '"))
+                self.assertEqual(got, want)
+                self.assertNotIn("Slack destination 'off': ", "\n".join(x for x in r.stdout.splitlines() if "comes from" in x))
+                for bad in ("reminders will skip", "xoxb-QA", "U0QA", "C0QA"):
+                    self.assertNotIn(bad, r.stdout)
+
+    def test_an_inline_env_only_slack_key_says_what_the_job_still_sends(self):
+        local = self.repo / ".tempo" / "config.local.yaml"
+        repo = str(self.repo)
+        where = f"put it in {repo}/.tempo/config.local.yaml"
+        self.write("pushover: {user_key: uQA, app_token: aQA}\n")
+
+        def line(key, name, tail):
+            return (f"WARN: notify.slack.{key} comes from ${{env:{name}}}, which the scheduled job does not have: "
+                    f"reminders and digests for {repo} {tail}; {where}")
+
+        def check(body, expect, env=None, extra=()):
+            local.write_text("notify:\n  slack:\n" + "".join(f"    {k}\n" for k in body))
+            for r in self.runs_env(env or {}):
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = [x for x in r.stdout.splitlines() if x.startswith("WARN: notify.slack.") and "which is not set" not in x]
+                self.assertEqual(got, expect)
+                for bad in ("is not read", "reminders will skip", "C0QA", "xoxb-L", "https://h/M"):
+                    self.assertNotIn(bad, r.stdout)
+                for x in extra:
+                    self.assertIn(x, r.stdout)
+        ch = 'channel: "${env:TEMPO_SLACK_CHANNEL}"'
+        send_nothing = "send nothing to Slack"
+        check(["bot_token: xoxb-L", ch], [line("channel", "TEMPO_SLACK_CHANNEL", send_nothing)], {"TEMPO_SLACK_CHANNEL": "C0QA"})
+        check(["bot_token: xoxb-L", ch], [line("channel", "TEMPO_SLACK_CHANNEL", send_nothing)],
+              extra=["which is not set"])
+        check(["webhook_url: https://h/M", 'mention: "${env:QA_MENTION}"'],
+              [line("mention", "QA_MENTION", "still reach Slack without it")])
+        check(['webhook_url: "${env:QA_HOOK}"'], [line("webhook_url", "QA_HOOK", send_nothing)], {"QA_HOOK": "https://h/M"})
+        check(["enabled: false", 'webhook_url: "${env:QA_HOOK}"'], [], {"QA_HOOK": "https://h/M"})
+        self.write("pushover: {user_key: uQA, app_token: aQA}\nslack_destinations:\n  acme: {webhook_url: https://h/A}\n")
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: acme}\n")
+        check(['mention: "${env:QA_MENTION}"'], [])  # a named destination: its own lines cover it
+
+    def test_warnings_stay_when_the_env_variable_is_unset(self):
+        self.write("slack_destinations:\n  beta: {webhook_url: \"${env:QA_HOOK_B}\"}\n  ws: {webhook_url: https://h/W}\n")
+        for r in self.runs():  # no repo names either: both are reported
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("WARN: Slack destination 'beta': webhook_url comes from ${env:QA_HOOK_B}", r.stdout)
+            self.assertIn("WARN: Slack destination 'ws' in ", r.stdout)
+            self.assertIn("WARN: Slack destination 'beta' in ", r.stdout)
+        # the repo names beta: the unset variable does not hide that, so only ws is unreferenced
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: beta}\n")
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("WARN: Slack destination 'beta': webhook_url comes from ${env:QA_HOOK_B}", r.stdout)
+            self.assertEqual([x.split("'")[1] for x in self.lines(r) if "is named by no repo" in x], ["ws"])
+
+    def test_an_unreadable_repo_does_not_silence_the_other_warnings(self):
+        bad = self.project("bad")
+        (bad / ".tempo" / "config.yaml").write_text("version: 1\ncolour: red\n")
+        sub = bad / ".tempo" / "T-X"
+        sub.mkdir()
+        self.register("tx", sub)
+        nf = str(self.notify_file)
+        tail = (f"WARN: the notify settings of 1 repo(s) TEMPO knows could not be read ({bad}): a destination listed above "
+                f"may be named there; tempo_config.py --repo {bad} check says why")
+
+        def unref(name):
+            return (f"WARN: Slack destination '{name}' in {nf} is named by no repo TEMPO knows, so nothing is sent to it. "
+                    "To use it, add to the repo's .tempo/config.yaml: notify: {slack: {destination: " + name + "}}")
+
+        def warns(r):
+            return [x for x in r.stdout.splitlines() if x.startswith("WARN: Slack destination '") or "could not be read" in x]
+        self.write("slack:\n  webhook_url: https://h/L\n")  # the upgrade case: only the legacy block
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(warns(r), [unref("default"), tail])
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A}\n  ws: {webhook_url: https://h/W}\n")
+        self.register("ta", self.project("pa", "acme"))
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(warns(r), [unref("ws"), tail])
+        # every destination named by a readable repo: neither line
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A}\n")
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(warns(r), [])
+
+    def test_a_mistyped_destination_in_the_repo_is_reported(self):
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A}\n")
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: acmee}\n")
+        for r in self.runs():
+            self.assertEqual(r.returncode, 0, r.stderr)
+            (line,) = [x for x in r.stdout.splitlines() if "no Slack destination 'acmee'" in x]
+            self.assertTrue(line.startswith("WARN: "), line)
+            self.assertIn("nothing is sent to Slack", line)
+            self.assertEqual(r.stdout.count(line), 1)
+            self.assertNotIn("https://h/A", r.stdout)
+
+    def test_known_repos_share_one_settings_call_per_repo_root(self):
+        self.write("slack_destinations:\n  acme: {webhook_url: https://h/A}\n")
+        p = self.project("pa", "acme")
+        for i in range(3):
+            sub = p / ".tempo" / f"T-{i}"
+            sub.mkdir()
+            self.register(f"t{i}", sub)
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(I, "repo_here", return_value=str(self.repo)), \
+                mock.patch.object(I.tempo_procs, "HOME_CACHE", self.cache), \
+                mock.patch.object(I.tempo_procs, "cfg", wraps=I.tempo_procs.cfg) as cfg:
+            I.destination_warnings()
+        settings_calls = [c for c in cfg.call_args_list if c.args[1] == "notify-settings"]
+        self.assertEqual(len(settings_calls), 2)  # the current repo and pa
+
+    def test_no_destination_warning_without_destinations(self):
+        cases = {"broken": "slack_destinations: [\n", "empty": "pushover: {user_key: u, app_token: a}\n", "missing": None}
+        for name, text in cases.items():
+            if text is None:
+                self.notify_file.unlink(missing_ok=True)
+            else:
+                self.write(text)
+            for r in self.runs():
+                self.assertEqual(r.returncode, 0, (name, r.stderr))
+                self.assertEqual(self.lines(r), [], name)
+                self.assertNotIn("Traceback", r.stdout + r.stderr)
 
 
 class Systemd(Base):
