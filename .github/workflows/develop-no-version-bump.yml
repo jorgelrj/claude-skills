@@ -1,0 +1,20 @@
+name: No version bump on develop
+
+# Work lands on develop without a version change; scripts/promote.py bumps once
+# when develop is promoted to main. This check stops a stray bump in a PR.
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No plugin.json version change, no released CHANGELOG heading
+        run: bash scripts/check-no-version-bump.sh "origin/${{ github.base_ref }}"

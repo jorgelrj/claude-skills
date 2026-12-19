@@ -4,7 +4,9 @@ Newest first. Each release says what changed and why, usually with the runs that
 
 The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, where they used to sit. Where one says "above", "below" or "described under ...", it points at a README section that now lives in `docs/`. Links to the old README anchors (`README.md#...`) no longer resolve; find the entry here by its version.
 
-<!-- Every change adds its lines under Unreleased. The release that bumps plugin.json renames the heading to the version. -->
+<!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
+## Unreleased
+
 ## Slack per project, a status line of your own in workers, a project-only panel, and campaign fixes (0.49.0)
 
 - **A fleet worker keeps your own status line (#219).** Each worker's `--settings` set its status line to `tempo_usage.py record`, which overrode yours, so attaching to a worker lost your branch, context and cost line. The worker now runs `tempo_usage.py record --chain '<your command>'`: it records the usage readings, then runs your command with the same input and prints its output unchanged. With no status line of your own, or when yours fails, prints nothing or runs past 3 s, it prints the TEMPO line. `fleet.chain_status_line: false` turns chaining off.
