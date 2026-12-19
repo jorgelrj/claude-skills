@@ -89,6 +89,15 @@ test('rows keep the script verdicts and nest children', () => {
   expect(toTasks({ tasks: 'no' })).toEqual([])
 })
 
+test('a PR GitHub marks CONFLICTING shows as a conflict whatever its merge state says', () => {
+  const b = body()
+  const row = b.tasks[3] as unknown as { pr_live: Record<string, unknown> }
+  row.pr_live = { [URL7]: { state: 'OPEN', checks: { pass: 1 }, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING', unverified: false } }
+  expect(toTasks(b)[3]?.prs[0]?.trouble).toEqual(['conflict'])
+  row.pr_live = { [URL7]: { state: 'OPEN', checks: { pass: 1 }, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE', unverified: false } }
+  expect(toTasks(b)[3]?.prs[0]?.trouble).toEqual(['behind its base'])
+})
+
 test('a task is named by its project, since a T-NNN id is numbered per repo', () => {
   expect(label({ task: 'T-007', checkout: 'tempo' })).toBe('tempo/T-007')
   expect(label({ task: 'T-007', checkout: '' })).toBe('T-007')

@@ -343,7 +343,7 @@ def pr_trouble(look):
     out = []
     if (look.get("checks") or {}).get("fail"):
         out.append("CI red")
-    if look.get("mergeStateStatus") == "DIRTY":
+    if look.get("mergeStateStatus") == "DIRTY" or look.get("mergeable") == "CONFLICTING":
         out.append("conflict")
     elif look.get("mergeStateStatus") == "BEHIND":
         out.append("behind its base")

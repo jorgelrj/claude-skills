@@ -10,7 +10,10 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         for at most --max seconds (default 3600), then print one verdict line and exit 0:
                                           MERGED: <url>            the PR merged; the task may end
                                           CLOSED: <url>            closed without a merge
-                                          CONFLICT: <url>          the PR conflicts with its base (CI does not run)
+                                          CONFLICT: <url>          the PR conflicts with its base (CI does not run): merge state DIRTY
+                                                                   or mergeable CONFLICTING
+                                          BEHIND: <url>            every check passed and the PR is behind its base: run an UPDATE
+                                                                   (a pending or red check wins: RED comes first)
                                           DRAFT: <url>             a draft never merges: `gh pr ready`
                                           RED: <check>, ...        a check failed or was cancelled, and none is pending
                                           REVIEW: CHANGES_REQUESTED by <login>, ...[; <n> new comments since <time> (<login> <n>, ...)]
@@ -18,6 +21,9 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                           COMMENTS: <n> new since <time> (<login> <n>, ...)
                                                                    new review bodies, inline review comments or PR comments
                                           TIMEOUT: green|pending <checks>   nothing decided within --max
+                                          TIMEOUT: changes-requested by <login>, ... (before <time>); <green text>
+                                                                   an acked changes request still stands: the PR waits on the
+                                                                   reviewer's re-review (or a dismissal), not on a merge
                                           ERROR: <gh error>        every poll of the window failed, two or more
                                                                    (auth, repo, network); one failed poll is a blip
                                         --require names a check that must report before a verdict: until it
@@ -34,8 +40,8 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         time in --ack FILE (what TEMPO already read and handled, written by `ack`);
                                         no FILE yet, everything counts. A new commit never moves it: a comment that
                                         came during a CI round is new until acked. A changes request submitted before
-                                        the cutoff (so acked) that still stands is not new: TIMEOUT green then ends
-                                        `; changes still requested by <login> (before <time>)`. TEMPO's own comments do
+                                        the cutoff (so acked) that still stands is not new: the verdict is
+                                        `TIMEOUT: changes-requested by <login> (before <time>); <green text>`. TEMPO's own comments do
                                         not count: a body holding `<!-- qa-evidence ` (the QA comment, 3.12.2) or
                                         `<!-- agent-reply -->` (every other comment TEMPO posts), or a one-line slash
                                         command such as `/code-review`. RED wins over REVIEW and COMMENTS (the CI round's
@@ -44,7 +50,7 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         changes request still stands or comments since the cutoff were never read, and
                                         `WARN: reviews not read: <gh error>` when they could not be read.
                                         --known-red FILE lists checks (one name per line) that fail on the base too:
-                                        such a check failing here makes no RED, and TIMEOUT green then ends
+                                        such a check failing here makes no RED, and a green TIMEOUT state ends
                                         `; red on the base too: <check>, ...`. A missing FILE lists none.
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
@@ -114,10 +120,10 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         one look at each PR, no wait and no write: `gh pr view` and `gh pr checks`, a few PRs
                                         at a time. Read by tempo_dash.py (the dashboard's Open PRs strip, `tempo_dash.py prs`)
                                         and `tempo_state.py pr <dir> refresh`. Prints per PR one line
-                                          PR <url>: <state>[ draft]  merge <mergeStateStatus>  review <reviewDecision|NONE>  green <g>  pending <p>  red <r>
+                                          PR <url>: <state>[ draft]  merge <mergeStateStatus>[ conflicting]  review <reviewDecision|NONE>  green <g>  pending <p>  red <r>
                                           UNVERIFIED <url>: <gh error>          gh did not answer for that PR
                                         and last `SNAPSHOT: asked <n>  answered <m>`. --json prints instead one object:
-                                        {"at", "asked", "answered", "prs": {url: {state, isDraft, mergeStateStatus, reviewDecision,
+                                        {"at", "asked", "answered", "prs": {url: {state, isDraft, mergeStateStatus, mergeable, reviewDecision,
                                         baseRefName, headRefOid, checks: {pass, fail, pending, skipping}, red: [names], error}}};
                                         an entry gh did not answer holds only `error`. answered 0 with asked above 0 is a failure
                                         of gh itself (auth, network), not a PR state. --repo pairs with --pr as in settle.
@@ -175,9 +181,11 @@ def gh(cwd, *args, ok=(0,), timeout=120):
     return out
 
 
-def pr_view(cwd, pr, timeout=120):
-    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", "state,isDraft,mergeStateStatus,headRefOid,url,title,reviewDecision,baseRefName",
-                         timeout=timeout))
+def pr_view(cwd, pr, timeout=120, reviews=False):
+    """`gh pr view` as JSON. reviews=True also asks for the PR's `reviews` (the fleet's PR look reads them when
+    reviewDecision is empty); the watch never does, so its payload stays small."""
+    fields = "state,isDraft,mergeStateStatus,mergeable,headRefOid,url,title,reviewDecision,baseRefName" + (",reviews" if reviews else "")
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--json", fields, timeout=timeout))
 
 
 def pr_checks(cwd, pr, timeout=120):
@@ -225,13 +233,15 @@ def verdict(pr, checks):
         return "MERGED", url
     if pr.get("state") == "CLOSED":
         return "CLOSED", url
-    if pr.get("mergeStateStatus") == "DIRTY":  # GitHub runs no pull_request workflow on a conflicting PR
+    if pr.get("mergeStateStatus") == "DIRTY" or pr.get("mergeable") == "CONFLICTING":  # GitHub runs no pull_request workflow on a conflicting PR
         return "CONFLICT", url
     if pr.get("isDraft"):
         return "DRAFT", url
     red = [c["name"] for c in checks if c.get("bucket") in ("fail", "cancel")]
     if red and not any(c.get("bucket") == "pending" for c in checks):  # one round reads every check's verdict
         return "RED", ", ".join(red)
+    if pr.get("mergeStateStatus") == "BEHIND" and checks and not any(c.get("bucket") == "pending" for c in checks) and not red:
+        return "BEHIND", url  # every check passed and the base moved on: an UPDATE, nothing to resolve
     return None
 
 
@@ -405,7 +415,7 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
                     else:
                         v = review_verdict(fb)
                         if not v and fb["stale"] and state.startswith("green"):
-                            state += "; " + stale_note(fb)
+                            state = f"changes-requested by {', '.join(fb['stale'])} (before {fb['cutoff']}); {state}"
         if v:
             print(f"{v[0]}: {v[1]}"); return 0
         if last:
@@ -507,14 +517,14 @@ def snapshot_one(cwd, pr):
     """One PR's state, mergeability, review decision and check buckets, or {"error": why}. Never waits, never writes."""
     try:
         head = json.loads(gh(cwd, "pr", "view", str(pr), "--json",
-                             "state,isDraft,mergeStateStatus,reviewDecision,baseRefName,headRefOid,url"))
+                             "state,isDraft,mergeStateStatus,mergeable,reviewDecision,baseRefName,headRefOid,url"))
         checks = pr_checks(cwd, pr) if head.get("state") == "OPEN" else []
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         return {"error": str(e) or type(e).__name__}
     count = {b: sum(1 for c in checks if c.get("bucket") == b) for b in ("pass", "fail", "pending", "skipping")}
     count["fail"] += sum(1 for c in checks if c.get("bucket") == "cancel")
     return {"state": head.get("state"), "isDraft": bool(head.get("isDraft")), "mergeStateStatus": head.get("mergeStateStatus"),
-            "reviewDecision": head.get("reviewDecision") or None, "baseRefName": head.get("baseRefName"),
+            "mergeable": head.get("mergeable"), "reviewDecision": head.get("reviewDecision") or None, "baseRefName": head.get("baseRefName"),
             "headRefOid": head.get("headRefOid"), "checks": count,
             "red": [c.get("name") or "?" for c in checks if c.get("bucket") in ("fail", "cancel")], "error": None}
 
@@ -537,7 +547,8 @@ def snapshot_lines(snap):
             out.append(f"UNVERIFIED {url}: {e['error']}")
             continue
         c = e["checks"]
-        out.append(f"PR {url}: {e['state']}{' draft' if e['isDraft'] else ''}  merge {e.get('mergeStateStatus') or 'UNKNOWN'}  "
+        out.append(f"PR {url}: {e['state']}{' draft' if e['isDraft'] else ''}  merge {e.get('mergeStateStatus') or 'UNKNOWN'}"
+                   f"{' conflicting' if e.get('mergeable') == 'CONFLICTING' else ''}  "
                    f"review {e.get('reviewDecision') or 'NONE'}  green {c['pass'] + c['skipping']}  pending {c['pending']}  red {c['fail']}")
     return out + [f"SNAPSHOT: asked {snap['asked']}  answered {snap['answered']}"]
 
