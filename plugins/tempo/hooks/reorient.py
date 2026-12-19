@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parent
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 SKILL = PLUGIN / "skills" / "orchestrator" / "SKILL.md"
-ENDED = {"DONE", "FAILED", "ABORTED"}
+ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 
 # The orchestrator SKILL.md sections each stage runs under.
 SECTIONS = {

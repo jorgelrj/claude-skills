@@ -57,7 +57,7 @@ Usage: tempo_procs.py <command> [args]
            Children of a workspace task or split task (state.json children) are torn down too.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
-           FAILED or ABORTED, or whose folder is gone (services also when the task waits on
+           FAILED, ABORTED or DROPPED, or whose folder is gone (services also when the task waits on
            Jorge). IN USE: marked processes of a running task. SUSPECT: unmarked orphans
            (parent PID 1) that look like dev tooling (emulator, java -jar, watchers, dev
            servers, flutter, chromedriver, `tail -f /dev/null`) or whose folder is a .tempo
@@ -89,7 +89,7 @@ HOME_CACHE = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tem
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "scripts" / "tempo_config.py"
 REGISTRY = HOME_CACHE / "tasks"
 SESSIONS = HOME_CACHE / "sessions"
-ENDED = {"DONE", "FAILED", "ABORTED"}
+ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 TAG_RE = re.compile(r"\bTEMPO_TAG=([0-9a-f]{12})\b")
 OWNER_RE = re.compile(r"\bTEMPO_OWNER=(\d+)\b")
 SVC_RE = re.compile(r"\bTEMPO_SVC=(\S+)")
@@ -323,22 +323,36 @@ def cfg(repo, *args):
                           capture_output=True, text=True, timeout=60, check=True).stdout
 
 
-def registry():
-    """{tag: folder}. Drops the record of a folder that no longer exists (deleted, or moved by distill)."""
-    out = {}
+def _records():
+    """[(record file, folder)] for each readable registry record, in glob order."""
+    out = []
     for f in (REGISTRY.glob("*.json") if REGISTRY.exists() else []):
         try:
-            d = json.loads(f.read_text(encoding="utf-8"))["dir"]
+            out.append((f, json.loads(f.read_text(encoding="utf-8"))["dir"]))
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    return out
+
+
+def prune_registry(records=None):
+    """Unlink each registry record whose folder is gone (deleted, or moved by distill); return those folders.
+    A record it cannot unlink stays and is not returned. `records` is a list _records() gave, to share one read."""
+    pruned = []
+    for f, d in (_records() if records is None else records):
         if not Path(d).exists():
             try:
                 f.unlink()
             except OSError:
-                pass
-            continue
-        out[f.stem] = d
-    return out
+                continue
+            pruned.append(d)
+    return pruned
+
+
+def registry():
+    """{tag: folder}. Prunes the records of folders that no longer exist (prune_registry); one read of the records."""
+    records = _records()
+    prune_registry(records)
+    return {f.stem: d for f, d in records if Path(d).exists()}
 
 
 def task_env(task_dir, owner=None, **extra):

@@ -363,6 +363,19 @@ class TempoSession(unittest.TestCase):
             guard.main()
         self.assertIn('"deny"', out[0])
 
+    def test_dropped_task_not_live(self):
+        sys.path.insert(0, guard.SCRIPTS)
+        import tempo_procs
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, st in (("T-1", {"status": "RUNNING", "base_branch": "develop"}),
+                         ("T-2", {"status": "DROPPED", "base_branch": "old", "dropped": {"why": "x"}})):
+            (d / name).mkdir()
+            (d / name / "state.json").write_text(json.dumps(st))
+        (d / "7.json").write_text(json.dumps([str(d / "T-1"), str(d / "T-2")]))
+        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=7):
+            self.assertEqual(guard.tempo_bases(), {"develop"})
+
     def test_session(self):
         # tempo_bases reads the session file of this Claude Code process: open tasks only
         sys.path.insert(0, guard.SCRIPTS)

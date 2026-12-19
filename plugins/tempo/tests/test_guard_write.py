@@ -100,6 +100,20 @@ class Hook(unittest.TestCase):
         (task / "state.json").write_text(json.dumps({"status": "DONE"}))
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # the session's task ended
 
+    def test_dropped_task_not_live(self):
+        src = self.tmp / "repo" / "src" / "app.py"
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        task.mkdir(parents=True)
+        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True)
+        owner = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
+                               env=self.env).stdout.strip()
+        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        self.assertTrue(self.hook("tempo:reviewer", src))  # running: denied
+        (task / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        self.assertEqual(self.hook("tempo:reviewer", src), "")  # dropped: not live
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,6 +68,56 @@ class Registry(unittest.TestCase):
             self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
             self.assertTrue((tmp / "tasks" / "junk.json").exists())  # unreadable: skipped, not deleted
 
+    def test_a_record_that_cannot_be_unlinked_is_not_registered(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        gone = tmp / "repo" / ".tempo" / "T-002"
+        gone.mkdir(parents=True)
+        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
+            tempo_procs.register(gone)
+            shutil.rmtree(gone)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("read-only")):
+                self.assertEqual(tempo_procs.prune_registry(), [])  # not removed, so not reported
+                self.assertEqual(tempo_procs.registry(), {})
+            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
+
+    def test_registry_reads_the_records_once(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        live = tmp / "repo" / ".tempo" / "T-001"
+        live.mkdir(parents=True)
+        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
+            tempo_procs.register(live)
+            with mock.patch.object(tempo_procs, "_records", wraps=tempo_procs._records) as rd:
+                self.assertEqual(tempo_procs.registry(), {tempo_procs.tag(live): str(live.resolve())})
+                rd.assert_called_once()
+
+    def test_prune_registry_reports(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        live, gone = tmp / "repo" / ".tempo" / "T-001", tmp / "repo" / ".tempo" / "T-002"
+        live.mkdir(parents=True)
+        gone.mkdir(parents=True)
+        keep = tmp / "keep.txt"
+        keep.write_text("x")
+        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
+            self.assertEqual(tempo_procs.prune_registry(), [])  # no registry folder yet
+            tempo_procs.register(live)
+            tempo_procs.register(gone)
+            (tmp / "tasks" / "junk.json").write_text("not json")
+            shutil.rmtree(gone)
+            self.assertEqual(tempo_procs.prune_registry(), [str(gone.resolve())])
+            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
+            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
+            self.assertTrue((tmp / "tasks" / "junk.json").exists())
+            self.assertTrue(live.exists() and keep.exists())
+            self.assertEqual(tempo_procs.prune_registry(), [])  # nothing left to prune
+            shutil.rmtree(live)
+            with mock.patch.object(tempo_procs, "prune_registry", wraps=tempo_procs.prune_registry) as pr:
+                self.assertEqual(tempo_procs.registry(), {})
+                pr.assert_called_once()
+            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
+
 
 class Children(unittest.TestCase):
     def test_a_services_teardown_skips_running_children(self):
@@ -465,6 +515,23 @@ class Sweep(unittest.TestCase):
             proc(12, 1, "/Users/j/.local/bin/claude --resume --remote-debugging-port=9"),
             proc(13, 1, "vim claude.md --watch"))}
         self.assertEqual(self.sweep(table), {10, 13})
+
+    def test_dropped_task_is_leftover(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "repo" / ".tempo" / "T-aborted"
+        d.mkdir(parents=True)
+        (d / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        t = tempo_procs.tag(d)
+        table = {p["pid"]: p for p in (proc(1, 0, "/sbin/launchd"), proc(10, 1, "sleep 600", env=f"TEMPO_TAG={t}"))}
+        out = io.StringIO()
+        a = mock.Mock(kill=False, kill_pid=None, min_age=30, all_users=False)
+        with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "registry", return_value={t: str(d)}), \
+                mock.patch.object(tempo_procs.tempo_os, "uid", return_value=0), mock.patch.object(sys, "stdout", out):
+            tempo_procs.sweep(a)
+        self.assertIn("LEFTOVER: T-aborted (task DROPPED)", out.getvalue())
+        self.assertIn("DROPPED", tempo_procs.ENDED)
 
     def test_on_windows_a_worktree_in_the_command_line_marks_a_suspect(self):
         table = {p["pid"]: p for p in (
