@@ -105,6 +105,7 @@ QA of a PR or branch that already exists, made by TEMPO or by anyone. You report
 - A BLOCKED criterion makes RESULT FAIL: the task does not ship over it.
 - A Done-when step that was not done is FAIL, and makes RESULT FAIL (4.2).
 - Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
+- Scratch files and throwaway repos go in a fresh folder made with `D=$(mktemp -d)`, used by absolute path. Remove only that folder, by its absolute path (`rm -rf "${D:?}"`), or leave it. Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
 
 ## Reply
 - `QA: <path>  CHECK: PASS|FAIL`

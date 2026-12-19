@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **The Bash guard denies `cd ... && rm -rf <glob>`, and six agent prompts carry the scratch rule (#235).** Claude Code cannot follow a `cd` earlier in the same command, so it stopped `cd r && rm -rf *` with its "Dangerous rm operation" prompt even under bypassPermissions, and an unattended fleet worker waited on Jorge. In a TEMPO session the guard now denies a recursive `rm` or `rmdir` of an unquoted glob after a `cd` or `pushd` (also inside `bash -c` and `eval`) and tells the agent to use a fresh `mktemp -d` folder removed by absolute path; `TEMPO_ALLOW_RM=1` lets one through. The reviewer, QA, reproducer, verifier, builder and integrator prompts say the same in their Rules.
+
 ## Slack per project, a status line of your own in workers, a project-only panel, and campaign fixes (0.49.0)
 
 - **A fleet worker keeps your own status line (#219).** Each worker's `--settings` set its status line to `tempo_usage.py record`, which overrode yours, so attaching to a worker lost your branch, context and cost line. The worker now runs `tempo_usage.py record --chain '<your command>'`: it records the usage readings, then runs your command with the same input and prints its output unchanged. With no status line of your own, or when yours fails, prints nothing or runs past 3 s, it prints the TEMPO line. `fleet.chain_status_line: false` turns chaining off.
