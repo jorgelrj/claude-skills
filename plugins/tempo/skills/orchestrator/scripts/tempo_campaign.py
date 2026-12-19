@@ -63,9 +63,14 @@ Usage: tempo_campaign.py <command> ...
   resume ID NODE [-- words]
                        `tempo_fleet.py resume <key> -- <words>` for that node (a worker parked at WAITING on a green
                        PR you merged or approved: no words). A bare resume of a DONE node is refused: the supervisor
-                       sees its merge by itself. Prints fleet's output.
+                       sees its merge by itself. Words go to a RUNNING node too (a new decision). Prints fleet's
+                       output: the status row, then `SENT: ...` (the words were typed into the session) or
+                       `NOT SENT: ...` (they were not: a new run starts with them, or the send failed). No
+                       `NOTIFY:` line: it runs fleet with TEMPO_FLEET_NOTIFY_LINE=0.
   answer ID NODE -- <text>
-                       `tempo_fleet.py answer <key> -- <text>` for the node's open question. Prints fleet's output.
+                       `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
+                       RUNNING node (as resume NODE -- <text>). Prints fleet's output: the SENT or NOT SENT line, no
+                       `NOTIFY:` line.
                        answer, resume NODE, stop, skip --stop and replan --stop reach only the node's own fleet
                        worker: a record under its key that the campaign did not start (the key used again after its
                        worker ended) is refused, or for a stop counts as no worker left.
@@ -237,14 +242,15 @@ def fleet_py():
     return os.environ.get("TEMPO_CAMPAIGN_FLEET") or str(HERE / "tempo_fleet.py")
 
 
-def fleet(*args, timeout=120):
-    """Run one tempo_fleet.py command. Never raises: a crash or a timeout comes back as exit 127. In the
+def fleet(*args, timeout=120, env=None):
+    """Run one tempo_fleet.py command; env adds to the environment it runs in. Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
     off half way (its worker would run with no node that knows it)."""
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, **env} if env else None)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     finally:
@@ -2595,7 +2601,8 @@ def node_cmd(cid, nid, verb, words):
     if kind == "none":
         raise Refused(f"{key} in the fleet is not {nid}'s worker (it is gone, or the key was used again): "
                       f"nothing sent")
-    r = fleet(verb, key, *(["--", text] if text else []))
+    # A campaign node has no fleet-watcher line to act on: the campaign's own watcher reports it (the NOTIFY line off)
+    r = fleet(verb, key, *(["--", text] if text else []), env={"TEMPO_FLEET_NOTIFY_LINE": "0"})
     if r.stdout:
         print(r.stdout.rstrip())
     if r.stderr:
