@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **A card already in the status no longer warns (#220).** The sync tried to move a card to the event's status even when it was already there (for example a workspace task's second PR), and Jira answered `no transition`, so the run printed a false `WARN: ... no transition`. The sync now reads the card's status first (Jira and GitHub Projects, compared ignoring case): when it already matches it prints `SYNC: OK (already in <status>)` and moves nothing, and the card flow records `moved` after it. A status that cannot be read falls back to the move as before.
+
 ## Slack per project, a status line of your own in workers, a project-only panel, and campaign fixes (0.49.0)
 
 - **A fleet worker keeps your own status line (#219).** Each worker's `--settings` set its status line to `tempo_usage.py record`, which overrode yours, so attaching to a worker lost your branch, context and cost line. The worker now runs `tempo_usage.py record --chain '<your command>'`: it records the usage readings, then runs your command with the same input and prints its output unchanged. With no status line of your own, or when yours fails, prints nothing or runs past 3 s, it prints the TEMPO line. `fleet.chain_status_line: false` turns chaining off.

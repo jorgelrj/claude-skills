@@ -135,7 +135,9 @@ Commands:
   sync    start|pr|merged --text REQUEST [--task DIR] [--check]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
-                                         via gh and its Projects board). Prints ASSIGNED:/MOVED:/WARN:/SYNC: OFF
+                                         via gh and its Projects board). A card already in the event's status
+                                         is read first and left alone: SYNC: OK (already in <status>), no move.
+                                         Prints ASSIGNED:/MOVED:/WARN:/SYNC: OK/SYNC: OFF
                                          lines and exits 0 whatever the tracker answers. --task records in the
                                          task's state that the sync ran (a RECORDED: line): tempo_state.py
                                          refuses BUILD, SLICES and REPOS without a due start sync recorded.
@@ -707,6 +709,22 @@ def github_move(cwd, number, project, status):
           "--single-select-option-id", opt["id"]], cwd)
 
 
+def github_status(cwd, number, project):
+    """The Status option name the issue's item has on the Projects board, or None when it is not on the board
+    or has no status."""
+    owner, num = project.rsplit("/", 1)
+    url = _run(["gh", "issue", "view", number, "--json", "url", "-q", ".url"], cwd).strip()
+    items = json.loads(_run(["gh", "project", "item-list", num, "--owner", owner, "--format", "json", "--limit", "1000"], cwd))["items"]
+    item = next((i for i in items if (i.get("content") or {}).get("url") == url), None)
+    return (item or {}).get("status") or None
+
+
+def jira_status(base, key, cwd):
+    """The card's current status name, or None when the read shows none."""
+    body = json.loads(_run(base + ["get", key, "--json", "--fields", "status"], cwd))
+    return (((body.get("fields") or {}).get("status") or {}).get("name")) or None
+
+
 def sync_ticket(cfg, cwd, event, text, check=False):
     """Print what was done. Never raises: a tracker that refuses never stops a task.
     check: write nothing to the tracker, only say whether the event is due (SYNC: DUE) or off (SYNC: OFF)."""
@@ -727,10 +745,12 @@ def sync_ticket(cfg, cwd, event, text, check=False):
         base = [sys.executable, str(atl), "jira"]
         assign = lambda: _run(base + ["assign", key, "me"], cwd)
         move = lambda: _run(base + ["move", key, status], cwd)
+        current = lambda: jira_status(base, key, cwd)
     else:
         assign = lambda: _run(["gh", "issue", "edit", key, "--add-assignee", "@me"], cwd)
         project = sync.get("project")
         move = lambda: github_move(cwd, key, project, status) if project else None
+        current = lambda: github_status(cwd, key, project) if project else None
     if event == "start" and sync.get("assign"):
         try:
             assign(); out.append(f"ASSIGNED: {key} to you")
@@ -740,6 +760,13 @@ def sync_ticket(cfg, cwd, event, text, check=False):
         if tr["type"] == "github" and not sync.get("project"):
             out.append(f"WARN: {key} not moved: sync.project names no GitHub Projects board")
         else:
+            try:
+                now = current()  # a card already in the status is left alone: the move would find no transition
+            except Exception:
+                now = None  # unreadable: try the move as before
+            if isinstance(now, str) and now.strip().lower() == status.lower():
+                out.append(f"SYNC: OK (already in {status})")
+                return out
             try:
                 move(); out.append(f"MOVED: {key} -> {status}")
             except Exception as e:
