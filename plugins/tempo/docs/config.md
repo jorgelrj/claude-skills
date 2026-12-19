@@ -116,7 +116,7 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
 | `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
 | `campaign.retries` | 1 | automatic retries of a failed node |
-| `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (headless runs only report it) and wall-clock hours |
+| `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
 | `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory, over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |
 | `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work included (0 turns it off) |

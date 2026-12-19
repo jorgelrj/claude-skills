@@ -103,7 +103,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
   lane_hours: {S: 0.75, M: 2, L: 4}  # estimate per node while the fleet ledger has under 3 DONE rows for the lane
   retries: 1              # automatic retries of a FAILED node
-  max_usd: null           # campaign cap in USD; only headless runs report it
+  max_usd: null           # campaign cap in USD; headless runs report it, hc and tmux workers' status lines keep it
   max_hours: null         # campaign cap in wall-clock hours since start
   poll_seconds: 60        # how often the campaign's supervisor looks at its nodes
   pr_poll_seconds: 120    # how often one node's PRs are read through the fleet

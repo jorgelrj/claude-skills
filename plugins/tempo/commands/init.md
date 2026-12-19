@@ -167,7 +167,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.heavy_weight` | machine | default |  |
 | `campaign.lane_hours` | machine | default | the estimate until the fleet ledger has 3 DONE rows per lane |
 | `campaign.retries` | machine | default |  |
-| `campaign.max_usd` | machine | default | headless runs only report USD |
+| `campaign.max_usd` | machine | default | headless runs report USD; hc and tmux workers' status lines keep it |
 | `campaign.max_hours` | machine | default |  |
 | `campaign.poll_seconds` | machine | default |  |
 | `campaign.pr_poll_seconds` | machine | default |  |
