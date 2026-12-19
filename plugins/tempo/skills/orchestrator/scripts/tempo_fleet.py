@@ -136,7 +136,7 @@ NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
 TASK_ENDED = {"DONE", "FAILED", "ABORTED"}
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
-            "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
+            "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
             "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True}
 # Claude Code's usage-limit banner ("You've hit your limit · resets 3:30pm (UTC)", "Claude usage limit reached.",
 # "5-hour limit reached ∙ resets 3pm", "Your limit will reset at 5pm"). A line counts only when the banner starts it
@@ -537,10 +537,12 @@ def user_settings():
         return {}
 
 
-def worker_settings(keep):
+def worker_settings(keep, chain=True):
     """--settings for a worker: every enabled plugin off but tempo and fleet.keep_plugins, the default output
     style, no confirmation dialog for the permission mode the fleet chose, and `tempo_usage.py record` as its status
-    line, which keeps the account's usage readings fresh for the campaign."""
+    line, which keeps the account's usage readings fresh for the campaign. When `chain` is true and the user has a
+    status line of their own (a `command` in their settings.json), the recorder gets it as `--chain <command>`: it
+    runs it with the same input and shows its output, so the worker keeps the user's status line."""
     keep = set(keep or [])
     plugins = {}
     for pid, on in (user_settings().get("enabledPlugins") or {}).items():
@@ -548,7 +550,12 @@ def worker_settings(keep):
         if on and name != "tempo" and name not in keep and pid not in keep:
             plugins[pid] = False
     # the worker's status line keeps the account's usage readings (rate_limits) for the campaign (tempo_usage.py)
-    usage = shlex.join([sys.executable, str(Path(__file__).resolve().with_name("tempo_usage.py")), "record"])
+    argv = [sys.executable, str(Path(__file__).resolve().with_name("tempo_usage.py")), "record"]
+    mine = user_settings().get("statusLine")
+    if chain and isinstance(mine, dict) and mine.get("type") == "command" and isinstance(mine.get("command"), str) \
+            and mine["command"].strip():
+        argv += ["--chain", mine["command"]]
+    usage = shlex.join(argv)
     return {"enabledPlugins": plugins, "outputStyle": "default", "skipDangerousModePermissionPrompt": True,
             "statusLine": {"type": "command", "command": usage}}
 
@@ -594,7 +601,7 @@ def worker_argv(rec, message, headless):
     if f.get("permission_mode"):
         argv += ["--permission-mode", f["permission_mode"]]
     argv += ["--session-id", rec["session_id"], "--name", f"tempo-fleet {rec['key']}",
-             "--settings", json.dumps(worker_settings(f.get("keep_plugins"))),
+             "--settings", json.dumps(worker_settings(f.get("keep_plugins"), chain=f.get("chain_status_line", True))),
              "--disallowedTools", "ScheduleWakeup,CronCreate"]
     if headless and f.get("max_usd"):
         argv += ["--max-budget-usd", str(f["max_usd"])]
