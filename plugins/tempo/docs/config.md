@@ -16,7 +16,7 @@ YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later fil
 
 `/tempo:init` writes them ([commands.md](commands.md)). It infers what it can from the code, the CI files, the remote branches and the machine, asks about the rest, and records each value's source in `.tempo/init-answers.yaml`, so a rerun asks only about what is new, guessed or contradicted.
 
-`<cfg> exclude` keeps `.tempo/` in `.git/info/exclude` once, so the config and the task folders never show in a diff and never land in your team's repo. Each machine that runs TEMPO on the project keeps its own copy.
+`<cfg> exclude` keeps `.tempo/` in `.git/info/exclude` once, so the config and the task folders never show in a diff and never land in your team's repo, unless your `.gitignore` re-includes a path under it (`!.tempo/config.yaml`, `!.tempo/docs/`), which then wins. Each machine that runs TEMPO on the project keeps its own copy.
 
 ## The script
 
@@ -44,7 +44,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `worktree` | `copy`, `link`, `setup`, `teardown`, `before_run` and `env`: what makes a fresh worktree usable (an SDK link, an `.env`, an install from the lockfile). `tempo_config.py setup` also turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it, and `check` warns on a sparse checkout. |
 | `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers at once, across every repo on the machine. |
 | `task` | `id`, `trackers` with their `ticket_pattern` and opt-in `sync`, `standing_decisions` (answers you already gave, applied instead of asking), `autopilot`, `explain`. |
-| `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs` for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
+| `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs`, or a tracked `.tempo/docs` that `.gitignore` re-includes, for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |

@@ -369,8 +369,10 @@ def committed_secrets(data, path):
         for ch, key in NOTIFY_SECRETS:
             v = b.get(ch, {}).get(key) if isinstance(b, dict) and isinstance(b.get(ch), dict) else None
             if v not in (None, "") and not (isinstance(v, str) and ENV_REF.fullmatch(v)):
-                out.append(f"{path}: notify.{ch}.{key}: a secret in a committed file; put it in ~/.config/tempo/notify.yaml, "
-                           ".tempo/config.local.yaml or an env var")
+                where = (".tempo/config.local.yaml, or a named destination in ~/.config/tempo/notify.yaml "
+                         "(`${env:NAME}` allowed there)" if ch == "slack" else
+                         "~/.config/tempo/notify.yaml, .tempo/config.local.yaml or an env var")
+                out.append(f"{path}: notify.{ch}.{key}: a secret in a committed file; put it in {where}")
     return out
 
 

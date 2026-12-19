@@ -1472,8 +1472,10 @@ class Notify(unittest.TestCase):
             self.write(f"version: 1\nnotify:\n  {block}\n")
             r = self.run_cfg("check")
             self.assertEqual(r.returncode, 1, key)
-            self.assertIn(f"{cfg}: notify.{key}: a secret in a committed file; put it in ~/.config/tempo/notify.yaml, "
-                          ".tempo/config.local.yaml or an env var", r.stdout)
+            where = (".tempo/config.local.yaml, or a named destination in ~/.config/tempo/notify.yaml "
+                     "(`${env:NAME}` allowed there)" if key.startswith("slack.") else
+                     "~/.config/tempo/notify.yaml, .tempo/config.local.yaml or an env var")
+            self.assertIn(f"{cfg}: notify.{key}: a secret in a committed file; put it in {where}", r.stdout)
             self.assertNotIn("aQA", r.stdout + r.stderr)
         self.write("version: 1\nnotify:\n  pushover: {app_token: '${env:QA_TOKEN}'}\n")
         self.assertIn("PASS: ", self.ok("check", env={"QA_TOKEN": "aQA"}))

@@ -194,7 +194,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `notify.pushover.emergency_retry_seconds` | machine | default |  |
 | `notify.pushover.emergency_expire_seconds` | machine | default |  |
 | `notify.slack.enabled` | machine | default |  |
-| `notify.slack.destination` | machine | default |  |
+| `notify.slack.destination` | task | default | a name from the user's notify.yaml `slack_destinations`, no secret: it goes in `config.yaml` |
 | `notify.slack.webhook_url` | machine | default |  |
 | `notify.slack.bot_token` | machine | default |  |
 | `notify.slack.channel` | machine | default |  |

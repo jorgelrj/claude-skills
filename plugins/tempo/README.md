@@ -69,7 +69,7 @@ Security review joins any lane when the change touches auth, external input, sec
 3. In your repo, run `/tempo:init`, then `/tempo:docs build`.
 4. Start a small task: `/tempo:feature --quick <something clear>`.
 5. Answer its stops, read the PR, and merge it yourself.
-6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat: what needs you, what runs, and the open PRs' CI and review state.
+6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat, for the session's own project by default (`a` or `--all` for every project): what needs you, what runs, and the open PRs' CI and review state.
 
 Details, updates and loading from a checkout: [install.md](docs/install.md).
 
