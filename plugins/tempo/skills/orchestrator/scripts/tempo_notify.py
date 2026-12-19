@@ -167,7 +167,7 @@ def repo_of(d):
 
 
 def settings_for(repo):
-    """{"notify", "files", "warnings", "error"} for `repo`, cached for this run. The JSON comes through a pipe and is never
+    """{"notify", "files", "warnings", "error", "project"} for `repo`, cached for this run. The JSON comes through a pipe and is never
     printed. When it cannot be read the answer is the defaults with the desktop only, and `error` says why."""
     key = str(repo)
     if key not in _SETTINGS:
@@ -176,12 +176,26 @@ def settings_for(repo):
             if not isinstance(j.get("notify"), dict):
                 raise ValueError("no notify block")
             _SETTINGS[key] = {"notify": j["notify"], "files": j.get("files") or [], "warnings": j.get("warnings") or [],
-                              "error": None}
+                              "error": None, "project": j.get("project") or key}
         except Exception as e:
             why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines()
             why = (why[-1] if why else type(e).__name__)[:300]
-            _SETTINGS[key] = {"notify": FALLBACK, "files": [], "warnings": [], "error": f"config: {why}"}
+            _SETTINGS[key] = {"notify": FALLBACK, "files": [], "warnings": [], "error": f"config: {why}", "project": key}
     return _SETTINGS[key]
+
+
+def slack_key(s):
+    """The non-secret id of the Slack destination of a `settings_for` result: `slack:<name>` for a named one, `slack:@<project>`
+    for an inline one, None when Slack is not active. It never holds a secret."""
+    n = s["notify"]
+    if n.get("enabled") is False or "slack" not in channels.active(n):
+        return None
+    dest = (n.get("slack") or {}).get("destination")
+    return f"slack:{dest}" if dest else f"slack:@{s.get('project') or ''}"
+
+
+def wait_key(w):
+    return slack_key(settings_for(repo_of(w["dir"])))
 
 
 def kind_policy(notify, kind):
@@ -698,7 +712,7 @@ def context(d, st, now, seq=None):
     s = settings_for(repo_of(d))
     seq = _int(seq if seq is not None else st.get("wait_seq"))
     return {"dir": d, "st": st, "seq": seq, "task": st.get("task") or d.name, "kind": derive_kind(st),
-            "notify": s["notify"], "error": s["error"], "now": now}
+            "notify": s["notify"], "error": s["error"], "now": now, "slack_key": slack_key(s)}
 
 
 def active_channels(c):
@@ -719,19 +733,24 @@ def base_msg(notify, channel, title, text, silent=False):
             "silent": silent}
 
 
-def message(c, queue, age=None, channel="pushover"):
+def message(c, waits, age=None, channel="pushover"):
+    """Slack counts the open waits of the task's own destination; Pushover and the desktop count every wait."""
+    if channel == "slack":
+        queue = queue_line([w for w in waits if wait_key(w) == c["slack_key"]])
+    else:
+        queue = queue_line(waits)
     title, text = alert_text(c["dir"], c["st"], c["kind"], channel, queue, age)
     return base_msg(c["notify"], channel, title, text)
 
 
-def send_step(c, step, queue, age=None, emergency=False, only=None, say=None, hold=(), skip=(), out=None):
+def send_step(c, step, waits, age=None, emergency=False, only=None, say=None, hold=(), skip=(), out=None):
     """The step on every active channel (or `only`, minus `skip`). Returns the number sent ok; `out` gets each channel's outcome."""
     quiet = in_quiet(c["now"], c["notify"].get("quiet_hours"))
     sent = 0
     for ch in active_channels(c):
         if (only and ch not in only) or ch in skip:
             continue
-        msg = message(c, queue, age, channel=ch if ch in LIMITS else "desktop")
+        msg = message(c, waits, age, channel=ch if ch in LIMITS else "desktop")
         em = None
         if emergency and ch == "pushover":
             p = c["notify"].get("pushover") or {}
@@ -776,8 +795,7 @@ def cmd_alert(d, seq=None, source="wait", say=print):
     if c["notify"].get("enabled") is False:
         say("alert: notify.enabled is false")
         return 0
-    q = queue_line(open_waits(scan(now))) or ""
-    send_step(c, "alert", q, say=lambda o, t: say(f"alert: {t}"))
+    send_step(c, "alert", open_waits(scan(now)), say=lambda o, t: say(f"alert: {t}"))
     if not c["error"]:  # a new seq cancels the receipt of the one before it
         for line in process_cancels(d, c["notify"]):
             say(f"alert: {line}")
@@ -822,7 +840,6 @@ def cmd_tick(say=print):
     now = clock()
     entries = scan(now, mark=True)
     waits = open_waits(entries)
-    queue = queue_line(waits)
     sent = 0
     for e in entries:
         d = e["dir"]
@@ -842,7 +859,7 @@ def cmd_tick(say=print):
                 say(f"tick: {c['task']} {line}")
         if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
             continue
-        sent += tick_wait(c, w, queue, say)
+        sent += tick_wait(c, w, waits, say)
     sent += tick_digest(waits, now, say)
     try:
         ndir().mkdir(parents=True, exist_ok=True)
@@ -860,7 +877,7 @@ def said(say, c, step, outcome, text, prefix=""):
         say(f"tick: {c['task']} {step} {prefix}{text}")
 
 
-def catch_up(c, queue, hold, say):
+def catch_up(c, waits, hold, say):
     """The alert of a wait the detached alert never reached (no `alert` step and no later step on a channel): {channel: outcome}."""
     D = peek(c["dir"], c["st"])
     steps = D.get("steps", {}) if D.get("seq") == c["seq"] else {}
@@ -868,22 +885,22 @@ def catch_up(c, queue, hold, say):
             and not any(ordkey(s2) is not None and per.get(ch) for s2, per in steps.items())}
     out = {}
     if todo:
-        send_step(c, "alert", queue, only=todo, hold=hold, out=out, say=lambda o, t: said(say, c, "alert", o, t))
+        send_step(c, "alert", waits, only=todo, hold=hold, out=out, say=lambda o, t: said(say, c, "alert", o, t))
     return out
 
 
-def tick_wait(c, w, queue, say):
+def tick_wait(c, w, waits, say):
     notify, kind, age = c["notify"], w["kind"], w["age"]
     pol = kind_policy(notify, kind)
     sent = 0
     quiet = in_quiet(c["now"], notify.get("quiet_hours"))
     pv = notify.get("pushover") or {}
     em = pv.get("emergency_after_minutes")
-    hold = digest_pending(c["now"], notify)
+    hold = digest_pending(c["now"], notify, c["slack_key"])
     if kind == "question" and "pushover" in channels.active(notify) and em is not None and age >= float(em):
-        sent += send_step(c, "emergency", queue, age, emergency=True,  # only quiet hours hold it, never the digest
+        sent += send_step(c, "emergency", waits, age, emergency=True,  # only quiet hours hold it, never the digest
                           say=lambda o, t: said(say, c, "emergency", o, t))
-    caught = catch_up(c, queue, hold, say) if pol["alert"] else {}  # alert off: no alert step, the ladder still runs
+    caught = catch_up(c, waits, hold, say) if pol["alert"] else {}  # alert off: no alert step, the ladder still runs
     sent += sum(1 for o in caught.values() if o == "ok")
     due = [m for m in pol["ladder"] if m <= age]
     if due:
@@ -891,12 +908,12 @@ def tick_wait(c, w, queue, say):
         for ch, o in caught.items():  # the alert took this tick's place: the due step counts as passed
             if o in ("ok", "held") and claim(c["dir"], c["seq"], c["task"], step, ch, hold=True)[0] == "held":
                 record(c, step, ch, "skipped: covered by the alert", None)
-        sent += send_step(c, step, queue, age, hold=hold, skip=set(caught), say=lambda o, t: said(say, c, step, o, t))
-    sent += retries(c, queue, age, quiet, say)
+        sent += send_step(c, step, waits, age, hold=hold, skip=set(caught), say=lambda o, t: said(say, c, step, o, t))
+    sent += retries(c, waits, age, quiet, say)
     return sent
 
 
-def retries(c, queue, age, quiet, say):
+def retries(c, waits, age, quiet, say):
     """Steps that failed on a retryable class (at most 3 attempts), or whose claim is older than 2 minutes."""
     with Ledger(c["dir"]) as L:
         D = L.data
@@ -914,28 +931,31 @@ def retries(c, queue, age, quiet, say):
         if ch not in active or ch == "config" or (ch in REMOTE and quiet) or (step, ch) in c.get("tried", ()):
             continue
         em = step == "emergency"
-        sent += send_step(c, step, queue, None if step == "alert" else age, emergency=em, only={ch},
+        sent += send_step(c, step, waits, None if step == "alert" else age, emergency=em, only={ch},
                           say=lambda o, t, s=step: said(say, c, s, o, t, "retry "))
     return sent
 
 
-def digest_pending(now, notify):
-    """The remote channels whose digest of today goes out at this tick (the first at or after quiet_hours.end)."""
+def digest_pending(now, notify, slack_key=None):
+    """The remote channels whose digest of today goes out at this tick (the first at or after quiet_hours.end). Pushover is
+    claimed as `pushover`, Slack under the task's own destination key, the same key the digest claims."""
     t = _quiet_times(notify.get("quiet_hours"))
     if not t or in_quiet(now, notify["quiet_hours"]) or now.hour * 60 + now.minute < t[1]:
         return ()
     day = read_json(ndir() / "digest.json", {}).get(now.strftime("%Y-%m-%d"), {})
-    return tuple(ch for ch in channels.active(notify) if ch in REMOTE and ch not in day)
+    keys = {"pushover": "pushover", "slack": slack_key}
+    return tuple(ch for ch in channels.active(notify) if ch in REMOTE and keys[ch] and keys[ch] not in day)
 
 
 def tick_digest(waits, now, say):
-    """One digest per active remote channel, at the first tick at or after quiet_hours.end each day (claimed per day and
-    channel, so a day's later tick sends none). Settings: those of the waits' repos and of the held events' repos, else
-    of the working directory's."""
+    """The digests at the first tick at or after quiet_hours.end each day, claimed per day and key, so a day's later tick sends
+    none. Pushover: one machine-wide digest of every wait and held event. Slack: one per destination key, listing only the
+    waits and held events of the repos that use it. Settings: those of the waits' repos and of the held events' repos, else
+    of the working directory's; the first repo in sorted order gives a digest's settings."""
     sent = 0
-    # One digest per day and channel: the first repo in sorted order that has a wait or a held event gives that channel's
-    # settings for the day's digest, and it lists every repo's waits. A later repo's settings for the channel are not used.
-    repos = {repo_of(w["dir"]) for w in waits} | {e["repo"] for e in held_events(now) if e.get("repo")}
+    events = held_events(now)
+    repos = {repo_of(w["dir"]) for w in waits} | {e["repo"] for e in events if e.get("repo")}
+    groups = {}  # destination key -> the settings of its first repo in sorted order
     for repo in sorted(repos or {repo_of(Path.cwd())}):
         s = settings_for(repo)
         n = s["notify"]
@@ -944,9 +964,15 @@ def tick_digest(waits, now, say):
             continue
         if in_quiet(now, n["quiet_hours"]) or now.hour * 60 + now.minute < t[1]:
             continue
-        for ch in channels.active(n):
-            if ch in REMOTE:
-                sent += send_digest(waits, n, ch, now, say)
+        if "pushover" in channels.active(n):
+            sent += send_digest(waits, n, "pushover", now, say)
+        key = slack_key(s)
+        if key:
+            groups.setdefault(key, n)
+    for key in sorted(groups):
+        group_waits = [w for w in waits if wait_key(w) == key]
+        group_events = [e for e in events if e.get("repo") and slack_key(settings_for(e["repo"])) == key]
+        sent += send_digest(group_waits, groups[key], "slack", now, say, key=key, events=group_events)
     return sent
 
 
@@ -973,20 +999,20 @@ def hold_event(now, key, status, text, repo):
         f.close()
 
 
-def mark_listed(now, channel, events):
+def mark_listed(now, key, events):
     f = _held_lock()
     try:
         ids = {(e["at"], e["key"], e["status"], e["text"]) for e in events}
         data = held_events(now)
         for e in data:
-            if (e.get("at"), e.get("key"), e.get("status"), e.get("text")) in ids and channel not in e.setdefault("listed", []):
-                e["listed"].append(channel)
+            if (e.get("at"), e.get("key"), e.get("status"), e.get("text")) in ids and key not in e.setdefault("listed", []):
+                e["listed"].append(key)
         write_json(ndir() / "held.json", data)
     finally:
         f.close()
 
 
-def digest_claim(date, channel):
+def digest_claim(date, key):
     path = ndir() / "digest.json"
     ndir().mkdir(parents=True, exist_ok=True)
     lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
@@ -995,13 +1021,13 @@ def digest_claim(date, channel):
         data = read_json(path, {})
         for k in [k for k in data if k < (dt.datetime.strptime(date, "%Y-%m-%d") - dt.timedelta(days=7)).strftime("%Y-%m-%d")]:
             del data[k]
-        e = data.setdefault(date, {}).get(channel)
+        e = data.setdefault(date, {}).get(key)
         ts = time.time()
         if e:
             if e["state"] in ("sent", "final") or (e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM) \
                     or e.get("attempts", 0) >= MAX_ATTEMPTS:
                 return False
-        data[date][channel] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": (e or {}).get("attempts", 0),
+        data[date][key] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": (e or {}).get("attempts", 0),
                                "reason": ""}
         write_json(path, data)
         return True
@@ -1009,13 +1035,13 @@ def digest_claim(date, channel):
         lock.close()
 
 
-def digest_finish(date, channel, res):
+def digest_finish(date, key, res):
     lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
     try:
         tempo_os.lock(lock)
         path = ndir() / "digest.json"
         data = read_json(path, {})
-        e = data.setdefault(date, {}).setdefault(channel, {"attempts": 0})
+        e = data.setdefault(date, {}).setdefault(key, {"attempts": 0})
         e["attempts"] = e.get("attempts", 0) + 1
         e["at"] = time.time()
         e.pop("pid", None)
@@ -1026,25 +1052,28 @@ def digest_finish(date, channel, res):
         lock.close()
 
 
-def send_digest(waits, notify, channel, now, say):
+def send_digest(waits, notify, channel, now, say, key=None, events=None):
+    """One digest on `channel`, claimed per day under `key` (the channel name, or a Slack destination key). `waits` and
+    `events` (default: every held event) are what the digest lists."""
+    key = key or channel
     date = now.strftime("%Y-%m-%d")
-    if not digest_claim(date, channel):
+    if not digest_claim(date, key):
         return 0
     live = [w for w in waits if not w["dismissed"]]
-    events = [e for e in held_events(now) if channel not in e.get("listed", [])]
+    events = [e for e in (held_events(now) if events is None else events) if key not in e.get("listed", [])]
     if not live and not events:  # nothing to say at the first tick of the day: no digest, and the day's claim is spent
-        digest_finish(date, channel, {"ok": True, "final": True, "reason": "", "receipt": None})
+        digest_finish(date, key, {"ok": True, "final": True, "reason": "", "receipt": None})
         return 0
     title, text = digest_text(waits, channel, now, events)
     res = channels.send(channel, notify, base_msg(notify, channel, title, text))
-    digest_finish(date, channel, res)
+    digest_finish(date, key, res)
     if res["ok"] and events:
-        mark_listed(now, channel, events)
-    say(f"tick: digest {channel} {result_text(res, notify)}")
+        mark_listed(now, key, events)
+    say(f"tick: digest {key} {result_text(res, notify)}")
     if not res["ok"] and res["final"]:
         try:
             with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
-                f.write(f"{dt.datetime.now().strftime(FMT)} digest {channel}: {result_text(res, notify)}\n")
+                f.write(f"{dt.datetime.now().strftime(FMT)} digest {key}: {result_text(res, notify)}\n")
         except OSError:
             pass
     return 1 if res["ok"] else 0
@@ -1124,11 +1153,19 @@ def cmd_preview(arg, say=print):
     return 0
 
 
+def dest_name(key):
+    """The `list` word for a destination key: the name, `inline`, or None."""
+    if not key:
+        return None
+    return "inline" if key.startswith("slack:@") else key[len("slack:"):]
+
+
 def cmd_list(as_json, say=print):
     now = clock()
     ws = open_waits(scan(now))
     rows = [{"task": w["task"], "label": w.get("label", w["task"]), "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
-             "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else "")} for w in ws]
+             "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else ""), "slack": dest_name(wait_key(w))}
+            for w in ws]
     fails = failed_cancels()
     if as_json:
         say(json.dumps({"waits": rows, "cancel_failed": fails}, indent=1))
@@ -1136,7 +1173,8 @@ def cmd_list(as_json, say=print):
     if not rows:
         say("list: no open waits")
     for r in rows:
-        say("  ".join(x for x in (r["label"], r["kind"], r["age"], r["file"], r["mark"]) if x))
+        say("  ".join(x for x in (r["label"], r["kind"], r["age"], r["file"], r["mark"],
+                              f"slack:{r['slack']}" if r["slack"] else "") if x))
     for line in fails:
         say(line)
     return 0
