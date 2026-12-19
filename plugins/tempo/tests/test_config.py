@@ -441,6 +441,31 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("sync", "merged", "--text", "#215"),
                          "WARN: 215 not moved: sync.project names no GitHub Projects board\n")
 
+    def test_sync_of_a_card_already_in_the_status_is_ok_not_a_warn(self):  # #220
+        self.write(OLD.split("task:")[0] + TRACKERS.replace("sync: {assign: true, start: In Progress}",
+                                                            "sync: {start: In Progress, pr: In Review}"))
+        d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.2.0" / "skills" / "atlassian-multi" / "scripts"
+        d.mkdir(parents=True)
+        # a fake atl as the real one answers for a card already in In Review: `jira get` shows the status line,
+        # `jira move` finds no transition to the status the card is in and dies with atl's own message
+        (d / "atl.py").write_text(
+            "import json, sys\n"
+            "cmd, key = sys.argv[2], sys.argv[3]\n"
+            "if cmd == 'get':\n"
+            "    if '--json' in sys.argv:\n"
+            "        print(json.dumps({'key': key, 'fields': {'summary': 'Second PR', 'status': {'name': 'In Review'}}}))\n"
+            "    else:\n"
+            "        print(f'# {key}: Second PR')\n"
+            "        print(f'https://x.atlassian.net/browse/{key}  [work]')\n"
+            "        print('type: Story | status: In Review | priority: Medium')\n"
+            "    sys.exit(0)\n"
+            "if cmd in ('move', 'transition'):\n"
+            "    sys.exit(f\"atl: no transition '{sys.argv[4]}' for {key}; available: 21 Done -> Done\")\n"
+            "sys.exit(f'atl: unexpected {sys.argv[1:]}')\n")
+        out = self.cfg("sync", "pr", "--text", "POD-3")
+        self.assertNotIn("WARN", out)
+        self.assertEqual(out, "SYNC: OK (already in In Review)\n")
+
     def qa(self, *args, code=0):
         import json
         out = self.cfg("qa", *args, code=code)
