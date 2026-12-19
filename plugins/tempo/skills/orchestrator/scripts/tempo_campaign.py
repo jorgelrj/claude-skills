@@ -1331,7 +1331,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
     seen = (n["status"], n.get("moves"))
     key = plan_node(rec, nid)["key"]
     old = fleet_one(key)
-    if old is not None and not ours(n, old):
+    foreign = old is not None and not ours(n, old)  # the key now names a worker this node did not start
+    if foreign:
         old = None
     reason = n.get("reason") or n.get("fleet_reason") or "it failed"
     # a closed PR is redone from a fresh start, never resumed: a resumed task that ended DONE says it is done and
@@ -1345,7 +1346,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
     got = {}
 
     def fresh(m):
-        tempo_usage.forget_worker_usd(key)  # `prior` holds its sum; the new worker starts at 0
+        if not foreign:  # `prior` holds its sum; the new worker starts at 0. A foreign worker's file is its own
+            tempo_usage.forget_worker_usd(key)
         if closed:
             m["closed_prs"] = list(dict.fromkeys((m.get("closed_prs") or []) + closed))
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,

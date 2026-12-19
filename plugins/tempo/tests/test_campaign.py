@@ -90,7 +90,8 @@ save()
 print("STOP: %s ABORTED" % key if a[0] == "stop" else "%s  RUNNING" % key)
 if a[0] in ("answer", "resume"):
     if len(a) > 2:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
-        print("SENT: %s %d chars to tmux:t" % (key, len(a[-1])))
+        # as fleet's sent_line: the typed text is `/tempo:resume <task> <words>`
+        print("SENT: %s %d chars to tmux:t" % (key, len("/tempo:resume %s %s" % (r.get("task") or key, a[-1]))))
     if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") != "0":
         print("NOTIFY: the fleet watcher runs")
 sys.exit(0)
@@ -1262,10 +1263,10 @@ class Failures(Base):
         self.tick()
         out = self.run_main("answer", "camp-1", "A", "--", "use it")
         self.assertNotIn("NOTIFY:", out)
-        self.assertEqual(out.strip().splitlines()[-1], "SENT: A 6 chars to tmux:t")
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A %d chars to tmux:t" % len("/tempo:resume A use it"))
         out = self.run_main("resume", "camp-1", "A", "--", "go on")
         self.assertNotIn("NOTIFY:", out)
-        self.assertEqual(out.strip().splitlines()[-1], "SENT: A 5 chars to tmux:t")
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A %d chars to tmux:t" % len("/tempo:resume A go on"))
         out = self.run_main("resume", "camp-1", "A")  # no words: no SENT line, still no NOTIFY line
         self.assertNotIn("NOTIFY:", out)
         # the supervisor's own calls carry no switch: fleet's start still prints its NOTIFY line to it
@@ -2062,6 +2063,16 @@ class Body(Base):
         self.assertEqual((n["usd_prior"], n["retries"]), (1.5, 1))  # the sum is taken before the file goes
         self.assertIsNone(tc.tempo_usage.worker_usd("A"))
         self.assertFalse(tc.tempo_usage.worker_usd_path("A").exists())
+
+    def test_a_fresh_start_keeps_the_cost_file_of_a_worker_that_is_not_the_nodes(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="ABORTED"))
+        self.fleet_set("A", status="RUNNING")  # the key was reused by a worker started by hand
+        self.note_cost("A", "s9", 2.0)
+        with mock.patch.object(tc, "ours", lambda n, r: False):
+            self.assertEqual(tc.run_again("camp-1", "A", "retry"), "READY")
+        self.assertEqual(tc.tempo_usage.worker_usd("A"), 2.0)
 
     def note_cost(self, key, sid, usd):
         with mock.patch.dict(os.environ, {"TEMPO_FLEET": key}):

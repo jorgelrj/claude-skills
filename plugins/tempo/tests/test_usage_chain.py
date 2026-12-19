@@ -68,5 +68,21 @@ class Chain(test_fleet.Base):
             self.assertEqual(tempo_usage.readings()["seven_day"]["used_pct"], 59.0, cmd)
 
 
+    def test_a_chained_status_line_still_keeps_the_worker_cost(self):
+        """#219 + #212: the cost is kept whether the user's line prints or falls back to the TEMPO line."""
+        import tempo_usage
+        home = self.tmp / "claude-home"
+        home.mkdir(exist_ok=True)
+        for i, cmd in enumerate(("cat >/dev/null; echo MINE", "exit 3")):
+            (home / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": cmd}}))
+            data = json.loads(self._status_json())
+            data.update(session_id=f"s{i}", cost={"total_cost_usd": 1.25})
+            r = subprocess.run(self._worker_settings(self.record(lane="S"))["statusLine"]["command"], shell=True,
+                               input=json.dumps(data), capture_output=True, text=True,
+                               env={**self.env, "TEMPO_FLEET": "K-1"})
+            self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+            self.assertEqual(r.stdout.strip() == "MINE", i == 0, (cmd, r.stdout))
+            self.assertEqual(tempo_usage.worker_usd("K-1"), round(1.25 * (i + 1), 2), cmd)
+
 if __name__ == "__main__":
     unittest.main()
