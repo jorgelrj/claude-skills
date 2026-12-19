@@ -212,8 +212,8 @@ class Stub(StubBase):
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.stdout, "ACK: 2026-12-14T21:25:02Z\n")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z)\n")
+                         "TIMEOUT: changes-requested by github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
         # an earlier ack never moves the cutoff back
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-01T00:00:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60)
@@ -248,8 +248,8 @@ class Stub(StubBase):
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60, check=True)
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "coderabbit[bot] (before 2026-12-15T10:08:00Z)\n")
+                         "TIMEOUT: changes-requested by coderabbit[bot] (before 2026-12-15T10:08:00Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
 
     def test_merged_names_what_was_still_open(self):
         self.put_pr824()
