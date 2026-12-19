@@ -129,8 +129,14 @@ task:
 
 # Alerts when a run waits on you. Every key is optional; the values below are the defaults.
 # Secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) never go in this file:
-# put them in ~/.config/tempo/notify.yaml, .tempo/config.local.yaml or env vars (TEMPO_PUSHOVER_USER_KEY,
-# TEMPO_PUSHOVER_APP_TOKEN, TEMPO_SLACK_WEBHOOK_URL, TEMPO_SLACK_BOT_TOKEN).
+# put them in .tempo/config.local.yaml or env vars (TEMPO_PUSHOVER_USER_KEY, TEMPO_PUSHOVER_APP_TOKEN), or in a
+# Slack destination of ~/.config/tempo/notify.yaml. That file holds named Slack targets, for example
+#   slack_destinations:
+#     acme: {webhook_url: "https://hooks.slack.com/services/...", mention: U123ABC}   # or bot_token plus channel
+# and a repo sends its waits to one of them with one line, which is no secret:
+#   notify: {slack: {destination: acme}}
+# A repo that names none sends nothing to Slack. A workspace file's defaults.notify.slack.destination is the
+# fallback for its repos.
 # notify:
 #   enabled: true
 #   tick_minutes: 5
@@ -138,7 +144,8 @@ task:
 #   stale_after_days: 3
 #   desktop: {enabled: true}
 #   pushover: {enabled: true, priority: 0, sound: null, emergency_after_minutes: null}
-#   slack: {enabled: true, channel: null, mention: null}   # channel: a channel id, or a user id for a direct message
+#   slack: {enabled: true, destination: null, channel: null, mention: null}   # destination: a name from slack_destinations;
+#                                  # channel: a channel id, or a user id for a direct message, with an inline bot_token
 #   kinds:
 #     question: {alert: true, ladder: [15, 60, 240]}
 #     external: {alert: true, ladder: [240]}

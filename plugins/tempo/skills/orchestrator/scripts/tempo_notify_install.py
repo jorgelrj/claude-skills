@@ -19,7 +19,7 @@ answers, else cron; anywhere else `install` refuses, writes nothing and prints `
 The job runs `<python> <cache>/notify/tick.py`. The shim reads <cache>/notify/runner.json (rewritten by every notifier run), so
 a plugin update does not break the job; it falls back to the path baked at install and logs `runner: <path> missing`.
 The job env holds PATH, HOME and, when set at install, TEMPO_CACHE, TEMPO_NOTIFY_FILE, TEMPO_PUSHOVER_API, TEMPO_SLACK_API and
-TEMPO_NOTIFY_NOW, XDG_CONFIG_HOME and TEMPO_SLACK_CHANNEL. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
+TEMPO_NOTIFY_NOW and XDG_CONFIG_HOME. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
 """
 import argparse
 import datetime as dt
@@ -41,7 +41,7 @@ UNIT = "tempo-notify"
 CRON_MARK = "# tempo-notify"
 SCHEDULERS = ("launchd", "systemd", "cron")
 BAKED_ENV = ("TEMPO_CACHE", "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW",
-             "XDG_CONFIG_HOME", "TEMPO_SLACK_CHANNEL")
+             "XDG_CONFIG_HOME")
 SECRET_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN")
 NO_CRONTAB_CMD = "(exit 127)"
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tempo_notify.py")
@@ -136,25 +136,30 @@ def repo_here():
 
 
 def settings():
-    """{"notify", "sources", "error"} from `notify-settings` without --reveal; the defaults and `error` when it cannot be read."""
+    """{"notify", "sources", "notes", "error"} (`notes`: the `warnings` list of `notify-settings`) from `notify-settings` without --reveal; the defaults and `error` when it cannot be read."""
     try:
         j = json.loads(tempo_procs.cfg(repo_here(), "notify-settings"))
         if not isinstance(j.get("notify"), dict):
             raise ValueError("no notify block")
-        return {"notify": j["notify"], "sources": j.get("sources") or {}, "error": None}
+        notes = [str(w) for w in (j.get("warnings") or []) if w]
+        return {"notify": j["notify"], "sources": j.get("sources") or {}, "notes": notes,
+                "slack_env": j.get("slack_env") if isinstance(j.get("slack_env"), dict) else {},
+                "project": j.get("project") or repo_here(), "error": None}
     except Exception as e:
         why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines()
-        return {"notify": {}, "sources": {}, "error": (why[-1] if why else type(e).__name__)[:300]}
+        return {"notify": {}, "sources": {}, "notes": [], "slack_env": {}, "project": repo_here(), "error": (why[-1] if why else type(e).__name__)[:300]}
 
 
 def warnings(s):
-    """One WARN line per secret of an active remote channel that the scheduled job cannot see (env var or ${env:NAME})."""
+    """One WARN line per Pushover secret the scheduled job cannot see (env var or ${env:NAME}), then, for a repo whose Slack is its
+    own inline setting, one per env-referenced Slack key (`slack_env`), saying whether Slack still sends without it.
+    A named destination's lines come from `destination_warnings`."""
     n = s["notify"]
     active = set(channels.active(n)) if n else set()
     out = []
     for key, src in sorted(s["sources"].items()):
         ch = key.split(".")[0]
-        if ch not in active:
+        if ch not in active or ch == "slack":
             continue
         if src.startswith("env:"):
             where = f"env {src[4:]}"
@@ -164,6 +169,97 @@ def warnings(s):
             continue
         out.append(f"WARN: notify.{key} comes from {where}, which the scheduled job does not have: "
                    f"reminders will skip {ch}; put it in {user_file()}")
+    slack = (n or {}).get("slack") or {}
+    env = s.get("slack_env") or {}
+    if env and not slack.get("destination") and (n or {}).get("enabled") is not False and slack.get("enabled") is not False:
+        project = s.get("project") or repo_here()
+        left = channels.slack_mode({**n, "slack": {**slack, **{k: None for k in env}}})
+        tail = f"still reach Slack without it" if left else f"send nothing to Slack"
+        for key in ("webhook_url", "bot_token", "channel", "mention"):
+            if key in env:
+                out.append(f"WARN: notify.slack.{key} comes from ${{env:{env[key]}}}, which the scheduled job does not have: "
+                           f"reminders and digests for {project} {tail}; put it in {project}/.tempo/config.local.yaml")
+    return out
+
+
+def known_projects():
+    """The settings of each project TEMPO knows: the current repo and the project of each registered task folder
+    (deduplicated; a folder that is gone is skipped). Returns (settings list, sorted roots of the folders whose settings could not be read)."""
+    out, unread, seen_dirs, seen_projects = [], [], set(), set()
+    reg = Path(tempo_procs.HOME_CACHE) / "tasks"
+    dirs = [repo_here()]
+    for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
+        try:
+            dirs.append(json.loads(f.read_text(encoding="utf-8"))["dir"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for d in dirs:
+        if not Path(d).exists():
+            continue
+        top = run(["git", "-C", str(d), "rev-parse", "--show-toplevel"], timeout=15)  # many task folders, one repo: one call
+        key = top.stdout.strip() if top.returncode == 0 and top.stdout.strip() else str(Path(d).resolve())
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        try:
+            j = json.loads(tempo_procs.cfg(d, "notify-settings"))
+        except Exception:
+            unread.append(key)  # e.g. a config the schema refuses: this repo's destination is unknown
+            continue
+        if not isinstance(j, dict):
+            unread.append(key)
+            continue
+        project = j.get("project")
+        if project:
+            if project in seen_projects:
+                continue
+            seen_projects.add(project)
+        out.append(j)
+    return out, sorted(unread)
+
+
+def destination_warnings():
+    """WARN lines per named Slack destination: one for each that no known repo names, one for each secret that is only in the env.
+    Nothing when the user notify file is missing, holds no destination or cannot be read."""
+    try:
+        d = json.loads(tempo_procs.cfg(repo_here(), "notify-destinations"))
+        dests = d.get("destinations") or {}
+        where = d.get("file") or str(user_file())
+        if not isinstance(dests, dict) or not dests:  # `errors` alone (an unset ${env:NAME}) does not silence the rest
+            return []
+        used = set()
+        projects, unread = known_projects()
+        for j in projects:
+            name = (((j.get("notify") or {}).get("slack") or {}).get("destination"))
+            if name:
+                used.add(name)
+    except Exception:
+        return []
+    out = []
+    for name in sorted(dests):
+        if name not in used:
+            out.append(f"WARN: Slack destination '{name}' in {where} is named by no repo TEMPO knows, so nothing is sent to it. "
+                       f"To use it, add to the repo's .tempo/config.yaml: notify: {{slack: {{destination: {name}}}}}")
+        dest = dests[name] or {}
+        tail = "still reach Slack without it" if dest.get("job_mode") else "send nothing to it"
+        for key, src in sorted((dest.get("sources") or {}).items()):
+            if str(src).startswith("envref:") and dest.get("enabled") is True:
+                out.append(f"WARN: Slack destination '{name}': {key.split('.')[-1]} comes from ${{env:{src[7:]}}}, which the scheduled job does not have: "
+                           f"reminders and digests {tail}; put it in {where}")
+    if unread and any("is named by no repo" in x for x in out):
+        out.append(f"WARN: the notify settings of {len(unread)} repo(s) TEMPO knows could not be read ({', '.join(unread)}): "
+                   f"a destination listed above may be named there; tempo_config.py --repo {unread[0]} check says why")
+    return out
+
+
+def settings_notes(s, printed=()):
+    """The `warnings` of `notify-settings` for this repo (a mistyped destination, a TEMPO_SLACK_* variable that is no longer read),
+    as it gives them, `WARN: ` first, none already printed."""
+    out = []
+    for w in s.get("notes") or []:
+        line = w if w.startswith("WARN:") else f"WARN: {w}"
+        if line not in printed and line not in out:
+            out.append(line)
     return out
 
 
@@ -343,7 +439,7 @@ def cmd_install(a):
         return 1
     if s["error"]:
         say(f"WARN: notify settings could not be read ({s['error']}): the job is installed with the defaults")
-    for w in warnings(s):
+    for w in warnings(s) + settings_notes(s, warnings(s)) + destination_warnings():
         say(w)
     uid = os.getuid()
     dry = a.dry_run
@@ -501,7 +597,8 @@ def cmd_status(a):
     say(f"installed: {'yes' if found else 'no'}")
     say(f"scheduler: {', '.join(found) or 'none'}")
     say(f"last tick: {last_tick()}")
-    for w in warnings(settings()):
+    s = settings()
+    for w in warnings(s) + settings_notes(s, warnings(s)) + destination_warnings():
         say(w)
     try:
         import tempo_notify

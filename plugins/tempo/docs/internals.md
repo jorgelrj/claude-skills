@@ -97,7 +97,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR's checks, reviews and comments, collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
 | `orchestrator/scripts/tempo_evidence.py` | posts the QA report a push rests on as a PR comment, screenshots attached through gh; `render --standalone` for a `/tempo:qa` report |
 | `orchestrator/scripts/tempo_report.py` | collects a run's context and files a TEMPO issue |
-| `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest); `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |
+| `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest, one per Slack destination and one Pushover digest for the machine); `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |
 | `orchestrator/scripts/tempo_notify_channels.py` | the channels the notifier sends through: Pushover, Slack (webhook or bot), the desktop banner; redacts secrets from what it prints |
 | `orchestrator/scripts/tempo_notify_install.py` | installs, removes and reports the scheduled `tick` (launchd, systemd or cron) |
 | `orchestrator/scripts/tempo_ticket.py` | the ticket ledger, and which cards the tracker sync may move |

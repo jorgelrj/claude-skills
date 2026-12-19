@@ -98,7 +98,7 @@ class Base(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.notify = copy.deepcopy(BASE)
         fake = mock.patch.object(N, "settings_for", lambda repo: {"notify": self.notify, "files": [], "warnings": [],
-                                                                   "error": None})
+                                                                   "error": None, "project": str(repo)})
         fake.start()
         self.addCleanup(fake.stop)
 
@@ -500,11 +500,12 @@ class TestCommand(Base):
         self.notify_file.chmod(0o600)
 
     def test_one_line_per_channel_and_exit_code(self):
+        self.name_default()
         self.yaml("pushover:\n  user_key: uQA\n  app_token: aQA\nslack:\n  bot_token: xoxb-QA\n  channel: U0QA\n")
         r = self.cli("test", "--repo", self.repo)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
-        for want in ("pushover: OK", "slack (bot, DM to U0QA): OK", "desktop: OK"):
+        for want in ("pushover: OK", "slack (bot, DM to U0QA, destination default): OK", "desktop: OK"):
             self.assertIn(want, lines)
         self.assertEqual(len(self.reqs()), 2)
         self.assertTrue(all(r_["form"]["title"] == "TEMPO notification test" for r_ in self.po()))
@@ -515,7 +516,7 @@ class TestCommand(Base):
         self.mode("slack-not-in-channel")
         r = self.cli("test", "--repo", self.repo)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("slack (bot, DM to U0QA): FAILED: not_in_channel — invite the bot: /invite @<app>", r.stdout)
+        self.assertIn("slack (bot, DM to U0QA, destination default): FAILED: not_in_channel — invite the bot: /invite @<app>", r.stdout)
 
     def test_the_test_message_carries_the_configured_sound_and_priority(self):
         self.yaml("pushover:\n  user_key: uQA\n  app_token: aQA\n  sound: siren\n  priority: 1\n")
@@ -531,7 +532,13 @@ class TestCommand(Base):
         self.assertIn("desktop: OK", r.stdout)
         self.assertEqual(self.reqs(), [])
 
+    def name_default(self):
+        """The legacy block of the user notify file reaches the repo as the destination `default`."""
+        (self.repo / ".tempo").mkdir(exist_ok=True)
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: default}\n")
+
     def test_prints_the_settings_warnings(self):
+        self.name_default()
         self.yaml("slack:\n  webhook_url: " + self.webhook() + "\n  bot_token: xoxb-QA\n  channel: C0QA\n")
         self.notify_file.chmod(0o644)
         r = self.cli("test", "--repo", self.repo)
@@ -539,13 +546,15 @@ class TestCommand(Base):
         self.assertTrue(any(l.startswith("WARN: ") and "chmod 600" in l for l in out), out)
         self.assertIn("slack: both webhook_url and bot_token are set; the bot is used", out)
         self.assertTrue(any(l.startswith("read ") and "notify.yaml" in l for l in out), out)
-        self.assertIn("slack (bot, channel C0QA): OK", out)
+        self.assertIn("slack (bot, channel C0QA, destination default): OK", out)
 
 
 class Secrets(Base):
     SECRETS = ("aQA", "uQA", "xoxb-QA", "B0/QA")
 
     def test_no_secret_in_any_written_file_or_output(self):
+        (self.repo / ".tempo").mkdir(exist_ok=True)  # the legacy Slack block reaches the repo as `default`
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\nnotify:\n  slack: {destination: default}\n")
         self.notify_file.write_text(f"pushover:\n  user_key: uQA\n  app_token: aQA\n  emergency_after_minutes: 30\n"
                                     f"slack:\n  webhook_url: {self.webhook()}\n")
         self.notify_file.chmod(0o600)
@@ -1001,11 +1010,13 @@ class Quiet(Base):
         self.mode("http-500", only="/hooks")
         self.tick("2026-12-19 07:05")
         day = json.loads((self.cache / "notify" / "digest.json").read_text())["2026-12-19"]
-        self.assertEqual((day["pushover"]["state"], day["slack"]["state"], day["slack"]["attempts"]), ("sent", "failed", 1))
+        key = f"slack:@{self.repo}"  # no named destination: the inline one is keyed by its project
+        self.assertEqual((day["pushover"]["state"], day[key]["state"], day[key]["attempts"]), ("sent", "failed", 1))
+        self.assertNotIn("slack", day)
         for m in ("07:10", "07:15", "07:20"):
             self.tick(f"2026-12-19 {m}")
         day = json.loads((self.cache / "notify" / "digest.json").read_text())["2026-12-19"]
-        self.assertEqual(day["slack"]["attempts"], 3)  # at most three, then no more
+        self.assertEqual(day[key]["attempts"], 3)  # at most three, then no more
         self.assertEqual(len(self.hooks()), 3)
         self.tick("2026-12-19 07:25")
         self.assertEqual(len(self.hooks()), 3)
@@ -1053,7 +1064,8 @@ class Quiet(Base):
         self.assertEqual(len(self.hooks()), 1)
         self.tick("2026-12-19 07:10")
         self.assertEqual((len(self.po()), len(self.hooks())), (1, 1))
-        self.assertEqual(json.loads((self.cache / "notify" / "held.json").read_text())[0]["listed"], ["pushover", "slack"])
+        self.assertEqual(json.loads((self.cache / "notify" / "held.json").read_text())[0]["listed"],
+                         ["pushover", f"slack:@{self.repo}"])
 
     def test_the_digest_uses_the_first_repos_settings(self):
         repo2 = self.tmp / "repo2"
@@ -1229,6 +1241,236 @@ class Event(Base):
         N.alert(self.tmp / "no-such-task", 1)
         N.event({"key": "x"}, "STALLED", "x")
         N.event({}, "STALLED", "x")
+
+
+TICKER = """
+import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import tempo_notify as N
+by = json.loads(os.environ["QA_BY"])
+N.settings_for = lambda r: {"notify": by[str(Path(r).resolve())], "files": [], "warnings": [], "error": None,
+                            "project": str(Path(r).resolve())}
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.005)
+N._AT = sys.argv[3]
+N.cmd_tick(say=lambda *_: None)
+"""
+
+
+class Scope(Base):
+    """Two projects, two Slack destinations: every Slack send goes to the task's own destination only."""
+    DAY = "2026-12-19"
+
+    def setUp(self):
+        super().setUp()
+        self.repos, self.by = {}, {}
+        for name, dest in (("a", "acme"), ("b", "beta"), ("c", None), ("d", "acme")):
+            r = self.tmp / name
+            r.mkdir()
+            subprocess.run(["git", "init", "-q", str(r)], check=True)
+            n = copy.deepcopy(BASE)
+            n["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+            if dest:
+                n["slack"]["webhook_url"] = f"{self.base}/hooks/{dest[0].upper()}"
+                n["slack"]["destination"] = dest
+            self.repos[name], self.by[str(r.resolve())] = r, n
+        self.fake = lambda r: {"notify": self.by[str(Path(r).resolve())], "files": [], "warnings": [], "error": None,
+                               "project": str(Path(r).resolve())}
+        p = mock.patch.object(N, "settings_for", self.fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tasks(self, names="abcd", since=NOW0):
+        self.d = {n: self.task(f"T-{n.upper()}", since=since, repo=self.repos[n]) for n in names}
+
+    def slack(self, path=None):
+        return [r for r in self.reqs() if r["path"].startswith("/hooks") and (path is None or r["path"] == path)]
+
+    def text(self, r):
+        return json.dumps(r.get("json") or r.get("form") or r)
+
+    def digest_day(self, day=None):
+        return json.loads((self.cache / "notify" / "digest.json").read_text())[day or self.DAY]
+
+    def test_slack_key(self):
+        a = self.fake(self.repos["a"])
+        self.assertEqual(N.slack_key(a), "slack:acme")
+        self.assertIsNone(N.slack_key(self.fake(self.repos["c"])))
+        inline = {"notify": {**copy.deepcopy(BASE), "slack": {**BASE["slack"], "webhook_url": "http://x/hooks/S"}},
+                  "project": "/p"}
+        self.assertEqual(N.slack_key(inline), "slack:@/p")
+        self.assertNotIn("hooks", N.slack_key(inline))
+        off = copy.deepcopy(a)
+        off["notify"]["enabled"] = False
+        self.assertIsNone(N.slack_key(off))
+
+    def test_each_repos_alert_goes_to_its_own_slack_destination(self):
+        self.tasks("abc")
+        self.at(NOW0)
+        for n in "abc":
+            self.alert(self.d[n])
+        (ra,), (rb,) = self.slack("/hooks/A"), self.slack("/hooks/B")
+        self.assertIn("T-A", self.text(ra))
+        self.assertIn("T-B", self.text(rb))
+        self.assertEqual(len(self.slack()), 2)
+        self.assertFalse([r for r in self.slack() if "T-C" in self.text(r)])
+        self.assertEqual(len(self.po()), 3)
+        self.assertEqual(len(self.banners()), 3)
+
+    def test_the_slack_queue_line_counts_its_own_destination_only(self):
+        self.tasks()
+        self.at(NOW0)
+        self.alert(self.d["a"])
+        (ra,) = self.slack("/hooks/A")
+        self.assertIn("2 waiting, oldest", self.text(ra))
+        for t in ("T-B", "T-C"):
+            self.assertNotIn(t, self.text(ra))
+        (pm,) = self.po()
+        self.assertIn("4 waiting, oldest", pm["form"]["message"])
+
+    def test_reminders_and_catch_up_go_to_their_own_destination(self):
+        self.tasks()
+        # the day's digests went out already: a tick after quiet_hours.end holds every step for the digest until then
+        (self.cache / "notify").mkdir(parents=True)
+        (self.cache / "notify" / "digest.json").write_text(json.dumps({"2026-12-18": {
+            k: {"state": "sent", "attempts": 1} for k in ("pushover", "slack:acme", "slack:beta")}}))
+        self.tick(at(5))
+        self.assertEqual(len(self.slack("/hooks/A")), 2)
+        self.assertEqual(len(self.slack("/hooks/B")), 1)
+        self.assertEqual(sorted(t for t in ("T-A", "T-D") for r in self.slack("/hooks/A") if f"TEMPO {t}:" in self.text(r)),
+                         ["T-A", "T-D"])
+        self.assertIn("T-B", self.text(self.slack("/hooks/B")[0]))
+        self.assertFalse([r for r in self.slack() if "T-C" in self.text(r)])
+        self.assertEqual(len(self.po()), 4)
+        self.tick(at(16))
+        self.assertEqual((len(self.slack("/hooks/A")), len(self.slack("/hooks/B"))), (4, 2))
+        rem = self.slack("/hooks/A")[2:] + self.slack("/hooks/B")[1:]
+        self.assertTrue(all("(waiting 16 min)" in self.text(r) for r in rem), [self.text(r) for r in rem])
+        self.assertFalse([r for r in self.slack() if "T-C" in self.text(r)])
+        self.assertEqual(len(self.po()), 8)
+
+    def test_a_fleet_event_goes_to_its_repos_destination(self):
+        self.at(NOW0)
+        N.event({"key": "QA-B", "cwd": str(self.repos["b"])}, "FAILED", "worker QA-B failed")
+        N.event({"key": "QA-C", "cwd": str(self.repos["c"])}, "FAILED", "worker QA-C failed")
+        (rb,) = self.slack()
+        self.assertEqual(rb["path"], "/hooks/B")
+        self.assertIn("TEMPO fleet QA-B", self.text(rb))
+        self.assertEqual(len(self.po()), 2)
+
+    def held_night(self):
+        self.tasks(since="2026-12-18 23:10")
+        self.at("2026-12-18 23:10")
+        for n in "abcd":
+            self.alert(self.d[n])
+        self.at("2026-12-18 23:30")
+        N.event({"key": "QA-B", "cwd": str(self.repos["b"])}, "FAILED", "worker QA-B failed")
+        self.assertEqual(self.reqs(), [])
+
+    def test_one_digest_per_destination_lists_only_its_repos(self):
+        self.held_night()
+        self.tick(f"{self.DAY} 07:05")
+        (ra,), (rb,) = self.slack("/hooks/A"), self.slack("/hooks/B")
+        self.assertEqual(len(self.slack()), 2)
+        ta, tb = self.text(ra), self.text(rb)
+        self.assertIn("TEMPO digest", ta)
+        for t in ("T-A", "T-D"):
+            self.assertIn(t, ta)
+        for t in ("T-B", "T-C", "QA-B"):
+            self.assertNotIn(t, ta)
+        for t in ("T-B", "QA-B"):
+            self.assertIn(t, tb)
+        for t in ("T-A", "T-C", "T-D"):
+            self.assertNotIn(t, tb)
+        self.assertIn("2 waiting", ta)
+        (pm,) = self.po()
+        for t in ("T-A", "T-B", "T-C", "T-D", "QA-B"):
+            self.assertIn(t, pm["form"]["message"])
+        day = self.digest_day()
+        self.assertEqual({k: v["state"] for k, v in day.items()}, {"pushover": "sent", "slack:acme": "sent", "slack:beta": "sent"})
+        self.assertFalse([k for k in day if "hooks" in k])
+        held = json.loads((self.cache / "notify" / "held.json").read_text())
+        self.assertEqual(sorted(held[0]["listed"]), ["pushover", "slack:beta"])
+        self.tick(f"{self.DAY} 07:10")
+        self.assertEqual((len(self.slack()), len(self.po())), (2, 1))  # the held steps stay covered by the digest
+
+    def test_a_failing_destination_fails_alone_and_retries_alone(self):
+        self.held_night()
+        self.mode("http-500", only="/hooks/A")
+        self.tick(f"{self.DAY} 07:05")
+        day = self.digest_day()
+        self.assertEqual((day["slack:acme"]["state"], day["slack:acme"]["attempts"], day["slack:beta"]["state"]),
+                         ("failed", 1, "sent"))
+        self.assertEqual(day["pushover"]["state"], "sent")
+        self.mode("ok")
+        n_b = len(self.slack("/hooks/B"))
+        self.tick(f"{self.DAY} 07:10")
+        self.assertEqual(len(self.slack("/hooks/A")), 2)
+        self.assertEqual(len(self.slack("/hooks/B")), n_b)
+        self.assertEqual(self.digest_day()["slack:acme"]["state"], "sent")
+        self.assertEqual(self.digest_day()["slack:acme"]["attempts"], 2)
+        held = json.loads((self.cache / "notify" / "held.json").read_text())
+        self.assertEqual(sorted(held[0]["listed"]), ["pushover", "slack:beta"])
+
+    def test_a_failing_alert_fails_only_its_own_destination(self):
+        self.tasks("ab")
+        self.mode("http-500", only="/hooks/A")
+        self.at(NOW0)
+        self.alert(self.d["a"])
+        self.alert(self.d["b"])
+        self.assertTrue(self.via(self.d["a"], "slack", "alert")[0][2].startswith("failed:"))
+        self.assertEqual(self.via(self.d["b"], "slack", "alert"), [("alert", "slack", "ok")])
+
+    def test_two_concurrent_ticks_send_one_digest_per_destination(self):
+        self.held_night()
+        script = self.tmp / "ticker.py"
+        script.write_text(TICKER)
+        env = {**self.env, "QA_BY": json.dumps(self.by)}
+        for day, order in (("2026-12-19", (0, 1)), ("2026-12-20", (1, 0))):
+            gate = self.tmp / f"go-{day}"
+            ps = [subprocess.Popen([sys.executable, str(script), str(SCRIPTS), str(gate), f"{day} 07:05"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in (0, 1)]
+            gate.write_text("go")
+            for i in order:
+                out, err = ps[i].communicate(timeout=60)
+                self.assertEqual(ps[i].returncode, 0, err)
+            self.assertEqual({k: v["state"] for k, v in self.digest_day(day).items()},
+                             {"pushover": "sent", "slack:acme": "sent", "slack:beta": "sent"})
+            digests = [r for r in self.slack() if "TEMPO digest" in self.text(r)]
+            self.assertEqual((len([r for r in digests if r["path"] == "/hooks/A"]),
+                              len([r for r in digests if r["path"] == "/hooks/B"])),
+                             (1, 1) if day == "2026-12-19" else (2, 2), day)
+            self.assertEqual(len([r for r in self.po() if r["form"]["title"] == "TEMPO digest"]),
+                             1 if day == "2026-12-19" else 2)
+
+    def test_the_test_command_names_the_destination(self):
+        out = []
+        self.assertEqual(N.cmd_test(self.repos["a"], say=out.append), 0)
+        self.assertIn("slack (webhook, destination acme): OK", out)
+        self.assertEqual(len(self.slack("/hooks/A")), 1)
+        out = []
+        N.cmd_test(self.repos["c"], say=out.append)
+        self.assertFalse([l for l in out if l.startswith("slack")], out)
+        self.assertEqual(len(self.slack()), 1)
+
+    def test_list_shows_each_waits_destination(self):
+        self.tasks()
+        out = []
+        N.cmd_list(True, say=out.append)
+        rows = {r["task"]: r["slack"] for r in json.loads("\n".join(out))["waits"]}
+        self.assertEqual(rows, {"T-A": "acme", "T-B": "beta", "T-C": None, "T-D": "acme"})
+        out = []
+        N.cmd_list(False, say=out.append)
+        ends = {l.split()[0]: l.split()[-1] for l in out}
+        self.assertEqual(ends["T-A"], "slack:acme")
+        self.assertEqual(ends["T-B"], "slack:beta")
+        self.assertFalse([w for w in out if w.startswith("T-C") and "slack:" in w])
+        inline = self.by[str(self.repos["c"].resolve())]
+        inline["slack"]["webhook_url"] = f"{self.base}/hooks/Z"
+        out = []
+        N.cmd_list(True, say=out.append)
+        self.assertEqual({r["task"]: r["slack"] for r in json.loads("\n".join(out))["waits"]}["T-C"], "inline")
 
 
 if __name__ == "__main__":

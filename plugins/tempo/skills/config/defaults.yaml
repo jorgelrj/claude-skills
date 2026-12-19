@@ -133,8 +133,9 @@ notify:                   # alerts when a run waits on you; secrets go in ~/.con
     emergency_retry_seconds: 300   # emergency priority: seconds between repeats
     emergency_expire_seconds: 3600 # emergency priority: seconds until Pushover stops repeating
   slack:
-    enabled: true         # on once webhook_url, or bot_token and channel, are set
-    webhook_url: null     # secret
+    enabled: true         # on once a destination is named, or webhook_url, or bot_token and channel, are set
+    destination: null     # the name of a Slack destination in the user notify file (slack_destinations); no secret, a committed file may carry it
+    webhook_url: null     # secret; an inline one is this repo's own destination (config.local.yaml or an env ref)
     bot_token: null       # secret
     channel: null         # a channel id, or a user id for a direct message; used with bot_token
     mention: null         # a Slack member ID, e.g. U123ABC; TEMPO adds the mention markup itself

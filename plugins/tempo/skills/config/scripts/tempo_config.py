@@ -17,14 +17,15 @@ Files, later wins:
                                       docs.home and docs.adr too (they resolve to toplevel-relative folders)
   5c. the user notify file            ~/.config/tempo/notify.yaml ($XDG_CONFIG_HOME/tempo/notify.yaml; $TEMPO_NOTIFY_FILE
                                       overrides both): the keys of the notify: section at its top level, secrets
-                                      included. Read after the repo layers, before the machine file
+                                      included, except Slack: its slack_destinations are named Slack targets a repo
+                                      names with notify.slack.destination, and its top-level slack block is the
+                                      destination named default. Read after the repo layers, before the machine file
                                       An error in it fails check and notify-settings only; any other command, resolve included, drops
                                       the layer and prints a WARN line on stderr
   6. <repo>/.tempo/config.local.yaml  this machine's own overrides (git-ignored; a linked worktree without one
                                       uses the main checkout's), e.g. limits.max_parallel_builders: 1
-  7. env TEMPO_PUSHOVER_USER_KEY, TEMPO_PUSHOVER_APP_TOKEN, TEMPO_SLACK_WEBHOOK_URL, TEMPO_SLACK_BOT_TOKEN and
-     TEMPO_SLACK_CHANNEL set notify.pushover.user_key, .app_token, notify.slack.webhook_url, .bot_token and .channel,
-     over every file
+  7. env TEMPO_PUSHOVER_USER_KEY and TEMPO_PUSHOVER_APP_TOKEN set notify.pushover.user_key and .app_token over
+     every file. The TEMPO_SLACK_* variables are not read: Slack is set per repo (a WARN names each one set)
 
 Run with `uv run tempo_config.py ...` (installs pyyaml and jsonschema on the fly)
 or `python3 tempo_config.py ...` when both are installed.
@@ -146,11 +147,16 @@ Commands:
                                          flag: CHANGED (value differs from the record), GUESS, UNRECORDED or -
   record  --source S KEY ... [--note N]  record each key's resolved value and where it came from in
                                          .tempo/init-answers.yaml; an unchanged entry keeps its date
-  notify-settings [--reveal]             print, as JSON, {notify, files, sources, warnings}: the merged notify: block
+  notify-destinations                    print, as JSON, {file, destinations, errors}: each Slack destination of the user
+                                         notify file (slack_destinations, and its slack block as default) with its mode
+                                         (webhook, bot or null), enabled and where its secrets come from; never a secret.
+                                         Exit 0 also for a missing or broken file (errors says why); ignores --repo
+  notify-settings [--reveal]             print, as JSON, {notify, files, sources, warnings, project}: the merged notify: block
                                          (each secret as "<set>" unless --reveal, which only the notifier passes, through
                                          a pipe), the files read, where each set secret came from (file:<path>,
-                                         env:<VAR> or envref:<NAME>) and warnings (the user notify file readable by
-                                         others). With no repo at --repo or the working directory it merges the defaults,
+                                         env:<VAR> or envref:<NAME>), warnings (the user notify file readable by
+                                         others, a Slack destination the file lacks, a TEMPO_SLACK_* variable that is set but
+                                         not read) and project (the repo root, else the workspace root). With no repo at --repo or the working directory it merges the defaults,
                                          the user notify file and the env only. An invalid file or an unset ${env:NAME}:
                                          the file and key on stderr, exit 1
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
@@ -210,9 +216,10 @@ REPO_DOC_KEYS = ("home", "adr", "update")  # per repo: never in a workspace file
 HOME_MARK = re.compile(r"<!--\s*tempo-docs:\s*refreshed\s+[0-9a-fA-F]{7,40}\s+\d{4}-\d{2}-\d{2}\s*-->")  # the /tempo:docs stamp line (docs skill 1.4)
 BUILDING_MARK = re.compile(r"<!--\s*tempo-docs:\s*building\s*-->")  # a build in progress: the home is not active yet
 NOTIFY_SECRETS = (("pushover", "user_key"), ("pushover", "app_token"), ("slack", "webhook_url"), ("slack", "bot_token"))
-NOTIFY_ENV = {"TEMPO_PUSHOVER_USER_KEY": ("pushover", "user_key"), "TEMPO_PUSHOVER_APP_TOKEN": ("pushover", "app_token"),
-              "TEMPO_SLACK_WEBHOOK_URL": ("slack", "webhook_url"), "TEMPO_SLACK_BOT_TOKEN": ("slack", "bot_token"),
-              "TEMPO_SLACK_CHANNEL": ("slack", "channel")}
+NOTIFY_ENV = {"TEMPO_PUSHOVER_USER_KEY": ("pushover", "user_key"), "TEMPO_PUSHOVER_APP_TOKEN": ("pushover", "app_token")}
+SLACK_ENV_UNREAD = ("TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL")  # read before 0.49.0; a WARN now
+SLACK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SLACK_KEYS = ("webhook_url", "bot_token", "channel", "mention")
 ENV_REF = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
@@ -296,13 +303,26 @@ def notify_file():
 
 
 def validate_notify_file(data, path):
-    """The user notify file holds the keys of notify: at its top level. Return 'path: key: message' strings."""
+    """The user notify file holds the keys of notify: at its top level, and slack_destinations. Return
+    'path: key: message' strings that never quote a value."""
     full = schema()
-    validator = jsonschema.Draft202012Validator({"$schema": full["$schema"], "$defs": full["$defs"], "$ref": "#/$defs/notify"})
+    rest = {k: v for k, v in data.items() if k != "slack_destinations"}
     out = []
-    for err in sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.absolute_path]):
-        loc = ".".join(str(p) for p in err.absolute_path) or "(top)"
-        out.append(f"{path}: {loc}: {rule_text(err)}")
+    named = data.get("slack_destinations")
+    if isinstance(named, dict):  # a name YAML reads as a bool or a number (off, on, 123) is no string: the pattern skips it
+        for k in named:
+            if not isinstance(k, str):
+                out.append(f"{path}: slack_destinations: name '{k}' does not match {SLACK_NAME.pattern}")
+    for ref, doc, prefix in (("notify", rest, ""), ("slackDestinations", data.get("slack_destinations"), "slack_destinations")):
+        if ref == "slackDestinations" and "slack_destinations" not in data:
+            continue
+        validator = jsonschema.Draft202012Validator({"$schema": full["$schema"], "$defs": full["$defs"], "$ref": f"#/$defs/{ref}"})
+        for err in sorted(validator.iter_errors(doc), key=lambda e: [str(p) for p in e.absolute_path]):
+            loc = ".".join([p for p in (prefix,) if p] + [str(p) for p in err.absolute_path]) or "(top)"
+            if "propertyNames" in err.relative_schema_path and isinstance(err.instance, str):
+                out.append(f"{path}: {loc}: name '{err.instance}' {rule_text(err)}")  # the name is no secret
+            else:
+                out.append(f"{path}: {loc}: {rule_text(err)}")
     return out
 
 
@@ -360,6 +380,12 @@ def notify_layer(holder, path, srcs, errors, ctx):
     block = holder.get("notify") if isinstance(holder, dict) else None
     if not isinstance(block, dict):
         return
+    slack = block.get("slack")
+    if isinstance(slack, dict):  # the last layer that names a destination or sets a secret decides which one the repo uses
+        if slack.get("destination"):
+            block["slack"] = slack = {**slack, "webhook_url": None, "bot_token": None, "channel": None}
+        elif slack.get("webhook_url") or slack.get("bot_token"):
+            block["slack"] = slack = {**slack, "destination": None}
     for ch, key in NOTIFY_SECRETS:
         sub = block.get(ch)
         if isinstance(sub, dict) and key in sub:
@@ -369,9 +395,84 @@ def notify_layer(holder, path, srcs, errors, ctx):
             elif isinstance(v, str):
                 m = ENV_REF.fullmatch(v)
                 srcs[f"{ch}.{key}"] = f"envref:{m.group(1)}" if m else f"file:{path}"
+    if isinstance(slack, dict):  # channel and mention hold no secret: only an env reference is noted, to know a variable is read
+        for key in ("channel", "mention"):
+            m = ENV_REF.fullmatch(slack[key]) if isinstance(slack.get(key), str) else None
+            if m:
+                srcs[f"slack.{key}"] = f"envref:{m.group(1)}"
+            elif key in slack:
+                srcs.pop(f"slack.{key}", None)
+    if isinstance(slack, dict):  # an unset ${env:NAME} costs this layer's key only: null, and the name kept for a WARN
+        for key in SLACK_KEYS:
+            if key not in slack:
+                continue
+            srcs.pop(f"unset.slack.{key}", None)  # a layer that sets the key (null included) clears an earlier record
+            v = slack[key]
+            missing = [n for n in ENV_REF.findall(v) if n not in os.environ] if isinstance(v, str) else []
+            if missing:
+                block["slack"] = slack = {**slack, key: None}
+                srcs[f"unset.slack.{key}"] = missing[0]
     errs = []
     holder["notify"] = interpolate(block, ctx, "notify", errs)
     errors.extend(f"{path}: {e}" for e in errs)
+
+
+def slack_still_sends(notify):
+    """Whether Slack still sends for a resolved notify block: notify and notify.slack are not off and a mode is left
+    (bot_token with channel, or webhook_url)."""
+    slack = (notify or {}).get("slack") or {}
+    return ((notify or {}).get("enabled") is not False and slack.get("enabled") is not False
+            and bool(slack.get("webhook_url") or (slack.get("bot_token") and slack.get("channel"))))
+
+
+def unset_tail(merged, project):
+    return f"Slack is sent for {project} without it" if slack_still_sends(merged.get("notify")) else f"nothing is sent to Slack for {project}"
+
+
+def slack_destination(name, dest, path, errors, ctx):
+    """A named destination of the user notify file (or its legacy slack block, as default): the destination with every
+    key present, and where each secret comes from (file:<path> or envref:<NAME>). Its ${env:NAME} values are filled here.
+    A key whose ${env:NAME} is unset is null, and the entry's "unset" maps that key to the name: it costs this
+    destination that key, never a finding that drops the file. name is the key the findings use."""
+    srcs = {}
+    for key in SLACK_KEYS:
+        v = dest.get(key)
+        if isinstance(v, str):
+            m = ENV_REF.fullmatch(v)
+            if m:
+                srcs[f"slack.{key}"] = f"envref:{m.group(1)}"
+            elif key in ("webhook_url", "bot_token"):  # channel and mention are no secrets: only an env reference is noted
+                srcs[f"slack.{key}"] = f"file:{path}"
+    unset, filled = {}, {}
+    for key, v in dest.items():
+        missing = [n for n in ENV_REF.findall(v) if n not in os.environ] if isinstance(v, str) else []
+        if missing:
+            unset[key] = missing[0]
+            filled[key] = None
+        else:
+            errs = []
+            filled[key] = interpolate(v, ctx, f"{name}.{key}", errs)
+            errors.extend(f"{path}: {e}" for e in errs)
+    return {"slack": {"enabled": True, **{k: None for k in SLACK_KEYS}, **filled}, "sources": srcs, "unset": unset, "where": name}
+
+
+def split_notify_file(data, path, ctx, errors, warns):
+    """The user notify file's parts: (the layer merged into every repo, the Slack destinations). The layer is the file
+    without its slack and slack_destinations, plus slack.enabled false when the legacy slack block says so. The
+    destinations are {name: {"slack": {...}, "sources": {...}}}; the legacy block is the one named default unless
+    slack_destinations has a default."""
+    layer = {k: v for k, v in data.items() if k not in ("slack", "slack_destinations")}
+    legacy = data.get("slack") if isinstance(data.get("slack"), dict) else None
+    if legacy is not None and legacy.get("enabled") is False:
+        layer["slack"] = {"enabled": False}
+    named = data.get("slack_destinations") if isinstance(data.get("slack_destinations"), dict) else {}
+    dests = {name: slack_destination(f"slack_destinations.{name}", d or {}, path, errors, ctx) for name, d in named.items()}
+    if legacy and (legacy.get("webhook_url") or legacy.get("bot_token")):  # a block with no secret is no destination
+        if "default" in dests:
+            warns.append(f"WARN: {path}: slack: ignored, slack_destinations.default is set")
+        else:
+            dests["default"] = slack_destination("slack", {k: v for k, v in legacy.items() if k != "destination"}, path, errors, ctx)
+    return layer, dests
 
 
 def redact_notify(cfg):
@@ -1020,6 +1121,66 @@ def interpolate(value, ctx, where, errors, warnings=None):
     return value
 
 
+def notify_destinations():
+    """{file, destinations, errors} for the user notify file: each named Slack destination (the legacy slack block as
+    default) with its mode, whether it is on and where its secrets come from. Never a value of a secret."""
+    path = notify_file()
+    out = {"file": str(path), "destinations": {}, "errors": []}
+    if not path.is_file():
+        out["errors"].append(f"{path}: no such file")
+        return out
+    data, err = load_notify_yaml(path)
+    errs = [err] if err else validate_notify_file(data, path)
+    if errs:  # a file or schema error empties the map
+        out["errors"] = errs
+        return out
+    _, dests = split_notify_file(data, path, {"workspace": None, "repo": None}, out["errors"], [])
+    for name, entry in dests.items():  # an unset ${env:NAME} costs that destination its secret, not the others their place
+        out["errors"] += [f"{path}: {entry['where']}.{k}: environment variable {n} is not set" for k, n in entry["unset"].items()]
+        s = dict(entry["slack"])
+        job = dict(s)  # the scheduled job has no variable: every env-referenced key is null there
+        for key in ("webhook_url", "bot_token"):
+            src = entry["sources"].get(f"slack.{key}", "")
+            if src.startswith("envref:") and not os.environ.get(src[7:]):
+                s[key] = None
+        for key in SLACK_KEYS:
+            if entry["sources"].get(f"slack.{key}", "").startswith("envref:"):
+                job[key] = None
+        mode_of = lambda x: "bot" if x.get("bot_token") and x.get("channel") else "webhook" if x.get("webhook_url") else None
+        out["destinations"][name] = {"mode": mode_of(s), "job_mode": mode_of(job), "enabled": s.get("enabled") is not False,
+                                     "sources": entry["sources"]}
+    return out
+
+
+def resolve_slack_destination(merged, info, nsrc, upath):
+    """After the merge: a repo whose notify.slack.destination names a destination of the user file gets that
+    destination's webhook, bot, channel and mention (and its secret sources); enabled is the repo's AND the
+    destination's. An unknown name leaves no secret and adds a WARN."""
+    slack = (merged.get("notify") or {}).get("slack")
+    name = slack.get("destination") if isinstance(slack, dict) else None
+    if not name:
+        return
+    for key in ("webhook_url", "bot_token"):
+        nsrc.pop(f"slack.{key}", None)
+    entry = info["_slack_destinations"].get(name)
+    if entry is None:
+        for key in ("webhook_url", "bot_token", "channel"):
+            slack[key] = None
+        project = info.get("repo") or info.get("workspace") or "this folder"
+        info["_notify_warns"].append(f"WARN: notify.slack.destination: no Slack destination '{name}' in {upath}: "
+                                     f"nothing is sent to Slack for {project}")
+        return
+    dest = entry["slack"]
+    project = info.get("repo") or info.get("workspace") or "this folder"
+    for key in SLACK_KEYS:
+        slack[key] = dest.get(key)
+    slack["enabled"] = slack.get("enabled") is not False and dest.get("enabled") is not False
+    nsrc.update(entry["sources"])
+    for key, var in entry.get("unset", {}).items():  # after enabled is merged: the tail follows what still sends
+        info["_notify_warns"].append(f"WARN: Slack destination '{name}': {key} comes from ${{env:{var}}}, which is not set: "
+                                     f"{unset_tail(merged, project)}")
+
+
 def resolve(repo_arg):
     """Return (config, info). info lists the files used and warnings."""
     start = Path(repo_arg or ".").resolve()
@@ -1107,17 +1268,24 @@ def resolve(repo_arg):
             info["files"].append(str(ppath))
     upath = notify_file()  # the user's notify file: after the repo layers, before this machine's config.local.yaml
     info["_notify_errors"] = []  # its own list: a typo in an optional notification file stops no other command
+    info["_slack_destinations"] = {}  # the user file's named Slack destinations (and its legacy slack block as default)
+    info["_notify_warns"] = []  # WARN lines, prefix included, that only notify-settings and check print
     if upath.is_file():
         uc, uerr = load_notify_yaml(upath)
         uerrs = [uerr] if uerr else validate_notify_file(uc, upath)
-        layer, usrc = {"notify": uc}, dict(nsrc)
+        usrc, udests, uwarns = dict(nsrc), {}, []
+        layer = {}
         if not uerrs:
+            rest, udests = split_notify_file(uc, upath, nctx, uerrs, uwarns)
+            layer = {"notify": rest}
             notify_layer(layer, upath, usrc, uerrs, nctx)
         if uerrs:  # the layer is left out whole
             info["_notify_errors"] = uerrs
         else:
             nsrc.clear()
             nsrc.update(usrc)
+            info["_slack_destinations"] = udests
+            info["_notify_warns"] += uwarns
             labeled.append(("local", copy.deepcopy(layer)))
             layers_after_tc.append(layer)
         info["files"].append(str(upath))
@@ -1184,13 +1352,36 @@ def resolve(repo_arg):
         errors += adr_home_clash(merged["docs"])
     ctx ={"workspace": info["workspace"], "repo": info["repo"]}
     merged = interpolate(merged, ctx, "", errors, info["warnings"])
+    read = {v for e in info["_slack_destinations"].values() for v in e["sources"].values()}
+    read |= {v for k, v in nsrc.items() if k.startswith("slack.")}  # a ${env:VAR} the repo's own Slack setting reads
+    resolve_slack_destination(merged, info, nsrc, upath)
+    named = ((merged.get("notify") or {}).get("slack") or {}).get("destination")
+    project = info.get("repo") or info.get("workspace") or "this folder"
+    info["_slack_env"] = {}  # key -> variable name of the resolved Slack: the destination's, else the repo's own
+    if named:
+        dentry = info["_slack_destinations"].get(named)
+        for key in SLACK_KEYS:
+            src = ((dentry or {}).get("sources") or {}).get(f"slack.{key}", "")
+            if src.startswith("envref:"):
+                info["_slack_env"][key] = src[7:]
+    else:
+        for key in SLACK_KEYS:
+            if nsrc.get(f"unset.slack.{key}"):
+                info["_notify_warns"].append(f"WARN: notify.slack.{key} comes from ${{env:{nsrc[f'unset.slack.{key}']}}}, "
+                                             f"which is not set: {unset_tail(merged, project)}")
+            if nsrc.get(f"slack.{key}", "").startswith("envref:"):
+                info["_slack_env"][key] = nsrc[f"slack.{key}"][7:]
+    for var in SLACK_ENV_UNREAD:  # Slack is set per repo: a variable that used to set it for every repo only warns now
+        if os.environ.get(var) and f"envref:{var}" not in read:
+            info["_notify_warns"].append(f"WARN: {var} is not read: Slack is set per repo; name a destination of {upath} "
+                                         f"in the repo and put ${{env:{var}}} in that destination")
     for var, (ch, key) in NOTIFY_ENV.items():  # env wins over every file; an empty variable is no override
         if os.environ.get(var):
             merged.setdefault("notify", {}).setdefault(ch, {})[key] = os.environ[var]
             if (ch, key) in NOTIFY_SECRETS:  # sources names secrets only: the channel is no secret
                 nsrc[f"{ch}.{key}"] = f"env:{var}"
-    info["_notify_sources"] = {k: v for k, v in nsrc.items()
-                               if (merged.get("notify", {}).get(k.split(".")[0], {}) or {}).get(k.split(".")[1]) is not None}
+    info["_notify_sources"] = {k: v for k, v in nsrc.items() if tuple(k.split(".")) in NOTIFY_SECRETS
+                               and (merged.get("notify", {}).get(k.split(".")[0], {}) or {}).get(k.split(".")[1]) is not None}
     if ws and not repo:
         info["repos"] = [{"name": n, "path": str((ws_root / ws["repos"][n]["path"]).resolve()),
                           "depends_on": ws["repos"][n].get("depends_on", []) or []}
@@ -2406,6 +2597,7 @@ def main(argv=None):
     rc.add_argument("--source", required=True, choices=INIT_SOURCES)
     rc.add_argument("--note", help="why: the evidence for a detected value, or what a guess rests on")
     ns = add("notify-settings"); ns.add_argument("--reveal", action="store_true", help="print the secrets (the notifier only)")
+    add("notify-destinations")
     mh = add("machine"); mh.add_argument("--format", choices=["lines", "json"], default="lines")
     a = p.parse_args(argv)
 
@@ -2441,6 +2633,8 @@ def main(argv=None):
                 info["warnings"].append(info["_notify_perm"])
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
+            for w in info["_notify_warns"]:  # already carry their WARN: prefix
+                print(w)
             print("PASS: " + ", ".join(info["files"])); return 0
 
         if a.cmd == "tickets":
@@ -2506,9 +2700,16 @@ def main(argv=None):
             for w in info["warnings"]:
                 sys.stderr.write("WARN: " + w + "\n")
             warns = ["WARN: " + info["_notify_perm"]] if info.get("_notify_perm") else []
+            warns += info["_notify_warns"]
             block = cfg.get("notify", {}) if a.reveal else redact_notify(cfg).get("notify", {})
             print(json.dumps({"notify": block, "files": info["files"], "sources": info["_notify_sources"],
-                              "warnings": warns}, indent=2, ensure_ascii=False))
+                              "warnings": warns, "project": info.get("repo") or info.get("workspace"),
+                              "slack_env": info["_slack_env"]},
+                             indent=2, ensure_ascii=False))
+            return 0
+
+        if a.cmd == "notify-destinations":
+            print(json.dumps(notify_destinations(), indent=2, ensure_ascii=False))
             return 0
 
         cfg, info = resolve(a.repo)

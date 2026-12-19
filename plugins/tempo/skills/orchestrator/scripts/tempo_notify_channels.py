@@ -102,10 +102,12 @@ def active(settings):
 def label(channel, settings):
     if channel == "slack":
         mode = slack_mode(settings)
+        dest = _sec(settings, "slack").get("destination")
+        tail = f", destination {dest}" if _set(dest) else ""
         if mode == "bot":
             target = str(_sec(settings, "slack")["channel"])
-            return f"slack (bot, DM to {target})" if target[:1] in ("U", "W") else f"slack (bot, channel {target})"
-        return "slack (webhook)"
+            return f"slack (bot, DM to {target}{tail})" if target[:1] in ("U", "W") else f"slack (bot, channel {target}{tail})"
+        return f"slack (webhook{tail})"
     return channel
 
 
