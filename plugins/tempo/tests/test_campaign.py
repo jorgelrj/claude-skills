@@ -256,6 +256,45 @@ class Check(Base):
             self.assertIn(want, text)
         self.assertEqual(got[1]["waves"], {"A": 0, "B": 1, "C": 2, "D": 0})
 
+    def test_warns_for_an_item_already_in_qa_or_done(self):
+        for state in ({"status": "QA", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "in qa", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "Closed", "category": "done", "open_subtasks": 0}):
+            got, lines = self.check(self.plan([node("A", tracker_state=state)]))
+            self.assertTrue(got)
+            self.assertIn(f"WARN: A (A) is already {state['status']} with all its sub-tasks Done; "
+                          f"it may have nothing left to build", lines)
+            self.assertTrue([x for x in lines if x.startswith("CHECK: OK")])
+        r = subprocess.run([PY, str(SCRIPTS / "tempo_campaign.py"), "check",
+                            str(self.write_plan(self.plan([node("A", tracker_state=state)])))],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0)
+
+    def test_no_done_warning_when_open_subtasks_or_status_say_otherwise(self):
+        for state in (None, {"status": "QA", "category": "in-progress", "open_subtasks": 2},
+                      {"status": "QA", "category": "in-progress", "open_subtasks": None},
+                      {"status": "In Progress", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "To Do", "category": "todo", "open_subtasks": 0},
+                      {"status": "Done", "category": "done"}):
+            n = node("A") if state is None else node("A", tracker_state=state)
+            got, lines = self.check(self.plan([n]))
+            self.assertTrue(got, lines)
+            self.assertFalse([x for x in lines if "is already" in x], (state, lines))
+
+    def test_tracker_state_is_validated(self):
+        good = {"status": "QA", "category": "done", "open_subtasks": 0}
+        for field, bad in (("open_subtasks", "none"), ("open_subtasks", -1), ("open_subtasks", True),
+                           ("open_subtasks", 1.5), ("category", "finished"), ("status", 3)):
+            got, lines = self.check(self.plan([node("A", tracker_state={**good, field: bad})]))
+            self.assertIsNone(got, (field, bad))
+            self.assertTrue([x for x in lines if x.startswith(f"ERROR: A: tracker_state.{field}")], lines)
+            self.assertEqual(lines[-1], "CHECK: FAILED 1 errors")
+        got, lines = self.check(self.plan([node("A", tracker_state="QA")]))
+        self.assertIsNone(got)
+        self.assertTrue([x for x in lines if x.startswith("ERROR: A: tracker_state must be an object")], lines)
+        got, _ = self.check(self.plan([node("A", tracker_state={**good, "category": "?", "open_subtasks": None})]))
+        self.assertTrue(got)
+
     def test_type_and_enum_errors(self):
         plan = self.plan([node("A", lane="XL", flow="chore", weight=0, request="A --explain it"),
                           node("B", key="has space", priority="high", questions=[{"nope": 1}])],
@@ -1977,6 +2016,29 @@ class Body(Base):
         self.assertEqual(needs("DONE", "green"), [("merge", "A", [])])  # the supervisor sees the merge
         self.assertEqual(needs("CI-WAIT", "green", wait_kind="merge"), [("merge", "A", [])])  # fleet watches it
 
+    def test_node_row_shows_the_cost(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", runs=[{"start": 1, "usd": 1.25}])
+        self.tick()
+        out = self.run_main("status", "camp-1").splitlines()
+        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  $1.25  -  ci -")
+
+    def test_node_row_shows_the_pr_state(self):
+        base = {"id": "A", "status": "DONE", "weight": 2, "wave": 0, "key": "A", "reason": "", "usd": None}
+        url = "https://github.com/o/r/pull/9"
+
+        def row(prs, **kw):
+            return tc.node_line({**base, "prs": prs, **kw})
+        self.assertEqual(row([{"url": url, "state": "MERGED", "ci": "-"}]),
+                         f"  A  DONE  w2  wave 0  A  $-  {url}  ci merged")
+        self.assertEqual(row([{"url": url, "state": "CLOSED", "ci": "red"}]),
+                         f"  A  DONE  w2  wave 0  A  $-  {url}  ci closed")
+        for ci in ("green", "pending", "red", "none", "?"):
+            self.assertEqual(row([{"url": url, "state": "OPEN", "ci": ci}], usd=0.5),
+                             f"  A  DONE  w2  wave 0  A  $0.50  {url}  ci {ci}")
+        self.assertEqual(row([]), "  A  DONE  w2  wave 0  A  $-  -  ci -")
+
     def test_text_status(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
         self.tick()
@@ -1985,8 +2047,8 @@ class Body(Base):
         self.assertTrue(out[0].startswith("CAMPAIGN: camp-1  RUNNING  0/2 done  1 running  0 need you  w2/6  $-  "),
                         out)
         self.assertIn("ETA ", out[0])
-        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  -  ci -")
-        self.assertEqual(out[2], "  B  PENDING  w2  wave 1  B  -  ci -  after-pr A: no PR yet (RUNNING)")
+        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  $-  -  ci -")
+        self.assertEqual(out[2], "  B  PENDING  w2  wave 1  B  $-  -  ci -  after-pr A: no PR yet (RUNNING)")
         self.assertEqual(len(out), 3)  # no need: no NEED line
         self.fleet_set("A", status="WAITING", task_state={"status": "WAITING-ON-JORGE", "stage": "SPEC",
                                                           "waiting": "esc-1.md"},
@@ -2019,6 +2081,35 @@ class Body(Base):
         self.assertEqual(self.rec()["state"], "RUNNING")
         self.assertEqual(c["needs_you"][-1]["kind"], "campaign-orphaned")
         self.assertEqual(c["needs_you"][-1]["actions"], [{"label": "Repair", "fill": "/tempo:campaign repair camp-1"}])
+
+
+class Docs(unittest.TestCase):
+    def read(self, rel):
+        return (PLUGIN / rel).read_text(encoding="utf-8")
+
+    def step(self, n):
+        lines = self.read("commands/campaign.md").splitlines()
+        start = next(i for i, x in enumerate(lines) if x.startswith(f"{n}. "))
+        end = next((i for i in range(start + 1, len(lines)) if lines[i][:3].strip().rstrip(".").isdigit()
+                    and lines[i][0].isdigit()), len(lines))
+        return "\n".join(lines[start:end])
+
+    def test_step_10_names_the_monitor_ceiling(self):
+        s = self.step(10)
+        self.assertIn("30 minutes", s)
+        self.assertIn("normal", s)
+
+    def test_steps_3_and_7_fill_tracker_state(self):
+        self.assertIn("tracker_state", self.step(3))
+        self.assertIn("tracker_state", self.step(7))
+        self.assertIn("WARN", self.step(8))
+
+    def test_campaign_docs_name_the_new_cells(self):
+        d = self.read("docs/campaign.md")
+        self.assertIn("tracker_state", d)
+        self.assertIn("ci merged", d)
+        self.assertIn("tracker_state", tc.__doc__)
+        self.assertIn("ci merged", tc.__doc__)
 
 
 class Supervisor(Base):

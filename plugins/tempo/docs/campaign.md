@@ -44,7 +44,7 @@ Each edge says that one node waits on another. Its kind decides when the wait en
 
 A `plan` node has no PR: any edge from it is met when it is DONE. It is DONE once its plan is written: a plan-only task stops at GATE-PLAN (stage PLANNED) and waits there for a `build` that is yours to give, not the campaign's. So the campaign asks nothing at that gate and stops following the worker. Its session may stay open; build the plan later with `/tempo:resume <task-id> build` if you want it. An edge from a skipped node is met, and a `stack` edge from one starts the dependent on the base.
 
-`tempo_campaign.py check plan.json` refuses a cycle, an unknown node, a self edge, a second `stack` edge into a node, or a stack on a `plan` node. It warns about each inferred edge, about a key the fleet already runs, about a node heavier than `max_weight`, and about open questions.
+`tempo_campaign.py check plan.json` refuses a cycle, an unknown node, a self edge, a second `stack` edge into a node, or a stack on a `plan` node. It warns about each inferred edge, about a key the fleet already runs, about a node heavier than `max_weight`, about open questions, and about an item the tracker already shows done: a node's optional `tracker_state` (`status`, `category` todo, in-progress, done or `?`, `open_subtasks` an integer or null), which the session fills from the ticket read, says done (category `done`, or status `QA` or `In QA`) with `open_subtasks` 0 (`WARN: <id> (<key>) is already <status> with all its sub-tasks Done; it may have nothing left to build`; the plan stays valid and GATE-CAMPAIGN shows it). Unknown sub-tasks (null) give no warning, and a malformed `tracker_state` is an error. `check` reads no tracker.
 
 The estimate per node is its `estimate_hours`, else the median time of the fleet ledger's DONE runs of its lane (with at least 3), else `campaign.lane_hours`. The ETA is the longest remaining path through the plan. It ignores the cap and your merge waits, so read it as a floor.
 
@@ -138,11 +138,12 @@ The panel and the dashboard show a LIMIT campaign's window, percentage, reset ti
 
 ## Caps
 
-`campaign.max_usd` and `campaign.max_hours` stop new starts once reached; running nodes finish. The USD comes from the fleet's records, and only headless runs report it: hc and tmux workers count as `$-`, so on those backends `max_usd` counts nothing. `resume <ID> --max-usd N --max-hours N` raises a cap and goes on.
+`campaign.max_usd` and `campaign.max_hours` stop new starts once reached; running nodes finish. The USD comes from the fleet's records, and only headless runs report it: hc and tmux workers count as `$-`, so on those backends `max_usd` counts nothing, and their node rows show `$-` too. `resume <ID> --max-usd N --max-hours N` raises a cap and goes on.
 
 ## The progress view
 
-- `/tempo:campaign status` in the terminal: a line per campaign with done and total, running, needs, weight, USD, elapsed hours and ETA; with an ID, a line per node in wave order, then a `NEED:` line per thing that waits on you, with its question file or PR.
+- `/tempo:campaign status` in the terminal: a line per campaign with done and total, running, needs, weight, USD, elapsed hours and ETA; with an ID, a line per node in wave order (id, status, weight, wave, key, `$<usd>` or `$-`, PR url, `ci <word>`, reason), then a `NEED:` line per thing that waits on you, with its question file or PR.
+- The node row's cost is the node's USD from the fleet's runs (headless workers only; `$-` for hc and tmux and before a start). Its ci cell reads `merged` or `closed` when the first PR is, the CI word (green, pending, red, none, `?`) while it is open, and `-` with no PR read. A PR is read when the node parks at CI-WAIT, WAITING or DONE, so a running node shows `ci -`; after the merge the row reads `ci merged`.
 - The panel's Campaign tab (hotkey `c`) and the dashboard's Campaigns section: a progress bar, the ETA and weight, a usage limit with its window, percentage and reset, the last usage reading, NEEDS YOU first with a button per action, then the waves as columns of nodes with their PR and CI. See [dashboard.md](dashboard.md).
 - At the end, `summary.md` beside the plan lists every PR with its state and CI, and the order to merge them: stacked PRs from the bottom up, retargeting each to the base once the one below merges.
 
