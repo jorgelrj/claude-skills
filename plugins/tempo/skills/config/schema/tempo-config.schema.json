@@ -494,7 +494,7 @@
         "max_usd": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "The campaign stops starting nodes (CAPPED) once its runs cost this much. Only headless runs report USD; hc and tmux runs count as nothing."
+          "description": "The campaign stops starting nodes (CAPPED) once its nodes cost this much: headless runs' reported USD, else the session cost each hc or tmux worker's status line keeps."
         },
         "max_hours": {
           "type": ["number", "null"],

@@ -683,6 +683,19 @@ class Start(Base):
         self.assertIn("resume it with /tempo:resume K-1", self.fleet("start", "K-1", "--repo", self.repo, "--", "x", code=1))
         self.assertEqual(tempo_fleet.records(), [])
 
+    def test_a_new_worker_does_not_inherit_an_earlier_workers_cost(self):
+        import tempo_usage
+        f = self.tmp / "cache" / "fleet" / "usd" / "AV-101.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"sessions": {"s-old": 4.0}}))
+        self.assertEqual(tempo_usage.worker_usd("AV-101"), 4.0)
+        self.assertIn("no such fleet worker", self.fleet("start", "AV-101", "--repo", self.repo, "--after", "Z-9",
+                                                        "--", "x", code=1))
+        self.assertTrue(f.exists())  # a refused start keeps it
+        self.assertIn("AV-101  RUNNING", self.fleet("start", "AV-101", "--repo", self.repo, "--", "add x"))
+        self.assertFalse(f.exists())
+        self.assertIsNone(tempo_usage.worker_usd("AV-101"))
+
     def test_hc_worker_is_labelled_and_gets_the_tempo_command_as_its_first_message(self):
         out = self.fleet("start", "PD-1", "--repo", self.repo, "--lane", "S", "--", "--auto", "add a button")
         self.assertIn("PD-1  RUNNING", out)

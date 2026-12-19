@@ -127,6 +127,7 @@ import tempo_ci  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 STATE_PY = HERE / "tempo_state.py"
@@ -1879,6 +1880,7 @@ def cmd_start(a):
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     with Locked(key):
+        tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
         _save(rec)
     log(key, f"start: {backend} ({why}); {request[:200]}")
     try:
