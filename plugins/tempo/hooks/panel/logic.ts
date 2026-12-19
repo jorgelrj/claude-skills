@@ -549,10 +549,11 @@ export function usageText(u: CampaignUsage, now: number): string {
 }
 
 // The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40  w4/6`. Done counts skipped nodes, as progress does.
-export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10): string {
+// An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
+export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10, now: number = Date.now() / 1000): string {
   const share = c.total ? Math.min(1, c.done / c.total) : 0
   const full = Math.round(share * width)
-  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${clockAt(c.eta)}  w${c.weightUsed}/${c.weightMax}`
+  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${whenAt(c.eta, now)}  w${c.weightUsed}/${c.weightMax}`
 }
 
 // The Campaign tab's label: done of total over every listed campaign, and how many needs wait on you.

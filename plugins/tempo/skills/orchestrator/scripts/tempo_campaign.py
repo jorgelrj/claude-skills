@@ -29,7 +29,7 @@ Usage: tempo_campaign.py <command> ...
                        one line per campaign (live ones, and those that ended in the last --hours: default 24, 0
                        all); with ID, its line then one line per node in wave order:
                          CAMPAIGN: <ID>  <STATE>  <done>/<total> done  <r> running  <n> need you  w<held>/<max>
-                                   $<usd|->  <h>h  ETA <HH:MM|->  <reason or hold>
+                                   $<usd|->  <h>h  ETA <HH:MM|Ddd DD Mon HH:MM|->  <reason or hold>
                            <node>  <STATUS>  w<weight>  wave <n>  <key>  <pr url|->  ci <word|->  <reason>
                        then one line per need, in the order of the body's needs_you:
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
@@ -2122,6 +2122,9 @@ def campaign_body(rec, t=None):
     needs = needs_of(rec, nodes, state)
     counts["needs_you"] = len(needs)
     eta_h, _ = remaining_path(rec, t)
+    est = rec.get("est") or {}
+    if any(x["status"] not in ("DONE", "SKIPPED") and x["id"] not in est for x in nodes):
+        eta_h = None  # a pending node without an estimate: the ETA cannot be computed
     ended = rec.get("ended")
     columns = [[x for x in nodes if x["wave"] == w] for w in range(max(wv.values(), default=-1) + 1)]
     plan_path = rec.get("plan_path")
@@ -2137,8 +2140,8 @@ def campaign_body(rec, t=None):
             "fleet": {"busy": int(rec.get("fleet_busy") or 0), "cap": int(rec.get("cap") or 3)},
             "usd": total_usd(rec),
             "caps": {"max_usd": rec["settings"].get("max_usd"), "max_hours": rec["settings"].get("max_hours")},
-            "eta": None if state in FINAL_STATES else round(t + eta_h * 3600, 1),
-            "eta_hours": None if state in FINAL_STATES else round(eta_h, 1),
+            "eta": None if state in FINAL_STATES or eta_h is None else round(t + eta_h * 3600, 1),
+            "eta_hours": None if state in FINAL_STATES or eta_h is None else round(eta_h, 1),
             "critical_path": list(rec.get("critical_path") or []), "waves": columns, "needs_you": needs,
             "limit": limit_body(rec, state), "usage": usage_body(rec, t)}
 
@@ -2164,7 +2167,7 @@ def status_body(cid=None, hours=24):
 def campaign_line(c):
     k = c["counts"]
     usd = "-" if c["usd"] is None else f"{c['usd']:.2f}"
-    eta = hhmm(c["eta"]) if c.get("eta") else "-"
+    eta = when(c["eta"]) if c.get("eta") is not None else "-"
     tail = c["hold"] and f"held: {c['hold']}" or c["reason"]
     return (f"CAMPAIGN: {c['id']}  {c['state']}  {k['done']}/{k['total']} done  {k['running']} running  "
             f"{k['needs_you']} need you  w{c['weight']['used']}/{c['weight']['max']}  ${usd}  "
