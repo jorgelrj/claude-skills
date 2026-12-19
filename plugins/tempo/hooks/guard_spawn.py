@@ -32,6 +32,11 @@ first config call, before any task is registered. So a value that names a TEMPO 
 every session; any other value only in a TEMPO session, since under bash the command works. The reason says to
 write the command out in full. `${=C}`, `eval` and a variable used as an argument pass.
 
+It also denies `cd X && rm -rf *` (a recursive rm or rmdir of an unquoted glob after an earlier cd or pushd). Claude Code
+cannot follow the cd, so it stops the rm with its "Dangerous rm operation" prompt even under bypassPermissions, and an
+unattended worker waits on Jorge (issue #235; a worker reset a scratch repo this way). The reason says to use a fresh
+`mktemp -d` folder removed by absolute path. TEMPO_ALLOW_RM=1 in the command lets one through.
+
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
 """
 import json
@@ -252,6 +257,56 @@ def unguarded_rm(command, depth=0, expanded=False):
     return None
 
 
+def _unquoted_glob(word):
+    """True when the word holds *, ? or [ outside quotes and outside `${...}` and `$NAME` expansions (a quoted glob is not expanded, and Claude Code lets it be)."""
+    bare = re.sub(r"\$\{[^}]*\}|\$[A-Za-z_]\w*|\$[0-9@*#?$!-]", "", QUOTED.sub("", re.sub(r"\\.", "", word)))
+    return bool(re.search(r"[*?\[]", bare))
+
+
+def _recursive(args):
+    for w in args:
+        if w == "--":
+            break
+        if w == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", w):
+            return True
+    return False
+
+
+def _cd_glob(command, depth, seen_cd):
+    for words in _commands(_blank_heredocs(command)):
+        i = _head(words)
+        if i >= len(words):
+            continue
+        name = os.path.basename(words[i].lstrip("\\"))
+        rest = words[i + 1:]
+        if name in ("cd", "pushd"):
+            seen_cd[0] = True
+        elif name in ("rm", "rmdir"):
+            if seen_cd[0] and _recursive(rest) and any(not w.startswith("-") and _unquoted_glob(w) for w in rest):
+                return " ".join(words[i:])
+        elif name == "eval" and depth < 3:
+            script = " ".join(x if _unquote(x) is None else _unquote(x) for x in rest)
+            hit = _cd_glob(script, depth + 1, seen_cd)
+            if hit:
+                return hit
+        elif name in SHELLS and depth < 3:
+            for j, w in enumerate(rest[:-1]):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                    script = _unquote(rest[j + 1])
+                    if script is not None:
+                        hit = _cd_glob(script, depth + 1, seen_cd)
+                        if hit:
+                            return hit
+                    break
+    return None
+
+
+def cd_rm_glob(command):
+    """The first recursive rm or rmdir (with its arguments) of an unquoted glob that follows a cd or pushd in the same
+    command, or None. Claude Code cannot follow the cd, so it stops `cd r && rm -rf *` with a prompt (#235)."""
+    return _cd_glob(command, 0, [False])
+
+
 DECLARE = {"export", "local", "typeset", "declare", "readonly"}
 RUNS_VAR = re.compile(r'"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?')
 TEMPO_SCRIPT = re.compile(r"tempo_[a-z_]+\.py")
@@ -424,7 +479,11 @@ def main():
     try:
         kills = bool(KILLS.search(QUOTED.sub("''", command))) and "TEMPO_ALLOW_KILL=1" not in command
         rm = None if "TEMPO_ALLOW_RM=1" in command else unguarded_rm(command)
-        if not kills and not rm and not var:
+        try:
+            cdglob = None if "TEMPO_ALLOW_RM=1" in command else cd_rm_glob(command)
+        except Exception:
+            cdglob = None
+        if not kills and not rm and not cdglob and not var:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -449,6 +508,13 @@ def main():
         return 0
     procs = f"{SCRIPTS}/tempo_procs.py"
     task = open_tasks[-1] if len(open_tasks) == 1 else "<task folder: " + " | ".join(open_tasks) + ">"
+    if cdglob:
+        _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
+              "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
+              "and the task waits until Jorge answers. Work in a fresh folder instead: D=$(mktemp -d), use \"$D\" by "
+              "absolute path, and remove it with rm -rf \"${D:?}\" or leave it. Only if Jorge asked for this exact rm, "
+              "put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
+        return 0
     if rm:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
