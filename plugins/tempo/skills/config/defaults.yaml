@@ -88,6 +88,7 @@ fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at on
   models: {}              # --model per lane, e.g. {S: sonnet}; unlisted lanes use the account default
   effort: {}              # --effort per lane, e.g. {L: high}; unlisted lanes use the account default
   keep_plugins: []        # plugins a worker keeps besides tempo; every other enabled plugin is off in it
+  chain_status_line: true # a worker shows your own status line; TEMPO records the usage readings behind it (false: the TEMPO line)
   ci_detach: true         # a headless worker ends its run at CI-WAIT; the fleet watches the PR and resumes it
   limit_retries: 4        # resumes after a usage limit before the worker stops for you
   limit_max_hours: 6      # a limit that resets later than this stops the worker for you
@@ -103,7 +104,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
   lane_hours: {S: 0.75, M: 2, L: 4}  # estimate per node while the fleet ledger has under 3 DONE rows for the lane
   retries: 1              # automatic retries of a FAILED node
-  max_usd: null           # campaign cap in USD; only headless runs report it
+  max_usd: null           # campaign cap in USD; headless runs report it, hc and tmux workers' status lines keep it
   max_hours: null         # campaign cap in wall-clock hours since start
   poll_seconds: 60        # how often the campaign's supervisor looks at its nodes
   pr_poll_seconds: 120    # how often one node's PRs are read through the fleet
@@ -132,8 +133,9 @@ notify:                   # alerts when a run waits on you; secrets go in ~/.con
     emergency_retry_seconds: 300   # emergency priority: seconds between repeats
     emergency_expire_seconds: 3600 # emergency priority: seconds until Pushover stops repeating
   slack:
-    enabled: true         # on once webhook_url, or bot_token and channel, are set
-    webhook_url: null     # secret
+    enabled: true         # on once a destination is named, or webhook_url, or bot_token and channel, are set
+    destination: null     # the name of a Slack destination in the user notify file (slack_destinations); no secret, a committed file may carry it
+    webhook_url: null     # secret; an inline one is this repo's own destination (config.local.yaml or an env ref)
     bot_token: null       # secret
     channel: null         # a channel id, or a user id for a direct message; used with bot_token
     mention: null         # a Slack member ID, e.g. U123ABC; TEMPO adds the mention markup itself

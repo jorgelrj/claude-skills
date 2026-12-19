@@ -71,11 +71,15 @@ Usage: tempo_fleet.py <command> ...
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
-                       Its last line (and start's and resume's) is a `NOTIFY:` line: the fleet watcher's pid when
-                       one runs (nothing to start), else `NOTIFY: no fleet watcher runs: start it now with the
-                       Monitor tool ...: <status --watch>`.
+                       On a RUNNING hc or tmux worker it is a new decision, sent as `resume` sends words (a headless
+                       one refuses). After the status row it prints `SENT: <key> <n> chars to <backend>:<terminal>`
+                       when the words were typed in, or `NOT SENT: <key> <reason>` when they were not (the send
+                       failed: exit 1; no live session took them: a new run starts with them). Its last line (and
+                       start's and resume's) is a `NOTIFY:` line: the fleet watcher's pid when one runs (nothing to
+                       start), else `NOTIFY: no fleet watcher runs: start it now with the Monitor tool ...:
+                       <status --watch>`. TEMPO_FLEET_NOTIFY_LINE=0 leaves that line out (a campaign sets it).
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
-                       Words go to `/tempo:resume <task> <words>`. A live hc or tmux session gets them typed in; a
+                       Words go to `/tempo:resume <task> <words>` and print the SENT or NOT SENT line as `answer` does. A live hc or tmux session gets them typed in; a
                        headless worker that is running takes none (refused: wait for it or stop it), and one at
                        CI-WAIT stops its watch and starts a new run with them. A worker starting a run or about to
                        relaunch refuses words. A worker waiting on a question takes them as the answer;
@@ -123,6 +127,7 @@ import tempo_ci  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 STATE_PY = HERE / "tempo_state.py"
@@ -136,7 +141,7 @@ NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
 TASK_ENDED = {"DONE", "FAILED", "ABORTED"}
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
-            "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
+            "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
             "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True}
 # Claude Code's usage-limit banner ("You've hit your limit · resets 3:30pm (UTC)", "Claude usage limit reached.",
 # "5-hour limit reached ∙ resets 3pm", "Your limit will reset at 5pm"). A line counts only when the banner starts it
@@ -537,10 +542,12 @@ def user_settings():
         return {}
 
 
-def worker_settings(keep):
+def worker_settings(keep, chain=True):
     """--settings for a worker: every enabled plugin off but tempo and fleet.keep_plugins, the default output
     style, no confirmation dialog for the permission mode the fleet chose, and `tempo_usage.py record` as its status
-    line, which keeps the account's usage readings fresh for the campaign."""
+    line, which keeps the account's usage readings fresh for the campaign. When `chain` is true and the user has a
+    status line of their own (a `command` in their settings.json), the recorder gets it as `--chain <command>`: it
+    runs it with the same input and shows its output, so the worker keeps the user's status line."""
     keep = set(keep or [])
     plugins = {}
     for pid, on in (user_settings().get("enabledPlugins") or {}).items():
@@ -548,7 +555,12 @@ def worker_settings(keep):
         if on and name != "tempo" and name not in keep and pid not in keep:
             plugins[pid] = False
     # the worker's status line keeps the account's usage readings (rate_limits) for the campaign (tempo_usage.py)
-    usage = shlex.join([sys.executable, str(Path(__file__).resolve().with_name("tempo_usage.py")), "record"])
+    argv = [sys.executable, str(Path(__file__).resolve().with_name("tempo_usage.py")), "record"]
+    mine = user_settings().get("statusLine")
+    if chain and isinstance(mine, dict) and mine.get("type") == "command" and isinstance(mine.get("command"), str) \
+            and mine["command"].strip():
+        argv += ["--chain", mine["command"]]
+    usage = shlex.join(argv)
     return {"enabledPlugins": plugins, "outputStyle": "default", "skipDangerousModePermissionPrompt": True,
             "statusLine": {"type": "command", "command": usage}}
 
@@ -594,7 +606,7 @@ def worker_argv(rec, message, headless):
     if f.get("permission_mode"):
         argv += ["--permission-mode", f["permission_mode"]]
     argv += ["--session-id", rec["session_id"], "--name", f"tempo-fleet {rec['key']}",
-             "--settings", json.dumps(worker_settings(f.get("keep_plugins"))),
+             "--settings", json.dumps(worker_settings(f.get("keep_plugins"), chain=f.get("chain_status_line", True))),
              "--disallowedTools", "ScheduleWakeup,CronCreate"]
     if headless and f.get("max_usd"):
         argv += ["--max-budget-usd", str(f["max_usd"])]
@@ -1271,6 +1283,12 @@ def wake(rec, words=None, only_from=None, by_you=False):
     # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
     st = task_state(rec)
     answered = asked(st) if (words or pr_wait(st)) else None
+    # the `next` text state.json holds as the answer goes in: the status row says `answer sent` while it still shows it
+    # Only an answer to an open question sets it; a later decision for a worker with no question open leaves the hold
+    # an earlier answer set alone (the wait is cleared but `next` is still the old text), and sets none of its own.
+    answer_next = ((st or {}).get("next") or "") if (words and asked(st)) else None
+    if words and not asked(st) and rec.get("answered") and rec.get("answer_next") is not None:
+        answered, answer_next = rec["answered"], rec["answer_next"]
     if rec.get("task"):
         message = f"/tempo:resume {rec['task']}" + (f" {words}" if words else "")
         relaunch = message
@@ -1288,12 +1306,13 @@ def wake(rec, words=None, only_from=None, by_you=False):
                 log(rec["key"], f"sent: {message[:200]}")
                 return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
                               notified=None, answered=answered, answer=words, answer_at=now() if words else None,
-                              by_you=None, limit_wake=None) or rec
+                              answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now()) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
-                  answered=answered, answer=words, answer_at=now() if words else None, by_you=bool(by_you) or None,
-                  limit_wake=None)
+                  answered=answered, answer=words, answer_at=now() if words else None, answer_next=answer_next,
+                  by_you=bool(by_you) or None,
+                  limit_wake=None, sent_at=None)
     if only_from is None:
         return update(rec["key"], **fields) or rec
     with Locked(rec["key"]):
@@ -1861,6 +1880,7 @@ def cmd_start(a):
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     with Locked(key):
+        tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
         _save(rec)
     log(key, f"start: {backend} ({why}); {request[:200]}")
     try:
@@ -1878,7 +1898,7 @@ def cmd_start(a):
     print(line_of(rec))
     if rec.get("terminal") or rec.get("pid"):
         print(f"  see it: {backend_of(rec).attach(rec)}")
-    print(rearm_line(key))
+    print_notify(key)
     return 0
 
 
@@ -1895,6 +1915,36 @@ def watcher_pid():
     if now() - float(w.get("beat") or 0) > max(60.0, 4 * min(15.0, poll_seconds())):
         return None
     return w["pid"]
+
+
+def notify_line(key):
+    """rearm_line, unless TEMPO_FLEET_NOTIFY_LINE=0 (a campaign sets it: its own watcher reports its nodes): then
+    nothing. Not TEMPO_FLEET_NOTIFY, which silences the banners."""
+    return None if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") == "0" else rearm_line(key)
+
+
+def print_notify(key):
+    line = notify_line(key)
+    if line:
+        print(line)
+
+
+def print_sent(rec, words):
+    line = sent_line(rec, words)
+    if line:
+        print(line)
+
+
+def sent_line(rec, words):
+    """What happened to the words of an answer or a resume (wake wrote `sent_at` when it typed them into the live
+    session): `SENT: <key> <n> chars to <backend>:<terminal>`, or a NOT SENT line when a new run starts with them.
+    Nothing when there were no words."""
+    if not words:
+        return None
+    if rec.get("sent_at"):
+        text = f"/tempo:resume {rec['task']}" + f" {words}" if rec.get("task") else words
+        return f"SENT: {rec['key']} {len(text)} chars to {rec.get('backend')}:{rec.get('terminal') or '-'}"
+    return f"NOT SENT: {rec['key']} no live session took the words; a new run starts with them"
 
 
 def rearm_line(key):
@@ -2030,13 +2080,33 @@ def watch(once=False, max_s=None):
         time.sleep(min(15.0, poll_seconds()))
 
 
+def answer_hold(rec, st):
+    """`answer sent HH:MM` (typed) or `answer queued HH:MM` (relaunch) while the worker has not picked up Jorge's answer,
+    else None. State.json keeps the question's `next` text until the worker writes a new one (its resume clears the wait
+    but not `next`), and a relaunch keeps the old `reason` until the run starts. A new question, a reason set since
+    (stop_for_jorge), the worker's next `next` and an ended record end the hold. The status row and `status KEY` share it."""
+    if not (rec.get("answer_at") and rec.get("answered") and rec.get("answer_next") is not None
+            and rec.get("status") not in ("DONE", "FAILED", "ABORTED")):
+        return None
+    relaunch = rec.get("status") == "RELAUNCH"
+    new_question = bool(asked(st)) and asked(st) != rec.get("answered")
+    if new_question or (rec.get("reason") and not relaunch) or ((st or {}).get("next") or "") != rec["answer_next"]:
+        return None
+    return f"answer {'queued' if relaunch else 'sent'} {time.strftime('%H:%M', time.localtime(rec['answer_at']))}"
+
+
+def last_cell(rec, st):
+    """The row's last cell: why the worker waits, else what is next; `answer_hold` while the answer waits to be picked up."""
+    return answer_hold(rec, st) or rec.get("reason") or (st or {}).get("next") or ""
+
+
 def line_of(rec, st=None):
     st = st if st is not None else (task_state(rec) if rec.get("cwd") else None)
     status = "ORPHANED" if orphaned(rec) else rec["status"]
     cells = [rec["key"], status, rec.get("task") or "-", (st or {}).get("stage") or "-",
              f"{rec.get('backend')}:{rec.get('terminal') or '-'}", f"{minutes(rec)}m", f"{turns(rec)}t",
              "-" if usd(rec) is None else f"${usd(rec):.2f}", pr_of(st) or "-",
-             rec.get("reason") or (st or {}).get("next") or ""]
+             last_cell(rec, st)]
     return "  ".join(str(c) for c in cells)
 
 
@@ -2076,7 +2146,8 @@ def cmd_status(a):
         looks = pr_status(st)
         if a.json:
             print(json.dumps({**rec, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
-                              "waiting_line": waiting_line(rec, st)}, indent=1))
+                              "waiting_line": None if answer_hold(rec, st) else waiting_line(rec, st)},
+                             indent=1))
             return 0
         print(line_of(rec, st))
         for x in pr_lines(looks):
@@ -2087,8 +2158,10 @@ def cmd_status(a):
         if rec.get("after"):
             print(f"  after: {', '.join(rec['after'])}")
         if st:
-            print(f"  task: {rec.get('task_dir')}  {st.get('stage')}/{st.get('status')}  next: {st.get('next')}")
-        if waiting_line(rec, st):
+            held = answer_hold(rec, st)
+            print(f"  task: {rec.get('task_dir')}  {st.get('stage')}/{st.get('status')}  next: "
+                  f"{held + ', the worker has not picked it up yet' if held else st.get('next')}")
+        if waiting_line(rec, st) and not answer_hold(rec, st):
             print(waiting_line(rec, st))
         print(f"  log: {log_path(rec['key'])}")
         return 0
@@ -2115,15 +2188,22 @@ def cmd_answer(a):
     text = " ".join(a.text).strip()
     if not text:
         sys.exit("tempo_fleet: no answer")
+    if rec["status"] == "RUNNING":
+        # a running worker takes a new decision as `resume` gives it (a headless one takes none)
+        return cmd_resume(argparse.Namespace(key=a.key, words=[text]))
     if rec["status"] != "WAITING":
         sys.exit(f"tempo_fleet: {a.key} is {rec['status']}, not waiting on a question; use `resume`")
     try:
         rec = wake(rec, text, by_you=True)
-        ensure_supervisor(a.key)
     except (RuntimeError, NotOurs) as e:
+        sys.exit(f"NOT SENT: {a.key} {e}")
+    try:  # the words are in by now: a supervisor that fails to start is no NOT SENT
+        ensure_supervisor(a.key)
+    except RuntimeError as e:
         sys.exit(f"tempo_fleet: {e}")
     print(line_of(load(a.key)))
-    print(rearm_line(a.key))
+    print_sent(load(a.key), text)
+    print_notify(a.key)
     return 0
 
 
@@ -2171,13 +2251,14 @@ def cmd_resume(a):
                          resumed_at=now() if ended else None) or rec
             rec = wake(rec, words, by_you=True)
         except (RuntimeError, NotOurs) as e:
-            sys.exit(f"tempo_fleet: {e}")
+            sys.exit(f"NOT SENT: {a.key} {e}" if words else f"tempo_fleet: {e}")
     try:
         ensure_supervisor(a.key)
     except RuntimeError as e:
         sys.exit(f"tempo_fleet: {e}")
     print(line_of(load(a.key)))
-    print(rearm_line(a.key))
+    print_sent(load(a.key), words)
+    print_notify(a.key)
     return 0
 
 

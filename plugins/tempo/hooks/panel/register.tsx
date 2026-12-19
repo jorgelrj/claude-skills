@@ -39,7 +39,10 @@ import {
   driver,
   followUpFill,
   isHere,
+  hiddenText,
   notes,
+  panelArgs,
+  projectTasks,
   resumeFill,
   runIn,
   seenOf,
@@ -64,6 +67,8 @@ const metaAtom = atom(
 )
 const selectedAtom = atom({ plugin: 'tempo', key: 'selected' } as const, null)
 const viewAtom = atom({ plugin: 'tempo', key: 'view' } as const, 'tasks')
+// The Tasks view's project filter: this session's project ('here') or every project ('all'); kept until the session ends.
+const scopeAtom = atom({ plugin: 'tempo', key: 'scope' } as const, 'here')
 const prsAtom = atom(
   { plugin: 'tempo', key: 'prs' } as const,
   { at: 0, error: '', rows: [], asked: 0, answered: 0 },
@@ -293,7 +298,8 @@ export const register: Register = on => {
   // The markdown cannot be started by the model (disable-model-invocation), so it only ever runs through this hook.
   on('command.run', { command: 'tempo:panel' }, async ($, e, next) => {
     if (!run.isOn) return next(e)
-    const id = String(e.args ?? '').trim()
+    const { all, id } = panelArgs(String(e.args ?? ''))
+    if (all) await update($, scopeAtom, () => 'all')
     let note = ''
     if (id) {
       const found = findTasks(await read($, tasksAtom), id)
@@ -316,11 +322,12 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button, Link } = ui
-    const [tasks, meta, selected, view, prs, camps] = await Promise.all([
+    const [tasks, meta, selected, view, scope, prs, camps] = await Promise.all([
       read($, tasksAtom),
       read($, metaAtom),
       read($, selectedAtom),
       read($, viewAtom),
+      read($, scopeAtom),
       read($, prsAtom),
       read($, campaignsAtom),
     ])
@@ -517,10 +524,13 @@ export const register: Register = on => {
       )
     }
 
-    const needs = topLevel(tasks, 'needs').length
+    // The Tasks view lists the session's project only (the detail view, the tool and the campaigns keep every task).
+    const { shown: listed, hidden, hiddenNeeds } = projectTasks(tasks, meta.here, scope)
+    const hiddenLine = hiddenText(hidden, hiddenNeeds)
+    const needs = topLevel(listed, 'needs').length
     // The Campaign tab shows only while the last read had a campaign; once none is left, its view falls back to the tasks.
     const isCampaign = view === 'campaign' && camps.list.length > 0
-    const shown = tasks.length // every row the list draws, children included, as Ships counts every ship
+    const shown = listed.length // every row the list draws, children included, as Ships counts every ship
     const troubled = prs.rows.filter(r => r.trouble.length > 0 || whatTone(r.what, r.trouble) === 'error').length
     const tabs = (
       <Box flexDirection="column">
@@ -538,13 +548,20 @@ export const register: Register = on => {
               </Button>
             ) : null}
           </Box>
-          {run.isBusy || (view === 'prs' && run.isPrsBusy) ? (
-            <Text dimColor>reading…</Text>
-          ) : (
-            <Button key="refresh" hotkey="u" dimColor onPress={() => (view === 'prs' ? pokePrs($, true) : poke($))}>
-              Refresh
-            </Button>
-          )}
+          <Box flexDirection="row" gap={1}>
+            {meta.here && view === 'tasks' ? (
+              <Button key="scope" hotkey="a" dimColor onPress={() => update($, scopeAtom, s => (s === 'here' ? 'all' : 'here'))}>
+                {scope === 'here' ? 'All projects' : 'This project'}
+              </Button>
+            ) : null}
+            {run.isBusy || (view === 'prs' && run.isPrsBusy) ? (
+              <Text dimColor>reading…</Text>
+            ) : (
+              <Button key="refresh" hotkey="u" dimColor onPress={() => (view === 'prs' ? pokePrs($, true) : poke($))}>
+                Refresh
+              </Button>
+            )}
+          </Box>
         </Box>
         {meta.error ? (
           <Text color="warning" wrap="truncate-end">
@@ -611,7 +628,7 @@ export const register: Register = on => {
             c.title ? c.id : '',
             { text: c.state.toLowerCase(), tone: l.tone },
           )}
-          <Text key={`bar-${c.id}`}>{barText(c)}</Text>
+          <Text key={`bar-${c.id}`}>{barText(c, 10, camps.at)}</Text>
           {note ? (
             <Text color="warning" wrap="wrap">
               {note}
@@ -696,7 +713,7 @@ export const register: Register = on => {
     }
 
     const sections = SECTIONS.map(([key, title]) => {
-      const top = topLevel(tasks, key)
+      const top = topLevel(listed, key)
       if (!top.length) return null
       return (
         <Box key={`s-${key}`} flexDirection="column" marginBottom={key === 'done' ? 0 : 1}>
@@ -707,7 +724,7 @@ export const register: Register = on => {
             {top.map(x => (
               <Box key={`g${x.tag}`} flexDirection="column">
                 {taskItem(x, 0)}
-                {childrenOf(tasks, x.tag).map(k => taskItem(k, 1))}
+                {childrenOf(listed, x.tag).map(k => taskItem(k, 1))}
               </Box>
             ))}
           </Box>
@@ -718,9 +735,12 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {tabs}
+        {hiddenLine ? <Text dimColor>{hiddenLine}</Text> : null}
         <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
           {!meta.at && !meta.error ? <Text dimColor>Reading the TEMPO tasks…</Text> : null}
-          {meta.at && !sections.length ? <Text dimColor>No TEMPO task running or changed in the last 24 hours.</Text> : null}
+          {meta.at && !sections.length ? (
+            <Text dimColor>{hidden ? 'No TEMPO task in this project in the last 24 hours.' : 'No TEMPO task running or changed in the last 24 hours.'}</Text>
+          ) : null}
           {sections}
         </Box>
       </Box>

@@ -237,6 +237,51 @@ export function isHere(t: Pick<PanelTask, 'repo'>, here: string): boolean {
   return !!here && !!t.repo && trim(t.repo) === trim(here)
 }
 
+// Whether a task belongs to the session's project: its own `.tempo/` is in the session's folder, or the task that drives
+// it is (a workspace child sits in the workspace root's project, whatever folder its repo is in). An unknown session
+// folder ('') puts every task in the project. isHere stays strict: it alone guards Resume and Follow-up.
+export function inProject(t: PanelTask, tasks: PanelTask[], here: string): boolean {
+  return !here || isHere(t, here) || isHere(driver(t, tasks), here)
+}
+
+// The tasks the Tasks view lists: all of them when the scope is 'all' or the folder unknown, else the project's. The rest
+// are counted in top-level tasks (the unit of the needs count), and how many of them need you.
+export function projectTasks(
+  tasks: PanelTask[],
+  here: string,
+  scope: 'here' | 'all',
+): { shown: PanelTask[]; hidden: number; hiddenNeeds: number } {
+  if (scope === 'all' || !here) return { shown: tasks, hidden: 0, hiddenNeeds: 0 }
+  const shown: PanelTask[] = []
+  const rest: PanelTask[] = []
+  for (const t of tasks) (inProject(t, tasks, here) ? shown : rest).push(t)
+  return {
+    shown,
+    hidden: SECTIONS.reduce((n, [key]) => n + topLevel(rest, key).length, 0),
+    hiddenNeeds: topLevel(rest, 'needs').filter(t => !t.reason.startsWith('child ') || needsBelow(t, rest)).length,
+  }
+}
+
+// Whether a task in `rest` that needs you sits under `t`: a workspace parent whose NEEDS YOU comes only from a child (the
+// script's reason "child X: ...") is a hidden wait only when that child is hidden too.
+function needsBelow(t: PanelTask, rest: PanelTask[], seen = new Set<string>()): boolean {
+  if (seen.has(t.tag)) return false
+  seen.add(t.tag)
+  return childrenOf(rest, t.tag).some(k => k.section === 'needs' || needsBelow(k, rest, seen))
+}
+
+// The line under the tabs when other projects' tasks are not listed; nothing when none is hidden.
+export function hiddenText(hidden: number, hiddenNeeds: number): string {
+  if (!hidden) return ''
+  return `+${hidden} in other projects` + (hiddenNeeds ? `, ${hiddenNeeds} needs you` : '')
+}
+
+// /tempo:panel's argument: `--all` anywhere sets the all-projects filter, the other words are the task id.
+export function panelArgs(raw: string): { all: boolean; id: string } {
+  const words = raw.split(/\s+/).filter(Boolean)
+  return { all: words.includes('--all'), id: words.filter(w => w !== '--all').join(' ') }
+}
+
 // The task an action goes to: a workspace or split child is driven through its parent (orchestrator 6.6, resume 6.1),
 // so the top of its parent chain, when the list holds it.
 export function driver(t: PanelTask, tasks: PanelTask[]): PanelTask {
@@ -549,10 +594,11 @@ export function usageText(u: CampaignUsage, now: number): string {
 }
 
 // The campaign's one-line progress: `[#####-----] 5/12  ETA 16:40  w4/6`. Done counts skipped nodes, as progress does.
-export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10): string {
+// An ETA 20 hours or more ahead names its weekday and date (`Sun 20 Dec 14:55`); `-` is no estimate.
+export function barText(c: Pick<Campaign, 'done' | 'total' | 'eta' | 'weightUsed' | 'weightMax'>, width = 10, now: number = Date.now() / 1000): string {
   const share = c.total ? Math.min(1, c.done / c.total) : 0
   const full = Math.round(share * width)
-  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${clockAt(c.eta)}  w${c.weightUsed}/${c.weightMax}`
+  return `[${'#'.repeat(full)}${'-'.repeat(width - full)}] ${c.done}/${c.total}  ETA ${whenAt(c.eta, now)}  w${c.weightUsed}/${c.weightMax}`
 }
 
 // The Campaign tab's label: done of total over every listed campaign, and how many needs wait on you.

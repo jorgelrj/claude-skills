@@ -11,12 +11,12 @@ YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later fil
 1. `skills/config/defaults.yaml`, built in. Do not edit it per project.
 2. `<workspace>/.tempo/workspace.yaml`: shared defaults, named toolchains, and the repos of a multi-repo workspace with their `depends_on` order ([workspaces.md](workspaces.md)).
 3. `<repo>/.tempo/config.yaml`: this repo.
-4. The user notify file, `~/.config/tempo/notify.yaml` (`$XDG_CONFIG_HOME/tempo/notify.yaml` when set; `$TEMPO_NOTIFY_FILE` overrides both): the keys of `notify:` at its top level, secrets included. It is read after the repo layers and before `config.local.yaml`; a missing file adds nothing ([Notify](#notify)).
+4. The user notify file, `~/.config/tempo/notify.yaml` (`$XDG_CONFIG_HOME/tempo/notify.yaml` when set; `$TEMPO_NOTIFY_FILE` overrides both): the keys of `notify:` at its top level, secrets included, and `slack_destinations`, the named Slack destinations. It is read after the repo layers and before `config.local.yaml`; a missing file adds nothing ([Notify](#notify)).
 5. `<repo>/.tempo/config.local.yaml`: this machine. Kept out of git, merged last, and read from the main checkout by a worktree that has none. Concurrency, heavy-run limits and local commands belong here.
 
 `/tempo:init` writes them ([commands.md](commands.md)). It infers what it can from the code, the CI files, the remote branches and the machine, asks about the rest, and records each value's source in `.tempo/init-answers.yaml`, so a rerun asks only about what is new, guessed or contradicted.
 
-TEMPO lists `.tempo/` in `.git/info/exclude`, so the config and the task folders never show in a diff and never land in your team's repo. Each machine that runs TEMPO on the project keeps its own copy.
+`<cfg> exclude` keeps `.tempo/` in `.git/info/exclude` once, so the config and the task folders never show in a diff and never land in your team's repo, unless your `.gitignore` re-includes a path under it (`!.tempo/config.yaml`, `!.tempo/docs/`), which then wins. Each machine that runs TEMPO on the project keeps its own copy.
 
 ## The script
 
@@ -44,7 +44,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `worktree` | `copy`, `link`, `setup`, `teardown`, `before_run` and `env`: what makes a fresh worktree usable (an SDK link, an `.env`, an install from the lockfile). `tempo_config.py setup` also turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it, and `check` warns on a sparse checkout. |
 | `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers at once, across every repo on the machine. |
 | `task` | `id`, `trackers` with their `ticket_pattern` and opt-in `sync`, `standing_decisions` (answers you already gave, applied instead of asking), `autopilot`, `explain`. |
-| `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs` for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
+| `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs`, or a tracked `.tempo/docs` that `.gitignore` re-includes, for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `archive_days`. |
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
@@ -60,6 +60,7 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.permission_mode` | `bypassPermissions` | the workers' `--permission-mode`; `acceptEdits` or `default` keeps the prompts ([fleet.md](fleet.md#permission-mode)) |
 | `fleet.models`, `fleet.effort` | empty | per lane (`S`, `M`, `L`): `--model` and `--effort`; a lane not listed uses the account's default |
 | `fleet.keep_plugins` | empty | plugins a worker keeps besides tempo; every other one is turned off |
+| `fleet.chain_status_line` | `true` | a worker shows your own status line (its `statusLine` command) and TEMPO records the usage readings behind it; `false` gives workers the TEMPO status line |
 | `fleet.ci_detach` | `true` | a headless worker ends its run at CI-WAIT and the fleet watches its PR |
 | `fleet.limit_retries`, `limit_max_hours`, `limit_wait_minutes` | 4, 6, 15 | how usage limits are waited out |
 | `fleet.on_limit` | unset | a shell command run at each limit; exit 0 resumes at once |
@@ -86,6 +87,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | `notify.pushover.emergency_after_minutes` | `null` | off; a question open this long is re-sent at emergency priority |
 | `notify.pushover.emergency_retry_seconds` | 300 | emergency priority: seconds between repeats |
 | `notify.pushover.emergency_expire_seconds` | 3600 | emergency priority: seconds until Pushover stops repeating |
+| `notify.slack.destination` | `null` | the name of a `slack_destinations` entry of the user notify file; no secret, so a committed file may carry it. A repo naming none (and with no inline secret) sends nothing to Slack |
 | `notify.slack.enabled` | `true` | on once `webhook_url`, or `bot_token` and `channel`, are set |
 | `notify.slack.webhook_url` | `null` | secret: an Incoming Webhook URL |
 | `notify.slack.bot_token` | `null` | secret: a bot's `xoxb-` token; with `channel` it takes the place of the webhook |
@@ -99,10 +101,12 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | `notify.kinds.pause.ladder` | `[]` | minutes after the wait began at which a reminder is due |
 | `notify.fleet.remote_statuses` | `[BLOCKED, STALLED, FAILED]` | fleet statuses also sent to Pushover and Slack |
 
-- **Several repos.** When several repos wait, the day's digest on a channel uses the notify settings of one repo (the first in path order), so keep the remote channel settings in `~/.config/tempo/notify.yaml` rather than per repo.
-- **Secrets.** `notify.pushover.user_key`, `notify.pushover.app_token`, `notify.slack.webhook_url` and `notify.slack.bot_token` are the only secrets. They may sit in the user notify file, in `config.local.yaml`, in an env var, or as `${env:NAME}`; never as a literal in `.tempo/config.yaml` or `.tempo/workspace.yaml`: `tempo_config.py check` fails with `notify.<key>: a secret in a committed file` and says where to put it. `resolve`, `keys` and `notify-settings` show a set secret as `<set>`. The user notify file readable by group or others gets a `WARN:`; run `chmod 600` on it.
-- **Env vars.** `TEMPO_PUSHOVER_USER_KEY`, `TEMPO_PUSHOVER_APP_TOKEN`, `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` set the key of the same name; they are read last and win. A scheduled check does not see your shell's env vars: put secrets in the user notify file (`install` warns when one comes only from the env).
-- **`notify-settings [--reveal]`.** `tempo_config.py --repo <repo> notify-settings` prints the merged `notify:` block as JSON, with each secret as `<set>`, the files it came from and any warnings. `--reveal` is for the notifier only.
+- **Slack destinations.** `slack_destinations: {<name>: {enabled, webhook_url, bot_token, channel, mention}}` in the user notify file; `<name>` is letters, digits, `_`, `.` and `-`, at most 64 characters. A repo picks one with `notify.slack.destination` in `.tempo/config.yaml`, `config.local.yaml`, a package config, or the workspace file (`defaults.notify`, `repos.<name>.notify`). The last layer that sets a `destination` or an inline secret decides; a child repo with neither uses its workspace's. A top-level `slack:` block of the notify file is the destination `default` only when it sets a `webhook_url` or a `bot_token`; a block that only says `enabled: false` is no destination and stays the switch that turns Slack off for every repo. A name missing from the file gives a `WARN:` and sends nothing. An unset `${env:NAME}` in a Slack key of a destination, or of a repo's own `notify.slack`, costs only that key, with a `WARN:` (for a repo that names the destination, or for the repo itself) that says the variable is not set and whether Slack is still sent without it or nothing is sent (`enabled: false` counts); Pushover and the other keys keep working. Pushover and the desktop stay machine-wide.
+- **Several repos.** The day's Slack digest is one per destination and lists that destination's own waits; the Pushover digest is one for the machine and counts every wait. When several repos share a destination, its digest uses the notify settings of one of them (the first in path order).
+- **Secrets.** `notify.pushover.user_key`, `notify.pushover.app_token`, `notify.slack.webhook_url` and `notify.slack.bot_token` are the only secrets. They may sit in a destination of the user notify file, inline in `config.local.yaml`, in an env var (Pushover only), or as `${env:NAME}`; never as a literal in `.tempo/config.yaml` or `.tempo/workspace.yaml`: `tempo_config.py check` fails with `notify.<key>: a secret in a committed file` and says where to put it. `resolve`, `keys` and `notify-settings` show a set secret as `<set>`. The user notify file readable by group or others gets a `WARN:`; run `chmod 600` on it.
+- **Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` set the key of the same name; they are read last and win. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` pointing to `${env:<VAR>}` inside a destination. A scheduled check does not see your shell's env vars; `status` and `install` warn for each Slack key that comes from `${env:NAME}` and say whether reminders and digests still reach Slack without it, and for each Pushover secret that comes only from the env. Put Slack values in the destination or in the repo's `config.local.yaml`, Pushover secrets in the user notify file.
+- **`notify-settings [--reveal]`.** `tempo_config.py --repo <repo> notify-settings` prints the merged `notify:` block as JSON, with each secret as `<set>`, the files it came from, any warnings and `project` (the repo, or the workspace, the settings are for). `--reveal` is for the notifier only.
+- **`notify-destinations`.** `tempo_config.py notify-destinations` lists the named destinations of the user notify file (the legacy block as `default`) without any secret.
 - **Kill switches.** `TEMPO_NOTIFY=0` (no notifier runs, for tests), `notify.enabled: false`, and for the fleet only `TEMPO_FLEET_NOTIFY=0` and `fleet.notify: false`. For tests: `TEMPO_NOTIFY_SYNC=1` runs the alert inline at `wait`, `TEMPO_NOTIFY_NOW="YYYY-MM-DD HH:MM"` is the notifier's clock.
 
 ## Campaign
@@ -116,7 +120,7 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
 | `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
 | `campaign.retries` | 1 | automatic retries of a failed node |
-| `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (headless runs only report it) and wall-clock hours |
+| `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
 | `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory, over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |
 | `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work included (0 turns it off) |

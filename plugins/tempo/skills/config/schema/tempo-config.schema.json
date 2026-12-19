@@ -273,7 +273,7 @@
     "notify": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Alerts when a run waits on you: the desktop banner, Pushover and Slack. The four secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) belong in ~/.config/tempo/notify.yaml, .tempo/config.local.yaml or env vars, never in a committed file. The user notify file holds these keys at its top level.",
+      "description": "Alerts when a run waits on you: the desktop banner, Pushover and Slack. The four secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) never go in a committed file: put each in .tempo/config.local.yaml or an env var, or keep a shared Slack target as a named destination under slack_destinations in ~/.config/tempo/notify.yaml and name it in a repo with slack.destination. The user notify file holds the other keys of this block at its top level, plus slack_destinations; its top-level slack block is read as the destination named default.",
       "properties": {
         "enabled": {"type": "boolean", "description": "false: no alert is sent at all."},
         "tick_minutes": {"type": "integer", "minimum": 1, "description": "How often the scheduled check for due reminders runs."},
@@ -319,6 +319,7 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean", "description": "false turns this channel off even when its secrets are set."},
+            "destination": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", "description": "The name of a Slack destination in the user notify file (slack_destinations). The destination's webhook or bot, channel and mention replace this block's own; null names none, so only an inline webhook_url or bot_token here sends to Slack. No secret: a committed file may carry it."},
             "webhook_url": {"type": ["string", "null"], "description": "Secret. An incoming webhook URL."},
             "bot_token": {"type": ["string", "null"], "description": "Secret. A bot token (xoxb-...); sends with chat.postMessage."},
             "channel": {"type": ["string", "null"], "description": "A channel id, or a user id for a direct message; with a bot token."},
@@ -347,6 +348,24 @@
           }
         }
       }
+    },
+    "slackDestination": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One Slack target: a webhook, or a bot token with a channel. Lives under slack_destinations in the user notify file; a repo names it with notify.slack.destination.",
+      "properties": {
+        "enabled": {"type": "boolean", "description": "false turns this destination off for every repo that names it."},
+        "webhook_url": {"type": ["string", "null"], "description": "Secret. An incoming webhook URL."},
+        "bot_token": {"type": ["string", "null"], "description": "Secret. A bot token (xoxb-...); sends with chat.postMessage."},
+        "channel": {"type": ["string", "null"], "description": "A channel id, or a user id for a direct message; with a bot token."},
+        "mention": {"type": ["string", "null"], "description": "A Slack member ID, e.g. U123ABC; TEMPO adds the mention markup itself."}
+      }
+    },
+    "slackDestinations": {
+      "type": "object",
+      "description": "Named Slack destinations of the user notify file: name -> destination. A name starts with a letter or digit and holds letters, digits, _, . and -, up to 64 characters.",
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"},
+      "additionalProperties": {"$ref": "#/$defs/slackDestination"}
     },
     "notifyKind": {
       "type": "object",
@@ -385,6 +404,10 @@
           "type": "array",
           "items": {"type": "string"},
           "description": "Plugins a worker keeps besides tempo (name or name@marketplace). Every other plugin you enabled is off in a worker."
+        },
+        "chain_status_line": {
+          "type": "boolean",
+          "description": "true (default) a worker shows your own status line and TEMPO records the usage readings behind it; false gives workers the TEMPO line."
         },
         "ci_detach": {
           "type": "boolean",
@@ -471,7 +494,7 @@
         "max_usd": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "The campaign stops starting nodes (CAPPED) once its runs cost this much. Only headless runs report USD; hc and tmux runs count as nothing."
+          "description": "The campaign stops starting nodes (CAPPED) once its nodes cost this much: headless runs' reported USD, else the session cost each hc or tmux worker's status line keeps."
         },
         "max_hours": {
           "type": ["number", "null"],

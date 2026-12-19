@@ -184,6 +184,23 @@ class SlackWebhook(Base):
     def test_label_and_mode(self):
         self.assertEqual(ch.label("slack", self.settings()), "slack (webhook)")
 
+    def test_label_names_the_destination(self):
+        s = self.settings()
+        s["slack"]["destination"] = "acme"
+        self.assertEqual(ch.label("slack", s), "slack (webhook, destination acme)")
+        s["slack"]["destination"] = None
+        self.assertEqual(ch.label("slack", s), "slack (webhook)")
+
+
+class SlackBotLabel(unittest.TestCase):
+    def test_the_bot_label_names_the_destination(self):
+        for target, lab in (("U0QA", "slack (bot, DM to U0QA, destination acme)"),
+                            ("C0QA", "slack (bot, channel C0QA, destination acme)")):
+            s = {"slack": {"bot_token": "xoxb-QA", "channel": target, "destination": "acme"}}
+            self.assertEqual(ch.label("slack", s), lab)
+        s = {"slack": {"bot_token": "xoxb-QA", "channel": "C0QA"}}
+        self.assertEqual(ch.label("slack", s), "slack (bot, channel C0QA)")
+
 
 class SlackBot(Base):
     def settings(self, channel, **kw):

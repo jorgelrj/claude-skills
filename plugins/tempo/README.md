@@ -69,7 +69,7 @@ Security review joins any lane when the change touches auth, external input, sec
 3. In your repo, run `/tempo:init`, then `/tempo:docs build`.
 4. Start a small task: `/tempo:feature --quick <something clear>`.
 5. Answer its stops, read the PR, and merge it yourself.
-6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat: what needs you, what runs, and the open PRs' CI and review state.
+6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat, for the session's own project by default (`a` or `--all` for every project): what needs you, what runs, and the open PRs' CI and review state.
 
 Details, updates and loading from a checkout: [install.md](docs/install.md).
 
@@ -90,14 +90,18 @@ Escalations stop it too, on autopilot as well for the ones that need you: a COST
 
 A run that stops for you can go unseen. When a run waits on you, TEMPO's own script sends the alert, so it reaches your phone with or without a push tool in the session. Nothing is sent until you set a channel up, except the desktop banner.
 
-- **What is sent.** An alert the moment a run waits on a question, then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on CI, a merge or a reviewer is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover and Slack too.
+- **What is sent.** An alert the moment a run waits on a question, then reminders after 15, 60 and 240 minutes. Reminders also show on the desktop and their title ends with `(waiting <age>)`. If the first alert was lost (the machine slept, the session ran an older plugin), the next scheduled check sends it. A wait on CI, a merge or a reviewer is `external` (one reminder, at 240 minutes); a pause you asked for sends nothing. A wait open more than 3 days gets no reminders. Fleet workers that get BLOCKED, STALLED or FAILED reach Pushover, and the Slack destination of the worker's repo, too.
 - **Quiet hours.** With `quiet_hours`, nothing goes to Pushover or Slack inside it (the desktop banner is silent). At the first check after it ends, one digest per channel lists the open questions, the stale ones with their dismiss command, and the fleet workers blocked, stalled or failed overnight. It is sent even when no question is open, replaces the reminders due at that moment, and never replaces a Pushover emergency alert.
 
-Put your settings, secrets included, in the user notify file `~/.config/tempo/notify.yaml` (the keys of `notify:` at its top level), then `chmod 600 ~/.config/tempo/notify.yaml`. A mistake in that file does not stop runs (TEMPO ignores it and warns); `tempo_config.py check` and `/tempo:notify test` show the error. Never in `.tempo/config.yaml`: `tempo_config.py check` refuses a secret there.
+Pushover and the desktop banner are machine-wide: one setting serves every repo. Slack is set per repo: you name each Slack place once in the user notify file, and each repo says which one it uses.
+
+Put your settings, secrets included, in the user notify file `~/.config/tempo/notify.yaml` (the keys of `notify:` at its top level, plus `slack_destinations`), then `chmod 600 ~/.config/tempo/notify.yaml`. A mistake in that file does not stop runs (TEMPO ignores it and warns); `tempo_config.py check` and `/tempo:notify test` show the error. Never in `.tempo/config.yaml`: `tempo_config.py check` refuses a secret there.
 
 ```yaml
 pushover: {user_key: "u...", app_token: "a..."}
-slack: {bot_token: "xoxb-...", channel: "U123ABC", mention: U123ABC}
+slack_destinations:
+  acme: {bot_token: "xoxb-...", channel: "U123ABC", mention: U123ABC}
+  beta: {webhook_url: "https://hooks.slack.com/services/..."}
 quiet_hours: {start: "22:00", end: "07:00"}
 ```
 
@@ -109,20 +113,28 @@ quiet_hours: {start: "22:00", end: "07:00"}
 |---|---|---|
 | Sends to | the one channel you pick when you create it | a channel, or you as a direct message |
 | Set up | api.slack.com/apps, create an app, turn on **Incoming Webhooks**, add a webhook to the workspace, pick the channel, copy the URL | create an app; under **OAuth & Permissions** add the scope `chat:write` (plus `chat:write.public` for public channels the bot has not joined); install it; copy the `xoxb-` token |
-| Keys | `slack.webhook_url` | `slack.bot_token` and `slack.channel` |
+| Keys | `webhook_url` | `bot_token` and `channel` |
 | Channel | fixed by the webhook | `channel` is a member ID `U...` for a direct message, or a channel ID `C...`; for a private channel, `/invite @yourapp` first |
 
-Find a member ID in Slack: open the profile, then the menu (⋮), then **Copy member ID**. Find a channel ID: open the channel details; the ID is at the bottom. Set `slack.mention: U123ABC` (a bare member ID; TEMPO adds the `<@...>`) to ping you in a channel. With a token and a channel set, the bot is used; otherwise the webhook.
+Find a member ID in Slack: open the profile, then the menu (⋮), then **Copy member ID**. Find a channel ID: open the channel details; the ID is at the bottom. Set `mention: U123ABC` (a bare member ID; TEMPO adds the `<@...>`) to ping you in a channel. With a token and a channel set, the bot is used; otherwise the webhook.
 
-**One channel, or both.** Set only what you want: Pushover alone, Slack alone, or both (each message goes to every active channel). A channel is active when its secrets are set and its `enabled` is not false.
+**Which repo uses which destination.** A destination is a named entry of `slack_destinations` (letters, digits, `_`, `.` and `-`; at most 64 characters), with the keys `enabled`, `webhook_url`, `bot_token`, `channel` and `mention`. A repo names one in its `.tempo/config.yaml` (the name is no secret, so it may be committed):
 
-**Env vars.** `TEMPO_PUSHOVER_USER_KEY`, `TEMPO_PUSHOVER_APP_TOKEN`, `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` work too, as does `${env:NAME}` in the file. A secret given only as an env var or `${env:NAME}` reaches the alert at `wait` time but not the scheduled reminders, which run outside your shell, so `install` warns: put it in the user notify file. Windows gets the alert at `wait` time, and `install` refuses there: for reminders, schedule the command `install` prints (`python <plugin>/skills/orchestrator/scripts/tempo_notify.py tick`) every few minutes with Task Scheduler.
+```yaml
+notify: {slack: {destination: acme}}
+```
+
+A repo that names none sends nothing to Slack. A repo with no Slack setting of its own uses the one of its workspace (`defaults.notify` or `repos.<name>.notify` in `workspace.yaml`); the last layer that sets a `destination` decides. To keep a secret out of a shared destination, put it inline in the repo's `config.local.yaml` instead (`notify: {slack: {webhook_url: ...}}`); that Slack place belongs to the repo alone. A Slack block at the top level of the notify file (the 0.48.0 setup) counts as the destination `default` only when it sets a `webhook_url` or a `bot_token`: add `notify: {slack: {destination: default}}` to a repo to use it, and its `enabled: false` still turns Slack off for every repo. A block that only says `enabled: false` is no destination, only that switch. `/tempo:notify status` and `install` warn about a destination no repo names, with the line to add. The digest is one per Slack destination per day, listing that destination's own waits; Pushover and the desktop get one digest for the machine, which counts every wait. When several repos share a destination, its digest uses the notify settings of the first repo in path order.
+
+**One channel, or both.** Set only what you want: Pushover alone, Slack alone, or both (each message goes to every active channel). A channel is active when its secrets are set and its `enabled` is not false; Slack is active for a repo only when the repo names a destination or holds an inline secret.
+
+**Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` work too, as does `${env:NAME}` in the file, inside a Slack destination as well. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` that points to `${env:<VAR>}` inside a destination. A Slack key (`webhook_url`, `bot_token`, `channel` or `mention`) given as `${env:NAME}`, in a destination or in the repo's own Slack setting, reaches the alert at `wait` time but not the scheduled reminders and digests, which run outside your shell; `status` and `install` name each such key and say whether reminders and digests still reach Slack without it. Put the value in the user notify file (a destination) or in the repo's `.tempo/config.local.yaml` (its own setting). Windows gets the alert at `wait` time, and `install` refuses there: for reminders, schedule the command `install` prints (`python <plugin>/skills/orchestrator/scripts/tempo_notify.py tick`) every few minutes with Task Scheduler.
 
 | Command | Does |
 |---|---|
-| `/tempo:notify test` | sends one test message to each active channel |
+| `/tempo:notify test` | sends one test message to each active channel; the Slack line names the destination |
 | `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest; `status` shows it, `uninstall` removes it |
-| `/tempo:notify list`, `dismiss <task>` | shows open waits; stops the reminders for one (a task id two repos share needs the task folder, `dismiss <path>/.tempo/T-001`; TEMPO lists the folders when it cannot tell) |
+| `/tempo:notify list`, `dismiss <task>` | shows open waits, each with its Slack destination (`slack:<name>`, or `slack:inline`); stops the reminders for one (a task id two repos share needs the task folder, `dismiss <path>/.tempo/T-001`; TEMPO lists the folders when it cannot tell) |
 
 To turn it all off: `notify.enabled: false`, or `enabled: false` on one channel (`pushover`, `slack`, `desktop`). Every key is in [docs/config.md](docs/config.md#notify).
 

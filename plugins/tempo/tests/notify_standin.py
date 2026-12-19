@@ -20,6 +20,7 @@ header is logged as `Bearer <redacted>` and the form fields token and user as `<
 import argparse
 import json
 import os
+import shutil
 import stat
 import sys
 import threading
@@ -147,17 +148,34 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, "ok", "text/plain")
 
 
+MARKER = "# tempo-standin stub"
+
+
+def real_tool(name):
+    """The path of the real `name` on PATH, or None when there is none or the first one is a stub written here."""
+    path = shutil.which(name)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return path
+    return None if b"tempo-standin" in head else path
+
+
 def write_stubs(bindir, log):
     os.makedirs(bindir, exist_ok=True)
     for name in ("osascript", "notify-send"):
         p = os.path.join(bindir, name)
         with open(p, "w", encoding="utf-8") as f:
-            f.write(f"#!{sys.executable}\nimport json, sys\n"
+            f.write(f"#!{sys.executable}\n{MARKER}\nimport json, sys\n"
                     f"open({log!r}, 'a').write(json.dumps({{'argv': [{name!r}] + sys.argv[1:]}}) + '\\n')\n")
         os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 CLAUDE_STUB = r'''#!{py}
+# tempo-standin stub
 import json, os, subprocess, sys, time
 RUNS = os.path.join({bindir!r}, "claude-runs")
 n = int(open(RUNS).read()) if os.path.exists(RUNS) else 0

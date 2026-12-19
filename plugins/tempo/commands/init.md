@@ -70,7 +70,7 @@ Set up TEMPO config here: $ARGUMENTS
    - `detected` for what §5 found; `answered` for what I answered or wrote in the notes; `guess` for a value §5 could not confirm (a surface that did not start, a pattern from two branches); `default` for a key kept at its default on purpose (§11 `default`, and `ask` keys whose recommended value is the default and that I accepted); `machine` for the 6.5 keys I accepted as suggested.
    - Then `<cfg> keys` (with the areas' prefixes under 2.1) SHALL show no `UNRECORDED` and no `CHANGED` line. Fix what it shows.
 9. Check.
-   - 9.1 Make sure `.tempo/` is in `.git/info/exclude` of every repo in scope.
+   - 9.1 For every repo in scope run `<cfg> --repo <repo> exclude`: it keeps `.tempo/` in that repo's `info/exclude` once.
    - 9.2 Run `<cfg> check` (and `<cfg> check --repo <path>` for each workspace repo). Fix every finding before you finish.
    - 9.3 Full bars. IF `gates.full_bars` is not `ci` and the repo has no PR CI that runs the full suite, THEN tell me that a routine task will ship without it, and that `/tempo:verify` runs it. A target that is slow or red on the base gets `run: critical`.
    - 9.4 Run `<cfg> qa`. IF it prints NIL, THEN tell me QA will block every LIVE criterion until `qa.surfaces` is set; `Live: NONE` criteria still pass on their tests.
@@ -153,6 +153,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.models` | style | default | per lane; unset uses the account default |
 | `fleet.effort` | style | default | per lane; unset uses the account default |
 | `fleet.keep_plugins` | machine | default |  |
+| `fleet.chain_status_line` | machine | default |  |
 | `fleet.ci_detach` | ci | default |  |
 | `fleet.limit_retries` | machine | default |  |
 | `fleet.limit_max_hours` | machine | default |  |
@@ -167,7 +168,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.heavy_weight` | machine | default |  |
 | `campaign.lane_hours` | machine | default | the estimate until the fleet ledger has 3 DONE rows per lane |
 | `campaign.retries` | machine | default |  |
-| `campaign.max_usd` | machine | default | headless runs only report USD |
+| `campaign.max_usd` | machine | default | headless runs report USD; hc and tmux workers' status lines keep it |
 | `campaign.max_hours` | machine | default |  |
 | `campaign.poll_seconds` | machine | default |  |
 | `campaign.pr_poll_seconds` | machine | default |  |
@@ -193,6 +194,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `notify.pushover.emergency_retry_seconds` | machine | default |  |
 | `notify.pushover.emergency_expire_seconds` | machine | default |  |
 | `notify.slack.enabled` | machine | default |  |
+| `notify.slack.destination` | task | default | a name from the user's notify.yaml `slack_destinations`, no secret: it goes in `config.yaml` |
 | `notify.slack.webhook_url` | machine | default |  |
 | `notify.slack.bot_token` | machine | default |  |
 | `notify.slack.channel` | machine | default |  |

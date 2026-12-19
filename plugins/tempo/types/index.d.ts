@@ -152,6 +152,7 @@ declare module 'claude-code' {
       meta: Shaped<PanelMeta>
       selected: string | null
       view: 'tasks' | 'prs' | 'campaign'
+      scope: 'here' | 'all'
       prs: Shaped<PanelPrs>
       campaigns: Shaped<PanelCampaigns>
     }

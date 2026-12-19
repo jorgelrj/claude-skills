@@ -25,7 +25,11 @@ import {
   whatTone,
   notes,
   driver,
+  hiddenText,
+  inProject,
   isHere,
+  panelArgs,
+  projectTasks,
   repoOf,
   resumeFill,
   runIn,
@@ -318,6 +322,9 @@ test('a campaign reads as one bar line, a note when it holds, and a tab label', 
   expect(barText(c)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`)
   expect(barText({ done: 0, total: 0, eta: null, weightUsed: 0, weightMax: 6 })).toBe('[----------] 0/0  ETA -  w0/6')
   expect(barText({ done: 3, total: 3, eta: null, weightUsed: 0, weightMax: 6 }, 4)).toBe('[####] 3/3  ETA -  w0/6')
+  expect(barText(c, 10, 1765020000 - 3600)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`) // within 20 h: HH:MM
+  expect(barText(c, 10, 1765020000 - 21 * 3600)).toBe(`[####------] 5/12  ETA ${whenAt(1765020000, 1765020000 - 21 * 3600)}  w4/6`)
+  expect(barText(c, 10, 1765020000 - 21 * 3600)).toMatch(/ETA [A-Z][a-z]{2} \d\d [A-Z][a-z]{2} \d\d:\d\d {2}w/) // 20 h or more ahead: weekday and date
   expect(clockAt(null)).toBe('-')
   expect(clockAt(1765020000)).toMatch(/^\d\d:\d\d$/)
   expect(campaignNote(c)).toBe('new starts held: memory: 6% free (min 10)')
@@ -412,4 +419,51 @@ test('campaign notes: one when a campaign turns LIMIT or PAUSED, and one when it
   // ORPHANED and CAPPED get their note from their need; a campaign not seen before gets none for its state
   expect(campaignNotes(running, [{ ...c, state: 'CAPPED' }])).toEqual([])
   expect(campaignNotes(new Set(['other#RUNNING']), [{ ...c, needs: [] }])).toEqual([])
+})
+
+test('panelArgs splits --all from an id', () => {
+  expect(panelArgs('')).toEqual({ all: false, id: '' })
+  expect(panelArgs('   ')).toEqual({ all: false, id: '' })
+  expect(panelArgs('--all')).toEqual({ all: true, id: '' })
+  expect(panelArgs('app/C-1')).toEqual({ all: false, id: 'app/C-1' })
+  expect(panelArgs('--all C-1')).toEqual({ all: true, id: 'C-1' })
+  expect(panelArgs('C-1 --all')).toEqual({ all: true, id: 'C-1' })
+  expect(panelArgs('  --all   app/C-1 ')).toEqual({ all: true, id: 'app/C-1' })
+  expect(panelArgs('--allx')).toEqual({ all: false, id: '--allx' })
+})
+
+test('hiddenText counts hidden tasks and those that need you', () => {
+  expect(hiddenText(0, 0)).toBe('')
+  expect(hiddenText(1, 0)).toBe('+1 in other projects')
+  expect(hiddenText(3, 1)).toBe('+3 in other projects, 1 needs you')
+})
+
+test('inProject, projectTasks and hiddenText', () => {
+  const tasks = toTasks(body()) // W-1 in /ws with child C-1 in /app; T-2 (running) and T-3 (needs) in /r
+  const tags = (r: { task: string }[]) => r.map(t => t.task)
+  const ws = projectTasks(tasks, '/ws', 'here')
+  expect(tags(ws.shown)).toEqual(['W-1', 'C-1'])
+  expect([ws.hidden, ws.hiddenNeeds]).toEqual([2, 1])
+  expect(hiddenText(ws.hidden, ws.hiddenNeeds)).toBe('+2 in other projects, 1 needs you')
+  const app = projectTasks(tasks, '/app', 'here')
+  expect(tags(app.shown)).toEqual(['C-1'])
+  expect([app.hidden, app.hiddenNeeds]).toEqual([3, 1]) // W-1 is hidden once, but it needs you only through C-1, which is shown
+  const r = projectTasks(tasks, '/r/', 'here')
+  expect(tags(r.shown)).toEqual(['T-2', 'T-3'])
+  expect([r.hidden, r.hiddenNeeds]).toEqual([1, 1]) // C-1 counts through W-1
+  expect(projectTasks(tasks, '/nowhere', 'here')).toEqual({ shown: [], hidden: 3, hiddenNeeds: 2 }) // C-1 is hidden with W-1, so W-1's wait is real
+  expect(projectTasks(tasks, '/ws', 'all')).toEqual({ shown: tasks, hidden: 0, hiddenNeeds: 0 })
+  expect(projectTasks(tasks, '', 'here')).toEqual({ shown: tasks, hidden: 0, hiddenNeeds: 0 })
+  expect(projectTasks([], '/ws', 'here')).toEqual({ shown: [], hidden: 0, hiddenNeeds: 0 })
+  expect(inProject(tasks[2]!, tasks, '')).toBe(true)
+})
+
+test('inProject shows a child of a here-workspace, isHere does not', () => {
+  const tasks = toTasks(body())
+  const child = tasks[1]!
+  expect(isHere(child, '/ws')).toBe(false) // Resume and Follow-up stay strict
+  expect(inProject(child, tasks, '/ws')).toBe(true) // its driver W-1 is here
+  expect(inProject(child, tasks, '/app')).toBe(true)
+  expect(inProject(child, tasks, '/r')).toBe(false)
+  expect(inProject(child, [child], '/ws')).toBe(false) // a parent outside the list is not known
 })

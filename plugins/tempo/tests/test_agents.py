@@ -277,6 +277,17 @@ class EntryPointsTest(unittest.TestCase):
             self.assertIn("\n" + rule, orch)
         self.assertIn("| GATE-CRITERIA |", orch)
 
+    def test_commands_a_campaign_session_runs_resolve_orch_without_loading_the_orchestrator(self):
+        # A /tempo:campaign or /tempo:fleet session must not load the orchestrator skill, so any
+        # command such a session may run resolves <orch> from the triage-rubric skill instead.
+        for name in ("campaign", "fleet", "notify", "report"):
+            text = (COMMANDS / f"{name}.md").read_text(encoding="utf-8")
+            step1 = re.search(r"^1\. (.*?)(?=^1\.1 |^2\. )", text, re.S | re.M).group(1)
+            self.assertNotRegex(step1, r"^Load the TEMPO `orchestrator` skill", name)
+            self.assertIn("Load the TEMPO `triage-rubric` skill", step1, name)
+            self.assertIn("Do not load the `orchestrator` skill", step1, name)
+            self.assertIn("`<orch>` is the rubric's skill directory with `/../orchestrator` after it", step1, name)
+
     def test_the_investigator_is_read_only_and_has_both_modes(self):
         text = (AGENTS / "investigator.md").read_text(encoding="utf-8")
         self.assertNotIn("Edit", frontmatter_tools(text))

@@ -9,6 +9,10 @@ script never launches a session, never calls gh, and never merges.
 
 Plan: <repo>/.tempo/campaigns/<ID>/plan.json (written by the /tempo:campaign session). `check` writes plan.md beside
 it, `replan` keeps each old plan as plan.<n>.json, and the end writes summary.md there.
+A plan node may carry `tracker_state` {status, category (todo|in-progress|done|?), open_subtasks (int >= 0|null)},
+copied from the ticket read. `check` prints `WARN: <id> (<key>) is already <status> with all its sub-tasks Done; it
+may have nothing left to build` when it says done (category done, or status QA / In QA) with open_subtasks 0; null,
+absent or above 0 gives no WARN, and a malformed one is an ERROR. `check` reads no tracker.
 Registry (user level): <cache>/campaigns/<ID>/ with <cache> = $TEMPO_CACHE or ~/.cache/tempo. campaign.json is the
 record (a copy of the plan, the settings read at start, each node's state), campaign.lock its lock, supervisor.log
 the supervisor's log. <cache>/campaigns/watcher.state is the memory of the watcher of every campaign,
@@ -29,8 +33,16 @@ Usage: tempo_campaign.py <command> ...
                        one line per campaign (live ones, and those that ended in the last --hours: default 24, 0
                        all); with ID, its line then one line per node in wave order:
                          CAMPAIGN: <ID>  <STATE>  <done>/<total> done  <r> running  <n> need you  w<held>/<max>
-                                   $<usd|->  <h>h  ETA <HH:MM|->  <reason or hold>
-                           <node>  <STATUS>  w<weight>  wave <n>  <key>  <pr url|->  ci <word|->  <reason>
+                                   $<usd|->  <h>h  ETA <HH:MM|Ddd DD Mon HH:MM|->  <reason or hold>
+                           <node>  <STATUS>  w<weight>  wave <n>  <key>  $<usd|->  <pr url|->  ci <word|->  <reason>
+                       $ is the node's cost: the fleet record's runs when a headless run reported usd, else the sum of
+                       the worker's sessions that its status line kept (tempo_usage.py record, hc and tmux too);
+                       `$-` with neither. ci is `merged` or `closed` when the node's first PR is, the CI word
+                       (green, pending, red, none, ?) while it is open, and `-` with no PR read. A PR is read when
+                       the node parks at CI-WAIT, WAITING or DONE, and a DONE node's open PR is read on every
+                       pr_poll_seconds until it is merged or closed, and while a node that waits on it has not
+                       started (for example `ci merged`); a running node shows its last read, `-` before the
+                       first. Reads last while the supervisor runs.
                        then one line per need, in the order of the body's needs_you:
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
@@ -63,9 +75,14 @@ Usage: tempo_campaign.py <command> ...
   resume ID NODE [-- words]
                        `tempo_fleet.py resume <key> -- <words>` for that node (a worker parked at WAITING on a green
                        PR you merged or approved: no words). A bare resume of a DONE node is refused: the supervisor
-                       sees its merge by itself. Prints fleet's output.
+                       sees its merge by itself. Words go to a RUNNING node too (a new decision). Prints fleet's
+                       output: the status row, then `SENT: ...` (the words were typed into the session) or
+                       `NOT SENT: ...` (they were not: a new run starts with them, or the send failed). No
+                       `NOTIFY:` line: it runs fleet with TEMPO_FLEET_NOTIFY_LINE=0.
   answer ID NODE -- <text>
-                       `tempo_fleet.py answer <key> -- <text>` for the node's open question. Prints fleet's output.
+                       `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
+                       RUNNING node (as resume NODE -- <text>). Prints fleet's output: the SENT or NOT SENT line, no
+                       `NOTIFY:` line.
                        answer, resume NODE, stop, skip --stop and replan --stop reach only the node's own fleet
                        worker: a record under its key that the campaign did not start (the key used again after its
                        worker ended) is refused, or for a stop counts as no worker left.
@@ -237,14 +254,15 @@ def fleet_py():
     return os.environ.get("TEMPO_CAMPAIGN_FLEET") or str(HERE / "tempo_fleet.py")
 
 
-def fleet(*args, timeout=120):
-    """Run one tempo_fleet.py command. Never raises: a crash or a timeout comes back as exit 127. In the
+def fleet(*args, timeout=120, env=None):
+    """Run one tempo_fleet.py command; env adds to the environment it runs in. Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
     off half way (its worker would run with no node that knows it)."""
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, **env} if env else None)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     finally:
@@ -307,7 +325,9 @@ def fleet_stage(r):
 
 def fleet_usd(r):
     vals = [x["usd"] for x in r.get("runs") or [] if isinstance(x, dict) and x.get("usd") is not None]
-    return round(sum(vals), 2) if vals else None
+    if vals:
+        return round(sum(vals), 2)
+    return tempo_usage.worker_usd(r.get("key"))  # no headless run reported: the worker's status-line cost
 
 
 # ---------------------------------------------------------------- registry
@@ -632,6 +652,7 @@ def validate(plan):
             bad = [w for w in words if w in ("--explain", "--no-auto", "--onto") or w.startswith("--onto=")]
             if bad:
                 errs.append(f"{name}: request carries {bad[0]}, which fleet refuses")
+        errs.extend(tracker_state_errors(name, n.get("tracker_state")))
         dec = n.get("decided", [])
         if not isinstance(dec, list) or not all(isinstance(x, str) for x in dec):
             errs.append(f"{name}: decided must be a list of strings")
@@ -684,6 +705,35 @@ def validate(plan):
     return errs
 
 
+TRACKER_CATEGORIES = ("todo", "in-progress", "done", "?")
+DONE_STATUSES = ("qa", "in qa")
+
+
+def tracker_state_errors(name, ts):
+    """The ERROR texts of a node's optional tracker_state {status, category, open_subtasks}."""
+    if ts is None:
+        return []
+    if not isinstance(ts, dict):
+        return [f"{name}: tracker_state must be an object"]
+    errs = []
+    if "status" in ts and not isinstance(ts["status"], str):
+        errs.append(f"{name}: tracker_state.status must be a string")
+    if "category" in ts and ts["category"] not in TRACKER_CATEGORIES:
+        errs.append(f"{name}: tracker_state.category must be one of {', '.join(TRACKER_CATEGORIES)}")
+    o = ts.get("open_subtasks")
+    if o is not None and not (_is_int(o) and o >= 0):
+        errs.append(f"{name}: tracker_state.open_subtasks must be an integer >= 0 or null")
+    return errs
+
+
+def already_done(ts):
+    """True when the tracker already shows the item done or in QA with no sub-task left open."""
+    if not isinstance(ts, dict) or ts.get("open_subtasks") != 0 or isinstance(ts.get("open_subtasks"), bool):
+        return False
+    status = ts.get("status")
+    return ts.get("category") == "done" or (isinstance(status, str) and status.strip().lower() in DONE_STATUSES)
+
+
 def repo_ok(repo):
     if (repo / ".tempo" / "workspace.yaml").is_file():
         return True
@@ -732,6 +782,9 @@ def warnings(plan, settings, a, own_keys=(), live_keys=None):
         if n.get("questions"):
             k = len(n["questions"])
             out.append(f"{n['id']} has {k} open question{'s' if k != 1 else ''}")
+        if already_done(n.get("tracker_state")):
+            out.append(f"{n['id']} ({n['key']}) is already {n['tracker_state'].get('status') or 'done'} with all "
+                       f"its sub-tasks Done; it may have nothing left to build")
     return out
 
 
@@ -1126,8 +1179,9 @@ def poll_due(rec, nid, n, t):
     if n["status"] != "WAITING":
         if prs and all(p.get("state") == "MERGED" for p in prs):
             return False
-        if prs and n["status"] == "DONE" and not waited_on(rec, nid):
-            return False  # a CI-WAIT one is read on: a headless worker parks there at your merge
+        if (prs and n["status"] == "DONE" and all(p.get("state") in ("MERGED", "CLOSED") for p in prs)
+                and not waited_on(rec, nid)):
+            return False  # a DONE node is read on while a PR is open or a dependent still waits on it
     if n.get("polled_moves") != n.get("fleet_moves"):
         return True  # it moved since the last read: read it now
     return t - float(n.get("prs_at") or 0) >= float(rec["settings"].get("pr_poll_seconds") or 120)
@@ -1277,7 +1331,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
     seen = (n["status"], n.get("moves"))
     key = plan_node(rec, nid)["key"]
     old = fleet_one(key)
-    if old is not None and not ours(n, old):
+    foreign = old is not None and not ours(n, old)  # the key now names a worker this node did not start
+    if foreign:
         old = None
     reason = n.get("reason") or n.get("fleet_reason") or "it failed"
     # a closed PR is redone from a fresh start, never resumed: a resumed task that ended DONE says it is done and
@@ -1291,6 +1346,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
     got = {}
 
     def fresh(m):
+        if not foreign:  # `prior` holds its sum; the new worker starts at 0. A foreign worker's file is its own
+            tempo_usage.forget_worker_usd(key)
         if closed:
             m["closed_prs"] = list(dict.fromkeys((m.get("closed_prs") or []) + closed))
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,
@@ -2122,6 +2179,9 @@ def campaign_body(rec, t=None):
     needs = needs_of(rec, nodes, state)
     counts["needs_you"] = len(needs)
     eta_h, _ = remaining_path(rec, t)
+    est = rec.get("est") or {}
+    if any(x["status"] not in ("DONE", "SKIPPED") and x["id"] not in est for x in nodes):
+        eta_h = None  # a pending node without an estimate: the ETA cannot be computed
     ended = rec.get("ended")
     columns = [[x for x in nodes if x["wave"] == w] for w in range(max(wv.values(), default=-1) + 1)]
     plan_path = rec.get("plan_path")
@@ -2137,8 +2197,8 @@ def campaign_body(rec, t=None):
             "fleet": {"busy": int(rec.get("fleet_busy") or 0), "cap": int(rec.get("cap") or 3)},
             "usd": total_usd(rec),
             "caps": {"max_usd": rec["settings"].get("max_usd"), "max_hours": rec["settings"].get("max_hours")},
-            "eta": None if state in FINAL_STATES else round(t + eta_h * 3600, 1),
-            "eta_hours": None if state in FINAL_STATES else round(eta_h, 1),
+            "eta": None if state in FINAL_STATES or eta_h is None else round(t + eta_h * 3600, 1),
+            "eta_hours": None if state in FINAL_STATES or eta_h is None else round(eta_h, 1),
             "critical_path": list(rec.get("critical_path") or []), "waves": columns, "needs_you": needs,
             "limit": limit_body(rec, state), "usage": usage_body(rec, t)}
 
@@ -2164,17 +2224,30 @@ def status_body(cid=None, hours=24):
 def campaign_line(c):
     k = c["counts"]
     usd = "-" if c["usd"] is None else f"{c['usd']:.2f}"
-    eta = hhmm(c["eta"]) if c.get("eta") else "-"
+    eta = when(c["eta"]) if c.get("eta") is not None else "-"
     tail = c["hold"] and f"held: {c['hold']}" or c["reason"]
     return (f"CAMPAIGN: {c['id']}  {c['state']}  {k['done']}/{k['total']} done  {k['running']} running  "
             f"{k['needs_you']} need you  w{c['weight']['used']}/{c['weight']['max']}  ${usd}  "
             f"{c['elapsed_hours']:g}h  ETA {eta}  {tail}").rstrip()
 
 
+def ci_cell(prs):
+    """The ci word of a node row, from its first PR: merged, closed, the CI word of an open one, else -."""
+    if not prs:
+        return "-"
+    pr = prs[0]
+    if pr.get("state") == "MERGED":
+        return "merged"
+    if pr.get("state") == "CLOSED":
+        return "closed"
+    return pr.get("ci") or "-"
+
+
 def node_line(x):
     pr = x["prs"][0] if x["prs"] else None
-    return (f"  {x['id']}  {x['status']}  w{x['weight']}  wave {x['wave']}  {x['key']}  "
-            f"{pr['url'] if pr else '-'}  ci {pr['ci'] if pr else '-'}  {x['reason']}").rstrip()
+    usd = "-" if x.get("usd") is None else f"{x['usd']:.2f}"
+    return (f"  {x['id']}  {x['status']}  w{x['weight']}  wave {x['wave']}  {x['key']}  ${usd}  "
+            f"{pr['url'] if pr else '-'}  ci {ci_cell(x['prs'])}  {x['reason']}").rstrip()
 
 
 def need_line(nd):
@@ -2592,7 +2665,8 @@ def node_cmd(cid, nid, verb, words):
     if kind == "none":
         raise Refused(f"{key} in the fleet is not {nid}'s worker (it is gone, or the key was used again): "
                       f"nothing sent")
-    r = fleet(verb, key, *(["--", text] if text else []))
+    # A campaign node has no fleet-watcher line to act on: the campaign's own watcher reports it (the NOTIFY line off)
+    r = fleet(verb, key, *(["--", text] if text else []), env={"TEMPO_FLEET_NOTIFY_LINE": "0"})
     if r.stdout:
         print(r.stdout.rstrip())
     if r.stderr:

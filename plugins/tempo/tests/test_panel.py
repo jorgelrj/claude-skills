@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import notify_standin
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
@@ -83,10 +86,13 @@ class Contract(unittest.TestCase):
         self.assertIsInstance(body["at"], (int, float))
 
 
-@unittest.skipUnless(shutil.which("claude"), "the claude CLI is not installed")
 class ClaudeCli(unittest.TestCase):
+    def setUp(self):
+        if not notify_standin.real_tool("claude"):
+            self.skipTest("the claude CLI is not installed")
+
     def run_claude(self, *args):
-        r = subprocess.run(["claude", "plugin", *args, str(PLUGIN)], capture_output=True, text=True, timeout=300,
+        r = subprocess.run([notify_standin.real_tool("claude"), "plugin", *args, str(PLUGIN)], capture_output=True, text=True, timeout=300,
                            stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout + r.stderr
 
@@ -99,6 +105,22 @@ class ClaudeCli(unittest.TestCase):
         code, out = self.run_claude("validate")
         self.assertEqual(code, 0, out[-3000:])
         self.assertNotRegex(out, r"error TS\d+")
+
+
+class ClaudeCliWithAStub(unittest.TestCase):
+    def test_the_recording_claude_stub_is_not_taken_for_the_cli(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-panel-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bindir = tmp / "bin"
+        notify_standin.write_stubs(str(bindir), str(tmp / "log.jsonl"))
+        notify_standin.write_claude_stub(str(bindir))
+        suite = unittest.TestSuite([ClaudeCli("test_the_panel_tests_pass"),
+                                    ClaudeCli("test_the_plugin_validates_without_type_errors")])
+        result = unittest.TestResult()
+        with mock.patch.dict(os.environ, {"PATH": str(bindir)}):
+            suite.run(result)
+        self.assertEqual((len(result.skipped), result.errors, result.failures), (2, [], []))
+        self.assertFalse((bindir / "claude-runs").exists())
 
 
 if __name__ == "__main__":

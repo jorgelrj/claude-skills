@@ -819,6 +819,46 @@ class Move(Repo):
         self.assertFalse((self.repo / "notes").exists())
         self.assertIn("R  notes/other.md -> docs/notes/other.md", self.git("status", "--porcelain"))
 
+    def tracked_tempo_docs_repo(self):
+        """docs/ tracked, .gitignore re-including .tempo/docs, info/exclude holding .tempo/."""
+        self.write(".gitignore", "!.tempo/\n.tempo/*\n!.tempo/config.yaml\n!.tempo/docs/\n")
+        self.commit("ignore rules")
+        (self.repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")
+        self.write("docs/index.md", "# Docs\n- [Arch](arch.md) [code](../src/a.py)\n")
+        self.write("docs/arch.md", "# Arch\n[home](index.md) and `src/a.py`.\n")
+        self.write("README.md", "# R\n[docs](docs/index.md)\n")
+        self.write("src/a.py", "# see docs/arch.md\n")
+        self.commit("tracked docs")
+
+    def test_move_into_a_tracked_tempo_docs(self):
+        self.tracked_tempo_docs_repo()
+        out = self.lines("move", "--from", "docs", "--to", ".tempo/docs")
+        self.assertEqual(out[:2], ["MOVED docs/arch.md -> .tempo/docs/arch.md",
+                                   "MOVED docs/index.md -> .tempo/docs/index.md"])
+        self.assertEqual([l for l in out if l.startswith("REF")], ["REF src/a.py:1 docs"])
+        self.assertEqual(sorted(l for l in out if l.startswith("RELINKED")),
+                         ["RELINKED .tempo/docs/index.md:2", "RELINKED README.md:2"])
+        self.assertEqual(out[-1], "MOVE: OK 2 2 REFS 1")
+        self.assertEqual(self.read(".tempo/docs/index.md"), "# Docs\n- [Arch](arch.md) [code](../../src/a.py)\n")
+        self.assertEqual(self.read("README.md"), "# R\n[docs](.tempo/docs/index.md)\n")
+        self.assertEqual(self.read("src/a.py"), "# see docs/arch.md\n")  # a mention in code is never rewritten
+        self.assertFalse((self.repo / "docs").exists())
+        self.assertEqual(sorted(self.git("status", "--porcelain").splitlines()),
+                         [" M README.md", "R  docs/arch.md -> .tempo/docs/arch.md",
+                          "RM docs/index.md -> .tempo/docs/index.md"])  # renames staged, link edits not
+        self.assertFalse([l for l in self.lines("status", "--home", ".tempo/docs") if l.startswith("ERROR")])
+        self.assertFalse([l for l in self.lines("links", "--home", ".tempo/docs") if l.startswith("ERROR")])
+
+    def test_move_into_a_tracked_tempo_docs_dry_run(self):
+        self.tracked_tempo_docs_repo()
+        dry = self.lines("move", "--from", "docs", "--to", ".tempo/docs", "--dry-run")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertTrue((self.repo / "docs/index.md").exists())
+        self.assertFalse((self.repo / ".tempo/docs").exists())
+        self.assertEqual(dry[-1], "MOVE: OK 2 2 REFS 1")
+        self.assertEqual(self.lines("move", "--from", "docs", "--to", ".tempo/docs"), dry)
+
     def test_move_file_keeps_crlf(self):
         self.write_bytes("CONTRIBUTING.md", b"# C\r\nSee [readme](README.md).\r\n")
         self.write("README.md", "# R\n[c](CONTRIBUTING.md#rules)\n")
@@ -1143,10 +1183,15 @@ class LocalHome(Repo):
         self.commit("tracked docs")
         (self.repo / ".git" / "info" / "exclude").write_text("")
         shutil.rmtree(self.repo / ".tempo")
+        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\n")  # git ignores .tempo/, no re-include
         r = subprocess.run([sys.executable, str(SCRIPT), "move", "--from", "docs", "--to", ".tempo/docs2",
                             "--repo", str(self.repo)], capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 2)  # git mv would keep it tracked: --local only
         self.assertIn("local folder", r.stderr)
+        for line in ("!.tempo/", ".tempo/*", "!.tempo/config.yaml", "!.tempo/docs/"):
+            self.assertIn(line, r.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        (self.repo / ".git" / "info" / "exclude").write_text("")
         dry = self.lines("move", "--from", "docs", "--to", ".tempo/docs2", "--local", "--dry-run")
         self.assertEqual(dry, ["MOVED docs/arch.md -> .tempo/docs2/arch.md",
                                "MOVED docs/index.md -> .tempo/docs2/index.md",
@@ -1166,6 +1211,21 @@ class LocalHome(Repo):
         self.run_docs("move", "--from", ".tempo/docs2", "--to", "x", "--local", code=2)
 
 
+    def test_move_local_adds_its_exclude_line_once(self):
+        self.write("docs/index.md", "# Docs\n")
+        self.commit("tracked docs")
+        ex = self.repo / ".git" / "info" / "exclude"
+        for before, after in (("/.tempo/docs2/\n", "/.tempo/docs2/\n"),  # the line is already there
+                              ("x\n/.tempo/docs2/", "x\n/.tempo/docs2/"),  # there, with no final newline
+                              ("x", "x\n/.tempo/docs2/\n")):  # absent, no final newline: added on its own line
+            with self.subTest(before=before):
+                self.git("reset", "-q", "--hard")
+                shutil.rmtree(self.repo / ".tempo" / "docs2", ignore_errors=True)
+                ex.write_text(before)
+                out = self.lines("move", "--from", "docs", "--to", ".tempo/docs2", "--local")
+                self.assertIn("EXCLUDED /.tempo/docs2/", out)
+                self.assertEqual(ex.read_text(), after)
+
     def test_staged_adrs_count_for_adr_dup_and_links_take_a_scope(self):
         self.write(".tempo/docs/adr/0001-live.md", "# ADR-0001: Live\n")
         self.write(".tempo/docs/adr/0002-gone.md", "# ADR-0002: Gone\n")
@@ -1181,6 +1241,38 @@ class LocalHome(Repo):
         self.assertEqual(self.lines("links", *self.H, "--scope", "packages/api"),
                          ["BROKEN packages/api/index.md:1 missing.md", "LINKS: BROKEN 1"])
         self.assertEqual(self.lines("links", *self.H)[-1], "LINKS: BROKEN 2")
+
+
+class OfferText(unittest.TestCase):
+    """The legacy-home offer and the TRACKED-home wording in the plugin's own docs."""
+    PLUGIN = SCRIPT.parents[3]
+
+    def text(self, path):
+        return (self.PLUGIN / path).read_text(encoding="utf-8")
+
+    def test_the_legacy_offer_has_three_choices(self):
+        skill = self.text("skills/docs/SKILL.md")
+        offer = skill[skill.index("4.0.6 Legacy home"):skill.index("4.0.7 Monorepo")]
+        cmd = self.text("commands/docs.md")
+        step = cmd[cmd.index("4.3 `legacy_home`"):cmd.index("\n5.")]
+        proj = self.text("docs/project-docs.md")
+        para = proj[proj.index("A repo with a `docs/` home"):proj.index("Docs kept elsewhere")]
+        for name, t in (("SKILL 4.0.6", offer), ("commands/docs.md 4.3", step), ("project-docs.md", para)):
+            for word in (".tempo/docs", "!.tempo/docs/", "tracked"):
+                self.assertIn(word, t, name)
+        self.assertIn("three choices", offer)
+        self.assertIn("move --from docs --to .tempo/docs --dry-run", offer)
+        self.assertIn("move --from docs --to .tempo/docs --dry-run", step)
+
+    def test_a_tracked_tempo_docs_is_documented_as_tracked(self):
+        skill = self.text("skills/docs/SKILL.md")
+        line = next(l for l in skill.splitlines() if l.startswith("  - 1.6.1 LOCAL"))
+        self.assertIn("re-include", line)
+        self.assertIn("TRACKED", line)
+        self.assertIn("re-include", next(l for l in skill.splitlines() if l.startswith("  - 1.6.3 TRACKED")))
+        doc = self.text("skills/docs/scripts/tempo_docs.py")
+        self.assertIn("re-includes", doc[:doc.index("import ")])  # the module docstring
+        self.assertIn("re-include", self.text("docs/project-docs.md"))
 
 
 class Acks(Repo):

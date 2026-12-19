@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,12 @@ r["status"] = "ABORTED" if a[0] == "stop" else "RUNNING"
 r["moves"] = r.get("moves", 0) + 1
 save()
 print("STOP: %s ABORTED" % key if a[0] == "stop" else "%s  RUNNING" % key)
+if a[0] in ("answer", "resume"):
+    if len(a) > 2:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
+        # as fleet's sent_line: the typed text is `/tempo:resume <task> <words>`
+        print("SENT: %s %d chars to tmux:t" % (key, len("/tempo:resume %s %s" % (r.get("task") or key, a[-1]))))
+    if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") != "0":
+        print("NOTIFY: the fleet watcher runs")
 sys.exit(0)
 '''
 
@@ -255,6 +262,45 @@ class Check(Base):
         for want in ("## Wave 0", "## Wave 2", "after D (after-merge) (inferred)", "critical path"):
             self.assertIn(want, text)
         self.assertEqual(got[1]["waves"], {"A": 0, "B": 1, "C": 2, "D": 0})
+
+    def test_warns_for_an_item_already_in_qa_or_done(self):
+        for state in ({"status": "QA", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "in qa", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "Closed", "category": "done", "open_subtasks": 0}):
+            got, lines = self.check(self.plan([node("A", tracker_state=state)]))
+            self.assertTrue(got)
+            self.assertIn(f"WARN: A (A) is already {state['status']} with all its sub-tasks Done; "
+                          f"it may have nothing left to build", lines)
+            self.assertTrue([x for x in lines if x.startswith("CHECK: OK")])
+        r = subprocess.run([PY, str(SCRIPTS / "tempo_campaign.py"), "check",
+                            str(self.write_plan(self.plan([node("A", tracker_state=state)])))],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0)
+
+    def test_no_done_warning_when_open_subtasks_or_status_say_otherwise(self):
+        for state in (None, {"status": "QA", "category": "in-progress", "open_subtasks": 2},
+                      {"status": "QA", "category": "in-progress", "open_subtasks": None},
+                      {"status": "In Progress", "category": "in-progress", "open_subtasks": 0},
+                      {"status": "To Do", "category": "todo", "open_subtasks": 0},
+                      {"status": "Done", "category": "done"}):
+            n = node("A") if state is None else node("A", tracker_state=state)
+            got, lines = self.check(self.plan([n]))
+            self.assertTrue(got, lines)
+            self.assertFalse([x for x in lines if "is already" in x], (state, lines))
+
+    def test_tracker_state_is_validated(self):
+        good = {"status": "QA", "category": "done", "open_subtasks": 0}
+        for field, bad in (("open_subtasks", "none"), ("open_subtasks", -1), ("open_subtasks", True),
+                           ("open_subtasks", 1.5), ("category", "finished"), ("status", 3)):
+            got, lines = self.check(self.plan([node("A", tracker_state={**good, field: bad})]))
+            self.assertIsNone(got, (field, bad))
+            self.assertTrue([x for x in lines if x.startswith(f"ERROR: A: tracker_state.{field}")], lines)
+            self.assertEqual(lines[-1], "CHECK: FAILED 1 errors")
+        got, lines = self.check(self.plan([node("A", tracker_state="QA")]))
+        self.assertIsNone(got)
+        self.assertTrue([x for x in lines if x.startswith("ERROR: A: tracker_state must be an object")], lines)
+        got, _ = self.check(self.plan([node("A", tracker_state={**good, "category": "?", "open_subtasks": None})]))
+        self.assertTrue(got)
 
     def test_type_and_enum_errors(self):
         plan = self.plan([node("A", lane="XL", flow="chore", weight=0, request="A --explain it"),
@@ -1212,6 +1258,22 @@ class Failures(Base):
         self.run_main("answer", "camp-3", "NOPE", "--", "x", code=3)
 
 
+    def test_answer_and_node_resume_drop_the_notify_line(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        out = self.run_main("answer", "camp-1", "A", "--", "use it")
+        self.assertNotIn("NOTIFY:", out)
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A %d chars to tmux:t" % len("/tempo:resume A use it"))
+        out = self.run_main("resume", "camp-1", "A", "--", "go on")
+        self.assertNotIn("NOTIFY:", out)
+        self.assertEqual(out.strip().splitlines()[-1], "SENT: A %d chars to tmux:t" % len("/tempo:resume A go on"))
+        out = self.run_main("resume", "camp-1", "A")  # no words: no SENT line, still no NOTIFY line
+        self.assertNotIn("NOTIFY:", out)
+        # the supervisor's own calls carry no switch: fleet's start still prints its NOTIFY line to it
+        r = tc.fleet("start", "Q-1", "--repo", self.repo)
+        self.assertIn("NOTIFY:", r.stdout)
+
+
 class Caps(Base):
     def test_max_usd_caps_and_resume_raises_it(self):
         self.campaign(self.plan([node("A"), node("B")]), max_usd=5, max_weight=2)
@@ -1977,6 +2039,68 @@ class Body(Base):
         self.assertEqual(needs("DONE", "green"), [("merge", "A", [])])  # the supervisor sees the merge
         self.assertEqual(needs("CI-WAIT", "green", wait_kind="merge"), [("merge", "A", [])])  # fleet watches it
 
+    def test_cost_falls_back_to_the_worker_cost_file(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        for sid, usd in (("s1", 0.5), ("s2", 0.75)):
+            self.note_cost("A", sid, usd)
+        self.tick()
+        out = self.run_main("status", "camp-1").splitlines()
+        self.assertIn("  $1.25  ", out[0])  # the campaign line's total
+        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  $1.25  -  ci -")
+        self.fleet_set("A", runs=[{"start": 1, "usd": 3.0}])  # the runs win when they report
+        self.tick()
+        self.assertEqual(self.run_main("status", "camp-1").splitlines()[1], "  A  RUNNING  w2  wave 0  A  $3.00  -  ci -")
+
+    def test_cost_file_is_cleared_on_a_fresh_start(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.note_cost("A", "s1", 1.5)
+        self.fleet_set("A", status="FAILED")
+        self.fleet_conf(resume_fails=True)
+        self.tick()
+        n = self.rec()["nodes"]["A"]
+        self.assertEqual((n["usd_prior"], n["retries"]), (1.5, 1))  # the sum is taken before the file goes
+        self.assertIsNone(tc.tempo_usage.worker_usd("A"))
+        self.assertFalse(tc.tempo_usage.worker_usd_path("A").exists())
+
+    def test_a_fresh_start_keeps_the_cost_file_of_a_worker_that_is_not_the_nodes(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="ABORTED"))
+        self.fleet_set("A", status="RUNNING")  # the key was reused by a worker started by hand
+        self.note_cost("A", "s9", 2.0)
+        with mock.patch.object(tc, "ours", lambda n, r: False):
+            self.assertEqual(tc.run_again("camp-1", "A", "retry"), "READY")
+        self.assertEqual(tc.tempo_usage.worker_usd("A"), 2.0)
+
+    def note_cost(self, key, sid, usd):
+        with mock.patch.dict(os.environ, {"TEMPO_FLEET": key}):
+            tc.tempo_usage.note_worker_usd({"session_id": sid, "cost": {"total_cost_usd": usd}})
+
+    def test_node_row_shows_the_cost(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", runs=[{"start": 1, "usd": 1.25}])
+        self.tick()
+        out = self.run_main("status", "camp-1").splitlines()
+        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  $1.25  -  ci -")
+
+    def test_node_row_shows_the_pr_state(self):
+        base = {"id": "A", "status": "DONE", "weight": 2, "wave": 0, "key": "A", "reason": "", "usd": None}
+        url = "https://github.com/o/r/pull/9"
+
+        def row(prs, **kw):
+            return tc.node_line({**base, "prs": prs, **kw})
+        self.assertEqual(row([{"url": url, "state": "MERGED", "ci": "-"}]),
+                         f"  A  DONE  w2  wave 0  A  $-  {url}  ci merged")
+        self.assertEqual(row([{"url": url, "state": "CLOSED", "ci": "red"}]),
+                         f"  A  DONE  w2  wave 0  A  $-  {url}  ci closed")
+        for ci in ("green", "pending", "red", "none", "?"):
+            self.assertEqual(row([{"url": url, "state": "OPEN", "ci": ci}], usd=0.5),
+                             f"  A  DONE  w2  wave 0  A  $0.50  {url}  ci {ci}")
+        self.assertEqual(row([]), "  A  DONE  w2  wave 0  A  $-  -  ci -")
+
     def test_text_status(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
         self.tick()
@@ -1985,8 +2109,8 @@ class Body(Base):
         self.assertTrue(out[0].startswith("CAMPAIGN: camp-1  RUNNING  0/2 done  1 running  0 need you  w2/6  $-  "),
                         out)
         self.assertIn("ETA ", out[0])
-        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  -  ci -")
-        self.assertEqual(out[2], "  B  PENDING  w2  wave 1  B  -  ci -  after-pr A: no PR yet (RUNNING)")
+        self.assertEqual(out[1], "  A  RUNNING  w2  wave 0  A  $-  -  ci -")
+        self.assertEqual(out[2], "  B  PENDING  w2  wave 1  B  $-  -  ci -  after-pr A: no PR yet (RUNNING)")
         self.assertEqual(len(out), 3)  # no need: no NEED line
         self.fleet_set("A", status="WAITING", task_state={"status": "WAITING-ON-JORGE", "stage": "SPEC",
                                                           "waiting": "esc-1.md"},
@@ -1997,6 +2121,29 @@ class Body(Base):
         self.assertEqual(len(self.run_main("status").splitlines()), 1)
         shutil.rmtree(self.tmp / "cache" / "campaigns")
         self.assertEqual(self.run_main("status").strip(), "CAMPAIGN: none")
+
+    def test_status_eta_is_not_the_start_time_when_the_critical_path_spans_days(self):
+        # GitHub issue #214: the plan's shape (estimate_hours 18, 24, 6, 14, 10, 6, weight null, 3 waves); the
+        # critical path A > B > C is 48 h. Two nodes run since the start; status is read 85 minutes later.
+        est = {"A": 18, "B": 24, "C": 6, "D": 14, "E": 10, "F": 6}
+        plan = self.plan([node(i, estimate_hours=h) for i, h in est.items()],
+                         [edge("A", "B"), edge("B", "C"), edge("D", "E"), edge("E", "F")])
+        self.campaign(plan)
+        start = self.clock
+        r = self.rec()
+        r["started"] = start
+        for i in ("A", "D"):
+            r["nodes"][i].update(status="RUNNING", started_at=start)
+        tc._save(r)
+        self.at(start + 85 * 60)
+        c = tc.status_body("camp-1")["campaigns"][0]
+        self.assertGreaterEqual(c["eta"], start + 48 * 3600 - 60)  # the value: start plus the remaining path
+        line = self.run_main("status", "camp-1").splitlines()[0]
+        shown = re.search(r"  ETA (\S+(?: \S+)*)(?:  |$)", line).group(1)
+        self.assertNotEqual(shown, tc.hhmm(start),
+                            f"the ETA, about 48 h ahead, prints as the start time: it reads as already past: {line}")
+        self.assertIsNone(re.fullmatch(r"\d\d:\d\d", shown),
+                          f"an ETA on a later day prints as a bare HH:MM, with no day: {line}")
 
     def test_an_ended_campaign_is_listed_for_hours(self):
         self.campaign(self.plan([node("A")]))
@@ -2019,6 +2166,140 @@ class Body(Base):
         self.assertEqual(self.rec()["state"], "RUNNING")
         self.assertEqual(c["needs_you"][-1]["kind"], "campaign-orphaned")
         self.assertEqual(c["needs_you"][-1]["actions"], [{"label": "Repair", "fill": "/tempo:campaign repair camp-1"}])
+
+
+class Docs(unittest.TestCase):
+    def read(self, rel):
+        return (PLUGIN / rel).read_text(encoding="utf-8")
+
+    def step(self, n):
+        lines = self.read("commands/campaign.md").splitlines()
+        start = next(i for i, x in enumerate(lines) if x.startswith(f"{n}. "))
+        end = next((i for i in range(start + 1, len(lines)) if lines[i][:3].strip().rstrip(".").isdigit()
+                    and lines[i][0].isdigit()), len(lines))
+        return "\n".join(lines[start:end])
+
+    def test_step_10_names_the_monitor_ceiling(self):
+        s = self.step(10)
+        self.assertIn("30 minutes", s)
+        self.assertIn("normal", s)
+
+    def test_steps_3_and_7_fill_tracker_state(self):
+        self.assertIn("tracker_state", self.step(3))
+        self.assertIn("for each sub-task key whose ticket is not itself in the list, read its state with "
+                      "`<cfg> ticket <KEY> --repo <repo>`", self.step(3))
+        self.assertIn("the list carries sub-task keys only", self.step(3))
+        self.assertIn("tracker_state", self.step(7))
+        self.assertIn("WARN", self.step(8))
+
+    def test_config_texts_say_hc_and_tmux_count_toward_max_usd(self):
+        for rel in ("skills/config/SKILL.md", "skills/config/schema/tempo-config.schema.json",
+                    "skills/config/defaults.yaml", "commands/init.md"):
+            t = self.read(rel)
+            self.assertNotIn("counts nothing", t, rel)
+            self.assertNotIn("count as nothing", t, rel)
+            self.assertNotIn("only headless runs report", t.lower(), rel)
+            self.assertNotIn("headless runs only report", t.lower(), rel)
+        self.assertIn("else the session cost its hc or tmux worker's status line keeps",
+                      self.read("skills/config/SKILL.md"))
+        self.assertIn("hc and tmux workers' status lines keep it", self.read("skills/config/defaults.yaml"))
+        self.assertIn("hc and tmux workers' status lines keep it", self.read("commands/init.md"))
+        self.assertIn("status line keeps", self.read("skills/config/schema/tempo-config.schema.json"))
+        self.assertIn("`max_usd` cap counts hc and tmux workers", self.read("CHANGELOG.md"))
+
+    def test_campaign_docs_name_the_new_cells(self):
+        d = self.read("docs/campaign.md")
+        self.assertIn("tracker_state", d)
+        self.assertIn("ci merged", d)
+        self.assertIn("tracker_state", tc.__doc__)
+        self.assertIn("ci merged", tc.__doc__)
+
+
+class Poll(Base):
+    URL = "https://github.com/o/r/pull/9"
+
+    def done_node(self, state, ci="green", **kw):
+        self.campaign(self.plan([node("A", **kw), node("B")]))  # B keeps the campaign live
+        self.tick()
+        self.fleet_set("A", status="DONE", pr_status=[{"url": self.URL, "state": state, "ci": ci}])
+        self.tick()
+        self.assertEqual(self.st("A"), "DONE")
+
+    def reads(self):
+        return len([c for c in self.calls("status") if c[1] == "A"])
+
+    def test_a_done_node_is_read_until_its_prs_are_settled(self):
+        self.done_node("OPEN")
+        self.assertEqual(self.rec()["nodes"]["A"]["prs"][0]["state"], "OPEN")
+        self.fleet_set("A", pr_status=[{"url": self.URL, "state": "MERGED", "ci": "-"}])
+        self.at(self.clock + 130)  # past pr_poll_seconds
+        self.tick()
+        self.assertEqual(self.rec()["nodes"]["A"]["prs"][0]["state"], "MERGED")
+        self.assertTrue(self.run_main("status", "camp-1").splitlines()[1].endswith(f"{self.URL}  ci merged"))
+        n = self.reads()
+        self.at(self.clock + 400)
+        self.tick()
+        self.assertEqual(self.reads(), n)  # settled: no more reads
+        self.fleet_set("A", pr_status=[{"url": self.URL, "state": "CLOSED", "ci": "-"}])
+        self.tick()
+        self.assertEqual(self.reads(), n)
+
+    def test_a_done_node_read_closed_stops_being_read(self):
+        self.done_node("OPEN")
+        self.fleet_set("A", pr_status=[{"url": self.URL, "state": "CLOSED", "ci": "-"}])
+        self.at(self.clock + 130)
+        self.tick()
+        self.assertTrue(self.run_main("status", "camp-1").splitlines()[1].endswith("ci closed"))
+        n = self.reads()
+        self.at(self.clock + 400)
+        self.tick()
+        self.assertEqual(self.reads(), n)
+
+    def test_a_done_node_with_an_open_pr_waits_the_poll_interval(self):
+        self.done_node("OPEN")
+        n = self.reads()
+        self.at(self.clock + 10)
+        self.tick()
+        self.assertEqual(self.reads(), n)  # not before pr_poll_seconds
+        self.at(self.clock + 130)
+        self.tick()
+        self.assertGreater(self.reads(), n)
+
+    def test_a_waited_on_done_node_is_read_after_its_pr_closed(self):
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B", "after-merge")]))
+        self.tick()
+        self.fleet_set("A", status="DONE", pr_status=[{"url": self.URL, "state": "CLOSED", "ci": "-"}])
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "PENDING"))
+        n = self.reads()
+        self.at(self.clock + 10)
+        self.tick()
+        self.assertEqual(self.reads(), n)  # waits the interval
+        self.fleet_set("A", pr_status=[{"url": self.URL, "state": "MERGED", "ci": "-"}])  # reopened, then merged
+        self.at(self.clock + 130)
+        self.tick()
+        self.assertGreater(self.reads(), n)
+        self.assertIn(self.st("B"), ("READY", "STARTING", "RUNNING"))
+        self.assertTrue(self.run_main("status", "camp-1").splitlines()[1].endswith("ci merged"))
+
+    def test_a_done_node_with_a_closed_pr_and_no_waiting_dependent_is_not_read(self):
+        self.done_node("CLOSED", ci="-")
+        n = self.reads()
+        self.at(self.clock + 400)
+        self.tick()
+        self.assertEqual(self.reads(), n)
+
+    def test_a_merged_pr_and_a_plan_node_are_not_read(self):
+        self.done_node("MERGED", ci="-")
+        n = self.reads()
+        self.at(self.clock + 400)
+        self.tick()
+        self.assertEqual(self.reads(), n)
+        r = self.rec()
+        self.assertFalse(tc.poll_due(r, "A", r["nodes"]["A"], self.clock + 4000))
+        r["nodes"]["A"]["prs"] = [{"url": self.URL, "state": "OPEN", "ci": "green"}]
+        r["plan"]["nodes"][0]["flow"] = "plan"
+        self.assertFalse(tc.poll_due(r, "A", r["nodes"]["A"], self.clock + 4000))
 
 
 class Supervisor(Base):
