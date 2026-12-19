@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { EngineInterface, On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { MockClock } from 'claude-code/testing'
 
@@ -32,6 +32,12 @@ const LIST = {
     },
   ],
 }
+// A workspace parent in /ws whose child is C-1 in /app, beside the two projects of LIST: rows in /app, /ws and /r.
+const parent = {
+  tag: 'p00000000001', task: 'W-1', dir: '/ws/.tempo/W-1', checkout: 'ws', section: 'needs', reason: 'child app: waiting on you: esc-1.md',
+  issues: [], criteria: null, pr_live: {}, state: { title: 'Two repos', stage: 'REPOS', status: 'RUNNING', children: { app: { folder: '/app/.tempo/C-1' } } },
+}
+const WS_LIST = { ...LIST, tasks: [parent, ...LIST.tasks] }
 const PRS = { asked: 1, answered: 1, prs: [{ url: 'https://github.com/o/a/pull/7', repo: 'o/a', number: 7, task: 'T-2', tag: 'r00000000001', depth: 0, live: { state: 'OPEN', checks: { fail: 1 } }, trouble: ['CI red'], unverified: false }] }
 
 // `tempo_dash.py campaigns --json`: none unless a test sets one (contract section 5 shape, trimmed).
@@ -152,7 +158,7 @@ test('the pane lists tasks by section, opens one, and Resume only fills the prom
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
   await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
-  await $.command.run(RUN)
+  await $.command.run({ ...RUN, args: '--all' }) // every project, so the rows of /r are listed too
   await clock.settle()
   expect(runs[0]).toEqual(['list', '--json', '--lite'])
   expect(status.filter(Boolean).pop()).toBe('1 needs you (app/C-1) · 1 running')
@@ -193,7 +199,7 @@ test("another repo's task fills nothing: the pane says where to run it and copie
     return { value: { isCopied: true } }
   })
   await $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
-  await $.command.run(RUN)
+  await $.command.run({ ...RUN, args: '--all' }) // /app's task is another project's: list every project
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'resume:c00000000001' })).toBeUndefined()
@@ -423,5 +429,143 @@ test("another repo's campaign fills nothing: the tab says where to run each acti
   await ui.press({ key: 'camp-where:av-42' })
   expect(copied).toEqual(['/app'])
   expect(filled).toEqual([])
+  await ui.unmount()
+})
+
+test("the pane lists only this project's tasks by default", async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'tc00000000001' })).toBeDefined()
+  expect(await ui.find({ key: 'tr00000000001' })).toBeUndefined() // /r is another project
+  expect(await ui.find({ key: 'tp00000000001' })).toBeUndefined() // so is the /ws parent, but its child is listed
+  expect((await ui.find({ key: 'tab-tasks' }))?.text).toBe('Tasks 1 · 1 !')
+  await ui.unmount()
+})
+
+test("a workspace's children in other repos are in its project", async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'tp00000000001' })).toBeDefined()
+  expect(await ui.find({ key: 'tc00000000001' })).toBeDefined() // /app is its child's repo
+  expect(await ui.find({ key: 'tr00000000001' })).toBeUndefined()
+  expect((await ui.find({ key: 'tab-tasks' }))?.text).toBe('Tasks 2 · 1 !')
+  expect((await ui.find({ type: 'Text', text: /other projects/ }))?.text).toBe('+1 in other projects')
+  await ui.unmount()
+})
+
+test('the scope key switches between this project and all projects', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'scope' }))?.text).toBe('All projects')
+  await ui.press({ key: 'scope' })
+  expect(await ui.find({ key: 'tr00000000001' })).toBeDefined()
+  expect((await ui.find({ key: 'scope' }))?.text).toBe('This project')
+  expect((await ui.find({ key: 'tab-tasks' }))?.text).toBe('Tasks 3 · 1 !')
+  await ui.press({ key: 'scope' })
+  expect(await ui.find({ key: 'tr00000000001' })).toBeUndefined()
+  expect((await ui.find({ key: 'scope' }))?.text).toBe('All projects')
+  await ui.unmount()
+})
+
+test('the panel command takes --all and keeps it', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'tr00000000001' })).toBeUndefined()
+  expect((await $.command.run({ ...RUN, args: '--all' })).text).toBe('TEMPO panel opened.')
+  expect(await ui.find({ key: 'tr00000000001' })).toBeDefined()
+  expect((await $.command.run(RUN)).text).toBe('TEMPO panel opened.') // a plain command never resets it
+  expect(await ui.find({ key: 'tr00000000001' })).toBeDefined()
+  // --all with an id does both: all projects, and that task opened
+  await $.command.run(RUN)
+  const got = await $.command.run({ ...RUN, args: '--all C-1' })
+  expect(got.text).toBe('TEMPO panel opened.')
+  expect(await ui.find({ type: 'Text', text: /Which way/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the pane says how many tasks other projects hide', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /other projects/ }))?.text).toBe('+2 in other projects') // W-1 needs you only through C-1, which is listed
+  await ui.press({ key: 'scope' })
+  expect(await ui.find({ type: 'Text', text: /other projects/ })).toBeUndefined()
+  await ui.press({ key: 'scope' })
+  await ui.press({ key: 'tab-prs' })
+  expect(await ui.find({ type: 'Text', text: /other projects/ })).toBeUndefined() // the Tasks view only
+  await ui.unmount()
+})
+
+test('an unknown session folder lists every project', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const key of ['tc00000000001', 'tr00000000001', 'tp00000000001']) expect(await ui.find({ key })).toBeDefined()
+  expect(await ui.find({ key: 'scope' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /other projects/ })).toBeUndefined()
+  expect((await ui.find({ key: 'tab-tasks' }))?.text).toBe('Tasks 3 · 1 !')
+  await ui.unmount()
+})
+
+test('a task named by id opens even when its project is hidden', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: 'r/T-2' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'back' })).toBeDefined() // the detail of r/T-2
+  expect(await ui.find({ key: 'copy' })).toBeDefined()
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ key: 'tr00000000001' })).toBeUndefined() // back to the filtered list
+  expect(await ui.find({ key: 'tc00000000001' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an empty project says so and counts the rest', async ($, on) => {
+  const clock = engine(on, [], [], true, () => WS_LIST)
+  await $.session.start({ cwd: '/empty', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /No TEMPO task/ }))?.text).toBe('No TEMPO task in this project in the last 24 hours.')
+  expect((await ui.find({ type: 'Text', text: /other projects/ }))?.text).toBe('+2 in other projects, 1 needs you')
+  expect((await ui.find({ key: 'scope' }))?.text).toBe('All projects')
+  await ui.press({ key: 'scope' })
+  expect(await ui.find({ type: 'Text', text: /No TEMPO task/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a list with no task at all keeps the all-projects empty text and no hidden line', async ($, on) => {
+  const clock = engine(on, [], [], true, () => ({ ...LIST, tasks: [] }))
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await $.command.run({ ...RUN, args: '' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /No TEMPO task/ }))?.text).toBe('No TEMPO task running or changed in the last 24 hours.')
+  expect(await ui.find({ type: 'Text', text: /other projects/ })).toBeUndefined()
   await ui.unmount()
 })
