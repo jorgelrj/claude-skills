@@ -541,6 +541,12 @@ class Visibility(Base):
         self.assertIs(tempo_dash.tasks([str(self.root)], 24)[0]["pr_live"][URL.format(7)]["unverified"], True)
         self.assertTrue(d.exists())
 
+    def test_a_conflicting_pr_whose_merge_state_is_unknown_reads_as_a_conflict(self):
+        look = {"state": "OPEN", "checks": {"pass": 1, "fail": 0, "pending": 0, "skipping": 0}, "mergeStateStatus": "UNKNOWN",
+                "mergeable": "CONFLICTING", "reviewDecision": None}
+        self.assertEqual(tempo_dash.pr_trouble(look), ["conflict"])
+        self.assertEqual(tempo_dash.pr_trouble({**look, "mergeable": "MERGEABLE"}), [])
+
     def test_list_cli(self):
         make_task(self.root / ".tempo" / "T-1", waiting="esc-1.md", status="WAITING-ON-JORGE", title="One")
         (self.root / ".tempo" / "T-1" / "notes.md").write_text("x")
@@ -801,10 +807,12 @@ class PagePrs(unittest.TestCase):
                      "critChip(" + json.dumps(task) + "), issueChips(" + json.dumps(task) + ", true), issueChips(" + json.dumps(task) + ", false), "
                      "liveChips({state: 'OPEN', checks: {fail: 1}, red: ['unit'], mergeStateStatus: 'BEHIND', reviewDecision: 'CHANGES_REQUESTED'}, 'PR #7'), "
                      "liveChips({state: 'MERGED'}, ''), String(openPrs({prs: [{url: 'a', state: 'CLOSED'}, {url: 'b'}]}).length), "
-                     "String(openPrs({pr: 'u'}).length)])")
+                     "String(openPrs({pr: 'u'}).length), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING'}, 'PR #7'), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7')])")
         if out is None:
             self.skipTest("no JavaScript engine (node or osascript)")
-        strip, empty, crit, done, running, red, merged, n1, n2 = json.loads(out)
+        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind = json.loads(out)
         self.assertIn("1/2 answered by GitHub", strip)
         self.assertLess(strip.index("pull/7"), strip.index("pull/8"))
         self.assertIn('padding-left:18px"><span class="dim">↳</span>', strip)  # depth 1: under its base
@@ -822,6 +830,10 @@ class PagePrs(unittest.TestCase):
             self.assertIn(want, red)
         self.assertIn("merged", merged)
         self.assertEqual((n1, n2), ("1", "1"))
+        self.assertIn("conflict", conflicting)  # mergeable CONFLICTING shows a conflict chip while the merge state is UNKNOWN
+        self.assertNotIn("behind", conflicting)
+        self.assertIn("behind base", behind)
+        self.assertNotIn("conflict", behind)
 
 
 # The body of /api/campaigns in the shape tempo_campaign.status_body gives (the campaign contract, section 5), trimmed.
