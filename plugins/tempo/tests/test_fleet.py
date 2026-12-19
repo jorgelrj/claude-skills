@@ -634,6 +634,28 @@ class Backend(Base):
         self.assertNotIn("--model", tempo_fleet.worker_argv(plain, "m", False))
         self.assertNotIn("--effort", tempo_fleet.worker_argv(plain, "m", False))
 
+    def test_a_fleet_worker_cannot_open_the_question_dialog(self):
+        # #226, #233: a worker that asks with AskUserQuestion blocks on a dialog, and `answer` refuses it. Every
+        # worker the fleet starts, a fresh one or a resumed one, runs without the tool, so it stops only at the wait.
+        rec = self.record(lane="M")
+        for message in ("/tempo:feature --auto x", "/tempo:resume K-1 The campaign retries this task"):
+            for headless in (False, True):
+                argv = tempo_fleet.worker_argv(rec, message, headless)
+                self.assertIn("--disallowedTools", argv)
+                blocked = argv[argv.index("--disallowedTools") + 1].split(",")
+                self.assertIn("AskUserQuestion", blocked, f"{message!r} headless={headless}: {argv}")
+                self.assertTrue({"ScheduleWakeup", "CronCreate"} <= set(blocked))
+
+    def test_the_escalation_step_and_the_resume_reshow_exclude_fleet_workers_from_the_dialog(self):
+        # #226, #233: the orchestrator's dialog step (4.2 step 3.1) and resume's re-show of an open escalation
+        # (commands/resume.md step 5) must say a fleet worker never opens the dialog.
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        self.assertIn("fleet", step.lower(), step)
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "show me the open escalation's question" in x)
+        self.assertIn("fleet", reshow.lower(), reshow)
+
     def test_a_worker_keeps_the_users_status_line_and_still_records_usage(self):
         import tempo_usage
         home = self.tmp / "claude-home"
