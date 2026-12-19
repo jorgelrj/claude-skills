@@ -56,7 +56,7 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 | LIMIT | waits for the usage limit to reset, then resumes by itself | no |
 | CI-WAIT | the task waits on its PR's checks; a headless worker's green PR that waits on your merge shows here too, since the fleet watches it | no |
 | DONE, FAILED, ABORTED | ended | no |
-| ORPHANED | shown by `status` when a worker's supervisor died: run `repair` | no |
+| ORPHANED | shown by `status` when a worker's supervisor died: run `repair`. The record keeps the slot its stored status held: a starting, running or blocked worker keeps it while its session lives (one that cannot be probed counts as alive) and frees it once the worker is known ended; a relaunching worker keeps it until `repair` or its end, whatever its process does | as its stored status: yes when starting, running, blocked or relaunching, else no |
 
 At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you answer or resume runs at once, even over the cap. An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
 

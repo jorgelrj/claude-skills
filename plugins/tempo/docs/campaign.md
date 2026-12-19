@@ -50,13 +50,13 @@ The estimate per node is its `estimate_hours`, else the median time of the fleet
 
 ## Weights and holds
 
-A node's weight is its lane's (`S` 1, `M` 2, `L` 3), plus 1 when it is heavy. The nodes that hold a session (starting, queued, running or blocked) may weigh at most `campaign.max_weight` (6) together. A node whose worker waits out a usage limit keeps its weight and its fleet slot: one the fleet parked (LIMIT), which the fleet wakes by itself, and one the fleet gave up on, which the campaign resumes at the reset. Both come back without a new start, so no new node takes their place. A node heavier than that runs alone. The fleet's `limits.max_parallel_tasks` still caps the workers underneath, counted across every repo, every campaign and plain fleet workers.
+A node's weight is its lane's (`S` 1, `M` 2, `L` 3), plus 1 when it is heavy. The nodes that hold a session (starting, queued, running or blocked) may weigh at most `campaign.max_weight` (6) together. A node whose worker waits out a usage limit keeps its weight and its fleet slot: one the fleet parked (LIMIT), which the fleet wakes by itself, and one the fleet gave up on, which the campaign resumes at the reset. Both come back without a new start, so no new node takes their place. A node whose supervisor died (ORPHANED) keeps the weight and fleet slot its fleet record's stored status held before the crash, whatever its supervisor's state. A node at work (starting, running, blocked) frees them only when its worker is known to have ended (its terminal or session is gone, or its headless pid no longer runs it); a worker that cannot be probed (an `hc`, `tmux` or `ps` timeout, or a garbled reply) counts as alive. A node parked at a usage limit, queued, relaunching or resumed after a stall keeps them until `repair` or its end, whatever its old process does; one waiting on you or on CI holds none, as before. The fleet counts such workers against `limits.max_parallel_tasks` the same way. A node heavier than that runs alone. The fleet's `limits.max_parallel_tasks` still caps the workers underneath, counted across every repo, every campaign and plain fleet workers.
 
 Ready nodes start by priority, then the critical path first, then the longest work still behind them, then plan order.
 
 New starts wait (a hold) while:
 
-- free memory is under `min_free_pct`, swap grew by `swap_growth_mb` in the last 5 minutes, or the load per CPU is over `max_load`;
+- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, or the load per CPU is over `max_load`;
 - the usage readings are older than `usage_stale_minutes`: then one node at a time, for `hold_max_minutes` at most (see [Stops, resumes and usage limits](#stops-resumes-and-usage-limits));
 - for a heavy node, `max_emulators` emulators or simulators are in use. The count is the emulators running on the machine (yours too), or the campaign's heavy nodes at work when there are more (one may still be booting its emulator), plus the heavy nodes started in the same poll. When this alone keeps every ready node waiting, it shows as the hold `emulators: 1 in use (max 1)`.
 
@@ -72,7 +72,7 @@ The campaign:
 - CAPPED: a cap was reached (`max_usd` or `max_hours`). Nothing new starts.
 - DONE: every node is DONE or skipped. PARTIAL: it ended with nodes failed or blocked.
 - STOPPED: you stopped it.
-- ORPHANED: its supervisor died. Run `/tempo:campaign repair`. It is shown, never stored.
+- ORPHANED: its supervisor died. Run `/tempo:campaign repair`. It is shown, never stored. Nodes whose workers still run keep their weight and fleet slots until `repair` hands them to a new supervisor or their workers end.
 
 A node is PENDING (waits on an edge; the reason names the first one not met), READY, or a fleet status once started (STARTING, QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE, FAILED, ABORTED). The campaign adds BLOCKED-BY, for a node that waits on a node that failed, and SKIPPED.
 
@@ -156,4 +156,4 @@ The keys are in [config.md](config.md#campaign) and, with their exact rules, in 
 - **Supervisor.** `tempo_campaign.py _supervise <ID>` is a detached process. Each poll it reads the fleet's records once, marks which edges are met, propagates failures, checks the caps and the machine, and starts what fits through `tempo_fleet.py start`. It starts nothing any other way, so every node is a plain fleet worker.
 - **Registry.** `~/.cache/tempo/campaigns/<ID>/campaign.json` holds the campaign and its nodes (`$TEMPO_CACHE` moves it), with `campaign.lock` and `supervisor.log` beside it. Every write goes through one lock. The watcher's memory is `campaigns/watcher.<ID>.state` (`campaigns/watcher.state` for the one that watches every campaign).
 - **The plan folder.** `<repo>/.tempo/campaigns/<ID>/` holds `plan.json`, `plan.md`, old plans and `summary.md`. It has no `state.json`, so the dashboard and other tools do not take it for a task.
-- **ORPHANED and repair.** When the supervisor dies, the workers keep running under their own fleet supervisors. `status` shows the campaign ORPHANED; `repair` starts a new supervisor, which rebuilds every node from the fleet's records and starts nothing twice. A node left starting with no fleet record after 2 minutes goes back to READY.
+- **ORPHANED and repair.** When the supervisor dies, the workers keep running under their own fleet supervisors. `status` shows the campaign ORPHANED; `repair` starts a new supervisor, which rebuilds every node from the fleet's records and starts nothing twice. Nodes whose workers still run keep their weight and slots meanwhile. A node left starting with no fleet record after 2 minutes goes back to READY.
