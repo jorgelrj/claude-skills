@@ -123,7 +123,7 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
 | `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory, over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |
-| `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work included (0 turns it off) |
+| `campaign.max_emulators` | 1 | hold heavy nodes while this many emulators or simulators are in use, the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA included, not at CI-WAIT, in review or waiting on you (0 turns it off) |
 | `campaign.hold_max_minutes` | 30 | after this long held with nothing of the campaign running, start one node anyway (a usage limit is the LIMIT state, which starts nothing). It also ends the one-at-a-time rule of an unknown usage this long after the readings went stale while the campaign ran |
 | `campaign.usage_max_pct` | `{five_hour: 95, seven_day: 95}` | at or above this plan usage the campaign is LIMIT: nothing new starts, running nodes finish, and it goes on at that window's reset (one number sets both; null turns the usage rules off, the unknown-usage rule too) |
 | `campaign.usage_stale_minutes` | 15 | a usage reading older than this is unknown: one node at a time until a fresh one comes, for `hold_max_minutes` at most |

@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **A heavy campaign node parked at CI-WAIT or waiting on you no longer blocks other heavy nodes (#242).** The emulator rule counted every heavy node at work as an emulator in use, so with `max_emulators` 1 a node watching its PR kept the next heavy node from starting although no emulator ran. A heavy node now counts only at BUILD, INTEGRATE, QA or JOINT-QA, or before its stage is known; emulators that run always count.
+
 ## Slack per project, a status line of your own in workers, a project-only panel, and campaign fixes (0.49.0)
 
 - **A fleet worker keeps your own status line (#219).** Each worker's `--settings` set its status line to `tempo_usage.py record`, which overrode yours, so attaching to a worker lost your branch, context and cost line. The worker now runs `tempo_usage.py record --chain '<your command>'`: it records the usage readings, then runs your command with the same input and prints its output unchanged. With no status line of your own, or when yours fails, prints nothing or runs past 3 s, it prints the TEMPO line. `fleet.chain_status_line: false` turns chaining off.
