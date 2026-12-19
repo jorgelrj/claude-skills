@@ -605,7 +605,7 @@ class Backend(Base):
         argv = tempo_fleet.worker_argv(rec, "/tempo:feature --auto x", headless=False)
         self.assertEqual(argv[:2], ["claude", "/tempo:feature --auto x"])  # the message before any variadic flag
         for pair in (["--model", "sonnet"], ["--effort", "medium"], ["--permission-mode", "bypassPermissions"],
-                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate"]):
+                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate,AskUserQuestion"]):
             self.assertIn(pair, [argv[i:i + 2] for i in range(len(argv))])
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["enabledPlugins"], {"roast@x": False})  # tempo and the kept plugin stay on
@@ -633,6 +633,69 @@ class Backend(Base):
         plain = self.record(key="K-2", lane="M")  # a lane with no pin passes no --model or --effort
         self.assertNotIn("--model", tempo_fleet.worker_argv(plain, "m", False))
         self.assertNotIn("--effort", tempo_fleet.worker_argv(plain, "m", False))
+
+    def test_a_fleet_worker_cannot_open_the_question_dialog(self):
+        # #226, #233: a worker that asks with AskUserQuestion blocks on a dialog, and `answer` refuses it. Every
+        # worker the fleet starts, a fresh one or a resumed one, runs without the tool, so it stops only at the wait.
+        rec = self.record(lane="M")
+        for message in ("/tempo:feature --auto x", "/tempo:resume K-1 The campaign retries this task"):
+            for headless in (False, True):
+                argv = tempo_fleet.worker_argv(rec, message, headless)
+                self.assertIn("--disallowedTools", argv)
+                blocked = argv[argv.index("--disallowedTools") + 1].split(",")
+                self.assertIn("AskUserQuestion", blocked, f"{message!r} headless={headless}: {argv}")
+                self.assertTrue({"ScheduleWakeup", "CronCreate"} <= set(blocked))
+
+    def test_the_escalation_step_and_the_resume_reshow_exclude_fleet_workers_from_the_dialog(self):
+        # #226, #233: the orchestrator's dialog step (4.2 step 3.1) and resume's re-show of an open escalation
+        # (commands/resume.md step 5) must say a fleet worker never opens the dialog.
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        self.assertIn("fleet", step.lower(), step)
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "show me the open escalation's question" in x)
+        self.assertIn("fleet", reshow.lower(), reshow)
+
+    def test_a_fleet_worker_text_never_opens_the_dialog(self):
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        self.assertIn("TEMPO_FLEET", step)
+        self.assertIn("never opens the dialog", step)
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "show me the open escalation's question" in x)
+        self.assertIn("TEMPO_FLEET", reshow)
+
+    def test_resume_reshow_names_the_dialog_for_a_non_fleet_session(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        for word in ("step 3.1", "AskUserQuestion", "(Recommended)", "printenv TEMPO_FLEET", "$TEMPO_FLEET"):
+            self.assertIn(word, reshow)
+        self.assertTrue("GATE-EXPLAIN" in reshow or "Explain: PENDING" in reshow)
+
+    def test_resume_reshow_states_the_order_message_then_dialog_then_end(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        one, two, three = reshow.find("(1)"), reshow.find("(2)"), reshow.find("(3)")
+        self.assertTrue(0 <= one < two < three)
+        self.assertTrue(0 <= reshow.find("own text reply") < two)
+        self.assertTrue(0 <= reshow.find("TEMPO WAITING:") < two)
+        self.assertIn("AskUserQuestion", reshow[two:])
+        self.assertIn("end the turn", reshow[three:])
+        self.assertIn("same turn", reshow)
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        for word in ("after the message", "same turn", "end the turn"):
+            self.assertIn(word, step)
+
+    def test_resume_reads_a_retry_note_as_no_answer(self):
+        # #245: the campaign's retry words open with `retry:`, a note and never the answer to an open question
+        resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
+        step = next((x for x in resume if x.startswith("2.3 ")), "")
+        self.assertIn("retry:", step)
+        costly = next(x for x in resume if "no answer is given and the open stop is a COSTLY stop" in x)
+        self.assertIn("retry:", costly)
+        stuck = next(x for x in resume if "the open escalation is a CI-STUCK" in x)
+        self.assertIn("retry:", stuck)
 
     def test_a_worker_keeps_the_users_status_line_and_still_records_usage(self):
         import tempo_usage
@@ -914,6 +977,28 @@ class Hc(Base):
         self.set_hc("t1", status="idle")
         tempo_fleet.tick(tempo_fleet.load("K-1"))
         self.assertIsNone(tempo_fleet.load("K-1").get("answered"))
+
+    def test_a_retry_note_is_no_answer_to_the_open_question(self):
+        self.notifier_on()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "done", "turn": 3, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
+        tempo_fleet.tick(rec)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        note = "retry: The campaign retries this task after it failed: x. Find what failed and continue."
+        tempo_fleet.wake(tempo_fleet.load("K-1"), note)
+        self.assertEqual(self.hc()["sent"], [["t1", f"/tempo:resume T-001 {note}"]])
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNone(rec.get("answered"))
+        self.assertIsNone(rec.get("answer"))
+        tempo_fleet.wake(rec, "yes")
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNotNone(rec.get("answered"))
+        self.assertEqual(rec.get("answer"), "yes")
 
     def test_an_answer_that_starts_a_new_session_is_not_reported_again_either(self):
         self.notifier_on()
