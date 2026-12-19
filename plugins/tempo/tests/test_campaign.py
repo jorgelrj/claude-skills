@@ -947,6 +947,14 @@ class Failures(Base):
         self.assertEqual(self.rec()["state"], "PARTIAL")
         self.assertTrue(Path(self.rec()["summary"]).exists())
 
+    def test_the_retry_words_open_with_the_retry_key(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", status="FAILED", reason="tests fail")
+        self.tick()
+        self.assertTrue(self.calls("resume")[-1][3].startswith("retry: The campaign retries this task after it failed: tests fail"),
+                        self.calls("resume"))
+
     def test_an_automatic_retry_waits_for_admission(self):
         self.campaign(self.plan([node("A")]))
         self.tick()

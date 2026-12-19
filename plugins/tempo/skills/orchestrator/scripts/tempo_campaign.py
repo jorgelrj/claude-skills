@@ -178,6 +178,7 @@ import tempo_procs  # noqa: E402
 import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+RETRY_NOTE = "retry: "  # #245: /tempo:resume (step 2.3) reads words that open with it as a note, never as an answer
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")  # tempo_fleet.KEY_RE
 FLOWS = ("feature", "bug", "plan")
@@ -1382,7 +1383,7 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
         return None
     if not resume:
         return got["status"]
-    r = fleet("resume", key, "--", f"The campaign retries this task after it failed: {reason}. "
+    r = fleet("resume", key, "--", f"{RETRY_NOTE}The campaign retries this task after it failed: {reason}. "
                                    f"Find what failed and continue.")
     if r.returncode == 0:
         log(cid, f"{nid}: {why}: fleet resume")
