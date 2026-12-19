@@ -113,6 +113,14 @@ class Config(unittest.TestCase):
         self.write(OLD + "gates:\n  full_bars: never\n")
         self.assertIn("gates.full_bars: 'never' is not one of", self.cfg("check", code=1))
 
+    def test_merge_wait_minutes_defaults_to_10_and_takes_0_but_not_less(self):
+        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 10)
+        self.write(OLD + "limits:\n  merge_wait_minutes: 0\n")
+        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 0)
+        self.assertIn("PASS: ", self.cfg("check"))
+        self.write(OLD + "limits:\n  merge_wait_minutes: -1\n")
+        self.assertIn("limits.merge_wait_minutes", self.cfg("check", code=1))
+
     def test_campaign_keys_have_defaults_and_are_checked(self):
         cfg = json.loads(self.cfg("resolve"))["config"]["campaign"]
         self.assertEqual(cfg, {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,

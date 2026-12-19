@@ -147,6 +147,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `limits.heavy_load_wait_minutes` | machine | default | |
 | `limits.heavy_slots` | machine | ask | 5.13, 6.5 |
 | `limits.ci_rounds` | ci | ask | 5.10, 6.1 |
+| `limits.merge_wait_minutes` | ci | default | minutes a green, approved workspace PR waits on a merge before its parent parks (6.8.1); 0 = off |
 | `limits.order_check` | style | ask | 6.4 |
 | `fleet.backend` | machine | default | `auto` picks hc, else tmux, else headless; set only to force one |
 | `fleet.permission_mode` | style | default | `bypassPermissions`; the guard hooks still apply (config 2.11) |
