@@ -70,7 +70,7 @@ Set up TEMPO config here: $ARGUMENTS
    - `detected` for what §5 found; `answered` for what I answered or wrote in the notes; `guess` for a value §5 could not confirm (a surface that did not start, a pattern from two branches); `default` for a key kept at its default on purpose (§11 `default`, and `ask` keys whose recommended value is the default and that I accepted); `machine` for the 6.5 keys I accepted as suggested.
    - Then `<cfg> keys` (with the areas' prefixes under 2.1) SHALL show no `UNRECORDED` and no `CHANGED` line. Fix what it shows.
 9. Check.
-   - 9.1 Make sure `.tempo/` is in `.git/info/exclude` of every repo in scope.
+   - 9.1 For every repo in scope run `<cfg> --repo <repo> exclude`: it keeps `.tempo/` in that repo's `info/exclude` once.
    - 9.2 Run `<cfg> check` (and `<cfg> check --repo <path>` for each workspace repo). Fix every finding before you finish.
    - 9.3 Full bars. IF `gates.full_bars` is not `ci` and the repo has no PR CI that runs the full suite, THEN tell me that a routine task will ship without it, and that `/tempo:verify` runs it. A target that is slow or red on the base gets `run: critical`.
    - 9.4 Run `<cfg> qa`. IF it prints NIL, THEN tell me QA will block every LIVE criterion until `qa.surfaces` is set; `Live: NONE` criteria still pass on their tests.

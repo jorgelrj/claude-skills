@@ -21,9 +21,9 @@ Tracked docs are read as the base commit holds them; uncommitted ones get a one-
 The docs TEMPO writes (an index, architecture, conventions, ADRs ...) live in one folder, the docs home. There are two kinds.
 
 - **Local (the default): `.tempo/docs` at the git toplevel.** It stays on your machine: `.tempo/` is kept out of git through `.git/info/exclude`, so no commit, branch or PR ever carries it. Use it when TEMPO is your own tool and the project cannot hold its docs or config.
-- **Tracked: any folder git tracks**, set with `docs.home: docs` (or any other path). The docs ride in each task's branch and PR, reviewed like code, as before 0.46.0.
+- **Tracked: any folder git tracks**, set with `docs.home: docs` (or any other path). A `.tempo/docs` is tracked too when `.gitignore` re-includes it (`!.tempo/`, `.tempo/*`, `!.tempo/config.yaml`, `!.tempo/docs/`). The docs ride in each task's branch and PR, reviewed like code, as before 0.46.0.
 
-A repo with a `docs/` home that an older TEMPO built keeps working: with no `docs.home` set, TEMPO sees the stamp in `docs/index.md` and uses `docs/` as a tracked home. `/tempo:docs` then offers, once per run, to move it into `.tempo/docs`. The move copies the files, leaves the `git rm --cached` of `docs/` staged for you to commit, and lists every tracked file that still names the old path (it never rewrites those). Commit that staged deletion before you start tasks: until then TEMPO still sees the tracked `docs/index.md`, and tasks read the tracked docs. Say no and set `docs.home: docs` to stop the offer.
+A repo with a `docs/` home that an older TEMPO built keeps working: with no `docs.home` set, TEMPO sees the stamp in `docs/index.md` and uses `docs/` as a tracked home. `/tempo:docs` then offers, once per run, three choices: move it into a local `.tempo/docs`, move it into a tracked `.tempo/docs`, or keep `docs/`. The local move copies the files, leaves the `git rm --cached` of `docs/` staged for you to commit, and lists every tracked file that still names the old path (it never rewrites those). Commit that staged deletion before you start tasks: until then TEMPO still sees the tracked `docs/index.md`, and tasks read the tracked docs. The tracked move needs four `.gitignore` lines first, `!.tempo/`, `.tempo/*`, `!.tempo/config.yaml` and `!.tempo/docs/`, which you add (TEMPO never edits `.gitignore`): `git mv` moves every file, leaves the move staged for you to commit, rewrites the links and citations it can, and lists the mentions it cannot rewrite (code, config) for you to fix. Keep `docs/` and set `docs.home: docs` to stop the offer.
 
 ### Monorepos and workspaces
 
@@ -42,7 +42,7 @@ Every claim cites the path it comes from. What nobody could answer is written `T
 
 At the toplevel of a monorepo it writes the root docs and one subtree per package it finds (workspaces in `package.json`, `pnpm-workspace.yaml`, `melos.yaml`, a Cargo workspace, `go.work`, `settings.gradle`, or folders with their own manifest). `--repo <package>` builds or updates only that package's subtree. At a workspace root it also offers the workspace docs.
 
-Docs kept elsewhere stay supported through `docs.paths`. For each such group the plan offers to keep it in place (linked from the index), `move` it into the home (`git mv` for a tracked home, a `--local` copy for a local one, with every Markdown link and citation rewritten), or `merge` an extra ADR folder into the main one (renumbered after the last ADR, each with a `Formerly:` line). What the script cannot rewrite safely, such as a code comment, is listed for you.
+Docs kept elsewhere stay supported through `docs.paths`. For each such group the plan offers to keep it in place (linked from the index), `move` it into the home (`git mv` for a tracked home (a re-included `.tempo/docs` too), a `--local` copy for a local one, with every Markdown link and citation rewritten), or `merge` an extra ADR folder into the main one (renumbered after the last ADR, each with a `Formerly:` line). What the script cannot rewrite safely, such as a code comment, is listed for you.
 
 ## Keep them current: `update` and `check`
 

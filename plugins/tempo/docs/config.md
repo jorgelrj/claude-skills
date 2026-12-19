@@ -16,7 +16,7 @@ YAML, checked against `skills/config/schema/tempo-config.schema.json`. Later fil
 
 `/tempo:init` writes them ([commands.md](commands.md)). It infers what it can from the code, the CI files, the remote branches and the machine, asks about the rest, and records each value's source in `.tempo/init-answers.yaml`, so a rerun asks only about what is new, guessed or contradicted.
 
-TEMPO lists `.tempo/` in `.git/info/exclude`, so the config and the task folders never show in a diff and never land in your team's repo. Each machine that runs TEMPO on the project keeps its own copy.
+`<cfg> exclude` keeps `.tempo/` in `.git/info/exclude` once, so the config and the task folders never show in a diff and never land in your team's repo. Each machine that runs TEMPO on the project keeps its own copy.
 
 ## The script
 
