@@ -954,15 +954,24 @@ class PageCampaigns(unittest.TestCase):
         slow["campaigns"][0]["usage"] = {**paused["campaigns"][0]["usage"], "one_at_a_time": True}
         free = campaign_body()
         free["campaigns"][0]["usage"] = {**paused["campaigns"][0]["usage"], "one_at_a_time": False}
+        far = campaign_body()
+        far["at"] = at
+        far["campaigns"][0]["eta"] = at + 21 * 3600
+        near = campaign_body()
+        near["at"] = at
+        near["campaigns"][0]["eta"] = at + 3600
         out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns(" + json.dumps(limited) + ", []), renderCampaigns("
                      + json.dumps(paused) + ", []), renderCampaigns(" + json.dumps(campaign_body()) + ", []), hhmm("
                      + str(at + 4320) + "), whenAt(" + str(at + 4320) + ", " + str(at) + "), renderCampaigns("
-                     + json.dumps(slow) + ", []), renderCampaigns(" + json.dumps(free) + ", [])])")
+                     + json.dumps(slow) + ", []), renderCampaigns(" + json.dumps(free) + ", []), renderCampaigns("
+                     + json.dumps(far) + ", []), renderCampaigns(" + json.dumps(near) + ", [])])")
         if out is None:
             self.skipTest("no JavaScript engine (node or osascript)")
-        lim, pau, plain, reset, when, slow, free = json.loads(out)
+        lim, pau, plain, reset, when, slow, free, far_html, near_html = json.loads(out)
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now, one node at a time</span>", slow)
         self.assertIn("usage 7d 59% · read 22 min ago: unknown now</span>", free)
+        self.assertRegex(far_html, r"ETA (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d [A-Z][a-z]{2} \d\d:\d\d ·")  # 20 h or more ahead
+        self.assertRegex(near_html, r"ETA \d\d:\d\d ·")
         self.assertEqual(when, reset)  # within 20 hours: the time of day only
         self.assertIn('<span class="chip warn"', lim)
         self.assertIn(f"5h window 96% · resets {reset} (in 1h 12m)", lim)

@@ -142,7 +142,7 @@ The panel and the dashboard show a LIMIT campaign's window, percentage, reset ti
 
 ## The progress view
 
-- `/tempo:campaign status` in the terminal: a line per campaign with done and total, running, needs, weight, USD, elapsed hours and ETA; with an ID, a line per node in wave order, then a `NEED:` line per thing that waits on you, with its question file or PR.
+- `/tempo:campaign status` in the terminal: a line per campaign with done and total, running, needs, weight, USD, elapsed hours and ETA (a time of day, or its weekday and date, as `Sun 20 Dec 14:55`, when it is 20 hours or more ahead; `-` when a node has no estimate); with an ID, a line per node in wave order, then a `NEED:` line per thing that waits on you, with its question file or PR.
 - The panel's Campaign tab (hotkey `c`) and the dashboard's Campaigns section: a progress bar, the ETA and weight, a usage limit with its window, percentage and reset, the last usage reading, NEEDS YOU first with a button per action, then the waves as columns of nodes with their PR and CI. See [dashboard.md](dashboard.md).
 - At the end, `summary.md` beside the plan lists every PR with its state and CI, and the order to merge them: stacked PRs from the bottom up, retargeting each to the base once the one below merges.
 

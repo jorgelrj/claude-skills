@@ -611,7 +611,7 @@ export const register: Register = on => {
             c.title ? c.id : '',
             { text: c.state.toLowerCase(), tone: l.tone },
           )}
-          <Text key={`bar-${c.id}`}>{barText(c)}</Text>
+          <Text key={`bar-${c.id}`}>{barText(c, 10, camps.at)}</Text>
           {note ? (
             <Text color="warning" wrap="wrap">
               {note}

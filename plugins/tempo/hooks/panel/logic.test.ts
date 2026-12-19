@@ -318,6 +318,9 @@ test('a campaign reads as one bar line, a note when it holds, and a tab label', 
   expect(barText(c)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`)
   expect(barText({ done: 0, total: 0, eta: null, weightUsed: 0, weightMax: 6 })).toBe('[----------] 0/0  ETA -  w0/6')
   expect(barText({ done: 3, total: 3, eta: null, weightUsed: 0, weightMax: 6 }, 4)).toBe('[####] 3/3  ETA -  w0/6')
+  expect(barText(c, 10, 1765020000 - 3600)).toBe(`[####------] 5/12  ETA ${clockAt(1765020000)}  w4/6`) // within 20 h: HH:MM
+  expect(barText(c, 10, 1765020000 - 21 * 3600)).toBe(`[####------] 5/12  ETA ${whenAt(1765020000, 1765020000 - 21 * 3600)}  w4/6`)
+  expect(barText(c, 10, 1765020000 - 21 * 3600)).toMatch(/ETA [A-Z][a-z]{2} \d\d [A-Z][a-z]{2} \d\d:\d\d {2}w/) // 20 h or more ahead: weekday and date
   expect(clockAt(null)).toBe('-')
   expect(clockAt(1765020000)).toMatch(/^\d\d:\d\d$/)
   expect(campaignNote(c)).toBe('new starts held: memory: 6% free (min 10)')
