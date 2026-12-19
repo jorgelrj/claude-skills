@@ -605,7 +605,7 @@ class Backend(Base):
         argv = tempo_fleet.worker_argv(rec, "/tempo:feature --auto x", headless=False)
         self.assertEqual(argv[:2], ["claude", "/tempo:feature --auto x"])  # the message before any variadic flag
         for pair in (["--model", "sonnet"], ["--effort", "medium"], ["--permission-mode", "bypassPermissions"],
-                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate"]):
+                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate,AskUserQuestion"]):
             self.assertIn(pair, [argv[i:i + 2] for i in range(len(argv))])
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["enabledPlugins"], {"roast@x": False})  # tempo and the kept plugin stay on

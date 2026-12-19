@@ -607,7 +607,8 @@ def worker_argv(rec, message, headless):
         argv += ["--permission-mode", f["permission_mode"]]
     argv += ["--session-id", rec["session_id"], "--name", f"tempo-fleet {rec['key']}",
              "--settings", json.dumps(worker_settings(f.get("keep_plugins"), chain=f.get("chain_status_line", True))),
-             "--disallowedTools", "ScheduleWakeup,CronCreate"]
+             # AskUserQuestion too (#226, #233): a dialog blocks `answer`, so a worker asks only through the wait
+             "--disallowedTools", "ScheduleWakeup,CronCreate,AskUserQuestion"]
     if headless and f.get("max_usd"):
         argv += ["--max-budget-usd", str(f["max_usd"])]
     return argv
