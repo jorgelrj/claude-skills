@@ -2346,6 +2346,33 @@ class Watcher(Base):
         self.assertEqual(self.step(mem), ["NODE: camp-1/A DONE A", f"  PR: {u}  state OPEN  ci green",
                                           f"NEEDS YOU: camp-1 merge: A {u}"])
 
+    def test_the_pr_line_shows_a_conflict_and_a_changes_request(self):
+        # #239: step 12 forbids the session its own gh look, so the `  PR:` line must carry what blocks the merge.
+        # The node's pr_status is what the fleet's own look gives for the PR (gh answering only the fields asked for).
+        import tempo_ci
+        import tempo_fleet
+        u = "https://github.com/o/r/pull/4"
+        view = {"state": "OPEN", "url": u, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+                "reviewDecision": "CHANGES_REQUESTED", "isDraft": False, "headRefOid": "abc", "baseRefName": "main"}
+
+        def gh_run(cwd, *args, timeout=120):
+            if args[:2] == ("pr", "view"):
+                want = args[args.index("--json") + 1].split(",")
+                return 0, json.dumps({k: v for k, v in view.items() if k in want}), ""
+            return 0, json.dumps([{"name": "ci-gate", "bucket": "pass"}]), ""
+
+        with mock.patch.object(tempo_ci, "gh_run", gh_run), mock.patch.object(tempo_fleet.shutil, "which", return_value="/bin/gh"):
+            look = tempo_fleet.pr_look(u)
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", status="DONE", pr_status=[look])
+        self.tick()
+        out = self.step({})
+        line = next((x for x in out if x.startswith("  PR: ")), "")
+        self.assertTrue(line.startswith(f"  PR: {u}  state OPEN  ci green"), line)
+        self.assertIn("conflicts", line)
+        self.assertIn("review changes-requested", line)
+
     def test_a_pr_closed_without_a_merge_is_reported(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B", "after-merge")]))
         self.tick()
