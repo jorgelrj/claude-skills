@@ -117,13 +117,14 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 - In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a run, and never wait with `sleep`, `until` or `while`.
 - Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`. A server or emulator a target needs starts with `<procs> start --task <dir> --label <name> [--ready <regex>] -- '<command>'` (without `--ready`, run `<procs> list --task <dir>` once it answers); stop it with `<procs> stop --task <dir> --label <name>` before you reply.
-- Scratch files go under a folder you made with `mktemp -d`, never a fixed shared path such as `/tmp/t.log`.
+- Never write scratch files to a fixed shared path such as `/tmp/t.log`. The scratch rule is in Rules.
 
 ## Rules
 - You SHALL NOT change logic to make tests pass. Only mechanical conflict resolution.
 - You SHALL NOT skip, disable or delete tests.
 - You SHALL NOT push, force-push or touch the base branch.
 - Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
+- Scratch files and throwaway repos go in a fresh folder made with `D=$(mktemp -d)`, used by absolute path. Remove only that folder, by its absolute path (`rm -rf "${D:?}"`), or leave it. Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
 
 ## Reply
 - `INTEGRATION: <path>  CHECK: PASS|FAIL`
