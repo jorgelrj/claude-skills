@@ -639,7 +639,8 @@ def worker_argv(rec, message, headless):
         argv += ["--permission-mode", f["permission_mode"]]
     argv += ["--session-id", rec["session_id"], "--name", f"tempo-fleet {rec['key']}",
              "--settings", json.dumps(worker_settings(f.get("keep_plugins"), chain=f.get("chain_status_line", True))),
-             "--disallowedTools", "ScheduleWakeup,CronCreate"]
+             # AskUserQuestion too (#226, #233): a dialog blocks `answer`, so a worker asks only through the wait
+             "--disallowedTools", "ScheduleWakeup,CronCreate,AskUserQuestion"]
     if headless and f.get("max_usd"):
         argv += ["--max-budget-usd", str(f["max_usd"])]
     return argv
@@ -1344,6 +1345,9 @@ def handle_limit(rec, resets_at):
     return max(0.0, min(until - now(), poll_seconds(rec)))
 
 
+NOTE_KEY = "retry:"  # the words the campaign's retry sends open with it; resume step 2.3 reads them as a note
+
+
 def wake(rec, words=None, only_from=None, by_you=False):
     """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run.
     only_from: a set of statuses; the relaunch is recorded only while the record still has one of them (checked under
@@ -1355,12 +1359,15 @@ def wake(rec, words=None, only_from=None, by_you=False):
     # question this answer is for. Remember which one, so it is neither reported nor answered twice.
     # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
     st = task_state(rec)
-    answered = asked(st) if (words or pr_wait(st)) else None
+    # #245: words that open with `retry:` are a note (the campaign's retry), never the answer to an open question
+    note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
+    answer_words = None if note else words
+    answered = asked(st) if (answer_words or pr_wait(st)) else None
     # the `next` text state.json holds as the answer goes in: the status row says `answer sent` while it still shows it
     # Only an answer to an open question sets it; a later decision for a worker with no question open leaves the hold
     # an earlier answer set alone (the wait is cleared but `next` is still the old text), and sets none of its own.
-    answer_next = ((st or {}).get("next") or "") if (words and asked(st)) else None
-    if words and not asked(st) and rec.get("answered") and rec.get("answer_next") is not None:
+    answer_next = ((st or {}).get("next") or "") if (answer_words and asked(st)) else None
+    if answer_words and not asked(st) and rec.get("answered") and rec.get("answer_next") is not None:
         answered, answer_next = rec["answered"], rec["answer_next"]
     if rec.get("task"):
         message = f"/tempo:resume {rec['task']}" + (f" {words}" if words else "")
@@ -1378,12 +1385,12 @@ def wake(rec, words=None, only_from=None, by_you=False):
                 b.send(rec, message)
                 log(rec["key"], f"sent: {message[:200]}")
                 return update(rec["key"], status="RUNNING", reason=None, limit_until=None, last_working=now(),
-                              notified=None, answered=answered, answer=words, answer_at=now() if words else None,
+                              notified=None, answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
                               answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now()) or rec
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
-                  answered=answered, answer=words, answer_at=now() if words else None, answer_next=answer_next,
+                  answered=answered, answer=answer_words, answer_at=now() if answer_words else None, answer_next=answer_next,
                   by_you=bool(by_you) or None,
                   limit_wake=None, sent_at=None)
     if only_from is None:

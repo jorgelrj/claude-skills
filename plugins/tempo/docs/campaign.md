@@ -76,7 +76,7 @@ The campaign:
 
 A node is PENDING (waits on an edge; the reason names the first one not met), READY, or a fleet status once started (STARTING, QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE, FAILED, ABORTED). The campaign adds BLOCKED-BY, for a node that waits on a node that failed, and SKIPPED.
 
-A failed node is retried once by itself (`campaign.retries`): the fleet resumes its task, or starts it again. A node whose `fleet start` was refused never had a worker: a worker started later under its key (by you, by hand) is not the campaign's, so it never adopts, stops or answers it. A retry waits for admission like a start, so a paused or capped campaign, a hold or a full fleet holds it too. When its retries are used, every node that waits on it becomes BLOCKED-BY, and the rest of the plan goes on. An ABORTED node is never retried by itself: you or `stop` ended it.
+A failed node is retried once by itself (`campaign.retries`): the fleet resumes its task, or starts it again. The words it sends open with `retry:`, a note `/tempo:resume` never takes as an answer to an open question. A node whose `fleet start` was refused never had a worker: a worker started later under its key (by you, by hand) is not the campaign's, so it never adopts, stops or answers it. A retry waits for admission like a start, so a paused or capped campaign, a hold or a full fleet holds it too. When its retries are used, every node that waits on it becomes BLOCKED-BY, and the rest of the plan goes on. An ABORTED node is never retried by itself: you or `stop` ended it.
 
 ## Answer, resume, stop
 
