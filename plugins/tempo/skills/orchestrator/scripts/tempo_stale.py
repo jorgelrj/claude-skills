@@ -553,21 +553,25 @@ def child_folders(st):
 def fleet_block(d, st):
     """Settle the fleet worker record that names folder d; `fleet worker <K> <STATUS>` when one is still not ended."""
     import tempo_fleet
-    keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
-    for rec in tempo_fleet.records():
-        try:
-            if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
-                keys.append(rec["key"])
-        except (OSError, KeyError, TypeError):
-            continue
-    for k in keys:
-        rec = tempo_fleet.load(k)
-        if rec is None or rec.get("status") in tempo_fleet.ENDED:
-            continue
-        rec = tempo_fleet.settle_dropped(rec)
-        if rec.get("status") not in tempo_fleet.ENDED:
-            return f"fleet worker {k} {rec.get('status')}"
-    return None
+    import tempo_os
+    try:
+        keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
+        for rec in tempo_fleet.records():
+            try:
+                if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
+                    keys.append(rec["key"])
+            except (OSError, KeyError, TypeError):
+                continue
+        for k in keys:
+            rec = tempo_fleet.load(k)
+            if rec is None or rec.get("status") in tempo_fleet.ENDED:
+                continue
+            rec = tempo_fleet.settle_dropped(rec)
+            if rec.get("status") not in tempo_fleet.ENDED:
+                return f"fleet worker {k} {rec.get('status')}"
+        return None
+    except tempo_os.Unreadable as e:  # not known to be ended: the folder stays
+        return f"fleet worker record unreadable: {e}"
 
 
 def child_pr_block(kids, offline):

@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from unittest import mock
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(1, str(PLUGIN / "tests"))  # notify_standin, when run as `tests.test_fleet`
 import tempo_fleet  # noqa: E402
 import tempo_procs  # noqa: E402
 
@@ -272,7 +274,7 @@ open(os.path.join(os.environ["FAKE"], "notify.txt"), "a").write(json.dumps(sys.a
 ASKED = "/tempo:resume T-001 <answer>"
 
 NO_WATCHER = ("NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; arm it "
-              f"again when it expires or exits): python3 {SCRIPTS / 'tempo_fleet.py'} status --watch")
+              f"again when it expires or exits): {shlex.join([sys.executable, str(SCRIPTS / 'tempo_fleet.py'), 'status', '--watch'])}")
 
 
 class Base(unittest.TestCase):
@@ -2760,7 +2762,7 @@ class PrStatus(Base):
         self.assertEqual([(x["state"], x["ci"]) for x in got], [("?", "?"), ("?", "?")])
 
     def test_no_gh_on_path_gives_a_question_mark_without_a_call(self):
-        with mock.patch.object(tempo_fleet.shutil, "which", return_value=None):
+        with mock.patch.object(tempo_fleet.tempo_os.shutil, "which", return_value=None):
             self.assertEqual(tempo_fleet.pr_look("https://github.com/o/r/pull/7"),
                              {"url": "https://github.com/o/r/pull/7", "state": "?", "ci": "?"})
         self.assertEqual(self.gh_calls(), [])
@@ -2828,6 +2830,12 @@ class Wiring(Base):
         self.assertIn("deny", hook(f"npm run dev & python3 {SCRIPTS}/tempo_fleet.py status"))
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_fleet.py status; sleep 999"))
         self.assertIn("deny", hook("sleep 999"))
+        # a quoted interpreter path with parentheses passes; unquoted parentheses and $( stay refused
+        quoted = f"'C:/Program Files (x86)/Python/python.exe' {SCRIPTS}/tempo_fleet.py status --watch"
+        self.assertEqual(hook(quoted), "")
+        self.assertEqual(hook(quoted.replace("'", '"')), "")
+        self.assertIn("deny", hook(f"(python3) {SCRIPTS}/tempo_fleet.py status --watch"))
+        self.assertIn("deny", hook(f'"$(sleep 999)" {SCRIPTS}/tempo_fleet.py status --watch'))
 
     def test_fleet_command_and_config_are_wired(self):
         cmd = (PLUGIN / "commands" / "fleet.md").read_text()
@@ -2848,6 +2856,18 @@ class Wiring(Base):
         self.assertTrue(cfg and fleet, "orchestrator 0.7 or 0.22 changed shape: update fleet step 1 and this test")
         self.assertIn(f"`<cfg>` is {cfg[1]} when `uv` is on PATH, else {cfg[2]}", cmd)
         self.assertIn(f"`<fleet>` is {fleet[1]}", cmd)
+        # every definition through python3 says what to run when that is missing or is only the Store alias
+        words = "(with `python` in place of `python3` when `python3` is missing or is only the Microsoft Store alias)"
+        campaign = (PLUGIN / "commands" / "campaign.md").read_text()
+        for name, text, pattern, count in (("fleet.md", cmd, r"`<(?:cfg|fleet)>` is .*?else `python3 [^`]+`", 2),
+                                           ("campaign.md", campaign,
+                                            r"`<(?:cfg|fleet|campaign)>` is .*?else `python3 [^`]+`", 3),
+                                           ("SKILL.md", orch,
+                                            r"(?m)^0\.(?:7|22|23) .*?else `python3 [^`]+`", 3)):
+            found = list(re.finditer(pattern, text))
+            self.assertEqual(len(found), count, name)
+            for m in found:
+                self.assertTrue(text[m.end():].startswith(" " + words), f"{name}: {m[0][:30]}")
         rule = "Never keep one in a shell variable"
         self.assertRegex(orch, r"(?m)^0\.5\.1 .*" + rule)
         self.assertIn(rule, cmd)
@@ -2858,6 +2878,489 @@ class Wiring(Base):
         schema = json.loads((PLUGIN / "skills" / "config" / "schema" / "tempo-config.schema.json").read_text())
         self.assertEqual(sorted(schema["$defs"]["fleet"]["properties"]), sorted(tempo_fleet.DEFAULTS))
         self.assertIn("max_parallel_tasks", schema["$defs"]["limits"]["properties"])
+
+
+class Unreadable(Base):
+    """#253: a record that exists but cannot be opened is retried, and then named: never taken as gone."""
+
+    def refuse(self, name, times):
+        """Path.read_text refuses `name` `times` times (None: always)."""
+        real, seen = Path.read_text, []
+
+        def read_text(path, *a, **k):
+            if path.name == name and (times is None or len(seen) < times):
+                seen.append(1)
+                raise PermissionError(13, "Access is denied", str(path))
+            return real(path, *a, **k)
+        return mock.patch.object(Path, "read_text", read_text)
+
+    def status(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tempo_fleet.main(["status", "--json"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_status_retries_a_record_it_cannot_open_and_names_one_it_never_can(self):
+        self.record("K-1", status="DONE")
+        with self.refuse("K-1.json", 1):
+            code, out, err = self.status()
+        self.assertEqual((code, [r["key"] for r in json.loads(out)]), (0, ["K-1"]), err)
+        with self.refuse("K-1.json", None):
+            code, out, err = self.status()
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(str(tempo_fleet.rec_path("K-1")), err)
+
+    def test_the_supervisor_survives_a_record_it_cannot_open(self):
+        self.record("K-1")
+        real, raised, ticked = tempo_fleet.load, [], []
+
+        def load(key):
+            if not raised:
+                raised.append(1)
+                raise tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
+            return real(key)
+
+        def tick(rec):
+            ticked.append(1)
+
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(tempo_fleet, "load", load), mock.patch.object(tempo_fleet, "tick", tick):
+            self.assertEqual(tempo_fleet.supervise("K-1"), 0)
+        self.assertEqual((raised, ticked), ([1], [1]))
+        self.assertIn("cannot read K-1.json", tempo_fleet.log_path("K-1").read_text())
+
+    def test_a_ci_watch_is_not_left_running_when_the_record_cannot_be_read(self):
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next",
+                   "CI-WAIT: watch PR 7")
+        ci = self.tmp / "ci.py"
+        ci.write_text("import time\ntime.sleep(60)\n")
+        rec = self.record(backend="headless", status="CI-WAIT", task="T-001", task_dir=str(d))
+        real_load, real_popen, watches = tempo_fleet.load, subprocess.Popen, []
+
+        def popen(cmd, *a, **k):
+            proc = real_popen(cmd, *a, **k)
+            if str(ci) in cmd:
+                watches.append(proc)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+            return proc
+        reads = []
+
+        def load(key):
+            if watches:
+                reads.append(1)
+                if len(reads) > 2:  # update_if and its save read it first; then the watch loop
+                    raise tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
+            return real_load(key)
+        with mock.patch.object(tempo_fleet, "CI_PY", ci), mock.patch.object(subprocess, "Popen", popen), \
+                mock.patch.object(tempo_fleet, "load", load):
+            with self.assertRaises(tempo_fleet.tempo_os.Unreadable):
+                tempo_fleet.ci_step(rec, tempo_fleet.task_state(rec))
+        self.assertEqual(len(watches), 1)
+        self.assertIsNotNone(watches[0].poll(), "the CI watch still runs")
+
+    def test_a_launch_keeps_the_terminal_when_the_record_cannot_be_read_after_the_start(self):
+        rec = self.record("K-1", status="QUEUED")
+        real_launch, real_read, started = tempo_fleet.Hc.launch, Path.read_text, []
+
+        def launch(b, *a):
+            got = real_launch(b, *a)
+            started.append(1)
+            return got
+
+        def read_text(path, *a, **k):
+            if started and path.name == "K-1.json":
+                raise PermissionError(13, "Access is denied", str(path))
+            return real_read(path, *a, **k)
+        with mock.patch.object(tempo_fleet.Hc, "launch", launch), mock.patch.object(Path, "read_text", read_text):
+            got = tempo_fleet.launch(rec)
+        saved = tempo_fleet.load("K-1")
+        self.assertEqual((saved["terminal"], saved["status"], len(saved["runs"])), (got["terminal"], "RUNNING", 1))
+        self.assertGreater(saved["moves"], 1)  # QUEUED, STARTING, RUNNING
+
+    def test_the_watcher_skips_a_poll_it_cannot_read(self):
+        self.record("K-1", status="DONE", created=time.time() + 5)
+        real, raised = tempo_fleet.records, []
+
+        def records():
+            if not raised:
+                raised.append(1)
+                raise tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
+            return real()
+        out = io.StringIO()
+        with mock.patch.object(tempo_fleet, "records", records), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tempo_fleet.watch(once=True, max_s=30), 0)
+        self.assertEqual(raised, [1])
+        self.assertIn("K-1  DONE", out.getvalue())
+
+
+class NotStarted(Base):
+    """#253: a terminal at a shell prompt with no task and no turns never started claude."""
+
+    def step(self, screen, turn=0, launched_ago=600):
+        t0 = time.time() - launched_ago
+        self.record(terminal="t1", created=t0, launched=t0,
+                    runs=[{"start": t0, "backend": "hc", "terminal": "t1", "session_id": "sid", "turns": 0}])
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": turn, "screen": screen}}}))
+        tempo_fleet.session_step(tempo_fleet.load("K-1"))
+        return tempo_fleet.load("K-1")
+
+    def test_a_null_turn_count_is_no_turns(self):
+        rec = self.step("error\nPS C:\\repo> \n\n", turn=None)
+        self.assertEqual(rec["status"], "STALLED")
+        self.assertIn("claude did not start", rec["reason"])
+        tempo_fleet.session_step(rec)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
+
+    def test_a_prompt_behind_an_environment_name_is_a_shell_prompt(self):
+        for prompt in ("(base) PS C:\\repo> ", "(.venv) PS C:\\repo> ", "(base) (.venv) PS C:\\repo> "):
+            with self.subTest(prompt):
+                self.assertEqual(self.step("error\n" + prompt)["status"], "STALLED")
+
+    def resume(self, screen, turn=0):
+        rec = self.step(screen, turn=turn)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(tempo_fleet, "ensure_supervisor"):
+            tempo_fleet.main(["resume", "K-1", "--", "fix it"])
+        return rec, tempo_fleet.load("K-1")
+
+    def test_resume_of_a_worker_that_never_started_opens_a_new_session(self):
+        was, rec = self.resume("error\nPS C:\\repo> ")
+        self.assertEqual((was["status"], rec["status"], self.hc()["sent"]), ("STALLED", "RELAUNCH", []))
+        self.assertIn("add a thing", rec["pending"])
+        self.assertIn("fix it", rec["pending"])
+        tempo_fleet.tick(rec)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual(len(rec["runs"]), 2)
+        self.assertNotEqual(rec["terminal"], "t1")
+        self.assertIn("fix it", rec["runs"][-1]["message"])
+
+    def test_resume_types_into_a_session_that_holds_claude(self):
+        for name, kw in (("has turns", {"screen": "PS C:\\repo> ", "turn": 2}), ("no prompt", {"screen": "> "})):
+            with self.subTest(name):
+                (self.fake / "hc.json").unlink(missing_ok=True)
+                _, rec = self.resume(**kw)
+                self.assertEqual((rec["status"], self.hc()["sent"]), ("RUNNING", [["t1", "fix it"]]))
+
+    def test_resume_types_nothing_into_a_screen_that_cannot_be_read(self):
+        self.step("error\nPS C:\\repo> ")
+        with mock.patch.object(tempo_fleet.Hc, "read", lambda *a, **k: ""), \
+                contextlib.redirect_stdout(io.StringIO()), mock.patch.object(tempo_fleet, "ensure_supervisor"):
+            tempo_fleet.main(["resume", "K-1", "--", "fix it"])
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], self.hc()["sent"]), ("RELAUNCH", []))
+        tempo_fleet.tick(rec)
+        self.assertEqual(len(tempo_fleet.load("K-1")["runs"]), 2)
+
+    def test_a_claude_that_is_still_starting_stays_running(self):
+        for name, kw in (("just launched", {"screen": "PS C:\\repo> ", "launched_ago": 20}),
+                         ("no prompt", {"screen": "PS C:\\repo> claude\nloading"}),
+                         ("has turns", {"screen": "PS C:\\repo> ", "turn": 2})):
+            with self.subTest(name):
+                self.assertEqual(self.step(**kw)["status"], "RUNNING")
+
+
+class UnreadableAfterAnAction(Base):
+    """A record that cannot be read once start, answer or resume has acted changes no exit code."""
+
+    def run_main(self, *args, after):
+        """Run main; every record read fails once `after` (a tempo_fleet function, or Class.method) has run."""
+        *path, name = after.split(".")
+        owner = tempo_fleet
+        for part in path:
+            owner = getattr(owner, part)
+        real_after, real_load, acted = getattr(owner, name), tempo_fleet.load, []
+
+        def act(*a, **k):
+            got = real_after(*a, **k)
+            acted.append(1)
+            return got
+
+        def load(key):
+            if acted:
+                raise tempo_fleet.tempo_os.Unreadable(f"cannot read {key}.json")
+            return real_load(key)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(owner, name, act), mock.patch.object(tempo_fleet, "load", load), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = tempo_fleet.main([str(x) for x in args])
+            except SystemExit as e:
+                code = 1
+                print(e.code, file=err)
+        self.assertEqual(acted[:1], [1])
+        return code, out.getvalue(), err.getvalue()
+
+    def check(self, got, key="K-1"):
+        code, out, err = got
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(key, out)
+        self.assertIn("NOTIFY:", out)
+        self.assertIn(f"WARN: cannot read {key}.json", err)
+
+    def test_the_notify_line_alone(self):
+        self.record(started_by="")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tempo_fleet, "load", side_effect=tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            tempo_fleet.print_notify("K-1")
+        self.assertIn("NOTIFY:", out.getvalue())
+        self.assertIn("--watch", out.getvalue())
+        self.assertIn("WARN: cannot read K-1.json", err.getvalue())
+
+    def test_resume(self):
+        for after in ("wake", "ensure_supervisor"):
+            with self.subTest(after):
+                self.record(status="STALLED", backend="headless")
+                with mock.patch.object(tempo_fleet, "spawn_supervisor"):
+                    self.check(self.run_main("resume", "K-1", after=after))
+
+    def test_answer(self):
+        self.record(status="WAITING", backend="headless")
+        with mock.patch.object(tempo_fleet, "spawn_supervisor"):
+            self.check(self.run_main("answer", "K-1", "--", "yes", after="wake"))
+
+    def test_start(self):
+        with mock.patch.object(tempo_fleet, "resolve_config",
+                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], 0)):
+            self.check(self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing",
+                                     after="spawn_supervisor"), "K-2")
+            self.fleet("stop", "K-2")
+
+    def live(self, **fields):
+        """K-1 with a live hc session at claude's prompt."""
+        self.record(terminal="t1", **fields)
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 4, "screen": "> "}}}))
+
+    def unread(self):
+        return mock.patch.object(tempo_fleet, "load",
+                                 side_effect=tempo_fleet.tempo_os.Unreadable("cannot read K-1.json"))
+
+    def start(self, after):
+        with mock.patch.object(tempo_fleet, "resolve_config",
+                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], 0)), \
+                mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="1"):
+            return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
+
+    def test_start_spawns_when_reads_fail_from_the_save(self):
+        self.check(self.start("_save"), "K-2")
+        deadline = time.time() + 30
+        while time.time() < deadline and not tempo_fleet.load("K-2").get("terminal"):
+            time.sleep(0.1)
+        rec = tempo_fleet.load("K-2")
+        self.fleet("stop", "K-2")
+        self.assertTrue(rec["supervisor_pid"] and rec["terminal"], rec)
+
+    def test_start_with_a_dead_supervisor_saves_failed(self):
+        dead = mock.Mock(pid=99999)
+        dead.poll.return_value = 0
+        with mock.patch.object(tempo_fleet.tempo_os, "spawn", return_value=dead):
+            code, out, err = self.start("_save")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("the supervisor did not answer", err)
+        self.assertEqual(tempo_fleet.load("K-2")["status"], "FAILED")
+        with mock.patch.object(tempo_fleet, "spawn_supervisor"), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(tempo_fleet, "resolve_config",
+                                  lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], 0)):
+            self.assertEqual(tempo_fleet.main(["start", "K-2", "--repo", str(self.repo), "--", "again"]), 0)
+
+    def sent_once(self, *args):
+        with mock.patch.object(tempo_fleet, "spawn_supervisor") as spawn:
+            got = self.run_main(*args, after="Hc.send")
+        self.check(got)
+        self.assertIn("SENT: K-1", got[1])
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
+        self.assertEqual(self.hc()["sent"], [["t1", "yes"]])
+        spawn.assert_called_once_with("K-1")
+
+    def test_answer_after_the_send(self):
+        self.live(status="WAITING")
+        self.sent_once("answer", "K-1", "--", "yes")
+
+    def test_resume_after_the_send(self):
+        self.live(status="FAILED")
+        self.sent_once("resume", "K-1", "--", "yes")
+
+    def test_resume_after_a_relaunch_write(self):
+        self.record(status="STALLED", backend="headless")
+        with mock.patch.object(tempo_fleet, "spawn_supervisor") as spawn:
+            self.check(self.run_main("resume", "K-1", after="wake"))
+        spawn.assert_called_once_with("K-1")
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RELAUNCH")
+
+    def test_wake_returns_the_saved_record_after_the_send(self):
+        self.live(status="WAITING")
+        rec, real, sent = tempo_fleet.load("K-1"), tempo_fleet.load, []
+        send = tempo_fleet.Hc.send
+
+        def sending(*a):
+            send(*a)
+            sent.append(1)
+
+        def load(key):
+            if sent:
+                raise tempo_fleet.tempo_os.Unreadable(f"cannot read {key}.json")
+            return real(key)
+        with mock.patch.object(tempo_fleet.Hc, "send", sending), mock.patch.object(tempo_fleet, "load", load), \
+                contextlib.redirect_stderr(io.StringIO()):
+            got = tempo_fleet.wake(rec, "yes")
+        self.assertEqual((got["status"], bool(got["sent_at"])), ("RUNNING", True))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
+
+    def test_launch_saves_from_memory_once_the_old_session_ended(self):
+        for name, fails in (("launches", False), ("launch fails", True)):
+            with self.subTest(name):
+                self.live(status="RELAUNCH")
+                rec, real, ended = tempo_fleet.load("K-1"), tempo_fleet.load, []
+                end = tempo_fleet.Hc.end
+
+                def ending(*a):
+                    end(*a)
+                    ended.append(1)
+
+                def load(key):
+                    if ended:
+                        raise tempo_fleet.tempo_os.Unreadable(f"cannot read {key}.json")
+                    return real(key)
+                patches = [mock.patch.object(tempo_fleet.Hc, "end", ending),
+                           mock.patch.object(tempo_fleet, "load", load), contextlib.redirect_stderr(io.StringIO())]
+                if fails:
+                    patches.append(mock.patch.object(tempo_fleet.Hc, "launch", side_effect=RuntimeError("no")))
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    got = tempo_fleet.launch(rec)
+                saved = tempo_fleet.load("K-1")
+                if fails:
+                    self.assertEqual((saved["status"], saved["reason"]), ("STALLED", "launch failed: no"))
+                else:
+                    self.assertEqual((saved["status"], saved["terminal"]), ("RUNNING", got["terminal"]))
+                    self.assertNotEqual(saved["terminal"], "t1")
+
+    def test_spawn_supervisor_spawns_when_the_reset_cannot_read(self):
+        self.record()
+        alive = mock.Mock(pid=99999)
+        alive.poll.return_value = None
+        with self.unread(), mock.patch.object(tempo_fleet.tempo_os, "spawn", return_value=alive) as spawn, \
+                mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="0.2"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(tempo_fleet.tempo_os.Unreadable):
+                tempo_fleet.spawn_supervisor("K-1")
+        spawn.assert_called_once()
+
+    def test_stop_after_the_stop_flag(self):
+        self.live()
+        code, out, err = self.run_main("stop", "K-1", after="update")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("fleet record could not be read: check that its session ended", out)
+        self.assertIn("WARN: cannot read K-1.json", err)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "ABORTED")
+        self.assertNotEqual(self.hc()["terms"].get("t1", {}).get("state"), "live")
+
+    def test_repair_goes_on_after_an_unconfirmed_spawn(self):
+        for key in ("K-1", "K-2"):
+            self.record(key, supervisor_pid=999999)
+        out, err = io.StringIO(), io.StringIO()
+        unread = tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
+        with mock.patch.object(tempo_fleet, "spawn_supervisor", side_effect=[unread, 1]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(tempo_fleet.main(["repair"]), 0)
+        self.assertIn("REPAIRED: K-1", out.getvalue())
+        self.assertIn("REPAIRED: K-2", out.getvalue())
+        self.assertIn("WARN: cannot read K-1.json", err.getvalue())
+
+    def test_repair_takes_a_worker_with_no_supervisor_pid(self):
+        self.record("K-1", status="QUEUED", created=time.time() - 120, updated=time.time() - 120)
+        self.record("K-2", status="QUEUED", created=time.time(), updated=time.time())
+        out = io.StringIO()
+        with mock.patch.object(tempo_fleet, "spawn_supervisor") as spawn, contextlib.redirect_stdout(out):
+            self.assertEqual(tempo_fleet.main(["repair"]), 0)
+        spawn.assert_called_once_with("K-1")
+
+    def test_task_dir_survives_an_unreadable_record(self):
+        d = self.task("K-1")
+        self.record()
+        rec = tempo_fleet.load("K-1")
+        with self.unread():
+            self.assertEqual(tempo_fleet.task_dir(rec), d)
+        self.assertEqual(rec["task"], d.name)
+
+
+class UnreadableBeforeAnAction(Base):
+    """A record that cannot be read before a command acts ends it with exit 1 and changes no worker."""
+
+    live = UnreadableAfterAnAction.live
+
+    def refused(self, *args, fails=lambda n, key: True, patches=(), sent=()):
+        """Run main with `load` call number n of `key` failing when fails(n, key)."""
+        real, calls = tempo_fleet.load, []
+
+        def load(key):
+            calls.append(key)
+            if fails(len(calls), key):
+                raise tempo_fleet.tempo_os.Unreadable(f"cannot read {key}.json")
+            return real(key)
+        err = io.StringIO()
+        with mock.patch.object(tempo_fleet, "load", load), \
+                mock.patch.object(tempo_fleet.tempo_os, "spawn") as spawn, \
+                mock.patch.object(tempo_fleet.tempo_os, "kill") as kill, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            code = tempo_fleet.main([str(x) for x in args])
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertIn("K-1.json", err.getvalue())
+        self.assertFalse(spawn.called or kill.called)
+        self.assertEqual(json.loads((self.fake / "hc.json").read_text())["sent"], list(sent))
+
+    def status(self, key="K-1"):
+        return json.loads(tempo_fleet.rec_path(key).read_text())["status"]
+
+    def test_start(self):
+        self.live(status="DONE")
+        self.refused("start", "K-1", "--repo", self.repo, "--", "add a thing")
+        self.assertEqual(self.status(), "DONE")
+
+    def test_answer(self):
+        self.live(status="WAITING")
+        self.refused("answer", "K-1", "--", "yes")
+        self.assertEqual(self.status(), "WAITING")
+
+    def test_resume_when_the_read_in_wake_fails(self):
+        self.live(status="FAILED")
+        woken, wake = [], tempo_fleet.wake
+
+        def waking(*a, **k):
+            woken.append(1)
+            return wake(*a, **k)
+        self.refused("resume", "K-1", "--", "yes", fails=lambda n, key: bool(woken),
+                     patches=[mock.patch.object(tempo_fleet, "wake", waking)])
+        self.assertEqual(self.status(), "FAILED")
+
+    def test_stop_when_the_stop_flag_cannot_be_written(self):
+        self.live()
+        self.refused("stop", "K-1", fails=lambda n, key: n > 1)
+        self.assertEqual(self.status(), "RUNNING")
+
+    def test_stop_all_goes_on_past_one_unreadable_worker(self):
+        self.live()
+        self.record("K-2")
+        self.refused("stop", "--all", fails=lambda n, key: key == "K-1")
+        self.assertEqual((self.status(), self.status("K-2")), ("RUNNING", "ABORTED"))
+
+    def test_repair_when_the_listing_fails(self):
+        self.live(supervisor_pid=999999)
+        unread = tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
+        self.refused("repair", fails=lambda n, key: False,
+                     patches=[mock.patch.object(tempo_fleet, "records", side_effect=unread)])
+        self.assertEqual(self.status(), "RUNNING")
 
 
 class StateMachine(Base):

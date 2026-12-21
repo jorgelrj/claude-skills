@@ -1,15 +1,15 @@
 ---
 description: Plan a whole batch from a Jira board, JQL, epic, sprint, GitHub project or a pasted list, approve it once, and run it to the end on the fleet, in dependency order. Also shows, answers, pauses, replans and stops it.
-argument-hint: <--jql Q | --epic KEY | --sprint ID | --board ID | --gh-issues [Q] | --gh-project OWNER/N | items, one per line> [--repo DIR] | status [ID] | answer ID NODE <text> | resume ID [NODE] [words] | pause ID | stop ID | retry ID NODE | skip ID NODE | replan ID | repair
+argument-hint: <--jql Q | --epic KEY | --sprint ID | --board ID | --gh-issues [Q] | --gh-project OWNER/N | items, one per line> [--repo DIR] | status [ID] | answer ID NODE <text> | resume ID [NODE] [words] | pause ID | stop ID | retry ID NODE [--now] | skip ID NODE | replan ID | repair
 ---
 
 TEMPO campaign: $ARGUMENTS
 
 1. Load the TEMPO `triage-rubric` skill (listed as `tempo:triage-rubric` when installed as a plugin). Do not load the `orchestrator` skill: this session never drives a task, each node runs as a fleet worker in its own session. The paths you need:
    - `<orch>` is the rubric's skill directory with `/../orchestrator` after it. Resolve it to an absolute path once.
-   - `<campaign>` is `python3 <orch>/scripts/tempo_campaign.py` (orchestrator 0.23). Standard library only. Its docstring lists every subcommand.
-   - `<fleet>` is `python3 <orch>/scripts/tempo_fleet.py` (orchestrator 0.22). The campaign calls it for you; you only read it.
-   - `<cfg>` is `uv run --quiet <orch>/../config/scripts/tempo_config.py` when `uv` is on PATH, else `python3 <orch>/../config/scripts/tempo_config.py` (orchestrator 0.7).
+   - `<campaign>` is `uv tool run --quiet python <orch>/scripts/tempo_campaign.py` when `uv` is on PATH, else `python3 <orch>/scripts/tempo_campaign.py` (with `python` in place of `python3` when `python3` is missing or is only the Microsoft Store alias) (orchestrator 0.23). Standard library only. Its docstring lists every subcommand.
+   - `<fleet>` is `uv tool run --quiet python <orch>/scripts/tempo_fleet.py` when `uv` is on PATH, else `python3 <orch>/scripts/tempo_fleet.py` (with `python` in place of `python3` when `python3` is missing or is only the Microsoft Store alias) (orchestrator 0.22). The campaign calls it for you; you only read it.
+   - `<cfg>` is `uv run --quiet <orch>/../config/scripts/tempo_config.py` when `uv` is on PATH, else `python3 <orch>/../config/scripts/tempo_config.py` (with `python` in place of `python3` when `python3` is missing or is only the Microsoft Store alias) (orchestrator 0.7).
    - Write each one out in full in every command. Never keep one in a shell variable: zsh does not split it into words, and the `guard_spawn.py` hook denies it (orchestrator 0.5.1).
    - After a compaction, re-read only this command. TEMPO's reminder may list the nodes' tasks and point at the orchestrator: those tasks run in the workers' sessions, so leave them alone and do not load it.
 2. Control words. IF the words above start with one of these, THEN run it, show me what it printed, and stop here:
@@ -19,7 +19,7 @@ TEMPO campaign: $ARGUMENTS
    - `resume ID NODE [words]`: `<campaign> resume ID NODE -- [words]`. A bare resume picks up a PR I merged or approved. Words give a RUNNING node a new decision and print `SENT:` or `NOT SENT:` as `answer` does (a `NOT SENT:` line means they did not land: say so).
    - `pause ID`: `<campaign> pause ID`. Nothing new starts; running nodes go on.
    - `stop ID`: `<campaign> stop ID` (`--keep-workers` when I ask to keep the workers running).
-   - `retry ID NODE`: `<campaign> retry ID NODE`.
+   - `retry ID NODE [--now]`: `<campaign> retry ID NODE`. The retry waits for admission like a start, so the node may show READY. Add `--now` only when I ask to run it at once (also for a node my plain retry queued, one back in PENDING too): it skips the weight cap, the fleet slots, a hold, PAUSED, CAPPED and LIMIT. A fresh start (its PR was closed, or its fleet record is gone) still waits.
    - `skip ID NODE`: `<campaign> skip ID NODE` (`--stop` only when I say to stop its worker). Show me each `WARN:` line: a node that depends on it now counts its edge as met. A refusal that the node is being started by the fleet now, or changed meanwhile: tell me, and run it again a minute later only when I say so.
    - `replan ID`: ask what changes, then go to step 10's replan.
    - `repair [ID]`: `<campaign> repair [ID]`.

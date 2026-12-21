@@ -76,7 +76,7 @@ The campaign:
 
 A node is PENDING (waits on an edge; the reason names the first one not met), READY, or a fleet status once started (STARTING, QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE, FAILED, ABORTED). The campaign adds BLOCKED-BY, for a node that waits on a node that failed, and SKIPPED.
 
-A failed node is retried once by itself (`campaign.retries`): the fleet resumes its task, or starts it again. The words it sends open with `retry:`, a note `/tempo:resume` never takes as an answer to an open question. A node whose `fleet start` was refused never had a worker: a worker started later under its key (by you, by hand) is not the campaign's, so it never adopts, stops or answers it. A retry waits for admission like a start, so a paused or capped campaign, a hold or a full fleet holds it too. When its retries are used, every node that waits on it becomes BLOCKED-BY, and the rest of the plan goes on. An ABORTED node is never retried by itself: you or `stop` ended it.
+A failed node is retried once by itself (`campaign.retries`): the fleet resumes its task, or starts it again. The words it sends open with `retry:`, a note `/tempo:resume` never takes as an answer to an open question. A node whose `fleet start` was refused never had a worker: a worker started later under its key (by you, by hand) is not the campaign's, so it never adopts, stops or answers it. A retry waits for admission like a start, so a paused or capped campaign, a hold or a full fleet holds it too. A retry by you (`retry <ID> <node>`, and the panel's Retry button) waits the same way, a usage limit and the weight cap included: the node is READY until it is admitted. `retry <ID> <node> --now` resumes it at once (also a retry you already queued, one that went back to PENDING on an unmet edge included), whatever the weight cap, the fleet slots, a hold, PAUSED, CAPPED or LIMIT say; a fresh start (its PR was closed, or its fleet record is gone) still waits for admission. When its retries are used, every node that waits on it becomes BLOCKED-BY, and the rest of the plan goes on. An ABORTED node is never retried by itself: you or `stop` ended it.
 
 ## Answer, resume, stop
 
@@ -86,7 +86,7 @@ A failed node is retried once by itself (`campaign.retries`): the fleet resumes 
 | Answer a node's question | `/tempo:campaign answer <ID> <node> <text>` |
 | Continue a node (a stalled worker, one parked at your merge) | `/tempo:campaign resume <ID> <node> [words]` |
 | Pause, or resume a paused or capped campaign (a LIMIT one resumes by itself) | `/tempo:campaign pause <ID>`, `resume <ID>` |
-| Run a failed or blocked node again | `/tempo:campaign retry <ID> <node>` |
+| Run a failed or blocked node again | `/tempo:campaign retry <ID> <node>` (`--now`: at once) |
 | Leave a node out | `/tempo:campaign skip <ID> <node>` |
 | End it | `/tempo:campaign stop <ID>` |
 | Take over a campaign whose supervisor died | `/tempo:campaign repair` |
