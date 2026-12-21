@@ -68,7 +68,9 @@ Usage: tempo_fleet.py <command> ...
                        MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. ` · conflicts` (mergeable
                        CONFLICTING or merge state DIRTY) or ` · behind` (BEHIND its base) and ` · review changes-requested|
                        approved|review-required` (the review decision) come from the same read, only when the PR has one.
-                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. Read these instead
+                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
+                       "task_next" to each record: the task's next line from its state.json (null with none), no gh call.
+                       Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
@@ -1396,17 +1398,29 @@ def wake(rec, words=None, only_from=None, by_you=False):
         return cur
 
 
+def wait_pr(st):
+    """The PR a merge wait names. A workspace parent's: each child's OPEN PR that waits on the merge (a child parked at
+    pr.md, else a child not done with an open PR), not the first child's PR, which may have merged. Else pr_of."""
+    if st and st.get("flow") == "WORKSPACE":
+        kids = [cs for _, cs in child_states(st)]
+        for pool in ([c for c in kids if pr_wait(c)], [c for c in kids if c.get("status") != "DONE"]):
+            urls = list(dict.fromkeys(e[0] for c in pool for e in pr_watches(Path("."), c, ".")))
+            if urls:
+                return ", ".join(urls)
+    return pr_of(st)
+
+
 def wait_text(rec, st):
     """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
     waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
     waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
     if pr_wait(st) and (st.get("next") or "").startswith("CI-WAIT: changes requested"):
-        return (f"PR {pr_of(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
+        return (f"PR {wait_pr(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
                 f"dismiss the review; `resume {rec['key']}` picks it up")
     if pr_wait(st):
         watched = ("the fleet watches it, so its merge, a red, a review or a comment resumes the task; "
                    if merge_watch(rec, st) else "")
-        return (f"PR {pr_of(st) or '(see pr.md)'} waits on you (a merge or an approval), not on a question: "
+        return (f"PR {wait_pr(st) or '(see pr.md)'} waits on you (a merge or an approval), not on a question: "
                 f"{st.get('next') or 'CI-WAIT: green, waiting on merge'}; {watched}`resume {rec['key']}` picks it up")
     if gate_wait(st):
         return (f"{waiting_line(rec, st)}: GATE-PR: PR {pr_of(st) or '(see pr.md)'} is a draft that waits on your "
@@ -1558,6 +1572,8 @@ def ci_step(rec, st):
                "--ack", str(files / "reviews-read.txt"), "--known-red", str(files / "known-red.txt")]
         for name in rec.get("required_checks") or []:
             cmd += ["--require", name]
+        if st.get("flow") == "WORKSPACE" and int(rec.get("merge_wait_minutes") or 0) > 0:
+            cmd += ["--green-max", str(int(rec["merge_wait_minutes"]) * 60)]  # 6.8.1: the parent parks on a merge then
         if os.environ.get("TEMPO_FLEET_CI_MAX"):
             cmd += ["--max", os.environ["TEMPO_FLEET_CI_MAX"], "--poll", "1"]
         try:
@@ -1903,7 +1919,8 @@ def resolve_config(repo):
     cfg = json.loads(out).get("config") or {}
     fleet = {**DEFAULTS, **(cfg.get("fleet") or {})}
     cap = (cfg.get("limits") or {}).get("max_parallel_tasks") or 3
-    return fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or [])
+    return (fleet, int(cap), list((cfg.get("pr") or {}).get("required_checks") or []),
+            int((cfg.get("limits") or {}).get("merge_wait_minutes") or 0))
 
 
 def cmd_start(a):
@@ -1956,7 +1973,7 @@ def cmd_start(a):
         if load(k) is None:
             sys.exit(f"tempo_fleet: --after {k}: no such fleet worker")
     try:
-        fleet, cap, required = resolve_config(repo)
+        fleet, cap, required, merge_wait = resolve_config(repo)
     except Exception as e:
         sys.exit(f"tempo_fleet: the repo's TEMPO config does not resolve: {e}")
     try:
@@ -1967,7 +1984,8 @@ def cmd_start(a):
         print("WARN: gh is not on PATH; the worker cannot open its PR", file=sys.stderr)
     rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
            "plan_only": a.plan_only, "after": after, "stack_on": a.stack_on, "backend": backend,
-           "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "status": "QUEUED",
+           "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "merge_wait_minutes": merge_wait,
+           "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     with Locked(key):
         tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
@@ -2258,8 +2276,12 @@ def cmd_status(a):
         return 0
     recs = records()
     if a.json:
-        print(json.dumps([{**r, **({"worker_alive": worker_alive(r)} if orphaned(r) else {}), "line": line_of(r)}
-                          for r in recs], indent=1))
+        out = []
+        for r in recs:  # the task's state is read once per record: no gh call, a campaign reads `next` from it
+            st = task_state(r) if r.get("cwd") else None
+            out.append({**r, **({"worker_alive": worker_alive(r)} if orphaned(r) else {}),
+                        "line": line_of(r, st), "task_next": (st or {}).get("next")})
+        print(json.dumps(out, indent=1))
         return 0
     if not recs:
         print("FLEET: no workers")

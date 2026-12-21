@@ -2844,6 +2844,48 @@ class FakeFleet(Base):
         self.assertEqual(self.fleet_state()["records"]["A"]["moves"], 12)
 
 
+class WorkspaceNodePrs(Base):
+    """GitHub issue #237: a workspace node recorded two PRs. The first merged; the second is OPEN, green and approved,
+    and only waits on a merge that never came (auto-merge did not fire). Its worker watches the children's PRs in its
+    session (fleet RUNNING), its task at CI-WAIT with a 6.8.1 next line that says so."""
+    A1 = "https://github.com/o/r1/pull/5"
+    B2 = "https://github.com/o/r2/pull/8"
+    NEXT = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
+
+    def two_prs(self):
+        return [{"url": self.A1, "state": "MERGED", "ci": "green"}, {"url": self.B2, "state": "OPEN", "ci": "green"}]
+
+    def stuck_on_merge(self):
+        """A (workspace) > B after-pr. A's first PR was read at its watch, then it merged and the second PR, marked
+        ready, went green and approved: the worker says it waits on a merge."""
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
+        self.tick()
+        self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": self.A1, "state": "OPEN", "ci": "pending"}],
+                       task_state={"status": "RUNNING", "stage": "CI-WAIT",
+                                   "next": "CI-WAIT: children watch their PRs (6.8.1)"})
+        self.tick()
+        self.fleet_set("A", status="RUNNING", pr_status=self.two_prs(),
+                       task_state={"status": "RUNNING", "stage": "CI-WAIT", "next": self.NEXT})
+        for _ in range(3):
+            self.at(self.clock + 121)
+            self.tick()
+
+    def test_the_node_row_shows_the_open_pr_not_the_merged_first_one(self):
+        x = {"id": "A", "status": "CI-WAIT", "weight": 2, "wave": 0, "key": "A", "reason": "", "usd": None,
+             "prs": self.two_prs()}
+        self.assertEqual(tc.node_line(x), f"  A  CI-WAIT  w2  wave 0  A  $-  {self.B2}  ci green")
+
+    def test_a_second_pr_that_only_waits_on_a_merge_raises_the_merge_need(self):
+        self.stuck_on_merge()
+        need = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertIn(("merge", "A", self.B2), [(x["kind"], x["node"], x["pr"]) for x in need])
+        self.assertIn(f"NEEDS YOU: camp-1 merge: A {self.B2}", tc.watch_step({}, 0)[0])
+
+    def test_an_open_green_second_pr_meets_an_after_pr_edge(self):
+        self.stuck_on_merge()
+        self.assertIn("B", self.started(), self.rec()["nodes"]["B"]["reason"])
+
+
 class Guard(Base):
     def test_the_spawn_guard_lets_the_campaign_watcher_run_in_the_background(self):
         task = self.tmp / "other" / ".tempo" / "T-001"

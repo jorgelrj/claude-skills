@@ -5,7 +5,7 @@ Used by the CI-WAIT stage (orchestrator 3.12.1), which runs after SHIP when `lim
 TEMPO never merges: the repo's CI (or Jorge) does. This script only reads the PR with `gh`.
 
 Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack --file and --until, instead)
-  watch   --pr N [--poll S] [--max S] [--require NAME]... [--ack FILE] [--known-red FILE]
+  watch   --pr N [--poll S] [--max S] [--green-max S] [--require NAME]... [--ack FILE] [--known-red FILE]
                                         poll `gh pr view` and `gh pr checks` every --poll seconds (default 60)
                                         for at most --max seconds (default 3600), then print one verdict line and exit 0:
                                           MERGED: <url>            the PR merged; the task may end
@@ -26,6 +26,12 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                                                    reviewer's re-review (or a dismissal), not on a merge
                                           ERROR: <gh error>        every poll of the window failed, two or more
                                                                    (auth, repo, network); one failed poll is a blip
+                                        --green-max S ends the watch `TIMEOUT: green ...` once the PR has only waited on a
+                                        merge for S seconds without a break (default 0 = off, the window is --max): every
+                                        check passed, no conflict, not BEHIND or BLOCKED, no standing changes request, reviewDecision
+                                        APPROVED or empty (never REVIEW_REQUIRED), nothing new since the cutoff. A pending
+                                        or red check, a blocker or an unread poll restarts the window. A repo whose
+                                        auto-merge takes longer than S seconds is read as waiting on a merge (6.8.1).
                                         --require names a check that must report before a verdict: until it
                                         appears it counts as pending (a commit status such as ai-review shows
                                         up only when its run ends). A value may hold several names split by
@@ -381,11 +387,21 @@ def known_red_pass(checks, known):
     return [{**c, "bucket": "pass"} if c.get("name") in hit else c for c in checks], hit
 
 
-def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
+def merge_ready(head, state):
+    """Whether this poll's PR only waits on a merge: green checks (no standing changes request: that state starts
+    `changes-requested`), nothing conflicting, BEHIND its base or BLOCKED by a rule the review decision does not show, and reviewDecision APPROVED or empty (a repo that
+    requires no review). `REVIEW_REQUIRED` and `CHANGES_REQUESTED` wait on a person, not on a merge."""
+    return (state.startswith("green") and head.get("mergeStateStatus") not in ("BEHIND", "BLOCKED")
+            and head.get("mergeable") != "CONFLICTING" and (head.get("reviewDecision") or "APPROVED") == "APPROVED")
+
+
+def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=0):
     end, answered, fails, reported = time.time() + max_s, False, 0, None
+    green_since = None  # when the PR began only to wait on a merge (--green-max)
     require, known = required_names(require), read_names(known_red)
     while True:
         last = time.time() + poll > end
+        read = False  # this poll's answer came whole
         try:
             reported = pr_checks(cwd, pr)
             checks, base_red = known_red_pass(with_required(reported, require), known)
@@ -398,6 +414,7 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
             v, state = None, f"pending (gh did not answer: {e})"  # a network blip is not a verdict
             err, fails = e, fails + 1
         else:
+            read = True
             ended = v and v[0] in ("MERGED", "CLOSED")
             settled = checks and not any(c.get("bucket") == "pending" for c in checks)
             if ended or (not v and (settled or last)):  # what the reviewers said, once the checks have had theirs
@@ -418,6 +435,12 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None):
                             state = f"changes-requested by {', '.join(fb['stale'])} (before {fb['cutoff']}); {state}"
         if v:
             print(f"{v[0]}: {v[1]}"); return 0
+        if green_max and v is None and read and merge_ready(head, state):
+            green_since = green_since or time.time()
+            if time.time() - green_since >= green_max:
+                print(f"TIMEOUT: {state}"); return 0
+        else:
+            green_since = None  # a pending or red check, a blocker or an unanswered poll restarts the window
         if last:
             missing = missing_required(reported or [], require)
             if missing:  # a hint only: the verdict still counts the name as pending
@@ -811,6 +834,7 @@ def main(argv=None):
             s.add_argument("--max", type=float, default=3600)
             s.add_argument("--require", action="append", default=[])
             s.add_argument("--known-red", default=None)
+            s.add_argument("--green-max", type=float, default=0)
         else:
             s.add_argument("--out", required=True)
             s.add_argument("--lines", type=int, default=80)
@@ -834,7 +858,7 @@ def main(argv=None):
         if a.cmd == "ack":
             return ack_until(a.file, a.until)
         if a.cmd == "watch":
-            return watch(a.repo, a.pr, a.poll, a.max, a.require, a.ack, a.known_red)
+            return watch(a.repo, a.pr, a.poll, a.max, a.require, a.ack, a.known_red, a.green_max)
         return collect(a.repo, a.pr, a.out, a.lines, a.artifact, a.ack)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         print(f"ERROR: {e}"); return 1

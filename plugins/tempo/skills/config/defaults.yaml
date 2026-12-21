@@ -72,6 +72,7 @@ limits:
   narrow_fix_lines: 40
   qa_rounds: 3
   ci_rounds: 0            # above 0: after SHIP the task waits on the PR's checks (CI-WAIT), fixes them, and ends when the PR merges
+  merge_wait_minutes: 10  # a workspace PR green and approved this long and only waiting on a merge parks its parent WAITING (6.8.1); 0 = off
   repro_hypotheses: 3
   repro_minutes: 30
   split_orders: 4         # more Work Orders than this: HANDOFF splits the task into stacked slices (0 = off)
