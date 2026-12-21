@@ -134,10 +134,10 @@ the machine is not short of memory, swapping or overloaded. With only usage read
 campaign.usage_stale_minutes (15), the usage is
 unknown: one node at a time until a fresh reading comes, for at most hold_max_minutes (then it goes on without
 one), and never with campaign.usage_max_pct null. Heavy nodes also wait while
-`max_emulators` emulators are in use (those running, or the campaign's heavy nodes at work when more, plus those
-started in the same tick); when that alone keeps every ready node waiting it is the hold `emulators: ...`. Held with
-nothing of the campaign running for `hold_max_minutes`, one node starts anyway, except during the account's usage
-limit. An automatic
+`max_emulators` emulators are in use (those running, or the campaign's heavy nodes at work at BUILD, INTEGRATE, QA
+or JOINT-QA, or before their stage is known, when more, plus those started in the same tick); when that alone keeps
+every ready node waiting it is the hold `emulators: ...`. Held with nothing of the campaign running for
+`hold_max_minutes`, one node starts anyway, except during the account's usage limit. An automatic
 retry of a FAILED node goes through admission the same way: a PAUSED or CAPPED campaign, or a hold, holds it (its
 claim checks the campaign is RUNNING again, after the fleet read). A node starts only while its incoming edges are
 met, read again as it is taken (a retry's fresh start onto a dependency that failed waits, and is BLOCKED-BY it).
@@ -208,6 +208,8 @@ NODE_STATES = {"PENDING", "READY", "STARTING", "QUEUED", "RUNNING", "WAITING", "
 # nodes whose weight is held. LIMIT too: fleet brings that worker back by itself (after its own slot_wait), so
 # its weight stays taken; a STALLED one the campaign resumes counts as well (holds())
 HOLDING = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT"}
+# the stages where a worker may boot an emulator or simulator (names from tempo_state.STAGES)
+DEVICE_STAGES = {"BUILD", "INTEGRATE", "QA", "JOINT-QA"}
 RUNNING_COUNT = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT", "CI-WAIT"}
 REPORTED = {"RUNNING", "BLOCKED", "STALLED", "ORPHANED", "CI-WAIT", "DONE", "FAILED", "ABORTED", "BLOCKED-BY",
             "SKIPPED"}
@@ -1762,7 +1764,9 @@ def admit(cid, fl, t):
     a start, so a PAUSED or CAPPED campaign, a hold, a full fleet or the weight cap holds it too. Returns nothing;
     writes the hold and each waiting READY node's reason (a FAILED one keeps its failure as its reason).
     The emulator rule counts the emulators running, or the campaign's heavy nodes at work when more (one may be
-    booting its emulator), plus the heavy nodes started in this tick. When it is all that keeps every ready node
+    booting its emulator), plus the heavy nodes started in this tick. A heavy node counts only at BUILD, INTEGRATE,
+    QA or JOINT-QA, or before its stage is known (fleet's record first); at CI-WAIT, in review or waiting on you
+    it frees its slot, while the emulators running always count. When it is all that keeps every ready node
     waiting, it is the campaign's hold (`emulators: ...`), which hold_max_minutes overrides like a machine hold."""
     rec = load(cid)
     if rec is None or rec["state"] != "RUNNING":
@@ -1793,7 +1797,17 @@ def admit(cid, fl, t):
             if held:
                 age = min(t - float(use[w]["at"]) for w in WINDOWS if use.get(w))
                 hold = f"usage unknown: the last reading is {int(age // 60)} min old; one node at a time"
-    live_heavy = sum(1 for i, n in rec["nodes"].items() if holds(rec, n) and plan_node(rec, i).get("heavy"))
+    fleet_by_key = {r.get("key"): r for r in fl}
+
+    def counts_as_emulator(i, n):
+        if not (holds(rec, n) and plan_node(rec, i).get("heavy")):
+            return False
+        r = fleet_by_key.get(plan_node(rec, i).get("key"))
+        # fleet's record first: a RUNNING node's stored stage is only set by the poll of CI-WAIT, WAITING, DONE nodes
+        stage = (fleet_stage(r) if r else None) or n.get("stage")
+        return stage is None or stage in DEVICE_STAGES
+
+    live_heavy = sum(1 for i, n in rec["nodes"].items() if counts_as_emulator(i, n))
 
     def pick(override):
         """(starts, why, the emulator wait) for this tick; override: one node, the emulator rule ignored."""

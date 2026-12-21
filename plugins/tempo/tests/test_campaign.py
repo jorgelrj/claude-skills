@@ -962,6 +962,21 @@ class Admission(Base):
         self.tick()
         self.assertEqual(self.started(), ["H1", "H2"])
 
+    def test_a_heavy_node_at_ci_wait_with_no_emulator_up_frees_the_emulator_slot(self):
+        # issue #242: a heavy node past QA, parked at CI-WAIT on its PR, uses no device; with no emulator running
+        # it must not hold the next heavy node
+        self.set_machine(emulators=0)
+        self.campaign(self.plan([node("H1", heavy=True, lane="S"), node("H2", heavy=True, lane="S")]),
+                      max_emulators=1)
+        self.tick()
+        self.assertEqual(self.started(), ["H1"])
+        # H1's worker runs on at CI-WAIT (watching its PR); fleet's line shows the stage
+        self.fleet_set("H1", status="RUNNING", task_state={"status": "RUNNING", "stage": "CI-WAIT"})
+        self.at(self.clock + 121)
+        self.tick()
+        self.assertIsNone(self.rec()["hold"])
+        self.assertEqual(self.started(), ["H1", "H2"])
+
     def test_the_emulator_rule_is_a_hold_and_hold_max_minutes_overrides_it(self):
         self.set_machine(emulators=1)  # your own simulator counts too
         self.campaign(self.plan([node("H", heavy=True, lane="S")]), max_emulators=1, hold_max_minutes=30)
