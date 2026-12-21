@@ -5,7 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 
 The fake fleet (TEMPO_CAMPAIGN_FLEET) keeps its records in the JSON file $FAKE_FLEET_STATE: `records` (key ->
-record, in fleet's shapes), `refuse` (key -> the reason start refuses it), `resume_fails`,
+record, in fleet's shapes), `refuse` (key -> the reason start refuses it), `resume_fails`, `pause_fails`,
 `required_checks` (given to new records) and `now` (the `created` of new records, so a test's clock and the fake's
 agree). Each call's argv goes to $FAKE_FLEET_STATE.calls. Machine signals come from the file $TEMPO_CAMPAIGN_MACHINE.
 """
@@ -82,14 +82,31 @@ if a[0] == "start":
     save(); print("%s  RUNNING" % key); print("NOTIFY: the fleet watcher runs"); sys.exit(0)
 if r is None:
     sys.stderr.write("tempo_fleet: no worker %s\n" % key); sys.exit(1)
+if a[0] == "pause":
+    if s.get("pause_fails") or r["status"] in ENDED:
+        sys.stderr.write("tempo_fleet: %s cannot be paused\n" % key); sys.exit(1)
+    by = a[a.index("--by") + 1] if "--by" in a else "you"
+    if not r.get("pause"):
+        r["pause"] = {"at": s.get("now") or time.time(), "by": by}
+    elif by == "you":
+        r["pause"]["by"] = by
+    save(); print("%s  %s" % (key, r["status"])); sys.exit(0)
 if a[0] == "resume" and s.get("resume_fails"):
     sys.stderr.write("tempo_fleet: %s cannot be resumed\n" % key); sys.exit(1)
+if a[0] == "resume" and "--by" in a:  # only its own pause, or a stall with none
+    mine = (r.get("pause") or {}).get("by") == a[a.index("--by") + 1]
+    if r["status"] in ENDED or (r.get("pause") and not mine) or (not r.get("pause") and r["status"] != "STALLED"):
+        print("RESUME: %s not yours; nothing sent" % key); sys.exit(0)
+if a[0] == "resume" and r.get("pause") and r["status"] not in ("PAUSED", "STALLED"):  # not parked: withdrawn
+    r.pop("pause"); save(); print("%s  %s" % (key, r["status"])); sys.exit(0)
 r["status"] = "ABORTED" if a[0] == "stop" else "RUNNING"
+if a[0] in ("resume", "stop"):
+    r.pop("pause", None)
 r["moves"] = r.get("moves", 0) + 1
 save()
 print("STOP: %s ABORTED" % key if a[0] == "stop" else "%s  RUNNING" % key)
 if a[0] in ("answer", "resume"):
-    if len(a) > 2:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
+    if len(a) > 2 and "--by" not in a:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
         # as fleet's sent_line: the typed text is `/tempo:resume <task> <words>`
         print("SENT: %s %d chars to tmux:t" % (key, len("/tempo:resume %s %s" % (r.get("task") or key, a[-1]))))
     if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") != "0":
@@ -1689,7 +1706,7 @@ class UsageLimits(Base):
 
     def test_a_threshold_crossed_with_two_running_nodes_lets_them_finish_and_resumes_at_the_reset(self):
         self.usage(five=50, seven=20)
-        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4)
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4, limit_pause_running=False)
         self.tick()
         self.assertEqual(self.started(), ["A", "B"])
         mem = {}
@@ -1700,7 +1717,8 @@ class UsageLimits(Base):
         r = self.rec()
         self.assertEqual(r["state"], "LIMIT")
         self.assertEqual(r["reason"], f"usage five_hour 96% (max 95); resumes at {tc.hhmm(t0 + 7200)}")
-        self.assertEqual(self.calls("stop"), [])  # the running nodes are never stopped or paused
+        self.assertEqual(self.calls("stop"), [])  # the running nodes are never stopped
+        self.assertEqual(self.calls("pause"), [])  # nor paused, with limit_pause_running off
         self.assertEqual((self.st("A"), self.st("B")), ("RUNNING", "RUNNING"))
         c = tc.status_body()["campaigns"][0]
         self.assertEqual(c["state"], "LIMIT")
@@ -1788,11 +1806,11 @@ class UsageLimits(Base):
         self.assertEqual([n["kind"] for n in tc.status_body()["campaigns"][0]["needs_you"]], [])
         self.at(t0 + 8 * 3600 + 1)
         self.tick()
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 1)
         self.assertEqual(self.rec()["state"], "RUNNING")
         self.tick()  # fleet runs it again: never resumed twice for one stall
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.st("A"), "RUNNING")
         # it gives up again, no reset known: resumed 15 min after it stalled
         t1 = self.clock
@@ -1838,11 +1856,11 @@ class UsageLimits(Base):
         self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
         self.at(t0 + 3700 + tc.START_LOST_S + 1)  # fleet never moved it: the claim was lost; take it again
         self.tick()
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 1)  # one wait, counted once
         self.tick()
         self.assertEqual(self.st("A"), "RUNNING")
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
 
     def test_a_refused_resume_uses_no_wait_and_is_tried_again_later_then_needs_you(self):
         self.fleet_conf(resume_fails=True)
@@ -1910,7 +1928,7 @@ class UsageLimits(Base):
         self.assertEqual(self.rec()["state"], "LIMIT")
         self.at(t0 + 8 * 3600 + 1)
         self.tick()  # fleet resume ignores the cap: A's weight is taken in this same tick
-        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A"]], ["A"]))
+        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A", "--by", "campaign:camp-1"]], ["A"]))
         self.assertEqual(self.rec()["nodes"]["B"]["reason"], "waits for weight (w2+2 over 2)")
         self.tick()
         self.assertEqual((self.st("A"), self.started()), ("RUNNING", ["A"]))
@@ -1925,7 +1943,7 @@ class UsageLimits(Base):
         self.tick()
         self.at(t0 + 3601)
         self.tick()
-        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A"]], ["A"]))
+        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A", "--by", "campaign:camp-1"]], ["A"]))
         self.assertEqual(self.rec()["nodes"]["B"]["reason"], "waits for a fleet slot (1 of 1 busy)")
 
     def test_a_worker_parked_at_limit_keeps_its_weight_and_slot_after_the_reset(self):
@@ -2060,6 +2078,405 @@ class UsageLimits(Base):
         self.fleet_set("A", status="DONE")
         self.tick()
         self.assertEqual((self.st("A"), self.started(), self.calls("stop")), ("DONE", ["A"], []))
+
+
+class LimitPause(Base):
+    """#258: at a usage window's LIMIT the campaign pauses its running nodes and resumes them at the reset."""
+
+    def usage(self, five, reset=2 * 3600):
+        import tempo_usage
+        tempo_usage.store({"five_hour": {"used_pct": five, "resets_at": self.clock + reset}}, self.clock, "statusline")
+
+    def running(self, names="ABC", **settings):
+        settings.setdefault("max_weight", 4)
+        self.usage(50)
+        self.campaign(self.plan([node(x) for x in names]), **settings)
+        self.tick()
+
+    def limit(self):
+        self.t0 = self.clock
+        self.usage(96)
+        self.tick()
+
+    def reset(self):
+        self.at(self.t0 + 7201)
+        self.usage(2, 5 * 3600)
+        self.tick()
+
+    def paused(self, *keys):
+        for k in keys:
+            self.fleet_set(k, status="PAUSED")
+
+    def keys(self, verb):
+        return [c[1] for c in self.calls(verb)]
+
+    def needs(self):
+        return [n for n in tc.status_body()["campaigns"][0]["needs_you"] if n["kind"] == "stalled"]
+
+    def test_limit_asks_for_one_pause_per_running_node_and_shows_it_pending(self):
+        self.running()
+        self.limit()
+        self.assertEqual(self.calls("pause"), [["pause", "A", "--by", "campaign:camp-1"],
+                                               ["pause", "B", "--by", "campaign:camp-1"]])
+        self.tick()
+        self.assertEqual(len(self.calls("pause")), 2)
+        self.assertEqual(self.st("A"), "RUNNING")
+        self.assertTrue(self.rec()["nodes"]["A"]["reason"].startswith("pause pending"))
+
+    def test_queued_blocked_and_ci_wait_are_paused_and_a_waiting_node_only_once_it_runs(self):
+        self.running("ABCD", max_weight=12)
+        self.fleet_set("A", status="QUEUED")
+        self.fleet_set("B", status="BLOCKED")
+        self.fleet_set("C", status="WAITING")
+        self.limit()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+        self.fleet_set("C", status="CI-WAIT")
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B", "C"])
+
+    def test_an_orphaned_running_node_is_paused_and_one_whose_worker_is_gone_is_not(self):
+        self.running()
+        self.fleet_set("A", shown="ORPHANED", worker_alive=True)
+        self.fleet_set("B", shown="ORPHANED", worker_alive=False)
+        self.limit()
+        self.assertEqual(self.keys("pause"), ["A"])
+
+    def test_an_account_limit_that_resets_later_does_not_hide_the_window(self):
+        self.running()
+        self.fleet_set("other", status="LIMIT", limit_until=self.clock + 9 * 3600)
+        self.limit()
+        self.assertEqual(self.rec()["limit"]["source"], "fleet")
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+
+    def test_the_account_limit_alone_pauses_nothing(self):
+        self.running()
+        self.fleet_set("other", status="LIMIT", limit_until=self.clock + 3600)
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.st("A")), ("LIMIT", "RUNNING"))
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_a_worker_fleet_gave_up_on_pauses_nothing(self):
+        self.running()
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + 3600)
+        self.tick()
+        self.assertEqual(self.rec()["limit"]["source"], "gave-up")
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_a_failed_pause_is_tried_again(self):
+        self.running()
+        self.fleet_conf(pause_fails=True)
+        self.limit()
+        self.fleet_conf(pause_fails=False)
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "A", "B", "B"])
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), 4)
+
+    def test_a_node_the_user_resumed_is_left_running_until_the_next_limit(self):
+        self.running()
+        self.limit()
+        with self.fleet_locked() as s:
+            s["records"]["A"].pop("pause")
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+        self.reset()
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.usage(96, 8 * 3600)  # the next window fills up too
+        self.tick()
+        self.assertEqual(self.keys("pause").count("A"), 2)
+
+    def test_the_setting_off_lets_running_nodes_go_on(self):
+        self.running(limit_pause_running=False)
+        self.limit()
+        self.assertEqual((self.rec()["state"], self.st("A"), self.st("B")), ("LIMIT", "RUNNING", "RUNNING"))
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_saved_settings_without_the_key_pause(self):
+        self.running()
+        tc.update("camp-1", lambda r: r["settings"].pop("limit_pause_running"))
+        self.limit()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+
+    def test_at_the_reset_every_paused_node_is_resumed_before_a_start(self):
+        self.cap = 2
+        self.running(max_weight=8)
+        self.assertEqual(self.started(), ["A", "B"])
+        self.limit()
+        self.paused("A", "B")
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        tc.update("camp-1", lambda r: r.update(cap=3))  # room for C, so the order of the calls shows
+        before = len(self.calls())
+        self.reset()
+        verbs = [c[:2] for c in self.calls()[before:] if c[0] in ("resume", "start")]
+        self.assertEqual(verbs, [["resume", "A"], ["resume", "B"], ["start", "C"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"],
+                                                ["resume", "B", "--by", "campaign:camp-1"]])
+        self.assertEqual((self.st("A"), self.st("B"), self.rec()["nodes"]["A"]["limit_waits"]),
+                         ("RUNNING", "RUNNING", 0))
+        self.tick()
+        self.assertEqual(len(self.calls("resume")), 2)
+
+    def test_a_pending_pause_is_withdrawn_at_the_reset_and_a_user_pause_is_left(self):
+        self.running()
+        self.fleet_set("A", pause={"at": 1, "by": "you"}, status="PAUSED")
+        self.limit()
+        self.assertEqual(self.keys("pause"), ["B"])
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["B"])
+        self.assertEqual(self.st("A"), "PAUSED")
+
+    def test_a_user_pause_on_top_of_the_campaigns_keeps_the_node_paused(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        with self.fleet_locked() as s:
+            s["records"]["A"]["pause"]["by"] = "you"
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["B"])
+
+    def test_a_take_over_after_the_tick_read_the_fleet_keeps_the_node_paused(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        real = tc.fleet_records
+
+        def read_then_take_over():
+            got = real()
+            with self.fleet_locked() as s:
+                if s["records"]["A"].get("pause"):
+                    s["records"]["A"]["pause"] = {"at": 9, "by": "you"}
+            return got
+
+        with mock.patch.object(tc, "fleet_records", read_then_take_over):
+            self.reset()
+        by_key = {x["key"]: x for x in tc.fleet_records()}
+        self.assertEqual((by_key["A"]["status"], by_key["A"]["pause"]), ("PAUSED", {"at": 9, "by": "you"}))
+        self.assertEqual(by_key["B"]["status"], "RUNNING")
+
+    def test_a_worker_fleet_gave_up_on_that_you_paused_is_not_resumed_at_the_reset(self):
+        self.running()
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + 3600,
+                       pause={"at": 1, "by": "you"})
+        self.tick()
+        self.at(self.clock + 3601)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+
+    def test_a_campaign_paused_by_you_resumes_nothing_until_resume(self):
+        self.running()
+        self.run_main("pause", "camp-1")
+        self.tick()
+        self.assertEqual(self.calls("pause"), [])
+        self.run_main("resume", "camp-1")
+        self.limit()
+        self.paused("A", "B")
+        self.run_main("pause", "camp-1")
+        self.reset()
+        self.assertEqual(self.calls("resume"), [])
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+
+    def test_a_paused_node_keeps_its_weight_and_slot_once(self):
+        self.running(max_weight=4)
+        self.fleet_set("A", status="PAUSED", pause={"at": 1, "by": "you"}, shown="ORPHANED", worker_alive=False)
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        r = self.rec()
+        self.assertEqual(tc.held_weight(r), 4)
+        by_key = {x["key"]: x for x in tc.fleet_records()}
+        self.assertEqual(len(tc.slot_records(list(by_key.values()))) + tc.reserved_slots(r, by_key), 2)
+
+    def test_one_paused_node_with_cap_two_leaves_room_for_one_start(self):
+        self.cap = 2
+        self.running("ABCD", max_weight=20)
+        self.assertEqual(self.started(), ["A", "B"])
+        self.fleet_set("A", status="PAUSED", pause={"at": 1, "by": "you"})
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+
+    def test_a_refused_resume_is_tried_again_and_then_needs_you(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        self.fleet_set("B", pause={"at": 2, "by": "you"})
+        self.fleet_conf(resume_fails=True)
+        mem = {}
+        tc.watch_step(mem, 0)
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["A"])
+        self.assertEqual(self.st("A"), "PAUSED")
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)  # not before LIMIT_RETRY_S
+        for _ in range(4):
+            self.at(self.clock + tc.LIMIT_RETRY_S + 1)
+            self.tick()
+        self.assertEqual(len(self.keys("resume")), tc.LIMIT_REFUSALS)
+        need = self.needs()
+        self.assertEqual([n["node"] for n in need], ["A"])
+        self.assertIn("A cannot be resumed", need[0]["text"])
+        self.assertEqual(need[0]["actions"][0]["label"], "Resume")
+        told = [x for x in tc.watch_step(mem, 0)[0] if x.startswith("NEEDS YOU: camp-1 stalled:")]
+        self.assertEqual(len(told), 1)
+        self.assertEqual([x for x in tc.watch_step(mem, 0)[0] if "stalled" in x], [])
+        self.fleet_conf(resume_fails=False)
+        self.run_main("resume", "camp-1", "A")
+        self.tick()
+        self.assertEqual((self.st("A"), self.needs()), ("RUNNING", []))
+
+    def test_a_new_limit_clears_an_earlier_refusal(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(pause_refused={"pause": 1, "at": 0, "n": 3, "why": "x"}))
+        self.tick()
+        self.assertIsNone(self.rec()["nodes"]["A"]["pause_refused"])
+
+    def test_repair_during_limit_still_resumes_each_paused_node_once(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        self.tick()
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        tc.update("camp-1", lambda r: r.update(supervisor_pid=dead.pid))
+        self.assertIn("ORPHANED", self.run_main("status"))
+        self.run_main("repair")
+        self.tick()  # what the new supervisor runs: still LIMIT
+        self.assertEqual((self.rec()["state"], self.st("A"), self.st("B")), ("LIMIT", "PAUSED", "PAUSED"))
+        self.assertEqual(self.calls("resume"), [])
+        self.reset()
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+        self.assertEqual(len(self.keys("pause")), 2)
+
+    def capped_at_limit(self):
+        self.running(max_hours=1)
+        self.limit()
+        self.paused("A", "B")
+        self.at(self.t0 + 3601)
+        self.tick()
+        self.assertEqual(self.rec()["state"], "CAPPED")
+        self.assertEqual(self.calls("resume"), [])  # the limit still holds
+
+    def test_a_cap_during_the_limit_still_resumes_the_paused_nodes_and_starts_nothing(self):
+        self.cap = 2
+        self.capped_at_limit()
+        tc.update("camp-1", lambda r: r.update(cap=3))  # room for C: only the cap holds it
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+        self.assertEqual((self.rec()["state"], self.st("A"), self.started()), ("CAPPED", "RUNNING", ["A", "B"]))
+
+    def test_your_pause_of_the_campaign_between_two_resumes_stops_the_rest(self):
+        self.cap = 2
+        self.capped_at_limit()
+        real = tc.fleet
+
+        def pause_after_a_resume(*args, **kw):
+            got = real(*args, **kw)
+            if args[0] == "resume":
+                self.run_main("pause", "camp-1")
+            return got
+
+        with mock.patch.object(tc, "fleet", pause_after_a_resume):
+            self.reset()
+        self.assertEqual((self.rec()["state"], self.keys("resume"), self.st("B")), ("PAUSED", ["A"], "PAUSED"))
+
+    def planned(self, others=("B",)):
+        """A limit with plan node P at work: its pause is pending, then its plan is written."""
+        self.usage(50)
+        self.campaign(self.plan([node("P", flow="plan")] + [node(x) for x in others]), max_weight=12)
+        self.tick()
+        self.limit()
+        d = str(self.repo / ".tempo" / "P")
+        self.fleet_set("P", status="WAITING", task_dir=d,
+                       task_state={"status": "WAITING-ON-JORGE", "stage": "PLANNED", "waiting": "plan.md"},
+                       waiting_line=f"TEMPO WAITING: P PLANNED {d}/plan.md")
+
+    def worker(self, key):
+        r = self.fleet_state()["records"][key]
+        return r["status"], (r.get("pause") or {}).get("by")
+
+    def done_with_a_pause_left(self):
+        """P is DONE and fleet refused to withdraw its pause, which then works again."""
+        self.planned()
+        self.fleet_conf(resume_fails=True)
+        self.tick()
+        self.assertEqual((self.st("P"), self.worker("P")), ("DONE", ("WAITING", "campaign:camp-1")))
+        self.fleet_conf(resume_fails=False)
+
+    def test_a_plan_finished_before_its_worker_parked_loses_the_pause(self):
+        self.planned()
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.st("P")), ("LIMIT", "DONE"))
+        self.assertEqual(self.worker("P"), ("WAITING", None))
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["P"])
+
+    def test_the_last_plan_node_loses_the_pause_as_the_campaign_ends(self):
+        self.planned(others=())
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.worker("P")), ("DONE", ("WAITING", None)))
+
+    def test_a_campaign_that_ends_with_a_pause_it_could_not_withdraw_names_the_command(self):
+        self.planned(others=())
+        self.fleet_conf(resume_fails=True)
+        self.tick()
+        self.assertEqual(self.rec()["state"], "DONE")
+        self.assertIn("tempo_fleet.py resume P", tc.log_path("camp-1").read_text())
+
+    def test_your_pause_on_a_finished_plan_node_stays(self):
+        self.planned()
+        self.fleet_set("P", pause={"at": 2, "by": "you"})
+        self.tick()
+        self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertEqual((self.st("P"), self.worker("P")), ("DONE", ("WAITING", "you")))
+        self.assertNotIn("P", self.keys("resume"))
+
+    def test_stop_withdraws_the_pause_left_on_a_finished_plan_node(self):
+        for flags in ((), ("--keep-workers",)):
+            self.done_with_a_pause_left()
+            self.run_main("stop", "camp-1", *flags)
+            self.assertEqual(self.worker("P"), ("WAITING", None), flags)
+            self.setUp()
+
+    def test_a_replan_that_removes_a_finished_plan_node_withdraws_its_pause(self):
+        self.done_with_a_pause_left()
+        f = self.write_plan(self.plan([node("B")]), "new.json")
+        self.run_main("replan", "camp-1", f)
+        self.assertEqual((sorted(self.rec()["nodes"]), self.worker("P")), (["B"], ("WAITING", None)))
+
+    def test_a_refused_withdrawal_on_a_plan_node_needs_you_and_resume_works(self):
+        self.planned()
+        self.fleet_conf(resume_fails=True)
+        for _ in range(5):
+            self.tick()
+            self.at(self.clock + tc.LIMIT_RETRY_S + 1)
+        self.assertEqual(self.keys("resume").count("P"), tc.LIMIT_REFUSALS)
+        self.assertEqual([n["node"] for n in self.needs()], ["P"])
+        self.fleet_conf(resume_fails=False)
+        self.run_main("resume", "camp-1", "P")
+        self.assertEqual(self.worker("P"), ("WAITING", None))
+
+    def test_stop_keep_workers_withdraws_the_campaigns_pauses(self):
+        self.running()
+        self.limit()
+        self.paused("A")
+        self.fleet_set("B", pause={"at": 2, "by": "you"})
+        self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertEqual(self.keys("resume"), ["A"])
+
+    def test_stop_keep_workers_warns_when_a_resume_fails(self):
+        self.running()
+        self.limit()
+        self.fleet_conf(resume_fails=True)
+        out = self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertIn("WARN: A:", out)
+        self.assertIn("tempo_fleet.py resume A", out)
 
 
 class Durability(Base):

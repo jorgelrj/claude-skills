@@ -54,9 +54,10 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 | BLOCKED | the session shows a dialog or permission prompt: attach to it. Also when a usage limit's reset could not type its resume past a dialog: the fleet types it once the dialog is gone | yes |
 | STALLED | the session went quiet (`fleet.stall_minutes`, default 45), or a headless run ended without the task ending or asking; an idle session or an ended run inside a CI round counts too | no |
 | LIMIT | waits for the usage limit to reset, then resumes by itself | no |
+| PAUSED | parked on a `pause`: the task keeps its next action, its session (hc, tmux) stays open; it waits for `resume` | yes |
 | CI-WAIT | the task waits on its PR's checks; a headless worker's green PR that waits on your merge shows here too, since the fleet watches it | no |
 | DONE, FAILED, ABORTED | ended (a DROPPED task's worker is ABORTED, reason `dropped: <why>`) | no |
-| ORPHANED | shown by `status` when a worker's supervisor died: run `repair`. The record keeps the slot its stored status held: a starting, running or blocked worker keeps it while its session lives (one that cannot be probed counts as alive) and frees it once the worker is known ended; a relaunching worker keeps it until `repair` or its end, whatever its process does | as its stored status: yes when starting, running, blocked or relaunching, else no |
+| ORPHANED | shown by `status` when a worker's supervisor died: run `repair`. The record keeps the slot its stored status held: a starting, running or blocked worker keeps it while its session lives (one that cannot be probed counts as alive) and frees it once the worker is known ended; a relaunching or paused worker keeps it until `repair` or its end, whatever its process does | as its stored status: yes when starting, running, blocked, relaunching or paused, else no |
 
 At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you answer or resume runs at once, even over the cap. An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
 
@@ -67,9 +68,14 @@ At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, cou
 | See every worker | `/tempo:fleet status` |
 | See one, with its open question | `/tempo:fleet status <KEY>` |
 | Answer its question | `/tempo:fleet answer <KEY> <text>` |
-| Continue a stalled, failed, stopped or limited worker | `/tempo:fleet resume <KEY> [words]` |
+| Park a worker at its next safe point, keeping its slot | `/tempo:fleet pause <KEY>` |
+| Continue a paused, stalled, failed, stopped or limited worker | `/tempo:fleet resume <KEY> [words]` |
 | End a worker | `/tempo:fleet stop <KEY>` or `stop --all` |
 | Take over workers whose supervisor died | `/tempo:fleet repair` |
+
+### Pause
+
+`pause <KEY>` writes the request into the worker's record and returns at once. The worker reads it after its next step (`tempo_state.py` prints a `PAUSE:` line), lets its agents finish, records its next action and parks; its services stop and its worktrees stay. The line shows `pause pending`, then PAUSED. A queued worker is PAUSED at once, one at a usage limit at the reset, one at a headless CI watch when the watch gives a verdict. One waiting on you stays WAITING: your answer is delivered and it parks after. `resume <KEY>` continues a PAUSED worker from its next action; while the pause is still pending it only withdraws it. An answer keeps the pause: the worker records it and parks again. A message from the fleet never lifts a pause when it is read, however long it waited in a busy session. A resume by hand of a parked worker, typed into its session, lifts the pause.
 
 An answer goes into the live session as `/tempo:resume <task> <answer>`, so it is recorded in the task's escalation file like any answer. On a headless worker that is not running it starts a new run; a running headless worker refuses words until its run ends. A worker that stops for you stays put: an hc or tmux session stays live and waits for the answer; a headless one exits and is resumed with it.
 
@@ -93,7 +99,7 @@ Each worker's status line is `tempo_usage.py record`. When you have a status lin
 
 An hc or tmux worker runs its own CI watch, as any task does; the fleet only stops counting it toward the cap. A headless worker ends its run at CI-WAIT (`fleet.ci_detach`, on by default): the fleet runs `tempo_ci.py watch` on each of its OPEN PRs at once, each with that PR's checkout and its own ack and known-red files (the main PR's in `<dir>/ci/`, every other PR's in `<dir>/ci/<KEY>/`, as orchestrator 3.12.1 step 0 says), and resumes it with `ci-verdict: <lines>` when the first verdict comes (`ci-verdict: PR <url>: <lines>` with several PRs). The other watches stop then, and start again at the next CI-WAIT.
 
-Only a run that ended at its watch is detached: its §7 Next action reads `CI-WAIT: watch PR <n>` (orchestrator 3.12.1 step 1). The stage stays CI-WAIT through a whole CI round, so a run that ends with Next `CI round <N>: ...` ended inside the round: the worker is STALLED, not watched (a watch would resume it with the old head's verdict and open a second round). `resume` continues the round.
+Only a run that ended at its watch is detached: its §7 Next action reads `CI-WAIT: watch PR <n>` (orchestrator 3.12.1 step 1). The stage stays CI-WAIT through a whole CI round and an update of the branch, so a run that ends with Next `CI-WAIT: updating PR <n>` ended inside an update and is STALLED too (PAUSED with a pause set), and one that ends with Next `CI round <N>: ...` ended inside the round: the worker is STALLED, not watched (a watch would resume it with the old head's verdict and open a second round). `resume` continues the round.
 
 A workspace parent has no PR of its own (orchestrator 6.8.1): the fleet watches the OPEN PRs of each child at its watch, in the child's repo with the child's own `ci/` files, and always names the PR in the verdict (`ci-verdict: PR <url>: <lines>`), so resume 4.2.1 handles it in that child. A child whose draft PR 6.8 has not marked ready yet is not watched. Each watch of a workspace child runs with `--green-max` set to `limits.merge_wait_minutes` (default 10, 0 = off): once a child PR has only waited on a merge that many minutes (green, approved, no conflict, not behind), its watch ends `TIMEOUT: green`, the child parks at its merge, and the parent parks WAITING at `pr.md` (orchestrator 6.8.1). Its reason and alert then name the child PR that waits on the merge, not the first child's PR, which may have merged. A repo whose auto-merge takes longer than that raises a merge alert the bot then answers: raise the key or set it to 0.
 

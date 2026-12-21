@@ -552,7 +552,7 @@
             },
             {"type": "null"}
           ],
-          "description": "The campaign starts nothing new (LIMIT) while the account's plan usage is at or above this percent, and goes on by itself at that window's reset; running nodes finish. One number for both windows, or one per window (five_hour, seven_day). Default {five_hour: 95, seven_day: 95}; null turns the usage rules off (the unknown-usage rule too)."
+          "description": "The campaign starts nothing new (LIMIT) while the account's plan usage is at or above this percent, and goes on by itself at that window's reset; running nodes are paused until then (limit_pause_running). One number for both windows, or one per window (five_hour, seven_day). Default {five_hour: 95, seven_day: 95}; null turns the usage rules off (the unknown-usage rule too)."
         },
         "usage_stale_minutes": {
           "type": "integer",
@@ -565,6 +565,10 @@
           "minimum": 0,
           "maximum": 20,
           "description": "How often the campaign resumes a worker the fleet gave up on for a usage limit (limit_retries used, or a reset past fleet.limit_max_hours), at the limit's reset, before it waits for you."
+        },
+        "limit_pause_running": {
+          "type": "boolean",
+          "description": "At a usage window's LIMIT (usage_max_pct), the campaign pauses its running nodes at their next safe point (tempo_fleet.py pause) and resumes them at the reset, before it starts new ones. false: running nodes finish. Default true."
         }
       }
     },

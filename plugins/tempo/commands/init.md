@@ -181,6 +181,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.usage_max_pct` | machine | default | plan usage percent per window at which the campaign waits (LIMIT) |
 | `campaign.usage_stale_minutes` | machine | default |  |
 | `campaign.limit_max_waits` | machine | default |  |
+| `campaign.limit_pause_running` | machine | default | at a usage window's LIMIT, pause running nodes and resume them at the reset |
 | `notify.enabled` | machine | default |  |
 | `notify.tick_minutes` | machine | default |  |
 | `notify.quiet_hours` | machine | default |  |

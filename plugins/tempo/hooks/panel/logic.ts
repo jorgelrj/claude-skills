@@ -627,6 +627,7 @@ export function nodeLook(status: string): { icon: string; word: string; tone: To
     case 'BLOCKED':
     case 'STALLED':
     case 'LIMIT':
+    case 'PAUSED':
     case 'ORPHANED':
       return { icon: '◌', word, tone: 'warning' }
     case 'FAILED':

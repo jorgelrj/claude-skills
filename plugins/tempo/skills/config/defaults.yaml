@@ -117,6 +117,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   usage_max_pct: {five_hour: 95, seven_day: 95}  # at or above this plan usage: LIMIT, nothing new starts until the reset (a number: both; null = off)
   usage_stale_minutes: 15 # a usage reading older than this is unknown: one node at a time until a fresh one (hold_max_minutes at most)
   limit_max_waits: 3      # resets the campaign waits out for a worker fleet gave up on, before it needs you
+  limit_pause_running: true  # at a usage window's LIMIT, pause running nodes at their next safe point, resume them at the reset
 notify:                   # alerts when a run waits on you; secrets go in ~/.config/tempo/notify.yaml, config.local.yaml or env vars
   enabled: true           # false: no alert is sent at all
   tick_minutes: 5         # how often the scheduled check for due reminders runs

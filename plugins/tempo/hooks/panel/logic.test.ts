@@ -356,6 +356,7 @@ test('a node in its wave: status word, key, and each PR as #n ci', () => {
   expect(nodeText(waiting)).toBe('waiting AV-101')
   expect(nodeText({ ...done, prs: [{ url: 'u/7', number: '7', state: 'MERGED', ci: 'green' }, { url: 'u/8', number: '8', state: 'OPEN', ci: '-' }] })).toBe('done AV-100 #7 merged #8')
   expect(nodeLook('FAILED').tone).toBe('error')
+  expect(nodeLook('PAUSED')).toEqual({ icon: '◌', word: 'paused', tone: 'warning' })
   expect(nodeLook('WAITING').tone).toBe('warning')
   expect(nodeLook('CI-WAIT').tone).toBe('suggestion')
   expect(nodeLook('PENDING').tone).toBeUndefined()

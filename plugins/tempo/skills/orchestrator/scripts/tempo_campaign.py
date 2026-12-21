@@ -74,7 +74,7 @@ Usage: tempo_campaign.py <command> ...
                        --wait is the same watcher, but it exits after the first poll that printed something (for a
                        caller with no Monitor tool: a background command, run again each time it returns).
   pause ID             start nothing new (no automatic retry, no resume after a usage limit either); running nodes
-                       go on to their own stops. Works in LIMIT too: PAUSED wins until `resume ID`.
+                       go on to their own stops (none is paused; a node paused at a LIMIT stays so until `resume ID`). Works in LIMIT too: PAUSED wins until `resume ID`.
   resume ID [--max-usd N] [--max-hours N]
                        a PAUSED or CAPPED campaign runs again, with the caps raised when given (a CAPPED campaign
                        still over its cap is refused). An ORPHANED one gets a new supervisor. A LIMIT campaign
@@ -95,7 +95,8 @@ Usage: tempo_campaign.py <command> ...
                        worker ended) is refused, or for a stop counts as no worker left.
   stop ID [--keep-workers]
                        end the supervisor (state STOPPED) and stop each live node's worker with `tempo_fleet.py
-                       stop`, unless --keep-workers. Nodes not started stay as they are. A node whose stop fails
+                       stop`, unless --keep-workers (which resumes, with `tempo_fleet.py resume`, each
+                       kept worker this campaign had paused, and warns when it cannot). Nodes not started stay as they are. A node whose stop fails
                        or times out is left as it was with a WARN (exit 1): `stop ID` again tries it once more. A
                        node with no worker of its own in the fleet is ABORTED (READY when its start never reached
                        the fleet). skip --stop and replan --stop refuse a node whose `fleet start` may still run
@@ -148,21 +149,30 @@ every ready node waiting it is the hold `emulators: ...`. Held with nothing of t
 retry of a FAILED node goes through admission the same way: a PAUSED or CAPPED campaign, or a hold, holds it (its
 claim checks the campaign is RUNNING again, after the fleet read). A node starts only while its incoming edges are
 met, read again as it is taken (a retry's fresh start onto a dependency that failed waits, and is BLOCKED-BY it).
-Usage limits: the campaign is LIMIT (it starts and retries nothing; running nodes go on and finish, fleet parks and
-resumes its own workers) while a fleet worker waits out the account's usage limit, while a fresh reading of a window
+Usage limits: the campaign is LIMIT (it starts and retries nothing; fleet parks and resumes the workers that hit the
+account's limit; at a usage window's LIMIT it also pauses its running nodes, see below) while a fleet worker waits out the account's usage limit, while a fresh reading of a window
 (five_hour, seven_day) is at or above campaign.usage_max_pct (95 each; an old reading counts until its window resets,
 since use only grows within a window), or while a worker that fleet gave up on (STALLED `usage limit`: limit_retries
 used, or a reset past fleet.limit_max_hours) waits for its reset. It turns RUNNING by itself once none holds, read from
 the wall clock each tick (a laptop that slept included). At the reset it resumes each worker fleet gave up on with
 `tempo_fleet.py resume KEY`, up to campaign.limit_max_waits (3) times a node; then the node is a `stalled` need. A
 refused resume counts no wait and is tried again 5 min later; refused 3 times, the node is a `stalled` need naming
-fleet's answer. Readings: <cache>/usage.json, which the workers' status line (tempo_usage.py record) and headless
+fleet's answer.
+Pauses: while the LIMIT comes from a usage window (source usage, also when an account limit that resets later is the one
+shown) and campaign.limit_pause_running is true (the default), each STARTING, QUEUED, RUNNING, BLOCKED or CI-WAIT node is
+asked to park with `tempo_fleet.py pause KEY --by campaign:ID`, once per LIMIT (a node you resumed is left running); a
+WAITING node once it runs again. A parked node is PAUSED and keeps its weight and slot. Once no limit holds and the
+campaign is RUNNING or CAPPED, every node it paused is resumed (`resume KEY --by campaign:ID`) before anything new
+starts, and a CAPPED one starts nothing new; your own pauses stay. A plan node whose plan is written has the
+campaign's pause withdrawn at once, in any state. A refused resume is tried again 5 min later, and after 3 refusals
+the node is a `stalled` need. false: running nodes finish.
+Readings: <cache>/usage.json, which the workers' status line (tempo_usage.py record) and headless
 rate-limit events write, and <config dir>/statusline-rate-limits.json; per window the newest window wins and, within
 one, the highest use; a window whose reset passed counts as 0%.
 Campaign states: RUNNING, PAUSED, LIMIT, CAPPED (max_usd or max_hours), DONE, PARTIAL, STOPPED; ORPHANED is shown when
 the supervisor died (a crash, a reboot): repair or resume ID takes it over without starting a node twice (a node
 STARTING with no fleet record after 120 s starts again; one with a record created since is adopted). Node states:
-PENDING, READY, STARTING, then fleet's (QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE,
+PENDING, READY, STARTING, then fleet's (QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, PAUSED, ORPHANED, DONE,
 FAILED, ABORTED), BLOCKED-BY (a dependency failed) and SKIPPED. A FAILED node gets `campaign.retries` automatic retries.
 Env (tests): TEMPO_CAMPAIGN_FLEET (the fleet script), TEMPO_CAMPAIGN_MACHINE (a JSON file of machine signals),
 TEMPO_CAMPAIGN_POLL (supervisor poll seconds), TEMPO_CAMPAIGN_HANDSHAKE (seconds start waits for the supervisor).
@@ -200,7 +210,7 @@ DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_wei
             "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
             "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512, "max_load": 2.0,
             "max_emulators": 1, "hold_max_minutes": 30, "usage_max_pct": {"five_hour": 95, "seven_day": 95},
-            "usage_stale_minutes": 15, "limit_max_waits": 3}
+            "usage_stale_minutes": 15, "limit_max_waits": 3, "limit_pause_running": True}
 WINDOWS = tempo_usage.WINDOWS  # the account's usage windows: five_hour, seven_day
 STALLED_RESET_S = 900  # a worker fleet gave up on with no known reset is resumed this long after it stalled
 LIMIT_RETRY_S = 300  # after fleet refused to resume a worker past its usage limit, try again this much later
@@ -209,16 +219,18 @@ CLOCK_JUMP_S = 600  # the wall clock ran this much ahead of the monotonic one si
 FINAL_STATES = {"DONE", "PARTIAL", "STOPPED"}
 NOT_STARTED = {"PENDING", "READY", "SKIPPED", "BLOCKED-BY"}
 FLEET_ENDED = {"DONE", "FAILED", "ABORTED"}
-FLEET_SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}  # tempo_fleet.SLOT
-PROBED = FLEET_SLOT - {"RELAUNCH"}  # tempo_fleet.PROBED: the stored statuses whose worker should be running now
+# the stored fleet statuses that take a fleet slot: tempo_fleet.SLOT, and PAUSED, whose slot fleet keeps too
+FLEET_SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED", "PAUSED"}
+PROBED = FLEET_SLOT - {"RELAUNCH", "PAUSED"}  # tempo_fleet.PROBED: the stored statuses whose worker should be running now
 NODE_STATES = {"PENDING", "READY", "STARTING", "QUEUED", "RUNNING", "WAITING", "BLOCKED", "STALLED", "LIMIT",
-               "CI-WAIT", "ORPHANED", "DONE", "FAILED", "ABORTED", "BLOCKED-BY", "SKIPPED"}
+               "CI-WAIT", "PAUSED", "ORPHANED", "DONE", "FAILED", "ABORTED", "BLOCKED-BY", "SKIPPED"}
 # nodes whose weight is held. LIMIT too: fleet brings that worker back by itself (after its own slot_wait), so
 # its weight stays taken; a STALLED one the campaign resumes counts as well (holds())
-HOLDING = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT"}
+HOLDING = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT", "PAUSED"}
 # the stages where a worker may boot an emulator or simulator (names from tempo_state.STAGES)
 DEVICE_STAGES = {"BUILD", "INTEGRATE", "QA", "JOINT-QA"}
-RUNNING_COUNT = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT", "CI-WAIT"}
+RUNNING_COUNT = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT", "CI-WAIT", "PAUSED"}
+PAUSABLE = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "CI-WAIT"}  # what a usage window's LIMIT asks to pause
 REPORTED = {"RUNNING", "BLOCKED", "STALLED", "ORPHANED", "CI-WAIT", "DONE", "FAILED", "ABORTED", "BLOCKED-BY",
             "SKIPPED"}
 NEED_ORDER = ("question", "gate-pr", "blocked", "stalled", "orphaned", "failed", "closed-pr", "merge", "blocked-pr", "cap",
@@ -1141,11 +1153,16 @@ def sync(rec, by_key, t):
             continue
         plan_flow = plan_node(rec, nid).get("flow") == "plan"
         if plan_flow and n["status"] == "DONE":
-            continue  # its plan is written: a later move of its worker is a build you asked for, not the campaign's
+            # its plan is written: a later move of its worker is a build you asked for, not the campaign's. Only its
+            # pause is read on, so the campaign's own is withdrawn
+            r = by_key.get(plan_node(rec, nid).get("key"))
+            n["pause"] = r.get("pause") if r is not None and ours(n, r) else None
+            continue
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
         if r is not None and not ours(n, r):
             r = None
+        n["pause"] = (r or {}).get("pause")
         if r is None:
             if n["status"] == "STARTING" and not n.get("fleet_created"):
                 if t - float(n.get("started_at") or t) > START_LOST_S:
@@ -1197,6 +1214,8 @@ def sync(rec, by_key, t):
         n["status"] = st
         n["reason"] = r.get("reason") or ""
         n["fleet_reason"] = r.get("reason") or ""
+        if n["pause"] and st != "PAUSED":
+            n["reason"] = "pause pending" + (f" · {n['reason']}" if n["reason"] else "")
         if planned:
             n["stage"] = "PLANNED"
             n["reason"] = ("plan written; its worker waits at GATE-PLAN (build it later with /tempo:resume "
@@ -1597,12 +1616,29 @@ def campaign_resumes(rec, n):
     pending, or it has waits left and fleet did not refuse its resume LIMIT_REFUSALS times."""
     if not usage_stalled(n):
         return False
+    if n.get("pause") and not paused_here(n, rec["id"]):
+        return False  # paused by you (or another campaign) since: it waits for that owner
     if limit_claimed(n):
         return True
     ref = limit_refused(n)
     if ref and int(ref.get("n") or 0) >= LIMIT_REFUSALS:
         return False
     return limit_waits_left(rec, n)
+
+
+def usage_limits(rec, use, t):
+    """The limits the usage readings give (source `usage`): each window at or above its threshold."""
+    cands, thr = [], thresholds(rec["settings"])
+    for w in WINDOWS:
+        x = use.get(w)
+        # an old reading still counts here: a window's use only grows until its reset, so a reading at or above
+        # the threshold holds until that reset, however old it is (staleness matters to admission only)
+        if (x and w in thr and float(x.get("used_pct") or 0) >= thr[w]
+                and float(x.get("resets_at") or 0) > t):
+            cands.append({"window": w, "used_pct": x["used_pct"], "resets_at": float(x["resets_at"]),
+                          "source": "usage", "reason": f"usage {w} {x['used_pct']:g}% (max {thr[w]:g}); "
+                                                       f"resumes at {when(x['resets_at'], t)}"})
+    return cands
 
 
 def limit_of(rec, fl, use, t):
@@ -1620,16 +1656,7 @@ def limit_of(rec, fl, use, t):
     if lim:
         cands.append({"window": "account", "used_pct": None, "resets_at": max(lim), "source": "fleet",
                       "reason": f"account usage limit: fleet workers wait for the reset at {when(max(lim), t)}"})
-    thr = thresholds(rec["settings"])
-    for w in WINDOWS:
-        x = use.get(w)
-        # an old reading still counts here: a window's use only grows until its reset, so a reading at or above
-        # the threshold holds until that reset, however old it is (staleness matters to admission only)
-        if (x and w in thr and float(x.get("used_pct") or 0) >= thr[w]
-                and float(x.get("resets_at") or 0) > t):
-            cands.append({"window": w, "used_pct": x["used_pct"], "resets_at": float(x["resets_at"]),
-                          "source": "usage", "reason": f"usage {w} {x['used_pct']:g}% (max {thr[w]:g}); "
-                                                       f"resumes at {when(x['resets_at'], t)}"})
+    cands += usage_limits(rec, use, t)
     due = []
     mx = int(rec["settings"].get("limit_max_waits", DEFAULTS["limit_max_waits"]))
     for nid in node_ids(rec["plan"]):
@@ -1693,7 +1720,7 @@ def resume_stalled(cid, nid):
     update(cid, claim)
     if not got:
         return False
-    r = fleet("resume", plan_node(rec, nid)["key"])
+    r = fleet("resume", plan_node(rec, nid)["key"], "--by", campaign_owner(cid))
     if r.returncode == 0:
         log(cid, f"{nid}: usage limit reset: fleet resume (wait {got['k']} of {mx})")
         return True
@@ -1710,6 +1737,108 @@ def resume_stalled(cid, nid):
                  limit_refused={"moves": seen, "at": now(), "n": int(ref.get("n") or 0) + 1, "why": said})
     update(cid, back)
     return False
+
+
+def campaign_owner(cid):
+    return f"campaign:{cid}"
+
+
+def paused_here(n, cid):
+    """The node's pause is this campaign's (not yours, not another's)."""
+    return (n.get("pause") or {}).get("by") == campaign_owner(cid)
+
+
+def resume_refused(n):
+    """What fleet answered when it refused to resume this pause ({"pause", "at", "n", "why"}), else None."""
+    x = n.get("pause_refused") or {}
+    return x if n.get("pause") and x.get("pause") == n["pause"].get("at") else None
+
+
+def pause_given_up(n):
+    """Fleet refused to resume the node's pause LIMIT_REFUSALS times: the campaign stopped trying."""
+    x = resume_refused(n)
+    return bool(x) and int(x.get("n") or 0) >= LIMIT_REFUSALS
+
+
+def pause_running(cid, by_key):
+    """At a usage window's LIMIT, ask fleet to pause each node at work, once per LIMIT: a node you resumed is left
+    running until the next one. A failed call is tried again next tick."""
+    rec = load(cid)
+    since = (rec.get("limit") or {}).get("since")
+    for nid, n in rec["nodes"].items():
+        r = by_key.get(plan_node(rec, nid).get("key"))
+        if n["status"] in NOT_STARTED or r is None or not ours(n, r):
+            continue
+        status = n["status"]
+        if status == "ORPHANED":
+            if orphan_gone(n):
+                continue
+            status = orphan_status(n)
+        pause = n.get("pause")
+        if status == "PAUSED" and paused_here(n, cid) and n.get("pause_refused"):
+            update(cid, lambda x: x["nodes"][nid].update(pause_refused=None))  # a new LIMIT: count refusals anew
+        if status not in PAUSABLE:
+            continue
+        if pause:
+            if n.get("pause_since") != since or n.get("pause_refused"):
+                update(cid, lambda x: x["nodes"][nid].update(pause_since=since, pause_refused=None))
+            continue
+        if n.get("pause_since") == since:
+            continue  # you resumed it
+        got = fleet("pause", plan_node(rec, nid)["key"], "--by", campaign_owner(cid))
+        if got.returncode != 0:
+            log(cid, f"{nid}: fleet pause refused: {last_line(got)}")
+            continue
+        log(cid, f"{nid}: usage limit: fleet pause")
+        update(cid, lambda x: x["nodes"][nid].update(pause_since=since))
+
+
+def plan_done(rec, nid):
+    """A plan node whose plan is written: nothing of it is at work, whatever its worker does."""
+    return rec["nodes"][nid]["status"] == "DONE" and plan_node(rec, nid).get("flow") == "plan"
+
+
+def lift_pause(cid, rec, nid, why):
+    """One `fleet resume --by` of the node's campaign pause, else it is left: a refused one is tried again
+    LIMIT_RETRY_S later, LIMIT_REFUSALS times. Returns whether it was sent."""
+    n = rec["nodes"][nid]
+    ref = resume_refused(n)
+    if ref and (pause_given_up(n) or now() < float(ref.get("at") or 0) + LIMIT_RETRY_S):
+        return False
+    r = fleet("resume", plan_node(rec, nid)["key"], "--by", campaign_owner(cid))
+    if r.returncode == 0:
+        log(cid, f"{nid}: {why}: fleet resume")
+        update(cid, lambda x: x["nodes"][nid].update(pause_refused=None))  # `sync` reads the pause again
+        return True
+    said = last_line(r)
+    log(cid, f"{nid}: fleet resume refused: {said}")
+    note = {"pause": n["pause"].get("at"), "at": now(), "n": int((ref or {}).get("n") or 0) + 1, "why": said}
+    update(cid, lambda x: x["nodes"][nid].update(pause_refused=note))
+    return False
+
+
+def lift_plan_pauses(cid):
+    """A plan finished before its worker parked leaves nothing to stop: withdraw this campaign's pause at once, in
+    any state, so a later build of the plan never parks for a limit that is over."""
+    rec = load(cid)
+    return sum(lift_pause(cid, rec, nid, "its plan is written") for nid, n in rec["nodes"].items()
+               if plan_done(rec, nid) and paused_here(n, cid))
+
+
+def resume_paused(cid):
+    """With no limit left, resume every node this campaign paused, whatever its status. Fleet clears the pause in
+    the write that resumes it, so nothing is claimed and nothing is sent twice. Returns how many were sent."""
+    sent = 0
+    for nid in list(load(cid)["nodes"]):
+        rec = load(cid)  # read again before each: your `pause ID` may land between two resumes
+        if rec["state"] not in ("RUNNING", "CAPPED") or rec.get("limit"):
+            break
+        n = rec["nodes"].get(nid)
+        if (not n or n["status"] in NOT_STARTED or not paused_here(n, cid)
+                or campaign_resumes(rec, n)):  # the last: resume_stalled's
+            continue
+        sent += lift_pause(cid, rec, nid, "usage limit reset")
+    return sent
 
 
 def order_ready(rec, t):
@@ -1986,10 +2115,26 @@ def tick(cid):
         elif not r.get("stale_since"):
             r["stale_since"] = t
     rec = update(cid, steps)
+    on = rec["settings"].get("limit_pause_running", DEFAULTS["limit_pause_running"])  # an older record lacks it
+    if rec["state"] == "LIMIT" and on and usage_limits(rec, use, t):
+        pause_running(cid, by_key)  # outside the lock, as every fleet call
+    if lift_plan_pauses(cid):  # before the end check: a campaign that ends now leaves no pause of its own behind
+        again = fleet_records()
+        if again is not None:
+            fl, by_key = again, {r.get("key"): r for r in again}
+            rec = update(cid, lambda r: sync(r, by_key, t))
     if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit"):
         for nid in due:  # fleet gave up on these; their limit reset and nothing else holds the account
             resume_stalled(cid, nid)
-    if rec["state"] == "RUNNING":
+    fresh = True
+    # before any new start; a CAPPED campaign resumes them too (a cap holds new starts only), a PAUSED one waits for you
+    if rec["state"] in ("RUNNING", "CAPPED") and not rec.get("limit") and resume_paused(cid):
+        fl = fleet_records()
+        fresh = fl is not None
+        if fresh:
+            by_key = {r.get("key"): r for r in fl}
+            rec = update(cid, lambda r: sync(r, by_key, t))
+    if rec["state"] == "RUNNING" and fresh:
         admit(cid, fl, t)
     rec = load(cid)
     if all(is_final(rec, n) for n in rec["nodes"].values()):
@@ -1999,6 +2144,9 @@ def tick(cid):
             ok = all(n["status"] in ("DONE", "SKIPPED") for n in r["nodes"].values())
             r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
                      hold=None)
+            for nid, n in r["nodes"].items():
+                if plan_done(r, nid) and paused_here(n, cid):
+                    log(cid, f"{nid}: its pause stays: run tempo_fleet.py resume {plan_node(r, nid)['key']}")
             r["summary"] = str(write_summary(r))
         update(cid, end)
         log(cid, f"campaign {load(cid)['state']}")
@@ -2214,6 +2362,11 @@ def needs_of(rec, nodes, state):
                      actions=[act("Answer", f"/tempo:campaign answer {cid} {x['id']} ")])
             elif kind == "blocked" and st == "BLOCKED":
                 need(kind, x, f"{x['id']} is blocked by a dialog or permission prompt in its session",
+                     actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']} ")])
+            elif kind == "stalled" and pause_given_up(n):
+                ref = resume_refused(n)
+                need(kind, x, f"{x['id']} stays paused: fleet refused to resume it {ref['n']} times: "
+                              f"{ref.get('why') or '-'}",
                      actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']} ")])
             elif kind == "stalled" and st == "STALLED" and campaign_resumes(rec, n):
                 continue  # fleet gave up on its usage limit: the campaign resumes it at the reset (LIMIT)
@@ -2519,6 +2672,10 @@ def watch_step(mem, since, only=None):
                 if sig not in m["needs"]:
                     live_w = len(nd["actions"]) == 1  # its worker still runs: only skip --stop
                     closed.append(f"{nd['node']} {nd['pr']}" + (" (its worker still runs)" if live_w else ""))
+            elif nd["kind"] == "stalled" and pause_given_up(rec["nodes"][nd["node"]]):
+                sig = f"s|{nd['node']}|{rec['nodes'][nd['node']]['pause'].get('at')}"
+                if sig not in m["needs"]:
+                    stalls.append(nd["text"])
             elif nd["kind"] == "stalled" and usage_stalled(rec["nodes"][nd["node"]]):
                 # a usage-limit stall the campaign stopped resuming (waits used, or fleet refused it): its NODE:
                 # line, if any, looked like the stalls the campaign waits out itself
@@ -2661,7 +2818,8 @@ def new_node():
             "task": None, "task_dir": None, "stage": None, "question": None, "wait_kind": None, "blocked_by": None,
             "moves": 0, "fleet_moves": None, "fleet_reason": "", "required_checks": [], "retry_moves": None,
             "stalled_at": None, "limit_reset": None, "limit_waits": 0, "limit_resume_moves": None,
-            "limit_resume_at": None, "limit_refused": None}
+            "limit_resume_at": None, "limit_refused": None,
+            "pause": None, "pause_since": None, "pause_refused": None}
 
 
 def new_record(plan, plan_path, repo, settings, cap, an):
@@ -2807,7 +2965,7 @@ def node_cmd(cid, nid, verb, words):
         raise Refused(f"{cid} is STOPPED; start it again to run its nodes")
     if verb == "answer" and not text:
         raise Refused("no answer: answer ID NODE -- <text>")
-    if verb == "resume" and not text and n["status"] == "DONE":
+    if verb == "resume" and not text and n["status"] == "DONE" and not n.get("pause"):
         # fleet would relaunch the finished task; a merge of its PR needs nothing (the supervisor reads it)
         raise Refused(f"{nid} is DONE: nothing to resume; the supervisor sees a merge of its PR by itself")
     kind, _ = own_fleet(n, key)
@@ -2831,6 +2989,28 @@ def cmd_answer(a):
     return node_cmd(a.id, a.node, "answer", a.text)
 
 
+def release_pauses(rec, ids):
+    """Nobody resumes these nodes' workers once they leave the campaign (`stop --keep-workers`, or a plan node that
+    is DONE at any `stop` or replan): withdraw or resume this campaign's pause on each."""
+    if not ids:
+        return
+    fl = fleet_records()
+    by_key = {r.get("key"): r for r in fl or []}
+    for nid in ids:
+        n = rec["nodes"][nid]
+        key = plan_node(rec, nid)["key"]
+        hint = f"run tempo_fleet.py resume {key}"
+        if fl is None:
+            print(f"WARN: {nid}: the fleet could not be read; if it is paused, {hint}")
+            continue
+        r = by_key.get(key)
+        if r is None or not ours(n, r) or (r.get("pause") or {}).get("by") != campaign_owner(rec["id"]):
+            continue
+        got = fleet("resume", key, "--by", campaign_owner(rec["id"]))
+        if got.returncode != 0:
+            print(f"WARN: {nid}: its pause stays ({last_line(got)}): {hint}")
+
+
 def cmd_stop(a):
     """A node is ABORTED only once fleet stopped its worker (or its record shows it ended). A stop that fails or
     times out leaves the node as it was, with a WARN: `stop ID` again tries those nodes once more."""
@@ -2843,6 +3023,7 @@ def cmd_stop(a):
         update(a.id, lambda r: r.update(state="STOPPED", reason="stopped by you", stop=True, ended=now(), hold=None))
         kill_supervisor(rec)
     rec = load(a.id)
+    release_pauses(rec, [i for i, n in rec["nodes"].items() if plan_done(rec, i) or (a.keep_workers and live_node(n))])
     failed = []
     for nid, n in rec["nodes"].items():
         if not live_node(n) or a.keep_workers:
@@ -3076,6 +3257,7 @@ def replan_apply(a, new, diff, cnt, changed, edge_to, gone):
         update(a.id, note)
         done = f"; {', '.join(stopped)} stopped" if stopped else ""
         raise Refused(f"{'; '.join(failed)}; nothing was applied{done}")
+    release_pauses(rec, [i for i in gone if i in rec["nodes"] and plan_done(rec, i)])  # before they leave the plan
     settings = rec["settings"]
     an = analyze(new, settings)
 
