@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -p test_fold.py -v
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -109,6 +110,31 @@ class Fold(unittest.TestCase):
         (self.wt / "c").write_text("mine\n")
         self.assertIn("SKIPPED (uncommitted changes", self.fold())
         self.assertEqual((self.wt / "c").read_text(), "mine\n")
+
+    def test_a_run_killed_during_its_checks_never_moved_the_branch(self):
+        head = self.fixed_branch()
+        p = subprocess.Popen([sys.executable, str(SCRIPT), "fold", "--worktree", str(self.wt), "--task-branch", "feat/x", "--base", self.base,
+                              "--check", "touch .git/started; exec sleep 5"], stdout=subprocess.DEVNULL)
+        for _ in range(100):
+            if (self.wt / ".git/started").exists():
+                break
+            time.sleep(0.1)
+        p.kill()
+        p.wait()
+        self.assertEqual(self.git("rev-parse", "feat/x"), head)
+        self.assertIn("FOLD: SKIPPED (feat: b fails false)", self.fold("--check", "false"))
+        self.unchanged(head)
+
+    def test_a_missing_report_and_other_branches_stay_as_they_are(self):
+        self.commit("feat: b", b="1\n")
+        self.git("branch", "wo-1")
+        other = self.git("rev-parse", "wo-1")
+        head = self.commit("fixup! feat: b", b="2\n")
+        self.fold("--report", str(self.tmp / "none.md"), code=1)
+        self.unchanged(head)
+        self.git("config", "rebase.updateRefs", "true")
+        self.assertIn("FOLD: DONE", self.fold())
+        self.assertEqual(self.git("rev-parse", "wo-1"), other)
 
     def test_a_killed_run_is_cleaned_up_first(self):
         self.fixed_branch()

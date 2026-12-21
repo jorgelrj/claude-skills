@@ -69,6 +69,19 @@ class Deliver(test_docs.Repo):
         self.assertIn("Port is 1", self.read("docs/one.md"))
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
 
+    def test_a_refused_commit_leaves_nothing_behind(self):
+        hook = self.repo / ".git/hooks/commit-msg"
+        hook.parent.mkdir(exist_ok=True)
+        f = self.check("1", "docs/one.md", ("Port is 1 (`src/a.py`).", "x"))
+        for refuse in ("exit 1", "! grep -q confirm $1"):
+            hook.write_text(f"#!/bin/sh\n{refuse}\n")
+            hook.chmod(0o755)
+            self.deliver(f, code=2)
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+        hook.unlink()
+        self.assertIn("DELIVER: OK 1", self.deliver(f))
+
     def test_two_blocks_and_an_empty_one(self):
         self.deliver(self.check("1", "docs/one.md", ("# one", "# One"), ("Port is 1 (`src/a.py`).", "")))
         self.assertEqual(self.read("docs/one.md"), "# One\n\nSame.\nSame.\n")

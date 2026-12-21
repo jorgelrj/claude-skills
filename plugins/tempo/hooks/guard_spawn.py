@@ -317,6 +317,9 @@ BOUNDED = {"timeout", "xargs"}  # timeout ends the wait, xargs gives its command
 REDIRECT = re.compile(r"&>>?|[<>]+[&|]?-?")
 
 
+LEADS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time"}
+
+
 def _simple(text):
     """(words, fed) for each simple command at the top level of a shell text, fed when a pipe or a `<` gives it its
     standard input. What sits in (...), $(...), backticks, { }, a loop, an if or a case is left out: such a block may
@@ -326,9 +329,10 @@ def _simple(text):
 
     def flush_word():
         nonlocal word, depth
-        if word == "{" or (not words and word in OPENS):
+        first = all(w in LEADS for w in words)  # `do if`, `then for`: still where a command starts
+        if word == "{" or (first and word in OPENS):
             depth += 1
-        elif not words and (word == "}" or word in CLOSES):
+        elif first and (word == "}" or word in CLOSES):
             depth = max(0, depth - 1)
         if word:
             words.append(word)

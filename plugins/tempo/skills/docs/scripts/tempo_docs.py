@@ -1748,6 +1748,9 @@ def cmd_deliver(ctx, a):
             if confirmed:
                 stage(ack=[str(p) for _, p in confirmed])
         elif todo or confirmed:
+            start, acks = git(ctx.repo, "rev-parse", "HEAD").strip(), ctx.home / ".acks.json"
+            old_acks = acks.read_bytes() if acks.is_file() else None
+
             def commit(message, *files):
                 if git(ctx.repo, "add", "--", *files) is None:
                     raise Fail(f"git add {' '.join(files)} failed")
@@ -1756,12 +1759,20 @@ def cmd_deliver(ctx, a):
                                        text=True, stdin=subprocess.DEVNULL)
                     if r.returncode:
                         raise Fail(f"git commit failed: {(r.stderr or r.stdout).strip()[:300]}")
-            if todo:
-                for _, p, new, _ in todo:
-                    p.write_bytes(new)
-                commit(a.message, *[str(p) for _, p, *_ in todo])
-            write_acks(ctx, [p for _, p, *_ in todo] + [p for _, p in confirmed], "HEAD")
-            commit(a.ack_message, str(ctx.home / ".acks.json"))
+            try:
+                if todo:
+                    for _, p, new, _ in todo:
+                        p.write_bytes(new)
+                    commit(a.message, *[str(p) for _, p, *_ in todo])
+                write_acks(ctx, [p for _, p, *_ in todo] + [p for _, p in confirmed], "HEAD")
+                commit(a.ack_message, str(acks))
+            except (Fail, OSError) as e:  # all or nothing: the tree was clean, so this drops only our own edits
+                git(ctx.repo, "reset", "-q", "--hard", start)
+                if old_acks is not None:
+                    acks.write_bytes(old_acks)
+                else:
+                    acks.unlink(missing_ok=True)
+                raise Fail(f"nothing delivered: {e}")
             head = "  HEAD: " + git(ctx.repo, "rev-parse", "HEAD").strip()
     for doc, _, _, n in todo:
         print(f"DELIVERED {doc} {n}")

@@ -61,8 +61,8 @@ def newest(d, pattern):
     return max(found)[1] if found else None
 
 
-def live_none(d):
-    """The AC tags whose criterion reads `Live: NONE` in every document that defines it."""
+def criteria(d):
+    """(every AC tag the task defines, those whose criterion reads `Live: NONE` in every document that defines it)."""
     seen = {}
     for p in [d / "spec.md", d / "repro.md", *sorted(d.glob("wo-*.md"))]:
         tag = None
@@ -78,7 +78,7 @@ def live_none(d):
     tags = {}
     for (_, tag), lines in seen.items():
         tags.setdefault(tag, []).append(bool(re.search(r"\bLive:\s*NONE\b", "\n".join(lines))))
-    return {t for t, v in tags.items() if all(v)}
+    return set(tags), {t for t, v in tags.items() if all(v)}
 
 
 def check_qa(d, repo, a):
@@ -91,8 +91,10 @@ def check_qa(d, repo, a):
     text = read(qa)
     if not re.match(r"[-*\s]*PASS\b", section(text, 6)):
         raise Unclear(f"{qa.name}: Result is not PASS")
-    none = live_none(d)
+    tags, none = criteria(d)
     results = [check_doc.QA_LINE_RE.match(x) for x in section(text, 3).splitlines()]
+    if left := sorted(tags - {m.group(1) for m in results if m}):
+        raise Unclear(f"{qa.name}: no result for {', '.join(left)}")
     for m in filter(None, results):
         if m.group(2) != "PASS":
             raise Unclear(f"{qa.name}: {m.group(1)} is {m.group(2)}")
@@ -144,7 +146,7 @@ def doc_items(d):
         texts = [("spec.md §10", section(read(spec), 10))]
     else:
         texts = [(p.name, m.group(1)) for p in sorted(d.glob("wo-*.md"))
-                 for m in re.finditer(r"^\s*-\s*DOCS:(.*?)(?=^\s*-\s*[A-Z]{3,}:|^\s*$|^#|\Z)", read(p), re.M | re.S)]
+                 for m in re.finditer(r"^\s*-\s*DOCS:(.*?)(?=^\s*-\s*(?!ADR\b)[A-Z]{3,}:|^#|\Z)", read(p), re.M | re.S)]
     items = []
     for where, text in texts:
         if re.match(r"[-\s]*NIL\b", text):

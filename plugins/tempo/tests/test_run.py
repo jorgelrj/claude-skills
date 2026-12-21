@@ -915,7 +915,7 @@ class Guard(Base):
                  'TOOL="$(git rev-parse --show-toplevel)/bin/tool"; "$TOOL" --help',
                  'NODE="${NVM_DIR:-$HOME/.nvm}/versions/node/v20/bin/node"; $NODE -v',
                  'BIN="$HOME/Library/Application Support/foo/bin/foo"; "$BIN" --version', 'B=~/"sp ace"/t; "$B"',
-                 'A="x y"; while read -r A; do $A; done < f', 'A="x y"; read A; $A', 'A="x y"; for A in ls pwd; do $A; done',
+                 'A="x y"; while read -r A; do $A; done < f', 'A="x y"; read A < f; $A', 'A="x y"; for A in ls pwd; do $A; done',
                  'f() { local A="x y"; local A; $A; }', 'X="a b"; case "$1" in\n  $X) echo;;\nesac',
                  'X="a b"; case $1 in a) echo a;; esac',
                  'cat <<EOF\nC="uv run x"\n$C check\nEOF', "cat <<'EOF' > s.sh\nC=\"uv run x\"\n$C check\nEOF\nbash s.sh",

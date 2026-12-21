@@ -18,7 +18,8 @@ It fast-forwards the task branch in the integration worktree (made and set up wh
 `<cfg> targets`, runs every command through tempo_run.py in that worktree, and writes integration.md
 (integration-docs-<n>.md for a FIX with no code), checked with check_doc.py:
   NONE            nothing
-  WAVE, FIX       each order's §5 commands; then the tests they leave out: ALWAYS files, mirror tests of changed files
+  WAVE, FIX       each order's §5 commands; then what they leave out: ALWAYS files, mirror tests of changed files,
+                  the typecheck, lint
   LAST            the same, then each touched package's whole test folder, and --extra
   NARROW          plus build (not at WAVE) and the target lines
   FULL            the full test command, build, lint and the target lines, instead of all of the above
@@ -94,17 +95,38 @@ def mirrors(path, files):
 def order_commands(text):
     """(the commands of a Work Order's §5, its CI lines). LIVE lines are the builder's and QA's."""
     part = re.search(r"^## 5 .*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
-    cmds, ci = [], []
-    for line in (part.group(1) if part else "").splitlines():
-        if re.match(r"\s*[-*]\s+(LIVE\b)", line):
+    if not part:
+        raise Agent("an order with no §5")
+    cmds, ci, prose = [], [], False  # prose: under a LIVE or CI line, whose indented lines run nothing here
+    for line in part.group(1).splitlines():
+        if not line.strip() or (prose and re.match(r"\s+[^-*\s]", line)):
             continue
-        if m := re.match(r"\s*[-*]\s+CI:?\s+(.*)", line):
+        prose = bool(re.match(r"\s*[-*]\s+(LIVE|CI)\b", line))
+        spans = re.findall(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line)
+        if m := re.match(r"\s*[-*]\s+CI\b:?\s*(.*)", line):
             ci.append(m.group(1))
-        elif m := re.match(r"\s*[-*]\s+(?:SLOW\s+)?(`+)(.+?)\1", line):
-            cmds.append(m.group(2).strip())
-        elif re.match(r"\s*[-*]\s+\S", line) and not re.match(r"\s*[-*]\s+NIL\b", line):
-            raise Agent(f"a §5 line with no command: {line.strip()[:80]}")
+        elif prose or re.match(r"\s*[-*]\s+NIL\b", line):
+            continue
+        elif len(spans) == 1 and re.match(r"\s*[-*]\s+(?:SLOW\s+)?`", line):
+            cmds.append(spans[0][1].strip())
+        else:  # none or two commands, a numbered line, a fence
+            raise Agent(f"a §5 line that is not one command: {line.strip()[:80]}")
     return cmds, ci
+
+
+def bare(cmd):
+    """A command without the env prefix `tempo_config.py cmd` prints."""
+    return re.sub(r"^\s*export\s[^;]*;\s*", "", cmd)
+
+
+def covers(templates, cmds, packages):
+    """True when the orders ran one of these config commands: as it is, or filled for every touched package."""
+    for t in filter(None, templates):
+        rx = "".join(r"(\S+)" if i % 2 else re.escape(x) for i, x in enumerate(re.split(r"(\{\w+\})", bare(t))))
+        hits = [m for c in cmds if (m := re.fullmatch(rx, bare(c)))]
+        if hits and ("{" not in t or {p or "." for p in packages} <= {g.strip("'\"") for m in hits for g in m.groups()}):
+            return True
+    return False
 
 
 def learn_form(test_one, cmds, wt, packages):
@@ -205,7 +227,8 @@ class Integrate:
         before = git(self.wt, "rev-parse", "HEAD")
         if head != before:
             git(self.wt, "merge", "-q", "--ff-only", head)
-        moved = git(self.wt, "diff", "--name-only", f"{before}..{head}").splitlines()
+        # from the last integrate, not from `before`: the orchestrator fast-forwards this worktree itself in a chain
+        moved = git(self.wt, "diff", "--name-only", f"{a.previous or a.base}..{head}").splitlines()
         if fresh or any(p.rpartition("/")[2] in MANIFESTS for p in moved):
             self.setup()
         return head, merged
@@ -246,7 +269,11 @@ class Integrate:
             more, lines = order_commands((self.d / f"{name.lower()}.md").read_text(encoding="utf-8"))
             cmds += more
             ci += lines
-        named = lambda p: any(re.search(rf"(?<![\w.-]){re.escape(p.rpartition('/')[2])}(?![\w-])", c) for c in cmds + ci)
+        says = lambda word, c: re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w-])", c)
+
+        def named(p):  # by its whole path, or from its package in a command that names the package
+            pkg = package_of(p, files)
+            return any(says(p, c) or (pkg and says(pkg, c) and says(p[len(pkg) + 1:], c)) for c in cmds + ci)
         gone = lambda p: p not in files
         want = [p for p in always]
         for p in paths:
@@ -260,7 +287,17 @@ class Integrate:
             cmds.append(form(package_of(p, files), p))
         for c in cmds:
             self.run(c)
-        return ci, form
+        return ci, form, cmds
+
+    def checks(self, cmds, packages, wanted):
+        """Lint, and the typecheck or build, when the orders' commands did not run them."""
+        for names in wanted:
+            lines = [self.cfg("cmd", n) for n in names]
+            if not any(lines) or covers(lines, cmds, packages):
+                continue
+            if not lines[0] or "{" in lines[0]:
+                raise Agent(f"no order runs {names[0]} for every touched package")
+            self.run(lines[0])
 
     def folders(self, paths, files, form):
         """Each touched package's one test folder, whole."""
@@ -305,7 +342,11 @@ class Integrate:
                 raise Agent("a FIX with no order: its targeted set needs the agent")
             if bars == "NARROW" and a.kind != "WAVE" and not tests_only and self.cfg("cmd", "build_scoped"):
                 raise Agent("a scoped build needs the packages that depend on this change")
-            ci, form = self.targeted(merged, paths, always, slow, files)
+            ci, form, cmds = self.targeted(merged, paths, always, slow, files)
+            typecheck = self.cfg("cmd", "typecheck")
+            builds = bars == "NARROW" and a.kind != "WAVE" and not tests_only  # build then stands in for the typecheck
+            wanted = [] if builds else [("typecheck",)] if typecheck else [("build", "build_scoped")] if bars == "NARROW" else []
+            self.checks(cmds, {package_of(p, files) for p in paths}, wanted + ([] if tests_only else [("lint", "lint_scoped")]))
             if a.kind == "LAST":
                 self.folders(paths, files, form)
                 for extra in a.extra:
@@ -322,6 +363,8 @@ class Integrate:
                 self.run(line, heavy=True)
         if git(self.wt, "rev-parse", "HEAD") != head or git(self.wt, "status", "--porcelain", "--untracked-files=no"):
             raise Agent("a command changed the tree")
+        if bars != "NONE" and not self.runs:
+            raise Agent("no command ran on a code diff")
         packages = ", ".join(sorted({package_of(p, files) or "." for p in paths}))
         return self.report(head, merged, bars, why.splitlines()[0], packages, notes + [f"- CI: {x}" for x in ci])
 

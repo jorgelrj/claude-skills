@@ -83,7 +83,7 @@ class Integrate(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "feat/x"), self.tip)
         text = self.report()
         got = [x.split("`")[1] for x in text.splitlines() if ": exit 0, run " in x]
-        self.assertEqual(got, ["grep -rq ok tests/a.test.txt", "grep -rq ok tests", "test -f src/a.txt"])
+        self.assertEqual(got, ["grep -rq ok tests/a.test.txt", "true", "grep -rq ok tests", "test -f src/a.txt"])
         self.assertIn(f"TREE {self.tip} clean AT {self.wt}", text)
         self.assertIn("- WO-01: wo-1 merged at " + self.tip, text)
         self.assertIn("--final", (self.tmp / "calls.txt").read_text())
@@ -133,6 +133,34 @@ class Integrate(unittest.TestCase):
             self.assertIn(reason, out)
             self.assertFalse((self.d / "integration.md").exists(), reason)
 
+    def test_a_namesake_in_another_package_does_not_count_as_run(self):
+        self.git("checkout", "-q", "wo-1")
+        self.commit({"b/package.json": "{}", "b/tests/a.test.txt": "red"})
+        self.config(bars="BARS: NARROW  WHY: x\nALWAYS: b/tests/a.test.txt")
+        self.assertIn("exit 1: grep -rq ok b/tests/a.test.txt", self.run_it("WAVE", code=3))
+
+    def test_a_code_diff_with_nothing_run_is_no_pass(self):
+        self.order(1, "- CI: tests/a.test.txt (x)")
+        self.config(bars="BARS: LOCAL  WHY: x", commands={"lint": None})
+        self.assertIn("no command ran on a code diff", self.run_it("WAVE", code=3))
+
+    def test_lint_and_typecheck_run_when_no_order_runs_them(self):
+        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "false"})
+        self.assertIn("exit 1: false", self.run_it("WAVE", code=3))
+        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "check {package}"})
+        self.assertIn("no order runs typecheck", self.run_it("WAVE", code=3))
+
+    def test_a_manifest_the_chain_already_brought_in_runs_the_setup(self):
+        self.git("checkout", "-q", "wo-1")
+        tip = self.commit({"package.json": "{ }"})
+        self.git("checkout", "-q", "main")
+        self.git("branch", "feat/x", self.base)
+        self.git("worktree", "add", "-q", str(self.wt), "feat/x")
+        subprocess.run(["git", "-C", str(self.wt), "merge", "-q", "--ff-only", tip], check=True)
+        self.config(bars="BARS: NARROW  WHY: x", setup=f"touch {self.tmp / 'set-up'}")
+        self.run_it("WAVE")
+        self.assertTrue((self.tmp / "set-up").exists())
+
     def test_a_refused_chain_changes_nothing(self):
         self.git("checkout", "-q", "-b", "wo-2", "main")
         self.commit({"src/d.txt": "1"})
@@ -156,8 +184,15 @@ class Parts(unittest.TestCase):
     def test_order_lines(self):
         cmds, ci = ti.order_commands("## 5 Verification\n- `a b` passes.\n- SLOW `c` passes.\n- CI: x_test (y)\n- LIVE AC-1: z\n## 6 S\n- `no`\n")
         self.assertEqual((cmds, ci), (["a b", "c"], ["x_test (y)"]))
-        with self.assertRaises(ti.Agent):
-            ti.order_commands("## 5 Verification\n- run the tests\n")
+        self.assertEqual(ti.order_commands("## 5 V\n- LIVE AC-1: z\n  more `x`\n- `a`\n")[0], ["a"])
+        for bad in ("## 5 V\n- run the tests\n", "## 5 V\n- `a` and `b` pass.\n", "## 5 V\n1. `a`\n", "## 5 V\n```\na\n```\n", "## 6 S\n"):
+            with self.assertRaises(ti.Agent, msg=bad):
+                ti.order_commands(bad)
+
+    def test_covers(self):
+        self.assertTrue(ti.covers(["lint"], ['export A="1"; lint'], {"a"}))
+        self.assertTrue(ti.covers([None, "cd {package} && lint"], ["cd a && lint", "cd . && lint"], {"a", ""}))
+        self.assertFalse(ti.covers([None, "cd {package} && lint"], ["cd a && lint"], {"a", "b"}))
 
     def test_the_name_lists_are_the_configs(self):
         src = (SCRIPTS.parents[1] / "config" / "scripts" / "tempo_config.py").read_text()

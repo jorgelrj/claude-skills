@@ -142,6 +142,15 @@ class Audit(unittest.TestCase):
         self.qa(head=self.base)
         self.assertIn("UNCLEAR | the tree moved", self.audit()["3"])
 
+    def test_a_criterion_with_no_result_is_unclear(self):
+        p = self.d / "wo-01.md"
+        p.write_text(p.read_text().replace("\n## 3", "- [AC-3] WHEN e, the system shall f. Test: t. Live: API /z\n\n## 3"))
+        self.assertIn("no result for AC-3", self.audit()["3"])
+
+    def test_a_planned_adr_on_a_nested_line_is_checked(self):
+        self.order(docs="\n  - Update: `app.py` s: x\n  - ADR: `docs/adr/0007-x.md` t")
+        self.assertIn("UNCLEAR | docs/adr/0007-x.md was planned", self.audit()["5"])
+
     def test_a_doc_only_move_is_what_the_config_says(self):
         cfg = self.repo.parent / "cfg.py"
         cfg.write_text("import sys\nprint('BARS: NONE  WHY: docs' if all(x.endswith('.md') for x in sys.argv[sys.argv.index('--paths')+1:]) else 'BARS: NARROW')\n")

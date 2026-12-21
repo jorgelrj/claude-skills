@@ -926,14 +926,17 @@ def fold(wt, branch, base, checks, remote, report):
             return f"FOLD: SKIPPED (cannot read {remote})"
         if r.stdout.strip():
             return "FOLD: SKIPPED (pushed)"
+    if report and not re.search(r"^## 4 ", Path(report).read_text(encoding="utf-8"), re.M):
+        raise RuntimeError(f"{report} has no section 4")
     start = sha(wt, branch)
 
     def back(why):
         git(wt, "checkout", "-q", "--force", branch)
-        git(wt, "reset", "-q", "--hard", start)
         return f"FOLD: SKIPPED ({why})"
 
-    r = subprocess.run(["git", "-C", str(wt), "rebase", "-q", "-i", "--autosquash", "--no-rebase-merges", base],
+    # All of it happens on a detached HEAD: a run killed at any point leaves the branch where it was.
+    git(wt, "checkout", "-q", "--detach", start)
+    r = subprocess.run(["git", "-C", str(wt), "-c", "rebase.updateRefs=false", "rebase", "-q", "-i", "--autosquash", "--no-rebase-merges", base],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL,
                        env={**os.environ, "GIT_SEQUENCE_EDITOR": ":", "GIT_EDITOR": ":"})
     if r.returncode:
@@ -953,9 +956,9 @@ def fold(wt, branch, base, checks, remote, report):
             print(f"CHECK {c[:9]} {cmd}", flush=True)
             if subprocess.run(["bash", "-c", cmd], cwd=wt, stdin=subprocess.DEVNULL).returncode:
                 return back(f"{subject} fails {cmd}")
-    git(wt, "checkout", "-q", "--force", branch)
-    if out(wt, "rev-parse", "HEAD") != commits[-1]:
+    if git(wt, "update-ref", "-m", "tempo fold", f"refs/heads/{branch}", commits[-1], start, check=False).returncode:
         return back("the branch moved during the fold")
+    git(wt, "checkout", "-q", "--force", branch)
     done = f"FOLD: DONE  HEAD: {commits[-1]}  FROM: {start}  COMMITS: {len(commits)}"
     if report:
         proof = ("each green on " + ", ".join(f"`{c}`" for c in checks)) if checks else "no check given"
@@ -1042,7 +1045,7 @@ def main():
                 prune(repo, task, s.get("base_branch"), slice_branches(root, s), globs, [], a.dry_run)
                 if s.get("pr"):
                     shipped(repo, task, s["pr"], a.dry_run)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         print(f"ERROR {e}", file=sys.stderr)
         return 1
     return 0
