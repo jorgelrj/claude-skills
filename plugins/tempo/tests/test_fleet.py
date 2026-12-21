@@ -239,14 +239,16 @@ if d:
     open(os.path.join(d, "gh-calls.txt"), "a").write(json.dumps(a) + "\n")
     f = os.path.join(d, "gh.json")
     if os.path.exists(f):  # {"down": bool, "sleep": s, "prs": {url: {"state": S, "checks": [bucket, ...] | null,
-        #                                                          "checks_error": stderr}}}
+        #                                                          "checks_error": stderr, "view": {field: value}}}}
         s = json.load(open(f))
         time.sleep(s.get("sleep", 0))
         if s.get("down"):
             sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
         pr = s.get("prs", {}).get(a[2], {})
-        if a[:2] == ["pr", "view"]:
-            print(json.dumps({"state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
+        if a[:2] == ["pr", "view"]:  # "view": more fields of the PR, answered only when asked for, as gh does
+            want = a[a.index("--json") + 1].split(",") if "--json" in a else []
+            more = {k: v for k, v in pr.get("view", {}).items() if k in want}
+            print(json.dumps({**more, "state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
         if a[:2] == ["pr", "checks"]:
             if pr.get("checks_error"):  # gh's generic failure: exit 1, nothing on stdout
                 sys.stderr.write(pr["checks_error"] + "\n"); sys.exit(1)
@@ -2488,6 +2490,29 @@ class PrStatus(Base):
             self.assertEqual(tempo_fleet.pr_look("https://github.com/o/r/pull/7"),
                              {"url": "https://github.com/o/r/pull/7", "state": "?", "ci": "?"})
         self.assertEqual(self.gh_calls(), [])
+
+    def test_the_pr_line_shows_a_conflict_behind_and_a_changes_request(self):
+        # #239, #221: `ci green` alone read as "waiting on merge"; the line must name what blocks the merge
+        a, b = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"
+        self.gh(prs={a: {"state": "OPEN", "checks": ["pass"], "view": {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+                                                                        "reviewDecision": "CHANGES_REQUESTED"}},
+                     b: {"state": "OPEN", "checks": ["pass"], "view": {"mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND",
+                                                                        "reviewDecision": "REVIEW_REQUIRED"}}})
+        self.done(a, key="K-1")
+        d = self.task("K-2", tid="T-002")
+        self.state("set", d, "--pr", b)
+        self.record(key="K-2", status="DONE", task="T-002", task_dir=str(d))
+        line = self.fleet("status", "--wait", "K-1").splitlines()[1]
+        self.assertTrue(line.startswith(f"  PR: {a}  state OPEN  ci green"), line)  # the prefix readers parse stays
+        self.assertIn("conflicts", line)
+        self.assertIn("review changes-requested", line)
+        line = self.fleet("status", "--wait", "K-2").splitlines()[1]
+        self.assertTrue(line.startswith(f"  PR: {b}  state OPEN  ci green"), line)
+        self.assertIn("behind", line)
+        look = json.loads(self.fleet("status", "K-1", "--json"))["pr_status"][0]
+        self.assertIn("conflict", json.dumps(look).lower())
+        self.assertIn("changes", json.dumps(look).lower())
+        self.assertIn("behind", json.dumps(json.loads(self.fleet("status", "K-2", "--json"))["pr_status"][0]).lower())
 
     def test_no_pr_no_gh_call(self):
         self.done()

@@ -21,7 +21,7 @@ import tempo_ci  # noqa: E402
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
 # protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
 # (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
-# back as `gh api --paginate` prints them).
+# back as `gh api --paginate` prints them). view.strict: `pr view --json F` answers only the fields F, as gh does.
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
@@ -34,6 +34,9 @@ def out(name, code=0):
 def per_pr(name):  # pr-<n>.json, checks-<n>.json answer for PR n when they exist (several PRs), else the plain file
     ext = name.split(".")[0] + "-" + a[2] + "." + name.split(".")[1]
     return ext if (d / ext).exists() else name
+if a[:2] == ["pr", "view"] and (d / "view.strict").exists() and "--json" in a:  # as gh: only the fields asked for
+    import json; want = a[a.index("--json") + 1].split(",")
+    print(json.dumps({k: v for k, v in json.loads((d / per_pr("pr.json")).read_text()).items() if k in want})); sys.exit(0)
 if a[:2] == ["pr", "view"]: out(per_pr("pr.json"))
 if a[:2] == ["pr", "checks"]:
     x = per_pr("checks.exit") if (d / per_pr("checks.exit")).exists() else None
@@ -209,8 +212,8 @@ class Stub(StubBase):
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.stdout, "ACK: 2026-12-14T21:25:02Z\n")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z)\n")
+                         "TIMEOUT: changes-requested by github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
         # an earlier ack never moves the cutoff back
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-01T00:00:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60)
@@ -245,8 +248,8 @@ class Stub(StubBase):
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60, check=True)
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "coderabbit[bot] (before 2026-12-15T10:08:00Z)\n")
+                         "TIMEOUT: changes-requested by coderabbit[bot] (before 2026-12-15T10:08:00Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
 
     def test_merged_names_what_was_still_open(self):
         self.put_pr824()
@@ -601,6 +604,41 @@ class Stub(StubBase):
                                   "link": "https://g/o/r/actions/runs/43"}])
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
 
+
+class MergeAndReview(StubBase):
+    """#239, #221: a watch on a PR with green checks never ends `TIMEOUT: green` (green, waiting on merge) while the PR
+    has a conflict, is behind its base, or has a changes request standing."""
+
+    def setUp(self):
+        super().setUp()
+        self.put("view.strict", "")
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
+            self.put(f, [])
+
+    def test_watch_reports_a_conflict_that_github_marks_conflicting(self):
+        # mergeable CONFLICTING while mergeStateStatus is still being computed (UNKNOWN) or BLOCKED by a rule
+        for status in ("UNKNOWN", "BLOCKED"):
+            self.put("pr.json", {**PR, "mergeable": "CONFLICTING", "mergeStateStatus": status})
+            out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
+            self.assertTrue(out.startswith("CONFLICT:"), f"{status}: {out}")
+
+    def test_watch_on_a_green_pr_behind_its_base_is_not_green(self):
+        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND"})
+        out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
+        self.assertFalse(out.startswith("TIMEOUT"), out)  # a verdict, so TEMPO starts an UPDATE
+        self.assertIn("BEHIND", out)
+
+    def test_watch_on_a_green_pr_with_a_handled_changes_request_is_not_green(self):
+        # #221: the request was acked (a round handled it), the reviewer has not approved since: not "green, waiting on merge"
+        ack = self.tmp / "ci" / "reviews-read.txt"
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
+                       capture_output=True, text=True, env=self.env, timeout=60, check=True)
+        self.put("reviews.json", [{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+                                   "submitted_at": "2026-12-15T10:07:00Z", "body": "please fix foo"}])
+        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "reviewDecision": "CHANGES_REQUESTED"})
+        out = self.ci("watch", "--poll", "0.1", "--max", "0.3", "--ack", ack)
+        self.assertFalse(out.startswith("TIMEOUT: green"), out)
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
 class Settle(StubBase):

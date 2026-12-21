@@ -52,10 +52,14 @@ Usage: tempo_campaign.py <command> ...
                        without, every campaign. Each poll it prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
                        `  PR:` lines) when a node starts, or turns BLOCKED, STALLED, ORPHANED, CI-WAIT, DONE, FAILED,
                        ABORTED, BLOCKED-BY or SKIPPED; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
-                       for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR whose
-                       node finished and waits on your merge (` (resume it once merged)` after it when the worker is
+                       for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
+                       BEHIND base or changes request) whose node finished and waits on your merge (` (resume it once merged)` after it when the worker is
                        parked at WAITING and needs `resume ID NODE`); `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
-                       PR closed without a merge (` (its worker still runs)` after it while the node is live); `HOLD:
+                       PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
+                       blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
+                       node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
+                       a re-review raises it while its PR shows the blocker, or says `<node> waits on a re-review; its PR
+                       status could not be read` when no PR state was read; once the request ended it gets the merge need); `HOLD:
                        <ID> new starts held: <why>` and `HOLD: <ID> released` (while RUNNING); and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes: into and out of LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED, and RUNNING
@@ -213,7 +217,7 @@ DEVICE_STAGES = {"BUILD", "INTEGRATE", "QA", "JOINT-QA"}
 RUNNING_COUNT = {"STARTING", "QUEUED", "RUNNING", "BLOCKED", "LIMIT", "CI-WAIT"}
 REPORTED = {"RUNNING", "BLOCKED", "STALLED", "ORPHANED", "CI-WAIT", "DONE", "FAILED", "ABORTED", "BLOCKED-BY",
             "SKIPPED"}
-NEED_ORDER = ("question", "gate-pr", "blocked", "stalled", "orphaned", "failed", "closed-pr", "merge", "cap",
+NEED_ORDER = ("question", "gate-pr", "blocked", "stalled", "orphaned", "failed", "closed-pr", "merge", "blocked-pr", "cap",
               "campaign-orphaned", "blocked-by")
 EMULATOR_RE = re.compile(r"qemu-system|emulator\s+-avd|/emulator(\s|$)|Simulator\.app|xcrun\s+simctl\s+boot")
 START_LOST_S = 120  # a node STARTING with no fleet record after this long goes back to READY
@@ -1201,10 +1205,12 @@ def poll_due(rec, nid, n, t):
 
 def question_of(j, status):
     """(wait_kind, question path) from a `status KEY --json` object. A green PR waiting on Jorge's merge is `merge`
-    at WAITING (an hc or tmux worker) and at CI-WAIT (a headless one: fleet's merge_watch parks it there)."""
+    at WAITING (an hc or tmux worker) and at CI-WAIT (a headless one: fleet's merge_watch parks it there). A pr.md
+    wait whose next line says changes were requested is `review`: it waits on the re-review, raises no merge need."""
     if status not in ("WAITING", "CI-WAIT"):
         return None, None
     ts = j.get("task_state") or {}
+    changes = str(ts.get("next") or "").startswith("CI-WAIT: changes requested")
     wl = (j.get("waiting_line") or "").splitlines()
     path = None
     if wl:
@@ -1212,14 +1218,15 @@ def question_of(j, status):
         path = parts[4] if len(parts) == 5 else None
     if ts.get("status") == "WAITING-ON-JORGE" and Path(ts.get("waiting") or "").name == "pr.md":
         if ts.get("stage") == "CI-WAIT":
-            return "merge", None
+            return ("review", None) if changes else ("merge", None)  # a changes request waits on its re-review, not a merge
         return ("gate-pr", path) if status == "WAITING" else (None, None)
     return ("question", path) if path and status == "WAITING" else (None, None)
 
 
 def apply_poll(rec, nid, j, t):
     n = rec["nodes"][nid]
-    n["prs"] = [{"url": p.get("url"), "state": p.get("state") or "?", "ci": p.get("ci") or "?"}
+    n["prs"] = [{"url": p.get("url"), "state": p.get("state") or "?", "ci": p.get("ci") or "?",
+                 **{k: p[k] for k in ("merge", "review") if p.get(k)}}
                 for p in j.get("pr_status") or [] if isinstance(p, dict)]
     n["prs_at"] = t
     n["polled_moves"] = n.get("fleet_moves")
@@ -2126,18 +2133,29 @@ def needs_of(rec, nodes, state):
     # a merge need: the node finished its work (DONE, or parked at your merge: WAITING for an hc or tmux worker,
     # CI-WAIT for a headless one) and its PR is green. Never for a PR whose CI is pending or red, or a node still
     # at work. edge_met says "waits for your merge of" only once every unmerged PR is OPEN and green.
+    def read(x):  # some PR of the node has a state the fleet could read (not `?`)
+        return any(p.get("state") not in (None, "?") for p in x["prs"])
+
     def finished(x):
+        kind = rec["nodes"][x["id"]].get("wait_kind")
         return x["status"] == "DONE" or (x["status"] in ("WAITING", "CI-WAIT")
-                                         and rec["nodes"][x["id"]].get("wait_kind") == "merge")
+                                         and (kind == "merge" or (kind == "review" and read(x))))
+    def blocked(x):  # an open PR with a conflict, a BEHIND base or a standing changes request waits on no merge
+        return any(p.get("state") == "OPEN" and (p.get("merge") or p.get("review") == "changes-requested") for p in x["prs"])
+    def blockers(x):
+        """(url, words) of the node's first open PR that cannot merge, else None."""
+        p = next((p for p in x["prs"] if p.get("state") == "OPEN" and (p.get("merge") or p.get("review") == "changes-requested")), None)
+        return (p["url"], " · ".join(([p["merge"]] if p.get("merge") else []) + (["review changes-requested"] if p.get("review") == "changes-requested" else []))) if p else None
     merges = {}
     for x in nodes:
         n = rec["nodes"][x["id"]]
         open_pr = next((p["url"] for p in x["prs"] if p.get("state") == "OPEN"), None)
-        if x["status"] in ("WAITING", "CI-WAIT") and n.get("wait_kind") == "merge":
+        if (x["status"] in ("WAITING", "CI-WAIT") and not blocked(x)
+                and (n.get("wait_kind") == "merge" or (n.get("wait_kind") == "review" and read(x)))):  # a request that ended
             merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge or approval", open_pr))
         for w in x["waits_on"]:
             dep = next(d for d in nodes if d["id"] == w["id"])
-            if not w["met"] and ": waits for your merge of " in w["why"] and finished(dep):
+            if not w["met"] and ": waits for your merge of " in w["why"] and finished(dep) and not blocked(dep):
                 url = w["why"].split(": waits for your merge of ", 1)[1]
                 merges.setdefault(w["id"], (dep, f"{x['id']} waits for your merge of {w['id']}'s PR {url}", url))
     for kind in NEED_ORDER:
@@ -2179,6 +2197,14 @@ def needs_of(rec, nodes, state):
                 elif closed and st not in NOT_STARTED:
                     need(kind, x, f"{x['id']}'s PR {closed} was closed without a merge; its worker still runs",
                          pr=closed, actions=[act("Skip", f"/tempo:campaign skip {cid} {x['id']} --stop")])
+            elif kind == "blocked-pr" and blockers(x) and (st == "DONE" or (st in ("WAITING", "CI-WAIT")
+                                                          and n.get("wait_kind") in ("merge", "review"))):
+                url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
+                need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url,
+                     actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
+            elif kind == "blocked-pr" and st in ("WAITING", "CI-WAIT") and n.get("wait_kind") == "review" and not read(x):
+                need(kind, x, f"{x['id']} waits on a re-review; its PR status could not be read",  # no PR state to judge by
+                     actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
             elif kind == "merge" and x["id"] in merges:
                 # only a WAITING worker (hc, tmux) needs a resume once you merged. A DONE node needs none (the
                 # supervisor reads its PRs again and sees the merge), nor a CI-WAIT one (fleet watches its PR)
@@ -2326,7 +2352,9 @@ def need_line(nd):
 
 
 def pr_lines(x):
-    return [f"  PR: {p['url']}  state {p['state']}  ci {p['ci']}" for p in x["prs"]]
+    """`  PR: <url>  state <S>  ci <word>[ · conflicts| · behind][ · review <word>]`, as the fleet prints it."""
+    return [f"  PR: {p['url']}  state {p['state']}  ci {p['ci']}" + (f" · {p['merge']}" if p.get("merge") else "")
+            + (f" · review {p['review']}" if p.get("review") else "") for p in x["prs"]]
 
 
 def cmd_status(a):
@@ -2420,7 +2448,7 @@ def watch_step(mem, since, only=None):
                     continue
                 lines.append(f"NODE: {cid}/{x['id']} {x['status']} {x['key']} {x['reason']}".rstrip())
                 lines += pr_lines(x)
-        qs, merges, closed, stalls, sigs = [], [], [], [], []
+        qs, merges, closed, stalls, sigs, blocked_prs = [], [], [], [], [], []
         for nd in c["needs_you"]:
             if nd["kind"] in ("question", "gate-pr"):
                 sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}"
@@ -2431,6 +2459,11 @@ def watch_step(mem, since, only=None):
                 if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
                     merges.append(f"{nd['node']} {nd['pr'] or '-'}" + (" (resume it once merged)" if nd["actions"]
                                                                         else ""))
+            elif nd["kind"] == "blocked-pr":
+                sig = f"b|{nd['node']}|{nd['text']}"
+                if sig not in m["needs"]:
+                    blocked_prs.append(f"{nd['node']} {nd['pr']} {nd['text'].split(' cannot merge: ', 1)[1]}" if nd["pr"]
+                                       else nd["text"])  # no PR state was read: the need's own words
             elif nd["kind"] == "closed-pr":
                 # the node keeps its status (DONE, or parked at the merge): no NODE: line tells of it
                 sig = f"c|{nd['node']}|{nd['pr']}"
@@ -2452,6 +2485,8 @@ def watch_step(mem, since, only=None):
             lines.append(f"NEEDS YOU: {cid} {len(qs)} new: " + "; ".join(qs))
         if merges:
             lines.append(f"NEEDS YOU: {cid} merge: " + "; ".join(merges))
+        if blocked_prs:
+            lines.append(f"NEEDS YOU: {cid} blocked-pr: " + "; ".join(blocked_prs))
         if closed:
             lines.append(f"NEEDS YOU: {cid} closed-pr: " + "; ".join(closed))
         if stalls:

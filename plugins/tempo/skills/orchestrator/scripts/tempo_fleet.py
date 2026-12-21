@@ -63,10 +63,12 @@ Usage: tempo_fleet.py <command> ...
                        line; kept for callers that used it before the fleet watcher.
                        With KEY (--wait or not), each of the task's PRs (a workspace task's: each child's) gets a
                        line under the worker's, read now with gh:
-                         PR: <url>  state OPEN|MERGED|CLOSED|?  ci green|pending|red|none|-|?
+                         PR: <url>  state OPEN|MERGED|CLOSED|?  ci green|pending|red|none|-|?[ · conflicts| · behind][ · review <word>]
                        ci is the PR's checks in one word (red once any failed, pending while any runs; `-` for a
-                       MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. --json with KEY
-                       adds them as "pr_status": [{"url", "state", "ci"}]. No PR, no gh call. Read these instead
+                       MERGED or CLOSED PR); `?` means gh is missing, failed or took over 10 s. ` · conflicts` (mergeable
+                       CONFLICTING or merge state DIRTY) or ` · behind` (BEHIND its base) and ` · review changes-requested|
+                       approved|review-required` (the review decision) come from the same read, only when the PR has one.
+                       --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
                        is gone shows ORPHANED: `repair` takes it over.
   answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
@@ -281,10 +283,10 @@ def run(cmd, timeout=60, **kw):
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
-def tell(rec, status, text):
+def tell(rec, status, text, title=None):
     """Notify once per (status, text): the supervisor polls, and a repeat would nag. A WAITING worker whose task
     waits goes through the notifier's alert (the worker's own `wait` may have sent it already: the ledger then
-    sends nothing); every other status is a fleet event."""
+    sends nothing); every other status is a fleet event, titled `TEMPO fleet <KEY>` unless `title` is given."""
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
         return rec
@@ -294,7 +296,7 @@ def tell(rec, status, text):
         if st and st.get("status") == "WAITING-ON-JORGE":
             tempo_notify.alert(task_dir(rec), st.get("wait_seq"), source="fleet")
         else:
-            tempo_notify.event(rec, status, text)
+            tempo_notify.event(rec, status, text, title) if title else tempo_notify.event(rec, status, text)
     return update(rec["key"], notified=mark) or rec
 
 
@@ -414,21 +416,47 @@ def ci_word(checks):
     return "pending" if "pending" in buckets else "green"
 
 
+REVIEW_WORDS = {"CHANGES_REQUESTED": "changes-requested", "APPROVED": "approved", "REVIEW_REQUIRED": "review-required"}
+
+
+def standing_request(reviews):
+    """`changes-requested` when the latest APPROVED, CHANGES_REQUESTED or DISMISSED review of some author is
+    CHANGES_REQUESTED (GitHub leaves reviewDecision empty on a base with no review rule), else ''."""
+    latest = {}
+    for r in reviews if isinstance(reviews, list) else []:
+        if not isinstance(r, dict) or r.get("state") not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            continue
+        who = (r.get("author") or {}).get("login") if isinstance(r.get("author"), dict) else None
+        who = who or "?"
+        if who not in latest or str(r.get("submittedAt") or "") >= str(latest[who].get("submittedAt") or ""):
+            latest[who] = r
+    return "changes-requested" if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()) else ""
+
+
 def pr_look(url):
     """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
-    for a MERGED or CLOSED one (not read), `?` when it could not be read."""
+    for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
+    mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
+    `review-required`) from the same `pr view` answer, each only when there is a word. With reviewDecision empty,
+    `review` is `changes-requested` when the latest decisive review of any author (the `reviews` field of the same
+    call) requests changes."""
     out = {"url": url, "state": "?", "ci": "?"}
     if not shutil.which("gh"):
         return out
     gone = (OSError, RuntimeError, ValueError, AttributeError, subprocess.TimeoutExpired)
     try:
-        out["state"] = str(tempo_ci.pr_view(None, url, timeout=GH_TIMEOUT).get("state") or "?")
+        view = tempo_ci.pr_view(None, url, timeout=GH_TIMEOUT, reviews=True)
+        out["state"] = str(view.get("state") or "?")
     except gone:
         return out
     if out["state"] in ("MERGED", "CLOSED"):
         out["ci"] = "-"
     elif out["state"] == "OPEN":
+        merge = ("conflicts" if view.get("mergeStateStatus") == "DIRTY" or view.get("mergeable") == "CONFLICTING"
+                 else "behind" if view.get("mergeStateStatus") == "BEHIND" else "")
+        review = REVIEW_WORDS.get(view.get("reviewDecision") or "", "") or standing_request(view.get("reviews"))
+        out.update({k: v for k, v in (("merge", merge), ("review", review)) if v})
         try:
             out["ci"] = ci_word(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT))
         except gone:
@@ -447,8 +475,9 @@ def pr_status(st):
 
 
 def pr_lines(looks):
-    """One `  PR: <url>  state <STATE>  ci <word>` line per PR, under the worker's line."""
-    return [f"  PR: {x['url']}  state {x['state']}  ci {x['ci']}" for x in looks]
+    """One `  PR: <url>  state <STATE>  ci <word>[ · conflicts| · behind][ · review <word>]` line per PR, under the worker's line."""
+    return [f"  PR: {x['url']}  state {x['state']}  ci {x['ci']}" + (f" · {x['merge']}" if x.get("merge") else "")
+            + (f" · review {x['review']}" if x.get("review") else "") for x in looks]
 
 
 def pr_wait(st):
@@ -1371,6 +1400,9 @@ def wait_text(rec, st):
     """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
     waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
     waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
+    if pr_wait(st) and (st.get("next") or "").startswith("CI-WAIT: changes requested"):
+        return (f"PR {pr_of(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
+                f"dismiss the review; `resume {rec['key']}` picks it up")
     if pr_wait(st):
         watched = ("the fleet watches it, so its merge, a red, a review or a comment resumes the task; "
                    if merge_watch(rec, st) else "")
@@ -1420,7 +1452,10 @@ def park_at_merge(rec, st):
     """merge_watch: the worker goes to CI-WAIT (no slot), and Jorge is told once that the PR waits on him."""
     line = wait_text(rec, st)
     rec = update(rec["key"], status="CI-WAIT", reason=line, limit_until=None) or rec
-    tell(rec, "CI-WAIT", line)
+    if tempo_notify.review_wait(st):  # a park on a changes request: the notifier's own re-review title
+        tell(rec, "CI-WAIT", line, title=f"TEMPO {st.get('task') or rec.get('task') or rec['key']}: waits on a re-review")
+    else:
+        tell(rec, "CI-WAIT", line)
     return rec
 
 
@@ -1492,14 +1527,26 @@ def merge_waits(st):
     return {e[0] for t in tasks if pr_wait(t) for e in pr_watches(Path("."), t, ".")}
 
 
+def review_waits(st):
+    """The PR urls of merge_waits(st) whose task is parked on a re-review (its next line starts `CI-WAIT: changes
+    requested`): there a `TIMEOUT: green` means the request ended, so the worker wakes to park again as a merge wait."""
+    tasks = [st] + [cs for _, cs in child_states(st)]
+    return {e[0] for t in tasks if pr_wait(t) and str(t.get("next") or "").startswith("CI-WAIT: changes requested")
+            for e in pr_watches(Path("."), t, ".")}
+
+
 def ci_step(rec, st):
     """Headless CI-WAIT: the worker ended its turn at the watch (TEMPO_FLEET_CI=detach); watch every OPEN PR here, all
     at once and each with its own checkout and files (orchestrator 3.12.1 step 0), and resume the worker with the first
     verdict. The other watches stop then; the next CI-WAIT starts them all again.
     A PR that is green and waits on Jorge's merge (merge_watch) is watched the same way, but a `TIMEOUT:` line (still
-    green, or pending) is no news: only a merge, a close, a red, a review or comment, a conflict or an error wakes it."""
+    green, pending, or `TIMEOUT: changes-requested`, which waits on the reviewer) is no news: only a merge, a close, a
+    red, a review or comment, a `CONFLICT:` or `BEHIND:` (the worker runs an UPDATE) or an error wakes it. For a PR
+    parked on a re-review (review_waits) a `TIMEOUT: green` is news too: the request was approved or dismissed, and the
+    worker's step 2.3 parks it again as a merge wait."""
     watches = ci_watches(rec, st)
     merging = merge_waits(st)
+    rereview = review_waits(st)
     if not watches:
         rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in state.json")
         if rec:
@@ -1549,7 +1596,8 @@ def ci_step(rec, st):
             lines = [x for x in (proc.stdout.read() if proc.stdout else "").splitlines() if x.strip()]
             verdict = lines[-1] if lines else f"ERROR: tempo_ci watch exited {proc.returncode}"
             log(rec["key"], f"CI watch of PR {number}: {verdict}")
-            if not verdict.startswith("TIMEOUT: pending") and not (url in merging and verdict.startswith("TIMEOUT:")):
+            quiet = url in merging and verdict.startswith("TIMEOUT:") and not (url in rereview and verdict.startswith("TIMEOUT: green"))
+            if not verdict.startswith("TIMEOUT: pending") and not quiet:
                 found = (url, number, lines or [verdict])
                 break
         if left and not found:

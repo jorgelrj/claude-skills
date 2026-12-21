@@ -46,7 +46,7 @@ function openPrs(state: Obj, live: Obj): PanelPr[] {
       const trouble: string[] = []
       if (str(look.state) === 'OPEN') {
         if (Number(checks.fail) > 0) trouble.push('CI red')
-        if (look.mergeStateStatus === 'DIRTY') trouble.push('conflict')
+        if (look.mergeStateStatus === 'DIRTY' || look.mergeable === 'CONFLICTING') trouble.push('conflict')
         else if (look.mergeStateStatus === 'BEHIND') trouble.push('behind its base')
         if (look.reviewDecision === 'CHANGES_REQUESTED') trouble.push('changes requested')
       }
