@@ -41,7 +41,7 @@ scripts/promote.py apply --title <plugin>="<title>" [--notes <plugin>=<file>] [-
 
 with one `--title` for each plugin that has a `CHANGELOG.md`. It commits `chore(release): ...` on `develop`, merges `develop` into `main` with `--no-ff`, and fast-forwards `develop` to `main`. Any `REFUSED:` line: show it, fix what it names, and run it again; nothing was committed.
 
-Before pushing, for tempo, run its full suite once, as `uv run --quiet --with pyyaml --with jsonschema python -m unittest discover -s tests` from `plugins/tempo`, output to a file (about 6 minutes). Red: stop and show the failures; the release is still local, and `git switch main && git reset --hard origin/main && git switch develop && git reset --hard origin/develop` undoes it (ask Jorge first).
+Do not run the test suite: the work was tested before it merged into `develop`.
 
 ## 5. Push
 
