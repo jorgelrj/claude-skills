@@ -687,7 +687,9 @@ NOT_PRODUCTION = re.compile(
     r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
     r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
-SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(Path.home() / ".claude" / "projects")
+# Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
+SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
+    Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
 
 
 def section(text, n):

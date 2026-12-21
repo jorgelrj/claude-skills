@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check TEMPO artifacts against the document standard (structure only).
 
-Usage: check_doc.py <file.md> [<file.md> ...]
+Usage: check_doc.py [--limit <name> ...] <file.md> [<file.md> ...]
 Exit 0 = PASS, 1 = FAIL (findings printed as file:line: RULE: message), 2 = usage error.
 
 The section list for each document type is read from the matching template in
@@ -40,6 +40,9 @@ Task Card §5, Spec §1 and PR Summary §2 get rule ASSUMPTION: an assumption th
 (`<chosen> — instead of <other> — if wrong: <what changes>`) finishes it; the older one-part form passes.
 Specs, Work Orders, Plans and Task Cards get rule COSTLY: a `COSTLY:` marker sits on a D-n or Q-n question with a
 recommendation, names DATA, ACCESS or CONTRACT, and a document holds at most 3.
+With --limit <name> (one per qa.limitations entry), a Spec, Work Order, Plan or QA Criteria document also gets a
+`WARN LIMIT:` line per criterion whose Live line has a real surface and that names the limitation (triage-rubric
+3.11.6). A warning never changes the RESULT line or the exit code.
 """
 import os
 import re
@@ -427,6 +430,41 @@ def check_criteria(lines, add):
         add(head, "CRITERIA", "Criteria holds no '- [AC-n] ...' line")
 
 
+LIMIT_TYPES = {"spec", "work order", "plan", "qa criteria"}
+
+
+def limit_warnings(path, limits):
+    """A line per LIVE criterion that names something QA on this machine cannot reach. A hint, not a verdict: the
+    criterion may mention the service and still be shown without it."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    m = TITLE_RE.match(lines[0]) if lines else None
+    if not m or norm(m.group(1)) not in LIMIT_TYPES:
+        return []
+    blocks = []
+    for i, _, line in sections(lines):
+        a = AC_DEF_RE.match(line)
+        if a:
+            blocks.append((i, a.group(1), [line]))
+        elif blocks and line.startswith((" ", "\t")):
+            blocks[-1][2].append(line)
+        elif blocks and line.strip():
+            blocks.append((i, None, []))  # the criterion ended
+    out = []
+    for i, tag, body in blocks:
+        text = "\n".join(body)
+        if tag and re.search(r"\bLive:\s*(?!NONE\b)\S", text):
+            for name in limits:
+                words = [re.escape(w) for w in re.split(r"[\s_-]+", name) if w]
+                if words and re.search(r"(?<!\w)" + r"[\s_-]+".join(words) + r"(?!\w)", text, re.IGNORECASE):
+                    out.append(f"{path}:{i}: WARN LIMIT: {tag} is LIVE and names '{name}', which QA on this machine "
+                               "cannot reach (triage-rubric 3.11.6: Live: NONE (external: ...) with a test)")
+    return out
+
+
 QUESTION_RE = re.compile(r"^\s*-\s+(Q-\d+):\s*\S")
 ANSWER_RE = re.compile(r"^\s*-\s+(Q-\d+):\s+(FACT|INFERENCE|NOT FOUND)\.\s+(.*)$")
 # path:line as tempo_inv.py CITED reads it: repo-relative or absolute, with or without an extension (Makefile:3);
@@ -607,18 +645,30 @@ def check_done_when(lines, folder, crit_line, add):
 
 
 def main(argv):
-    if len(argv) < 2:
+    files, limits, rest = [], [], list(argv[1:])
+    while rest:
+        a = rest.pop(0)
+        if a == "--limit" and rest:
+            limits.append(rest.pop(0))
+        elif a.startswith("--limit="):
+            limits.append(a.split("=", 1)[1])
+        else:
+            files.append(a)
+    if not files:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     templates = load_templates()
     all_findings, legacy = [], []
-    for path in argv[1:]:
+    for path in files:
         f, is_legacy = check_file(path, templates)
         all_findings += f
         if is_legacy:
             legacy.append(path)
     for line in all_findings:
         print(line)
+    for path in files:
+        for line in limit_warnings(path, limits) if limits and path not in legacy else []:
+            print(line)
     for path in legacy:
         print(f"{path}: LEGACY: pre-0.6.0 ICAO layout, not checked")
     if all_findings:

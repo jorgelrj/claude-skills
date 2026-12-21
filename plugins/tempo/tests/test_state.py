@@ -1233,6 +1233,15 @@ Inputs: review files · Issued by: {by}
         self.findings("findings-r1")
         self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
 
+    def test_the_subagent_records_are_read_from_the_config_dir_the_session_uses(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec", known=False)
+        self.findings("findings-r1")
+        self.env.pop("TEMPO_SUBAGENTS")
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp)  # its projects/ folder is self.projects
+        self.assertIn("MISSING: r1 spec (agent aspecr1 unknown to this machine)", self.audit(code=1))
+        self.assertNotIn("r1 correctness", self.audit(code=1))
+
     def test_a_lens_that_ran_outlives_the_cleanup_of_its_subagent_metadata(self):
         self.reviewer("r1", "correctness")
         self.reviewer("r1", "spec")
