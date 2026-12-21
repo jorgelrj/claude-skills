@@ -547,7 +547,12 @@ def parts(d, st):
         ds = [l.strip() for l in section(text, 1).splitlines() if re.match(r"\s*-\s*D-\d+", l)]
         out["extra"] = "\n".join(ds) if ds else "approve the Spec"
     elif f == "pr.md":
-        out["extra"] = "\n".join([str(st.get("next") or ""), pr_url(st)]) if review_wait(st) else pr_url(st)
+        if review_wait(st):
+            out["extra"] = "\n".join([str(st.get("next") or ""), pr_url(st)])
+        elif st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
+            out["extra"] = "\n".join(x for x in (str(st.get("next") or ""), workspace_prs(st)) if x)
+        else:
+            out["extra"] = pr_url(st)
     else:
         body = text.split("\n", 1)[1] if "\n" in text else ""
         out["extra"] = clean(body)[:300].strip()
@@ -559,6 +564,34 @@ def review_wait(st):
     reviewer's re-review, not on a merge."""
     return (Path(st.get("waiting") or "").name == "pr.md" and st.get("stage") == "CI-WAIT"
             and str(st.get("next") or "").startswith("CI-WAIT: changes requested"))
+
+
+def workspace_prs(st):
+    """The URL of each OPEN PR of a workspace parent's children that waits on the merge, as tempo_fleet.wait_pr picks
+    them: the children parked at pr.md in CI-WAIT, else the children not DONE; each one's `prs` entries that are OPEN
+    (or have no state), else its `pr`. The parent has no PR of its own, and its first child's may have merged."""
+    kids = []
+    for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
+        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+            continue
+        try:
+            kids.append(json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
+              and Path(c.get("waiting") or "").name == "pr.md"]
+    for pool in (parked, [c for c in kids if c.get("status") != "DONE"]):
+        urls = []
+        for c in pool:
+            prs = [e for e in c.get("prs") or [] if isinstance(e, dict) and e.get("url")]
+            if not prs and isinstance(c.get("pr"), str) and c["pr"]:
+                prs = [{"url": c["pr"]}]
+            urls += [e["url"] for e in sorted(prs, key=lambda e: not e.get("main"))
+                     if (e.get("state") or "OPEN") == "OPEN" and re.search(r"/pull/\d+", e["url"])]
+        urls = list(dict.fromkeys(urls))
+        if urls:
+            return ", ".join(urls)
+    return ""
 
 
 def pr_url(st):
