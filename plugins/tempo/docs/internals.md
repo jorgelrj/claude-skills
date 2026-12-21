@@ -16,7 +16,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 
 ## Models
 
-Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
+Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M and on an L amend with only LOW notes, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
 
 ### Agent effort
 

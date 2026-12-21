@@ -124,6 +124,7 @@ class Integrate(unittest.TestCase):
                  ("an ADR folder changed", dict(extra=("--adr", "src")), None),
                  ("advisory target web", {}, dict(bars="BARS: NARROW  WHY: x", targets="web\ttrue\tadvisory")),
                  ("no order's command shows how", {}, dict(bars="BARS: NARROW  WHY: x\nALWAYS: tests/b.test.txt", commands={"test_one": "run {pattern}"})),
+                 ("a scoped build", {}, dict(bars="BARS: NARROW  WHY: x", commands={"build_scoped": "true"})),
                  ("exit 1: false", {}, dict(bars="BARS: NARROW  WHY: x", commands={"build": "false"}))]
         for reason, call, config in cases:
             self.config(**(config or dict(bars="BARS: NARROW  WHY: x")))

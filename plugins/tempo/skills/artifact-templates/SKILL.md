@@ -29,16 +29,16 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `decisions.md` | none, generated | `tempo_state.py decide` | Jorge, copied into the PR body (autopilot only) |
 | `task.md` | `task.md` | triage | everyone downstream |
 | `context.md` | `context.md` | orchestrator, merged from scout reports | architect |
-| `hypotheses.md` | `hypotheses.md` | investigator | reproducer |
+| `hypotheses.md` | `hypotheses.md` | reproducer (mode BUG), or investigator | reproducer |
 | `repro.md` | `repro.md` | reproducer (sections 1–4), then reproducer in root-cause mode (5–9) | architect, builder via Work Order, reviewers, qa |
 | `spec.md` | `spec.md` | architect | Jorge (gate), reviewers, qa |
 | `wo-NN.md` | `work-order.md` | architect | one builder; the verifier, for owners |
 | `report-NN.md` | `work-report.md` | builder | integrator |
-| `integration.md` | `integration.md` | integrator | reviewers, qa |
-| `integration-docs-N.md` | `integration.md` | integrator, a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
+| `integration.md` | `integration.md` | `tempo_integrate.py`, or integrator | reviewers, qa |
+| `integration-docs-N.md` | `integration.md` | `tempo_integrate.py` or integrator, a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
 | `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |
 | `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER) | the order's builder (FIX), the SPEC reviewer |
-| `review/docs-delivery-N.md` | none: the DOCS-DELIVERY replies (`FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks, or `DOCS: no updates required`) | orchestrator, saved from the reviewers (docs skill §7.7) | the owning builder (FIX) |
+| `review/docs-delivery-N-K.md` | none: a `DOC:` line, then the DOCS-DELIVERY proposals (`FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks, or `DOCS: no updates required`) | reviewer, one file per doc (docs skill §7.7) | `tempo_docs.py deliver`; the owning builder for a doc it cannot place |
 | `docs/` (LOCAL docs home only) | none: `base/`, `new/`, `deleted.txt`, `acks.txt`, `applied.json`, `conflict/`, written by `tempo_docs.py stage` and `apply` | builders through `stage`, orchestrator (`stage --ack`, `apply`) | reviewers (`staged --diff`); the live home at the merge (docs skill §7.8) |
 | `findings-rN.md` | `findings.md` | verifier | orchestrator, builders |
 | `qa-rN.md` | `qa.md` | qa | orchestrator |
@@ -68,7 +68,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
     integration.md
     integration-docs-1.md (a doc-only fix integrate)
     review/correctness-r1.md  review/security-r1.md  review/spec-r1.md
-    review/docs-delivery-1.md (the docs delivery's doc checks)
+    review/docs-delivery-1-1.md (the docs delivery's doc checks)
     findings-r1.md
     qa-r1.md
     docs/               (LOCAL docs home only: staged docs, base/ new/ acks.txt, applied.json after the merge)

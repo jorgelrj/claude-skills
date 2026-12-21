@@ -303,6 +303,8 @@ class Integrate:
                 raise Agent("no order given")
             if not merged:
                 raise Agent("a FIX with no order: its targeted set needs the agent")
+            if bars == "NARROW" and a.kind != "WAVE" and not tests_only and self.cfg("cmd", "build_scoped"):
+                raise Agent("a scoped build needs the packages that depend on this change")
             ci, form = self.targeted(merged, paths, always, slow, files)
             if a.kind == "LAST":
                 self.folders(paths, files, form)
