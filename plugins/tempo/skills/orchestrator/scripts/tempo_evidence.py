@@ -18,7 +18,9 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
                     branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
-                    head, the two must have the same tree (FOLD), else ERROR. --doc-only-move accepts another
+                    head, the two must have the same tree (FOLD), else ERROR; but <task>/stamp-moves.txt (one
+                    `<FROM> <HEAD>` line per stamp-only update or doc-only move before one, 3.12.1) may lead from the QA head to it, and
+                    the footer then says the pushed head was not retested. --doc-only-move accepts another
                     tree: the orchestrator passes it only after `tempo_config.py bars` printed BARS: NONE for every
                     path changed since the QA head (3.12), and the comment's footer says only docs changed after QA.
                     --standalone: a /tempo:qa report on a PR TEMPO may not own (orchestrator 12): a FAIL report is
@@ -113,6 +115,8 @@ LABELS_EN = {
     "regression": "Regression",
     "cut": "cut at GitHub's comment size",
     "doc_only_move": "Only docs changed after QA: the pushed {pushed} differs from {head} in docs alone.",
+    "stamp_only_move": "The branch was updated onto its base after QA with a conflict only in the docs stamp: "
+                       "the pushed {pushed} was not retested; QA checked {head}.",
 }
 
 
@@ -370,6 +374,20 @@ def git_tree(repo, rev):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def stamp_moved(repo, record, qa_tree, head_tree):
+    """True when the stamp-only updates in record (one `<FROM> <HEAD>` per line) lead from qa_tree to head_tree: each
+    step's FROM has the tree reached so far, which then becomes its HEAD's."""
+    try:
+        lines = record.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return False
+    tree = qa_tree
+    for words in map(str.split, lines):
+        if len(words) == 2 and tree and tree != head_tree and git_tree(repo, words[0]) == tree:
+            tree = git_tree(repo, words[1])
+    return bool(tree) and tree == head_tree
+
+
 def task_branch(args):
     """--task-branch, else the task's state.json; the main checkout stays on the base, so HEAD is not it."""
     if args.task_branch:
@@ -429,6 +447,8 @@ def render(args):
             pushed = args.head
         elif args.doc_only_move and qa_tree and head_tree:
             footer = labels["doc_only_move"].format(pushed=f"`{args.head[:10]}`", head=f"`{rep['head'][:10]}`")
+        elif stamp_moved(args.repo, Path(args.task) / "stamp-moves.txt", qa_tree, head_tree):
+            footer = labels["stamp_only_move"].format(pushed=f"`{args.head[:10]}`", head=f"`{rep['head'][:10]}`")
         else:
             raise Fail(f"QA checked {rep['head'][:10]}, the pushed head is {args.head[:10]} with another tree: QA again first")
     crit = criteria_text(args.criteria or [])

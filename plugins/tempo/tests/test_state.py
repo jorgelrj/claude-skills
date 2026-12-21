@@ -1233,6 +1233,14 @@ Inputs: review files · Issued by: {by}
         self.full_round(1)
         self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
 
+    def test_tempo_subagents_wins_over_claude_config_dir(self):
+        other = self.tmp / "claude"
+        (other / "projects" / "p" / "s" / "subagents").mkdir(parents=True)
+        (other / "projects" / "p" / "s" / "subagents" / "agent-other.meta.json").write_text("{}")
+        self.env["CLAUDE_CONFIG_DIR"] = str(other)  # TEMPO_SUBAGENTS, set in setUp, holds the reviewers
+        self.full_round(1)
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
     def test_a_missing_lens_fails(self):
         self.full_round(1, lenses=("correctness",))
         out = self.audit(code=1)
