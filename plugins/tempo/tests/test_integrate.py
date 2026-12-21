@@ -139,6 +139,26 @@ class Integrate(unittest.TestCase):
         self.config(bars="BARS: NARROW  WHY: x\nALWAYS: b/tests/a.test.txt")
         self.assertIn("exit 1: grep -rq ok b/tests/a.test.txt", self.run_it("WAVE", code=3))
 
+    def test_a_root_file_is_not_run_by_a_package_command_naming_the_same_path(self):
+        self.git("checkout", "-q", "wo-1")
+        self.commit({"b/package.json": "{}", "b/tests/r.test.txt": "ok", "tests/r.test.txt": "red"})
+        self.order(1, "- `grep -rq ok tests/a.test.txt` passes.", "- `cd b && grep -rq ok tests/r.test.txt` passes.")
+        self.config(bars="BARS: NARROW  WHY: x\nALWAYS: tests/r.test.txt")
+        self.assertIn("exit 1: grep -rq ok tests/r.test.txt", self.run_it("WAVE", code=3))
+
+    def test_no_build_command_leaves_the_typecheck_in(self):
+        self.config(bars="BARS: NARROW  WHY: x", commands={"typecheck": "false", "build": None})
+        self.assertIn("exit 1: false", self.run_it("LAST", code=3))
+
+    def test_a_doc_in_the_diff_asks_for_no_typecheck_of_its_folder(self):
+        self.git("checkout", "-q", "wo-1")
+        self.commit({"b/package.json": "{}", "b/x.txt": "1"})
+        self.base = self.git("rev-parse", "HEAD")
+        self.commit({"b/x.txt": "2", "README.md": "x"})
+        self.order(1, "- `test -d b` passes.")
+        self.config(bars="BARS: LOCAL  WHY: x", commands={"typecheck": "test -d {package}"})
+        self.run_it("WAVE")
+
     def test_a_code_diff_with_nothing_run_is_no_pass(self):
         self.order(1, "- CI: tests/a.test.txt (x)")
         self.config(bars="BARS: LOCAL  WHY: x", commands={"lint": None})

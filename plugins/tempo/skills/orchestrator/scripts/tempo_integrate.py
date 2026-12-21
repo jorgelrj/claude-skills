@@ -274,13 +274,15 @@ class Integrate:
 
         def named(p):  # by its whole path, or from its package in a command that names the package
             pkg = package_of(p, files)
+            if not pkg:  # a root file: the same path in a command about another package is another file
+                return any(says(p, c) and not any(says(q, c) for q in packages) for c in cmds + ci)
             return any(says(p, c) or (pkg and says(pkg, c) and says(p[len(pkg) + 1:], c)) for c in cmds + ci)
+        packages = sorted({package_of(p, files) for p in files} - {""})
         gone = lambda p: p not in files
         want = [p for p in always]
         for p in paths:
             want += [] if gone(p) else [p] if is_test(p) else mirrors(p, files)
         left = [p for p in dict.fromkeys(want) if not named(p) and (p in always or p not in slow)]
-        packages = sorted({package_of(p, files) for p in files} - {""})
         form = learn_form(self.cfg("cmd", "test_one"), cmds, self.wt, packages)
         if left and not form:
             raise Agent(f"no order's command shows how test-one takes a file, and none runs {left[0]}")
@@ -345,9 +347,10 @@ class Integrate:
                 raise Agent("a scoped build needs the packages that depend on this change")
             ci, form, cmds = self.targeted(merged, paths, always, slow, files)
             typecheck = self.cfg("cmd", "typecheck")
-            builds = bars == "NARROW" and a.kind != "WAVE" and not tests_only  # build then stands in for the typecheck
+            builds = bars == "NARROW" and a.kind != "WAVE" and not tests_only and self.cfg("cmd", "build")  # then for the typecheck
             wanted = [] if builds else [("typecheck",)] if typecheck else [("build", "build_scoped")] if bars == "NARROW" else []
-            self.checks(cmds, {package_of(p, files) for p in paths}, wanted + ([] if tests_only else [("lint", "lint_scoped")]))
+            code = [p for p in paths if not p.endswith((".md", ".png", ".jpg", ".svg"))]  # no typecheck or lint reads these
+            self.checks(cmds, {package_of(p, files) for p in code}, wanted + ([] if tests_only else [("lint", "lint_scoped")]))
             if a.kind == "LAST":
                 self.folders(paths, files, form)
                 for extra in a.extra:

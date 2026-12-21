@@ -317,7 +317,7 @@ BOUNDED = {"timeout", "xargs"}  # timeout ends the wait, xargs gives its command
 REDIRECT = re.compile(r"&>>?|[<>]+[&|]?-?")
 
 
-LEADS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time"}
+LEADS = {"{", "do", "then", "else", "elif", "if", "while", "until", "!", "time"}
 
 
 def _simple(text):

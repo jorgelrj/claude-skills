@@ -98,6 +98,7 @@ class Heavy(Base):
                 ({}, "npm test", flag)):
             got = tuple(tempo_run.decide_heavy([cmd], f, cfg) for f in (False, True))
             self.assertEqual(got, want, cmd)
+        self.assertIs(tempo_run.decide_heavy(["python3", "/x/tempo_integrate.py", "d", "--extra", "cd a && npm test"], True, NPM), False)
         self.assertIs(tempo_run.decide_heavy(["npm", "test"], False, NPM), True)  # an argument list, not a shell line
         self.assertIs(tempo_run.decide_heavy(["flutter", "test", "-j", "4"], False, POD), True)
         local = {"commands": {"test_one": "pytest {tests}", "test_local": "pytest -m 'not ci' {tests}"}}

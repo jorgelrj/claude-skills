@@ -50,6 +50,7 @@ WAITS = [
     "echo a # a comment; it's here\ncat > g",
 ]
 PASSES = [
+    'gen | { if a; then b; fi; read x; }',
     'while read -r a; do if [ -n "$a" ]; then echo; fi; read -r b; echo $b; done < f',
     'gen | while read -r f; do for x in 1 2; do echo $x; done; cat > "$f"; done',
     "cat f",

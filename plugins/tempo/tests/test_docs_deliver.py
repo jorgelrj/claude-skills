@@ -91,6 +91,12 @@ class Deliver(test_docs.Repo):
         self.assertEqual(self.read("docs/one.md").count("Added."), 1)
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
 
+    def test_an_untracked_doc_is_never_touched(self):
+        self.write("docs/mine.md", "my notes\n")
+        out = self.deliver(self.check("1", "docs/mine.md", ("my notes", "x")))
+        self.assertIn("FALLBACK docs/mine.md: not a tracked file", out)
+        self.assertEqual(self.read("docs/mine.md"), "my notes\n")
+
     def test_two_blocks_and_an_empty_one(self):
         self.deliver(self.check("1", "docs/one.md", ("# one", "# One"), ("Port is 1 (`src/a.py`).", "")))
         self.assertEqual(self.read("docs/one.md"), "# One\n\nSame.\nSame.\n")

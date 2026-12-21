@@ -1722,6 +1722,8 @@ def cmd_deliver(ctx, a):
         source = staged if local and staged.exists() else p
         if not why and not source.is_file():
             why = "no such doc"
+        if not why and not local and git(ctx.repo, "ls-files", "--error-unmatch", "--", str(p)) is None:
+            why = "not a tracked file of this repo"  # a rollback could not bring it back
         if not why and edits and any(inside(p.as_posix(), x.as_posix()) for x in ctx.adrs):
             why = "an ADR"
         if not why and edits:
