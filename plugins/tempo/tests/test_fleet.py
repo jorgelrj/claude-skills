@@ -315,6 +315,12 @@ class Base(unittest.TestCase):
                   "TEMPO_SLACK_BOT_TOKEN", "TEMPO_SLACK_CHANNEL"):
             self.env.pop(k, None)
         self.env.pop("HC_TERMINAL_ID", None)
+        # the tests are no session of their own and run from their repo: `status` and the watcher show what that
+        # repo started (#269)
+        self.env.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.env.pop("TEMPO_FLEET_SCOPE", None)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
         # in this process too: the module functions read the registry and run the fakes
         for p in (mock.patch.dict(os.environ, self.env, clear=True),
                   mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache")):
@@ -2675,6 +2681,7 @@ class PrStatus(Base):
         self.gh(prs={"https://github.com/o/lib/pull/5": {"state": "MERGED"},
                      "https://github.com/o/app/pull/6": {"state": "OPEN", "checks": ["pending"]}})
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
+        os.chdir(ws)  # the control words reach the workers of the folder they run from (#269)
         lines = self.fleet("status", "--wait", "WS").splitlines()
         self.assertEqual(lines[1:], ["  PR: https://github.com/o/lib/pull/5  state MERGED  ci -",
                                      "  PR: https://github.com/o/app/pull/6  state OPEN  ci pending"])
@@ -3141,6 +3148,7 @@ class StateMachine(Base):
         rec = tempo_fleet.load("WS")
         self.assertEqual(rec["status"], "WAITING")
         self.assertIn(f"TEMPO WAITING: W-1 BUILD {(c / 'esc-1.md').as_posix()}", rec["reason"])
+        os.chdir(ws)  # the control words reach the workers of the folder they run from (#269)
         out = self.fleet("resume", "WS", code=1)
         self.assertIn("esc-1.md", out)
         self.assertEqual(tempo_fleet.load("WS")["status"], "WAITING")

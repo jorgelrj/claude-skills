@@ -268,14 +268,15 @@ def fleet_py():
 
 
 def fleet(*args, timeout=120, env=None):
-    """Run one tempo_fleet.py command; env adds to the environment it runs in. Never raises: a crash or a timeout comes back as exit 127. In the
+    """Run one tempo_fleet.py command; env adds to the environment it runs in. A campaign acts for you on its nodes'
+    workers in any repo, from any folder, so the fleet's scope is lifted (TEMPO_FLEET_SCOPE, #269). Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
     off half way (its worker would run with no node that knows it)."""
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-                              env={**os.environ, **env} if env else None)
+                              env={**os.environ, **(env or {}), "TEMPO_FLEET_SCOPE": "all"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     finally:

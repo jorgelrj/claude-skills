@@ -19,6 +19,13 @@ first that works):
 Every command that types into, interrupts or ends a session first checks both labels (headless: the session id on
 the process's command line). A session the fleet did not start is never touched.
 
+Scope (#269): `status`, `answer`, `resume` and the watcher cover only the workers this session started
+($CLAUDE_CODE_SESSION_ID) or whose repo is the current folder's (worktrees and subfolders are the same repo; outside
+git, the workspace root, else the folder itself). Another project's worker is not listed and its task is not read;
+naming its KEY exits 1 with the repo to run from. The cap, the usage limit, --after, `stop`, `repair` and the alerts
+reach every worker. TEMPO_FLEET_SCOPE=all, for scripts that act for you (a campaign, distill), lifts the scope for one
+command; it is never passed on to a supervisor or a worker.
+
 Registry (user level, so the cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
 $TEMPO_CACHE or ~/.cache/tempo. <KEY>.json is one worker's record, logs/<KEY>.log the supervisor's log,
 logs/<KEY>.jsonl a headless worker's stream-json, ledger.tsv one row per finished worker.
@@ -45,18 +52,22 @@ Usage: tempo_fleet.py <command> ...
                        the worker runs in it (or in --cwd), and its config resolves there.
                        Exit 0 queued or running, 1 refused (the reason on stderr).
   status [KEY] [--json] [--wait] [--watch] [--max S]
-                       one line per worker: status, task, stage, backend and session, minutes, turns, USD, PR, and
+                       one line per worker in scope (see Scope): status, task, stage, backend and session, minutes, turns, USD, PR, and
                        the reason or next step. With KEY: the detail, the open question (`TEMPO WAITING:` line) and
                        how to attach.
-                       --watch (no KEY) is the fleet watcher: one long-lived command for the whole fleet. Each time a
+                       --watch (no KEY) is the fleet watcher: one long-lived command for all of them. Each time a
                        worker's state changes into WAITING (a new question too), BLOCKED, STALLED, ORPHANED, DONE,
                        FAILED or ABORTED it prints that worker's line, then its `TEMPO WAITING:` line when it waits
                        on a question, then its PR lines, flushed at once. It does not exit on a change, and an
                        answer or a resume needs nothing armed again: the worker runs, and its next change is
-                       printed too. It exits when no worker is live, after --max S, or when a newer watcher started
-                       (one runs at a time). Run it with Claude Code's Monitor tool, which turns each stdout line into
-                       a notification. What it reported is kept in <registry>/watcher.state: started again (its Monitor
-                       expired), it prints what changed meanwhile and nothing twice.
+                       printed too. It exits when no worker in scope is live, after --max S, or when a newer watcher of
+                       the same session and repo started (one runs at a time in each). Run it with Claude Code's Monitor
+                       tool, which turns each stdout line into a notification. What it reported is kept in
+                       <registry>/watcher.<session hash>.<repo hash>.state, and for the workers this session started in
+                       watcher.<session hash>.session.state, which the session's watchers in other repos share: each
+                       change of such a worker is printed once, by one of them. Started again (its Monitor expired), a
+                       watcher prints what changed meanwhile and nothing twice. The first watcher of a session and repo
+                       also prints what ended with no watcher seeing it.
                        --wait without KEY is the same watcher but exits after the first poll that printed anything
                        (for a caller with no Monitor tool: a background command, run again each time it returns).
                        --wait KEY blocks until that worker needs you or ended (or --max S ran out), then prints its
@@ -73,7 +84,7 @@ Usage: tempo_fleet.py <command> ...
                        Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
                        is gone shows ORPHANED: `repair` takes it over.
-  answer KEY <text>    deliver your answer to the question the worker waits on: typed into its live session as
+  answer KEY <text>    (a KEY in scope, as for `resume`) deliver your answer to the question the worker waits on: typed into its live session as
                        `/tempo:resume <task> <text>`, or (headless, or the session ended) a new run with it.
                        On a RUNNING hc or tmux worker it is a new decision, sent as `resume` sends words (a headless
                        one refuses). After the status row it prints `SENT: <key> <n> chars to <backend>:<terminal>`
@@ -274,6 +285,86 @@ def log(key, msg):
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a", encoding="utf-8") as f:
         f.write(f"{stamp()} {msg}\n")
+
+
+# ---------------------------------------------------------------- scope (#269)
+
+SCOPE = None  # main() takes TEMPO_FLEET_SCOPE out of the environment into here; "all": a script acts for Jorge
+_REPO_IDS = {}  # path -> repo id, for this process: the watcher polls
+GIT_PICKS_REPO = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+
+
+def repo_id(path):
+    """What names the repo of `path`: the git common dir of the nearest parent with `.git` (the same for every
+    worktree and subfolder), else the nearest workspace root (.tempo/workspace.yaml), else the resolved path (also
+    when git fails)."""
+    path = str(path)
+    if path not in _REPO_IDS:
+        real = Path(path).expanduser().resolve()
+        got = real
+        for d in (real, *real.parents):
+            if (d / ".git").exists():
+                # no --path-format: git before 2.31 echoes the option and exits 0; a relative answer is from `d`
+                r = run(["git", "-C", str(d), "rev-parse", "--git-common-dir"], timeout=10,
+                        env={k: v for k, v in os.environ.items() if k not in GIT_PICKS_REPO})
+                if r.returncode == 0 and r.stdout.strip():
+                    got = (d / r.stdout.strip()).resolve()
+                break
+            if (d / ".tempo" / "workspace.yaml").is_file():
+                got = d
+                break
+        _REPO_IDS[path] = str(got)
+    return _REPO_IDS[path]
+
+
+def here():
+    try:
+        return os.getcwd()
+    except OSError:  # the folder was removed under a running watcher
+        return os.environ.get("PWD") or os.sep
+
+
+def same_repo(a, b):
+    """Two repo ids name one repo: equal, or the same folder on disk spelt differently (a case-insensitive disk keeps
+    the case a path was typed in). Only stats, so it opens nothing of another project."""
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def session_id():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
+def started_here(rec):
+    sid = session_id()
+    return bool(sid) and rec.get("started_by") == sid
+
+
+def in_scope(rec):
+    """Whether this session started the worker, or its repo is this folder's. Reads the record and repo ids only:
+    callers ask before they touch the worker's task."""
+    if started_here(rec):
+        return True
+    theirs = rec.get("repo_id") or (repo_id(rec["repo"]) if rec.get("repo") else None)
+    return bool(theirs) and same_repo(theirs, repo_id(here()))
+
+
+def allowed(rec):
+    return SCOPE == "all" or in_scope(rec)
+
+
+def load_allowed(key):
+    """The record of `status KEY`, `answer` and `resume`: exits for no worker, or another project's."""
+    rec = load(key)
+    if rec is None:
+        sys.exit(f"tempo_fleet: no worker {key}")
+    if not allowed(rec):
+        sys.exit(f"tempo_fleet: {key} belongs to another project: run this from {rec.get('repo')}")
+    return rec
 
 
 # ---------------------------------------------------------------- helpers
@@ -2001,6 +2092,8 @@ def cmd_start(a):
     request = " ".join(w for w in words if w not in ("--auto", "--autopilot", "--no-explain"))
     old = load(key)
     if old and old.get("status") not in ENDED:
+        if not allowed(old):
+            sys.exit(f"tempo_fleet: {key} is already in the fleet: another project uses that key; pick another one")
         sys.exit(f"tempo_fleet: {key} is already in the fleet ({old['status']}); `status {key}`, or `stop {key}` first")
     repo = Path(a.repo).expanduser().resolve()
     r = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"])
@@ -2041,7 +2134,7 @@ def cmd_start(a):
     rec = {"key": key, "repo": str(repo), "cwd": str(cwd), "request": request, "flow": a.flow, "lane": a.lane,
            "plan_only": a.plan_only, "after": after, "stack_on": a.stack_on, "backend": backend,
            "backend_why": why, "fleet": fleet, "cap": cap, "required_checks": required, "merge_wait_minutes": merge_wait,
-           "status": "QUEUED",
+           "started_by": session_id(), "repo_id": repo_id(repo), "status": "QUEUED",
            "reason": "starting", "created": now(), "runs": [], "session_id": None, "run_id": None}
     with Locked(key):
         tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
@@ -2070,15 +2163,28 @@ def watch_cmd(*args):
     return shlex.join(["python3", str(Path(__file__).resolve()), "status", *args])
 
 
-def watcher_pid():
-    """The pid of the fleet watcher (`status --watch`, or a fleet-wide `status --wait`) that runs now, else None: its
-    pid is alive and it wrote its heartbeat within the last minute (it writes one each poll, at most 15 s apart)."""
-    w = watch_file()
+def live_pid(w):
+    """The pid in watcher memory `w` when that watcher runs: its pid is alive and it wrote its heartbeat within the last
+    minute (it writes one each poll, at most 15 s apart). Else None."""
     if not w.get("pid") or not tempo_os.alive(w["pid"]):
         return None
     if now() - float(w.get("beat") or 0) > max(60.0, 4 * min(15.0, poll_seconds())):
         return None
     return w["pid"]
+
+
+def watcher_pid(rec=None):
+    """The pid of a fleet watcher (`status --watch`, or `status --wait` without KEY) that runs now and reports the worker
+    `rec`, else None: the one of this session and repo, else, for a worker this session started, this session's in any
+    repo (#269)."""
+    pid = live_pid(watch_file())
+    if pid or not (rec and started_here(rec)):
+        return pid
+    for f in sorted(home().glob(f"watcher.{short_hash(session_id())}.*.state")):
+        pid = live_pid(read_memory(f))
+        if pid and f != session_path():
+            return pid
+    return None
 
 
 def notify_line(key):
@@ -2112,11 +2218,16 @@ def sent_line(rec, words):
 
 
 def rearm_line(key):
-    """The NOTIFY line start, answer and resume print last: the one fleet-wide watcher reports every worker's changes
-    and survives answers and resumes, so the line only says whether it runs, and the whole command when it does not
-    (#200). Before, a notifier per worker fired once and had to be armed again after every answer (#183)."""
+    """The NOTIFY line start, answer and resume print last: a watcher (watcher_pid) reports each of the worker's
+    changes and survives answers and resumes, so the line only says whether it runs, and the whole command
+    when it does not (#200). Before, a notifier per worker fired once and had to be armed again after every answer
+    (#183). A worker that watcher would not report (#269) gets the repo to run one from."""
+    rec = load(key)
+    if rec and not in_scope(rec):
+        return (f"NOTIFY: {key} belongs to {rec.get('repo')}: run the fleet watcher from there with the Monitor tool "
+                f"(timeout_ms at its maximum; arm it again when it expires or exits): {watch_cmd('--watch')}")
     with Locked("watch"):  # the watcher decides to end under this lock, after a last look at the records
-        pid = watcher_pid()
+        pid = watcher_pid(rec)
     if pid:
         return f"NOTIFY: the fleet watcher (pid {pid}) reports {key}'s next change; nothing to start"
     return (f"NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; "
@@ -2125,22 +2236,72 @@ def rearm_line(key):
 
 # ---------------------------------------------------------------- the fleet watcher (#200)
 
+def short_hash(text):
+    return hashlib.sha256((text or "").encode()).hexdigest()[:16]
+
+
 def watch_path():
-    return home() / "watcher.state"  # not *.json: records() reads every *.json as a worker
+    """The watcher memory of this session and repo (#269): only a watcher of the same file takes over. It remembers the
+    workers in scope by repo; the ones this session started are in session_path()."""
+    # not *.json: records() reads every *.json as a worker
+    return home() / f"watcher.{short_hash(session_id())}.{short_hash(repo_id(here()))}.state"
 
 
-def watch_file():
+def session_path():
+    """What this session's watchers, in whatever repo, reported of the workers it started; None without a session id."""
+    return home() / f"watcher.{short_hash(session_id())}.session.state" if session_id() else None
+
+
+def read_memory(path):
     try:
-        return json.loads(watch_path().read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def _save_watch(w):
+def write_memory(path, data):
     home().mkdir(parents=True, exist_ok=True)
-    tmp = watch_path().with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(w, indent=1, sort_keys=True), encoding="utf-8")
-    tempo_os.replace(tmp, watch_path())
+    tmp = path.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    tempo_os.replace(tmp, path)
+
+
+def watch_file():
+    """Read and written under Locked("watch"), as the session file is."""
+    return read_memory(watch_path())
+
+
+def _save_watch(w):
+    write_memory(watch_path(), w)
+
+
+def session_file():
+    return read_memory(session_path()) if session_path() else {}
+
+
+def _save_session(s):
+    write_memory(session_path(), s)
+
+
+def new_watch():
+    """The memory of the first watcher of this session and repo (#269). It goes on from what the other watchers saw
+    (watcher.state, the one memory of an older fleet, included): an ended worker one of them saw is not reported again,
+    one that none saw is, and one that ended before the first of them is not. A worker this session started is never
+    taken as seen (the session file alone decides, and it is reported however early it ended)."""
+    others = []
+    for f in sorted(home().glob("watcher*.state")) if home().exists() else []:
+        try:
+            others.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    seen = {}
+    for rec in records():
+        if rec.get("status") not in ENDED or started_here(rec) or not allowed(rec):
+            continue
+        sig = watch_sig(rec, None, rec["status"])
+        if any((w.get("seen") or {}).get(rec["key"]) == sig for w in others):
+            seen[rec["key"]] = sig
+    return {"since": min((float(w["since"]) for w in others if w.get("since")), default=now()), "seen": seen}
 
 
 def shown_status(rec):
@@ -2169,19 +2330,36 @@ def worker_lines(rec, st, status=None):
     return out
 
 
-def watch_step(seen, since):
-    """One look at every worker: the lines to print for each one whose state changed into one the watcher reports
+def watch_step(seen, since, mine=None):
+    """One look at every worker in scope: the lines to print for each one whose state changed into one the watcher reports
     (WAITING with its question, BLOCKED, STALLED, ORPHANED, DONE with its PRs, FAILED, ABORTED), and whether any
     worker is still live. `seen` (key -> watch_sig) is updated in place. A worker the watcher never saw is reported
-    when it needs you, or when it ended after the watcher's memory began (`since`); one that ended before is not."""
+    when it needs you, when this session started it, or when it was started after the watcher's memory began
+    (`since`); another one that ended is not.
+
+    A worker this session started is remembered in the session file, which this session's other watchers share, not in
+    `seen`: its changes go into `mine` (key -> (sig, lines)) for record_mine to print and record. Without `mine` its
+    lines are returned with the others and nothing is recorded."""
     lines, live = [], False
-    recs = [settle_dropped(r) for r in records()]
+    recs = [settle_dropped(r) for r in records() if allowed(r)]
+    with Locked("watch"):
+        shared = session_file().get("seen") or {}
+    others = set()
     for rec in recs:
         key = rec["key"]
         st = task_state(rec) if rec.get("cwd") else None
         status = shown_status(rec)
         sig = watch_sig(rec, st, status)
         live = live or status not in ENDED
+        if started_here(rec):
+            if shared.get(key) != sig:
+                got = worker_lines(rec, st, status) if tells(status) else []
+                if mine is None:
+                    lines += got
+                else:
+                    mine[key] = (sig, got)
+            continue
+        others.add(key)
         prev = seen.get(key)
         seen[key] = sig
         if prev == sig or not tells(status):
@@ -2189,26 +2367,54 @@ def watch_step(seen, since):
         if prev is None and status in ENDED and float(rec.get("created") or 0) < since:
             continue
         lines += worker_lines(rec, st, status)
-    for key in set(seen) - {r["key"] for r in recs}:
+    for key in set(seen) - others:
         del seen[key]
     return lines, live
 
 
+def record_mine(mine):
+    """Call under Locked("watch"). Of the changes watch_step found for workers this session started: the lines of those
+    no other watcher of the session reported meanwhile and that still hold, whether one moved since that look (the next
+    poll looks again, so the watcher may not end yet), and the session memory with them recorded, else None without a
+    session id. It writes nothing: the caller saves the memory once the lines are printed, so a print that fails loses
+    no change."""
+    if not session_path():
+        return [], False, None
+    memory = session_file()
+    seen = memory.setdefault("seen", {})
+    lines, moved = [], False
+    for key, (sig, got) in mine.items():
+        if seen.get(key) == sig:
+            continue
+        rec = load(key)
+        if rec is None or watch_sig(rec, task_state(rec) if rec.get("cwd") else None, shown_status(rec)) != sig:
+            moved = True
+            continue
+        seen[key] = sig
+        lines += got
+    for key in list(seen):
+        rec = load(key)
+        if rec is None or not started_here(rec):
+            del seen[key]
+    return lines, moved, memory
+
+
 def watch(once=False, max_s=None):
-    """The fleet watcher. Every poll it prints the lines of each worker whose state changed (watch_step), flushed at
+    """The fleet watcher of this session and repo. Every poll it prints the lines of each worker whose state changed (watch_step), flushed at
     once: under Claude Code's Monitor tool each stdout line is a notification. It never exits on a change (once:
-    after the first poll that printed something, the fleet-wide `status --wait`). It exits when no worker is live,
-    when max_s ran out, or when a newer watcher took over. What it reported is kept in <registry>/watcher.state, so a
+    after the first poll that printed something, `status --wait` without KEY). It exits when no worker in scope is live,
+    when max_s ran out, or when a newer watcher of its scope took over. What it reported is kept in watch_path() and session_path(), so a
     watcher started again (after its Monitor expired, or a compaction) reports what changed meanwhile, and nothing
     twice."""
     me = os.getpid()
     deadline = now() + max_s if max_s else None
     with Locked("watch"):
         w = watch_file()
+        if "since" not in w:
+            w.update(new_watch())
         w.update(pid=me, beat=now())
-        w.setdefault("since", now())
-        w.setdefault("seen", {})
         _save_watch(w)
+    printed = False
     while True:
         w = watch_file()
         if w.get("pid") != me:
@@ -2216,24 +2422,30 @@ def watch(once=False, max_s=None):
             return 0
         seen = w.get("seen") or {}
         # outside the lock: the PR lines call gh (up to 10 s each), and start, answer and resume wait on this lock
-        lines, live = watch_step(seen, float(w.get("since") or 0))
+        mine = {}
+        lines, live = watch_step(seen, float(w.get("since") or 0), mine)
         with Locked("watch"):
             w = watch_file()
             if w.get("pid") != me:  # the newer watcher reports these changes from the memory it read
                 print(f"FLEET: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
                 return 0
+            own, moved, memory = record_mine(mine)
+            lines, live = lines + own, live or moved
             if lines:
                 print("\n".join(lines), flush=True)
+                printed = True
+            if memory is not None:
+                _save_session(memory)  # only now: these lines reached the reader
             w.update(seen=seen, beat=now())
             # A worker started or resumed since this poll read the records is live: its start or resume printed
             # that this watcher runs, so it must not end now (it is looked at again under the lock NOTIFY reads).
-            live = live or any(r.get("status") not in ENDED for r in records())
+            live = live or any(r.get("status") not in ENDED and allowed(r) for r in records())
             end = None
             if not live:
                 end = "FLEET: no worker is live; the watcher ends (a start or resume says to start it again)"
-            elif once and lines:
+            elif once and printed and not moved:  # a change that moved under the look is looked at first
                 end = ""
-            elif deadline and now() > deadline:
+            elif deadline and now() > deadline and not moved:
                 end = f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching"
             if end is not None:
                 w.update(pid=None, beat=None)  # from now on start, answer and resume say no watcher runs
@@ -2278,17 +2490,15 @@ def line_of(rec, st=None):
 def cmd_status(a):
     if a.watch or (a.wait and not a.key):
         if a.key:
-            sys.exit("tempo_fleet: --watch watches every worker; it takes no KEY (status --wait KEY waits on one)")
+            sys.exit("tempo_fleet: --watch watches every worker of this session and repo; it takes no KEY "
+                     "(status --wait KEY waits on one)")
         if a.json:
             sys.exit("tempo_fleet: --watch and --wait print lines, not --json")
         return watch(once=not a.watch, max_s=a.max)
     if a.wait:
         deadline = now() + a.max if a.max else None
         while True:
-            rec = load(a.key)
-            if rec is None:
-                sys.exit(f"tempo_fleet: no worker {a.key}")
-            rec = settle_dropped(rec)
+            rec = settle_dropped(load_allowed(a.key))
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
                 st = task_state(rec)
                 print(line_of(rec, st))
@@ -2305,10 +2515,7 @@ def cmd_status(a):
                 return 0
             time.sleep(min(15.0, poll_seconds(rec)))
     if a.key:
-        rec = load(a.key)
-        if rec is None:
-            sys.exit(f"tempo_fleet: no worker {a.key}")
-        rec = settle_dropped(rec)
+        rec = settle_dropped(load_allowed(a.key))
         st = task_state(rec)
         looks = pr_status(st)
         if a.json:
@@ -2333,7 +2540,7 @@ def cmd_status(a):
             print(waiting_line(rec, st))
         print(f"  log: {log_path(rec['key'])}")
         return 0
-    recs = [settle_dropped(r) for r in records()]
+    recs = [settle_dropped(r) for r in records() if allowed(r)]
     if a.json:
         out = []
         for r in recs:  # the task's state is read once per record: no gh call, a campaign reads `next` from it
@@ -2355,9 +2562,7 @@ def ensure_supervisor(key):
 
 
 def cmd_answer(a):
-    rec = load(a.key)
-    if rec is None:
-        sys.exit(f"tempo_fleet: no worker {a.key}")
+    rec = load_allowed(a.key)
     text = " ".join(a.text).strip()
     if not text:
         sys.exit("tempo_fleet: no answer")
@@ -2381,9 +2586,7 @@ def cmd_answer(a):
 
 
 def cmd_resume(a):
-    rec = load(a.key)
-    if rec is None:
-        sys.exit(f"tempo_fleet: no worker {a.key}")
+    rec = load_allowed(a.key)
     words = " ".join(a.words).strip() or None
     if rec["status"] == "QUEUED":
         sys.exit(f"tempo_fleet: {a.key} is queued: {rec.get('reason')}")
@@ -2557,6 +2760,8 @@ def main(argv=None):
     for name in ("request", "text", "words"):
         if hasattr(a, name):
             setattr(a, name, (getattr(a, name) or []) + tail)
+    global SCOPE
+    SCOPE = os.environ.pop("TEMPO_FLEET_SCOPE", None)  # before anything is spawned: no supervisor or worker has it
     if a.cmd == "_supervise":
         return supervise(a.key)
     return {"start": cmd_start, "status": cmd_status, "answer": cmd_answer, "resume": cmd_resume,
