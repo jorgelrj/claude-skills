@@ -86,6 +86,14 @@ class Contract(unittest.TestCase):
         self.assertIsInstance(body["at"], (int, float))
 
 
+class Ended(unittest.TestCase):
+    def test_dashboard_ended_lists_dropped(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        self.assertRegex(page, r"const ENDED = \[[^\]]*'DROPPED'")
+        logic = (PANEL / "logic.ts").read_text(encoding="utf-8")
+        self.assertRegex(logic, r"\['DONE', 'FAILED', 'ABORTED', 'DROPPED'\]\.includes\(t\.status\)")
+
+
 class ClaudeCli(unittest.TestCase):
     def setUp(self):
         if not notify_standin.real_tool("claude"):

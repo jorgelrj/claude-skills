@@ -22,9 +22,9 @@ Each task is judged once, in `tempo_dash.py`, so the page, `list`, the panel and
 
 | Section | A task goes here when |
 |---|---|
-| NEEDS YOU | it waits on you; it FAILED or was ABORTED (a worker ended with `/tempo:fleet stop` included; the reason reads `failed:` or `aborted:` and the task's next step); it is RUNNING but no live session holds it (`session gone: resume it`); or it ended, but its criteria are not all met, a follow-up is ready, or one of its PRs has red CI, a conflict, has fallen behind its base, or has changes requested. A workspace parent moves here when a child does. |
+| NEEDS YOU | it waits on you; it FAILED or was ABORTED (a worker ended with `/tempo:fleet stop` included; the reason reads `failed:` or `aborted:` and the task's next step); it is RUNNING but no live session holds it (`session gone: resume or drop it`); or it ended, but its criteria are not all met, a follow-up is ready, or one of its PRs has red CI, a conflict, has fallen behind its base, or has changes requested. A workspace parent moves here when a child does. |
 | RUNNING | it runs, and the session that held it is not known to be gone |
-| DONE | it ended and nothing above holds. A `/tempo:qa` or `/tempo:investigate` run with no PR counts as finished; a feature or bug task that ended without a PR gets a note, not a stop. |
+| DONE | it ended and nothing above holds. A DROPPED task (one given up on with `/tempo:drop`) is always here, with the reason `dropped: <why>`, whatever follow-up or PR it still carries; its chip reads `dropped`, not a failure. A `/tempo:qa` or `/tempo:investigate` run with no PR counts as finished; a feature or bug task that ended without a PR gets a note, not a stop. |
 
 | Chip | Reads |
 |---|---|

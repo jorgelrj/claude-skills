@@ -45,10 +45,46 @@ plugins/<plugin>/commands/, agents/             # slash commands and subagents, 
    `"source": "./plugins/<name>"`.
 4. Run `claude plugin validate .` and add a row to the table above.
 
-Bump a plugin's `version` in `plugin.json` when you change it. Installed copies
-only update when the version changes. A plugin with a `CHANGELOG.md` (tempo)
-gets an entry for each change under its `Unreleased` heading, which the bump
-renames to the new version.
+Give the new plugin a starting `version`; after that only a promotion changes it
+(see [Branches and releases](#branches-and-releases)).
+
+## Branches and releases
+
+- **`develop`** is where work lands. Every branch starts from `develop`
+  and every PR targets it (feature, fix, stacked, TEMPO task, fleet or campaign PRs).
+- **`main`** is the released state. Installed copies follow it (the marketplace
+  reads `main`, and TEMPO's update check reads `main`'s `plugin.json`), and only a
+  promotion moves it.
+
+A PR into `develop`:
+
+- never changes `version` in a `plugin.json`;
+- adds its lines under `## Unreleased` in the plugin's `CHANGELOG.md` (tempo), and
+  never adds a versioned heading.
+
+The `No version bump on develop` workflow fails a PR into `develop` that breaks either
+rule (`scripts/check-no-version-bump.sh origin/develop` runs the same check locally).
+
+### Promoting develop to main
+
+A promotion is manual: it runs when Jorge decides to release, never on a schedule
+or after a number of merges, and no agent starts one on its own. In a Claude Code
+session in this repo, run `/promote` (the project skill in `.claude/skills/promote`),
+which drives `scripts/promote.py`:
+
+1. `scripts/promote.py plan` checks that the tree is clean, that `develop` and
+   `main` match `origin`, and that `develop` already holds every commit of `main`
+   (else `scripts/promote.py sync` merges `main` into `develop` first). It lists, per
+   plugin changed since `main`, the commits, the bump and the next version, and the
+   `Unreleased` entries: the changelog of what is coming.
+2. The bump is one per plugin per promotion, from the Conventional Commits types of
+   its commits: `feat` → minor, anything else → patch, a breaking change (`type!:` or
+   `BREAKING CHANGE`) → major (minor while the version is `0.x`).
+3. `scripts/promote.py apply --title tempo="..."` commits the bump on `develop`
+   (`chore(release): tempo X.Y.Z`), renames `## Unreleased` to `## <title> (X.Y.Z)`
+   under a fresh empty `## Unreleased`, merges `develop` into `main` with `--no-ff`,
+   and fast-forwards `develop` to `main`, so the two branches never diverge.
+4. `git push origin develop main` publishes it.
 
 ## Versions and tags
 
@@ -59,8 +95,8 @@ folder this way) clone the repo at one of these tags instead of following a
 working tree.
 
 The `Tag plugin versions` workflow tags new versions when a `plugin.json`
-change lands on `main`. Add the version's `CHANGELOG.md` entry in the same
-commit as the bump. To tag by hand:
+change lands on `main`, so a promotion makes one tag per bumped plugin. To tag
+by hand:
 
 ```sh
 scripts/tag-plugin-versions.sh          # tag locally
@@ -75,6 +111,9 @@ Load a plugin straight from the working tree, with no install:
 claude --plugin-dir plugins/atlassian-multi
 claude --plugin-dir plugins/tempo
 ```
+
+Unreleased work is tested this way, from a checkout of `develop` (or of a
+branch off it); nothing publishes `develop` to installed copies.
 
 Or register this checkout as a local marketplace. Edits then show up at the
 next session start or after `/reload-plugins`:

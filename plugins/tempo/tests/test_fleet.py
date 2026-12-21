@@ -239,14 +239,16 @@ if d:
     open(os.path.join(d, "gh-calls.txt"), "a").write(json.dumps(a) + "\n")
     f = os.path.join(d, "gh.json")
     if os.path.exists(f):  # {"down": bool, "sleep": s, "prs": {url: {"state": S, "checks": [bucket, ...] | null,
-        #                                                          "checks_error": stderr}}}
+        #                                                          "checks_error": stderr, "view": {field: value}}}}
         s = json.load(open(f))
         time.sleep(s.get("sleep", 0))
         if s.get("down"):
             sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
         pr = s.get("prs", {}).get(a[2], {})
-        if a[:2] == ["pr", "view"]:
-            print(json.dumps({"state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
+        if a[:2] == ["pr", "view"]:  # "view": more fields of the PR, answered only when asked for, as gh does
+            want = a[a.index("--json") + 1].split(",") if "--json" in a else []
+            more = {k: v for k, v in pr.get("view", {}).items() if k in want}
+            print(json.dumps({**more, "state": pr.get("state", "OPEN"), "url": a[2]})); sys.exit(0)
         if a[:2] == ["pr", "checks"]:
             if pr.get("checks_error"):  # gh's generic failure: exit 1, nothing on stdout
                 sys.stderr.write(pr["checks_error"] + "\n"); sys.exit(1)
@@ -605,7 +607,7 @@ class Backend(Base):
         argv = tempo_fleet.worker_argv(rec, "/tempo:feature --auto x", headless=False)
         self.assertEqual(argv[:2], ["claude", "/tempo:feature --auto x"])  # the message before any variadic flag
         for pair in (["--model", "sonnet"], ["--effort", "medium"], ["--permission-mode", "bypassPermissions"],
-                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate"]):
+                     ["--session-id", "sid"], ["--disallowedTools", "ScheduleWakeup,CronCreate,AskUserQuestion"]):
             self.assertIn(pair, [argv[i:i + 2] for i in range(len(argv))])
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["enabledPlugins"], {"roast@x": False})  # tempo and the kept plugin stay on
@@ -633,6 +635,69 @@ class Backend(Base):
         plain = self.record(key="K-2", lane="M")  # a lane with no pin passes no --model or --effort
         self.assertNotIn("--model", tempo_fleet.worker_argv(plain, "m", False))
         self.assertNotIn("--effort", tempo_fleet.worker_argv(plain, "m", False))
+
+    def test_a_fleet_worker_cannot_open_the_question_dialog(self):
+        # #226, #233: a worker that asks with AskUserQuestion blocks on a dialog, and `answer` refuses it. Every
+        # worker the fleet starts, a fresh one or a resumed one, runs without the tool, so it stops only at the wait.
+        rec = self.record(lane="M")
+        for message in ("/tempo:feature --auto x", "/tempo:resume K-1 The campaign retries this task"):
+            for headless in (False, True):
+                argv = tempo_fleet.worker_argv(rec, message, headless)
+                self.assertIn("--disallowedTools", argv)
+                blocked = argv[argv.index("--disallowedTools") + 1].split(",")
+                self.assertIn("AskUserQuestion", blocked, f"{message!r} headless={headless}: {argv}")
+                self.assertTrue({"ScheduleWakeup", "CronCreate"} <= set(blocked))
+
+    def test_the_escalation_step_and_the_resume_reshow_exclude_fleet_workers_from_the_dialog(self):
+        # #226, #233: the orchestrator's dialog step (4.2 step 3.1) and resume's re-show of an open escalation
+        # (commands/resume.md step 5) must say a fleet worker never opens the dialog.
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        self.assertIn("fleet", step.lower(), step)
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "show me the open escalation's question" in x)
+        self.assertIn("fleet", reshow.lower(), reshow)
+
+    def test_a_fleet_worker_text_never_opens_the_dialog(self):
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        self.assertIn("TEMPO_FLEET", step)
+        self.assertIn("never opens the dialog", step)
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "show me the open escalation's question" in x)
+        self.assertIn("TEMPO_FLEET", reshow)
+
+    def test_resume_reshow_names_the_dialog_for_a_non_fleet_session(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        for word in ("step 3.1", "AskUserQuestion", "(Recommended)", "printenv TEMPO_FLEET", "$TEMPO_FLEET"):
+            self.assertIn(word, reshow)
+        self.assertTrue("GATE-EXPLAIN" in reshow or "Explain: PENDING" in reshow)
+
+    def test_resume_reshow_states_the_order_message_then_dialog_then_end(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        one, two, three = reshow.find("(1)"), reshow.find("(2)"), reshow.find("(3)")
+        self.assertTrue(0 <= one < two < three)
+        self.assertTrue(0 <= reshow.find("own text reply") < two)
+        self.assertTrue(0 <= reshow.find("TEMPO WAITING:") < two)
+        self.assertIn("AskUserQuestion", reshow[two:])
+        self.assertIn("end the turn", reshow[three:])
+        self.assertIn("same turn", reshow)
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        for word in ("after the message", "same turn", "end the turn"):
+            self.assertIn(word, step)
+
+    def test_resume_reads_a_retry_note_as_no_answer(self):
+        # #245: the campaign's retry words open with `retry:`, a note and never the answer to an open question
+        resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
+        step = next((x for x in resume if x.startswith("2.3 ")), "")
+        self.assertIn("retry:", step)
+        costly = next(x for x in resume if "no answer is given and the open stop is a COSTLY stop" in x)
+        self.assertIn("retry:", costly)
+        stuck = next(x for x in resume if "the open escalation is a CI-STUCK" in x)
+        self.assertIn("retry:", stuck)
 
     def test_a_worker_keeps_the_users_status_line_and_still_records_usage(self):
         import tempo_usage
@@ -914,6 +979,28 @@ class Hc(Base):
         self.set_hc("t1", status="idle")
         tempo_fleet.tick(tempo_fleet.load("K-1"))
         self.assertIsNone(tempo_fleet.load("K-1").get("answered"))
+
+    def test_a_retry_note_is_no_answer_to_the_open_question(self):
+        self.notifier_on()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "done", "turn": 3, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
+        tempo_fleet.tick(rec)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        note = "retry: The campaign retries this task after it failed: x. Find what failed and continue."
+        tempo_fleet.wake(tempo_fleet.load("K-1"), note)
+        self.assertEqual(self.hc()["sent"], [["t1", f"/tempo:resume T-001 {note}"]])
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNone(rec.get("answered"))
+        self.assertIsNone(rec.get("answer"))
+        tempo_fleet.wake(rec, "yes")
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNotNone(rec.get("answered"))
+        self.assertEqual(rec.get("answer"), "yes")
 
     def test_an_answer_that_starts_a_new_session_is_not_reported_again_either(self):
         self.notifier_on()
@@ -1795,6 +1882,351 @@ class Queue(Base):
         rec = self.until("D-4", {"FAILED"})
         self.assertIn("dependency: C-3 ended ABORTED", rec["reason"])
 
+    def test_an_orphaned_worker_whose_session_lives_keeps_its_slot(self):
+        # #223: three workers fill the cap (3), their supervisors die, their sessions keep running
+        terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
+                           "state": "live", "status": "working", "turn": 2, "screen": ""} for i in (1, 2, 3)}
+        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": terms}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", supervisor_pid=dead.pid)
+        self.assertTrue(all(tempo_fleet.orphaned(tempo_fleet.load(f"K-{i}")) for i in (1, 2, 3)))
+        q = self.record(key="Q-1", status="QUEUED")
+        why = tempo_fleet.slot_wait(q)
+        self.assertIsNotNone(why, "a 4th worker got a slot while 3 orphaned workers' sessions still run (cap 3)")
+        self.assertIn("slot: 3 of 3 tasks running", why)
+
+    def orphans(self, n=3, hc=None):
+        terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
+                           "state": "live", "status": "working", "turn": 2, "screen": ""} for i in range(1, n + 1)}
+        (self.fake / "hc.json").write_text(json.dumps({"next": n + 1, "sent": [], "terms": terms, **(hc or {})}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in range(1, n + 1):
+            self.record(key=f"K-{i}", terminal=f"t{i}", supervisor_pid=dead.pid)
+
+    def test_an_orphaned_worker_whose_session_ended_frees_its_slot(self):
+        self.orphans()
+        h = self.hc()
+        del h["terms"]["t1"]
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_worker_whose_terminal_is_another_runs_frees_its_slot(self):
+        self.orphans()
+        h = self.hc()
+        h["terms"]["t1"]["labels"]["tempo-fleet-run"] = "run0"
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_worker_that_cannot_be_probed_keeps_its_slot(self):
+        for fault in ("flaky", "down"):
+            with self.subTest(fault):
+                self.orphans(hc={fault: True})
+                self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+                why = tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED"))
+                self.assertIsNotNone(why)
+                self.assertIn("slot: 3 of 3 tasks running", why)
+
+    def test_an_orphaned_record_with_no_terminal_has_no_worker_and_frees_its_slot(self):
+        # its supervisor died after it took a slot (STARTING) and before the launch stored a terminal
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i, backend in enumerate(("hc", "tmux"), 1):
+            self.record(key=f"N-{i}", backend=backend, status="STARTING", supervisor_pid=dead.pid)
+            self.assertTrue(tempo_fleet.orphaned(tempo_fleet.load(f"N-{i}")))
+            self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load(f"N-{i}")), backend)
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED", fleet={
+            **tempo_fleet.DEFAULTS, "limit_wait_minutes": 0}, cap=2)))
+
+    def test_an_orphaned_worker_whose_terminal_exited_frees_its_slot(self):
+        # F-3: hc still lists the terminal, but its process ended (Hc.probe reads that as the session's end)
+        for state in ("exited", "finished"):
+            with self.subTest(state):
+                self.orphans()
+                h = self.hc()
+                h["terms"]["t1"]["state"] = state
+                (self.fake / "hc.json").write_text(json.dumps(h))
+                self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+                self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+                self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def tmux_orphans(self, live):
+        sess = {f"tempo-fleet-K-{i}": {"cwd": str(self.repo), "argv": [], "screen": "",
+                                       "opts": {"@tempo-fleet": f"K-{i}", "@tempo-fleet-run": "run1"}}
+                for i in (1, 2, 3) if i in live}
+        (self.fake / "tmux.json").write_text(json.dumps({"sessions": sess, "sent": [], "absent": False}))
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", backend="tmux", terminal=f"tempo-fleet-K-{i}", supervisor_pid=dead.pid)
+
+    def test_an_orphaned_tmux_worker_whose_session_is_gone_frees_its_slot(self):
+        self.tmux_orphans(live=(2, 3))
+        self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
+        self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_an_orphaned_tmux_worker_whose_session_lives_keeps_its_slot(self):
+        self.tmux_orphans(live=(1, 2, 3))
+        self.assertIn("slot: 3 of 3 tasks running", tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def test_the_slot_reason_names_the_orphaned_workers(self):
+        self.orphans()
+        self.assertEqual(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")),
+                         "slot: 3 of 3 tasks running (K-1, K-2, K-3)")
+
+    def test_an_orphaned_relaunch_record_keeps_its_slot_whatever_its_terminal_does(self):
+        # a RELAUNCH worker comes back by design (its old session may be gone): it still fills the cap
+        self.orphans()
+        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": {}}))
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", status="RELAUNCH", supervisor_pid=tempo_fleet.load("K-1")["supervisor_pid"])
+        self.assertIn("slot: 3 of 3 tasks running", tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+        # a RUNNING one whose terminal is gone frees it (the same setup, stored RUNNING)
+        for i in (1, 2, 3):
+            self.record(key=f"K-{i}", terminal=f"t{i}", status="RUNNING", supervisor_pid=tempo_fleet.load("K-1")["supervisor_pid"])
+        self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
+
+    def faulty(self, match, code, out=""):
+        """tempo_fleet.run, except that a command `match` accepts answers with exit `code` and `out` (127: a timeout)."""
+        real = tempo_fleet.run
+
+        def run(cmd, *a, **k):
+            if match(cmd):
+                return subprocess.CompletedProcess(cmd, code, out, "")
+            return real(cmd, *a, **k)
+        return mock.patch.object(tempo_fleet, "run", run)
+
+    def three_workers(self, backend):
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        if backend == "hc":
+            self.orphans()
+        elif backend == "tmux":
+            self.tmux_orphans(live=(1, 2, 3))
+        else:
+            for i in (1, 2, 3):
+                self.record(key=f"K-{i}", backend="headless", pid=os.getpid(), terminal=str(os.getpid()),
+                            session_id="sid", supervisor_pid=dead.pid)
+
+    def test_a_probe_that_could_not_ask_reads_the_worker_as_alive_and_one_that_answered_as_ended(self):
+        # F-2: run() turns a timeout or OSError into exit 127; only a positive answer frees a slot
+        is_ = lambda *w: (lambda cmd: list(cmd[:len(w)]) == list(w))  # noqa: E731
+        cases = [  # (name, backend, command matched, exit, output, worker alive)
+            ("hc garbled reply", "hc", is_("hc", "get"), 0, "not json", True),
+            ("hc reply that is no object", "hc", is_("hc", "get"), 0, "[1]", True),
+            ("hc timeout", "hc", is_("hc", "get"), 127, "", True),
+            ("hc terminal not_found", "hc", is_("hc", "get"), 1, '{"error": "not_found"}', False),
+            ("tmux has-session timeout", "tmux", is_("tmux", "has-session"), 127, "", True),
+            ("tmux show-options timeout", "tmux", is_("tmux", "show-options"), 127, "", True),
+            ("tmux has-session says no session", "tmux", is_("tmux", "has-session"), 1, "", False),
+            ("headless ps timeout", "headless", is_("ps"), 127, "", True),
+            ("headless ps answers nothing", "headless", is_("ps"), 0, "", True),
+            ("headless ps shows another process", "headless", is_("ps"), 0, "vim notes.txt\n", False),
+            ("headless ps says no such pid", "headless", is_("ps"), 1, "", False),
+        ]
+        for name, backend, match, code, out, alive in cases:
+            with self.subTest(name):
+                self.three_workers(backend)
+                with self.faulty(match, code, out):
+                    self.assertIs(tempo_fleet.worker_alive(tempo_fleet.load("K-1")), alive)
+                    why = tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED"))
+                if alive:
+                    self.assertIn("slot: 3 of 3 tasks running", why)
+                else:
+                    self.assertIsNone(why)
+
+    def test_the_default_tmux_probe_still_reads_a_failed_has_session_as_gone(self):
+        # the supervisor, wake, send, end and stop read it as before: only worker_alive asks strictly
+        self.tmux_orphans(live=(1, 2, 3))
+        rec = tempo_fleet.load("K-1")
+        with self.faulty(lambda c: c[:2] == ["tmux", "has-session"], 127):
+            self.assertIsNone(tempo_fleet.Tmux().info(rec))
+            with self.assertRaises(tempo_fleet.Unreachable):
+                tempo_fleet.Tmux().info(rec, strict=True)
+
+    def test_a_headless_worker_is_alive_while_its_pid_runs_its_session(self):
+        mine = self.record(key="H-1", backend="headless", pid=os.getpid(), session_id="sid")
+        with mock.patch.object(tempo_fleet.Headless, "ours", staticmethod(lambda r, **kw: True)):
+            self.assertTrue(tempo_fleet.worker_alive(mine))
+        with mock.patch.object(tempo_fleet.Headless, "ours", staticmethod(lambda r, **kw: False)):
+            self.assertFalse(tempo_fleet.worker_alive(mine))
+
+    def test_status_json_tells_an_orphaned_record_whether_its_worker_lives(self):
+        self.orphans(n=2)
+        h = self.hc()
+        del h["terms"]["t2"]
+        (self.fake / "hc.json").write_text(json.dumps(h))
+        self.record(key="R-1", status="DONE")  # ended: not orphaned
+        got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
+        self.assertIs(got["K-1"]["worker_alive"], True)
+        self.assertIs(got["K-2"]["worker_alive"], False)
+        one = json.loads(self.fleet("status", "K-2", "--json"))
+        self.assertIs(one["worker_alive"], False)
+        self.assertIs(json.loads(self.fleet("status", "K-1", "--json"))["worker_alive"], True)
+        self.assertNotIn("worker_alive", got["R-1"])
+
+    def parked(self, key="K-1", **fields):
+        """A headless worker stopped WAITING, no supervisor, its last run ended, its task DROPPED."""
+        d = self.task(key, tid=f"T-{key}")
+        st = json.loads((d / "state.json").read_text())
+        st.update(status="DROPPED", dropped={"why": "done elsewhere"})
+        (d / "state.json").write_text(json.dumps(st))
+        rec = self.record(key=key, backend="headless", status="WAITING", reason="a question", task=d.name, task_dir=str(d),
+                          **{"supervisor_pid": None, "runs": [{"start": time.time() - 9, "end": time.time() - 5}], **fields})
+        return d, rec
+
+    def status(self, key=None, as_json=False):
+        out = io.StringIO()
+        a = argparse.Namespace(key=key, json=as_json, watch=False, wait=False, max=None)
+        with mock.patch.object(sys, "stdout", out):
+            tempo_fleet.cmd_status(a)
+        return out.getvalue()
+
+    def test_parked_worker_of_dropped_task_ends_aborted(self):
+        self.parked("K-1")
+        with mock.patch.object(tempo_fleet, "finish", wraps=tempo_fleet.finish) as fin:
+            out = self.status()
+            rec = tempo_fleet.load("K-1")
+            self.assertEqual(rec["status"], "ABORTED")
+            self.assertEqual(rec["reason"], "dropped: done elsewhere")
+            self.assertTrue(rec["ended"])
+            self.assertNotIn("WAITING", out)
+            self.assertEqual(fin.call_count, 1)
+            self.status()
+            self.status("K-1", as_json=True)
+            self.status(as_json=True)
+            self.assertEqual(fin.call_count, 1)  # settled once
+        self.parked("K-2")
+        data = json.loads(self.status("K-2", as_json=True))
+        self.assertEqual((data["status"], data["reason"]), ("ABORTED", "dropped: done elsewhere"))
+        self.parked("K-3")
+        self.assertEqual({r["key"]: r["status"] for r in json.loads(self.status(as_json=True))}["K-3"], "ABORTED")
+        self.parked("K-4")
+        lines, _ = tempo_fleet.watch_step({}, 0)
+        self.assertEqual(tempo_fleet.load("K-4")["status"], "ABORTED")
+        self.assertFalse([l for l in lines if "K-4" in l and "WAITING" in l])
+
+    def test_parked_worker_left_alone_when_the_task_was_resumed_or_a_supervisor_lives(self):
+        d, rec = self.parked("R-1", resumed_from="DROPPED", resumed_at=time.time() + 60)
+        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        self.parked("L-1", supervisor_pid=os.getpid())
+        with mock.patch.object(tempo_fleet, "sup_alive", side_effect=lambda r: r["key"] == "L-1"), \
+                mock.patch.object(tempo_fleet, "finish") as fin:
+            self.status()
+            fin.assert_not_called()
+        self.assertEqual(tempo_fleet.load("R-1")["status"], "WAITING")
+        self.assertEqual(tempo_fleet.load("L-1")["status"], "WAITING")
+        self.parked("S-1")
+        tempo_fleet.update("S-1", status="STARTING")
+        with mock.patch.object(tempo_fleet, "sup_alive", side_effect=lambda r: r["key"] == "L-1"), \
+                mock.patch.object(tempo_fleet, "finish") as fin:
+            self.status()
+            fin.assert_not_called()
+
+    def test_after_dropped_dependency_fails(self):
+        self.parked("K-1")
+        self.record(key="J-1", status="QUEUED", after=["K-1"], runs=[])
+        with mock.patch.object(tempo_fleet, "launch") as launch:
+            tempo_fleet.queue_step(tempo_fleet.load("J-1"))
+            launch.assert_not_called()
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "ABORTED")
+        j = tempo_fleet.load("J-1")
+        self.assertEqual(j["status"], "FAILED")
+        self.assertEqual(j["reason"], "dependency: K-1 ended ABORTED")
+
+    def test_after_a_dependency_whose_task_is_dropped_fails_before_the_fleet_settles_it(self):
+        self.parked("K-1", supervisor_pid=os.getpid())
+        with mock.patch.object(tempo_fleet, "sup_alive", return_value=True):
+            ready, failed, why = tempo_fleet.dep_state("K-1")
+        self.assertEqual((ready, failed, why), (False, True, "K-1 ended ABORTED"))
+
+    def ledger_rows(self, key):
+        p = tempo_fleet.home() / "ledger.tsv"
+        return [l for l in p.read_text().splitlines() if f"\t{key}\t" in l] if p.exists() else []
+
+    def test_settle_dropped_claims_once(self):
+        old = self.parked("K-1")[1]  # the record as a second reader loaded it, before any call
+        with mock.patch.object(tempo_fleet, "tell") as tell:
+            first = tempo_fleet.settle_dropped(old)
+            second = tempo_fleet.settle_dropped(old)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
+        self.assertTrue(rec["ended"])
+        self.assertEqual(first["status"], "ABORTED")
+        self.assertEqual(second["status"], "ABORTED")
+        self.assertEqual(len(self.ledger_rows("K-1")), 1)
+        self.assertEqual(tell.call_count, 1)
+
+    def test_settle_dropped_settles_a_record_without_task_dir(self):
+        d_n = self.parked("N-1")[0]
+        tempo_fleet.update("N-1", task_dir=None, task=None)
+        d_w = self.parked("W-1")[0]
+        tempo_fleet.update("W-1", task_dir=None, task=None)
+        st = json.loads((d_w / "state.json").read_text())
+        st.pop("dropped")
+        st["status"] = "WAITING-ON-JORGE"
+        (d_w / "state.json").write_text(json.dumps(st))
+        try:
+            r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), "status"], capture_output=True, text=True,
+                               env={**self.env, "TEMPO_FLEET_NOTIFY": "0"}, timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail("tempo_fleet.py status hung: settle_dropped blocked on its own lock")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        n = tempo_fleet.load("N-1")
+        self.assertEqual((n["status"], n["reason"], n["task_dir"]), ("ABORTED", "dropped: done elsewhere", str(d_n)))
+        self.assertEqual(len(self.ledger_rows("N-1")), 1)
+        w = tempo_fleet.load("W-1")
+        self.assertEqual((w["status"], w["task_dir"]), ("WAITING", str(d_w)))
+
+    def test_settle_dropped_takes_no_fleet_lock_inside_its_hold(self):
+        held = set()
+        real = tempo_fleet.Locked
+
+        class Watched(real):
+            def __enter__(me):
+                if held:
+                    raise AssertionError(f"Locked({me.name}) taken inside Locked({sorted(held)})")
+                held.add(me.name)
+                return real.__enter__(me)
+
+            def __exit__(me, *exc):
+                held.discard(me.name)
+                return real.__exit__(me, *exc)
+
+        self.parked("L-1")
+        old1 = tempo_fleet.update("L-1", task_dir=None, task=None)
+        old2 = self.parked("L-2")[1]
+        with mock.patch.object(tempo_fleet, "Locked", Watched), mock.patch.object(tempo_fleet, "tell"):
+            tempo_fleet.settle_dropped(old1)
+            tempo_fleet.settle_dropped(old2)
+        self.assertEqual(tempo_fleet.load("L-1")["status"], "ABORTED")
+        self.assertEqual(tempo_fleet.load("L-2")["status"], "ABORTED")
+
+    def test_settle_dropped_keeps_an_answer_or_resume_landing_first(self):
+        old_a = self.parked("A-1")[1]
+        tempo_fleet.wake(tempo_fleet.load("A-1"), "go", by_you=True)  # headless: records RELAUNCH with the words
+        kept_a = {k: tempo_fleet.load("A-1").get(k) for k in ("status", "reason", "pending")}
+        d, old_r = self.parked("R-2")
+        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        tempo_fleet.update("R-2", resumed_from="DROPPED", resumed_at=time.time() + 60)
+        kept_r = {k: tempo_fleet.load("R-2").get(k) for k in ("status", "reason", "pending")}
+        old_t = self.parked("T-2")[1]
+        tempo_fleet.update("T-2", stop=True)
+        kept_t = {k: tempo_fleet.load("T-2").get(k) for k in ("status", "reason", "pending")}
+        self.assertEqual(kept_a["status"], "RELAUNCH")
+        with mock.patch.object(tempo_fleet, "tell") as tell:
+            for key, old, kept in (("A-1", old_a, kept_a), ("R-2", old_r, kept_r), ("T-2", old_t, kept_t)):
+                tempo_fleet.settle_dropped(old)
+                self.assertEqual({k: tempo_fleet.load(key).get(k) for k in ("status", "reason", "pending")}, kept, key)
+                self.assertEqual(self.ledger_rows(key), [], key)
+        tell.assert_not_called()
+
     def test_a_usage_limit_holds_the_queue(self):
         self.record(key="L-1", status="LIMIT", limit_until=time.time() + 600)
         rec = self.record(key="Q-1", status="QUEUED")
@@ -1820,6 +2252,20 @@ class Stop(Base):
         self.assertFalse(tempo_fleet.sup_alive({**rec, "supervisor_pid": rec.get("supervisor_pid")}))
         self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
         self.assertIn("already ABORTED", self.fleet("stop", "PD-7"))
+
+    def test_finish_dropped_task_records_aborted(self):
+        d = self.task("PD-8")
+        self.state("set", d, "--status", "RUNNING")
+        st = json.loads((d / "state.json").read_text())
+        st.update(status="DROPPED", dropped={"why": "gone stale"})
+        rec = self.record(key="PD-8", backend="headless", task="T-001", task_dir=str(d))
+        self.assertIn("DROPPED", tempo_fleet.TASK_ENDED)
+        tempo_fleet.finish(rec, st)
+        rec = tempo_fleet.load("PD-8")
+        self.assertEqual(rec["status"], "ABORTED")
+        self.assertEqual(rec["reason"], "dropped: gone stale")
+        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
+        self.assertNotIn("DROPPED", (tempo_fleet.home() / "ledger.tsv").read_text())
 
     def test_an_orphan_shows_and_repair_takes_it_over(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
@@ -2238,6 +2684,18 @@ class PrStatus(Base):
             {"url": "https://github.com/o/app/pull/6", "state": "OPEN", "ci": "pending"}])
         self.assertIn("  PR: https://github.com/o/app/pull/6  state OPEN  ci pending", self.fleet("status", "WS"))
 
+    def test_the_status_list_gives_each_record_the_tasks_next_line_with_no_gh_call(self):
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--next", "CI-WAIT: green, waiting on merge")
+        self.record(key="K-1", status="RUNNING", task="T-001", task_dir=str(d))
+        self.record(key="K-2", status="RUNNING", cwd="", task=None, task_dir=None)
+        self.gh(down=True)
+        got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
+        self.assertEqual(got["K-1"]["task_next"], "CI-WAIT: green, waiting on merge")
+        self.assertIsNone(got["K-2"]["task_next"])
+        self.assertIn("task_next", got["K-2"])
+        self.assertNotIn("pr_status", got["K-1"])
+
     def test_a_task_with_several_prs_of_its_own_lists_each(self):
         a, b = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"
         st = {"pr": a, "prs": [{"url": a}, {"url": b}]}
@@ -2299,6 +2757,29 @@ class PrStatus(Base):
             self.assertEqual(tempo_fleet.pr_look("https://github.com/o/r/pull/7"),
                              {"url": "https://github.com/o/r/pull/7", "state": "?", "ci": "?"})
         self.assertEqual(self.gh_calls(), [])
+
+    def test_the_pr_line_shows_a_conflict_behind_and_a_changes_request(self):
+        # #239, #221: `ci green` alone read as "waiting on merge"; the line must name what blocks the merge
+        a, b = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/8"
+        self.gh(prs={a: {"state": "OPEN", "checks": ["pass"], "view": {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+                                                                        "reviewDecision": "CHANGES_REQUESTED"}},
+                     b: {"state": "OPEN", "checks": ["pass"], "view": {"mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND",
+                                                                        "reviewDecision": "REVIEW_REQUIRED"}}})
+        self.done(a, key="K-1")
+        d = self.task("K-2", tid="T-002")
+        self.state("set", d, "--pr", b)
+        self.record(key="K-2", status="DONE", task="T-002", task_dir=str(d))
+        line = self.fleet("status", "--wait", "K-1").splitlines()[1]
+        self.assertTrue(line.startswith(f"  PR: {a}  state OPEN  ci green"), line)  # the prefix readers parse stays
+        self.assertIn("conflicts", line)
+        self.assertIn("review changes-requested", line)
+        line = self.fleet("status", "--wait", "K-2").splitlines()[1]
+        self.assertTrue(line.startswith(f"  PR: {b}  state OPEN  ci green"), line)
+        self.assertIn("behind", line)
+        look = json.loads(self.fleet("status", "K-1", "--json"))["pr_status"][0]
+        self.assertIn("conflict", json.dumps(look).lower())
+        self.assertIn("changes", json.dumps(look).lower())
+        self.assertIn("behind", json.dumps(json.loads(self.fleet("status", "K-2", "--json"))["pr_status"][0]).lower())
 
     def test_no_pr_no_gh_call(self):
         self.done()
@@ -2426,6 +2907,42 @@ class StateMachine(Base):
         (p / "state.json").write_text(json.dumps(st))
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
         self.assertEqual(tempo_fleet.dep_state("WS")[:2], (True, False))
+
+    def test_a_headless_workspace_parent_watches_with_green_max_from_the_config(self):
+        ws, p, c = self.workspace()
+        fake_ci = self.tmp / "fake_ci.py"
+        fake_ci.write_text("import json, os, sys\nopen(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a')"
+                           ".write(json.dumps(sys.argv[1:]) + '\\n')\nprint('RED: lint failed')\n")
+        for minutes, want in ((10, ["--green-max", "600"]), (0, None), (None, None)):
+            (self.fake / "ci-calls.jsonl").unlink(missing_ok=True)
+            fields = {} if minutes is None else {"merge_wait_minutes": minutes}  # a record from before the key: off
+            rec = self.record(key="WS", backend="headless", status="CI-WAIT", repo=str(ws), cwd=str(ws), task="W-1",
+                              task_dir=str(p), runs=[{"start": 1, "end": 2}], **fields)
+            st = json.loads((p / "state.json").read_text())
+            with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), mock.patch.object(tempo_fleet, "wake", lambda *a, **k: None):
+                tempo_fleet.ci_step(rec, st)
+            (call,) = [json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines()]
+            if want:
+                self.assertEqual(call[call.index("--green-max"):call.index("--green-max") + 2], want)
+            else:
+                self.assertNotIn("--green-max", call)
+
+    def test_a_parked_workspace_parent_names_the_child_pr_that_waits_on_the_merge(self):
+        r1, r2 = self.tmp / "r1", self.tmp / "r2"
+        for d, state in ((r1, {"status": "DONE", "stage": "DONE",
+                               "prs": [{"url": "https://github.com/o/r1/pull/5", "state": "MERGED", "main": True}]}),
+                         (r2, {"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": str(r2 / "pr.md"),
+                               "prs": [{"url": "https://github.com/o/r2/pull/8", "state": "OPEN", "main": True}]})):
+            d.mkdir()
+            (d / "state.json").write_text(json.dumps(state))
+        nxt = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
+        st = {"flow": "WORKSPACE", "status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md", "prs": [],
+              "next": nxt, "children": {"r1": {"folder": str(r1)}, "r2": {"folder": str(r2)}}}
+        self.assertEqual(tempo_fleet.pr_of(st), "https://github.com/o/r1/pull/5")  # pr_of is the first child's, as before
+        rec = self.record(key="WS", backend="headless", status="CI-WAIT", task="W-1")
+        text = tempo_fleet.wait_text(rec, st)
+        self.assertTrue(text.startswith("PR https://github.com/o/r2/pull/8 waits on you (a merge or an approval)"), text)
+        self.assertNotIn("r1/pull/5", text)
 
     def test_a_workspace_parent_whose_child_is_inside_a_round_is_not_parked(self):
         ws, p, c = self.workspace(child_next="CI round 1: fix F-1 in WO-01")

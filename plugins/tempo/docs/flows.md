@@ -53,7 +53,7 @@ Triage sizes the task from the request; Explore re-sizes it from the files it ac
 
 ## Where you are needed
 
-Every stop comes with a recommended answer, so "yes" is always enough. A stop is its own message whose first line is `TEMPO WAITING: <task-id> <stage> <file>`; it is asked in a dialog too when the session has one. Answer in the session, or later with `/tempo:resume <task-id> <answer>`. While a task waits, its servers and emulators are stopped.
+Every stop comes with a recommended answer, so "yes" is always enough. A stop is its own message whose first line is `TEMPO WAITING: <task-id> <stage> <file>`; it is asked in a dialog too when the session has one (never in a fleet worker: answer it with `/tempo:fleet answer`). Answer in the session, or later with `/tempo:resume <task-id> <answer>`. While a task waits, its servers and emulators are stopped.
 
 ### Gates
 
@@ -79,7 +79,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | MISSING-SOURCE | a linked ticket, design, doc or asset the work depends on cannot be opened | share it, name a stand-in per item, or drop those items |
 | CI-STUCK | CI-WAIT ran out of rounds, or the PR cannot move without a person | fix or merge, raise the CI round limit, or end the task |
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
-| REPRO-TEST | the reproduction test changed in a way the guard cannot judge | accept its current content, or treat the change as a finding |
+| REPRO-TEST | the reproduction test changed in a way the guard cannot judge (the guard compares the reproduction test's own source, a test source hash, and falls back to the file blob for a non-Python test or a test it cannot find) | accept its current content, or treat the change as a finding |
 | COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
 | AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6) | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |

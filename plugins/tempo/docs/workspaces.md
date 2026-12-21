@@ -47,7 +47,7 @@ Children start together, up to `limits.max_parallel_children` at once (default 2
 
 ## When a child stops
 
-A child whose base sync stopped, or that ended FAILED or ABORTED, holds back its blocks-start dependents and joint QA. Once every other child has a draft PR or waits on its own stop, the parent raises CHILD-STOPPED: fix and resume the child, drop it and its dependents from the plan, or abort the workspace task.
+A child whose base sync stopped, or that ended FAILED, ABORTED or DROPPED, holds back its blocks-start dependents and joint QA. A resume of the parent skips a dropped child; only `/tempo:resume <child> revive` brings it back. Once every other child has a draft PR or waits on its own stop, the parent raises CHILD-STOPPED: fix and resume the child, drop it and its dependents from the plan, or abort the workspace task.
 
 ## A second PR without a workspace
 

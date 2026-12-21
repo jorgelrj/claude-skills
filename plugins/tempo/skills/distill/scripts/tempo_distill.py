@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """TEMPO distill: carry session rules forward in .tempo/rules.md and clear finished session folders.
 
-Standard library only, plus `gh` to read a PR's state. Only this script writes .tempo/rules.md
+Standard library only, plus `gh` to read a PR's state and, for a DROPPED folder a fleet worker names,
+`tempo_fleet.py status <K>` as a subprocess. Only this script writes .tempo/rules.md
 and only it deletes or archives a session folder.
 
 Usage: tempo_distill.py <command> --repo R [args]
@@ -19,6 +20,9 @@ Usage: tempo_distill.py <command> --repo R [args]
                                          checks every task again and refuses the whole call (exit 1, nothing
                                          changes) when a --task is not ELIGIBLE, or an --abandoned is KEPT
                                          (--abandoned needs --archive: it is never deleted);
+                                         NOT-ARCHIVED <id>: fleet worker <K> <STATUS> (exit 1, that folder and its
+                                         record stay, the others go on) for a DROPPED task whose fleet worker
+                                         is still not ended after `tempo_fleet.py status <K> --json` settled it;
                                          deletes the folders, or moves them to .tempo/archive/<id> with an
                                          .archived stamp, and removes their task-registry records
                                          (~/.cache/tempo/tasks, see tempo_procs.py). Clears the DUE mark, so
@@ -49,7 +53,7 @@ Eligibility. A session is ELIGIBLE only when all of these hold:
   - it is not a child whose parent is under the same .tempo and KEPT, and no child under the same
     .tempo is KEPT (a parent and its slices go together).
 Abandoned. With --abandoned-after D above 0, a session that never shipped and that nothing has written
-for D days is ABANDONED instead of KEPT: FAILED or ABORTED, its PR closed without merge, or DONE with no PR.
+for D days is ABANDONED instead of KEPT: FAILED, ABORTED or DROPPED (reason `dropped: <why>`), its PR closed without merge, or DONE with no PR.
 It still needs no linked worktree, and it goes with its parent and slices (KEPT beats ABANDONED beats
 ELIGIBLE). A running task, an open PR and a PR state gh cannot read are KEPT at any age.
 Everything else is KEPT with the reason. gh missing or failing keeps the task.
@@ -82,6 +86,8 @@ MAX_LEARNED = 20
 MARK = ".distill-due"
 STAMP = ".archived"
 DAY = 86400
+FLEET_ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}  # tempo_fleet.ENDED
+FLEET = Path(__file__).resolve().parents[2] / "orchestrator" / "scripts" / "tempo_fleet.py"
 RANK = {"ELIGIBLE": 0, "ABANDONED": 1, "KEPT": 2}
 
 
@@ -90,19 +96,57 @@ def registry_dir():
     return Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo") / "tasks"
 
 
-def unregister(folder):
-    """Remove every registry record that points at `folder` or inside it. Returns how many. Never raises."""
+def unregister(folder, removed=None):
+    """Remove every registry record that points at `folder` or inside it. Returns how many. Never raises.
+    When `removed` is a list, each removed record is appended to it as (file name, text)."""
     folder = Path(folder).resolve()
     reg, n = registry_dir(), 0
     for f in (reg.glob("*.json") if reg.is_dir() else []):
         try:
-            d = Path(json.loads(f.read_text(encoding="utf-8"))["dir"]).resolve()
+            text = f.read_text(encoding="utf-8")
+            d = Path(json.loads(text)["dir"]).resolve()
             if d == folder or folder in d.parents:
                 f.unlink()
                 n += 1
+                if removed is not None:
+                    removed.append((f.name, text))
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return n
+
+
+def archive_folder(repo, d):
+    """Move task folder d to <repo>/.tempo/archive/<name> (-2, -3 on a clash), stamp it .archived and remove its
+    registry records. Returns the destination. When the move fails, the records are written back (the folder is
+    still where it was), `FAILED <name>: <error>` is printed and the exception is raised again."""
+    d = Path(d)
+    removed = []
+    unregister(d, removed)  # the tag is the folder's path: a moved folder would leave its record stale
+    try:
+        dest = tempo(repo) / "archive" / d.name
+        n = 2
+        while dest.exists():
+            dest = tempo(repo) / "archive" / f"{d.name}-{n}"
+            n += 1
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(d), str(dest))
+    except (OSError, shutil.Error) as e:
+        reg = registry_dir()
+        for name, text in removed:
+            try:
+                reg.mkdir(parents=True, exist_ok=True)
+                (reg / name).write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+        print(f"FAILED {d.name}: {e}")
+        raise
+    try:
+        (dest / STAMP).write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n",
+                                  encoding="utf-8")
+    except OSError as e:  # the folder is already in the archive: its records stay removed, nothing points at the old path
+        print(f"FAILED {d.name}: moved to {dest} but not stamped: {e}")
+        raise
+    return dest
 
 
 def tempo(repo):
@@ -164,7 +208,10 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
         return "KEPT", "no readable state.json"
     stage, status = s.get("stage"), s.get("status")
     unshipped = None  # the reason, when the task ended without shipping
-    if status in ("FAILED", "ABORTED"):
+    if status == "DROPPED":
+        why = (s.get("dropped") or {}).get("why") if isinstance(s.get("dropped"), dict) else None
+        unshipped = f"dropped: {why}" if why else "dropped"
+    elif status in ("FAILED", "ABORTED"):
         unshipped = f"status {status}: never shipped, can be resumed"
     elif stage != "DONE" and status != "DONE":
         return "KEPT", f"running: stage {stage}, status {status}"
@@ -309,6 +356,40 @@ def cmd_list(repo, abandon_days, as_json):
     return 0
 
 
+def fleet_block(d, s):
+    """Settle the fleet worker record that names folder d through `tempo_fleet.py status <K> --json`;
+    `fleet worker <K> <STATUS>` when one is still not ended. Never writes a fleet record itself."""
+    fleet = registry_dir().parent / "fleet"
+    keys = [s["fleet"]] if isinstance(s.get("fleet"), str) and s["fleet"] else []
+    d = Path(d).resolve()
+    for f in sorted(fleet.glob("*.json")) if fleet.is_dir() else []:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec["key"] not in keys:
+                keys.append(rec["key"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+
+    def status(k):
+        try:
+            rec = json.loads((fleet / f"{k}.json").read_text(encoding="utf-8"))
+            return rec.get("status") if isinstance(rec, dict) else None
+        except (OSError, ValueError):
+            return None
+    for k in keys:
+        if not isinstance(k, str) or not (fleet / f"{k}.json").is_file() or status(k) in FLEET_ENDED:
+            continue
+        try:
+            subprocess.run([sys.executable, str(FLEET), "status", k, "--json"], capture_output=True, text=True,
+                           timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        after = status(k)
+        if after not in FLEET_ENDED:
+            return f"fleet worker {k} {after}"
+    return None
+
+
 def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
     if abandoned and (abandon_days <= 0 or not archive):
         print("REFUSED: --abandoned needs --abandoned-after D above 0 (distill.abandoned_after_days) and --archive:"
@@ -328,25 +409,29 @@ def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
         print("Nothing was changed.")
         return 1
     root = tempo(repo)
+    failed = False
     for t in dict.fromkeys(tasks + abandoned):
         d = rows[t][0]
-        unregister(d)  # the tag is the folder's path: a moved or deleted folder leaves its record stale
         if archive:
-            dest = root / "archive" / t
-            n = 2
-            while dest.exists():
-                dest = root / "archive" / f"{t}-{n}"
-                n += 1
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(d), str(dest))
-            (dest / STAMP).write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n",
-                                      encoding="utf-8")
+            st = load(d) or {}
+            if st.get("status") == "DROPPED":
+                why = fleet_block(d, st)
+                if why:
+                    print(f"NOT-ARCHIVED {t}: {why}")
+                    failed = True
+                    continue
+            try:
+                dest = archive_folder(repo, d)
+            except (OSError, shutil.Error):
+                failed = True  # archive_folder printed the FAILED line and registered the folder again
+                continue
             print(f"ARCHIVED {t} -> {dest}")
         else:
+            unregister(d)  # the tag is the folder's path: a deleted folder leaves its record stale
             shutil.rmtree(d)
             print(f"DELETED {t}")
     (root / MARK).unlink(missing_ok=True)
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_due(repo, threshold, mark):

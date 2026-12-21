@@ -584,6 +584,12 @@
           "maximum": 3650,
           "description": "Days with no write to a session folder before /tempo:distill offers a session that never shipped (FAILED, ABORTED, PR closed without merge, DONE with no PR) in its own list, archived only with Jorge's explicit approval. 0 never offers them."
         },
+        "stale_after_days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650,
+          "description": "Days with no write to a task folder before /tempo:stale counts the task as idle. 0 turns the idle evidence off; a closed ticket, merged PR or gone branch still counts."
+        },
         "archive_days": {
           "type": "integer",
           "minimum": 0,
@@ -693,6 +699,11 @@
           "minimum": 0,
           "maximum": 10,
           "description": "Above 0, the task waits on the PR after SHIP (stage CI-WAIT): it fixes red checks and blocking review findings in plain commits, at most this many rounds, and ends only when the PR is merged. TEMPO never merges. 0 (default): the task ends when the PR opens."
+        },
+        "merge_wait_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Workspace tasks with limits.ci_rounds above 0: the watch of a child PR that is green, approved (or needing no review), mergeable and not behind its base ends `TIMEOUT: green` after this many minutes, and the parent then parks WAITING-ON-JORGE at pr.md until the merge (orchestrator 6.8.1). A repo whose auto-merge takes longer than this raises a merge alert the bot then answers. 0 turns it off: the watch runs to its 60-minute limit. Default 10."
         },
         "order_check": {
           "type": "boolean",

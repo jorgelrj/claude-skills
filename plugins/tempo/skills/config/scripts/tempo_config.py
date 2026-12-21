@@ -135,7 +135,9 @@ Commands:
   sync    start|pr|merged --text REQUEST [--task DIR] [--check]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
-                                         via gh and its Projects board). Prints ASSIGNED:/MOVED:/WARN:/SYNC: OFF
+                                         via gh and its Projects board). A card already in the event's status
+                                         is read first and left alone: SYNC: OK (already in <status>), no move.
+                                         Prints ASSIGNED:/MOVED:/WARN:/SYNC: OK/SYNC: OFF
                                          lines and exits 0 whatever the tracker answers. --task records in the
                                          task's state that the sync ran (a RECORDED: line): tempo_state.py
                                          refuses BUILD, SLICES and REPOS without a due start sync recorded.
@@ -690,6 +692,47 @@ def read_ticket(cfg, cwd, key):
     return 1, f"TICKET-READ: FAILED no reader for tracker type {tr['type']}"
 
 
+JIRA_CLOSED = {"done", "closed", "resolved", "cancelled", "won't do"}
+
+
+def ticket_state(cfg, cwd, task_id):
+    """One TICKET-STATE line for the task's ticket; every failure to read it is UNKNOWN, never an error exit."""
+    tid = task_id.strip()
+    if LOCAL_ID.fullmatch(tid):
+        return f"TICKET-STATE: NONE {tid}"
+    plain = tid.lstrip("#")
+    key, tr = None, None
+    for form in dict.fromkeys([plain, re.sub(r"-\d+$", "", plain)]):
+        for text in (form, "#" + form):  # a capture-group pattern drops the # it matched with
+            k, t = find_ticket(cfg, text)
+            if k == form:  # a hit for another key (a longer id, a digit inside) is no match
+                key, tr = k, t
+                break
+        if key:
+            break
+    if not key or tr.get("type") == "none":
+        return f"TICKET-STATE: NONE {tid}"
+    try:
+        if tr["type"] == "github":
+            state = (json.loads(_run(["gh", "issue", "view", key.lstrip("#"), "--json", "state"], cwd)).get("state") or "").strip()
+            if not state:
+                return f"TICKET-STATE: UNKNOWN {key} gh gave no state"
+            return f"TICKET-STATE: {key} {'CLOSED' if state.upper() == 'CLOSED' else 'OPEN'} {state}"
+        if tr["type"] == "jira":
+            atl = atl_script()
+            if not atl:
+                return f"TICKET-STATE: UNKNOWN {key} atlassian-multi is not installed"
+            body = _run([sys.executable, str(atl), "jira", "get", key], cwd)
+            m = re.search(r"^type: .*?\| status: (.*?) \| priority: ", body, re.M)
+            if not m:
+                return f"TICKET-STATE: UNKNOWN {key} atl printed no status line"
+            status = m.group(1).strip()
+            return f"TICKET-STATE: {key} {'CLOSED' if status.lower() in JIRA_CLOSED else 'OPEN'} {status}"
+    except Exception as e:
+        return f"TICKET-STATE: UNKNOWN {key} {' '.join(str(e).split()) or type(e).__name__}"
+    return f"TICKET-STATE: UNKNOWN {key} no reader for tracker type {tr['type']}"
+
+
 def github_move(cwd, number, project, status):
     owner, num = project.rsplit("/", 1)
     url = _run(["gh", "issue", "view", number, "--json", "url", "-q", ".url"], cwd).strip()
@@ -705,6 +748,22 @@ def github_move(cwd, number, project, status):
         raise RuntimeError(f"no status '{status}' on {project}; it has: " + ", ".join(o["name"] for o in field["options"]))
     _run(["gh", "project", "item-edit", "--id", item, "--project-id", pid, "--field-id", field["id"],
           "--single-select-option-id", opt["id"]], cwd)
+
+
+def github_status(cwd, number, project):
+    """The Status option name the issue's item has on the Projects board, or None when it is not on the board
+    or has no status."""
+    owner, num = project.rsplit("/", 1)
+    url = _run(["gh", "issue", "view", number, "--json", "url", "-q", ".url"], cwd).strip()
+    items = json.loads(_run(["gh", "project", "item-list", num, "--owner", owner, "--format", "json", "--limit", "1000"], cwd))["items"]
+    item = next((i for i in items if (i.get("content") or {}).get("url") == url), None)
+    return (item or {}).get("status") or None
+
+
+def jira_status(base, key, cwd):
+    """The card's current status name, or None when the read shows none."""
+    body = json.loads(_run(base + ["get", key, "--json", "--fields", "status"], cwd))
+    return (((body.get("fields") or {}).get("status") or {}).get("name")) or None
 
 
 def sync_ticket(cfg, cwd, event, text, check=False):
@@ -727,10 +786,12 @@ def sync_ticket(cfg, cwd, event, text, check=False):
         base = [sys.executable, str(atl), "jira"]
         assign = lambda: _run(base + ["assign", key, "me"], cwd)
         move = lambda: _run(base + ["move", key, status], cwd)
+        current = lambda: jira_status(base, key, cwd)
     else:
         assign = lambda: _run(["gh", "issue", "edit", key, "--add-assignee", "@me"], cwd)
         project = sync.get("project")
         move = lambda: github_move(cwd, key, project, status) if project else None
+        current = lambda: github_status(cwd, key, project) if project else None
     if event == "start" and sync.get("assign"):
         try:
             assign(); out.append(f"ASSIGNED: {key} to you")
@@ -740,6 +801,13 @@ def sync_ticket(cfg, cwd, event, text, check=False):
         if tr["type"] == "github" and not sync.get("project"):
             out.append(f"WARN: {key} not moved: sync.project names no GitHub Projects board")
         else:
+            try:
+                now = current()  # a card already in the status is left alone: the move would find no transition
+            except Exception:
+                now = None  # unreadable: try the move as before
+            if isinstance(now, str) and now.strip().lower() == status.lower():
+                out.append(f"SYNC: OK (already in {status})")
+                return out
             try:
                 move(); out.append(f"MOVED: {key} -> {status}")
             except Exception as e:
@@ -2576,6 +2644,7 @@ def main(argv=None):
     g = add("migrate"); g.add_argument("file")
     tk = add("ticket"); tk.add_argument("key", nargs="?", help="read this ticket's full body (the plugin's atl.py is found by itself; no PATH needed)")
     tk.add_argument("--text", help="find the ticket named first in this text")
+    ts = add("ticket-state"); ts.add_argument("task_id", help="the task id: its ticket key, with or without the -<n> a second claim adds")
     tl = add("tickets")
     tl.add_argument("--jql", help="Jira: the tickets this JQL finds")
     tl.add_argument("--epic", help="Jira: the epic's children (parent = KEY), not the epic itself")
@@ -2968,6 +3037,9 @@ def main(argv=None):
         if a.cmd == "ticket" and a.key:
             code, text = read_ticket(cfg, info.get("repo") or a.repo, a.key)
             print(text); return code
+
+        if a.cmd == "ticket-state":
+            print(ticket_state(cfg, info.get("repo") or a.repo, a.task_id)); return 0
 
         if a.cmd == "ticket":
             if a.text is None:

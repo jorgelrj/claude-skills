@@ -83,6 +83,10 @@ class Reorient(unittest.TestCase):
         self.task("T-003", "QA", "FAILED")
         self.assertEqual(self.run_hook(), "")
 
+    def test_dropped_task_skipped(self):
+        self.task("T-001", "BUILD", "DROPPED", dropped={"why": "x"})
+        self.assertEqual(self.run_hook(), "")
+
     def test_waiting_task_names_its_question(self):
         self.task("T-001", "SPEC", "WAITING-ON-JORGE", waiting="esc-1.md", explain=True, autopilot=True)
         text = self.context(self.run_hook())
