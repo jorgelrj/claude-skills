@@ -66,7 +66,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `agents/reproducer.md` | Writes the failing test that shows a bug, then the root cause and the bug's criteria. |
 | `agents/architect.md` | Writes the Spec, cuts it into Work Orders (or stacked slices), writes the cross-repo plan, and amends any of them. |
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
-| `agents/integrator.md` | Merges the Work Order branches into the task branch and runs the bars; rebases onto a newer base; folds fixups before the PR. |
+| `agents/integrator.md` | Merges the Work Order branches into the task branch and runs the bars; rebases onto a newer base. |
 | `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
 | `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before GATE-PR. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |

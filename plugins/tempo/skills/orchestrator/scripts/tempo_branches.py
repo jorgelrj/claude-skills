@@ -69,7 +69,16 @@ its worktrees are ended. Then:
              the branch and prints git's reason. Work-order and repro branches on a remote are never touched (`pushed`).
 The push hook denies a raw remote delete in a TEMPO session; this script is the one path, because it checks first.
 
+`fold` squashes a task branch's `fixup!` commits into the commits they fix, before the first push. It works in the
+integration worktree only, and either ends with the same tree and every commit green, or leaves the branch where it was:
+  refused   the branch is on the remote (or the remote cannot be read), or the worktree has uncommitted changes
+  put back  the rebase conflicts, the tree changed, a `fixup!` subject is left, or a --check command fails on a commit
+It prints `FOLD: DONE  HEAD: <sha>  FROM: <sha>  COMMITS: <n>` and the subjects, `FOLD: NONE` when there is no fixup, or
+`FOLD: SKIPPED (<reason>)`; all three exit 0, and an ERROR exits 1. With --report it adds the DONE line to §4 of
+integration.md. A run may take minutes (one --check per commit): call it through tempo_run.py.
+
 Usage: tempo_branches.py <command> [args]
+  fold   --worktree W --task-branch B --base SHA [--check CMD ...] [--remote origin] [--report integration.md]
   prune  --repo R --task-branch B [--base-branch X] [--branch NAME ...] [--glob PATTERN ...]
          [--from SHA ...] [--dry-run]
          check and delete the named branches and the ones matching the globs
@@ -881,6 +890,79 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
             finish_remote(repo, remote, b, keep, found or [], err, content, dry)
 
 
+def leftovers(wt, branch):
+    """End what a killed run left half done in the worktree, and put it on the branch."""
+    for name in ("rebase-merge", "rebase-apply"):
+        if Path(wt, out(wt, "rev-parse", "--git-path", name)).exists():
+            git(wt, "rebase", "--abort")
+            break
+    if sha(wt, "MERGE_HEAD"):
+        git(wt, "merge", "--abort")
+    if git(wt, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip() != branch:
+        git(wt, "checkout", "-q", branch)
+
+
+def add_to_section(report, number, line):
+    """Add one line at the end of the `## <number>` section of a handoff document."""
+    text = Path(report).read_text(encoding="utf-8")
+    m = re.search(rf"^## {number} .*?(?=^## |\Z)", text, re.M | re.S)
+    if not m:
+        raise RuntimeError(f"{report} has no section {number}")
+    body = m.group(0).rstrip("\n") + f"\n{line}\n"
+    Path(report).write_text(text[:m.start()] + body + ("\n" + text[m.end():] if text[m.end():] else ""), encoding="utf-8")
+
+
+def fold(wt, branch, base, checks, remote, report):
+    """Squash the fixup! commits of an unpushed task branch; the branch moves only when all of it holds."""
+    leftovers(wt, branch)
+    subjects = out(wt, "log", "--format=%s", f"{base}..{branch}").splitlines()
+    if not any(s.startswith("fixup!") for s in subjects):
+        return "FOLD: NONE"
+    if out(wt, "status", "--porcelain", "--untracked-files=no"):
+        return "FOLD: SKIPPED (uncommitted changes in the worktree)"
+    if remote in out(wt, "remote").splitlines():
+        r = git(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", check=False)
+        if r.returncode:
+            return f"FOLD: SKIPPED (cannot read {remote})"
+        if r.stdout.strip():
+            return "FOLD: SKIPPED (pushed)"
+    start = sha(wt, branch)
+
+    def back(why):
+        git(wt, "checkout", "-q", "--force", branch)
+        git(wt, "reset", "-q", "--hard", start)
+        return f"FOLD: SKIPPED ({why})"
+
+    r = subprocess.run(["git", "-C", str(wt), "rebase", "-q", "-i", "--autosquash", "--no-rebase-merges", base],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                       env={**os.environ, "GIT_SEQUENCE_EDITOR": ":", "GIT_EDITOR": ":"})
+    if r.returncode:
+        paths = out(wt, "diff", "--name-only", "--diff-filter=U").split("\n")
+        git(wt, "rebase", "--abort", check=False)
+        return back("conflict in " + ", ".join(p for p in paths if p) if any(paths)
+                    else "rebase failed: " + (r.stderr.strip().splitlines() or ["no reason given"])[-1])
+    if out(wt, "rev-parse", f"{start}^{{tree}}") != out(wt, "rev-parse", "HEAD^{tree}"):
+        return back("tree changed")
+    commits = out(wt, "rev-list", "--reverse", f"{base}..HEAD").split()
+    subjects = [out(wt, "log", "-1", "--format=%s", c) for c in commits]
+    if any(s.startswith("fixup!") for s in subjects):
+        return back("a fixup! commit is left: the commit it fixes is not in the branch")
+    for c, subject in zip(commits, subjects):
+        git(wt, "checkout", "-q", "--force", "--detach", c)  # a check may rewrite a tracked file
+        for cmd in checks:
+            print(f"CHECK {c[:9]} {cmd}", flush=True)
+            if subprocess.run(["bash", "-c", cmd], cwd=wt, stdin=subprocess.DEVNULL).returncode:
+                return back(f"{subject} fails {cmd}")
+    git(wt, "checkout", "-q", "--force", branch)
+    if out(wt, "rev-parse", "HEAD") != commits[-1]:
+        return back("the branch moved during the fold")
+    done = f"FOLD: DONE  HEAD: {commits[-1]}  FROM: {start}  COMMITS: {len(commits)}"
+    if report:
+        proof = ("each green on " + ", ".join(f"`{c}`" for c in checks)) if checks else "no check given"
+        add_to_section(report, 4, f"- FOLD: {start} -> {commits[-1]}, {len(commits)} commits, same tree, {proof}")
+    return "\n".join([done, *subjects])
+
+
 def pushed_local(repo):
     for r in out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines():
         parts = r.split("/", 3)
@@ -922,9 +1004,19 @@ def main():
     fi.add_argument("--worktrees-only", action="store_true")
     fi.add_argument("--from", dest="extra", action="append", default=[])
     fi.add_argument("--dry-run", action="store_true")
+    fo = sp.add_parser("fold")
+    fo.add_argument("--worktree", required=True)
+    fo.add_argument("--task-branch", required=True)
+    fo.add_argument("--base", required=True)
+    fo.add_argument("--check", action="append", default=[])
+    fo.add_argument("--remote", default="origin")
+    fo.add_argument("--report")
     a = p.parse_args()
-    repo = Path(a.repo)
     try:
+        if a.cmd == "fold":
+            print(fold(Path(a.worktree), a.task_branch, a.base, a.check, a.remote, a.report))
+            return 0
+        repo = Path(a.repo)
         if a.cmd == "prune":
             globs = [fill(g, a.task_branch) for g in a.glob] or ([] if a.branch else [fill(g, a.task_branch) for g in WO_PATTERNS + REPRO_PATTERNS])
             prune(repo, a.task_branch, a.base_branch, a.branch, globs, a.extra, a.dry_run)
