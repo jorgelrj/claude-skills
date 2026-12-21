@@ -584,6 +584,12 @@
           "maximum": 3650,
           "description": "Days with no write to a session folder before /tempo:distill offers a session that never shipped (FAILED, ABORTED, PR closed without merge, DONE with no PR) in its own list, archived only with Jorge's explicit approval. 0 never offers them."
         },
+        "stale_after_days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650,
+          "description": "Days with no write to a task folder before /tempo:stale counts the task as idle. 0 turns the idle evidence off; a closed ticket, merged PR or gone branch still counts."
+        },
         "archive_days": {
           "type": "integer",
           "minimum": 0,

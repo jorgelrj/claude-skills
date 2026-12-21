@@ -139,11 +139,11 @@ CI_PY = HERE / "tempo_ci.py"
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 FLOWS = {"feature": "/tempo:feature", "bug": "/tempo:bug", "plan": "/tempo:plan"}
 BACKENDS = ("hc", "tmux", "headless")
-ENDED = {"DONE", "FAILED", "ABORTED"}
+ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}
 PROBED = SLOT - {"RELAUNCH"}  # the stored statuses whose worker should be running in its session now
 NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
-TASK_ENDED = {"DONE", "FAILED", "ABORTED"}
+TASK_ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
             "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
@@ -324,14 +324,19 @@ def task_dir(rec):
     return best.parent
 
 
+def _read_state(d):
+    """state.json of the task folder `d` (a Path), or None when it cannot be read. Takes no lock."""
+    try:
+        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def task_state(rec):
     d = task_dir(rec)
     if d is None:
         return None
-    try:
-        return json.loads((d / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return _read_state(d)
 
 
 def waiting_line(rec, st):
@@ -1175,14 +1180,50 @@ def dep_state(k):
     dep = load(k)
     if dep is None:
         return False, True, f"{k} is not in the fleet registry"
+    dep = settle_dropped(dep)
     st = task_state(dep) if dep.get("cwd") else None
-    if dep["status"] in ("FAILED", "ABORTED") or (st and st.get("status") in ("FAILED", "ABORTED")):
-        return False, True, f"{k} ended {dep['status'] if dep['status'] in ENDED else st['status']}"
+    # a DROPPED task counts as failed too: its supervisor may be about to finish it
+    if dep["status"] in ("FAILED", "ABORTED") or (st and st.get("status") in ("FAILED", "ABORTED", "DROPPED")):
+        word = dep["status"] if dep["status"] in ENDED else st["status"]
+        return False, True, f"{k} ended {'ABORTED' if word == 'DROPPED' else word}"
     # pr_of reads a workspace parent's PRs from its children; a workspace parent that is DONE shipped its children
     if st and ((st.get("stage") in ("CI-WAIT", "DONE") and pr_of(st)) or st.get("stage") == "PLANNED"
                or (st.get("status") == "DONE" and (dep.get("flow") == "plan" or st.get("flow") == "WORKSPACE"))):
         return True, False, ""
     return False, False, f"after {k} ({(st or {}).get('stage') or dep['status']})"
+
+
+def settle_dropped(rec):
+    """A worker whose task was DROPPED while it had no live supervisor (parked WAITING or STALLED) learns it here.
+    The task folder and its state are resolved before any lock (task_dir may cache the folder through `update`,
+    which takes the record's lock). Then, in one hold of the record's lock that calls nothing taking a fleet lock,
+    the record is re-read and, when nothing newer is recorded (not ended, not RELAUNCH or STARTING, no stop, no live
+    supervisor, task DROPPED and not a resume the task has not answered), claimed: ABORTED, reason `dropped: <why>`.
+    Only the caller that wrote the claim runs the rest of `finish` (ledger row, alert); any other caller returns the
+    record it read. Returns the record as saved."""
+    if rec["status"] in ENDED or not rec.get("cwd"):
+        return rec
+    d = task_dir(rec)
+    if d is None:
+        return rec
+    st = _read_state(d)
+    if not st or st.get("status") != "DROPPED":
+        return rec
+    key = rec["key"]
+    with Locked(key):
+        cur = load(key)
+        if cur is None:
+            return rec
+        if cur["status"] in ENDED or cur["status"] in ("RELAUNCH", "STARTING") or cur.get("stop") or sup_alive(cur):
+            return cur
+        st = _read_state(d)
+        if not st or st.get("status") != "DROPPED" or resumed_unseen(cur, st, d):
+            return cur
+        cur.update(status="ABORTED", reason=f"dropped: {(st.get('dropped') or {}).get('why', '')}", ended=now(),
+                   resumed_from=None, resumed_at=None, updated=now())
+        _save(cur)
+    finish(cur, st, claimed=True)
+    return load(key) or cur
 
 
 def limit_until():
@@ -1272,13 +1313,14 @@ def _queued(rec, why):
     return poll_seconds(rec)
 
 
-def resumed_unseen(rec, st):
+def resumed_unseen(rec, st, d=None):
     """`resume` woke a task that had ended, and the new session has not written its state yet: the ended status in
-    state.json is the old one, not this session's end."""
+    state.json is the old one, not this session's end. `d`: the known task folder, so no folder lookup (which may
+    take the record's lock) runs; settle_dropped holds that lock."""
     since = rec.get("resumed_at")
     if not rec.get("resumed_from") or not since or st.get("status") != rec["resumed_from"]:
         return False
-    d = task_dir(rec)
+    d = Path(d) if d is not None else task_dir(rec)
     try:
         return d is not None and os.path.getmtime(d / "state.json") <= since
     except OSError:
@@ -1300,16 +1342,23 @@ def words_unseen(rec):
     return True
 
 
-def finish(rec, st):
+def finish(rec, st, claimed=False):
+    """The task ended: record it on the worker. claimed: `settle_dropped` already wrote the status (ABORTED, reason,
+    ended) under the record's lock, so only the run's end, the ledger row and the alert remain."""
     status = st["status"] if st["status"] in TASK_ENDED else "DONE"
-    rec = update(rec["key"], resumed_from=None, resumed_at=None) or rec
+    why = st.get("next")
+    if status == "DROPPED":  # a task status, not a fleet one: the worker ends ABORTED
+        status, why = "ABORTED", f"dropped: {(st.get('dropped') or {}).get('why', '')}"
+    if not claimed:
+        rec = update(rec["key"], resumed_from=None, resumed_at=None) or rec
     rec = end_run(rec)
     if status == "DONE" and rec["backend"] in ("hc", "tmux"):
         try:
             backend_of(rec).end(rec)  # the conversation stays: claude --resume <session id>
         except (NotOurs, Unreachable) as e:
             log(rec["key"], f"left the session alone: {e}")
-    rec = update(rec["key"], status=status, reason=st.get("next") if status != "DONE" else None, ended=now()) or rec
+    if not claimed:
+        rec = update(rec["key"], status=status, reason=why if status != "DONE" else None, ended=now()) or rec
     ledger(rec, status)
     pr = pr_of(st)
     tell(rec, status, f"{rec.get('task')} {status}" + (f": {pr}" if pr else (f": {st.get('next')}" if st.get("next") else "")))
@@ -2125,7 +2174,8 @@ def watch_step(seen, since):
     (WAITING with its question, BLOCKED, STALLED, ORPHANED, DONE with its PRs, FAILED, ABORTED), and whether any
     worker is still live. `seen` (key -> watch_sig) is updated in place. A worker the watcher never saw is reported
     when it needs you, or when it ended after the watcher's memory began (`since`); one that ended before is not."""
-    lines, live, recs = [], False, records()
+    lines, live = [], False
+    recs = [settle_dropped(r) for r in records()]
     for rec in recs:
         key = rec["key"]
         st = task_state(rec) if rec.get("cwd") else None
@@ -2238,6 +2288,7 @@ def cmd_status(a):
             rec = load(a.key)
             if rec is None:
                 sys.exit(f"tempo_fleet: no worker {a.key}")
+            rec = settle_dropped(rec)
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
                 st = task_state(rec)
                 print(line_of(rec, st))
@@ -2257,6 +2308,7 @@ def cmd_status(a):
         rec = load(a.key)
         if rec is None:
             sys.exit(f"tempo_fleet: no worker {a.key}")
+        rec = settle_dropped(rec)
         st = task_state(rec)
         looks = pr_status(st)
         if a.json:
@@ -2281,7 +2333,7 @@ def cmd_status(a):
             print(waiting_line(rec, st))
         print(f"  log: {log_path(rec['key'])}")
         return 0
-    recs = records()
+    recs = [settle_dropped(r) for r in records()]
     if a.json:
         out = []
         for r in recs:  # the task's state is read once per record: no gh call, a campaign reads `next` from it

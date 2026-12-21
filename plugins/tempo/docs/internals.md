@@ -28,6 +28,8 @@ No agent has an `effort:` line yet, so they all run at the session's effort. Low
 
 `skills/orchestrator/scripts/tempo_state.py` is the only writer of `.tempo/<task-id>/state.json` and the `state.md` rendered from it. It stamps the stage log with this machine's clock, keeps loop counters, work orders, PRs and follow-ups, and records agents in flight with their saved prompts, so `/tempo:resume` can restart them after a session restart. Each command holds a lock on the task's `.state.lock` from its read to its write. Both state files are written through a temp file and a rename, and every change appends a line to `events.jsonl`. Tasks started before 0.3.0 are converted with `tempo_state.py adopt <task-dir>`.
 
+A task ends as DONE, FAILED, ABORTED or DROPPED. DROPPED is written only by `tempo_state.py drop` (through `tempo_stale.py drop`): the task is given up on, its folder stays until it is archived, and `tempo_state.py wait` refuses it. Its `dropped` field holds `at`, `why`, `by`, the `evidence` and `guards` the scan found, the `followups` it carried and the `children` dropped with it. A `drop` and a `revive` event go to `events.jsonl`; `revive` (only through `/tempo:resume <task> revive`) clears the field and sets the task RUNNING again.
+
 Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--from <inv-id>`), `fleet` (the fleet key, copied from `$TEMPO_FLEET` at `init`), and `review_audit` (`result` OK, FAIL or ACCEPTED, `missing`, `unreviewed`, `head`, `at`), written by `reviews --record`. Flows `QA` and `INV` start at QA and INVESTIGATE and may move only to DONE; they refuse `--parent`, `--mode PLAN-ONLY`, `--explain`, `--draft`, `--pr-base` and `--from`, and a QA FAIL prints no LOOP-LIMIT line. A `--draft` task is refused CI-WAIT.
 
 ### The review audit's agent check
@@ -91,6 +93,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_state.py` | the only writer of the task state; claims task ids; workspace tracker; decisions; PRs and follow-ups; `pr <dir> refresh`; the review audit (`reviews`) |
 | `orchestrator/scripts/tempo_run.py` | runs one test, build or lint command; prints a summary; waits for a heavy slot and for load; stops what it left |
 | `orchestrator/scripts/tempo_procs.py` | starts and tracks long-lived processes, tears a task down, sweeps for leftovers, the task registry |
+| `orchestrator/scripts/tempo_stale.py` | finds tasks nobody will resume, drops them with their children, archives and revives them |
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops |
 | `orchestrator/scripts/tempo_baseline.py` | which platform-target tests already fail on the base commit |

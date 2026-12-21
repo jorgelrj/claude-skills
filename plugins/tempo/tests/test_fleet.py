@@ -2071,6 +2071,162 @@ class Queue(Base):
         self.assertIs(json.loads(self.fleet("status", "K-1", "--json"))["worker_alive"], True)
         self.assertNotIn("worker_alive", got["R-1"])
 
+    def parked(self, key="K-1", **fields):
+        """A headless worker stopped WAITING, no supervisor, its last run ended, its task DROPPED."""
+        d = self.task(key, tid=f"T-{key}")
+        st = json.loads((d / "state.json").read_text())
+        st.update(status="DROPPED", dropped={"why": "done elsewhere"})
+        (d / "state.json").write_text(json.dumps(st))
+        rec = self.record(key=key, backend="headless", status="WAITING", reason="a question", task=d.name, task_dir=str(d),
+                          **{"supervisor_pid": None, "runs": [{"start": time.time() - 9, "end": time.time() - 5}], **fields})
+        return d, rec
+
+    def status(self, key=None, as_json=False):
+        out = io.StringIO()
+        a = argparse.Namespace(key=key, json=as_json, watch=False, wait=False, max=None)
+        with mock.patch.object(sys, "stdout", out):
+            tempo_fleet.cmd_status(a)
+        return out.getvalue()
+
+    def test_parked_worker_of_dropped_task_ends_aborted(self):
+        self.parked("K-1")
+        with mock.patch.object(tempo_fleet, "finish", wraps=tempo_fleet.finish) as fin:
+            out = self.status()
+            rec = tempo_fleet.load("K-1")
+            self.assertEqual(rec["status"], "ABORTED")
+            self.assertEqual(rec["reason"], "dropped: done elsewhere")
+            self.assertTrue(rec["ended"])
+            self.assertNotIn("WAITING", out)
+            self.assertEqual(fin.call_count, 1)
+            self.status()
+            self.status("K-1", as_json=True)
+            self.status(as_json=True)
+            self.assertEqual(fin.call_count, 1)  # settled once
+        self.parked("K-2")
+        data = json.loads(self.status("K-2", as_json=True))
+        self.assertEqual((data["status"], data["reason"]), ("ABORTED", "dropped: done elsewhere"))
+        self.parked("K-3")
+        self.assertEqual({r["key"]: r["status"] for r in json.loads(self.status(as_json=True))}["K-3"], "ABORTED")
+        self.parked("K-4")
+        lines, _ = tempo_fleet.watch_step({}, 0)
+        self.assertEqual(tempo_fleet.load("K-4")["status"], "ABORTED")
+        self.assertFalse([l for l in lines if "K-4" in l and "WAITING" in l])
+
+    def test_parked_worker_left_alone_when_the_task_was_resumed_or_a_supervisor_lives(self):
+        d, rec = self.parked("R-1", resumed_from="DROPPED", resumed_at=time.time() + 60)
+        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        self.parked("L-1", supervisor_pid=os.getpid())
+        with mock.patch.object(tempo_fleet, "sup_alive", side_effect=lambda r: r["key"] == "L-1"), \
+                mock.patch.object(tempo_fleet, "finish") as fin:
+            self.status()
+            fin.assert_not_called()
+        self.assertEqual(tempo_fleet.load("R-1")["status"], "WAITING")
+        self.assertEqual(tempo_fleet.load("L-1")["status"], "WAITING")
+        self.parked("S-1")
+        tempo_fleet.update("S-1", status="STARTING")
+        with mock.patch.object(tempo_fleet, "sup_alive", side_effect=lambda r: r["key"] == "L-1"), \
+                mock.patch.object(tempo_fleet, "finish") as fin:
+            self.status()
+            fin.assert_not_called()
+
+    def test_after_dropped_dependency_fails(self):
+        self.parked("K-1")
+        self.record(key="J-1", status="QUEUED", after=["K-1"], runs=[])
+        with mock.patch.object(tempo_fleet, "launch") as launch:
+            tempo_fleet.queue_step(tempo_fleet.load("J-1"))
+            launch.assert_not_called()
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "ABORTED")
+        j = tempo_fleet.load("J-1")
+        self.assertEqual(j["status"], "FAILED")
+        self.assertEqual(j["reason"], "dependency: K-1 ended ABORTED")
+
+    def test_after_a_dependency_whose_task_is_dropped_fails_before_the_fleet_settles_it(self):
+        self.parked("K-1", supervisor_pid=os.getpid())
+        with mock.patch.object(tempo_fleet, "sup_alive", return_value=True):
+            ready, failed, why = tempo_fleet.dep_state("K-1")
+        self.assertEqual((ready, failed, why), (False, True, "K-1 ended ABORTED"))
+
+    def ledger_rows(self, key):
+        p = tempo_fleet.home() / "ledger.tsv"
+        return [l for l in p.read_text().splitlines() if f"\t{key}\t" in l] if p.exists() else []
+
+    def test_settle_dropped_claims_once(self):
+        old = self.parked("K-1")[1]  # the record as a second reader loaded it, before any call
+        with mock.patch.object(tempo_fleet, "tell") as tell:
+            first = tempo_fleet.settle_dropped(old)
+            second = tempo_fleet.settle_dropped(old)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
+        self.assertTrue(rec["ended"])
+        self.assertEqual(first["status"], "ABORTED")
+        self.assertEqual(second["status"], "ABORTED")
+        self.assertEqual(len(self.ledger_rows("K-1")), 1)
+        self.assertEqual(tell.call_count, 1)
+
+    def test_settle_dropped_settles_a_record_without_task_dir(self):
+        d_n = self.parked("N-1")[0]
+        tempo_fleet.update("N-1", task_dir=None, task=None)
+        d_w = self.parked("W-1")[0]
+        tempo_fleet.update("W-1", task_dir=None, task=None)
+        st = json.loads((d_w / "state.json").read_text())
+        st.pop("dropped")
+        st["status"] = "WAITING-ON-JORGE"
+        (d_w / "state.json").write_text(json.dumps(st))
+        try:
+            r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), "status"], capture_output=True, text=True,
+                               env={**self.env, "TEMPO_FLEET_NOTIFY": "0"}, timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail("tempo_fleet.py status hung: settle_dropped blocked on its own lock")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        n = tempo_fleet.load("N-1")
+        self.assertEqual((n["status"], n["reason"], n["task_dir"]), ("ABORTED", "dropped: done elsewhere", str(d_n)))
+        self.assertEqual(len(self.ledger_rows("N-1")), 1)
+        w = tempo_fleet.load("W-1")
+        self.assertEqual((w["status"], w["task_dir"]), ("WAITING", str(d_w)))
+
+    def test_settle_dropped_takes_no_fleet_lock_inside_its_hold(self):
+        held = set()
+        real = tempo_fleet.Locked
+
+        class Watched(real):
+            def __enter__(me):
+                if held:
+                    raise AssertionError(f"Locked({me.name}) taken inside Locked({sorted(held)})")
+                held.add(me.name)
+                return real.__enter__(me)
+
+            def __exit__(me, *exc):
+                held.discard(me.name)
+                return real.__exit__(me, *exc)
+
+        self.parked("L-1")
+        old1 = tempo_fleet.update("L-1", task_dir=None, task=None)
+        old2 = self.parked("L-2")[1]
+        with mock.patch.object(tempo_fleet, "Locked", Watched), mock.patch.object(tempo_fleet, "tell"):
+            tempo_fleet.settle_dropped(old1)
+            tempo_fleet.settle_dropped(old2)
+        self.assertEqual(tempo_fleet.load("L-1")["status"], "ABORTED")
+        self.assertEqual(tempo_fleet.load("L-2")["status"], "ABORTED")
+
+    def test_settle_dropped_keeps_an_answer_or_resume_landing_first(self):
+        old_a = self.parked("A-1")[1]
+        tempo_fleet.wake(tempo_fleet.load("A-1"), "go", by_you=True)  # headless: records RELAUNCH with the words
+        kept_a = {k: tempo_fleet.load("A-1").get(k) for k in ("status", "reason", "pending")}
+        d, old_r = self.parked("R-2")
+        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        tempo_fleet.update("R-2", resumed_from="DROPPED", resumed_at=time.time() + 60)
+        kept_r = {k: tempo_fleet.load("R-2").get(k) for k in ("status", "reason", "pending")}
+        old_t = self.parked("T-2")[1]
+        tempo_fleet.update("T-2", stop=True)
+        kept_t = {k: tempo_fleet.load("T-2").get(k) for k in ("status", "reason", "pending")}
+        self.assertEqual(kept_a["status"], "RELAUNCH")
+        with mock.patch.object(tempo_fleet, "tell") as tell:
+            for key, old, kept in (("A-1", old_a, kept_a), ("R-2", old_r, kept_r), ("T-2", old_t, kept_t)):
+                tempo_fleet.settle_dropped(old)
+                self.assertEqual({k: tempo_fleet.load(key).get(k) for k in ("status", "reason", "pending")}, kept, key)
+                self.assertEqual(self.ledger_rows(key), [], key)
+        tell.assert_not_called()
+
     def test_a_usage_limit_holds_the_queue(self):
         self.record(key="L-1", status="LIMIT", limit_until=time.time() + 600)
         rec = self.record(key="Q-1", status="QUEUED")
@@ -2096,6 +2252,20 @@ class Stop(Base):
         self.assertFalse(tempo_fleet.sup_alive({**rec, "supervisor_pid": rec.get("supervisor_pid")}))
         self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
         self.assertIn("already ABORTED", self.fleet("stop", "PD-7"))
+
+    def test_finish_dropped_task_records_aborted(self):
+        d = self.task("PD-8")
+        self.state("set", d, "--status", "RUNNING")
+        st = json.loads((d / "state.json").read_text())
+        st.update(status="DROPPED", dropped={"why": "gone stale"})
+        rec = self.record(key="PD-8", backend="headless", task="T-001", task_dir=str(d))
+        self.assertIn("DROPPED", tempo_fleet.TASK_ENDED)
+        tempo_fleet.finish(rec, st)
+        rec = tempo_fleet.load("PD-8")
+        self.assertEqual(rec["status"], "ABORTED")
+        self.assertEqual(rec["reason"], "dropped: gone stale")
+        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
+        self.assertNotIn("DROPPED", (tempo_fleet.home() / "ledger.tsv").read_text())
 
     def test_an_orphan_shows_and_repair_takes_it_over(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {

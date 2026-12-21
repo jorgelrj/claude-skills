@@ -44,7 +44,9 @@ The guards fail open by choice: an error inside a hook lets the command through,
 
 ## Processes and teardown
 
-A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py` (tests, builds, targets) or `tempo_procs.py start` (dev servers, the app for QA, emulators, watchers, docker stacks), is marked with the task and the session in its environment, so its children are found too. `tempo_state.py` tears the task down by itself: services stop when the task waits on you, and everything stops when the task is DONE, FAILED or ABORTED. When a run's command ends, anything it left running is stopped and named in its summary. Only marked processes and the ones recorded in `procs.json` are ever stopped.
+A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py` (tests, builds, targets) or `tempo_procs.py start` (dev servers, the app for QA, emulators, watchers, docker stacks), is marked with the task and the session in its environment, so its children are found too. `tempo_state.py` tears the task down by itself: services stop when the task waits on you, and everything stops when the task is DONE, FAILED, ABORTED or DROPPED. When a run's command ends, anything it left running is stopped and named in its summary. Only marked processes and the ones recorded in `procs.json` are ever stopped.
+
+`/tempo:stale` drops a task only on evidence that nobody will resume it (its work shipped, its PR closed, or it sat idle). It never drops a task with a guard (a running session, an open or unreadable PR, unpushed or uncommitted work) unless you name that task, and a parent counts as guarded while a live session works on one of its children. A yes past a running session covers only the task or child it was given for: a session that starts on another one after the list still stops the drop. `--yes` never covers a guarded task. A dropped task's folder is archived, never deleted, and its worktrees and branches go only through `finish`, which keeps anything unshipped.
 
 `/tempo:sweep` finds leftovers machine-wide, including unmarked orphans that look like dev tooling, and stops only what you pick.
 
