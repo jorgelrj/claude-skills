@@ -254,6 +254,8 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       FALLBACK <doc>: <why>                         nothing of this doc was applied or acked: a builder's work. An
                                                     anchor that is not exactly one line of the doc, `append to`, a
                                                     new ADR or an ADR edit, a MORE: line, or a file not in this form
+      ALREADY <doc>                                 F ends with the APPLIED: line an earlier deliver wrote into it:
+                                                    skipped, so a lost session can run the same call again
       DELIVER: OK <n> CONFIRMED <n> FALLBACK <n>[  HEAD: <sha>]
       CMD is `<cfg> bars --repo <repo>`: it is asked with --paths <the docs>, and anything but BARS: NONE is exit 2
       before a file changes.
@@ -1706,13 +1708,16 @@ def cmd_deliver(ctx, a):
     if not local and git(ctx.repo, "status", "--porcelain", "--untracked-files=no") != "":
         raise Fail(f"{ctx.repo} is not a clean git tree")
     root = stage_root(ctx, a) if local else None
-    todo, confirmed, back, seen = [], [], [], set()
+    todo, confirmed, back, seen, done, landed = [], [], [], set(), [], []
     for f in a.apply:  # every doc is read and judged before the first write
         doc, edits, why = read_proposals(f)
         p = doc_path(ctx, doc, local)
         if p in seen:
             raise Fail(f"two files for {doc}")
         seen.add(p)
+        if re.search(r"^APPLIED: \S+\s*\Z", Path(f).read_text(encoding="utf-8"), re.M):
+            done.append(doc)
+            continue
         staged = root / "new" / ctx.key(p) if local else None
         source = staged if local and staged.exists() else p
         if not why and not source.is_file():
@@ -1728,8 +1733,10 @@ def cmd_deliver(ctx, a):
             back.append((doc, why))
         elif edits:
             todo.append((doc, p, new, len(edits)))
+            landed.append(f)
         else:
             confirmed.append((doc, p))
+            landed.append(f)
     if todo or confirmed:
         paths = [str(p) if ctx.outside(p) else rel(ctx.repo, p) for _, p, *_ in todo] or [rel(ctx.repo, ctx.home / ".acks.json")]
         if not local:
@@ -1774,6 +1781,11 @@ def cmd_deliver(ctx, a):
                     acks.unlink(missing_ok=True)
                 raise Fail(f"nothing delivered: {e}")
             head = "  HEAD: " + git(ctx.repo, "rev-parse", "HEAD").strip()
+    for f in landed:
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(f"\nAPPLIED: {head.split()[-1] if head else 'staged'}\n")
+    for doc in done:
+        print(f"ALREADY {doc}")
     for doc, _, _, n in todo:
         print(f"DELIVERED {doc} {n}")
     for doc, _ in confirmed:

@@ -82,6 +82,15 @@ class Deliver(test_docs.Repo):
         hook.unlink()
         self.assertIn("DELIVER: OK 1", self.deliver(f))
 
+    def test_the_same_call_again_applies_nothing_twice(self):
+        files = [self.check("1", "docs/one.md", ("Port is 1 (`src/a.py`).", "Port is 1 (`src/a.py`).\nAdded.")), self.check("2", "docs/two.md", ("Gone", "x"))]
+        self.deliver(*files)
+        head = self.git("rev-parse", "HEAD")
+        out = self.deliver(*files)
+        self.assertIn("ALREADY docs/one.md\nFALLBACK docs/two.md: anchor not found: Gone\nDELIVER: OK 0 CONFIRMED 0 FALLBACK 1", out)
+        self.assertEqual(self.read("docs/one.md").count("Added."), 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
     def test_two_blocks_and_an_empty_one(self):
         self.deliver(self.check("1", "docs/one.md", ("# one", "# One"), ("Port is 1 (`src/a.py`).", "")))
         self.assertEqual(self.read("docs/one.md"), "# One\n\nSame.\nSame.\n")

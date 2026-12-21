@@ -29,7 +29,8 @@ Prints
 or, for anything it does not decide itself,
   INTEGRATE: AGENT | <reason>                          exit 3: call the integrator agent, it starts over
 The reasons: a branch that is no fast-forward, a dirty or half-merged worktree, a red command, an advisory target,
-an ADR or a keep-out path in the diff, a test it cannot aim test-one at. It never resolves, skips or judges anything,
+an ADR or a keep-out path in the diff, a test it cannot aim test-one at, a §5 line that is not one command, a typecheck
+or lint no order ran and it cannot fill, a scoped build, a code diff no command ran on. It never resolves, skips or judges anything,
 and never writes a FAIL report. The task branch may already be fast-forwarded then; the agent goes on from there.
 Exit 2: usage. Standard library only.
 """

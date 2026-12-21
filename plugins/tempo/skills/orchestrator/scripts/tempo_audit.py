@@ -4,7 +4,7 @@
   tempo_audit.py <task dir> --head SHA --base SHA [--repo R] [--cfg CMD] [--order-check] [--docs-update on|off] [--docs-local]
 
 It runs checks 3 to 6 of the verifier's mode AUDIT and says whether the verifier is needed at all. Read-only.
-  3 QA       the newest qa-rN.md passes the document checker with Result PASS, every criterion proven by a test alone
+  3 QA       the newest qa-rN.md passes the document checker with Result PASS, a result for every criterion, every criterion proven by a test alone
              reads `Live: NONE` in its source, and the tree QA saw is the head's, or the move since is doc-only
              (`<cfg> bars` prints BARS: NONE)
   4 repro    with a repro.md: tempo_repro.py check passes at the head
