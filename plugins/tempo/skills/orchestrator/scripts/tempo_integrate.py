@@ -274,8 +274,9 @@ class Integrate:
 
         def named(p):  # by its whole path, or from its package in a command that names the package
             pkg = package_of(p, files)
-            if not pkg:  # a root file: the same path in a command about another package is another file
-                return any(says(p, c) and not any(says(q, c) for q in packages) for c in cmds + ci)
+            if not pkg:  # a root file: the same path in a command that runs elsewhere, or names a package, is another file
+                away = r"(?:^|[\s;&(])(?:cd|pushd)\s|\s(?:-C|--filter|--prefix|--cwd|--dir)\b"
+                return any(says(p, c) and not re.search(away, c) and not any(says(q, c) for q in packages) for c in cmds + ci)
             return any(says(p, c) or (pkg and says(pkg, c) and says(p[len(pkg) + 1:], c)) for c in cmds + ci)
         packages = sorted({package_of(p, files) for p in files} - {""})
         gone = lambda p: p not in files

@@ -142,9 +142,10 @@ class Integrate(unittest.TestCase):
     def test_a_root_file_is_not_run_by_a_package_command_naming_the_same_path(self):
         self.git("checkout", "-q", "wo-1")
         self.commit({"b/package.json": "{}", "b/tests/r.test.txt": "ok", "tests/r.test.txt": "red"})
-        self.order(1, "- `grep -rq ok tests/a.test.txt` passes.", "- `cd b && grep -rq ok tests/r.test.txt` passes.")
         self.config(bars="BARS: NARROW  WHY: x\nALWAYS: tests/r.test.txt")
-        self.assertIn("exit 1: grep -rq ok tests/r.test.txt", self.run_it("WAVE", code=3))
+        for folder in ("b", "./b"):
+            self.order(1, "- `grep -rq ok tests/a.test.txt` passes.", f"- `cd {folder} && grep -rq ok tests/r.test.txt` passes.")
+            self.assertIn("exit 1: grep -rq ok tests/r.test.txt", self.run_it("WAVE", code=3))
 
     def test_no_build_command_leaves_the_typecheck_in(self):
         self.config(bars="BARS: NARROW  WHY: x", commands={"typecheck": "false", "build": None})
