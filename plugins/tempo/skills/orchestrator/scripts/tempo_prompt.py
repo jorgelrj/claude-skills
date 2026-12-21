@@ -165,7 +165,7 @@ def make(d, a):
         L.insert(2, "You go on with the task you already have. Everything your first prompt gave you still holds, except what this one changes.\n")
     else:
         path = d / "prompts" / f"{a.label}.md"
-        if template:
+        if template and fields.get("lens") != "DOCS-DELIVERY":
             L.append(f"- Template: {TEMPLATES / template}")
         elif a.role in ("architect", "investigator"):
             L.append(f"- Templates: {TEMPLATES}")
