@@ -94,7 +94,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
   decide    <dir> --accept-audit 3|4|6 --hash H --gate ANSWER
                                                  (Jorge accepted an AUDIT mismatch that is not a decision (AUDIT (b)):
                                                   check 3, QA, with H the head's tree; check 4, the repro guard, with
-                                                  H the head's test blob; check 6, the reviews, with H the head
+                                                  H the head's test source hash (its blob when the guard fell back to it); check 6, the reviews, with H the head
                                                   commit. A later audit passes that check at that hash only, so a
                                                   new head is checked again)
   decide    <dir> SMALL-ASK --from "3.12 check 6" --accept-audit 6 --hash H --question Q --choice C --why W
@@ -477,7 +477,7 @@ def render_decisions(s):
     return "\n".join(L) + "\n"
 
 
-ACCEPT_HASH = {"3": "tree", "4": "blob", "6": "head"}  # what an accepted AUDIT check's hash names
+ACCEPT_HASH = {"3": "tree", "4": "blob", "6": "head"}  # what an accepted AUDIT check's hash names (4: the test source hash the guard compared, or the blob it fell back to)
 
 
 def tracker(d, s):
@@ -1292,7 +1292,7 @@ def main(argv=None):
     dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
     dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
     dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
-    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test's blob (4) or the head commit (6)")
+    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test source hash (4, or its blob when the guard fell back to it) or the head commit (6)")
     dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
     dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
                     "true (decide also reads it from the config; either one turns the order check on)")
