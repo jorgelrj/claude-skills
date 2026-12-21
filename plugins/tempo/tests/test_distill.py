@@ -286,10 +286,126 @@ class Apply(Base):
         self.assertTrue(all(Path(d).exists() for d in self.records()))
         self.assertEqual(list(tempo_procs.registry()), [tempo_procs.tag(c)])
 
+    def test_archive_folder(self):
+        (self.root / "archive" / "T-001").mkdir(parents=True)
+        a = self.task("T-001", files=("decisions.md",))
+        sub = a / "sub"
+        sub.mkdir()
+        tempo_procs.register(a)
+        tempo_procs.register(sub)
+        other = self.task("T-002")
+        tempo_procs.register(other)
+        dest = td.archive_folder(self.repo, a)
+        self.assertEqual(dest.resolve(), (self.root / "archive" / "T-001-2").resolve())
+        self.assertEqual(td.archive_folder(self.repo, self.task("T-001")).name, "T-001-3")
+        self.assertTrue((dest / "decisions.md").exists() and (dest / "state.json").exists())
+        self.assertTrue((dest / td.STAMP).read_text().strip().endswith("Z"))
+        self.assertFalse(a.exists())
+        self.assertEqual(self.records(), [str(other.resolve())])
+
+    def test_archive_folder_move_fails_reregisters(self):
+        a = self.task("T-001", files=("decisions.md",))
+        sub = a / "sub"
+        sub.mkdir()
+        tempo_procs.register(a)
+        tempo_procs.register(sub)
+        before = sorted(f.name for f in (self.cache / "tasks").glob("*.json"))
+        out = io.StringIO()
+        with mock.patch.object(td.shutil, "move", side_effect=OSError("disk full")), redirect_stdout(out):
+            with self.assertRaises(OSError):
+                td.archive_folder(self.repo, a)
+        self.assertIn("FAILED T-001: disk full", out.getvalue())
+        self.assertTrue(a.exists())
+        self.assertEqual(sorted(f.name for f in (self.cache / "tasks").glob("*.json")), before)
+        rec = json.loads((self.cache / "tasks" / before[0]).read_text())
+        self.assertEqual(set(rec), {"dir", "task"})
+
+    def test_archive_folder_stamp_fails_keeps_records_gone(self):
+        a = self.task("T-001")
+        tempo_procs.register(a)
+        out = io.StringIO()
+        with mock.patch.object(Path, "write_text", side_effect=OSError("read-only")), redirect_stdout(out):
+            with self.assertRaises(OSError):
+                td.archive_folder(self.repo, a)
+        self.assertIn("FAILED T-001", out.getvalue())
+        self.assertIn("archive", out.getvalue())
+        self.assertFalse(a.exists())
+        self.assertTrue((self.root / "archive" / "T-001" / "state.json").exists())
+        self.assertEqual(self.records(), [])  # no record points at the old, gone path
+
+    def test_apply_archive_goes_on_after_a_failed_move(self):
+        a = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        b = self.task("T-002", pr="https://x/pull/2", pr_state="MERGED")
+        real = shutil.move
+
+        def move(src, dst):
+            if Path(src).name == "T-001":
+                raise OSError("busy")
+            return real(src, dst)
+        with mock.patch.object(td.shutil, "move", side_effect=move):
+            code, out = self.run_cli("apply", "--task", "T-001", "--task", "T-002", "--archive")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED T-001: busy", out)
+        self.assertIn("ARCHIVED T-002", out)
+        self.assertTrue(a.exists())
+        self.assertFalse(b.exists())
+
     def test_apply_works_with_no_registry(self):
         self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
         self.assertEqual(self.run_cli("apply", "--task", "T-001", "--delete")[0], 0)
         self.assertFalse((self.cache / "tasks").exists())
+
+    def dropped_with_worker(self, status):
+        """T-x DROPPED with `fleet: K-1`, its files 20 days old, and a parked fleet record K-1 in `status`."""
+        d = self.task("T-x", status="DROPPED")
+        s = json.loads((d / "state.json").read_text())
+        s.update(fleet="K-1", dropped={"why": "done elsewhere"})
+        (d / "state.json").write_text(json.dumps(s))
+        self.age(d, 20)
+        tempo_procs.register(d)
+        fleet = self.cache / "fleet"
+        fleet.mkdir(parents=True)
+        now = time.time()
+        rec = {"key": "K-1", "cwd": str(self.repo), "repo": str(self.repo), "created": now - 30 * td.DAY, "status": status,
+               "reason": "a question", "task": "T-x", "request": "r", "flow": "FEATURE", "backend": "headless",
+               "supervisor_pid": None, "runs": [{"start": now - 9, "end": now - 5}], "fleet": {}}
+        (fleet / "K-1.json").write_text(json.dumps(rec))
+        return d, fleet
+
+    def apply_cli(self):
+        env = {**os.environ, "TEMPO_CACHE": str(self.cache), "TEMPO_NOTIFY": "0", "TEMPO_FLEET_NOTIFY": "0"}
+        return subprocess.run([sys.executable, str(Path(td.__file__)), "apply", "--repo", str(self.repo), "--abandoned", "T-x",
+                               "--abandoned-after", "1", "--archive"], capture_output=True, text=True, env=env,
+                              stdin=subprocess.DEVNULL, timeout=120)
+
+    def test_apply_archive_settles_the_fleet_worker_of_a_dropped_task(self):
+        d, fleet = self.dropped_with_worker("WAITING")
+        r = self.apply_cli()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ARCHIVED T-x -> ", r.stdout)
+        rec = json.loads((fleet / "K-1.json").read_text())
+        self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
+        self.assertTrue(rec.get("ended"))
+        rows = (fleet / "ledger.tsv").read_text().splitlines()
+        self.assertEqual(sum("K-1" in x.split("\t") for x in rows), 1)
+        self.assertFalse(d.exists())
+
+    def test_apply_archive_keeps_a_dropped_folder_whose_fleet_worker_is_not_ended(self):
+        d, fleet = self.dropped_with_worker("RELAUNCH")
+        before = (fleet / "K-1.json").read_text()
+        r = self.apply_cli()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("NOT-ARCHIVED T-x: fleet worker K-1 RELAUNCH", r.stdout)
+        self.assertTrue(d.exists())
+        self.assertEqual(self.records(), [str(d.resolve())])
+        rec, old = json.loads((fleet / "K-1.json").read_text()), json.loads(before)
+        self.assertEqual((rec["status"], rec["reason"]), (old["status"], old["reason"]))
+        self.assertFalse((fleet / "ledger.tsv").exists())
+
+    def test_distill_imports_neither_procs_nor_fleet(self):
+        import re
+        src = Path(td.__file__).read_text()
+        self.assertIsNone(re.search(r"^\s*(import|from)\s+tempo_(procs|fleet)\b", src, re.M))
 
     def test_unknown_task_is_refused(self):
         code, out = self.run_cli("apply", "--task", "T-404", "--delete")
@@ -320,6 +436,20 @@ class Abandoned(Base):
         _, why = self.verdicts(30)["T-006"]
         self.assertIn("FAILED", why)
         self.assertIn("idle 40 days", why)
+
+    def test_dropped_is_abandoned(self):
+        d = self.task("T-001", stage="BUILD", status="DROPPED")
+        st = json.loads((d / "state.json").read_text())
+        st["dropped"] = {"why": "done elsewhere"}
+        (d / "state.json").write_text(json.dumps(st))
+        self.age(d, 20)
+        v, why = [(v, w) for i, _, v, w in td.sessions(self.repo, 1) if i == "T-001"][0]
+        self.assertEqual(v, "ABANDONED")
+        self.assertEqual(why, "dropped: done elsewhere; idle 20 days")
+        v, why = [(v, w) for i, _, v, w in td.sessions(self.repo, 30) if i == "T-001"][0]
+        self.assertEqual((v, why), ("KEPT", "dropped: done elsewhere"))
+        self.assertIn("ABANDONED T-001 dropped: done elsewhere; idle 20 days", self.run_cli("list", "--abandoned-after", "1")[1])
+        self.assertEqual(set(self.kinds(0).values()), {"KEPT"})
 
     def test_a_worktree_keeps_an_abandoned_task(self):
         d = self.task("T-006", stage="BUILD", status="FAILED")

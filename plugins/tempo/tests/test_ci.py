@@ -2,14 +2,18 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import contextlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -21,7 +25,7 @@ import tempo_ci  # noqa: E402
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
 # protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
 # (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
-# back as `gh api --paginate` prints them).
+# back as `gh api --paginate` prints them). view.strict: `pr view --json F` answers only the fields F, as gh does.
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
@@ -34,6 +38,9 @@ def out(name, code=0):
 def per_pr(name):  # pr-<n>.json, checks-<n>.json answer for PR n when they exist (several PRs), else the plain file
     ext = name.split(".")[0] + "-" + a[2] + "." + name.split(".")[1]
     return ext if (d / ext).exists() else name
+if a[:2] == ["pr", "view"] and (d / "view.strict").exists() and "--json" in a:  # as gh: only the fields asked for
+    import json; want = a[a.index("--json") + 1].split(",")
+    print(json.dumps({k: v for k, v in json.loads((d / per_pr("pr.json")).read_text()).items() if k in want})); sys.exit(0)
 if a[:2] == ["pr", "view"]: out(per_pr("pr.json"))
 if a[:2] == ["pr", "checks"]:
     x = per_pr("checks.exit") if (d / per_pr("checks.exit")).exists() else None
@@ -209,8 +216,8 @@ class Stub(StubBase):
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.stdout, "ACK: 2026-12-14T21:25:02Z\n")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z)\n")
+                         "TIMEOUT: changes-requested by github-actions[bot], sonarqubecloud[bot] (before 2026-12-14T21:25:02Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
         # an earlier ack never moves the cutoff back
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-01T00:00:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60)
@@ -245,8 +252,8 @@ class Stub(StubBase):
         subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
                        capture_output=True, text=True, env=self.env, timeout=60, check=True)
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--ack", ack),
-                         "TIMEOUT: green (every check passed; the PR is not merged yet); changes still requested by "
-                         "coderabbit[bot] (before 2026-12-15T10:08:00Z)\n")
+                         "TIMEOUT: changes-requested by coderabbit[bot] (before 2026-12-15T10:08:00Z); "
+                         "green (every check passed; the PR is not merged yet)\n")
 
     def test_merged_names_what_was_still_open(self):
         self.put_pr824()
@@ -600,6 +607,123 @@ class Stub(StubBase):
         self.put("checks.json", [{"name": "ai-review", "bucket": "fail", "state": "FAILURE",
                                   "link": "https://g/o/r/actions/runs/43"}])
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
+
+
+class MergeAndReview(StubBase):
+    """#239, #221: a watch on a PR with green checks never ends `TIMEOUT: green` (green, waiting on merge) while the PR
+    has a conflict, is behind its base, or has a changes request standing."""
+
+    def setUp(self):
+        super().setUp()
+        self.put("view.strict", "")
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
+            self.put(f, [])
+
+    def test_watch_reports_a_conflict_that_github_marks_conflicting(self):
+        # mergeable CONFLICTING while mergeStateStatus is still being computed (UNKNOWN) or BLOCKED by a rule
+        for status in ("UNKNOWN", "BLOCKED"):
+            self.put("pr.json", {**PR, "mergeable": "CONFLICTING", "mergeStateStatus": status})
+            out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
+            self.assertTrue(out.startswith("CONFLICT:"), f"{status}: {out}")
+
+    def test_watch_on_a_green_pr_behind_its_base_is_not_green(self):
+        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND"})
+        out = self.ci("watch", "--poll", "0.1", "--max", "0.3")
+        self.assertFalse(out.startswith("TIMEOUT"), out)  # a verdict, so TEMPO starts an UPDATE
+        self.assertIn("BEHIND", out)
+
+    def test_watch_on_a_green_pr_with_a_handled_changes_request_is_not_green(self):
+        # #221: the request was acked (a round handled it), the reviewer has not approved since: not "green, waiting on merge"
+        ack = self.tmp / "ci" / "reviews-read.txt"
+        subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "ack", "--file", str(ack), "--until", "2026-12-15T10:08:00Z"],
+                       capture_output=True, text=True, env=self.env, timeout=60, check=True)
+        self.put("reviews.json", [{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+                                   "submitted_at": "2026-12-15T10:07:00Z", "body": "please fix foo"}])
+        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "reviewDecision": "CHANGES_REQUESTED"})
+        out = self.ci("watch", "--poll", "0.1", "--max", "0.3", "--ack", ack)
+        self.assertFalse(out.startswith("TIMEOUT: green"), out)
+
+class GreenMax(StubBase):
+    """`watch --green-max S` ends `TIMEOUT: green` once the PR has only waited on a merge for S seconds (6.8.1 parks a
+    workspace parent then), not at --max."""
+    GREEN = "TIMEOUT: green (every check passed; the PR is not merged yet)\n"
+
+    def setUp(self):
+        super().setUp()
+        self.put("view.strict", "")
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
+            self.put(f, [])
+
+    def approved(self, **kw):
+        self.put("pr.json", {**PR, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", **kw})
+
+    def test_a_green_approved_mergeable_pr_ends_the_watch_after_the_green_window(self):
+        self.approved()
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
+        self.assertLess(time.time() - t, 30)  # not the 60 s window
+
+    def test_a_repo_with_no_review_rule_counts_as_approved(self):
+        self.approved(reviewDecision="")
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
+
+    def test_without_green_max_the_watch_waits_out_max(self):
+        self.approved()
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5"), self.GREEN)
+        self.assertGreaterEqual(time.time() - t, 1.0)
+
+    def test_review_required_never_ends_the_window(self):
+        self.approved(reviewDecision="REVIEW_REQUIRED")
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
+        self.assertGreaterEqual(time.time() - t, 1.0)  # it ran to --max
+
+    def test_a_standing_changes_request_never_ends_the_window(self):
+        self.approved(reviewDecision="CHANGES_REQUESTED")
+        out = self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3")
+        self.assertFalse(out.startswith("TIMEOUT: green"), out)
+
+    def test_a_conflict_and_a_behind_base_end_in_their_own_verdicts(self):
+        self.approved(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
+        self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("CONFLICT:"))
+        self.approved(mergeStateStatus="BEHIND")
+        self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("BEHIND:"))
+
+    def test_a_blocked_merge_state_is_not_waiting_on_a_merge(self):
+        # a ruleset GitHub does not show as a review decision: green checks, nothing requested, still not mergeable
+        self.approved(reviewDecision="", mergeStateStatus="BLOCKED")
+        t = time.time()
+        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
+        self.assertGreaterEqual(time.time() - t, 1.0)  # ran to --max, never ended early
+
+    def test_behind_without_any_check_is_not_waiting_on_a_merge(self):
+        self.approved(mergeStateStatus="BEHIND")
+        self.put("checks.json", [])
+        out = self.ci("watch", "--poll", "0.2", "--max", "1", "--green-max", "0.3")
+        self.assertTrue(out.startswith("TIMEOUT: pending"), out)
+
+    def test_a_pending_check_restarts_the_window(self):
+        clock = [1000.0]
+        head = {"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "url": "u"}
+        passed, pending = [{"name": "a", "bucket": "pass"}], [{"name": "a", "bucket": "pending"}]
+        # polls every 60 s: green at 0 and 60, pending at 120 (the window starts over), green at 180, 240, 300
+        polls = iter([passed, passed, pending, passed, passed, passed])
+
+        def sleep(s):
+            clock[0] += s
+        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "until": ""}
+        out = io.StringIO()
+        with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
+                mock.patch.object(tempo_ci, "pr_checks", lambda *a, **k: next(polls)), \
+                mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: head), \
+                mock.patch.object(tempo_ci, "pr_feedback", lambda *a, **k: fb), contextlib.redirect_stdout(out):
+            tempo_ci.watch(".", "7", 60, 3600, green_max=100)
+        # without the restart it ends at 120 s; with it, 120 s after the green at 180 s
+        self.assertTrue(out.getvalue().startswith("TIMEOUT: green"), out.getvalue())
+        self.assertEqual(clock[0], 1000.0 + 300)
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")

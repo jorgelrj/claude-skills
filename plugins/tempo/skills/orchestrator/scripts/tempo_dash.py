@@ -343,7 +343,7 @@ def pr_trouble(look):
     out = []
     if (look.get("checks") or {}).get("fail"):
         out.append("CI red")
-    if look.get("mergeStateStatus") == "DIRTY":
+    if look.get("mergeStateStatus") == "DIRTY" or look.get("mergeable") == "CONFLICTING":
         out.append("conflict")
     elif look.get("mergeStateStatus") == "BEHIND":
         out.append("behind its base")
@@ -373,6 +373,9 @@ def judge(st, alive, crit, looks, reviews=None):
         issues.append({"text": "audit mismatch accepted", "needs": False})
     for r in reviews or []:
         issues.append({"text": f"review not run: {r}", "needs": False})
+    if status == "DROPPED":
+        why = str((st.get("dropped") or {}).get("why") or "") if isinstance(st.get("dropped"), dict) else ""
+        return "done", f"dropped: {why}", [dict(i, needs=False) for i in issues]
     if status == "WAITING-ON-JORGE":
         return "needs", "waiting on you" + (f": {Path(str(st['waiting'])).name}" if st.get("waiting") else ""), issues
     if status in ("FAILED", "ABORTED"):
@@ -387,7 +390,7 @@ def judge(st, alive, crit, looks, reviews=None):
         return "done", ("done" + (f", {n} PR{'s' if n > 1 else ''} open" if n else "")
                         + (f", {gone} PR{'s' if gone > 1 else ''} merged or closed on GitHub (/tempo:cleanup records it)" if gone else "")), issues
     if alive is False and status == "RUNNING":
-        return "needs", "session gone: resume it", issues
+        return "needs", "session gone: resume or drop it", issues
     return "running", str(stage or status or "unknown stage"), issues
 
 
@@ -464,6 +467,8 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             continue
     # A parent needs you when one of its children does: a workspace answers its children's stops.
     for t in out.values():
+        if t["state"].get("status") == "DROPPED":
+            continue  # a dropped parent is done for good, whatever its children still need
         for name, ch in (t["state"].get("children") or {}).items():
             k = out.get(str(Path(ch["folder"]).resolve())) if isinstance(ch, dict) and ch.get("folder") else None
             if k and k["section"] == "needs" and t["section"] != "needs":

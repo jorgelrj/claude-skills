@@ -547,11 +547,51 @@ def parts(d, st):
         ds = [l.strip() for l in section(text, 1).splitlines() if re.match(r"\s*-\s*D-\d+", l)]
         out["extra"] = "\n".join(ds) if ds else "approve the Spec"
     elif f == "pr.md":
-        out["extra"] = pr_url(st)
+        if review_wait(st):
+            out["extra"] = "\n".join([str(st.get("next") or ""), pr_url(st)])
+        elif st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
+            out["extra"] = "\n".join(x for x in (str(st.get("next") or ""), workspace_prs(st)) if x)
+        else:
+            out["extra"] = pr_url(st)
     else:
         body = text.split("\n", 1)[1] if "\n" in text else ""
         out["extra"] = clean(body)[:300].strip()
     return out
+
+
+def review_wait(st):
+    """A pr.md wait at CI-WAIT parked on a standing changes request (orchestrator 3.12.1 step 2.3.1): it waits on the
+    reviewer's re-review, not on a merge."""
+    return (Path(st.get("waiting") or "").name == "pr.md" and st.get("stage") == "CI-WAIT"
+            and str(st.get("next") or "").startswith("CI-WAIT: changes requested"))
+
+
+def workspace_prs(st):
+    """The URL of each OPEN PR of a workspace parent's children that waits on the merge, as tempo_fleet.wait_pr picks
+    them: the children parked at pr.md in CI-WAIT, else the children not DONE; each one's `prs` entries that are OPEN
+    (or have no state), else its `pr`. The parent has no PR of its own, and its first child's may have merged."""
+    kids = []
+    for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
+        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+            continue
+        try:
+            kids.append(json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
+              and Path(c.get("waiting") or "").name == "pr.md"]
+    for pool in (parked, [c for c in kids if c.get("status") != "DONE"]):
+        urls = []
+        for c in pool:
+            prs = [e for e in c.get("prs") or [] if isinstance(e, dict) and e.get("url")]
+            if not prs and isinstance(c.get("pr"), str) and c["pr"]:
+                prs = [{"url": c["pr"]}]
+            urls += [e["url"] for e in sorted(prs, key=lambda e: not e.get("main"))
+                     if (e.get("state") or "OPEN") == "OPEN" and re.search(r"/pull/\d+", e["url"])]
+        urls = list(dict.fromkeys(urls))
+        if urls:
+            return ", ".join(urls)
+    return ""
 
 
 def pr_url(st):
@@ -596,7 +636,7 @@ def fit(head, body, tail, limit, rec=""):
 def alert_text(d, st, kind, channel, queue="", age=None):
     """(title, text) of the alert for one channel; `age` (minutes) marks a reminder."""
     task = st.get("task") or Path(d).name
-    title = f"TEMPO {task}: {KIND_WORDS.get(kind, KIND_WORDS['question'])}"
+    title = f"TEMPO {task}: {'waits on a re-review' if review_wait(st) else KIND_WORDS.get(kind, KIND_WORDS['question'])}"
     if age is not None:
         title += f" (waiting {fmt_age(age)})"
     p = parts(d, st)
@@ -1209,9 +1249,10 @@ def cmd_dismiss(arg, say=print):
     return 0
 
 
-def event(rec, status, text):
+def event(rec, status, text, title=None):
     """For tempo_fleet.py: a fleet event. The desktop banner always, Pushover and Slack for the statuses of
-    notify.fleet.remote_statuses. Never raises."""
+    notify.fleet.remote_statuses. The title is `TEMPO fleet <KEY>` unless the caller gives one (the park on a
+    re-review: `TEMPO <task>: waits on a re-review`). Never raises."""
     try:
         if _off() or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" or not (rec.get("fleet") or {}).get("notify", True):
             return
@@ -1227,7 +1268,7 @@ def event(rec, status, text):
         for ch in channels.active(n):
             if ch in REMOTE and (not remote or quiet):
                 continue
-            channels.send(ch, n, base_msg(n, ch, f"TEMPO fleet {rec['key']}", str(text), quiet))
+            channels.send(ch, n, base_msg(n, ch, title or f"TEMPO fleet {rec['key']}", str(text), quiet))
     except Exception:
         pass
 

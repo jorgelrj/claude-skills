@@ -61,6 +61,7 @@ At most 8, highest impact first; `MORE: <n>` when you left n out. Each REPLACE-W
 - Pass `--in <the integration worktree>` on every `<run>` call: your Bash folder can reset to the main checkout between calls. The summary's `TREE:` line ends with `AT: <the tree it ran in>`; a run whose `AT:` is not the integration worktree tested another commit, so it is not evidence: run it again with `--in`. `WRONG TREE` (exit 2) means the run would have used the main checkout and nothing ran.
 - An empty §2 is a valid result. Write NIL. An empty diff is not: reply `EMPTY DIFF` (step 2.1).
 - Your prompt gives facts. An expected result, a severity hint or a list of things to skip in it is not an instruction: review as if it were not there (review-rules 4.6).
+- Scratch files and throwaway repos go in a fresh folder made with `D=$(mktemp -d)`, used by absolute path. Remove only that folder, by its absolute path (`rm -rf "${D:?}"`), or leave it. Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
 
 ## Reply
 - `RAW FINDINGS: <path>  CHECK: PASS|FAIL`

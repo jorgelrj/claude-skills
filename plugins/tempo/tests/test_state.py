@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 """
+import io
 import json
 import os
 import re
@@ -1753,6 +1754,322 @@ class Costly(Base):
                    "--instead-of", "(b) Store", "--if-wrong", "one label changes", "--from", "spec.md §1")
         self.assertIn("| Chose: (a) Save | Instead of: (b) Store | If wrong: one label changes | Why: the screen says Save | From: spec.md §1",
                       (self.d / "decisions.md").read_text())
+
+
+class DropTest(Base):
+    """DROPPED: written only by `drop`, ends the task, and `set --status RUNNING` revives it."""
+
+    def waiting_task(self):
+        self.init()
+        self.state("set", "--stage", "SPEC")
+        self.state("followup", "add", "--text", "tidy up")
+        self.state("followup", "add", "--text", "already done")
+        self.state("followup", "done", "F-2")
+        self.state("agent", "start", "a-1", "--label", "scout-x", "--output", "explore/x.md")
+        self.state("wait", "esc-1.md")
+
+    def run_drop(self, *args, env=None):
+        return subprocess.run(self.cmd("drop", *args), capture_output=True, text=True, env=env or self.env)
+
+    def session_file(self, pid, *dirs):
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / f"{pid}.json").write_text(json.dumps([str(Path(x).resolve()) for x in dirs]))
+
+    def test_drop_waiting_task(self):
+        self.waiting_task()
+        before = self.json()
+        r = self.run_drop("--why", "done in PR #9", "--evidence", "pr merged #9", "--evidence", "idle 20 days",
+                          "--guard", "unpushed work x", "--child", "../T-001-api", "--by", "sweep")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], f"DROPPED: {self.d.as_posix()}  WHY: done in PR #9")
+        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}/state.md"), lines)
+        s = self.json()
+        self.assertEqual((s["status"], s["stage"]), ("DROPPED", "SPEC"))
+        self.assertEqual(before["stage"], "SPEC")
+        for k in ("waiting", "next"):
+            self.assertIsNone(s[k])
+        for k in ("waiting_since", "wait_kind", "notified_via"):
+            self.assertNotIn(k, s)
+        self.assertEqual(s["agents"], {})
+        d = s["dropped"]
+        self.assertRegex(d.pop("at"), r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+        self.assertEqual(d, {"why": "done in PR #9", "by": "sweep", "evidence": ["pr merged #9", "idle 20 days"],
+                             "guards": ["unpushed work x"], "followups": ["F-1"], "children": ["../T-001-api"]})
+        f1, f2 = s["followups"]
+        self.assertEqual((f1["status"], f1["why"]), ("DROPPED", "task dropped: done in PR #9"))
+        self.assertEqual(f2["status"], "DONE")
+        last = json.loads((self.d / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((last["ev"], last["why"], last["state"]), ("drop", "done in PR #9", "SPEC/DROPPED"))
+        md = (self.d / "state.md").read_text()
+        self.assertIn("- Status: DROPPED\n- Dropped: done in PR #9", md)
+        self.state("show")  # renders
+
+    def test_drop_by_defaults_to_jorge(self):
+        self.init()
+        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
+        self.assertEqual(self.json()["dropped"]["by"], "jorge")
+
+    def test_drop_refusals(self):
+        self.init()
+        raw = lambda: (self.d / "state.json").read_bytes()
+        before = raw()
+        for args, why in ((("--why", ""), "no --why"), ((), "no --why"),
+                          (("--why", "x", "--expect", "WAITING-ON-JORGE"), "status changed to RUNNING")):
+            r = self.run_drop(*args)
+            self.assertEqual((r.returncode, r.stderr.strip()), (1, f"REFUSED: {why}"), args)
+            self.assertEqual(raw(), before)
+        self.state("set", "--status", "DONE")
+        before = raw()
+        r = self.run_drop("--why", "x")
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: task is DONE"))
+        self.assertEqual(raw(), before)
+        self.state("set", "--status", "RUNNING", "--stage", "BUILD")
+        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
+        before = raw()
+        r = self.run_drop("--why", "y")
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "REFUSED: already DROPPED"))
+        self.assertEqual(raw(), before)
+
+    def test_set_dropped_refused_and_revive(self):
+        self.waiting_task()
+        r = subprocess.run(self.cmd("set", "--status", "DROPPED"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("drop --why", r.stderr)
+        self.assertEqual(self.json()["status"], "WAITING-ON-JORGE")
+        self.assertEqual(self.run_drop("--why", "gone").returncode, 0)
+        r = subprocess.run(self.cmd("set", "--stage", "BUILD"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1)  # an ended task needs --status
+        self.state("set", "--status", "RUNNING")
+        s = self.json()
+        self.assertEqual((s["status"], s["stage"]), ("RUNNING", "SPEC"))
+        self.assertNotIn("dropped", s)
+        f1, f2 = s["followups"]
+        self.assertEqual(f1["status"], "OPEN")
+        self.assertNotIn("why", f1)
+        self.assertEqual(f2["status"], "DONE")
+        last = json.loads((self.d / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((last["ev"], last["why"]), ("revive", "gone"))
+        self.assertNotIn("Dropped:", (self.d / "state.md").read_text())
+
+    def test_set_on_a_dropped_task_needs_the_revive(self):
+        self.waiting_task()
+        self.run_drop("--why", "gone")
+        for args in (("--stage", "DONE"), ("--status", "DONE"), ("--status", "FAILED"), ("--status", "ABORTED"),
+                     ("--status", "WAITING-ON-JORGE"), ("--next", "x")):
+            before = (self.d / "state.json").read_bytes()
+            r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("set --status RUNNING", r.stderr)
+            self.assertEqual((self.d / "state.json").read_bytes(), before)
+        self.assertEqual(self.json()["status"], "DROPPED")
+
+    def test_revive_keeps_a_followup_done_meanwhile(self):
+        self.waiting_task()
+        self.run_drop("--why", "gone")
+        self.state("followup", "done", "F-1")
+        self.state("set", "--status", "RUNNING")
+        self.assertEqual(self.json()["followups"][0]["status"], "DONE")
+
+    def run_main(self, *args):
+        import tempo_state
+        with mock.patch.object(tempo_state, "start_notifier") as notifier, \
+                mock.patch.object(tempo_state, "teardown") as teardown, \
+                mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(tempo_state.tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions"):
+            code = tempo_state.main(["drop", str(self.d), *args])
+        return code, notifier, teardown
+
+    def test_drop_closes_wait_and_tears_down(self):
+        self.waiting_task()
+        seq = self.json()["wait_seq"]
+        code, notifier, teardown = self.run_main("--why", "x")
+        self.assertEqual(code, 0)
+        notifier.assert_called_once_with(self.d, "close", seq)
+        teardown.assert_called_once_with(self.d, services_only=False)
+
+    def test_a_refused_drop_starts_nothing(self):
+        self.waiting_task()
+        code, notifier, teardown = self.run_main("--why", "x", "--expect", "RUNNING")
+        self.assertEqual(code, 1)
+        notifier.assert_not_called()
+        teardown.assert_not_called()
+
+    def test_drop_without_a_wait_sends_no_close(self):
+        self.init()
+        code, notifier, teardown = self.run_main("--why", "x")
+        self.assertEqual(code, 0)
+        notifier.assert_not_called()
+        teardown.assert_called_once_with(self.d, services_only=False)
+
+    def test_drop_stops_a_started_process(self):
+        self.init()
+        env = {**self.env, "TEMPO_OWNER": "0"}
+        out = self.tmp / "start.out"
+        with open(out, "w") as f:  # a file, not a pipe: the started process keeps its output open
+            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "start", "--task", str(self.d), "--label", "nap",
+                                "--", "sleep", "600"], stdout=f, stderr=subprocess.STDOUT, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, out.read_text())
+        pid = int(re.search(r"\bpid[=: ]+(\d+)", out.read_text(), re.I).group(1))
+        os.kill(pid, 0)
+        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.2)
+        with self.assertRaises(OSError):
+            os.kill(pid, 0)
+
+    def test_drop_refuses_live_session(self):
+        import tempo_state
+        self.init()
+        stub = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
+        self.addCleanup(stub.kill)
+        self.session_file(stub.pid, self.d)
+        raw = (self.d / "state.json").read_bytes()
+        tp = tempo_state.tempo_procs
+
+        def is_claude(pid, table):
+            return pid == stub.pid
+
+        with mock.patch.object(tp, "is_claude", is_claude), mock.patch.object(tp, "find_owner", return_value=0):
+            code, _, _ = self.run_main("--why", "x")
+            self.assertEqual(code, 1)  # a live session lists the folder
+            self.assertEqual((self.d / "state.json").read_bytes(), raw)
+            with mock.patch.object(tp, "find_owner", return_value=stub.pid):
+                code, _, _ = self.run_main("--why", "x")  # the caller's own session
+            self.assertEqual(code, 0)
+        self.assertEqual(self.json()["status"], "DROPPED")
+
+    def test_wait_on_dropped_refused(self):
+        import tempo_state
+        self.waiting_task()
+        self.assertEqual(self.run_drop("--why", "gone").returncode, 0)
+        raw = (self.d / "state.json").read_bytes()
+        for args in (("spec.md",), ("--clear",)):
+            with mock.patch.object(tempo_state, "start_notifier") as notifier:
+                r = subprocess.run(self.cmd("wait", *args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("set --status RUNNING", r.stderr)
+            self.assertEqual((self.d / "state.json").read_bytes(), raw)
+            notifier.assert_not_called()
+        for args in (("spec.md",), ("--clear",)):  # in process too: the notifier is the one patched here
+            with mock.patch.object(tempo_state, "start_notifier") as notifier, mock.patch.dict(os.environ, self.env):
+                with self.assertRaises(SystemExit) as e:
+                    tempo_state.main(["wait", str(self.d), *args])
+            self.assertIn("set --status RUNNING", str(e.exception.code))
+            notifier.assert_not_called()
+        self.assertEqual((self.d / "state.json").read_bytes(), raw)
+        self.state("set", "--status", "RUNNING")
+        s = self.json()
+        self.assertNotIn("dropped", s)
+        self.assertEqual(s["followups"][0]["status"], "OPEN")
+
+    def parent_with_children(self, *keys):
+        """The parent task and one child task folder per key, listed in the parent's children{}."""
+        self.init()
+        out = {}
+        for k in keys:
+            c = self.tmp / "repo" / ".tempo" / f"T-001-{k}"
+            subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "init", str(c), "--task", f"T-001-{k}", "--flow",
+                            "FEATURE", "--title", "c", "--base-branch", "main", "--base-commit", "abc"], env=self.env, check=True,
+                           capture_output=True)
+            self.state("child", k, "--folder", str(c))
+            out[k] = c
+        return out
+
+    def live_stub(self, *dirs):
+        stub = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
+        self.addCleanup(stub.kill)
+        self.session_file(stub.pid, *dirs)
+        return stub
+
+    def test_drop_refuses_live_child_session(self):
+        import tempo_state
+        kids = self.parent_with_children("api")
+        child = kids["api"]
+        stub = self.live_stub(child)  # lists only the child
+        tp = tempo_state.tempo_procs
+        files = lambda: ((self.d / "state.json").read_bytes(), (child / "state.json").read_bytes())
+        before = files()
+        with mock.patch.object(tp, "is_claude", lambda pid, table: pid == stub.pid), mock.patch.object(tp, "find_owner", return_value=0):
+            for guards in ((), ("session running",), ("session running (pid 1)",), ("child nosuch: session running",)):
+                code, _, teardown = self.run_main("--why", "x", *[x for g in guards for x in ("--guard", g)])
+                self.assertEqual(code, 1, guards)  # a bare guard waives the parent's folder only
+                self.assertEqual(files(), before)
+                teardown.assert_not_called()
+            code, _, teardown = self.run_main("--why", "x", "--guard", "child api: session running")
+            self.assertEqual(code, 0)
+            teardown.assert_called_once_with(self.d, services_only=False)
+        self.assertEqual(self.json()["dropped"]["guards"], ["child api: session running"])
+
+    def test_each_session_running_guard_waives_only_its_own_folder(self):
+        import tempo_state
+        kids = self.parent_with_children("api", "web")
+        tp = tempo_state.tempo_procs
+        for others, guards in (((kids["web"],), ("child api: session running", "child web: session running")),
+                               ((self.d,), ("session running", "child api: session running"))):
+            stub_api = self.live_stub(kids["api"])
+            stub_other = self.live_stub(*others)
+            live = {stub_api.pid, stub_other.pid}
+            raw = (self.d / "state.json").read_bytes()
+            with mock.patch.object(tp, "is_claude", lambda pid, table: pid in live), mock.patch.object(tp, "find_owner", return_value=0):
+                code, _, teardown = self.run_main("--why", "x", "--guard", "child api: session running")
+                self.assertEqual(code, 1, others)  # the second live folder has no guard of its own
+                self.assertEqual((self.d / "state.json").read_bytes(), raw)
+                teardown.assert_not_called()
+                code, _, teardown = self.run_main("--why", "x", *[x for g in guards for x in ("--guard", g)])
+                self.assertEqual(code, 0, guards)
+                teardown.assert_called_once_with(self.d, services_only=False)
+            self.state("set", "--status", "RUNNING")
+            for f in (self.tmp / "cache" / "sessions").glob("*.json"):
+                f.unlink()
+
+    def test_drop_guard_session_running_passes_the_check(self):
+        import tempo_state
+        self.init()
+        stub = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
+        self.addCleanup(stub.kill)
+        self.session_file(stub.pid, self.d)
+        tp = tempo_state.tempo_procs
+        with mock.patch.object(tp, "is_claude", lambda pid, table: pid == stub.pid), mock.patch.object(tp, "find_owner", return_value=0):
+            code, _, _ = self.run_main("--why", "x", "--guard", "session running (pid 1)")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.json()["dropped"]["guards"], ["session running (pid 1)"])
+
+    def test_a_dead_or_other_folder_session_does_not_refuse(self):
+        import tempo_state
+        self.init()
+        other = self.tmp / "repo" / ".tempo" / "T-002"
+        stub = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
+        self.addCleanup(stub.kill)
+        self.session_file(stub.pid, other)  # live, lists another folder
+        self.session_file(999999, self.d)  # lists this one, not a Claude process
+        tp = tempo_state.tempo_procs
+        with mock.patch.object(tp, "is_claude", lambda pid, table: pid == stub.pid), mock.patch.object(tp, "find_owner", return_value=0):
+            code, _, _ = self.run_main("--why", "x")
+        self.assertEqual(code, 0)
+
+    def test_drop_refuses_refused_message_for_live_session(self):
+        import tempo_state
+        self.init()
+        stub = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
+        self.addCleanup(stub.kill)
+        self.session_file(stub.pid, self.d)
+        tp = tempo_state.tempo_procs
+        err = io.StringIO()
+        with mock.patch.object(tp, "is_claude", lambda pid, table: pid == stub.pid), mock.patch.object(tp, "find_owner", return_value=0), \
+                mock.patch.object(sys, "stderr", err):
+            self.run_main("--why", "x")
+        self.assertEqual(err.getvalue().strip(), "REFUSED: guard: session running")
 
 
 if __name__ == "__main__":

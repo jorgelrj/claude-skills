@@ -46,7 +46,7 @@ function openPrs(state: Obj, live: Obj): PanelPr[] {
       const trouble: string[] = []
       if (str(look.state) === 'OPEN') {
         if (Number(checks.fail) > 0) trouble.push('CI red')
-        if (look.mergeStateStatus === 'DIRTY') trouble.push('conflict')
+        if (look.mergeStateStatus === 'DIRTY' || look.mergeable === 'CONFLICTING') trouble.push('conflict')
         else if (look.mergeStateStatus === 'BEHIND') trouble.push('behind its base')
         if (look.reviewDecision === 'CHANGES_REQUESTED') trouble.push('changes requested')
       }
@@ -204,7 +204,7 @@ export function notes(prev: Record<string, Seen> | null, tasks: PanelTask[], own
     if (t.status === 'WAITING-ON-JORGE' && was.status !== t.status) {
       if (!mine) out.push({ key: t.tag, text: `${label(t)} waits on you: ${t.reason}` })
       if (t.parent) spoken.add(t.parent)
-    } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED'].includes(t.status)) {
+    } else if (t.status !== was.status && ['DONE', 'FAILED', 'ABORTED', 'DROPPED'].includes(t.status)) {
       out.push({ key: t.tag, text: `${label(t)} ${t.status.toLowerCase()}: ${t.reason}` })
       if (t.parent) spoken.add(t.parent)
     } else if (t.section === 'needs' && was.section !== 'needs' && !(mine && t.status === 'WAITING-ON-JORGE')) {
@@ -345,6 +345,8 @@ export function look(t: Pick<PanelTask, 'status' | 'section' | 'reason'>): { ico
       return { icon: '✖', word: 'failed', tone: 'error' }
     case 'ABORTED':
       return { icon: '□', word: 'aborted', tone: 'warning' }
+    case 'DROPPED':
+      return { icon: '○', word: 'dropped', tone: 'suggestion' }
     case 'DONE':
       return t.section === 'needs' ? { icon: '!', word: 'done, with work left', tone: 'error' } : { icon: '✔', word: 'done', tone: 'success' }
     default:

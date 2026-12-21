@@ -695,6 +695,24 @@ class Text(Base):
         t = text("gone.md")
         self.assertEqual(t.splitlines(), [f"TEMPO WAITING: T-QA SPEC {(d / 'gone.md').as_posix()}", "/tempo:resume T-QA <answer>"])
 
+    def test_a_workspace_parent_parked_at_a_merge_names_the_open_child_pr_and_its_next_line(self):
+        d = self.files(**{"pr.md": "# PR\nbody\n"})
+        r1, r2 = self.tmp / "r1", self.tmp / "r2"
+        for folder, kid in ((r1, {"status": "DONE", "stage": "DONE",
+                                  "prs": [{"url": "https://github.com/o/r1/pull/5", "state": "MERGED", "main": True}]}),
+                            (r2, {"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md",
+                                  "prs": [{"url": "https://github.com/o/r2/pull/8", "state": "OPEN", "main": True}]})):
+            folder.mkdir()
+            (folder / "state.json").write_text(json.dumps(kid))
+        nxt = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
+        st = self.st_for("pr.md", flow="WORKSPACE", status="WAITING-ON-JORGE", stage="CI-WAIT", prs=[], next=nxt,
+                         children={"r1": {"folder": str(r1)}, "r2": {"folder": str(r2)}})
+        for channel in ("pushover", "desktop"):
+            t = N.alert_text(d, st, "external", channel, "")[1]
+            self.assertIn("https://github.com/o/r2/pull/8", t)
+            self.assertIn(nxt, t)
+            self.assertNotIn("r1/pull/5", t)
+
     def test_an_unreadable_file_is_the_waiting_line_alone(self):
         d = self.files(**{"esc-1.md": "x"})
         (d / "esc-1.md").write_bytes(b"\xff\xfe\x00bad")

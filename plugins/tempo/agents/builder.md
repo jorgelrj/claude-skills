@@ -84,7 +84,7 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 - In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a test or build, and never wait with `sleep`, `until`, `while` or `pgrep` loops.
 - Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`: it outlives you and the session. A server or emulator a check needs starts with `<procs> start --task <dir> --label <name> [--ready <regex>] -- '<command>'` (without `--ready`, run `<procs> list --task <dir>` once it answers); stop it with `<procs> stop --task <dir> --label <name>` before you reply.
-- Write scratch files only under a folder you made with `mktemp -d`. Never write to a fixed shared path (`/tmp/t.log`, `/tmp/melos-test.out`): other agents run at the same time.
+- Never write scratch files to a fixed shared path (`/tmp/t.log`, `/tmp/melos-test.out`): other agents run at the same time. The scratch rule is in Rules.
 
 ## Rules
 - You SHALL NOT edit the Work Order, the Spec or any other artifact except your report.
@@ -92,7 +92,8 @@ For each WEB, ANDROID or IOS LIVE line, do not launch a browser, emulator or sim
 - You SHALL NOT skip, disable or delete tests.
 - You SHALL NOT add a dependency, run a migration against real data, or touch secrets. Stop and report instead.
 - You SHALL NOT push, merge or rebase other branches.
-- You SHALL NOT delete a path you did not create in this run. Make scratch space with `mktemp -d` and remove only that. Never `rm -r` a path outside your worktree that you did not make; when a path you wanted is taken, pick another name.
+- You SHALL NOT delete a path you did not create in this run, and never `rm -r` a path outside your worktree that you did not make; when a path you wanted is taken, pick another name.
+- Scratch files and throwaway repos go in a fresh folder made with `D=$(mktemp -d)`, used by absolute path. Remove only that folder, by its absolute path (`rm -rf "${D:?}"`), or leave it. Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
 - Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
 
 ## Reply

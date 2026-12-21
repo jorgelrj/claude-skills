@@ -163,7 +163,7 @@ To pick a task up again:
 | A bug reporter answered | `/tempo:resume <task-id> reporter: <their words>` |
 | The PR got comments after the task ended | `/tempo:resume <task-id> <what to change>` |
 
-When tasks pile up, `/tempo:cleanup` removes finished worktrees and branches, `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, and `/tempo:sweep` stops leftover processes.
+When tasks pile up, `/tempo:cleanup` removes finished worktrees and branches, `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, `/tempo:stale` finds tasks nobody will resume, drops them on your yes and archives them, `/tempo:drop` drops one task with a reason, and `/tempo:sweep` stops leftover processes.
 
 ## Review and QA are different checks
 

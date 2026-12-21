@@ -89,6 +89,15 @@ test('rows keep the script verdicts and nest children', () => {
   expect(toTasks({ tasks: 'no' })).toEqual([])
 })
 
+test('a PR GitHub marks CONFLICTING shows as a conflict whatever its merge state says', () => {
+  const b = body()
+  const row = b.tasks[3] as unknown as { pr_live: Record<string, unknown> }
+  row.pr_live = { [URL7]: { state: 'OPEN', checks: { pass: 1 }, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING', unverified: false } }
+  expect(toTasks(b)[3]?.prs[0]?.trouble).toEqual(['conflict'])
+  row.pr_live = { [URL7]: { state: 'OPEN', checks: { pass: 1 }, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE', unverified: false } }
+  expect(toTasks(b)[3]?.prs[0]?.trouble).toEqual(['behind its base'])
+})
+
 test('a task is named by its project, since a T-NNN id is numbered per repo', () => {
   expect(label({ task: 'T-007', checkout: 'tempo' })).toBe('tempo/T-007')
   expect(label({ task: 'T-007', checkout: '' })).toBe('T-007')
@@ -223,13 +232,17 @@ test('open PRs keep the merge order the script gave', () => {
 
 test('look: an icon, a word and a tone per state, after the Ships panel', () => {
   expect(look({ status: 'RUNNING', section: 'running', reason: 'BUILD' })).toEqual({ icon: '●', word: 'running', tone: 'suggestion' })
-  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume it' }).word).toBe('stalled')
+  expect(look({ status: 'RUNNING', section: 'needs', reason: 'session gone: resume or drop it' }).word).toBe('stalled')
   // a workspace parent still runs; one of its children waits on Jorge
   expect(look({ status: 'RUNNING', section: 'needs', reason: 'child api: waiting on you: esc-1.md' })).toEqual({ icon: '●', word: 'a child needs you', tone: 'warning' })
   expect(look({ status: 'WAITING-ON-JORGE', section: 'needs', reason: '' }).icon).toBe('■')
   expect(look({ status: 'FAILED', section: 'needs', reason: '' }).tone).toBe('error')
   expect(look({ status: 'DONE', section: 'done', reason: '' }).icon).toBe('✔')
   expect(look({ status: 'DONE', section: 'needs', reason: '' }).icon).toBe('!')
+})
+
+test('look: dropped', () => {
+  expect(look({ status: 'DROPPED', section: 'done', reason: 'dropped: done in PR #9' })).toEqual({ icon: '○', word: 'dropped', tone: 'suggestion' })
 })
 
 test('since reads tempo_state.py local times', () => {

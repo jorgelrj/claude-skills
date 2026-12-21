@@ -500,6 +500,15 @@ class Visibility(Base):
         self.assertEqual(got["F"]["section"], "done")
         self.assertEqual(got["F"]["issues"], [{"text": "ended without a PR", "needs": False}])
 
+    def test_a_dropped_parent_stays_done_whatever_its_child_needs(self):
+        tempo = self.root / ".tempo"
+        child = make_task(tempo / "C-1", status="FAILED")
+        make_task(tempo / "W-1", status="DROPPED", dropped={"why": "gave up"}, children={"api": {"folder": str(child)}})
+        make_task(tempo / "W-2", status="RUNNING", children={"api": {"folder": str(child)}})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 0)}
+        self.assertEqual((got["W-1"]["section"], got["W-1"]["reason"]), ("done", "dropped: gave up"))
+        self.assertEqual(got["W-2"]["section"], "needs")  # a live parent still follows its child
+
     def test_sections(self):
         tempo = self.root / ".tempo"
         child = make_task(self.tmp / "ws" / "app" / ".tempo" / "C-1", status="WAITING-ON-JORGE", waiting=".tempo/C-1/esc-1.md")
@@ -540,6 +549,12 @@ class Visibility(Base):
         tempo_dash.LIVE_FILE.write_text(json.dumps({URL.format(7): look}))
         self.assertIs(tempo_dash.tasks([str(self.root)], 24)[0]["pr_live"][URL.format(7)]["unverified"], True)
         self.assertTrue(d.exists())
+
+    def test_a_conflicting_pr_whose_merge_state_is_unknown_reads_as_a_conflict(self):
+        look = {"state": "OPEN", "checks": {"pass": 1, "fail": 0, "pending": 0, "skipping": 0}, "mergeStateStatus": "UNKNOWN",
+                "mergeable": "CONFLICTING", "reviewDecision": None}
+        self.assertEqual(tempo_dash.pr_trouble(look), ["conflict"])
+        self.assertEqual(tempo_dash.pr_trouble({**look, "mergeable": "MERGEABLE"}), [])
 
     def test_list_cli(self):
         make_task(self.root / ".tempo" / "T-1", waiting="esc-1.md", status="WAITING-ON-JORGE", title="One")
@@ -695,6 +710,23 @@ class ReviewAudit(Base):
         self.assertEqual(got["T-2"]["reviews_missing"], [])
 
 
+class JudgeTest(unittest.TestCase):
+    def test_dropped_is_done(self):
+        st = {"status": "DROPPED", "stage": "BUILD", "dropped": {"why": "done in PR #9"},
+              "followups": [{"id": "F-1", "status": "OPEN"}], "prs": [{"url": "https://github.com/o/a/pull/9"}]}
+        looks = {"https://github.com/o/a/pull/9": {"state": "OPEN", "mergeStateStatus": "DIRTY"}}
+        crit = {"met": 0, "total": 2, "unmet": ["AC-1"]}
+        section, reason, issues = tempo_dash.judge(st, False, crit, looks, ["R1"])
+        self.assertEqual((section, reason), ("done", "dropped: done in PR #9"))
+        self.assertTrue(issues)
+        self.assertFalse(any(i["needs"] for i in issues))
+        self.assertEqual(tempo_dash.judge({"status": "DROPPED", "stage": "PLANNED"}, None, None, {})[:2], ("done", "dropped: "))
+
+    def test_session_gone_reason(self):
+        self.assertEqual(tempo_dash.judge({"status": "RUNNING", "stage": "BUILD"}, False, None, {})[:2],
+                         ("needs", "session gone: resume or drop it"))
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class Page(unittest.TestCase):
     def test_markdown_never_nests_a_link_in_an_href(self):
@@ -763,6 +795,23 @@ def run_js(code):
         shutil.rmtree(d, ignore_errors=True)
 
 
+class PageDropped(unittest.TestCase):
+    def test_dropped_column_and_chip(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        out = run_js(js + "\nvar RESULT = JSON.stringify([['BUILD', 'DROPPED'], ['PLANNED', 'DROPPED'], ['BUILD', 'DROPPED']].map(a => "
+                     "[columnOf({state: {stage: a[0], status: a[1]}}), statusChip(a[1])]).concat([[columnOf({state: {stage: 'BUILD', status: 'FAILED'}})]]))")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        got = json.loads(out)
+        for col, chip in got[:3]:
+            self.assertEqual(col, "done")
+            self.assertIn('class="chip off"', chip)
+            self.assertIn("dropped", chip)
+            self.assertNotIn("bad", chip)
+        self.assertEqual(got[3], ["done"])  # FAILED is an ended status too: a task dropped from it reads done, not failed
+
+
 class PageResume(unittest.TestCase):
     def test_the_resume_line_names_the_task_folder_and_where_to_run_it(self):
         """The page lists every repo's tasks, a T-NNN id repeats across repos, and two checkouts can share a folder name
@@ -801,10 +850,12 @@ class PagePrs(unittest.TestCase):
                      "critChip(" + json.dumps(task) + "), issueChips(" + json.dumps(task) + ", true), issueChips(" + json.dumps(task) + ", false), "
                      "liveChips({state: 'OPEN', checks: {fail: 1}, red: ['unit'], mergeStateStatus: 'BEHIND', reviewDecision: 'CHANGES_REQUESTED'}, 'PR #7'), "
                      "liveChips({state: 'MERGED'}, ''), String(openPrs({prs: [{url: 'a', state: 'CLOSED'}, {url: 'b'}]}).length), "
-                     "String(openPrs({pr: 'u'}).length)])")
+                     "String(openPrs({pr: 'u'}).length), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'UNKNOWN', mergeable: 'CONFLICTING'}, 'PR #7'), "
+                     "liveChips({state: 'OPEN', checks: {pass: 1}, mergeStateStatus: 'BEHIND', mergeable: 'MERGEABLE'}, 'PR #7')])")
         if out is None:
             self.skipTest("no JavaScript engine (node or osascript)")
-        strip, empty, crit, done, running, red, merged, n1, n2 = json.loads(out)
+        strip, empty, crit, done, running, red, merged, n1, n2, conflicting, behind = json.loads(out)
         self.assertIn("1/2 answered by GitHub", strip)
         self.assertLess(strip.index("pull/7"), strip.index("pull/8"))
         self.assertIn('padding-left:18px"><span class="dim">↳</span>', strip)  # depth 1: under its base
@@ -822,6 +873,10 @@ class PagePrs(unittest.TestCase):
             self.assertIn(want, red)
         self.assertIn("merged", merged)
         self.assertEqual((n1, n2), ("1", "1"))
+        self.assertIn("conflict", conflicting)  # mergeable CONFLICTING shows a conflict chip while the merge state is UNKNOWN
+        self.assertNotIn("behind", conflicting)
+        self.assertIn("behind base", behind)
+        self.assertNotIn("conflict", behind)
 
 
 # The body of /api/campaigns in the shape tempo_campaign.status_body gives (the campaign contract, section 5), trimmed.
