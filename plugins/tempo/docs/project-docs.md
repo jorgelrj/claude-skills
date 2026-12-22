@@ -53,7 +53,7 @@ Docs kept elsewhere stay supported through `docs.paths`. For each such group the
 - broken links;
 - changed folders no doc covers.
 
-A doc is confirmed current by the stamp, or by an ack: `.acks.json` in the home records, per doc, the git object of every path it cites. A doc checked and found right is acked instead of edited, so it stops reading STALE. Acks match content, not commits, so they survive a squash merge.
+A doc is confirmed current by the stamp, or by an ack: `.acks.json` in the home records, per doc, the git object of every path it cites (in a tracked home, a cited folder file by file, with no commit sha or date, so pull requests that change different files rarely conflict there; a conflict only on that file is resolved by taking the base's and acking again, with no QA retest). A doc checked and found right is acked instead of edited, so it stops reading STALE. Acks match content, not commits, so they survive a squash merge.
 
 `/tempo:docs check` reports the same drift and writes nothing.
 
