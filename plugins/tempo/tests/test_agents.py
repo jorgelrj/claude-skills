@@ -74,7 +74,7 @@ class Overlap(unittest.TestCase):
 
     def test_a_resume_waits_on_the_run_it_may_still_have(self):
         resume = self.step("A resume with")
-        for words in ("<run> status", "never start a second integrate", "-qa"):
+        for words in ("<run> --task <dir> status", "never start a second integrate", "-qa"):
             self.assertIn(words, resume)
         self.assertNotIn("dies with its session", self.rules)
         self.assertIn("run <ID>", self.step("3. "))

@@ -699,7 +699,7 @@ def alive(pid):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     task = None
-    if argv[:1] == ["--task"] and len(argv) > 1:
+    while argv[:1] == ["--task"] and len(argv) > 1:  # `<run>` carries one already (0.11.1): a second is no command
         task, argv = argv[1], argv[2:]
     if argv[:1] == ["--worker"]:
         run = Path(argv[1])

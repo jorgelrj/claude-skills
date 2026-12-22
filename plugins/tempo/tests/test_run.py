@@ -511,6 +511,9 @@ class Summary(Base):
         out = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "status").stdout.splitlines()
         self.assertEqual([x.split()[0] for x in out], ["RUN:", "TREE:", "RUNNING:"], out)
         self.assertTrue(out[0].startswith("RUN: quick  EXIT: 0") and out[2].startswith("RUNNING: slow"), out)
+        # `<run>` already carries --task (orchestrator 0.11.1), so `<run> --task <dir> status` names it twice
+        twice = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--task", d, "status").stdout.splitlines()
+        self.assertEqual([x.split()[0] for x in twice], ["RUN:", "TREE:", "RUNNING:"], twice)
         # a run whose worker is not spawned yet (no pid) is starting, not dead
         young = self.tmp / "tempo-run-young"
         young.mkdir()
