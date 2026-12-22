@@ -301,6 +301,7 @@ class FleetScope(test_fleet.Base):
             self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", sid="Z"), folder)
             self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", "K-9", sid="Z"), folder)
         self.assertIn("SENT: K-9", self.fleet_from(repo, "resume", "K-9", "--", "go", sid="Z"))
+        self.until("K-9", {"RUNNING"})  # with no task folder it is STARTING until a look sees it work (#281)
         self.assertIn("SENT: K-9", self.fleet_from(repo, "answer", "K-9", "--", "go", sid="Z"))
         _, log = self.watcher(spelt, "Z")
         self.fleet_from(repo, "stop", "K-9")
