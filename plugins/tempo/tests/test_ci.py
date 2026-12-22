@@ -808,6 +808,41 @@ class Reviewers(StubBase):
         self.put("commit.json", {"commit": {"committer": {"date": self.ago(45)}}})
         self.assertIn("has not answered since the last push", self.look())
 
+    def test_a_late_review_of_the_old_commit_does_not_answer_the_new_push(self):
+        self.put("reviews.json", [{"user": {"login": "review-bot"}, "state": "COMMENTED", "body": "Approved", "submitted_at": self.ago(1), "commit_id": "OLD"}])
+        self.rules(open_findings="list")
+        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
+
+    def test_without_an_activity_log_a_verdict_from_before_the_checks_began_is_old(self):
+        self.put("activity.json", [])
+        self.put("commit.json", {"commit": {"committer": {"date": self.ago(10)}}})
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass", "startedAt": self.ago(2), "completedAt": self.ago(1)}])
+        self.put("issue-comments.json", [self.comment("Approved", 5)])
+        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
+
+    def test_the_wait_counts_from_the_end_of_slow_checks(self):
+        self.push(minutes_ago=45)
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass", "startedAt": self.ago(44), "completedAt": self.ago(1)}])
+        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
+
+    def test_a_later_comment_never_hides_a_formal_review(self):
+        def report(state, body, **bot):
+            self.rules(reviewers=[{**self.BOT, **bot} if not bot.get("plain") else {"login": "review-bot"}])
+            self.put("threads.json", {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+            self.put("reviews.json", [{"user": {"login": "review-bot"}, "state": state, "body": "", "submitted_at": self.ago(3), "commit_id": "abc123"}])
+            self.put("issue-comments.json", [self.comment(body, 1)])
+            return self.ci("reviewers", "--rules", self.tmp / "rules-file.json").splitlines()[0]
+        self.assertIn("review-bot: blocked", report("CHANGES_REQUESTED", "see my note", plain=True))
+        self.assertIn("review-bot: approved", report("APPROVED", "thanks!", plain=True))
+        self.assertIn("review-bot: blocked", report("CHANGES_REQUESTED", "Approved"))
+
+    def test_settle_leaves_out_an_ignored_check_and_names_a_failed_one(self):
+        self.rules(reviewers=[], ignored_checks=["slow", "web"])
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "slow", "bucket": "pending"}, {"name": "web", "bucket": "fail"}])
+        out = self.ci("settle", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "rules-file.json").splitlines()
+        self.assertIn("red 0  ignored red checks: web", out[0])
+        self.assertTrue(out[-1].startswith("SETTLED: 1 PRs, none pending; red: 0 new"), out)
+
     def test_merged_names_the_verdict(self):
         self.put("pr.json", {**PR, "state": "MERGED", "url": "https://github.com/o/r/pull/7"})
         self.put("issue-comments.json", [self.comment("Verdict: Approved", 1)])
@@ -829,8 +864,9 @@ class Reviewers(StubBase):
     def test_no_rules_file_changes_nothing_and_a_broken_one_is_an_error(self):
         out = self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "none.json")
         self.assertEqual(out.strip(), "TIMEOUT: green (every check passed; the PR is not merged yet)")
-        (self.tmp / "rules-file.json").write_text("{")
-        self.assertIn("ERROR: --rules", self.ci("watch", "--rules", self.tmp / "rules-file.json", code=1))
+        for bad in ("{", "[]"):
+            (self.tmp / "rules-file.json").write_text(bad)
+            self.assertIn("ERROR: --rules", self.ci("watch", "--rules", self.tmp / "rules-file.json", code=1))
 
     def test_reviewers_lists_each_verdict_and_unresolved_thread(self):
         self.put("issue-comments.json", [self.comment("Blocked", 1)])

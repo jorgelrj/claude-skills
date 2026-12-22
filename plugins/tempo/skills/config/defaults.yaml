@@ -57,7 +57,7 @@ pr:
   language: null      # null: the top-level language
   ignored_checks: []      # checks red on every base: never waited for, never red, named in the report
   reviewers: []           # whose comment verdict CI-WAIT reads: [{login, blocked: [texts], suggestions: [texts], approved: [texts]}]
-  reviewer_wait_minutes: 30  # how long after a push CI-WAIT waits for each of them to answer it
+  reviewer_wait_minutes: 30  # how long CI-WAIT waits for their answer, from the push or the last check's end
   open_findings: block    # their new comments under a verdict that is not blocked: block (handle each) | list (only report)
   qa_comment: true        # post the QA report the push rests on as a PR comment, screenshots attached (orchestrator 3.12.2)
 worktree:

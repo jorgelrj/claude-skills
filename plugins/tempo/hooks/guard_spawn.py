@@ -273,7 +273,7 @@ def _head(words):
             i += 1
             while i < n and (words[i].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
                 takes = re.fullmatch(r"-[A-Za-z]", words[i]) and i + 1 < n and not words[i + 1].startswith("-")
-                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
+                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir", *SHELLS) else 1
             continue
         break
     return i
@@ -570,7 +570,7 @@ def zsh_flag(command):
 
 
 def _shell_scripts(command, depth=0):
-    """The scripts the command gives to sh, bash, zsh, dash or ksh with -c, quotes removed, those inside them included."""
+    """(shell, script) for each script the command gives to sh, bash, zsh, dash or ksh with -c, quotes removed, those inside them included."""
     for bash in _readings(command):
         texts = [_blank_heredocs(command), *_quoted_substitutions(command, bash)]
         for words in (w for text in texts for w in _commands(text, bash=bash)):
@@ -580,21 +580,22 @@ def _shell_scripts(command, depth=0):
             for j, w in enumerate(words[i + 1:-1], i + 1):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
                     script = _shape(words[j + 1], keep=True)
-                    yield script
+                    yield os.path.basename(words[i].lstrip("\\")), script
                     if depth < 3:
                         yield from _shell_scripts(script, depth + 1)
                     break
 
 
 def unchecked_script(command):
-    """What in a `sh -c` script Claude Code stops the command for, or None: a nested zsh expansion, always; a zsh flag or a
-    quote inside a quoted `${...}`, only when the command names rm somewhere (#319, checked live on 2.1.356)."""
-    names_rm = re.search(r"\brm(?:dir)?\b", command)
-    for script in _shell_scripts(command):
+    """What in a `sh -c` script Claude Code stops the command for, or None: a nested zsh expansion, always; a zsh flag, or
+    in a zsh script a quote inside a quoted `${...}`, only when the command names rm somewhere (#319, checked live on
+    2.1.356: the same quotes in a bash script never prompted)."""
+    names_rm = re.search(r"(?<![\w-])rm(?:dir)?\b", command)  # not `docker run --rm`
+    for shell, script in _shell_scripts(command):
         flag = zsh_flag(script)
         if flag and (names_rm or not flag.startswith("${(")):
             return flag
-        if names_rm and any(_scan(script, bash).requote for bash in _readings(script)):
+        if names_rm and shell == "zsh" and any(_scan(script, bash).requote for bash in _readings(script)):
             return 'a quote inside "${...}"'
     return None
 

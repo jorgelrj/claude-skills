@@ -64,7 +64,7 @@ pr:
   #     blocked: ["Changes requested", "Verdict: Blocked"]
   #     suggestions: ["Approved with suggestions"]
   #     approved: ["Verdict: Approved"]
-  # reviewer_wait_minutes: 30   # how long after a push to wait for them
+  # reviewer_wait_minutes: 30   # how long to wait for them, from the push or the last check's end
   # open_findings: block        # block | list: what their comments do when the verdict is not blocked
   # qa_comment: true            # the QA report, screenshots and responses go to the PR as one comment
 

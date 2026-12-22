@@ -641,7 +641,8 @@ def find_ticket(cfg, text):
 
 
 def _run(cmd, cwd):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=60, env={**os.environ, "PYTHONIOENCODING": "utf-8"})  # atl.py and gh: UTF-8 on Windows too
     if r.returncode:
         lines = (r.stderr or r.stdout).strip().splitlines()
         raise RuntimeError(lines[-1] if lines else f"exit {r.returncode}")
@@ -701,7 +702,7 @@ def read_ticket(cfg, cwd, key):
                        "atlassian-multi@jorgelrj-skills, then run `atl init` once in your terminal. Do not go on "
                        "from the title alone without flagging that the ticket body was not read.")
         try:
-            return 0, _run([sys.executable, str(atl), "jira", "get", key], cwd).rstrip("\n")
+            return 0, _run([sys.executable, str(atl), "jira", "get", key, "--comments", "1000"], cwd).rstrip("\n")
         except Exception as e:
             return 2, (f"TICKET-READ: FAILED {key}: {e}. Fix: `atl doctor` shows the accounts and what is wrong; "
                        "`atl init` sets them up. Do not go on from the title alone without flagging that the body was not read.")
@@ -858,7 +859,8 @@ def record_sync(task, event, lines):
 
 # ---------- what is new on a ticket, and the QA summary on it (#272) ----------
 
-OUR_COMMENT = ("<!-- qa-evidence ", "<!-- agent-reply -->")
+CARD_MARK = "<!-- qa-card "
+OUR_COMMENT = ("<!-- qa-evidence ", "<!-- agent-reply -->", CARD_MARK)
 
 
 def ticket_parts(cfg, cwd, key):
@@ -917,6 +919,21 @@ def save_ticket_memory(task, mem):
     os.replace(tmp, p)
 
 
+def seen_map(comments):
+    return {c["id"]: c["when"] for c in comments}
+
+
+def posted_ids(task):
+    """The ids of the QA summaries every task of this `.tempo/` posted: another task's is no news either."""
+    out = set()
+    for p in Path(task).resolve().parent.glob("*/ticket.json"):
+        try:
+            out.update(json.loads(p.read_text(encoding="utf-8")).get("posted_ids") or [])
+        except (OSError, ValueError, AttributeError):
+            pass
+    return out
+
+
 def ticket_news(cfg, cwd, key, task, start=False, ack=False):
     """(exit code, text): see the usage above."""
     if not Path(task).is_dir():
@@ -934,19 +951,21 @@ def ticket_news(cfg, cwd, key, task, start=False, ack=False):
         at = utc_time(datetime.datetime.now(datetime.timezone.utc).isoformat())  # before the read: nothing falls between
         found, _, text, comments = ticket_parts(cfg, cwd, key)
         if start:
-            save_ticket_memory(task, {**mem, "key": found, "read_at": at, "description": text})
+            save_ticket_memory(task, {**mem, "key": found, "read_at": at, "description": text, "comments": seen_map(comments)})
             return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
         since = mem.get("read_at")
         if not since:
             state = json.loads((Path(task) / "state.json").read_text(encoding="utf-8"))
             since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
-        mem["seen"] = {"read_at": at, "description": text}
+        before = mem.get("comments")
+        mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}
         save_ticket_memory(task, mem)
     except Exception as e:
         return 2, f"TICKET-NEWS: FAILED {key}: {' '.join(str(e).split()) or type(e).__name__}"
-    # `>=`: the times are whole seconds, and a comment read twice is better than one never read
-    new = [c for c in comments if c["when"] >= since and c["id"] not in mem.get("posted_ids", [])
-           and not any(m in c["body"] for m in OUR_COMMENT)]
+    # by id and edit time, so this machine's clock decides nothing; with no snapshot the start time has to
+    mine = posted_ids(task)
+    new = [c for c in comments if (c["when"] >= since if before is None else before.get(c["id"]) != c["when"])
+           and c["id"] not in mine and not any(m in c["body"] for m in OUR_COMMENT)]
     old = mem.get("description")
     changed = old is not None and old.strip() != text.strip()
     tail = "" if old is not None else "\nDESCRIPTION: not compared (no snapshot from the task's start)"
@@ -975,8 +994,20 @@ def ticket_comment(cfg, cwd, key, task, body_file):
         mem, digest = ticket_memory(task), hashlib.sha256(text.encode()).hexdigest()
         if digest in mem.get("posted", {}):
             return f"TICKET-COMMENT: ALREADY {mem['posted'][digest]}"
+        mark = f"{CARD_MARK}{digest[:16]} -->"
+        # an earlier call can have posted it and still failed (a timeout, a 502): look before posting
+        plain = " ".join(text.split())
+        for c in ticket_parts(cfg, cwd, found)[3]:
+            if mark in c["body"] or " ".join(c["body"].split()) == plain:
+                mem.setdefault("posted", {})[digest] = c["url"] or f"{found} (comment {c['id']})"
+                mem.setdefault("posted_ids", []).append(c["id"])
+                save_ticket_memory(task, mem)
+                return f"TICKET-COMMENT: ALREADY {mem['posted'][digest]}"
         if tr["type"] == "github":
-            where = _run(["gh", "issue", "comment", found.lstrip("#"), "--body-file", str(body)], cwd).strip()
+            with tempfile.TemporaryDirectory() as t:
+                marked = Path(t) / "body.md"
+                marked.write_text(f"{mark}\n{text}", encoding="utf-8")
+                where = _run(["gh", "issue", "comment", found.lstrip("#"), "--body-file", str(marked)], cwd).strip()
             cid = re.search(r"issuecomment-(\d+)", where)
         else:
             atl = atl_script()

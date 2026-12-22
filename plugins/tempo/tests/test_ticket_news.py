@@ -17,6 +17,7 @@ elif a == ["issue", "view", "215", "--comments"]:
     print("author: ana\\n--\\nAlso XLSX")
 elif a[:3] == ["issue", "comment", "215"]:
     with open(d / "posted.txt", "a") as f: f.write(pathlib.Path(a[a.index("--body-file") + 1]).read_text())
+    if (d / "late-502").exists(): sys.exit("HTTP 502")
     print("https://github.com/o/r/issues/215#issuecomment-99")
 else: sys.exit("gh: unexpected " + " ".join(a))
 """
@@ -92,12 +93,28 @@ class TicketNews(unittest.TestCase):
         self.news("--start")
         self.assertEqual(post(), "TICKET-COMMENT: POSTED https://github.com/o/r/issues/215#issuecomment-99\n")
         self.assertIn("ALREADY", post())
-        self.assertEqual((self.tmp / "posted.txt").read_text(), "QA passed.\n")
+        self.assertRegex((self.tmp / "posted.txt").read_text(), r"^<!-- qa-card \w{16} -->\nQA passed\.\n$")
         self.issue("Ship the export.\n- [ ] CSV", [("99", "me", "2999-01-01T10:00:00Z", "QA passed.")])
         self.assertIn("NONE", self.news())  # our own post is no news
         body.write_text("QA passed again.\n")
         (self.tmp / "fail").write_text("")
         self.assertIn("WARN: commenting on 215 failed: HTTP 401", post())
+
+    def test_a_post_that_landed_but_reported_a_failure_is_not_repeated(self):
+        self.trackers("sync: {qa_comment: true}")
+        (self.task / "card.md").write_text("QA passed.\n")
+        (self.tmp / "late-502").write_text("")
+        post = lambda: self.cfg("ticket-comment", "215", "--task", self.task, "--body-file", self.task / "card.md")
+        self.assertIn("WARN", post())
+        self.issue("x", [("99", "me", "2999-01-01T10:00:00Z", (self.tmp / "posted.txt").read_text())])
+        self.assertIn("ALREADY https://u/99", post())
+        self.assertEqual((self.tmp / "posted.txt").read_text().count("QA passed."), 1)
+
+    def test_an_older_stamp_than_the_snapshot_is_still_news(self):
+        self.news("--start")
+        self.issue("Ship the export.\n- [ ] CSV", [("1", "ana", "2020-01-01T10:00:00Z", "old one"), ("2", "ana", "2020-01-02T10:00:00Z", "clock skew")])
+        self.assertIn("clock skew", self.news())
+        self.assertNotIn("old one", self.news())
 
     def test_reading_a_github_ticket_includes_its_comments(self):
         self.assertEqual(self.cfg("ticket", "215"), "title: Export\n--\nShip it\n\n## Comments\nauthor: ana\n--\nAlso XLSX\n")
@@ -108,11 +125,12 @@ class TicketNews(unittest.TestCase):
         d = self.tmp / "claude" / "plugins" / "cache" / "m" / "atlassian-multi" / "0.2.0" / "skills" / "atlassian-multi" / "scripts"
         d.mkdir(parents=True)
         (d / "atl.py").write_text(
-            "import json, sys\na = sys.argv[1:]\n"
-            "if a[1] == 'get': print(json.dumps({'fields': {'description': 'd', 'comment': {'comments': [{'id': '7', 'author': "
-            "{'displayName': 'Ana'}, 'created': '2999-01-01T10:00:00.000-0300', 'body': 'new rule'}]}}}))\n"
+            "import json, pathlib, sys\na = sys.argv[1:]\n"
+            "if a[1] == 'get' and '--json' in a: print(json.dumps({'fields': {'description': 'd', 'comment': {'comments': [{'id': '7', 'author': "
+            "{'displayName': 'Ana'}, 'created': '2999-01-01T10:00:00.000-0300', 'body': 'new rule'}] if (pathlib.Path(__file__).parent / 'new').exists() else []}}}))\n"
             "elif a[1] == 'comment': print(f'commented on {a[2]} (id 7)  https://j/browse/{a[2]}?focusedCommentId=7  [x]')\n")
         self.news("--start", key="POD-3")
+        (d / "new").write_text("")
         self.assertIn("--- Ana @ 2999-01-01T13:00:00Z\nnew rule", self.news(key="POD-3"))
         self.write((self.repo / ".tempo" / "config.yaml").read_text().replace("start: In Progress}", "start: In Progress, qa_comment: true}"))
         (self.task / "card.md").write_text("ok")

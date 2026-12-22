@@ -204,7 +204,7 @@
         "reviewer_wait_minutes": {
           "type": "integer",
           "minimum": 0,
-          "description": "How long after a push CI-WAIT waits for each of pr.reviewers to answer it, once the checks are done. Past it the watch goes on and says who has not answered. Default 30; 0 does not wait."
+          "description": "How long CI-WAIT waits for each of pr.reviewers to answer the last push, counted from the push or from the last check's end, whichever is later. Past it the watch goes on and says who has not answered. Default 30; 0 does not wait."
         },
         "open_findings": {
           "enum": ["block", "list"],

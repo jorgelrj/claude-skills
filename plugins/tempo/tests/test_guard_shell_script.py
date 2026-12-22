@@ -18,7 +18,8 @@ REPORTED = (r'''zsh -fc 'J=$(printf "a\nb"); P=$J; echo "${x:-"it'"'"'s"}"; for 
 PROMPTS = (
     PROBE + REPORTED, RM + REPORTED,
     RM + "zsh -fc 'echo \"${x:-\"a # b\"}\" ${(f)P}'", RM + "zsh -fc 'echo \"${x:-\"a b\"}\" $P'",
-    RM + "zsh -fc 'echo ${(f)P} ${(j:,:)P}'",
+    RM + "zsh -fc 'echo ${(f)P} ${(j:,:)P}'", RM + "env -i zsh -fc 'echo ${(f)P} ${(j:,:)P}'",
+    "git rm -h; zsh -fc 'echo ${(f)P} ${(j:,:)P}'", "env -i zsh -fc 'D=/x/; echo ${${D}%/}'",
     # a nested expansion prompts with no rm in the command at all
     "D=/x/; echo ${${D}%/}", 'D=/x/; echo "${${D}%/}"', "echo ${$(echo a/)%/}", "D=/x/; cat <<EOF\n${${D}%/}\nEOF",
     "zsh -fc 'D=/x/; echo ${${D}%/}'", "zsh -fc 'D=/x/; echo \"${${D}%/}\"'", "zsh -fc 'echo ${$(echo a/)%/}'",
@@ -29,6 +30,8 @@ PASSES = (
     "echo 'use ${${D}%/} here'", "cat <<'EOF'\n${${D}%/}\nEOF", "echo ${x:-${HOME}}", "bash -c 'echo ${x:-${HOME}}'",
     "python3 -c 'print(\"${${D}%/}\")'", "zsh -fc 'D=/x/; echo ${D%/}'", "printf '%s\\n' 'fix ${${D}%/}; rm -rf x'",
     "zsh -fc 'echo \"${x:-\"a # b\"}\" ${(f)P}'",
+    RM + """bash -c 'echo "${A:-"b c"}" $P'""", """git rm -h; bash -c 'echo "${A:-"b c"}" $P'""",
+    "echo --rm img; zsh -fc 'echo ${(f)P} ${(j:,:)P}'",
     # what the reason tells the agent to do instead
     "cat > /w/p.zsh <<'EOF'\necho \"${x:-\"a # b\"}\" ${(f)P}\nD=/x/; echo ${${D}%/}\n# rm -rf x\nEOF\nzsh -f /w/p.zsh",
 )

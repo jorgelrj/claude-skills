@@ -139,7 +139,7 @@ pr:
       blocked: ["Changes requested", "Verdict: Blocked"]
       suggestions: ["Approved with suggestions"]
       approved: ["Verdict: Approved"]
-  reviewer_wait_minutes: 30   # how long after a push to wait for their answer
+  reviewer_wait_minutes: 30   # how long to wait for their answer, from the push or the last check's end
   open_findings: block        # or list: their comments under a verdict that is not blocked are only reported
 ```
 
