@@ -1,8 +1,11 @@
 """Tests for run_tests.py: which tests a change picks, and that no failure, crash or hang is lost."""
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -42,25 +45,34 @@ class Pick(unittest.TestCase):
         self.assertIsNone(run_tests.changed_paths("no-such-ref"))
 
 
-class Run(unittest.TestCase):
+class Runner(unittest.TestCase):
     """The runner copied beside a few made-up test files."""
 
-    def run_on(self, *args, **files):
-        root = Path(tempfile.mkdtemp(prefix="tempo-runner-test-")).resolve()
-        self.addCleanup(shutil.rmtree, root, True)
-        (root / "tests").mkdir()
-        shutil.copy(HERE / "run_tests.py", root / "tests")
-        for name, body in files.items():
-            (root / "tests" / f"{name}.py").write_text(
-                "import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
-                f"{body}\n", encoding="utf-8")
-        r = subprocess.run([sys.executable, str(root / "tests" / "run_tests.py"), *args], capture_output=True,
-                           text=True, timeout=120)
-        logs = [x[6:] for x in r.stdout.splitlines() if x.startswith("logs: ")]
-        for folder in logs:
-            self.addCleanup(shutil.rmtree, folder, True)
-        return r.returncode, r.stdout
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="tempo-runner-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "tests").mkdir()
+        (self.root / "tmp").mkdir()
+        shutil.copy(HERE / "run_tests.py", self.root / "tests")
+        self.env = {**os.environ, "TMPDIR": str(self.root / "tmp"), "TEMP": str(self.root / "tmp"),
+                    "TMP": str(self.root / "tmp"), "PIDFILE": str(self.root / "pids")}
 
+    def write(self, name, text):
+        (self.root / "tests" / f"{name}.py").write_text(text, encoding="utf-8")
+
+    def command(self, *args):
+        return [sys.executable, str(self.root / "tests" / "run_tests.py"), *args]
+
+    def run_on(self, *args, **files):
+        for name, body in files.items():
+            self.write(name, "import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                             f"        {body}\n")
+        r = subprocess.run(self.command(*args), env=self.env, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+
+class Run(Runner):
     def test_every_test_passes(self):
         code, out = self.run_on(test_a="pass", test_b="self.skipTest('no')")
         self.assertEqual(code, 0, out)
@@ -80,6 +92,129 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("test_a: TIMEOUT after 3s", out)
         self.assertIn("ok   test_b", out)
+
+    def test_a_file_skipped_for_a_missing_dependency_fails_and_says_why(self):
+        why = "the config tests did not run: uv is not installed and yaml cannot be imported (pip install pyyaml jsonschema)"
+        self.write("test_a", "import unittest\n\n\n@unittest.skip(" + repr(why) + ")\nclass T(unittest.TestCase):\n"
+                             "    def test_x(self):\n        pass\n\n    def test_y(self):\n        pass\n")
+        code, out = self.run_on()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"2 skipped: {why}", out)
+        self.assertIn("MISSING DEPENDENCY", out)
+
+    def test_any_other_skip_is_named_and_passes(self):
+        code, out = self.run_on(test_a="self.skipTest('no lsof')", test_b="self.skipTest('no lsof')")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 skipped: no lsof", out)
+
+    def test_a_test_may_print_a_character_the_console_cannot(self):
+        self.env["PYTHONIOENCODING"] = "cp1252"
+        code, out = self.run_on(test_a="print('\\u2713')")
+        self.assertEqual(code, 0, out)
+
+    def test_a_job_finds_the_users_own_packages(self):
+        self.env.pop("PYTHONUSERBASE", None)
+        self.env["HOME"] = str(self.root / "me")
+        base = subprocess.run([sys.executable, "-c", "import site; print(site.getuserbase())"], env=self.env,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        code, out = self.run_on(test_a=f"self.assertEqual(os.environ.get('PYTHONUSERBASE'), {base!r})")
+        self.assertEqual(code, 0, out)
+
+    def test_a_character_the_console_cannot_print_does_not_lose_the_report(self):
+        self.env["PYTHONIOENCODING"] = "cp1252"
+        code, out = self.run_on(test_a="self.fail('arrow \\u2192 here')")
+        self.assertEqual(code, 1, out)
+        self.assertIn("arrow ? here", out)
+        self.assertIn("Ran 1 tests", out)
+        self.assertIn("FAILED (1 problems)", out)
+
+
+class Reads(Runner):
+    """A full run fails when a prompt or doc file is read by something FAST does not name."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "x.md").write_text("x\n", encoding="utf-8")
+        self.read = "(Path(__file__).parents[1] / 'docs' / 'x.md').read_text()"
+
+    def test_a_read_in_setupclass_is_the_classs_not_the_last_tests(self):
+        self.write("test_campaign", "import unittest\nfrom pathlib import Path\n\n\n"
+                                    "class Docs(unittest.TestCase):\n    def test_x(self):\n        pass\n\n\n"
+                                    "class Zed(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                                    f"        cls.text = {self.read}\n\n    def test_x(self):\n        pass\n")
+        code, out = self.run_on()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test_campaign.Zed reads docs/x.md", out)
+
+    def test_a_read_at_import_in_a_file_fast_names_only_in_part(self):
+        self.write("test_campaign", f"import unittest\nfrom pathlib import Path\nTEXT = {self.read}\n\n\n"
+                                    "class Docs(unittest.TestCase):\n    def test_x(self):\n        pass\n")
+        code, out = self.run_on()
+        self.assertEqual(code, 1, out)
+        self.assertIn("test_campaign reads docs/x.md", out)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX signals and sessions")
+class Stopped(Runner):
+    """No process a stopped job started stays alive, the detached ones included."""
+
+    HANG = ("import os, subprocess, sys, time, unittest\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        sleep = [sys.executable, '-c', 'import time; time.sleep(120)']\n"
+            "        pids = [subprocess.Popen(sleep, start_new_session=own).pid for own in (False, True)]\n"
+            "        with open(os.environ['PIDFILE'] + '.part', 'w') as f:\n"
+            "            f.write(' '.join(map(str, pids)))\n"
+            "        os.rename(os.environ['PIDFILE'] + '.part', os.environ['PIDFILE'])\n"
+            "        time.sleep(120)\n")
+
+    def setUp(self):
+        super().setUp()
+        self.write("test_a", self.HANG)
+        self.addCleanup(lambda: [self.alive(p) and os.kill(p, signal.SIGKILL) for p in self.pids()])
+
+    def pids(self):
+        try:
+            return [int(x) for x in (self.root / "pids").read_text().split()]
+        except OSError:
+            return []
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    def assert_gone(self):
+        self.assertEqual(len(self.pids()), 2)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and any(map(self.alive, self.pids())):
+            time.sleep(0.05)
+        self.assertEqual([p for p in self.pids() if self.alive(p)], [])
+
+    def test_at_a_timeout(self):
+        code, out = self.run_on("--timeout", "8")
+        self.assertEqual(code, 1, out)
+        self.assertIn("TIMEOUT", out)
+        self.assert_gone()
+
+    def test_when_the_runner_is_told_to_stop(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) == signal.SIG_IGN:  # the runner leaves an ignored signal ignored
+                continue
+            with self.subTest(sig=sig.name):
+                (self.root / "pids").unlink(missing_ok=True)
+                proc = subprocess.Popen(self.command(), env=self.env, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+                self.addCleanup(lambda p=proc: p.poll() is None and p.kill())
+                end = time.monotonic() + 60
+                while time.monotonic() < end and not self.pids():
+                    time.sleep(0.05)
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(30), 130)
+                self.assert_gone()
+                self.assertEqual(list((self.root / "tmp").glob("tt-*")), [])
 
 
 if __name__ == "__main__":

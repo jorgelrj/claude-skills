@@ -8,18 +8,23 @@
 
 Each job is one test file, or one slice of a slow file, in its own process with its own HOME, TEMPO_CACHE,
 TEMPO_LOCK_DIR and temp folder. The tests are the ones `python -m unittest discover -s tests` loads. The exit code is
-not 0 when a test fails, a job crashes or times out, the jobs did not between them load every test, or a test reads a
-prompt or doc file and FAST does not name it.
+not 0 when a test fails, a job crashes or times out, the jobs did not between them load every test, tests are skipped
+because a Python package is missing, or a test reads a prompt or doc file and FAST does not name it. A run that is
+stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130.
 """
 import argparse
+import collections
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import signal
+import site
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -33,8 +38,12 @@ SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "
           "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2, "test_integrate": 2,
           "test_fleet_scope": 2, "test_ci": 1}
 
+# A skip with one of these words means a package is missing, not that this machine cannot do what the test checks.
+MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
+
 # What a change to a prompt or a doc can break: whole files, classes or single tests. A full run fails when a test
-# opens such a file itself and is not listed here (a script the test starts is not watched).
+# opens such a file itself and is not listed here (a script the test starts is not watched). A file read at import or in
+# setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
     "test_prompt", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
@@ -110,7 +119,8 @@ def flatten(suite):
 
 
 def watch_reads(current, found):
-    """Add to `found` each running test (or the import of a file) that opens a prompt or doc file and is not in FAST."""
+    """Add to `found` whatever opens a prompt or doc file and is not in FAST: `current` names it, as a running test, the
+    class being set up, or the file being imported."""
     root = os.path.realpath(PLUGIN)
 
     def hook(event, args):
@@ -120,18 +130,27 @@ def watch_reads(current, found):
         if not path.startswith(root + os.sep):
             return
         rel = path[len(root) + 1:].replace(os.sep, "/")
-        name = current[0]
-        known = listed(name, FAST) or (name == current[1] and any(s.split(".")[0] == name for s in FAST))
-        if prompt_only(f"plugins/tempo/{rel}") and not known:
-            found.add(f"{name} reads {rel}")
+        if prompt_only(f"plugins/tempo/{rel}") and not listed(current[0], FAST):
+            found.add(f"{current[0]} reads {rel}")
 
     sys.addaudithook(hook)
+
+
+def name_setup(cls, current):
+    """Have `current` name the class while its setUpClass runs, not the test that ran before it."""
+    setup = cls.setUpClass.__func__
+
+    def set_up(c):
+        current[0] = f"{c.__module__}.{c.__qualname__}"
+        setup(c)
+
+    cls.setUpClass = classmethod(set_up)
 
 
 def worker(module, index, count, out, fast):
     """Run slice `index` of `count` of one test file, or with `fast` its tests in FAST, and write what happened."""
     sys.path[:0] = [str(TESTS), str(PLUGIN)]  # as `python -m unittest discover -s tests` from the plugin folder
-    current, unlisted = [module, module], set()
+    current, unlisted = [module], set()
 
     class Result(unittest.TextTestResult):
         def startTest(self, test):
@@ -146,13 +165,15 @@ def worker(module, index, count, out, fast):
         unmatched = [s for s in mine_of if not any(listed(t.id(), [s]) for t in tests)]
         tests = [t for t in tests if t.id().startswith("unittest.loader.") or listed(t.id(), mine_of)]
     mine = tests[index::count]
+    for cls in {type(t) for t in mine}:
+        name_setup(cls, current)
     result = unittest.TextTestRunner(verbosity=2, resultclass=Result).run(unittest.TestSuite(mine))
     bad = [("ERROR", t.id(), tb) for t, tb in result.errors] + [("FAIL", t.id(), tb) for t, tb in result.failures]
     bad += [("UNEXPECTED SUCCESS", t.id(), "") for t in result.unexpectedSuccesses]
     bad += [("FAST", s, "names no test: fix FAST in run_tests.py") for s in unmatched]
     bad += [("FAST", s, "a prompt or doc change can break it: add it to FAST in run_tests.py") for s in sorted(unlisted)]
     Path(out).write_text(json.dumps({"loaded": len(tests), "selected": len(mine), "run": result.testsRun,
-                                     "skipped": len(result.skipped), "bad": bad}), encoding="utf-8")
+                                     "skipped": [why for _, why in result.skipped], "bad": bad}), encoding="utf-8")
     return 1 if bad else 0
 
 
@@ -168,9 +189,69 @@ def kill_tree(proc):
     proc.wait()
 
 
-def uv_dirs():
-    """uv keeps its packages under HOME: name them before a job gets a HOME of its own."""
-    found = {}
+def naming(folder):
+    """The pids of the processes whose command line or environment names this job's folder, and no other. macOS does
+    not show the environment of its own protected programs, so only their command line counts."""
+    mark = re.compile(re.escape(os.path.join(folder.parent.name, folder.name)) + r"(?![\w.-])")
+    found = []
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                text = b""
+                for part in ("cmdline", "environ"):
+                    try:
+                        text += Path("/proc", entry, part).read_bytes() + b"\0"
+                    except OSError:
+                        pass
+                if mark.search(text.decode("utf-8", "replace")):
+                    found.append(int(entry))
+    else:
+        args = (["powershell", "-NoProfile", "-Command",
+                 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }']
+                if os.name == "nt" else ["ps", "-axww", "-E", "-o", "pid=,command="])
+        try:
+            out = subprocess.run(args, capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        for line in out.splitlines():
+            pid, _, rest = line.strip().partition(" ")
+            if pid.isdigit() and mark.search(rest):
+                found.append(int(pid))
+    return [p for p in found if p != os.getpid()]
+
+
+def sweep(folder):
+    """End what a job left behind, the processes that left its group included (Ctrl-C and kill_tree miss those)."""
+    for _ in range(5):  # again for one that was being started while we looked
+        pids = naming(folder)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+
+def stop_on_signals():
+    """Make SIGTERM, SIGHUP and SIGBREAK stop the run as Ctrl-C does. Jobs have process groups of their own, so a signal
+    to this one alone would leave them running with nothing to enforce their timeout."""
+    found = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)]
+    found = [s for s in found if signal.getsignal(s) != signal.SIG_IGN]  # nohup stays nohup
+
+    def stop(*_):
+        for s in found:
+            signal.signal(s, signal.SIG_IGN)  # a second one must not cut the cleanup short
+        raise KeyboardInterrupt
+
+    for s in found:
+        signal.signal(s, stop)
+
+
+def from_home():
+    """uv and `pip --user` keep their packages under HOME: name them before a job gets a HOME of its own."""
+    found = {"PYTHONUSERBASE": os.environ.get("PYTHONUSERBASE") or site.getuserbase()}
     for var, args in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"])):
         if os.environ.get(var) or not shutil.which("uv"):
             continue
@@ -180,7 +261,7 @@ def uv_dirs():
     return found
 
 
-def run_job(job, root, shared, timeout, running, fast):
+def run_job(job, root, shared, timeout, running, stopping, fast):
     module, index, count = job
     d = root / f"{module[5:]}-{index}"
     for sub in ("home", "cache", "tmp", "locks"):
@@ -190,18 +271,23 @@ def run_job(job, root, shared, timeout, running, fast):
            "TMPDIR": str(d / "tmp"), "TEMP": str(d / "tmp"), "TMP": str(d / "tmp")}
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     started, timed_out = time.monotonic(), False
+    if stopping.is_set():
+        return None
     with open(d / "log.txt", "wb") as log:  # a file, not a pipe: a process a test leaves behind cannot hold us open
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", module, str(index),
                                  str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(PLUGIN), env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **group)
         running.add(proc)
         try:
+            if stopping.is_set():
+                kill_tree(proc)
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_tree(proc)
         finally:
             running.discard(proc)
+    sweep(d)
     try:
         result = json.loads((d / "result.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -225,6 +311,8 @@ def label(job):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    for stream in (sys.stdout, sys.stderr):  # a console that cannot print a character must not lose a failure
+        stream.reconfigure(errors="replace")
     if argv[:1] == ["--worker"]:
         return worker(argv[1], int(argv[2]), int(argv[3]), argv[4], argv[5:] == ["fast"])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -262,27 +350,40 @@ def main(argv=None):
     jobs = [(m, i, slices.get(m, 1)) for m in names for i in range(slices.get(m, 1))]
     order = list(SLICES)
     jobs.sort(key=lambda j: order.index(j[0]) if j[0] in order else len(order))
-    root = Path(tempfile.mkdtemp(prefix="tt-")).resolve()
-    shared, running, done = uv_dirs(), set(), []
-    started = time.monotonic()
-    print(f"run_tests: {len(names)} files in {len(jobs)} jobs, {a.jobs} at once", flush=True)
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs)
+    stop_on_signals()
+    running, stopping, done, futures, root, pool = set(), threading.Event(), [], [], None, None
     try:
-        futures = [pool.submit(run_job, j, root, shared, a.timeout, running, fast) for j in jobs]
-        for f in concurrent.futures.as_completed(futures):
-            r = f.result()
-            done.append(r)
-            ok = not r["problem"] and not r["result"]["bad"]
-            count = r["result"]["run"] if r["result"] else "?"
-            print(f"{'ok  ' if ok else 'FAIL'} {label(r['job'])}: {count} tests, {r['seconds']:.1f}s", flush=True)
-    except BaseException:
+        root = Path(tempfile.mkdtemp(prefix="tt-")).resolve()
+        shared = from_home()
+        started = time.monotonic()
+        print(f"run_tests: {len(names)} files in {len(jobs)} jobs, {a.jobs} at once", flush=True)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs)
+        for j in jobs:
+            futures.append(pool.submit(run_job, j, root, shared, a.timeout, running, stopping, fast))
+        left = set(futures)
+        while left:  # in short waits: a signal another thread received is seen only when this one wakes
+            ended, left = concurrent.futures.wait(left, timeout=0.2, return_when=concurrent.futures.FIRST_COMPLETED)
+            for f in ended:
+                r = f.result()
+                done.append(r)
+                ok = not r["problem"] and not r["result"]["bad"]
+                count = r["result"]["run"] if r["result"] else "?"
+                print(f"{'ok  ' if ok else 'FAIL'} {label(r['job'])}: {count} tests, {r['seconds']:.1f}s", flush=True)
+    except BaseException as e:
+        stopping.set()
         for f in futures:
             f.cancel()
         for proc in list(running):
             kill_tree(proc)
-        raise
-    finally:
-        pool.shutdown()
+        if pool:
+            pool.shutdown()  # each job's thread sweeps what that job left behind
+        if root:
+            shutil.rmtree(root, ignore_errors=True)
+        if not isinstance(e, KeyboardInterrupt):
+            raise
+        print("run_tests: stopped", file=sys.stderr)
+        return 130
+    pool.shutdown()
 
     total = failed = 0
     loaded, selected = {}, {}
@@ -305,7 +406,16 @@ def main(argv=None):
             failed += 1
             print(f"\n{module}: its slices ran {selected[module]} tests, the file holds {sorted(loaded[module])}")
 
-    skipped = sum(r["result"]["skipped"] for r in done if r["result"])
+    reasons = collections.Counter(why for r in done if r["result"] for why in r["result"]["skipped"])
+    skipped = sum(reasons.values())
+    if skipped:
+        print()
+        for why, n in reasons.most_common():
+            print(f"{n} skipped: {why}")
+    missing = sum(n for why, n in reasons.items() if MISSING_PACKAGE.search(why))
+    if missing:
+        failed += 1
+        print(f"\nMISSING DEPENDENCY: {missing} tests did not run. Install uv, or `pip install pyyaml jsonschema`.")
     print(f"\nRan {total} tests in {time.monotonic() - started:.1f}s: "
           f"{f'FAILED ({failed} problems)' if failed else 'OK'}, {skipped} skipped")
     if failed:

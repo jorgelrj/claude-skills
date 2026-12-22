@@ -59,7 +59,7 @@ uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py
 
 Or, with PyYAML and jsonschema importable by `python3`: `python3 plugins/tempo/tests/run_tests.py`.
 
-It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure, and exits with a code other than 0 when a test fails or a job crashes or passes `--timeout` (900 seconds). `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`.
+It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure and why tests were skipped, and exits with a code other than 0 when a test fails, a job crashes or passes `--timeout` (900 seconds), or tests are skipped because PyYAML or jsonschema cannot be imported and uv is not installed. Ctrl-C, SIGTERM and SIGHUP stop every job, and the run exits 130. A job that stops also ends the processes it left behind, found by its folder in their command line or environment (macOS hides the environment of its own programs, and Windows shows only the command line). `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`.
 
 ### After a change to prompts or docs only
 
@@ -69,7 +69,7 @@ uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py -
 
 `--changed` compares the working tree, untracked files included, with the merge base of `origin/develop` (or `--changed <base>`). When every changed path is a `.md` file under `plugins/tempo/agents`, `commands`, `docs` or `skills`, or TEMPO's `README.md` or `CHANGELOG.md`, it runs only the tests that read those files, in seconds. Any other path runs every test: code, tests, config, templates (scripts read them), another plugin, or a path it does not know. So does an empty change list, or a git error. `--list` says what would run.
 
-The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test opens a prompt or doc file and is not listed there. It does not see a file opened by a script the test starts, so list such a test by hand.
+The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test, a `setUpClass` or a file's import opens a prompt or doc file and `FAST` does not list that test, class or file. It does not see a file opened by a script the test starts, so list such a test by hand.
 
 ### One at a time
 
