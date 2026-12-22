@@ -107,7 +107,7 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 - A summary that starts with `KILLED:` is not a failure: something outside your task stopped the run. Run the command again once. IF it is killed again, THEN report BLOCKED.
 - A `RUNNING` line with `LOG QUIET: <m:ss>` means the command has printed nothing for that long and may have hung. For a test run, call `<run> stop <id>` and run it again once. IF the rerun goes quiet too, THEN report BLOCKED with its `LAST:` line.
 - To cancel a run, call `<run> stop <id>`. Never `pkill` or `killall`: they stop processes by name across the machine, and other tasks share it.
-- In an `rm` path, write every shell variable as `"${NAME:?}"` (`rm -f "${F:?}"/*.pdf`) or use the literal path. A bare `$F` makes Claude Code ask Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
+- In an `rm` path, write the literal absolute path. Never a variable set in the same command, guarded with `:?` or not: Claude Code asks Jorge for permission and the task stops until he answers; the TEMPO hook denies it first so you can rewrite it.
 - Never use `run_in_background` for a run, and never wait with `sleep`, `until` or `while`.
 - Never start anything with `nohup`, `setsid`, `disown` or a trailing `&`. A server or emulator a target needs starts with `<procs> start --task <dir> --label <name> [--ready <regex>] -- '<command>'` (without `--ready`, run `<procs> list --task <dir>` once it answers); stop it with `<procs> stop --task <dir> --label <name>` before you reply.
 - Never write scratch files to a fixed shared path such as `/tmp/t.log`. The scratch rule is in Rules.
@@ -117,7 +117,8 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 - You SHALL NOT skip, disable or delete tests.
 - You SHALL NOT push, force-push or touch the base branch.
 - Learned. Your report MAY end with `## Learned`: at most 3 one-line lessons a later task in this repo would want (a command that works where the documented one fails, a trap in the code or the tools, a setup step nobody wrote down). Not what this task did or decided. Leave the section out when there is none. `/tempo:distill` offers them to Jorge as rules; nothing becomes a rule without his yes.
-- Scratch files and throwaway repos go in a fresh folder made with `D=$(mktemp -d)`, used by absolute path. Remove only that folder, by its absolute path (`rm -rf "${D:?}"`), or leave it. Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
+- Scratch files and throwaway repos go in a fresh folder: run `mktemp -d` in a call of its own and use the path it prints. Remove only that folder, in a later call, by its literal absolute path, or leave it. Never `rm` through a variable set in the same command (`"${NAME:?}"` does not help). Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
+- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
 - Never run a command that waits on standard input or opens an editor or prompt (`cat > f` with no heredoc or pipe, a bare `read`, `git commit` without `-m`, `git rebase -i`): nothing answers it, and it hangs until its timeout. IF the Bash tool says it moved a command of yours to the background, THEN end your reply with `LEFTOVERS: shell <ID>`.
 
 ## Reply

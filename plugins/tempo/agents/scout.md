@@ -66,6 +66,9 @@ OPEN QUESTIONS
 
 No vague words. Name the file, the symbol and the value.
 
+## Rules
+- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
+
 ## Reply
 - `SCOUT: <path>  FILES: <count marked CHANGE>`
 - The `MISSING SOURCE:`, `SIBLING:` and `EXISTING:` lines that are not NIL, and CROSS-REPO's VERDICT line, copied from the file. Nothing else.

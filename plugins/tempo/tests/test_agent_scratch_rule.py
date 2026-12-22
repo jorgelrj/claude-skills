@@ -1,7 +1,7 @@
-"""The scratch rule in six agent prompts: a fresh `mktemp -d` folder, removed by absolute path, never `cd X && rm -rf <glob>` (#235).
+"""The shell rules in the agent prompts: scratch folders removed by literal path (six), no zsh expansion flags (all ten).
 
-Claude Code stops `cd ... && rm -rf <glob>` with a permission prompt even under bypassPermissions, so an agent that
-resets a throwaway repo that way waits on Jorge.
+Claude Code stops `cd ... && rm -rf <glob>` (#235), an rm of a variable set in the same command and `${(f)VAR}`
+(#307, #257) with a permission prompt even under bypassPermissions, so an agent that writes one waits on Jorge.
 
 Run: python3 -m unittest discover -s <plugin>/tests -p test_agent_scratch_rule.py -v
 """
@@ -9,20 +9,31 @@ import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
-AGENTS = ["reviewer", "qa", "builder", "reproducer", "verifier", "integrator"]
+AGENTS = ["reviewer", "qa", "builder", "reproducer", "verifier", "integrator"]  # those with a scratch line
+ALL = AGENTS + ["architect", "investigator", "scout", "triage"]  # every agent has the Bash tool
 
 
-class AgentScratchRule(unittest.TestCase):
-    def test_each_agent_rules_section_has_the_scratch_rule(self):
+class AgentShellRules(unittest.TestCase):
+    def rules(self, name):
+        text = (PLUGIN / "agents" / f"{name}.md").read_text(encoding="utf-8")
+        self.assertIn("\n## Rules", text, name)
+        return text, text.split("\n## Rules", 1)[1].split("\n## ", 1)[0].splitlines()
+
+    def test_six_agents_rules_sections_have_the_scratch_rule(self):
+        need = ("mktemp -d", "literal absolute path", "later call", "cd X && rm -rf <glob>", "Never")
         for name in AGENTS:
             with self.subTest(agent=name):
-                text = (PLUGIN / "agents" / f"{name}.md").read_text(encoding="utf-8")
-                self.assertIn("\n## Rules", text, name)
-                rules = text.split("\n## Rules", 1)[1].split("\n## ", 1)[0]
-                lines = [l for l in rules.splitlines() if "mktemp -d" in l]
-                self.assertTrue(lines, f"{name}: no mktemp -d line in Rules")
-                ok = [l for l in lines if "${D:?}" in l and "cd X && rm -rf <glob>" in l and "Never" in l]
-                self.assertTrue(ok, f"{name}: no Rules line with mktemp -d, ${{D:?}} and the forbidden cd + rm -rf <glob>")
+                text, lines = self.rules(name)
+                self.assertTrue(any(all(n in l for n in need) for l in lines), f"{name}: no Rules line with all of {need}")
+                self.assertNotIn("${D:?}", text, name)
+
+    def test_every_agent_rules_section_forbids_zsh_expansion_flags(self):
+        self.assertEqual(sorted(ALL), sorted(p.stem for p in (PLUGIN / "agents").glob("*.md")))
+        for name in ALL:
+            with self.subTest(agent=name):
+                _, lines = self.rules(name)
+                self.assertTrue(any("${(f)VAR}" in l and "while read -r" in l for l in lines),
+                                f"{name}: no Rules line against zsh expansion flags")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,10 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **The guard denies two more shapes that stopped unattended workers on a permission prompt (#307, #257).** zsh expansion flags such as `${(f)VAR}` (rewrite with `while read -r`), and an `rm` whose path starts with a variable the same command set, `${NAME:?}` or not, a `for` variable over a list built from an expansion included. Claude Code prompts for the flags, and for some of these `rm` commands, under bypassPermissions too.
+- **The guard acts from the claim of a task (#307).** A claimed task with no `state.json` yet counted as not open, so the `rm` rule and the other session rules were off between `claim` and `init`. That is the likely reason the `rm` rule did not fire. A restarted worker stays unguarded until its first TEMPO script: that gap is still open.
+- **The guard's hint names a shape that does not prompt (#257).** `rm -rf "${D:?}"` is gone from its reasons and the agent prompts: run `mktemp -d` in one call, remove the folder in a later call by its literal absolute path, or leave it.
+
 ## Campaigns that stop asking at every step and deliver one stacked PR, review and QA beside the tests, a parallel test run, and swap protection (0.52.0)
 
 - **The tests run in parallel, and a prompt or doc change runs only its own (#304).** `python3 tests/run_tests.py` runs the suite in separate processes, each with its own HOME, `TEMPO_CACHE`, lock and temp folders, and reports every failure, crash and timeout. `--changed` runs the tests that read prompts and docs when nothing else changed, and every test otherwise. A fleet test cleanup no longer waits 15 seconds for a supervisor that never ends. See [docs/install.md](docs/install.md).
