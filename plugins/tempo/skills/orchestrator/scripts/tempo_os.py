@@ -209,7 +209,7 @@ def command(cmd):
         return list(cmd)
     if git_bash():
         return shell(shlex.join(cmd))
-    return [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+    return [which(cmd[0]) or cmd[0], *cmd[1:]]
 
 
 def memory():
@@ -241,7 +241,7 @@ def git_bash():
     env = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
     if env and os.path.isfile(env):
         return env
-    git = shutil.which("git")
+    git = which("git")
     d = os.path.dirname(git) if git else None
     for _ in range(3):
         if not d:
@@ -250,7 +250,7 @@ def git_bash():
             if os.path.isfile(os.path.join(d, *rel)):
                 return os.path.join(d, *rel)
         d = os.path.dirname(d)
-    bash = shutil.which("bash")  # skip System32\bash.exe, the WSL launcher
+    bash = which("bash")  # skip System32\bash.exe, the WSL launcher
     return bash if bash and "system32" not in bash.lower() else None
 
 
@@ -265,5 +265,71 @@ def replace(src, dst):
             time.sleep(0.05)
 
 
+class Unreadable(Exception):
+    """A file that is there and cannot be read: never the same as one that is gone."""
+
+
+def read_text(path):
+    """The text of UTF-8 file `path`, None when there is none. Any other failure to open it (Windows refuses an open
+    while the file is being replaced) is retried for about 2 s, then raises Unreadable."""
+    for i in range(40):
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            if i == 39:
+                raise Unreadable(f"cannot read {path}: {e}") from e
+            time.sleep(0.05)
+
+
 def uid():
     return os.getuid() if hasattr(os, "getuid") else -1
+
+
+def inside_cwd(path, avoid=()):
+    """Whether `path` is the current directory or a folder of `avoid`, or lies inside one."""
+    there = os.path.normcase(os.path.realpath(path))
+    for folder in (os.getcwd(), *avoid):
+        here = os.path.normcase(os.path.realpath(folder))
+        if there == here or there.startswith(os.path.join(here, "")):
+            return True
+    return False
+
+
+def on_path(name, avoid=()):
+    """`name` in a folder of PATH, else None. Never the current directory (on Windows a checkout there would be
+    searched first) or a folder of `avoid`, nor a relative entry or one inside them."""
+    names = [name + ext for ext in (".exe", ".cmd", ".bat")] if WINDOWS else [name]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip('"')
+        if not entry or not os.path.isabs(entry) or inside_cwd(entry, avoid):
+            continue
+        for x in names:
+            found = os.path.join(entry, x)
+            if os.path.isfile(found) and (WINDOWS or os.access(found, os.X_OK)):
+                return found
+    return None
+
+
+def which(name):
+    """shutil.which, except that on Windows a program in the current directory is never the answer: before Python
+    3.12 shutil.which looks there first, whatever the environment says."""
+    hit = shutil.which(name)
+    if WINDOWS and hit and (not os.path.isabs(hit) or inside_cwd(hit)):
+        return on_path(name)
+    return hit
+
+
+def prepare_env():
+    """Call first in main(): what this process and everything it starts inherit."""
+    if WINDOWS:  # CreateProcess then skips the current directory for a bare program name
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+    # `uv tool run python` runs a script from a throwaway environment in uv's cache: it is first on PATH, ahead of
+    # one you activated, and `uv cache prune` removes it. Neither a worker nor a printed command is to name it.
+    own = os.path.realpath(sys.prefix)
+    if sys.prefix != sys.base_prefix and os.path.basename(os.path.dirname(own)).startswith("archive-"):
+        theirs = os.path.normcase(os.path.realpath(os.path.dirname(sys.executable)))
+        os.environ["PATH"] = os.pathsep.join(x for x in os.environ.get("PATH", "").split(os.pathsep)
+                                             if not x or os.path.normcase(os.path.realpath(x)) != theirs)
+        sys.executable = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)

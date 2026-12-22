@@ -575,6 +575,14 @@ class ArchiveTest(Base):
         (self.tasks["T-merged"] / "state.json").write_text(json.dumps(s))
         return fleet
 
+    def test_archive_keeps_a_folder_whose_fleet_record_cannot_be_read(self):
+        fleet = self.park("WAITING")
+        (fleet / "K-1.json").chmod(0)
+        self.addCleanup((fleet / "K-1.json").chmod, 0o644)
+        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
+        self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker record unreadable:", r.stdout, r.stderr)
+        self.assertIn(str(fleet / "K-1.json"), r.stdout)
+
     def test_archive_settles_the_fleet_worker_first(self):
         fleet = self.park("WAITING")
         r = self.run_cli("archive", "--task", self.tdir("T-merged"))

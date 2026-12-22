@@ -111,11 +111,11 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 
 ## Campaign
 
-Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the campaign: a later edit does not reach a campaign that runs. Raise its caps with `/tempo:campaign resume <ID> --max-usd N --max-hours N`. Most describe this machine, so they belong in `config.local.yaml`. The fleet's `limits.max_parallel_tasks` still caps the workers underneath. The exact rules are in `skills/config/SKILL.md` §2.12; the campaign itself is in [campaign.md](campaign.md).
+Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the campaign: a later edit does not reach a campaign that runs. Raise its caps with `/tempo:campaign resume <ID> --max-usd N --max-hours N`; `resume <ID>` also takes a changed `limits.max_parallel_tasks`. Most describe this machine, so they belong in `config.local.yaml`. The fleet's `limits.max_parallel_tasks` still caps the workers underneath. The exact rules are in `skills/config/SKILL.md` §2.12; the campaign itself is in [campaign.md](campaign.md).
 
 | Key | Default | Sets |
 |---|---|---|
-| `campaign.max_weight` | 6 | the weight the campaign's running nodes may hold together |
+| `campaign.max_weight` | 6 | the weight the campaign's running nodes, and those waiting for your answer, may hold together |
 | `campaign.lane_weight` | `{S: 1, M: 2, L: 3}` | a node's weight by lane |
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
 | `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |

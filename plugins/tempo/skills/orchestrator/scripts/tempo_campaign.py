@@ -26,7 +26,7 @@ Usage: tempo_campaign.py <command> ...
                        check again, then start the campaign: refused on errors, on open questions, on an ID already
                        live in the registry, or on a node key live in the fleet or in another live campaign. Reads
                        `campaign.*` and `limits.max_parallel_tasks` from the repo's config now (a later config edit
-                       needs `resume ID` with new caps). --repo overrides the plan's repo. Prints
+                       reaches the campaign at `resume ID`). --repo overrides the plan's repo. Prints
                        `CAMPAIGN: <ID> RUNNING <n> nodes, <w> waves, supervisor <pid>` and the WATCH: command
                        (`status <ID> --watch`).
   status [ID] [--json] [--hours N] [--watch | --wait] [--max S]
@@ -78,17 +78,30 @@ Usage: tempo_campaign.py <command> ...
   resume ID [--max-usd N] [--max-hours N]
                        a PAUSED or CAPPED campaign runs again, with the caps raised when given (a CAPPED campaign
                        still over its cap is refused). An ORPHANED one gets a new supervisor. A LIMIT campaign
-                       resumes by itself at the reset: a bare resume is refused, caps are taken.
+                       resumes by itself at the reset: a bare resume is refused, caps are taken. It reads
+                       `limits.max_parallel_tasks` from the repo's config again (refused, nothing changed, when the
+                       config does not resolve): a changed cap is taken, also by a RUNNING or LIMIT campaign, is
+                       printed as `fleet cap <old> -> <new>`, and stops no worker.
   resume ID NODE [-- words]
-                       `tempo_fleet.py resume <key> -- <words>` for that node (a worker parked at WAITING on a green
-                       PR you merged or approved: no words). A bare resume of a DONE node is refused: the supervisor
-                       sees its merge by itself. Words go to a RUNNING node too (a new decision). Prints fleet's
-                       output: the status row, then `SENT: ...` (the words were typed into the session) or
-                       `NOT SENT: ...` (they were not: a new run starts with them, or the send failed). No
-                       `NOTIFY:` line: it runs fleet with TEMPO_FLEET_NOTIFY_LINE=0.
+                       (resume and answer) Sent at once with `tempo_fleet.py resume <key> -- <words>` when the node
+                       keeps its slot and weight (at work, or waiting for your answer, as its fleet record read just
+                       now says), or when a slot is free and its weight fits, whatever the campaign's state. Else it
+                       is queued on the node, printed as `queued: ...`, and sent once, when admission lets it (the
+                       campaign RUNNING, no hold, room). A second command replaces a queued one; `skip`, `retry` and
+                       `stop` drop it, so does a worker that moved by itself (the node's reason says so), and a
+                       refusal by fleet is the node's reason, as is a second command that replaced a queued one and
+                       did not get through. Refused while a replan is applied, and while another resume of the node
+                       is on its way: yours, a retry's, or the one at a usage limit's reset (`being resumed now`).
+                       A bare resume of a DONE node is refused: the supervisor sees
+                       its merge by itself. Words go to a RUNNING node too (a new decision); a worker parked at
+                       WAITING on a green PR you merged or approved needs none. A sent one prints fleet's output: the
+                       status row, then `SENT: ...` (the words were typed into the session) or `NOT SENT: ...` (they
+                       were not: a new run starts with them, or the send failed). No `NOTIFY:` line: it runs fleet
+                       with TEMPO_FLEET_NOTIFY_LINE=0.
   answer ID NODE -- <text>
                        `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
-                       RUNNING node (as resume NODE -- <text>). Prints fleet's output: the SENT or NOT SENT line, no
+                       RUNNING node (as resume NODE -- <text>). Refused as a resume is. Queued like a resume when the node is WAITING, or
+                       its RUNNING record holds no slot, and there is no room. Prints fleet's output: the SENT or NOT SENT line, no
                        `NOTIFY:` line.
                        answer, resume NODE, stop, skip --stop and replan --stop reach only the node's own fleet
                        worker: a record under its key that the campaign did not start (the key used again after its
@@ -96,26 +109,36 @@ Usage: tempo_campaign.py <command> ...
   stop ID [--keep-workers]
                        end the supervisor (state STOPPED) and stop each live node's worker with `tempo_fleet.py
                        stop`, unless --keep-workers. Nodes not started stay as they are. A node whose stop fails
-                       or times out is left as it was with a WARN (exit 1): `stop ID` again tries it once more. A
+                       or times out, or whose resume is on its way, is left as it was with a WARN (exit 1):
+                       `stop ID` again tries it once more. A
                        node with no worker of its own in the fleet is ABORTED (READY when its start never reached
                        the fleet). skip --stop and replan --stop refuse a node whose `fleet start` may still run
                        (STARTING, no fleet record yet, the supervisor alive, under 120 s): try again in a minute.
                        The supervisor gets SIGTERM alone and ends after the fleet call it runs (killed with its
                        children after 15 s).
-  retry ID NODE        run a FAILED or ABORTED node (or an ended one whose PR was closed) again, through fleet
+  retry ID NODE [--now]
+                       run a FAILED or ABORTED node (or an ended one whose PR was closed) again, through fleet
                        resume, else a fresh start; its automatic retry count starts over. A node whose PR was closed
                        always starts fresh, told of the closed PR. For a BLOCKED-BY node, the failed node it
-                       waits on. Its BLOCKED-BY dependents go back to PENDING.
+                       waits on. Its BLOCKED-BY dependents go back to PENDING. The retry waits for admission like a
+                       start: the node is READY until the weight cap, the fleet slots, a hold, PAUSED, CAPPED and
+                       LIMIT let it run. A queued retry that the fleet never took runs again. Refused while the
+                       campaign is STOPPED or a resume of the node is on its way. --now resumes it at once, past all of those (also a node your own plain
+                       retry queued, one gone back to PENDING on an unmet edge included); a fresh start (a closed PR, a fleet record that is gone) still waits for
+                       admission.
   skip ID NODE [--stop]
-                       mark the node SKIPPED: every edge from it counts as met. A live node is refused unless --stop
-                       (fleet stop first). Refused when the supervisor started or retried it meanwhile. Prints one
-                       WARN per dependent, so you can skip or replan them too.
+                       mark the node SKIPPED: every edge from it counts as met. A live node, or one whose sent resume
+                       or answer may have reached its worker, is refused unless --stop (fleet stop first). Refused while
+                       a resume of it is on its way, when the worker was resumed since its stop, and when the
+                       supervisor started or retried it meanwhile. Prints one WARN per dependent, so you can skip or
+                       replan them too.
   replan ID NEW.json [--dry-run] [--stop]
                        check NEW (same id and repo), then show the diff by node id (`+ node`, `- node`, `~ node X:
                        fields`, `+ edge A > B (kind)`, `- edge`, `~ edge A > B old>new`). A started node keeps its
-                       flow, lane, request, decided and incoming edges; removing one that is live needs --stop.
+                       flow, lane, request, decided and incoming edges; removing one that is live, or whose sent resume
+                       or answer may have reached its worker, needs --stop.
                        Both are judged again under the lock before any worker is stopped, and no node starts or
-                       runs again until the replan is applied. A --stop whose fleet stop fails applies nothing.
+                       runs again until the replan is applied (`resume` and `answer` are refused). A --stop whose fleet stop fails applies nothing.
                        --dry-run changes nothing; else the old plan is kept as plan.<n>.json and NEW replaces it.
   repair [ID]          start a new supervisor for each ORPHANED campaign (its supervisor died). The workers kept
                        running under their own fleet supervisors; the new one rebuilds each node from the fleet. A
@@ -134,7 +157,8 @@ build that is Jorge's to give, so the campaign stops following it there.
 Own workers: a node follows the fleet record it adopted, or while its start runs one created since it started; a node
 whose `fleet start` was refused never had a worker, and no later record under its key is taken as its own.
 Admission: READY nodes start by priority, the critical path first, while the weights held stay within
-`campaign.max_weight` (an oversized node runs alone), the fleet has free slots (a node whose fleet supervisor died,
+`campaign.max_weight` (an oversized node runs alone; a node that waits for your answer keeps its weight and slot, one
+waiting on a PR at GATE-PR, a merge or a re-review, or at CI-WAIT, holds neither), the fleet has free slots (a node whose fleet supervisor died,
 shown ORPHANED, keeps the weight and slot its record's stored status held; a node at work frees them only when its
 worker is known to have ended, one at a usage limit, queued or relaunching keeps them until repair or its end), and
 the machine is not short of memory, swapping or overloaded. With only usage readings older than
@@ -143,7 +167,8 @@ unknown: one node at a time until a fresh reading comes, for at most hold_max_mi
 one), and never with campaign.usage_max_pct null. Heavy nodes also wait while
 `max_emulators` emulators are in use (those running, or the campaign's heavy nodes at work at BUILD, INTEGRATE, QA
 or JOINT-QA, or before their stage is known, when more, plus those started in the same tick); when that alone keeps
-every ready node waiting it is the hold `emulators: ...`. Held with nothing of the campaign running for
+every ready node waiting it is the hold `emulators: ...`. A node that waits for your answer uses no emulator, and
+counts as not running for the two rules that follow. Held with nothing of the campaign running for
 `hold_max_minutes`, one node starts anyway, except during the account's usage limit. An automatic
 retry of a FAILED node goes through admission the same way: a PAUSED or CAPPED campaign, or a hold, holds it (its
 claim checks the campaign is RUNNING again, after the fleet read). A node starts only while its incoming edges are
@@ -154,7 +179,8 @@ resumes its own workers) while a fleet worker waits out the account's usage limi
 since use only grows within a window), or while a worker that fleet gave up on (STALLED `usage limit`: limit_retries
 used, or a reset past fleet.limit_max_hours) waits for its reset. It turns RUNNING by itself once none holds, read from
 the wall clock each tick (a laptop that slept included). At the reset it resumes each worker fleet gave up on with
-`tempo_fleet.py resume KEY`, up to campaign.limit_max_waits (3) times a node; then the node is a `stalled` need. A
+`tempo_fleet.py resume KEY`, each once a fleet slot is free (no wait is counted before), up to
+campaign.limit_max_waits (3) times a node; then the node is a `stalled` need. A
 refused resume counts no wait and is tried again 5 min later; refused 3 times, the node is a `stalled` need naming
 fleet's answer. Readings: <cache>/usage.json, which the workers' status line (tempo_usage.py record) and headless
 rate-limit events write, and <config dir>/statusline-rate-limits.json; per window the newest window wins and, within
@@ -267,7 +293,7 @@ def fleet_py():
     return os.environ.get("TEMPO_CAMPAIGN_FLEET") or str(HERE / "tempo_fleet.py")
 
 
-def fleet(*args, timeout=120, env=None):
+def fleet(*args, timeout=110, env=None):
     """Run one tempo_fleet.py command; env adds to the environment it runs in. A campaign acts for you on its nodes'
     workers in any repo, from any folder, so the fleet's scope is lifted (TEMPO_FLEET_SCOPE, #269). Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
@@ -275,7 +301,8 @@ def fleet(*args, timeout=120, env=None):
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout,
                               env={**os.environ, **(env or {}), "TEMPO_FLEET_SCOPE": "all"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
@@ -322,6 +349,16 @@ def fleet_one(key):
     return out if isinstance(out, dict) else None
 
 
+def fleet_read(key):
+    """(known, record) of a key: the record when `status KEY` answers. Without one it is known to be gone only when
+    fleet says it has no such worker; a timeout, a crash or an unreadable record settles nothing."""
+    j = fleet_one(key)
+    if j is not None:
+        return True, j
+    r = fleet("status", key, "--json")
+    return r.returncode == 1 and f"no worker {key}" in (r.stderr or ""), None
+
+
 def fleet_shown(r):
     """Fleet's shown status: the second field of its line (fleet prints ORPHANED there), else the stored one."""
     parts = (r.get("line") or "").split()
@@ -365,8 +402,9 @@ def log_path(cid):
 
 def load(cid):
     try:
-        return json.loads(rec_path(cid).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = tempo_os.read_text(rec_path(cid))
+        return None if text is None else json.loads(text)
+    except ValueError:
         return None
 
 
@@ -374,8 +412,10 @@ def records():
     out = []
     for f in sorted(home().glob("*/campaign.json")) if home().exists() else []:
         try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            text = tempo_os.read_text(f)
+            if text is not None:
+                out.append(json.loads(text))
+        except ValueError:
             continue
     return out
 
@@ -450,8 +490,17 @@ def must_node(rec, nid):
 # ---------------------------------------------------------------- settings, estimates
 
 def resolve_config(repo):
-    """(campaign settings, fleet cap) from the repo's merged config. Raises when it does not resolve."""
-    out = tempo_procs.cfg(repo, "resolve", "--format", "json")
+    """(campaign settings, fleet cap) from the repo's merged config. Raises when it does not resolve, with what the
+    config tool said."""
+    try:
+        out = tempo_procs.cfg(repo, "resolve", "--format", "json")
+    except subprocess.CalledProcessError as e:
+        said = (e.stderr or e.stdout or "").strip()
+        if not said:
+            raise
+        if "Traceback (most recent call last)" in said:
+            said = said.splitlines()[-1]
+        raise RuntimeError(" ".join(said.split()))  # on one line, as the callers' messages are
     cfg = json.loads(out).get("config") or {}
     return merge_settings(cfg.get("campaign") or {}), int((cfg.get("limits") or {}).get("max_parallel_tasks") or 3)
 
@@ -760,7 +809,7 @@ def repo_ok(repo):
         return False
     try:
         r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=30)
+                           encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
@@ -772,7 +821,7 @@ def settings_for(repo):
         s, cap = resolve_config(repo)
         return s, cap, None
     except Exception as e:  # check still works without a config that resolves
-        return merge_settings({}), 3, f"the repo's TEMPO config does not resolve ({str(e).strip()[:200]}); " \
+        return merge_settings({}), 3, f"the repo's TEMPO config does not resolve ({str(e).strip()[:1000]}); " \
                                        f"estimates and weights use the campaign defaults"
 
 
@@ -972,15 +1021,24 @@ def max_retries(rec):
 
 
 def is_final(rec, n):
+    if n.get("queued_resume"):  # your queued resume or answer is still to run
+        return False
     return n["status"] in ("DONE", "SKIPPED", "BLOCKED-BY") or failed_final(rec, n)
 
 
 def failed_final(rec, n):
+    if n.get("queued_resume"):
+        return False
     return n["status"] == "ABORTED" or (n["status"] == "FAILED" and n.get("retries", 0) >= max_retries(rec))
 
 
 def live_node(n):
     return n["status"] not in NOT_STARTED and n["status"] not in FLEET_ENDED
+
+
+def may_run(n):
+    """There may be a worker to stop: the node is live, or your sent resume or answer may have reached it."""
+    return live_node(n) or bool((n.get("queued_resume") or {}).get("sent_at"))
 
 
 # ---------------------------------------------------------------- machine
@@ -1080,14 +1138,16 @@ def own_fleet(n, key):
     """(kind, record) of the node's own fleet worker: ("ours", its `status KEY --json`), ("none", None) when fleet
     has no record of its own under the key (none, or another worker's), ("unknown", None) when fleet could not be
     read. Every command that sends a node's key to fleet checks this first."""
-    j = fleet_one(key)
+    known, j = fleet_read(key)
     if j is not None:
         return ("ours", j) if ours(n, j) else ("none", None)
     recs = fleet_records()
     if recs is None:
         return "unknown", None
     r = next((x for x in recs if x.get("key") == key), None)
-    return ("none", None) if r is None or not ours(n, r) else ("unknown", None)
+    if r is None:
+        return ("none" if known else "unknown"), None
+    return ("unknown" if ours(n, r) else "none"), None
 
 
 def stop_own(n, key, why, rec=None):
@@ -1097,12 +1157,13 @@ def stop_own(n, key, why, rec=None):
     rec: the campaign, when its supervisor may still run (skip, replan). A node STARTING that fleet has no record
     of then may be in the middle of its `fleet start` (fleet saves the record only after its checks): it is never
     taken as cut off while the supervisor lives, until START_LOST_S passed. `stop` passes none: it ended the
-    supervisor, which finishes its fleet call first. A node STARTING for a retry by fleet resume (run_again: its
-    retry_moves is the record's moves, the record still shows the old end) is in the middle of that resume, by
-    the supervisor or `retry`: it is never taken as ended until START_LOST_S passed."""
+    supervisor, which finishes its fleet call first. A node whose resume may still land (on_its_way) is neither
+    stopped nor taken as ended, whatever its record shows."""
     kind, j = own_fleet(n, key)
     if kind == "unknown":
         return None, "fleet could not be read"
+    if kind == "ours" and on_its_way(n, int(j.get("moves") or 0)):
+        return None, f"{key} is being resumed by the fleet now; try again in a minute"
     if kind == "none":
         if n["status"] == "STARTING" and not n.get("fleet_created"):
             if (rec is not None and sup_alive(rec)
@@ -1111,11 +1172,6 @@ def stop_own(n, key, why, rec=None):
             return ("READY", "its start was cut off; it starts again"), f"STOP: {key} never reached the fleet"
         return ("ABORTED", "no worker of its own was left in the fleet"), \
             f"STOP: {key} has no worker of this campaign in the fleet"
-    if (fleet_shown(j) in FLEET_ENDED and n["status"] == "STARTING" and n.get("retry_moves") is not None
-            and int(j.get("moves") or 0) == int(n["retry_moves"])
-            and now() - float(n.get("retry_at") or 0) < START_LOST_S):
-        # a retry by fleet resume runs now (run_again claimed it): the record still shows the old end
-        return None, f"{key} is being resumed by the fleet now; try again in a minute"
     if fleet_shown(j) in FLEET_ENDED:
         return (fleet_shown(j), "ended before the stop"), f"STOP: {key} already {fleet_shown(j)}"
     r = fleet("stop", key)
@@ -1135,18 +1191,32 @@ def replanning(rec):
     return bool(r.get("pid")) and tempo_os.alive(r["pid"]) and now() - float(r.get("at") or 0) < REPLAN_HOLD_S
 
 
-def sync(rec, by_key, t):
-    """Step 2: each started node's status from its fleet record."""
+def sync(rec, by_key, t, unknown=()):
+    """Step 2: each started node's status from its fleet record, and the only place that applies one. unknown: keys
+    with no read of their own (fleet could not be read, or the list missed them and none was asked by name), whose
+    nodes stay as they are. So does a node whose record here is older than the one already applied: `by_key` may
+    have been read before another caller's."""
     for nid, n in rec["nodes"].items():
-        if n["status"] in NOT_STARTED:
-            continue
-        plan_flow = plan_node(rec, nid).get("flow") == "plan"
-        if plan_flow and n["status"] == "DONE":
-            continue  # its plan is written: a later move of its worker is a build you asked for, not the campaign's
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
+        if key in unknown or (r is not None and n.get("fleet_created")
+                              and (float(r.get("created") or 0), int(r.get("moves") or 0))
+                              < (float(n["fleet_created"]), int(n.get("fleet_moves") or 0))):
+            continue
         if r is not None and not ours(n, r):
             r = None
+        if n["status"] in NOT_STARTED:
+            if not (n.get("retry_queued") == "resume" and n["status"] != "SKIPPED" and r is not None
+                    and r.get("status") not in FLEET_ENDED):
+                continue
+            # your queued retry's worker was resumed by hand: follow it
+            n.update(status="STARTING", blocked_by=None, retry_queued=None, retry_reason=None, ended_at=None)
+        plan_flow = plan_node(rec, nid).get("flow") == "plan"
+        settle_queued(rec["id"], nid, n, r)
+        if plan_flow and n["status"] == "DONE":
+            if r is not None:
+                n["fleet_moves"] = int(r.get("moves") or 0)  # settle_queued compares the next read against it
+            continue  # its plan is written: a later move of its worker is a build you asked for, not the campaign's
         if r is None:
             if n["status"] == "STARTING" and not n.get("fleet_created"):
                 if t - float(n.get("started_at") or t) > START_LOST_S:
@@ -1156,6 +1226,7 @@ def sync(rec, by_key, t):
             continue
         n["fleet_created"] = r.get("created")
         n["required_checks"] = list(r.get("required_checks") or [])
+        was_moves = n.get("fleet_moves")
         n["fleet_moves"] = int(r.get("moves") or 0)
         n["usd"] = fleet_usd(r)
         n["task"] = r.get("task") or n.get("task")
@@ -1164,8 +1235,11 @@ def sync(rec, by_key, t):
         n["fleet_status"] = r.get("status")  # the stored status: the node's own shows ORPHANED and hides it
         shown = fleet_shown(r)
         if (n["status"] == "STARTING" and n.get("retry_moves") is not None and n["fleet_moves"] == n["retry_moves"]
-                and shown in FLEET_ENDED and t - float(n.get("retry_at") or 0) < START_LOST_S):
-            continue  # a retry by fleet resume: the record still shows the old end
+                and shown in FLEET_ENDED):  # a retry by fleet resume: the record still shows the old end
+            if t - float(n.get("retry_at") or 0) >= START_LOST_S:
+                n.update(status="READY", retry_queued="resume", retry_reason=r.get("reason") or n.get("reason"),
+                         reason="the retry never reached the fleet; it runs again", retry_moves=None, ended_at=None)
+            continue
         n["retry_moves"] = None
         st = {"RELAUNCH": "RUNNING"}.get(shown, shown)
         if st not in NODE_STATES or st in NOT_STARTED:
@@ -1188,12 +1262,17 @@ def sync(rec, by_key, t):
         # `apply_poll` alone sets a node's wait. A RUNNING worker at CI-WAIT leaves its merge wait inside its session
         # with no fleet move, so the wait is kept between reads only while the fleet list's task_next still says it
         # waits on a merge (a fleet without that key keeps nothing: poll_due reads the node every tick); in every
-        # other case (status, stage or moves changed) it is cleared here and read again by the next poll
+        # other case (status, stage or moves changed) it is cleared here and read again by the next poll. A moved
+        # worker may wait on something else by now, so no wait outlives a move
         keep = st in ("WAITING", "CI-WAIT")
         if st == "RUNNING" and n["status"] == "RUNNING" and n["stage"] == "CI-WAIT" \
                 and n.get("polled_moves") == n["fleet_moves"]:
             keep = not n["fleet_next_known"] or bool(MERGE_NEXT_RE.match(str(n["fleet_next"] or "")))
-        if st != n["status"] or not keep:
+        # a waiting worker whose fleet supervisor died, or came back, asks the same thing: its wait kind is kept (an
+        # ORPHANED node is never read again)
+        same_wait = ({st, n["status"]} <= {"WAITING", "ORPHANED"} and r.get("status") == "WAITING"
+                     and n["fleet_moves"] == was_moves)
+        if n["fleet_moves"] != was_moves or (not same_wait and (st != n["status"] or not keep)):
             n.update(question=None, wait_kind=None)
         n["status"] = st
         n["reason"] = r.get("reason") or ""
@@ -1202,6 +1281,174 @@ def sync(rec, by_key, t):
             n["stage"] = "PLANNED"
             n["reason"] = ("plan written; its worker waits at GATE-PLAN (build it later with /tempo:resume "
                            f"{n.get('task') or key} build)")
+
+
+# ---------------------------------------------------------------- your resumes and answers (queued_resume)
+
+def claim_runs(q, moves):
+    """A claim's fleet call may still run: the claim is young, and its call has not returned (`open`) or the worker
+    has not moved past it."""
+    return bool(q and q.get("sent_at") and now() - float(q["sent_at"]) < START_LOST_S
+                and (q.get("open") or int(moves or 0) <= int(q["moves"])))
+
+
+def in_flight(n):
+    """Your resume or answer is on its way. A claim older than START_LOST_S never reached fleet: it is due again,
+    with the same verb and words."""
+    return claim_runs(n.get("queued_resume"), n.get("fleet_moves"))
+
+
+def on_its_way(n, moves):
+    """A fleet resume of this worker, whose record shows `moves`, may still land: yours, a retry's, or the one at a
+    usage limit's reset."""
+    return claim_runs(n.get("queued_resume"), moves) or any(
+        n.get(f"{k}_moves") is not None and claim_runs({"moves": n[f"{k}_moves"], "sent_at": n.get(at)}, moves)
+        for k, at in (("retry", "retry_at"), ("limit_resume", "limit_resume_at")))
+
+
+def queued_due(n):
+    """Your resume or answer waits for admission to send it."""
+    return bool(n.get("queued_resume")) and not in_flight(n)
+
+
+def clear_queued(n):
+    n.update(queued_resume=None, resume_note=None)
+
+
+def settle_queued(cid, nid, n, r):
+    """`sync`'s part (r: the node's own fleet record, else None): a gone record ends your queued command, and so does
+    a moved worker once no call of it is open; one never sent leaves a note."""
+    moves = None if r is None else int(r.get("moves") or 0)
+    if moves is not None and n.get("fleet_moves") is not None and moves != n["fleet_moves"]:
+        n["resume_note"] = None
+    q = n.get("queued_resume")
+    if not q or (moves is not None and (claim_runs(q, moves) or moves <= int(q["moves"]))):
+        return
+    n["queued_resume"] = None
+    if not q.get("sent_at"):
+        drop_note(cid, nid, n, q, "the worker moved" if r is not None else "its fleet record is gone")
+
+
+def drop_note(cid, nid, n, q, why):
+    n["resume_note"] = f"queued {q['verb']} dropped: {why}"
+    log(cid, f"{nid}: {n['resume_note']}")
+
+
+def waits_answer(n):
+    """A node WAITING on a question (also behind ORPHANED). A wait on a PR (gate-pr, merge, review) is none; a kind
+    not read yet, or a wait with no waiting line, counts as one."""
+    waiting = n["status"] == "WAITING" or (n["status"] == "ORPHANED" and orphan_status(n) == "WAITING")
+    return waiting and n.get("wait_kind") not in ("gate-pr", "merge", "review")
+
+
+def slots_taken(rec, fl, skip=()):
+    """The keys that take a fleet slot: the records of `fl` in one, and each node that holds() (it comes back
+    without admission), except one QUEUED in the fleet's own queue. Nodes in `skip` are left out both ways."""
+    keys = {r.get("key") for r in slot_records(fl)}
+    keys |= {plan_node(rec, i).get("key") for i, n in rec["nodes"].items() if holds(rec, n)
+             and (orphan_status(n) if n["status"] == "ORPHANED" else n["status"]) != "QUEUED"}
+    return keys - {plan_node(rec, i).get("key") for i in skip}
+
+
+def has_room(rec, nid, fl):
+    """(True, "") when node nid may run now: it holds its room, or a slot is free and its weight fits beside the
+    held nodes'; else (False, why)."""
+    if holds(rec, rec["nodes"][nid]):
+        return True, ""
+    cap = int(rec.get("cap") or 3)
+    taken = len(slots_taken(rec, fl, skip=(nid,)))
+    if taken >= cap:
+        return False, f"waits for a fleet slot ({taken} of {cap} busy)"
+    w = int(rec["weights"].get(nid) or 1)
+    held = held_weight(rec)
+    mx = int(rec["settings"].get("max_weight") or DEFAULTS["max_weight"])
+    if held and held + w > mx:
+        return False, f"waits for weight (w{held}+{w} over {mx})"
+    return True, ""
+
+
+def stays_running(j):
+    """A resume of this worker leaves its status (RUNNING, holding its slot: the words are typed into its session),
+    so fleet's `moves` never passes the claim's: exit 0 is what settles it."""
+    return j.get("status") == "RUNNING" and bool(slot_records([j]))
+
+
+def send_queued(cid, nid, fl):
+    """Admission's send of your queued resume or answer, claimed under the lock only while it is still due, the
+    campaign RUNNING and there is room."""
+    rec = must_load(cid)
+    n = rec["nodes"].get(nid)
+    if not n or not queued_due(n):
+        return
+    q = dict(n["queued_resume"])
+    key = plan_node(rec, nid)["key"]
+    kind, j = own_fleet(n, key)
+    if kind == "unknown":
+        return
+    if kind == "ours" and int(j.get("moves") or 0) > int(q["moves"]):
+        return  # it moved by itself: the next `sync` drops the entry, and its note outlives that read
+    claimed = []
+
+    def claim(r):
+        m = r["nodes"].get(nid)
+        if not m or m.get("queued_resume") != q:
+            return False
+        if kind == "none":
+            m["queued_resume"] = None
+            drop_note(cid, nid, m, q, "its worker is gone")
+            return None
+        if r["state"] != "RUNNING" or replanning(r) or not has_room(r, nid, fl)[0]:
+            return False
+        claimed.append((holds(r, m), m))
+        m["queued_resume"] = {**q, "sent_at": now(), "why": None, "open": True}
+    update(cid, claim)
+    if not claimed:
+        return
+    held, m = claimed[0]
+    r = fleet(q["verb"], key, *(["--", q["words"]] if q["words"] else []), env={"TEMPO_FLEET_NOTIFY_LINE": "0"})
+    note = None
+    if r.returncode == 0:
+        log(cid, f"{nid}: queued {q['verb']}: sent")
+    elif r.returncode == 127:  # timed out or crashed: it may have arrived; unless it held, due again once lapsed
+        log(cid, f"{nid}: queued {q['verb']}: no answer from fleet ({last_line(r)})")
+    else:
+        note = f"your queued {q['verb']} was refused by fleet: {last_line(r)}"
+        log(cid, f"{nid}: queued {q['verb']} refused: {last_line(r)}")
+    settle(cid, nid, m["queued_resume"], r.returncode, held, j, note)
+
+
+def settle(cid, nid, claim, code, held, j, note=None):
+    """Your command's fleet call returned `code`: what becomes of its claim. held: the node held its room before the
+    claim; j: its record read before the call; note: the node's reason when the command did not get through."""
+    note = note if code else None
+    if code not in (0, 127):
+        unclaim(cid, nid, claim, note)
+    elif held:  # read the worker again, so the node never holds nothing between the claim and what it does now
+        rec = load(cid)
+        kind, read = own_fleet(rec["nodes"][nid], plan_node(rec, nid)["key"])
+        unclaim(cid, nid, claim, note, read=read if kind == "ours" else None)
+    elif code == 0 and stays_running(j):
+        unclaim(cid, nid, claim)
+    else:  # kept until the worker moves; with no answer, its wait starts now
+        unclaim(cid, nid, claim, note, new={**claim, "open": False, **({"sent_at": now()} if code else {})})
+
+
+def unclaim(cid, nid, claim, note=None, new=None, read=None):
+    """Only while the entry is still this claim (admission's `why` and `open` do not make it another one): put `new`
+    (or nothing) in its place, with `note`, then apply `read`, the node's record read just now."""
+    def same(q):
+        return q and all(q.get(k) == claim[k] for k in ("verb", "words", "moves", "sent_at"))
+
+    def back(r):
+        m = r["nodes"].get(nid)
+        if not m or not same(m.get("queued_resume")):
+            return False
+        m.update(queued_resume=new, resume_note=note)
+        if read is not None:
+            key = plan_node(r, nid)["key"]
+            read.setdefault("task_next", (read.get("task_state") or {}).get("next"))
+            sync(r, {key: read}, now(), {p.get("key") for p in r["plan"]["nodes"]} - {key})
+    update(cid, back)
 
 
 def waited_on(rec, nid):
@@ -1261,7 +1508,11 @@ def question_of(j, status):
 
 
 def apply_poll(rec, nid, j, t):
+    """What a `status KEY --json` read says of the node's PRs and wait; nothing when it shows another move than the
+    one applied, which says nothing of this wait."""
     n = rec["nodes"][nid]
+    if int(j.get("moves") or 0) != int(n.get("fleet_moves") or 0):
+        return False
     n["prs"] = [{"url": p.get("url"), "state": p.get("state") or "?", "ci": p.get("ci") or "?",
                  **{k: p[k] for k in ("merge", "review") if p.get(k)}}
                 for p in j.get("pr_status") or [] if isinstance(p, dict)]
@@ -1323,8 +1574,9 @@ def start_argv(rec, nid):
     return argv + ["--", request_text(rec, nid)]
 
 
-def start_node(cid, nid, why=""):
-    """Take the node (STARTING under the lock, only while READY and the campaign RUNNING), then `fleet start`.
+def start_node(cid, nid, why="", fl=None):
+    """Take the node (STARTING under the lock, only while READY and the campaign RUNNING, and, with admission's
+    fleet list `fl`, only while there is still room), then `fleet start`.
     Returns True when fleet took it."""
     t = now()
     taken = {}
@@ -1333,6 +1585,8 @@ def start_node(cid, nid, why=""):
         n = rec["nodes"].get(nid)
         if not n or n["status"] != "READY" or rec["state"] != "RUNNING" or replanning(rec):
             return False
+        if fl is not None and not has_room(rec, nid, fl)[0]:
+            return False  # your resume took the room since admission picked this node
         # a READY node read before a dependency changed (an automatic retry's fresh start comes straight here):
         # never start it onto a dependency that failed meanwhile; it waits, and propagate blocks it if need be
         unmet = [w for ok, w in (edge_met(rec, e) for e in incoming(rec["plan"], nid)) if not ok]
@@ -1340,7 +1594,9 @@ def start_node(cid, nid, why=""):
             n.update(status="PENDING", reason=unmet[0])
             return None
         n.update(status="STARTING", started_at=t, fleet_created=None, reason=why or "starting", ended_at=None,
-                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, retry_moves=None)
+                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, retry_moves=None,
+                 retry_queued=None, retry_reason=None)
+        clear_queued(n)
         taken["argv"] = start_argv(rec, nid)
 
     update(cid, take)
@@ -1348,7 +1604,7 @@ def start_node(cid, nid, why=""):
         return False
     r = fleet(*taken["argv"])
     if r.returncode == 0:
-        log(cid, f"{nid}: fleet start ok")
+        log(cid, f"{nid}: fleet start ok" + (f" ({why})" if why else ""))
         return True
     why = f"fleet start refused: {last_line(r)}"
     log(cid, f"{nid}: {why}")
@@ -1356,7 +1612,7 @@ def start_node(cid, nid, why=""):
     # is still STARTING, since once FAILED no record under the key is taken as its own (ours)
     # a refusal because the key is already in the fleet proves that record is someone else's: never adopt it
     clash = "is already in the fleet" in ((r.stderr or "") + (r.stdout or ""))
-    j = None if clash else fleet_one(taken["argv"][1])
+    known, j = (True, None) if clash else fleet_read(taken["argv"][1])
 
     def refused(rec):
         n = rec["nodes"][nid]
@@ -1364,6 +1620,8 @@ def start_node(cid, nid, why=""):
             return False
         if j is not None and ours(n, j):
             n.update(fleet_created=j.get("created"), reason=f"{why}; its worker is in the fleet: followed")
+        elif not known:  # it may run: nothing is started over its key, and `sync` adopts it or finds the start lost
+            n.update(reason=f"{why}; fleet could not be read: waiting to see its worker")
         else:
             n.update(status="FAILED", reason=why, ended_at=now())
     update(cid, refused)
@@ -1372,26 +1630,40 @@ def start_node(cid, nid, why=""):
 
 def retry_due(rec, n):
     """A FAILED node with automatic retries left: admission runs it again (step 8), like a READY node."""
-    return n["status"] == "FAILED" and n.get("retries", 0) < max_retries(rec)
+    return n["status"] == "FAILED" and n.get("retries", 0) < max_retries(rec) and not n.get("queued_resume")
 
 
-def run_again(cid, nid, why, count=True, reset=False, auto=False):
+def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, fl=None):
     """Retry a node (section 4.4): fleet resume of its ended record, else (no record, or a PR of its own closed
     without a merge) a fresh start through admission (READY).
     The node is claimed under the lock first (STARTING, or READY for a fresh start), only while its status is the
     one read here, so two callers (the supervisor and `retry`) never both run it. reset: the retry count starts
     over in that same write. auto (admission's automatic retry): the claim also needs the campaign RUNNING, so a
-    pause or cap that came in while this read fleet holds it. Returns the node's new status, or None when another
+    pause or cap that came in while this read fleet holds it. queued (admission's run of your queued retry): the claim
+    also needs the node still READY and queued, so a skip that came in since admission read it holds. Returns the node's new status, or None when another
     caller took it first or the claim was held."""
     rec = must_load(cid)
     n = rec["nodes"][nid]
     seen = (n["status"], n.get("moves"))
     key = plan_node(rec, nid)["key"]
-    old = fleet_one(key)
+    known, old = fleet_read(key)
+    unread = f"fleet could not be read for {key}"
+    if not known:  # not known to be gone: claim nothing, so no worker is started over it
+        if not auto:
+            raise Refused(f"{unread}; nothing sent")
+        log(cid, f"{nid}: {why}: {unread}")
+
+        def wait(rec):
+            m = rec["nodes"].get(nid)
+            if not m or m["status"] != "READY":
+                return False
+            m["reason"] = f"waits: {unread}"
+        update(cid, wait)
+        return None
     foreign = old is not None and not ours(n, old)  # the key now names a worker this node did not start
     if foreign:
         old = None
-    reason = n.get("reason") or n.get("fleet_reason") or "it failed"
+    reason = n.get("retry_reason") or n.get("reason") or n.get("fleet_reason") or "it failed"
     # a closed PR is redone from a fresh start, never resumed: a resumed task that ended DONE says it is done and
     # stops, and its closed PR cannot be reopened by the flow (the orchestrator's advice is a new task). The new
     # worker is told of the closed PR (request_text)
@@ -1413,14 +1685,21 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
 
     def claim(rec):
         m = rec["nodes"].get(nid)
-        if not m or (m["status"], m.get("moves")) != seen or replanning(rec):
+        if (not m or (m["status"], m.get("moves")) != seen or rec["state"] == "STOPPED" or replanning(rec)
+                or on_its_way(m, m.get("fleet_moves") if moves is None else moves)):
+            return False
+        if fl is not None and not has_room(rec, nid, fl)[0]:
             return False
         if auto and rec["state"] != "RUNNING":
+            return False
+        if queued and (m["status"] != "READY" or m.get("retry_queued") != "resume"):
             return False
         if reset:
             m["retries"] = 0
         if count:
             m["retries"] = m.get("retries", 0) + 1
+        m.update(retry_queued=None, retry_reason=None)
+        clear_queued(m)
         # the PRs it had (a closed one, a green one before it failed) are read again once it parks: until then
         # no edge counts them and no closed-pr need shows for a node at work
         if resume:
@@ -1445,7 +1724,13 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False):
         log(cid, f"{nid}: {why}: fleet resume")
         return "STARTING"
     log(cid, f"{nid}: fleet resume refused ({last_line(r)}); a fresh start")
-    now_rec = fleet_one(key)
+    known, now_rec = fleet_read(key)
+    if not known:  # the claim stays (STARTING): `sync` reads the record later
+        log(cid, f"{nid}: fleet could not be read for {key} after the refusal")
+        if auto:
+            return None
+        revive(cid)  # a supervisor must run to read it
+        raise Refused(f"fleet resume was sent for {key} and could not be confirmed (fleet could not be read)")
     live = now_rec is not None and ours(n, now_rec) and now_rec.get("status") not in FLEET_ENDED
 
     def back(rec):
@@ -1660,12 +1945,13 @@ def limit_of(rec, fl, use, t):
     return max(cands, key=lambda c: c["resets_at"]), due
 
 
-def resume_stalled(cid, nid):
+def resume_stalled(cid, nid, fl, due):
     """Resume a worker fleet gave up on, once its usage limit reset: `fleet resume KEY`. The wait is counted and the
     claim written (limit_resume_moves, limit_resume_at) under the lock first, only while the node is still that
     stall and the campaign RUNNING or LIMIT, so two ticks never resume it twice for one stall. A claim that fleet
     never took (the supervisor died before its `fleet resume`) is taken again after START_LOST_S, its wait not
-    counted twice. A refused resume counts no wait: it is tried again LIMIT_RETRY_S later, and after
+    counted twice. None is sent without a free slot in `fl` (`due`: the stalls still to resume, which take none), nor
+    to a node with your queued command: admission sends that. A refused resume counts no wait: it is tried again LIMIT_RETRY_S later, and after
     LIMIT_REFUSALS refusals the node is a `stalled` need that names fleet's answer."""
     rec = load(cid)
     n = rec["nodes"][nid]
@@ -1675,7 +1961,8 @@ def resume_stalled(cid, nid):
 
     def claim(r):
         m = r["nodes"].get(nid)
-        if (not m or m.get("fleet_moves") != seen or not campaign_resumes(r, m)
+        if (not m or m.get("fleet_moves") != seen or not campaign_resumes(r, m) or m.get("queued_resume")
+                or len(slots_taken(r, fl, skip=due)) >= int(r.get("cap") or 3)
                 or r["state"] not in ("RUNNING", "LIMIT") or replanning(r)):
             return False
         t = now()
@@ -1694,7 +1981,10 @@ def resume_stalled(cid, nid):
     update(cid, claim)
     if not got:
         return False
-    r = fleet("resume", plan_node(rec, nid)["key"])
+    key = plan_node(rec, nid)["key"]
+    r = fleet("resume", key)
+    if r.returncode in (0, 127):  # it runs, or may (timed out or crashed): its slot is taken for this tick
+        fl.append({"key": key, "status": "RUNNING"})
     if r.returncode == 0:
         log(cid, f"{nid}: usage limit reset: fleet resume (wait {got['k']} of {mx})")
         return True
@@ -1710,17 +2000,19 @@ def resume_stalled(cid, nid):
         m.update(limit_resume_moves=None, limit_resume_at=None, limit_waits=got["k"] - 1, reason=why,
                  limit_refused={"moves": seen, "at": now(), "n": int(ref.get("n") or 0) + 1, "why": said})
     update(cid, back)
-    return False
+    return r.returncode == 127
 
 
 def order_ready(rec, t):
-    """The nodes admission may start, in start order: READY ones and FAILED ones with a retry due."""
+    """The nodes admission may start, in start order: READY ones, FAILED ones with a retry due, and those with your
+    queued resume or answer."""
     plan = rec["plan"]
     est = rec.get("est") or {}
     down = downstream(plan, lambda i: remaining(rec, i, t))
     crit = set(remaining_path(rec, t)[1])
     idx = {i: k for k, i in enumerate(node_ids(plan))}
-    ready = [i for i in node_ids(plan) if rec["nodes"][i]["status"] == "READY" or retry_due(rec, rec["nodes"][i])]
+    ready = [i for i in node_ids(plan) if rec["nodes"][i]["status"] == "READY" or retry_due(rec, rec["nodes"][i])
+             or queued_due(rec["nodes"][i])]
     return sorted(ready, key=lambda i: (-int(plan_node(rec, i).get("priority") or 0), i not in crit,
                                         -down.get(i, est.get(i, 0)), idx[i]))
 
@@ -1757,9 +2049,12 @@ def orphan_gone(n):
 
 
 def holds(rec, n):
-    """The node's weight is held: it is at work (HOLDING), parked by fleet at a usage limit (LIMIT), or a worker
+    """The node's weight is held: it is at work (HOLDING), waits for your answer, has your resume or answer on its
+    way, is parked by fleet at a usage limit (LIMIT), or is a worker
     fleet gave up on that the campaign resumes at the reset (its `fleet resume` ignores the fleet cap). An ORPHANED
     node (its fleet supervisor died) holds what its stored status held, unless its worker is known to have ended."""
+    if in_flight(n) or waits_answer(n):
+        return True
     if n["status"] == "ORPHANED":
         eff = orphan_status(n)
         return not orphan_gone(n) and (
@@ -1785,25 +2080,6 @@ def held_weight(rec):
     return sum(int(rec["weights"].get(i) or 1) for i, n in rec["nodes"].items() if holds(rec, n))
 
 
-def reserved_slots(rec, by_key):
-    """Fleet slots kept for the campaign's own workers that come back without admission: one parked at LIMIT
-    (fleet wakes it), one STALLED that the campaign resumes. Their fleet record holds no slot now (fleet's SLOT),
-    so admission would give it away and the worker would come back over the cap, or wait behind newer nodes."""
-    k = 0
-    for nid, n in rec["nodes"].items():
-        if not holds(rec, n):
-            continue
-        if n["status"] == "ORPHANED":
-            if orphan_status(n) not in ("LIMIT", "STALLED"):
-                continue  # RUNNING and the like: its record is in FLEET_SLOT, so `busy` counts it
-        elif n["status"] not in ("LIMIT", "STALLED"):
-            continue
-        r = by_key.get(plan_node(rec, nid).get("key"))
-        if r is None or r.get("status") not in FLEET_SLOT:
-            k += 1
-    return k
-
-
 def admit(cid, fl, t):
     """Step 8: start what fits, and run again what has a retry due (step 4): a retry takes a slot and weight like
     a start, so a PAUSED or CAPPED campaign, a hold, a full fleet or the weight cap holds it too. Returns nothing;
@@ -1818,13 +2094,18 @@ def admit(cid, fl, t):
         return
     s = rec["settings"]
     ready = order_ready(rec, t)
+    # a queued command for a node that holds its room is sent whatever else waits; the rest need admission
+    kept = [i for i in ready if holds(rec, rec["nodes"][i])]
+    ready = [i for i in ready if i not in kept]
     # as fleet's slot_wait: a record whose fleet supervisor died (shown ORPHANED) keeps its slot while its worker
     # lives; only one fleet reports as ended (`worker_alive` false) frees it. A missing field counts as alive.
-    busy = slot_records(fl)
-    nbusy = len(busy) + reserved_slots(rec, {r.get("key"): r for r in fl})
-    free = slots = int(rec.get("cap") or 3) - nbusy
+    taken = slots_taken(rec, fl)
+    nbusy, cap, one = len(taken), int(rec.get("cap") or 3), False
     hold, idle_since = None, rec.get("idle_since")
     held = held_weight(rec)
+    # the weight at work: a node that waits for your answer holds its weight, but runs nothing
+    active = held - sum(int(rec["weights"].get(i) or 1) for i, n in rec["nodes"].items()
+                        if waits_answer(n) and not in_flight(n))
     mx = int(s.get("max_weight") or DEFAULTS["max_weight"])
     emus = int(s.get("max_emulators") or 0)
     m = None
@@ -1838,14 +2119,14 @@ def admit(cid, fl, t):
         rec["swap"] = samples
         if not hold and unknown_usage(rec, use, t):
             # no fresh usage reading: one node at a time until one comes (its worker's status line brings it)
-            free = min(free, 1)
-            if held:
+            one = True
+            if active:
                 age = min(t - float(use[w]["at"]) for w in WINDOWS if use.get(w))
                 hold = f"usage unknown: the last reading is {int(age // 60)} min old; one node at a time"
     fleet_by_key = {r.get("key"): r for r in fl}
 
     def counts_as_emulator(i, n):
-        if not (holds(rec, n) and plan_node(rec, i).get("heavy")):
+        if not (holds(rec, n) and plan_node(rec, i).get("heavy")) or (waits_answer(n) and not in_flight(n)):
             return False
         r = fleet_by_key.get(plan_node(rec, i).get("key"))
         # fleet's record first: a RUNNING node's stored stage is only set by the poll of CI-WAIT, WAITING, DONE nodes
@@ -1860,8 +2141,9 @@ def admit(cid, fl, t):
         starts, why, emu_wait = [], {}, None
         h, heavy_new = held, 0
         for nid in ready:
-            if len(starts) >= free:
-                why[nid] = (f"waits for a fleet slot ({nbusy} of {rec.get('cap')} busy)" if len(starts) >= slots
+            full = len(taken - {plan_node(rec, nid).get("key")}) + len(starts) >= cap
+            if full or (one and starts):
+                why[nid] = (f"waits for a fleet slot ({nbusy} of {rec.get('cap')} busy)" if full
                             else "waits: no fresh usage reading; one node at a time")
                 continue
             w = int(rec["weights"].get(nid) or 1)
@@ -1889,7 +2171,7 @@ def admit(cid, fl, t):
         starts, why, emu_wait = pick(False)
         if not starts and emu_wait:
             hold = emu_wait  # only the emulator rule keeps the ready nodes waiting
-    if hold and held == 0:
+    if hold and active == 0:
         idle_since = idle_since or t
     else:
         idle_since = None
@@ -1912,14 +2194,22 @@ def admit(cid, fl, t):
         for nid, w in why.items():
             if r["nodes"][nid]["status"] == "READY":
                 r["nodes"][nid]["reason"] = w
+            elif r["nodes"][nid].get("queued_resume") and not in_flight(r["nodes"][nid]):  # never a claim made since
+                r["nodes"][nid]["queued_resume"]["why"] = w
     update(cid, note)
-    for nid in starts:
+    for nid in kept + starts:
         label = "held too long: started anyway" if override else ""
+        if queued_due(rec["nodes"][nid]):
+            send_queued(cid, nid, fl)
+            continue
         if rec["nodes"][nid]["status"] == "FAILED":
-            got = run_again(cid, nid, f"automatic retry {rec['nodes'][nid].get('retries', 0) + 1}", auto=True)
+            got = run_again(cid, nid, f"automatic retry {rec['nodes'][nid].get('retries', 0) + 1}", auto=True, fl=fl)
             if got != "READY":  # resumed through fleet, or taken by another caller
                 continue
-        start_node(cid, nid, label)
+        elif rec["nodes"][nid].get("retry_queued") == "resume":
+            if run_again(cid, nid, "retried by you", count=False, auto=True, queued=True, fl=fl) != "READY":
+                continue
+        start_node(cid, nid, label, fl=fl)
 
 
 def tick(cid):
@@ -1933,6 +2223,25 @@ def tick(cid):
         log(cid, "fleet status --json failed; nothing changed this tick")
         return poll_seconds(rec)
     by_key = {r.get("key"): r for r in fl}
+    # a live node missing from the list may only have been missed by that read: ask for it by name before `sync`
+    # takes it as gone
+    unknown = set()
+    for nid, n in rec["nodes"].items():
+        lost = n["status"] == "STARTING" and t - float(n.get("started_at") or t) > START_LOST_S
+        key = plan_node(rec, nid)["key"]
+        if key in by_key:
+            continue
+        if not n.get("queued_resume") and (n["status"] in NOT_STARTED or n["status"] in FLEET_ENDED
+                                           or not (n.get("fleet_created") or lost)):
+            unknown.add(key)  # not asked by name: nothing says its record is gone
+            continue
+        known, j = fleet_read(key)
+        if not known:
+            unknown.add(key)
+        if j is not None and ours(n, j):
+            j.setdefault("task_next", (j.get("task_state") or {}).get("next"))  # as the list carries it
+            by_key[key] = j
+            fl.append(j)
     mono = monotonic()
     slept = (t - float(rec.get("ticked_at") or t)) - (mono - float(rec.get("ticked_mono") or mono))
     jump = slept > CLOCK_JUMP_S or mono < float(rec.get("ticked_mono") or 0)  # asleep, or a reboot
@@ -1941,7 +2250,7 @@ def tick(cid):
         if jump:  # the machine slept: the time asleep was no hold; machine samples from before say nothing now
             r.update(idle_since=None, swap=[], stale_since=None)
         r.update(ticked_at=t, ticked_mono=mono)
-        sync(r, by_key, t)
+        sync(r, by_key, t, unknown)
     if jump:
         log(cid, f"the machine slept or restarted ({int(slept // 60)} min): hold timers start over; limits and "
                  f"stalls are read again from the wall clock")
@@ -1988,21 +2297,23 @@ def tick(cid):
             r["stale_since"] = t
     rec = update(cid, steps)
     if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit"):
-        for nid in due:  # fleet gave up on these; their limit reset and nothing else holds the account
-            resume_stalled(cid, nid)
+        # its `fleet resume` ignores the fleet cap, so one is sent only while a slot is free; the rest stay due
+        left = {i for i in due if not rec["nodes"][i].get("queued_resume")}
+        for nid in [i for i in due if i in left]:  # fleet gave up on these; nothing else holds the account
+            if resume_stalled(cid, nid, fl, left):
+                left.discard(nid)
     if rec["state"] == "RUNNING":
         admit(cid, fl, t)
-    rec = load(cid)
-    if all(is_final(rec, n) for n in rec["nodes"].values()):
-        def end(r):
-            if r["state"] in FINAL_STATES:
-                return False
-            ok = all(n["status"] in ("DONE", "SKIPPED") for n in r["nodes"].values())
-            r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
-                     hold=None)
-            r["summary"] = str(write_summary(r))
-        update(cid, end)
-        log(cid, f"campaign {load(cid)['state']}")
+    def end(r):  # judged on the record as it is now: a command or retry that came in keeps the campaign going
+        if r["state"] in FINAL_STATES or not all(is_final(r, n) for n in r["nodes"].values()):
+            return False
+        ok = all(n["status"] in ("DONE", "SKIPPED") for n in r["nodes"].values())
+        r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
+                 hold=None, supervisor_pid=None)
+        r["summary"] = str(write_summary(r))
+    rec = update(cid, end)
+    if rec["state"] in FINAL_STATES:
+        log(cid, f"campaign {rec['state']}")
         return None
     lim = rec.get("limit") or {}
     if rec["state"] == "LIMIT" and lim.get("resets_at"):  # wake at the reset, not a poll later
@@ -2047,24 +2358,36 @@ def sleep_until(cid, seconds):
 def supervise(cid):
     signal.signal(signal.SIGTERM, _term)
     me = os.getpid()
-    if update(cid, lambda r: r.update(supervisor_pid=me, supervisor_ready=True)) is None:
+    rec = None
+    while True:
+        try:
+            up = update(cid, lambda r: r.update(supervisor_pid=me, supervisor_ready=True))
+            break
+        except tempo_os.Unreadable as e:
+            log(cid, f"{e}; trying again")
+            sleep(poll_seconds({"settings": {}}))
+    if up is None:
         return 1
     log(cid, f"supervisor {me} up")
     while True:
-        rec = load(cid)
-        if rec is None or rec.get("stop") or rec.get("supervisor_pid") != me:
-            return 0
         try:
-            wait = tick(cid)
-        except Exception as e:  # a bug must not leave the campaign unwatched without a word
-            log(cid, f"supervisor error: {type(e).__name__}: {e}")
-            wait = poll_seconds(rec)
-        if wait is None:
-            # a supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED
-            update(cid, lambda r: r.update(supervisor_pid=None) if r.get("supervisor_pid") == me else False)
-            log(cid, "supervisor done")
-            return 0
-        sleep_until(cid, wait)
+            rec = load(cid)
+            if rec is None or rec.get("stop") or rec.get("supervisor_pid") != me:
+                return 0
+            try:
+                wait = tick(cid)
+            except Exception as e:  # a bug must not leave the campaign unwatched without a word
+                log(cid, f"supervisor error: {type(e).__name__}: {e}")
+                wait = poll_seconds(rec)
+            if wait is None:
+                # a supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED
+                update(cid, lambda r: r.update(supervisor_pid=None) if r.get("supervisor_pid") == me else False)
+                log(cid, "supervisor done")
+                return 0
+            sleep_until(cid, wait)
+        except tempo_os.Unreadable as e:  # never taken as gone: look again at the next poll
+            log(cid, f"{e}; trying again")
+            sleep(poll_seconds(rec or {"settings": {}}))
 
 
 def spawn_supervisor(cid):
@@ -2141,9 +2464,14 @@ def node_body(rec, nid, wave, t):
     for e in incoming(rec["plan"], nid):
         ok, why = edge_met(rec, e)
         waits.append({"id": e["from"], "kind": e["kind"], "met": ok, "why": why})
+    q = n.get("queued_resume")
+    if q and q.get("why") and queued_due(n):
+        reason = f"your {q['verb']} waits for admission ({q['why']})"
+    else:
+        reason = n.get("resume_note") or n.get("reason") or ""
     return {"id": nid, "key": p.get("key"), "ticket": p.get("ticket"), "title": p.get("title"), "flow": p.get("flow"),
             "lane": p.get("lane"), "heavy": bool(p.get("heavy")), "weight": int(rec["weights"].get(nid) or 1),
-            "wave": wave, "status": n["status"], "reason": n.get("reason") or "", "waits_on": waits,
+            "wave": wave, "status": n["status"], "reason": reason, "waits_on": waits,
             "blocked_by": n.get("blocked_by"), "retries": int(n.get("retries") or 0), "task": n.get("task"),
             "task_dir": n.get("task_dir"), "stage": n.get("stage"), "prs": list(n.get("prs") or []),
             "question": n.get("question") if n["status"] == "WAITING" and n.get("wait_kind") in ("question", "gate-pr")
@@ -2207,6 +2535,8 @@ def needs_of(rec, nodes, state):
         for x in nodes:
             n = rec["nodes"][x["id"]]
             st = x["status"]
+            if n.get("queued_resume") and kind in ("question", "gate-pr", "stalled", "merge", "blocked-pr"):
+                continue  # you gave your words: it waits for admission, not for you
             if kind == "question" and st == "WAITING" and n.get("wait_kind") == "question":
                 need(kind, x, f"{x['id']} waits at {x.get('stage') or 'a question'}", x["question"],
                      actions=[act("Answer", f"/tempo:campaign answer {cid} {x['id']} ")])
@@ -2438,7 +2768,7 @@ def cmd_status(a):
 # ---------------------------------------------------------------- the watcher
 
 def watch_cmd(*args):
-    return shlex.join(["python3", str(Path(__file__).resolve()), "status", *args])
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), "status", *args])
 
 
 def watch_path(cid=None):
@@ -2592,7 +2922,11 @@ def watch(once=False, max_s=None, cid=None):
                 print(f"CAMPAIGN: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
                 return 0
             seen = w.get("seen") or {}
-            lines, live = watch_step(seen, float(w.get("since") or 0), cid)
+            try:
+                lines, live = watch_step(seen, float(w.get("since") or 0), cid)
+            except tempo_os.Unreadable as e:  # skip this poll; what was reported is kept
+                print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
+                lines, live = [], True
             if lines:
                 print("\n".join(lines), flush=True)
             w.update(seen=seen, beat=now())
@@ -2662,7 +2996,7 @@ def new_node():
             "task": None, "task_dir": None, "stage": None, "question": None, "wait_kind": None, "blocked_by": None,
             "moves": 0, "fleet_moves": None, "fleet_reason": "", "required_checks": [], "retry_moves": None,
             "stalled_at": None, "limit_reset": None, "limit_waits": 0, "limit_resume_moves": None,
-            "limit_resume_at": None, "limit_refused": None}
+            "limit_resume_at": None, "limit_refused": None, "queued_resume": None, "resume_note": None}
 
 
 def new_record(plan, plan_path, repo, settings, cap, an):
@@ -2717,7 +3051,7 @@ def cmd_start(a):
     try:
         settings, cap = resolve_config(repo)
     except Exception as e:
-        raise Refused(f"the repo's TEMPO config does not resolve: {str(e).strip()[:300]}")
+        raise Refused(f"the repo's TEMPO config does not resolve: {str(e).strip()[:1000]}")
     an = analyze(plan, settings)
     rec = new_record(plan, p, repo, settings, cap, an)
     with Locked(rec_dir(cid), "campaign"):
@@ -2741,7 +3075,8 @@ def revive(cid):
     """A DONE or PARTIAL campaign whose node runs again is RUNNING again, with a supervisor."""
     rec = load(cid)
     if rec and rec["state"] in ("DONE", "PARTIAL"):
-        update(cid, lambda r: r.update(state="RUNNING", ended=None, reason=""))
+        update(cid, lambda r: r.update(state="RUNNING", ended=None, reason="")
+               if r["state"] in ("DONE", "PARTIAL") else False)
         log(cid, "running again")
     try:
         ensure_supervisor(cid)
@@ -2767,8 +3102,13 @@ def cmd_resume(a):
     shown = shown_state(rec)
     if rec["state"] in FINAL_STATES:
         raise Refused(f"{a.id} is {rec['state']}; resume one of its nodes with resume {a.id} NODE, or start again")
+    try:
+        _, cap = resolve_config(rec["repo"])
+    except Exception as e:
+        raise Refused(f"the repo's TEMPO config does not resolve: {str(e).strip()[:1000]}")
+    old_cap = int(rec.get("cap") or 3)
     caps = a.max_usd is not None or a.max_hours is not None
-    if rec["state"] in ("RUNNING", "LIMIT") and shown != "ORPHANED" and not caps:
+    if rec["state"] in ("RUNNING", "LIMIT") and shown != "ORPHANED" and not caps and cap == old_cap:
         if rec["state"] == "LIMIT":
             raise Refused(f"{a.id} waits out a usage limit ({rec.get('reason')}); it resumes by itself")
         raise Refused(f"{a.id} is RUNNING; nothing to resume")
@@ -2781,6 +3121,7 @@ def cmd_resume(a):
         still = cap_reason(r, now())
         if r["state"] == "CAPPED" and still:
             raise Refused(f"{a.id} is still over its cap ({still}); raise it with --max-usd N or --max-hours N")
+        r["cap"] = cap
         if r["state"] != "LIMIT":  # a usage limit is the supervisor's to lift, at the reset
             r.update(state="RUNNING", reason="resumed by you")
         r["wake"] = True
@@ -2793,6 +3134,8 @@ def cmd_resume(a):
         print(f"CAMPAIGN: {a.id} LIMIT {rec.get('reason')}; it resumes by itself; supervisor {pid}")
     else:
         print(f"CAMPAIGN: {a.id} RUNNING resumed by you; supervisor {pid}")
+    if cap != old_cap:
+        print(f"CAMPAIGN: {a.id} fleet cap {old_cap} -> {cap}")
     return 0
 
 
@@ -2801,29 +3144,80 @@ def node_cmd(cid, nid, verb, words):
     n = must_node(rec, nid)
     key = plan_node(rec, nid)["key"]
     text = " ".join(words or []).strip()
-    if n["status"] in NOT_STARTED:
-        raise Refused(f"{nid} is {n['status']}: it has not started" +
-                      ("; retry it or skip it" if n["status"] == "BLOCKED-BY" else ""))
-    if rec["state"] == "STOPPED":
-        raise Refused(f"{cid} is STOPPED; start it again to run its nodes")
     if verb == "answer" and not text:
         raise Refused("no answer: answer ID NODE -- <text>")
-    if verb == "resume" and not text and n["status"] == "DONE":
-        # fleet would relaunch the finished task; a merge of its PR needs nothing (the supervisor reads it)
-        raise Refused(f"{nid} is DONE: nothing to resume; the supervisor sees a merge of its PR by itself")
-    kind, _ = own_fleet(n, key)
+
+    def refuse(r):
+        m = must_node(r, nid)
+        if m["status"] in NOT_STARTED:
+            raise Refused(f"{nid} is {m['status']}: it has not started" +
+                          ("; retry it or skip it" if m["status"] == "BLOCKED-BY" else ""))
+        if r["state"] == "STOPPED":
+            raise Refused(f"{cid} is STOPPED; start it again to run its nodes")
+        if replanning(r):
+            raise Refused(f"a replan of {cid} is being applied; try again once it is done")
+        if verb == "resume" and not text and m["status"] == "DONE":
+            # fleet would relaunch the finished task; a merge of its PR needs nothing (the supervisor reads it)
+            raise Refused(f"{nid} is DONE: nothing to resume; the supervisor sees a merge of its PR by itself")
+        if on_its_way(m, m.get("fleet_moves")):
+            raise Refused(f"{nid} is being resumed now; try again in a minute")
+        return m
+    refuse(rec)
+    fl = fleet_records()  # before the node's own record, which is then the newer of the two
+    kind, j = own_fleet(n, key)
     if kind == "unknown":
         raise Refused(f"fleet could not be read for {key}; nothing sent")
     if kind == "none":
         raise Refused(f"{key} in the fleet is not {nid}'s worker (it is gone, or the key was used again): "
                       f"nothing sent")
+    j.setdefault("task_next", (j.get("task_state") or {}).get("next"))  # as the list carries it
+    by_key = {**{r.get("key"): r for r in fl or []}, key: j}
+    rows = list(by_key.values())
+    got = {}
+
+    def claim(r):  # on the record as it is now, so two callers never take the same room
+        sync(r, by_key, now(), {p.get("key") for p in r["plan"]["nodes"]} - set(by_key))
+        m = must_node(r, nid)
+        if m["status"] == "WAITING":
+            apply_poll(r, nid, j, now())  # so its kind of wait is known
+        refuse(r)
+        # an `answer` to a worker neither WAITING nor RUNNING goes to fleet as it is: fleet refuses it and starts
+        # nothing (a RUNNING one it hands to `resume`, so that one needs room). What is queued stays
+        if verb == "answer" and j.get("status") not in ("WAITING", "RUNNING"):
+            return None
+        held = holds(r, m)
+        if fl is None and not held:
+            raise Refused(f"fleet could not be read for {key}; nothing sent")
+        ok, why = has_room(r, nid, rows)
+        old = m.get("queued_resume")
+        clear_queued(m)
+        m["queued_resume"] = {"verb": verb, "words": text, "moves": int(j.get("moves") or 0),
+                              "sent_at": now() if ok else None, "why": None if ok else why, "open": ok}
+        if ok:
+            got.update(claim=dict(m["queued_resume"]), held=held, replaced=old and old["verb"])
+        else:
+            got["why"], got["status"] = why, m["status"]
+            r["wake"] = True
+    update(cid, claim)
+    if "why" in got:
+        revive(cid)
+        rec = load(cid)
+        state = "" if rec["state"] == "RUNNING" else f"; the campaign is {rec['state']} ({rec.get('reason') or '-'})"
+        print(f"NODE: {cid}/{nid} {got['status']} queued: your {verb} is sent when admission lets it "
+              f"({got['why']}){state}")
+        return 0
     # A campaign node has no fleet-watcher line to act on: the campaign's own watcher reports it (the NOTIFY line off)
     r = fleet(verb, key, *(["--", text] if text else []), env={"TEMPO_FLEET_NOTIFY_LINE": "0"})
     if r.stdout:
         print(r.stdout.rstrip())
     if r.stderr:
         print(r.stderr.rstrip(), file=sys.stderr)
-    if r.returncode == 0:
+    if "claim" in got:
+        note = got["replaced"] and (f"queued {got['replaced']} dropped: a second command replaced it, and that one "
+                                    f"did not get through")
+        settle(cid, nid, got["claim"], r.returncode, got["held"], j, note)
+    # 127 (timed out or crashed) with a claim kept: a supervisor sends it again once it lapses
+    if r.returncode == 0 or (r.returncode == 127 and got.get("held") is False):
         revive(cid)
     return 0 if r.returncode == 0 else 1
 
@@ -2836,17 +3230,22 @@ def cmd_stop(a):
     """A node is ABORTED only once fleet stopped its worker (or its record shows it ended). A stop that fails or
     times out leaves the node as it was, with a WARN: `stop ID` again tries those nodes once more."""
     rec = must_load(a.id)
-    left = [i for i, n in rec["nodes"].items() if live_node(n)]
+    left = [i for i, n in rec["nodes"].items() if may_run(n)]
     if rec["state"] in FINAL_STATES and not (rec["state"] == "STOPPED" and left and not a.keep_workers):
         print(f"CAMPAIGN: {a.id} already {rec['state']}")
         return 0
     if rec["state"] not in FINAL_STATES:
-        update(a.id, lambda r: r.update(state="STOPPED", reason="stopped by you", stop=True, ended=now(), hold=None))
-        kill_supervisor(rec)
+        def halt(r):
+            r.update(state="STOPPED", reason="stopped by you", stop=True, ended=now(), hold=None)
+            for n in r["nodes"].values():
+                if not (n.get("queued_resume") or {}).get("sent_at"):  # a sent one: its worker may run by now
+                    clear_queued(n)
+        kill_supervisor(update(a.id, halt))  # the supervisor as the write that stops every later claim found it
     rec = load(a.id)
     failed = []
     for nid, n in rec["nodes"].items():
-        if not live_node(n) or a.keep_workers:
+        # one still queued after `halt` was sent, lapsed or not: its worker may run by now
+        if not may_run(n) or a.keep_workers:
             continue
         key = plan_node(rec, nid)["key"]
         end, text = stop_own(n, key, "stopped with the campaign")
@@ -2857,7 +3256,7 @@ def cmd_stop(a):
             update(a.id, lambda x: x["nodes"][nid].update(reason=why))
             continue
         print(text)
-        update(a.id, lambda x: x["nodes"][nid].update(status=end[0], reason=end[1],
+        update(a.id, lambda x: x["nodes"][nid].update(status=end[0], reason=end[1], queued_resume=None,
                                                        ended_at=None if end[0] == "READY" else now(),
                                                        **({"started_at": None} if end[0] == "READY" else {})))
 
@@ -2881,18 +3280,56 @@ def cmd_retry(a):
         print(f"NOTE: {a.node} waits on {target}, which did not finish: retrying {target}")
         n = rec["nodes"][target]
     closed = any(p.get("state") == "CLOSED" for p in n.get("prs") or [])
-    if n["status"] not in ("FAILED", "ABORTED") and not (closed and n["status"] in FLEET_ENDED):
+    queued = n.get("retry_queued") if a.now and n["status"] in ("READY", "PENDING") else None
+    if n["status"] == "PENDING" and queued != "resume":  # an unmet edge sent your queued resume back
+        queued = None
+    if not queued and n["status"] not in ("FAILED", "ABORTED") and not (closed and n["status"] in FLEET_ENDED):
         raise Refused(f"{target} is {n['status']}; retry takes a FAILED, ABORTED or BLOCKED-BY node, or one whose "
                       f"PR was closed")
     if rec["state"] == "STOPPED":
         raise Refused(f"{a.id} is STOPPED; start it again to run its nodes")
     if replanning(rec):
         raise Refused(f"a replan of {a.id} is being applied; retry once it is done")
-    # the count is reset in run_again's own claim: a separate write first would let a tick see a retry due and
-    # run the node at the same time
-    status = run_again(a.id, target, "retried by you", count=False, reset=True)
-    if status is None:
-        raise Refused(f"{target} changed meanwhile (now {load(a.id)['nodes'][target]['status']}); see status {a.id}")
+    if on_its_way(n, n.get("fleet_moves")):
+        raise Refused(f"{target} is being resumed now; try again in a minute")
+    if queued == "fresh":  # a fresh start always goes through admission
+        print_waiting(a.id, target)
+        return 0
+
+    def changed():
+        return Refused(f"{target} changed meanwhile (now {load(a.id)['nodes'][target]['status']}); see status {a.id}")
+
+    status = "READY"
+    if a.now or closed:
+        # the count is reset in run_again's own claim: a separate write first would let a tick see a retry due and
+        # run the node at the same time
+        status = run_again(a.id, target, "retried by you", count=False, reset=True)
+        if status is None:
+            raise changed()
+        if status == "READY":
+            def mark(r):
+                m = r["nodes"][target]
+                if m["status"] != "READY":
+                    return False
+                m["retry_queued"] = "fresh"
+            update(a.id, mark)
+    else:
+        seen = (n["status"], n.get("moves"))
+        claimed = []
+
+        def queue(r):
+            m = r["nodes"].get(target)
+            if (not m or (m["status"], m.get("moves")) != seen or r["state"] == "STOPPED" or replanning(r)
+                    or on_its_way(m, m.get("fleet_moves"))):
+                return False
+            m.update(status="READY", retry_queued="resume", retry_reason=m.get("reason") or m.get("fleet_reason"),
+                     retries=0, ended_at=None, blocked_by=None, question=None, wait_kind=None, prs=[], prs_at=None,
+                     polled_moves=None)
+            clear_queued(m)
+            claimed.append(1)
+        update(a.id, queue)
+        if not claimed:
+            raise changed()
 
     def unblock(r):
         for m in r["nodes"].values():
@@ -2900,9 +3337,28 @@ def cmd_retry(a):
                 m.update(status="PENDING", blocked_by=None, reason="")
     update(a.id, unblock)
     revive(a.id)
-    note = "fleet resumed it" if status == "STARTING" else "it starts when admission lets it"
-    print(f"NODE: {a.id}/{target} {status} {note}")
+    if status == "READY":
+        print_waiting(a.id, target)
+    else:
+        print(f"NODE: {a.id}/{target} {status} fleet resumed it")
     return 0
+
+
+def print_waiting(cid, nid):
+    """Say that the node waits for admission, and why when the campaign admits nothing now; its reason says the
+    same."""
+    words = []
+
+    def say(r):
+        words[:] = ["it starts when admission lets it"]
+        if r["state"] != "RUNNING":
+            words[0] = f"waits: the campaign is {r['state']} ({r.get('reason') or '-'}); {words[0]}"
+        m = r["nodes"][nid]
+        if m["status"] != "READY":
+            return False
+        m["reason"] = words[0]
+    update(cid, say)
+    print(f"NODE: {cid}/{nid} READY {words[0]}")
 
 
 def cmd_skip(a):
@@ -2911,15 +3367,24 @@ def cmd_skip(a):
     if n["status"] == "SKIPPED":
         print(f"NODE: {a.id}/{a.node} SKIPPED")
         return 0
+    if in_flight(n):
+        raise Refused(f"{a.node} is being resumed now; try again in a minute")
     seen = (n["status"], n.get("moves"), n.get("started_at"))
-    stopped = live_node(n)
+    stopped = may_run(n)
+    moves = None  # of the worker's record read after its stop
     if stopped:
         if not a.stop:
-            raise Refused(f"{a.node} is {n['status']}; skip it with --stop to stop its worker first")
+            why = (f" is {n['status']};" if live_node(n)
+                   else f": your {n['queued_resume']['verb']} may have reached its worker;")
+            raise Refused(f"{a.node}{why} skip it with --stop to stop its worker first")
         end, text = stop_own(n, plan_node(rec, a.node)["key"], "skipped by you", rec=rec)
         if end is None:
             raise Refused(text)
         print(text)
+        kind, j = own_fleet(n, plan_node(rec, a.node)["key"])
+        if kind == "unknown" or (kind == "ours" and fleet_shown(j) not in FLEET_ENDED):
+            raise Refused(f"{a.node} may run again since its stop; see status {a.id}, then skip it again")
+        moves = None if j is None else int(j.get("moves") or 0)
     left = {}
 
     def mark(r):
@@ -2928,10 +3393,14 @@ def cmd_skip(a):
         # worker's own later moves (to its end, or a sync from RUNNING to WAITING) are no claim.
         m = r["nodes"][a.node]
         same = (m["status"], m.get("moves"), m.get("started_at")) == seen
-        if not same and not (stopped and m.get("started_at") == seen[2] and m["status"] not in ("STARTING", "READY")):
+        resumed = stopped and (on_its_way(m, m.get("fleet_moves") if moves is None else moves)
+                               or (moves is not None and live_node(m) and int(m.get("fleet_moves") or 0) > moves))
+        if in_flight(m) or resumed or (not same and not (stopped and m.get("started_at") == seen[2]
+                                              and m["status"] not in ("STARTING", "READY"))):
             left["status"] = m["status"]
             return False
         m.update(status="SKIPPED", reason="skipped by you", blocked_by=None, ended_at=now())
+        clear_queued(m)
     update(a.id, mark)
     if left:
         raise Refused(f"{a.node} changed meanwhile (now {left['status']}); see status {a.id}, then skip it again")
@@ -2996,7 +3465,8 @@ def plan_diff(old, new):
 def replan_refusal(rec, new, changed, edge_to, stopping=()):
     """Why this replan cannot apply to the record as it is now, else None. stopping: the removed nodes whose
     workers `--stop` stops."""
-    for i in sorted(i for i, n in rec["nodes"].items() if n["status"] not in NOT_STARTED):
+    for i in sorted(i for i, n in rec["nodes"].items() if n["status"] not in NOT_STARTED
+                    or (n.get("retry_queued") == "resume" and n["status"] != "SKIPPED")):
         bad = [k for k in changed.get(i, []) if k in LOCKED_FIELDS]
         if i in edge_to:
             bad.append("incoming edges")
@@ -3004,7 +3474,7 @@ def replan_refusal(rec, new, changed, edge_to, stopping=()):
             return (f"{i} has started; its {', '.join(bad)} cannot change (only its priority and outgoing "
                     f"edges can): skip it and add a new node instead")
     keep = {n["id"] for n in new["nodes"]}
-    live = [i for i, n in rec["nodes"].items() if i not in keep and i not in stopping and live_node(n)]
+    live = [i for i, n in rec["nodes"].items() if i not in keep and i not in stopping and may_run(n)]
     if live:
         return (f"{', '.join(live)} {'is' if len(live) == 1 else 'are'} live; replan with --stop to stop "
                 f"{'its worker' if len(live) == 1 else 'their workers'} first")
@@ -3030,7 +3500,7 @@ def cmd_replan(a):
     rec = must_load(a.id)  # check took seconds (config, fleet): judge the nodes as they are now
     keep = {n["id"] for n in new["nodes"]}
     gone = [i for i in rec["nodes"] if i not in keep]
-    live = [i for i in gone if live_node(rec["nodes"][i])]
+    live = [i for i in gone if may_run(rec["nodes"][i])]
     why = replan_refusal(rec, new, changed, edge_to, stopping=live if a.stop else ())
     if why:
         raise Refused(why)
@@ -3054,7 +3524,7 @@ def replan_apply(a, new, diff, cnt, changed, edge_to, gone):
     def hold(r):
         if replanning(r):
             raise Refused(f"another replan of {a.id} is being applied; try again once it is done")
-        live[:] = [i for i in gone if live_node(r["nodes"][i])]
+        live[:] = [i for i in gone if may_run(r["nodes"][i])]
         why = replan_refusal(r, new, changed, edge_to, stopping=live if a.stop else ())
         if why:
             raise Refused(f"{why} (it changed during the replan; nothing was applied)")
@@ -3132,6 +3602,7 @@ def cmd_repair(a):
 
 
 def main(argv=None):
+    tempo_os.prepare_env()
     p = argparse.ArgumentParser(prog="tempo_campaign.py", description="TEMPO campaign: a planned batch on the fleet.")
     sp = p.add_subparsers(dest="cmd", required=True)
     c = sp.add_parser("check")
@@ -3164,6 +3635,7 @@ def main(argv=None):
     rt = sp.add_parser("retry")
     rt.add_argument("id")
     rt.add_argument("node")
+    rt.add_argument("--now", action="store_true")
     sk = sp.add_parser("skip")
     sk.add_argument("id")
     sk.add_argument("node")
@@ -3182,6 +3654,10 @@ def main(argv=None):
     if "--" in argv:  # everything after -- is the answer or the words, flags included
         tail = argv[argv.index("--") + 1:]
         argv = argv[:argv.index("--")]
+    if sys.platform == "win32":  # the console code page cannot carry every character a record holds
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     a = p.parse_args(argv)
     for name in ("text", "words"):
         if hasattr(a, name):
@@ -3199,6 +3675,9 @@ def main(argv=None):
     except Missing as e:
         print(f"tempo_campaign: {e}", file=sys.stderr)
         return 3
+    except tempo_os.Unreadable as e:
+        print(f"tempo_campaign: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

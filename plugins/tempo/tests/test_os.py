@@ -3,11 +3,13 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Locks, kills and detach on Windows itself are only checked on a Windows machine.
 """
+import ntpath
 import os
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -149,7 +151,10 @@ class WindowsCommand(unittest.TestCase):
             self.assertEqual(tempo_os.command(["flutter", "test", "C:\\a b\\t.dart", "--name", "it's"]),
                              ["C:\\Git\\bin\\bash.exe", "-c", "flutter test 'C:\\a b\\t.dart' --name 'it'\"'\"'s'"])
             self.assertEqual(tempo_os.command(["flutter test"]), ["C:\\Git\\bin\\bash.exe", "-c", "flutter test"])
+        # the paths PATHEXT answers are Windows paths, so they are judged by Windows rules
+        windows_os = types.SimpleNamespace(**{**vars(os), "path": ntpath})
         with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "git_bash", return_value=None), \
+                mock.patch.object(tempo_os, "os", windows_os), \
                 mock.patch.object(tempo_os.shutil, "which", side_effect=lambda p: {"pnpm": "C:\\n\\pnpm.CMD"}.get(p)):
             self.assertEqual(tempo_os.command(["pnpm", "test"]), ["C:\\n\\pnpm.CMD", "test"])
             self.assertEqual(tempo_os.command(["nope", "x"]), ["nope", "x"])  # not found: spawn names it

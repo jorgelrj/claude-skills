@@ -56,13 +56,13 @@ Prerequisites: `gh` signed in, and the tempo plugin installed at user scope, so 
 | RUNNING | the session is working | yes |
 | WAITING | the task asked you a question (a workspace task's child included, and a `--draft` or HIGH-risk GATE-PR, which waits on your word), or its green PR waits on your merge or approval, or on a reviewer's re-review of a changes request (no question: a bare `resume` picks it up) | no |
 | BLOCKED | the session shows a dialog or permission prompt: attach to it. Also when a usage limit's reset could not type its resume past a dialog: the fleet types it once the dialog is gone | yes |
-| STALLED | the session went quiet (`fleet.stall_minutes`, default 45), or a headless run ended without the task ending or asking; an idle session or an ended run inside a CI round counts too | no |
+| STALLED | the session went quiet (`fleet.stall_minutes`, default 45), or a headless run ended without the task ending or asking; an idle session or an ended run inside a CI round counts too. Also a terminal left at a PowerShell prompt, with no task and no turn a minute after the launch: claude did not start (`resume` then opens a new session and types nothing into the shell). On Windows `claude` is taken from PATH only, never the checkout, and an npm `claude.cmd` or `claude.bat` is run as its real program, or refused; the same holds for a headless worker. On Windows the fleet and its workers also run no program from the current directory by its bare name | no |
 | LIMIT | waits for the usage limit to reset, then resumes by itself | no |
 | CI-WAIT | the task waits on its PR's checks; a headless worker's green PR that waits on your merge shows here too, since the fleet watches it | no |
 | DONE, FAILED, ABORTED | ended (a DROPPED task's worker is ABORTED, reason `dropped: <why>`) | no |
 | ORPHANED | shown by `status` when a worker's supervisor died: run `repair`. The record keeps the slot its stored status held: a starting, running or blocked worker keeps it while its session lives (one that cannot be probed counts as alive) and frees it once the worker is known ended; a relaunching worker keeps it until `repair` or its end, whatever its process does | as its stored status: yes when starting, running, blocked or relaunching, else no |
 
-At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you answer or resume runs at once, even over the cap. An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
+At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, counted across every repo on the machine. A worker that comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot, and for the account's usage limit, as a queued worker does. A worker you answer or resume runs at once, even over the cap. Through a campaign (`/tempo:campaign answer` or `resume`), a node that holds no slot waits for one: the command is sent when admission lets it (see [campaign.md](campaign.md#answer-resume-stop)). An hc or tmux worker's own CI watcher wakes its session without the fleet, so its CI rounds run even over the cap.
 
 ## Answer, resume, stop
 
@@ -73,7 +73,7 @@ At most `limits.max_parallel_tasks` workers (default 3) hold a slot at once, cou
 | Answer its question | `/tempo:fleet answer <KEY> <text>` |
 | Continue a stalled, failed, stopped or limited worker | `/tempo:fleet resume <KEY> [words]` |
 | End a worker | `/tempo:fleet stop <KEY>` or `stop --all` |
-| Take over workers whose supervisor died | `/tempo:fleet repair` |
+| Take over workers whose supervisor died. Also takes a queued, starting or relaunching worker that has had no supervisor for a minute | `/tempo:fleet repair` |
 
 An answer goes into the live session as `/tempo:resume <task> <answer>`, so it is recorded in the task's escalation file like any answer. On a headless worker that is not running it starts a new run; a running headless worker refuses words until its run ends. A worker that stops for you stays put: an hc or tmux session stays live and waits for the answer; a headless one exits and is resumed with it.
 
