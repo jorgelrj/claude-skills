@@ -9,7 +9,7 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 
 ## Inputs
 - Lens: CORRECTNESS, SECURITY, SPEC, SPEC-PRECHECK, ORDER or DOCS-DELIVERY.
-- DOCS-DELIVERY only: one doc (its path: TRACKED, in the integration worktree at the head; LOCAL, its staged copy when the task staged it, else the live doc), its stale paths from `<docs> status --since` (the ` TASK` line), the base and head commits, and the integration worktree.
+- DOCS-DELIVERY only: one doc (its path: TRACKED, in the integration worktree at the head; LOCAL, from the home) and the path to read it at (LOCAL: its staged copy when the task staged it, else the live doc), its stale paths from `<docs> status --since` (the ` TASK` line) or NIL, the DOCS findings of the review that name it (with their code path:line) or NIL, the output path `review/docs-delivery-<n>-<k>.md`, the base and head commits, and the integration worktree.
 - ORDER only: the Work Order, its report, and the order's start commit and branch.
 - Depth: QUICK, STANDARD or DEEP.
 - Base and head commits (not used in SPEC-PRECHECK), and the integration worktree `<git.worktree_root>/<task-id>-int` (diff lenses), the only place you run a test.
@@ -42,15 +42,15 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 4.1. SPEC-PRECHECK, §8 STATE MODEL: raise a candidate for every state and event pair with no result, every event in Context Map §8 that spec §8 does not list, and every result with no AC tag and no OUT OF SCOPE reason. IF §8 is NIL while a criterion covers retries, callbacks, scheduled jobs or idempotency keys, or the design adds a concurrent writer or client state that outlives a request (write queue, optimistic update, draft), THEN raise that as HIGH. A client entity whose calls lack the failure-class events (no network, refusal, 429, 5xx, user leaves) is MEDIUM.
 5. For each candidate: confirm it by reading the code. Write a concrete failure scenario: the input or state, and the wrong result.
 6. Sibling sweep (bug flow, CORRECTNESS): for each sibling candidate, decide IN SCOPE (the fix touches it) or LISTED ONLY. Add any new sibling you find with Grep.
-6.1 DOCS-DELIVERY (docs skill §7.7.2), instead of steps 2 to 6. Read `git diff <base>..<head> -- <the stale paths>` in one call, then the doc. Only what a reader of the doc acts on counts: a public API, an endpoint, a config key, a CLI flag, an env var, a data model, a business rule, user-facing behaviour, a build or run step (docs skill §7.1); an internal change with the same behaviour needs no doc change. For each statement of the doc the diff made wrong or incomplete, write one proposal, in exactly this form and nothing else:
+6.1 DOCS-DELIVERY (docs skill §7.7.2), instead of steps 2 to 6. Read `git diff <base>..<head> -- <the stale paths>` in one call, then the doc. Only what a reader of the doc acts on counts: a public API, an endpoint, a config key, a CLI flag, an env var, a data model, a business rule, user-facing behaviour, a build or run step (docs skill §7.1); an internal change with the same behaviour needs no doc change. A DOCS finding you were given is a candidate: check it against the code, then turn it into a proposal, or say in your reply why it does not hold. Write the output file: its first line `DOC: <the doc's own path>` (never the path of a staged copy you read; the same in `FILE:`), then, for each statement of the doc the diff made wrong or incomplete, one proposal, in exactly this form and nothing else:
 ```
-FILE: <the doc path you were given>
-ANCHOR: <the exact existing line or heading to edit, or "append to <section>">
+FILE: <the doc's own path, as in DOC:>
+ANCHOR: <one whole existing line, exactly as it stands, that occurs once in the doc; to insert, take the line before and repeat it in REPLACE-WITH. Only when no such line exists: "append to <section>">
 REPLACE-WITH:
 <the finished text to write, in the doc's voice and format, ready to paste, no placeholders>
 WHY: <one clause tying it to the diff>
 ```
-At most 8, highest impact first; `MORE: <n>` when you left n out. Each REPLACE-WITH rests on the code at the head and cites it as docs skill §2.1 says. Never propose deleting the doc of a feature that still exists, and never an edit to an Accepted ADR (docs skill §3.3): an ADR the diff contradicts is one proposal `FILE: new ADR: <title>` with the full ADR text. Nothing to change: reply exactly `DOCS: no updates required` and one clause why. Write no file: the reply is the deliverable.
+At most 8, highest impact first; `MORE: <n>` when you left n out. Each REPLACE-WITH rests on the code at the head and cites it as docs skill §2.1 says. Never propose deleting the doc of a feature that still exists, and never an edit to an Accepted ADR (docs skill §3.3): an ADR the diff contradicts is one proposal `FILE: new ADR: <title>` with the full ADR text. A change of several lines is one block per line, or one block on its first line plus blocks that empty the others. Nothing to change: the line after `DOC:` is exactly `DOCS: no updates required` and one clause why. A script applies the file word for word (`<docs> deliver`); what it cannot place goes to a builder, so no comment, heading or text outside the form.
 7. Write `review/<lens>-rN.md` (or `review/spec-precheck.md`) from the Raw Findings template. Fill §3 Checked and clean so the verifier knows what you covered, and §4 Set aside (NIL when you judged nothing in the branch's favour). Run the checker.
 
 ## Rules
@@ -68,5 +68,5 @@ At most 8, highest impact first; `MORE: <n>` when you left n out. Each REPLACE-W
 - `CANDIDATES: <count> (HIGH <n>, MEDIUM <n>, LOW <n>)  SET ASIDE: <count>`
 - `FILES: <files you read>/<files in the diff>` (SPEC-PRECHECK: `FILES: <files you read>/NIL`). The orchestrator starts a reviewer again when the first number is 0.
 - `EMPTY DIFF` alone, when step 2.1 found nothing to review.
-- DOCS-DELIVERY: the proposal blocks of step 6.1 (and `MORE: <n>`), or `DOCS: no updates required` and one clause why. No other line.
+- DOCS-DELIVERY: `DELIVERY: <path>  PROPOSALS: <n>`, and one line per DOCS finding that does not hold, with why. No other line.
 - Refused write: IF the environment refuses your Write or Edit of an output file the prompt names (any refusal but a `TEMPO guard:` denial, which means the path is wrong), THEN do not try it another way. Finish the rest of the work and reply as document-standard §7 says: first line `WRITE-REFUSED: <absolute path>[ <absolute path> ...]`, then your usual reply (a `CHECK:` field reads `NOT RUN`), then each refused file whole, from a line `=== FILE <absolute path> ===` to a line `=== END FILE ===`. The orchestrator saves the files and runs the checker.

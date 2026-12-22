@@ -12,14 +12,14 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 |---|---|---|---|
 | Triage | `triage` | `task.md` (Task Card): type, clarity check, lane, route | every flow |
 | Explore | `scout`, one per lens, in parallel | `explore/<LENS>.md`, merged into `context.md` | feature, M and L |
-| Investigate | `investigator` | `hypotheses.md` | bug from user feedback only |
+| Investigate | `reproducer` (mode BUG) | `hypotheses.md` | bug from user feedback only |
 | Reproduce | `reproducer` | a failing test and `repro.md` | every bug |
 | Root cause | `reproducer` | `repro.md`: why, where, since when, and the bug's criteria | every bug |
 | Spec | `architect` | `spec.md`: testable criteria, design, state model, task list | feature, M and L |
 | Explain | (the orchestrator) | `explain.md` | only with `--explain` |
 | Handoff | `architect` | `wo-NN.md` Work Orders with non-overlapping file scopes | every flow |
 | Build | `builder`, one per Work Order, in parallel | code, tests, `report-NN.md` | every flow |
-| Integrate | `integrator` | the task branch, `integration.md` | after each wave and each fix |
+| Integrate | `tempo_integrate.py`, or `integrator` when there is something to decide | the task branch, `integration.md` | after each wave and each fix |
 | Review | `reviewer` per lens, then `verifier` | `review/<lens>-rN.md`, `findings-rN.md` | every flow |
 | QA | `qa` | `qa-rN.md` and evidence in `qa/` | every flow and lane |
 | Ship | (the orchestrator) | the pushed branch, the PR, `pr.md` | every flow |

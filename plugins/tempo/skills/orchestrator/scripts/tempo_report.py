@@ -233,7 +233,7 @@ def task_dirs(tempo):
 
 def transcript_path(cwd):
     """Newest Claude Code transcript for this folder: most likely the current session."""
-    base = Path.home() / ".claude" / "projects"
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     if not base.is_dir():
         return None
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))

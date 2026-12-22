@@ -409,6 +409,49 @@ class Watch(Base):
         self.state("agent", "done", "a1")
         self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {out}\n")
 
+    def test_several_agents_in_one_watch(self):
+        self.init()
+        files = [self.tmp / f"{x}.output" for x in "ab"]
+        for f, aid in zip(files, "ab"):
+            f.write_text("x")
+            self.state("agent", "start", aid, "--label", f"scout-{aid}", "--output", f".tempo/T-001/explore/{aid}.md")
+        extra = ["--file", files[1], "--agent", "a", "--agent", "b"]
+        p = self.watch(files[0], 30, *extra)
+        time.sleep(0.6)
+        self.state("agent", "done", "a")
+        time.sleep(0.8)
+        self.assertIsNone(p.poll())  # b still runs
+        self.state("agent", "done", "b")
+        self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {files[0]}\nDONE: {files[1]}\n")
+        self.state("agent", "start", "a", "--label", "scout-a", "--output", ".tempo/T-001/explore/a.md")
+        out = self.watch(files[0], 1, *extra).communicate(timeout=10)[0]
+        self.assertIn(f"STALL: {files[0]}", out)
+        self.assertIn(f"UNWATCHED: {files[1]}", out)
+
+    def test_several_agents_start_from_their_prompt_records(self):
+        self.init()
+        (self.d / "prompts").mkdir()
+        for x in ("scout-A", "scout-B"):
+            (self.d / "prompts" / f"{x}.json").write_text(json.dumps(
+                {"label": x, "output": f"{self.d}/explore/{x[-1]}.md", "prompt": f"{self.d}/prompts/{x}.md"}))
+        self.state("agent", "start", "scout-A=a1", "scout-B=b2")
+        st = json.loads((self.d / "state.json").read_text())
+        self.assertEqual({k: v["label"] for k, v in st["agents"].items()}, {"a1": "scout-A", "b2": "scout-B"})
+        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["id"], e["label"]) for e in events if e["ev"] == "agent"], [("a1", "scout-A"), ("b2", "scout-B")])
+        self.state("agent", "done", "a1", "b2")
+        self.assertEqual(json.loads((self.d / "state.json").read_text())["agents"], {})
+        for bad in (["scout-C=c3"], ["c3", "d4", "--label", "x", "--output", "y.md"]):
+            r = subprocess.run(self.cmd("agent", "start", *bad), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_a_finished_order_takes_its_builder_off_the_list(self):
+        self.init()
+        self.state("agent", "start", "a1", "--label", "builder-WO-01", "--output", ".tempo/T-001/report-01.md")
+        self.state("agent", "start", "a2", "--label", "builder-WO-02", "--output", ".tempo/T-001/report-02.md")
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertEqual(list(json.loads((self.d / "state.json").read_text())["agents"]), ["a2"])
+
     def test_stall_gone_and_a_busy_file(self):
         self.init()
         out = self.tmp / "agent.output"
@@ -1232,6 +1275,15 @@ Inputs: review files · Issued by: {by}
         self.reviewer("r1", "spec", aid="made-up", known=False)
         self.findings("findings-r1")
         self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
+
+    def test_the_subagent_records_are_read_from_the_config_dir_the_session_uses(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec", known=False)
+        self.findings("findings-r1")
+        self.env.pop("TEMPO_SUBAGENTS")
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp)  # its projects/ folder is self.projects
+        self.assertIn("MISSING: r1 spec (agent aspecr1 unknown to this machine)", self.audit(code=1))
+        self.assertNotIn("r1 correctness", self.audit(code=1))
 
     def test_a_lens_that_ran_outlives_the_cleanup_of_its_subagent_metadata(self):
         self.reviewer("r1", "correctness")

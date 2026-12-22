@@ -162,7 +162,10 @@ def whole_folder(part, line):
 
 def decide_heavy(cmd, flag, cfg):
     """Whether the run takes a heavy slot: yes for the config's whole suites and whole test folders, no for its
-    scoped or cheap commands, else `flag`."""
+    scoped or cheap commands, else `flag`. Never for tempo_integrate.py and tempo_branches.py: they run their commands
+    through this script or hand them over as arguments, and a slot held around a run that needs one never ends."""
+    if any(os.path.basename(w) in ("tempo_integrate.py", "tempo_branches.py") for w in cmd[:3]):
+        return False
     every = parts(cmd[0] if len(cmd) == 1 else " ".join(cmd))
     part = every[-1]
     c = cfg.get("commands") or {}

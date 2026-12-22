@@ -580,25 +580,41 @@ def activity(d, path):
     return max(times)
 
 
-def watch(d, path, idle, poll, agent=None):
-    start, seen = time.time(), False
+def watch(d, items, idle, poll):
+    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended."""
+    start, seen, left = time.time(), set(), list(items)
     while True:
-        if agent:  # done once `agent done` took the id it saw in flight off the list
-            try:
-                live = agent in json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
-            except (OSError, ValueError):
-                live = True  # unreadable for a moment: not done
-            if seen and not live:
-                print(f"DONE: {path}"); return 0
-            seen = seen or live
         try:
-            last = max(activity(d, path), start)
-        except FileNotFoundError:  # only the output file's getmtime raises it
-            print(f"GONE: {path}"); return 0
-        quiet = time.time() - last
-        if quiet >= idle:
-            print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active"); return 0
-        time.sleep(min(poll, max(0.1, idle - quiet)))
+            flight = json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
+        except (OSError, ValueError):
+            flight = None  # unreadable for a moment: nobody is done
+        waits = []
+        for item in list(left):
+            path, agent = item
+            if agent and flight is not None:  # done once the state took the id it saw in flight off the list
+                if agent in flight:
+                    seen.add(agent)
+                elif agent in seen:
+                    print(f"DONE: {path}", flush=True)
+                    left.remove(item)
+                    continue
+            try:
+                last = max(activity(d, path), start)
+            except FileNotFoundError:  # only the output file's getmtime raises it
+                print(f"GONE: {path}", flush=True)
+                left.remove(item)
+                continue
+            quiet = time.time() - last
+            if quiet >= idle:
+                print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
+                rest = [p for p, _ in left if p != path]
+                if rest:
+                    print(f"UNWATCHED: {' '.join(rest)}  (start a new watcher for them)")
+                return 0
+            waits.append(idle - quiet)
+        if not left:
+            return 0
+        time.sleep(min(poll, max(0.1, min(waits))))
 
 
 def fix_only_note(c):
@@ -687,7 +703,9 @@ NOT_PRODUCTION = re.compile(
     r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
     r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
-SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(Path.home() / ".claude" / "projects")
+# Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
+SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
+    Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
 
 
 def section(text, n):
@@ -1318,9 +1336,9 @@ def main(argv=None):
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
+    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
-    wa.add_argument("--agent", help="the agent id `agent start` listed: DONE when `agent done` takes it off")
+    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
     dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
     for x in ("--question", "--choice", "--why"):
         dc.add_argument(x)
@@ -1348,7 +1366,7 @@ def main(argv=None):
     nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
     nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
-    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id")
+    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
@@ -1391,7 +1409,10 @@ def main(argv=None):
         print_audit(result, missing, unreviewed, notes, classes)
         return 1 if result == "FAIL" else 0
     if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
-        return watch(d, a.file, a.idle, a.poll, a.agent)
+        ids = a.agent or [None] * len(a.file)
+        if len(ids) != len(a.file):
+            sys.exit("tempo_state: watch needs one --agent per --file")
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
     tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
     looked = {}  # pr refresh: what GitHub says, read before the lock so gh never holds it
     if a.cmd == "pr" and a.action == "refresh":
@@ -1421,7 +1442,13 @@ def main(argv=None):
     def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
         return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
 
+    agent_rows = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
+
     def emit(st):
+        if a.cmd == "agent":
+            for row in agent_rows:
+                tempo_procs.event(d, ev="agent", action=a.action, **row, state=f"{st['stage']}/{st['status']}")
+            return
         given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
         if closed is not None:
             given["closed"] = closed
@@ -1619,6 +1646,7 @@ def main(argv=None):
         closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
         for aid in closed:
             st["agents"].pop(aid)  # its output is logged, so it is no longer in flight
+        remember_agents(st, closed)
         if st["status"] in ENDED and a.to:
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
@@ -1690,6 +1718,12 @@ def main(argv=None):
             cur["started"] = now()
         if a.status in ("DONE", "BLOCKED"):
             cur["finished"] = now()
+            nn = re.search(r"\d+$", a.wo)  # its report is in: the builder is no longer in flight
+            closed = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
+            for aid in closed:
+                st["agents"].pop(aid)
+            remember_agents(st, closed)
+            closed = closed or None
         elif a.status:
             cur.pop("finished", None)
     elif a.cmd == "wait":
@@ -1789,25 +1823,41 @@ def main(argv=None):
         (d / "decisions.md").write_text(render_decisions(st), encoding="utf-8")
     elif a.cmd == "agent":
         if a.action == "start":
-            if not (a.label and a.output):
-                sys.exit("tempo_state: agent start needs --label and --output")
-            hole = [x for x in (a.label, a.output) if UNFILLED.search(x)]
+            starts = []
+            for word in a.id:
+                label, sep, aid = word.rpartition("=")
+                if sep:  # tempo_prompt.py wrote prompts/<label>.json with the output path beside the prompt
+                    try:
+                        rec = json.loads((d / "prompts" / f"{label}.json").read_text(encoding="utf-8"))
+                        starts.append((aid, rec["label"], rec["output"], rec["prompt"]))
+                    except (OSError, ValueError, KeyError):
+                        sys.exit(f"tempo_state: agent start: no prompts/{label}.json; write the prompt with tempo_prompt.py, "
+                                 "or pass the id alone with --label and --output")
+                else:
+                    starts.append((aid, a.label, a.output, a.prompt))
+            if any(not (label and output) for _, label, output, _ in starts) or (len(starts) > 1 and any("=" not in w for w in a.id)):
+                sys.exit("tempo_state: agent start needs --label and --output for one id, or <label>=<id> for each of several")
+        for aid, label, output, prompt in starts if a.action == "start" else []:
+            hole = [x for x in (label, output) if UNFILLED.search(x)]
             if hole:
                 sys.exit(f"tempo_state: agent start: '{hole[0]}' has an unfilled part (a lens, a number). "
                          "Pass the agent's real label and output path, e.g. --label scout-CODE-PATHS "
                          "--output .tempo/T-001/explore/CODE-PATHS.md")
-            if a.label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", a.output):
+            if label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", output):
                 sys.exit(f"tempo_state: agent start: a reviewer's --output is the review file it writes "
-                         f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{a.output}': the review audit "
+                         f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{output}': the review audit "
                          "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
-            st["agents"][a.id] = {"label": a.label, "output": a.output, "prompt": a.prompt, "started": now()}
+            st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
+            agent_rows.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
-            if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", a.output):
+            if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
                 st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
-        else:
-            st["agents"].pop(a.id, None)
-        remember_agents(st, [a.id])
+        if a.action == "done":
+            for aid in a.id:
+                st["agents"].pop(aid, None)
+                agent_rows.append({"id": aid})
+        remember_agents(st, [w.rpartition("=")[2] for w in a.id])
     elif a.cmd == "child":
         if a.drop:
             # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
