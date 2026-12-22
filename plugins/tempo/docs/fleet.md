@@ -30,6 +30,10 @@ add a CSV download to the reports page
 
 `--repo DIR` starts the workers in another checkout, or in a TEMPO workspace root (a folder with `.tempo/workspace.yaml`, not itself a git repo): the workers then run workspace tasks there, with the workspace's config. A worker `--after` a workspace worker starts once that workspace's children have their PRs at CI-WAIT, or once it is DONE. `--backend hc|tmux|headless` forces one backend for the batch.
 
+### Tickets are claimed at the start
+
+Where a tracker's `sync:` is set, `start` assigns the item's ticket and its open sub-tasks to you and moves them to `sync.start` at once, also when the worker queues (not for `--flow plan`). `stop` names the tickets still claimed, and `unclaim <KEY>` hands them back. The rules are the campaign's ([campaign.md](campaign.md#your-tickets-are-claimed-at-the-start)).
+
 ## Scope
 
 `status`, `status <KEY>`, `answer`, `resume` and the watcher cover only the workers this session started or whose repo is the current folder's. Worktrees and subfolders are the same repo; outside git it is the workspace root, else the folder itself. Another project's worker is not listed, its task is not read and its question is not relayed; naming its KEY exits 1 with the repo to run from. After `/clear` or in a new chat the session id differs, so a worker started with `--repo` elsewhere is reached from its own repo. This session's watcher in another repo reports the workers this session started too, and each of their changes is printed once, by one of its watchers; `NOTIFY:` names that watcher for them. Another project's worker still counts toward the usage limit, `--after` and a machine-wide `max_sessions` cap (not this repo's `limits.max_parallel_tasks`), and `stop`, `repair`, the alerts and campaigns reach it as before. A record written by an older version is matched by its `repo`.
@@ -40,7 +44,7 @@ The backend is picked at start and recorded per worker. `fleet.backend` or `--ba
 
 | Backend | Chosen when | The session | Attach |
 |---|---|---|---|
-| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>`. With the Herdr window open, the terminal is a space named after the key; else a background terminal. Ending the worker closes its space unless you opened another tab there | the space in the Herdr window, or `hc attach <terminal>` |
+| herdr (`hc`) | `hc` is on PATH and `hc server status` answers | an interactive `claude` session in a herdr terminal, labelled `tempo-fleet=<KEY>`. With the Herdr window open, the terminal is a space named `tempo: <KEY>`, so you can tell it from one you opened yourself; else a background terminal. Ending the worker closes its space unless you opened another tab there | the space in the Herdr window, or `hc attach <terminal>` |
 | tmux | `tmux` is on PATH | an interactive `claude` session in `tempo-fleet-<KEY>` (a key with a `.` gets a short hash after it, so no two keys share a session) | `tmux attach -t <session>` (`status KEY` prints it) |
 | headless | neither | `claude -p --output-format stream-json`, which ends when the run stops | `claude --resume <session id>` |
 

@@ -153,7 +153,7 @@ How the campaign uses these four is in [campaign.md](campaign.md#stops-resumes-a
 
 `task.trackers` lists every tracker a project takes tickets from (GitHub issues and Jira in one repo, say), each with its own `ticket_pattern`. The ticket the request names first picks the tracker and becomes the task id. Jira goes through the atlassian-multi plugin's `atl.py`, found in the plugin cache; GitHub through `gh`.
 
-A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building, `pr:` when the PR opens, `merged:` when CI-WAIT sees the merge, and `qa_comment: true` posts a short QA summary on the ticket when the PR opens. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
+A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building (a campaign or a fleet moves it, and its open sub-tasks, when the batch starts), `pr:` when the PR opens, `merged:` when CI-WAIT sees the merge, and `qa_comment: true` posts a short QA summary on the ticket when the PR opens. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
 
 ## Upgrade order
 

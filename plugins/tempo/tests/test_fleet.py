@@ -323,7 +323,7 @@ class Base(unittest.TestCase):
         for n in ("hc", "herdr-app"):
             self.assertEqual(shutil.which(n, path=path), str(self.bin / n))
         self.env = {**os.environ, "PATH": path, "FAKE": str(self.fake),
-                    "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0",
+                    "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", "TEMPO_CLAIM": "0",
                     "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
                     "TEMPO_NOTIFY_FILE": str(self.tmp / "notify.yaml"), "TEMPO_PUSHOVER_API": "http://127.0.0.1:9",
                     "TEMPO_SLACK_API": "http://127.0.0.1:9/api", "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "STATE_PY": str(SCRIPTS / "tempo_state.py"),
@@ -848,6 +848,24 @@ class Backend(Base):
         for word in ("after the message", "same turn", "end the turn"):
             self.assertIn(word, step)
 
+    def test_the_dialog_question_itself_holds_the_waiting_line_and_the_recommendation(self):
+        # #249: the model does not reliably write the message as its own text, and a dialog covers it anyway
+        resume = (PLUGIN / "commands" / "resume.md").read_text()
+        reshow = next(x for x in resume.splitlines() if "as orchestrator 4.2 step 3 says" in x)
+        skill = (PLUGIN / "skills" / "orchestrator" / "SKILL.md").read_text()
+        step = next(x for x in skill.splitlines() if x.startswith("3.1 IF the AskUserQuestion tool is available"))
+        for text in (reshow[reshow.find("(2)"):], step[step.find("question text"):]):
+            self.assertIn("question text", text)
+            self.assertIn("TEMPO WAITING:", text)
+            self.assertIn("Recommendation: (<letter>)", text)
+
+    def test_resume_reads_marked_words_as_the_answer(self):  # #247
+        resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
+        step = next((x for x in resume if x.startswith("2.4 ")), "")
+        self.assertIn("`answer:`", step)
+        for skipped in ("2.0.1", "2.3", "4.2.0"):
+            self.assertIn(skipped, step)
+
     def test_resume_reads_a_retry_note_as_no_answer(self):
         # #245: the campaign's retry words open with `retry:`, a note and never the answer to an open question
         resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
@@ -961,17 +979,17 @@ class Start(Base):
 
 
 class Herdr(Base):
-    """#179: with the Herdr window open, each hc worker is a space named after its key, labelled like a background
+    """#179: with the Herdr window open, each hc worker is a space named `tempo: <KEY>`, labelled like a background
     terminal, so status, answer, the notifiers and stop work the same."""
 
     def test_a_worker_opens_a_herdr_space_named_after_its_key_and_is_labelled(self):
         self.herdr_up()
         out = self.fleet("start", "PD-9", "--repo", self.repo, "--lane", "S", "--", "add a button")
         self.assertIn("PD-9  RUNNING", out)
-        self.assertIn('Herdr space "PD-9"', out)
+        self.assertIn('Herdr space "tempo: PD-9"', out)
         (sp,) = self.herdr()["spaces"].values()
         args = sp["args"]
-        self.assertEqual((args["name"], args["folder"], args["focus"]), ("PD-9", str(self.repo), False))
+        self.assertEqual((args["name"], args["folder"], args["focus"]), ("tempo: PD-9", str(self.repo), False))
         self.assertNotIn("task", args)  # a first message given as `task` is shown and never run
         self.assertEqual(args["argv"][:2], ["env", "TEMPO_FLEET=PD-9"])
         self.assertIn("/tempo:feature --auto --no-explain --lane S add a button", args["argv"])
@@ -980,7 +998,7 @@ class Herdr(Base):
         self.assertEqual(t["labels"], {"tempo-fleet": "PD-9", "tempo-fleet-run": rec["run_id"]})
         self.assertEqual((rec["backend"], rec["space"]), ("hc", "sp1"))
         self.assertNotIn("run", [json.loads(x)[0] for x in (self.fake / "hc-calls.txt").read_text().splitlines()])
-        self.assertIn('Herdr space "PD-9"', self.fleet("status", "PD-9"))
+        self.assertIn('Herdr space "tempo: PD-9"', self.fleet("status", "PD-9"))
         # answered and stopped through the labels, like a background terminal; stop closes its space
         d = self.task("PD-9")
         (d / "esc-1.md").write_text("# Escalation\n")
@@ -1037,7 +1055,7 @@ class Herdr(Base):
 
     def test_a_space_new_that_fails_after_making_the_space_closes_only_that_new_space(self):
         # a space of the same name the user already had is older: it stays
-        self.herdr_up(new_fails=True, spaces={"sp0": {"name": "PD-5", "terminal": "t99", "args": {}}})
+        self.herdr_up(new_fails=True, spaces={"sp0": {"name": "tempo: PD-5", "terminal": "t99", "args": {}}})
         out = self.fleet("start", "PD-5", "--repo", self.repo, "--", "add a thing")
         self.assertIn("PD-5  RUNNING", out)
         self.assertEqual(self.herdr()["closed"], ["sp2"])
@@ -1160,6 +1178,27 @@ class Hc(Base):
         rec = tempo_fleet.load("K-1")
         self.assertIsNotNone(rec.get("answered"))
         self.assertEqual(rec.get("answer"), "yes")
+
+    def test_an_answer_that_opens_with_a_reserved_word_is_still_the_answer(self):  # #247
+        for words, sent in (("retry: the second option", "answer: retry: the second option"),
+                            ("Drop the second criterion", "answer: Drop the second criterion"),
+                            ("ci-verdict: fine", "answer: ci-verdict: fine"), ("dropdown it is", "dropdown it is"),
+                            ("retry it", "retry it"), ("build", "build")):
+            self.assertEqual(tempo_fleet.as_answer(words), sent)
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "done", "turn": 3, "screen": ""}}}))
+        d = self.task("K-1")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.record(terminal="t1", status="WAITING", task="T-001", task_dir=str(d))
+        with mock.patch.object(tempo_fleet, "ensure_supervisor", lambda key, rec=None: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            tempo_fleet.main(["answer", "K-1", "--", "retry: the second option"])
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume T-001 answer: retry: the second option"]])
+        rec = tempo_fleet.load("K-1")
+        self.assertIsNotNone(rec.get("answered"))
+        self.assertEqual(rec["answer"], "answer: retry: the second option")
 
     def test_an_answer_that_starts_a_new_session_is_not_reported_again_either(self):
         self.notifier_on()

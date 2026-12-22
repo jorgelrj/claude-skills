@@ -469,6 +469,58 @@ def cfg(repo, *args):
                           capture_output=True, text=True, timeout=60, check=True).stdout
 
 
+CLAIM_MAX = 90  # seconds: a session's command has two minutes
+
+
+def tickets(repo, verb, record, *items, apart=(), again=""):
+    """tempo_config.py `claim` or `unclaim` of a batch's tickets (#282), as the lines to show: none when no tracker
+    syncs or TEMPO_CLAIM=0 (a campaign claims its own nodes, so its fleet calls do not). again: the command that
+    finishes one cut short. Never raises: a tracker that is down never stops a start."""
+    if verb == "claim" and os.environ.get("TEMPO_CLAIM") == "0":
+        return []
+    how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+    try:
+        p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", str(record),
+                            *[f"--item={i}" for i in items], *[f"--apart={t}" for t in apart]],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           encoding="utf-8", errors="replace")
+    except OSError as e:
+        return [f"WARN: {verb} of the tickets did not run: {e}"]
+    try:
+        out, err = p.communicate(timeout=CLAIM_MAX)
+    except subprocess.TimeoutExpired:
+        tempo_os.kill(p.pid, force=True, group=True)  # uv's child too: it would go on writing to the tracker
+        p.communicate()
+        return [f"WARN: {verb} of the tickets did not finish in {CLAIM_MAX} s" + (f"; go on with: {again}" if again else "")]
+    if p.returncode:
+        said = (err or out).strip().splitlines() or [f"exit {p.returncode}"]
+        return [f"WARN: {verb} of the tickets failed: {said[-1]}"]
+    return [x for x in out.splitlines() if x and not x.startswith("CLAIM: OFF")]
+
+
+def forget_claims(record, items):
+    """These items are done: their tickets are no longer the claim's to hand back."""
+    path = Path(record)
+    try:
+        cards = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    keep = {k: e for k, e in cards.items() if e.get("item") not in items}
+    if keep != cards:
+        tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+        tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
+        tempo_os.replace(tmp, path)
+
+
+def claimed(record, items=None):
+    """The cards a claims file still holds, of these items only when given."""
+    try:
+        cards = json.loads(Path(record).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return sorted(k for k, e in cards.items() if items is None or e.get("item") in items)
+
+
 def _records():
     """[(record file, folder)] for each readable registry record, in glob order."""
     out = []

@@ -9,7 +9,7 @@ it, except `stop`, which marks the task ABORTED through tempo_state.py.
 Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
 first that works):
   hc        a herdr terminal, labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id> (`hc label`). When the Herdr
-            window answers, it is a space named <KEY> in that window (`herdr-app do space.new`); else a background
+            window answers, it is a space named `tempo: <KEY>` in that window (`herdr-app do space.new`); else a background
             terminal (`hc run --bg`), seen with `hc attach <terminal>`. The session stays live: its status comes
             from `hc get`, `hc wait` returns when a turn ends, its screen comes from `hc read`, and answers go in
             with `hc send`. Ending it closes its space too.
@@ -124,6 +124,11 @@ Usage: tempo_fleet.py <command> ...
                        ABORTED through tempo_state.py. A queued worker is just dropped. An ended worker is left as it
                        is, except that `stop KEY` closes the open session of one that is FAILED with "run ended with
                        no task folder"; it stays FAILED.
+  unclaim KEY          hand back the tickets `start` claimed for a worker that ended and is not DONE: `start` assigns the request's ticket
+                       and its open sub-tasks and moves them to sync.start at once, queued or not, where the
+                       tracker's sync: is set (never with --flow plan). Each gets back the status it had and loses
+                       the assignee, unless it moved on since. `stop` names the ones still claimed; a `resume` of
+                       an ended worker claims them again.
   repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
                        how the run ended.
   backend [--json]     print which backend auto would pick, and why.
@@ -234,6 +239,19 @@ def rec_path(key):
 
 def log_path(key, ext="log"):
     return home() / "logs" / f"{key}.{ext}"
+
+
+def claims_path(rec):
+    """The tickets claimed for this worker (#282), one file per repo: another repo's issue 7 is another ticket. In a
+    folder: a *.json beside the records is a record."""
+    return home() / "claims" / f"{rec['key']}.{short_hash(str(rec['repo']))}.json"
+
+
+def claim_ticket(rec):
+    """Claim the worker's ticket and its open sub-tasks. A plan's is claimed when its build starts."""
+    if rec["flow"] != "plan" and not rec.get("plan_only"):
+        for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec), f"{rec['key']}={rec['request']}"):
+            print(x)
 
 
 def load(key):
@@ -919,6 +937,11 @@ class Hc:
     def term_name(key):
         return term_name(key, lower=True, limit=32)  # hc run --name: 1-32 of a-z 0-9 - _
 
+    @staticmethod
+    def space_name(key):
+        """The worker's space in the Herdr window: marked, so it is not taken for one you opened for the ticket (#283)."""
+        return f"tempo: {key}"
+
     def launch(self, rec, argv, env):
         line = launch_argv(rec["key"], argv, env)
         labels = [f"tempo-fleet={rec['key']}", f"tempo-fleet-run={rec['run_id']}"]
@@ -952,7 +975,7 @@ class Hc:
         return got
 
     def open_space(self, rec, argv, labels):
-        """The worker as a space named <KEY> in the Herdr window, its terminal labelled as `hc run` would label it.
+        """The worker as a space named `tempo: <KEY>` in the Herdr window, its terminal labelled as `hc run` would label it.
         (got, None) when it opened; (None, why) when the window did not answer or the terminal could not be labelled.
         A space it made that way is closed, since a worker without its labels is one the fleet would never touch
         again. RuntimeError when such a space may run and cannot be found: a background terminal next to it would be
@@ -964,7 +987,8 @@ class Hc:
         if before is None:
             return None, "herdr-app ls did not answer"
         # argv only, never `task`: Claude shows a `task` as its first message and never runs it
-        spec = {"name": rec["key"], "folder": rec["cwd"], "argv": argv, "focus": False}
+        name = self.space_name(rec["key"])
+        spec = {"name": name, "folder": rec["cwd"], "argv": argv, "focus": False}
         r = run([app, "do", "space.new", json.dumps(spec)], timeout=60)
         space = terminal = None
         if r.returncode == 0:
@@ -976,7 +1000,7 @@ class Hc:
         if terminal:
             lr = run(["hc", "label", terminal, *labels], timeout=30)
             if lr.returncode == 0:
-                return {"terminal": terminal, "name": rec["key"], "space": space}, None
+                return {"terminal": terminal, "name": name, "space": space}, None
             why = f"hc label {terminal} failed: {(lr.stderr or lr.stdout).strip()[:200]}"
         elif r.returncode != 0:
             why = f"herdr-app space.new: {(r.stderr or r.stdout).strip()[:200]}"
@@ -985,12 +1009,12 @@ class Hc:
         if space:
             close_space(space)
             return None, why
-        # space.new may have made the space anyway (a timeout): close the spaces named KEY that are new since then
+        # space.new may have made the space anyway (a timeout): close the spaces of that name that are new since then
         after = herdr_spaces()
         if after is None:
             raise RuntimeError(f"{why}; could not list the Herdr spaces again to close one it may have made, so no "
-                               f"second copy starts: look for a space named {rec['key']} in the Herdr window")
-        new = [i for i, (n, _) in after.items() if i not in before and n == rec["key"]]
+                               f"second copy starts: look for a space named '{name}' in the Herdr window")
+        new = [i for i, (n, _) in after.items() if i not in before and n == name]
         for i in new:
             close_space(i)
         if not new and terminal:
@@ -1646,6 +1670,16 @@ def handle_limit(rec, resets_at):
 
 
 NOTE_KEY = "retry:"  # the words the campaign's retry sends open with it; resume step 2.3 reads them as a note
+
+
+# The first words `/tempo:resume` reads as something else than an answer (its steps 2.0.1, 2.3 and 4.2.0)
+NOT_ANSWERS = re.compile(r"(?:drop|revive)\b|(?:retry|ci-verdict|answer):", re.I)
+
+
+def as_answer(text):
+    """The words of `answer` as `/tempo:resume` gets them: `answer: ` goes before a first word it would read as a retry
+    note, a CI verdict or a drop, so what you answer is always an answer (#247; resume step 2.4)."""
+    return f"answer: {text}" if NOT_ANSWERS.match(text) else text
 
 
 def who_paused(by):
@@ -2611,6 +2645,9 @@ def cmd_start(a):
         tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
         _save(rec)
     log(key, f"start: {backend} ({why}); {request[:200]}")
+    if old and old.get("status") == "DONE":  # what the earlier worker finished is not this one's to hand back
+        tempo_procs.forget_claims(claims_path(old), [key])
+    claim_ticket(rec)
     try:
         spawn_supervisor(key)
     except RuntimeError as e:
@@ -3096,6 +3133,7 @@ def cmd_answer(a):
     text = " ".join(a.text).strip()
     if not text:
         sys.exit("tempo_fleet: no answer")
+    text = as_answer(text)
     if rec["status"] == "RUNNING":
         # a running worker takes a new decision as `resume` gives it (a headless one takes none)
         return cmd_resume(argparse.Namespace(key=a.key, words=[text], keep_pause=True))
@@ -3272,6 +3310,8 @@ def cmd_resume(a):
         # an answer and a note (the campaign's retry) lift nothing
         note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
         lift = None if keep_pause or note else pause_id
+        if rec["status"] in ENDED and rec["status"] != "DONE":  # it may have been handed back since it ended
+            claim_ticket(rec)
         try:
             rec = update(a.key, limit_retries_used=0, ended=None, resumed_from=ended,
                          resumed_at=now() if ended else None) or rec
@@ -3353,6 +3393,19 @@ def stop_one(key):
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
     print(f"STOP: {key} ABORTED{note}")
+    held = tempo_procs.claimed(claims_path(rec))
+    if held:
+        print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {key}")
+    return 0
+
+
+def cmd_unclaim(a):
+    rec = load_allowed(a.key)
+    if rec["status"] not in ENDED:
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; stop it first")
+    if rec["status"] == "DONE":
+        sys.exit(f"tempo_fleet: {a.key} is DONE; its tickets stay as they are")
+    print("\n".join(tempo_procs.tickets(rec["repo"], "unclaim", claims_path(rec))))
     return 0
 
 
@@ -3438,6 +3491,8 @@ def main(argv=None):
     sto = sp.add_parser("stop")
     sto.add_argument("key", nargs="?")
     sto.add_argument("--all", action="store_true")
+    un = sp.add_parser("unclaim")
+    un.add_argument("key")
     sp.add_parser("repair")
     bk = sp.add_parser("backend")
     bk.add_argument("--json", action="store_true")
@@ -3466,7 +3521,7 @@ def main(argv=None):
         return exec_launch(a.file)
     try:
         return {"start": cmd_start, "status": cmd_status, "answer": cmd_answer, "resume": cmd_resume,
-                "pause": cmd_pause, "stop": cmd_stop, "repair": cmd_repair, "backend": cmd_backend}[a.cmd](a)
+                "pause": cmd_pause, "stop": cmd_stop, "repair": cmd_repair, "unclaim": cmd_unclaim, "backend": cmd_backend}[a.cmd](a)
     except tempo_os.Unreadable as e:
         print(f"tempo_fleet: {e}", file=sys.stderr)
         return 1

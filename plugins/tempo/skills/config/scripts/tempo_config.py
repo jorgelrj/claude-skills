@@ -158,6 +158,16 @@ Commands:
                                          task's state that the sync ran (a RECORDED: line): tempo_state.py
                                          refuses BUILD, SLICES and REPOS without a due start sync recorded.
                                          --check writes nothing anywhere: SYNC: DUE or SYNC: OFF
+  claim   --item LABEL=TEXT ... [--apart TEXT ...] --record FILE
+                                         claim the ticket each TEXT names, and its sub-tasks, before the work starts
+                                         (a campaign's or a fleet's queued items): assign it and move it to
+                                         sync.start, as the tracker's sync: allows. Only a card still to do and not
+                                         assigned to someone else; an --apart ticket is never taken as a
+                                         sub-task. FILE keeps what each card was. Prints
+                                         CLAIMED:/LEFT:/WARN: lines, or CLAIM: OFF; exits 0 whatever the tracker says
+  unclaim --record FILE [--item LABEL ...]
+                                         hand those cards back: the status they had, no assignee; a card that moved
+                                         on since is LEFT:. UNCLAIMED:/LEFT:/WARN: lines, exit 0
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
                                          file that set it (default|workspace|config|local|unset), the source
@@ -183,9 +193,11 @@ Common option: --repo PATH (default: current directory).
 Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
 """
 import argparse
+import concurrent.futures
 import copy
 import datetime
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -196,6 +208,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -855,6 +868,253 @@ def record_sync(task, event, lines):
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
         return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
     return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+
+
+# ---------- claiming the tickets of a batch, and handing them back (#282) ----------
+
+class JiraCard:
+    """One Jira card, as claim and unclaim read and write it."""
+
+    def __init__(self, key, cwd, sync=None):
+        atl = atl_script()
+        if not atl:
+            raise RuntimeError(ATL_MISSING)
+        self.base, self.key, self.cwd = [sys.executable, str(atl), "jira"], key, cwd
+        self.to = (sync or {}).get("start")
+
+    def read(self):
+        """status, waits (it is still to do: True, False, or None when the status says neither), done, assigned (name
+        or None), subtasks."""
+        f = json.loads(_run(self.base + ["get", self.key, "--json", "--fields", "status,assignee,subtasks"], self.cwd)).get("fields") or {}
+        st = f.get("status") or {}
+        who = f.get("assignee") or {}
+        cat = JIRA_CATEGORY.get(((st.get("statusCategory") or {}).get("key") or "").lower())
+        return {"status": st.get("name"), "waits": None if cat is None else cat == "todo", "done": cat == "done",
+                "assigned": (who.get("displayName") or who.get("accountId") or "someone") if who else None,
+                "subtasks": [s["key"] for s in f.get("subtasks") or [] if s.get("key")]}
+
+    def mine(self):
+        got = json.loads(_run(self.base + ["search", f"key = {self.key} AND assignee = currentUser()", "-n", "1",
+                                           "-p", self.key.rsplit("-", 1)[0], "--fields", "status", "--json"], self.cwd))
+        return bool(got.get("issues") if isinstance(got, dict) else got)
+
+    def assign(self, me):
+        _run(self.base + ["assign", self.key, "me" if me else "none"], self.cwd)
+
+    def move(self, status):
+        _run(self.base + ["move", self.key, status], self.cwd)
+
+
+@functools.lru_cache(maxsize=None)
+def board(cwd, project):
+    """(issue url -> Status, the Status options left to right) of a Projects board, read once per run."""
+    owner, num = project.rsplit("/", 1)
+    items = json.loads(_run(["gh", "project", "item-list", num, "--owner", owner, "--format", "json", "--limit", "1000"], cwd))["items"]
+    fields = json.loads(_run(["gh", "project", "field-list", num, "--owner", owner, "--format", "json", "--limit", "100"], cwd))["fields"]
+    names = next(([o["name"].lower() for o in f["options"]] for f in fields if f.get("name") == "Status" and f.get("options")), [])
+    return {(i.get("content") or {}).get("url"): i.get("status") or None for i in items}, names, len(items) >= 1000
+
+
+class GithubCard:
+    """One GitHub issue and its item on the Projects board `project`, the same way."""
+
+    def __init__(self, key, cwd, sync=None):
+        self.key, self.cwd = key.lstrip("#"), cwd
+        self.to, self.project = (sync or {}).get("start"), (sync or {}).get("project")
+
+    def read(self):
+        d = json.loads(_run(["gh", "issue", "view", self.key, "--json", "state,assignees,url"], self.cwd))
+        done, status = (d.get("state") or "").upper() == "CLOSED", None
+        waits = not done
+        if waits and self.to and self.project:
+            cards, names, cut = board(self.cwd, self.project)
+            if cut and d.get("url") not in cards:
+                raise RuntimeError(f"it is not among the first {len(cards)} cards of {self.project}, so its status is not known")
+            status = cards.get(d.get("url"))
+            at, to = (status or "").lower(), self.to.lower()
+            if status:  # left of the start column? None when the board does not say
+                waits = names.index(at) < names.index(to) if at in names and to in names else None
+        return {"status": status, "waits": waits, "done": done,
+                "assigned": ", ".join(a.get("login") or "someone" for a in d.get("assignees") or []) or None,
+                "subtasks": self.subtasks()}
+
+    def subtasks(self):
+        try:
+            subs = json.loads(_run(["gh", "api", f"repos/{{owner}}/{{repo}}/issues/{self.key}/sub_issues?per_page=100"], self.cwd))
+            here = json.loads(_run(["gh", "repo", "view", "--json", "nameWithOwner"], self.cwd))["nameWithOwner"].lower() if subs else ""
+            return [str(s["number"]) for s in subs if (s.get("repository_url") or "").lower().endswith("/" + here)]
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            return []  # a host with no sub-issues
+
+    def mine(self):
+        me = _run(["gh", "api", "user", "-q", ".login"], self.cwd).strip().lower()
+        d = json.loads(_run(["gh", "issue", "view", self.key, "--json", "assignees"], self.cwd))
+        return bool(me) and me in [(a.get("login") or "").lower() for a in d.get("assignees") or []]
+
+    def assign(self, me):
+        _run(["gh", "issue", "edit", self.key, "--add-assignee" if me else "--remove-assignee", "@me"], self.cwd)
+
+    def move(self, status):
+        if not self.project:
+            raise RuntimeError("sync.project names no GitHub Projects board")
+        github_move(self.cwd, self.key, self.project, status)
+
+
+CARDS = {"jira": JiraCard, "github": GithubCard}
+
+
+class ClaimRecord:
+    """The claims file: card key -> what claiming it changed. One claim or unclaim at a time has it (a file lock held
+    until the process ends)."""
+
+    def __init__(self, path):
+        sys.path.insert(0, str(STATE_SCRIPT.parent))
+        import tempo_os
+        self.path, self.lock = Path(path), threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.held = open(self.path.with_name(self.path.name + ".lock"), "a+")
+        tempo_os.lock(self.held)
+        try:
+            self.cards = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self.cards = {}
+
+    def put(self, key, entry):
+        with self.lock:
+            if entry is None:
+                self.cards.pop(key, None)
+            else:
+                self.cards[key] = entry
+            tmp = self.path.with_name(f"{self.path.name}.tmp{os.getpid()}")
+            tmp.write_text(json.dumps(self.cards, indent=1, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+
+
+def in_parallel(fn, items):
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        return [line for lines in pool.map(fn, items) for line in lines]
+
+
+def why_not(e):
+    return " ".join(str(e).split()) or type(e).__name__
+
+
+def claim_tickets(cfg, cwd, items, record, apart=()):
+    """Claim each item's ticket and its sub-tasks: assign it to the signed-in account and move it to sync.start, as the
+    tracker's `sync:` allows. Only a card that is still to do and not someone else's. items: [(label, text)]. Never
+    raises for a tracker's answer: a card that cannot be claimed is a WARN line. apart: texts whose tickets are items
+    of their own that this call does not claim (a plan node, a skipped one): never taken as another's sub-task."""
+    rec, tops = ClaimRecord(record), []
+    seen, others = set(), {(find_ticket(cfg, t)[0] or "").lstrip("#") for t in apart}
+    for label, text in items:
+        key, tr = find_ticket(cfg, text)
+        sync = (tr or {}).get("sync") or {}
+        if key and tr["type"] in CARDS and (sync.get("start") or sync.get("assign")) and key.lstrip("#") not in seen:
+            seen.add(key.lstrip("#"))
+            tops.append((label, key.lstrip("#"), tr["type"], sync))
+            held = rec.cards.get(key.lstrip("#"))
+            if held and held.get("item") != label:  # claimed as a sub-task before: it is an item of its own now
+                rec.put(key.lstrip("#"), {**held, "item": label})
+    children, left = [], []
+
+    def one(card_of):
+        label, key, kind, sync = card_of
+        to, entry = sync.get("start"), None
+        out = []
+        try:
+            card = CARDS[kind](key, cwd, sync)
+            now = card.read()
+            if card_of in tops:
+                children.extend((label, k, kind, sync) for k in now["subtasks"])
+            if now["done"]:
+                left.append(key)
+                return []
+            mine = bool(now["assigned"]) and card.mine()
+            if now["assigned"] and not mine:
+                at = f" and is {now['status']}" if now["waits"] is False else ""
+                return [f"WARN: {key} not claimed: it is assigned to {now['assigned']}{at}"]
+            if now["waits"] is None:
+                return [f"WARN: {key} not claimed: its status {now['status'] or '?'} does not say whether it is still to do"]
+            if not now["waits"]:
+                left.append(key)
+                return []
+            before = rec.cards.get(key)
+            give, go = bool(sync.get("assign")) and not mine, bool(to) and (now["status"] or "").lower() != to.lower()
+            if not give and not go:
+                left.append(key)
+                return []
+            entry = {"item": label, "tracker": kind, "project": sync.get("project"), "from": now["status"],
+                     "to": to if go else None, "assigned": give or bool(mine and (before or {}).get("assigned"))}
+            rec.put(key, entry)  # before the first write: a claim cut short can still be handed back
+            did = []
+            if give:
+                try:
+                    card.assign(True)
+                    did.append("assigned to you")
+                except Exception as e:
+                    entry["assigned"] = False
+                    out.append(f"WARN: assigning {key} failed: {why_not(e)}")
+            if go:
+                try:
+                    card.move(to)
+                    if kind == "jira":  # `start` may name the transition: keep the status it led to
+                        try:
+                            entry["to"] = card.read()["status"] or to
+                        except Exception:
+                            pass
+                    did.insert(0, f"{now['status'] or 'no status'} -> {entry['to']}")
+                except Exception as e:
+                    entry["to"] = None
+                    out.append(f"WARN: moving {key} to {to} failed: {why_not(e)}")
+            rec.put(key, entry if did or entry["assigned"] else before)
+            if did:
+                out.insert(0, f"CLAIMED: {key} {', '.join(did)}")
+            return out
+        except Exception as e:
+            return out + [f"WARN: {key} not claimed: {why_not(e)}"]
+    lines = in_parallel(one, tops)
+    kids = {}
+    for c in children:
+        if c[1].lstrip("#") not in seen | others:
+            kids.setdefault(c[1], c)
+    lines += in_parallel(one, list(kids.values()))
+    if left:
+        lines.append(f"LEFT: {', '.join(sorted(left))} (already under way or done)")
+    return lines or ["CLAIM: OFF (no ticket whose tracker sets sync.start or sync.assign)"]
+
+
+def unclaim_tickets(cwd, record, labels=None):
+    """Hand back what claim_tickets changed: the status it had and no assignee, each only where the card still is as
+    the claim left it. labels: only these items' cards."""
+    rec = ClaimRecord(record)
+    todo = [(k, e) for k, e in rec.cards.items() if labels is None or e.get("item") in labels]
+
+    def one(pair):
+        key, e = pair
+        try:
+            card = CARDS[e["tracker"]](key, cwd, {"start": e.get("to"), "project": e.get("project")})
+            did, out = [], []
+            if e.get("to"):
+                now = card.read()["status"] or ""
+                if now.lower() == (e.get("from") or "").lower():
+                    pass  # the claim was cut short before the move
+                elif now.lower() != e["to"].lower():
+                    rec.put(key, None)
+                    return [f"LEFT: {key} is {now or 'without a status'} now, not {e['to']}"]
+                elif e.get("from"):
+                    card.move(e["from"])
+                    did.append(f"{e['to']} -> {e['from']}")
+                else:
+                    out.append(f"WARN: {key} stays {e['to']}: it had no status before; move it by hand")
+                rec.put(key, {**e, "to": None})  # a second try has only the assignee left
+            if e.get("assigned") and card.mine():
+                card.assign(False)
+                did.append("unassigned")
+            rec.put(key, None)
+            return ([f"UNCLAIMED: {key} {', '.join(did)}"] if did else []) + out
+        except Exception as x:
+            return [f"WARN: {key} not handed back: {why_not(x)}"]
+    return in_parallel(one, todo) or ["UNCLAIM: nothing claimed"]
 
 
 # ---------- what is new on a ticket, and the QA summary on it (#272) ----------
@@ -2872,6 +3132,9 @@ def main(argv=None):
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
     sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
     sy.add_argument("--check", action="store_true", help="write nothing: print SYNC: DUE when the event would sync, else SYNC: OFF")
+    cl = add("claim"); cl.add_argument("--item", action="append", required=True, metavar="LABEL=TEXT"); cl.add_argument("--record", required=True)
+    cl.add_argument("--apart", action="append", default=[], metavar="TEXT", help="a ticket that is an item of its own and not claimed now")
+    uc = add("unclaim"); uc.add_argument("--item", action="append", metavar="LABEL"); uc.add_argument("--record", required=True)
     ks = add("keys"); ks.add_argument("prefixes", nargs="*", help="only these keys or sections, e.g. limits pr.draft")
     ks.add_argument("--format", choices=["tsv", "json"], default="tsv")
     rc = add("record"); rc.add_argument("keys", nargs="+")
@@ -3279,6 +3542,13 @@ def main(argv=None):
             if a.task and not a.check:
                 out.append(record_sync(a.task, a.event, out))
             print("\n".join(out)); return 0
+
+        if a.cmd == "claim":
+            items = [tuple(i.split("=", 1)) if "=" in i else (i, i) for i in a.item]
+            print("\n".join(claim_tickets(cfg, info.get("repo") or a.repo, items, a.record, a.apart))); return 0
+
+        if a.cmd == "unclaim":
+            print("\n".join(unclaim_tickets(info.get("repo") or a.repo, a.record, a.item))); return 0
 
         if a.cmd == "repos":
             if not info.get("workspace"):
