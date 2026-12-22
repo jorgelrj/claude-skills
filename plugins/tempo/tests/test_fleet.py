@@ -4966,6 +4966,36 @@ class StateMachine(Base):
         st["children"]["lib"]["dropped"] = True
         self.assertEqual((tempo_fleet.child_states(st), tempo_fleet.asked(st)), ([], None))
 
+    def test_a_headless_split_worker_drops_the_answer_once_its_question_is_gone(self):
+        parent = self.task("K-1")
+        piece = self.repo / ".tempo" / "T-001-s1"
+        self.state("init", piece, "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", parent)
+        self.state("child", parent, "S-1", "--folder", piece)
+        self.state("set", parent, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        q = tempo_fleet.asked(json.loads((parent / "state.json").read_text()))
+        self.record(backend="headless", task="T-001", task_dir=str(parent), runs=[{"start": time.time() - 5}],
+                    answered=q, answer="take b", answer_at=time.time(), answer_next="Slices S-1 to S-3")
+
+        def step():
+            with mock.patch.object(tempo_fleet.Headless, "probe", return_value={"alive": True, "status": "working"}):
+                tempo_fleet.tick(tempo_fleet.load("K-1"))
+            return tempo_fleet.load("K-1")
+
+        self.assertEqual(step()["answered"], q)
+        self.assertIn("answer sent", self.fleet("status", "K-1"))
+        state = (parent / "state.json").read_text()
+        (parent / "state.json").write_text("{")  # a state that cannot be read says nothing about the question
+        self.assertEqual(step()["answered"], q)
+        (parent / "state.json").write_text(state)
+        self.state("wait", piece, "--clear")
+        self.assertIsNone(step()["answered"])
+        out = self.fleet("status", "K-1")
+        self.assertNotIn("answer sent", out)
+        self.assertTrue(out.splitlines()[0].endswith("Slices S-1 to S-3"), out)
+
     def test_a_resume_routes_the_words_to_a_waiting_task_at_every_level(self):
         resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
         step = next(x for x in resume if x.startswith("6.1 Children."))

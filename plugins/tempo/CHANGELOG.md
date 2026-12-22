@@ -7,7 +7,7 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
-- **A waiting slice of a split task shows as its worker's question (#251).** The fleet read child waits only for a workspace parent, so a slice that stopped on a question left the worker `RUNNING`. The worker is now `WAITING`, `status` and `status --watch` print the slice's `TEMPO WAITING:` line, `answer` delivers to the parent task, and a bare `resume` is refused.
+- **A waiting slice of a split task shows as its worker's question (#251).** The fleet read child waits only for a workspace parent, and only one level down, so a slice that stopped on a question (of the task, or of a split workspace child) left the worker `RUNNING`. The worker is now `WAITING`, `status` and `status --watch` print the slice's `TEMPO WAITING:` line, `answer` delivers to the parent task, and a bare `resume` is refused. `tempo_dash.py` lists the root task under NEEDS YOU from any level, and a headless worker stops showing `answer sent` once its question is gone.
 
 ## Campaigns that stop asking at every step and deliver one stacked PR, review and QA beside the tests, a parallel test run, and swap protection (0.52.0)
 

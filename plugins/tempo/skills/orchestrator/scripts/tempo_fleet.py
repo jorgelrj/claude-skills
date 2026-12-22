@@ -2189,6 +2189,8 @@ def _headless_step(rec):
     runs = rec.get("runs") or []
     if rec["status"] in ("WAITING", "STALLED") and (not runs or runs[-1].get("end")):
         return None  # this run was read already; an answer or a resume starts the next
+    if st:  # a state.json that cannot be read says nothing about the answered question
+        rec = forget_answered(rec, asked(st))
     if b.probe(rec, strict=no_folder(rec, st)).get("alive"):
         if rec["status"] != "RUNNING":
             update(rec["key"], status="RUNNING", reason=None)
@@ -2289,6 +2291,18 @@ def no_answer(rec, e):
     return poll_seconds(rec)
 
 
+def forget_answered(rec, question):
+    """The record, without `answered` once state.json no longer asks that question (`question`: asked now)."""
+    if not rec.get("answered") or rec["answered"] == question:
+        return rec
+    with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
+        cur = load(rec["key"])
+        if cur is not None and cur.get("answered") and cur["answered"] != question:
+            cur.update(answered=None, updated=now())
+            _save(cur)
+        return cur or rec
+
+
 def _session_step(rec):
     began = rec["status"]
     b = backend_of(rec)
@@ -2305,13 +2319,7 @@ def _session_step(rec):
         return None
     st = task_state(rec)
     question = asked(st)
-    if rec.get("answered") and rec["answered"] != question:
-        with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
-            cur = load(rec["key"])
-            if cur is not None and cur.get("answered") and cur["answered"] != question:
-                cur.update(answered=None, updated=now())
-                _save(cur)
-            rec = cur or rec
+    rec = forget_answered(rec, question)
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
