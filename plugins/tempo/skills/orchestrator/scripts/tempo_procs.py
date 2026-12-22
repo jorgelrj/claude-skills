@@ -61,8 +61,13 @@ Usage: tempo_procs.py <command> [args]
            Jorge). IN USE: marked processes of a running task. SUSPECT: unmarked orphans
            (parent PID 1) that look like dev tooling (emulator, java -jar, watchers, dev
            servers, flutter, chromedriver, `tail -f /dev/null`) or whose folder is a .tempo
-           worktree or was deleted, older than --min-age (default 30). --kill stops LEFTOVER
-           only. A SUSPECT is stopped only by naming its PID with --kill-pid.
+           worktree or was deleted, older than --min-age (default 30). DEAD-SESSION: an
+           orphaned Claude Code process with no tty and a revoked (Linux: deleted) terminal
+           on stdin and stdout, older than --min-age; not on Windows. --kill stops LEFTOVER only. A
+           SUSPECT or DEAD-SESSION is stopped only by naming its PID with --kill-pid (a dead
+           session's children go with it).
+  preflight [--repo DIR]                   the sweep before a campaign or fleet launches, as fleet.preflight says:
+                                           off, list (default) or stop-leftovers (--kill)
   session-end                              SessionEnd hook: stop what this session's tasks started
   reap     PID [PID ...]                   (internal) SIGTERM, wait, then SIGKILL
   owner                                    print the Claude Code PID this shell runs under
@@ -842,13 +847,66 @@ def adopt(a):
 
 # ---------- sweep ----------
 
+def dead_session(pid):
+    """True when Claude Code process `pid` lost its terminal: no controlling tty, and both stdin and stdout revoked
+    (macOS) or a deleted tty (Linux). A headless or background session reads or writes a pipe, a file or /dev/null:
+    one started with nohup or `> log` from a terminal that closed since keeps its stdin there, never its stdout.
+    False on Windows, and whenever any of it cannot be read."""
+    if tempo_os.WINDOWS:
+        return False
+    try:
+        if Path("/proc/self/stat").exists():
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            ends = [os.readlink(f"/proc/{pid}/fd/{fd}") for fd in (0, 1)]
+            return (stat[stat.rindex(")") + 2:].split()[4] == "0"
+                    and all(e.startswith(("/dev/pts/", "/dev/tty")) and e.endswith(" (deleted)") for e in ends))
+        run = lambda *c: subprocess.run(c, capture_output=True, text=True, timeout=10).stdout
+        return (run("ps", "-o", "tty=", "-p", str(pid)).strip() == "??"
+                and run("lsof", "-a", "-p", str(pid), "-d", "0,1", "-Fn").splitlines().count("n(revoked)") == 2)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return False
+
+
+def is_orphan(p, table):
+    parent = table.get(p["ppid"]) or {}
+    return p["ppid"] == 1 or bool(REAPER_RE.search(parent.get("command", ""))) or (tempo_os.WINDOWS and not parent)
+
+
+def dead_trees(table, mine, keep, min_age_s):
+    """{pid of a dead session: [its row, its descendants' rows]}. A descendant another live session marked as its
+    own stays out, with everything below it."""
+    dead = [p["pid"] for p in table.values()
+            if p["pid"] not in keep and mine(p) and p["age_s"] >= min_age_s and is_claude(p["pid"], table)
+            and is_orphan(p, table) and dead_session(p["pid"])]
+    kids = {}
+    for p in table.values():
+        kids.setdefault(p["ppid"], []).append(p["pid"])
+    out = {}
+    for root in dead:
+        rows, stack = {}, [root]
+        while stack:
+            pid = stack.pop()
+            if pid in rows or pid in keep or not mine(table[pid]):
+                continue
+            owner = marks(table[pid])["owner"]
+            if pid != root and owner and owner not in dead and is_claude(owner, table):
+                continue
+            rows[pid] = table[pid]
+            stack += kids.get(pid, [])
+        out[root] = list(rows.values())
+    return out
+
+
 def sweep(a):
     table = snapshot(with_cwd=True)
     reg, me = registry(), tempo_os.uid()
     keep = protected(table)
     leftover, inuse, suspects = [], [], []
+    mine = lambda p: a.all_users or p.get("uid") == me
+    dead = dead_trees(table, mine, keep, a.min_age * 60)
+    in_dead = {p["pid"] for rows in dead.values() for p in rows}
     for p in table.values():
-        if p["pid"] in keep or (p.get("uid") != me and not a.all_users):
+        if p["pid"] in keep or p["pid"] in dead or not mine(p):  # a dead session: only its DEAD-SESSION line
             continue
         m = marks(p)
         if m["tag"]:
@@ -861,11 +919,10 @@ def sweep(a):
                 why = f"task {status}"
             elif status == "WAITING-ON-JORGE" and m["svc"]:
                 why = "task waits on Jorge"
-            (leftover if why else inuse).append((p, Path(d).name if d else m["tag"], why or status))
+            if why or p["pid"] not in in_dead:  # a dead session's child in use goes with the session
+                (leftover if why else inuse).append((p, Path(d).name if d else m["tag"], why or status))
             continue
-        parent = table.get(p["ppid"]) or {}
-        orphan = p["ppid"] == 1 or bool(REAPER_RE.search(parent.get("command", ""))) or (tempo_os.WINDOWS and not parent)
-        if not orphan or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]) or is_claude(p["pid"], table):
+        if not is_orphan(p, table) or p["age_s"] < a.min_age * 60 or NEVER_RE.search(p["command"]) or is_claude(p["pid"], table):
             continue
         cwd = p.get("cwd") or ""
         hit = SUSPECT_RE.search(p["command"])
@@ -877,13 +934,17 @@ def sweep(a):
             suspects.append((p, cwd, "folder deleted" if gone else ".tempo worktree" if in_tempo else hit.group(0)))
     tot = lambda xs: mb(sum(x[0]["rss_kb"] for x in xs))
     print(f"LEFTOVER: {len(leftover)} ({tot(leftover)})  IN USE: {len(inuse)} ({tot(inuse)})  "
-          f"SUSPECT: {len(suspects)} ({tot(suspects)})")
+          f"SUSPECT: {len(suspects)} ({tot(suspects)})  "
+          f"DEAD-SESSION: {len(dead)} ({mb(sum(p['rss_kb'] for rows in dead.values() for p in rows))})")
     for p, t, why in sorted(leftover, key=lambda x: -x[0]["rss_kb"]):
         print(f"LEFTOVER: {t} ({why})  {describe(p)}")
-    for p, t, why in sorted(inuse, key=lambda x: -x[0]["rss_kb"]):
+    for p, t, why in sorted(inuse if getattr(a, "show_in_use", True) else [], key=lambda x: -x[0]["rss_kb"]):
         print(f"IN USE: {t} ({why})  {describe(p)}")
     for p, cwd, why in sorted(suspects, key=lambda x: -x[0]["rss_kb"]):
         print(f"SUSPECT: {why}  {describe(p)}  cwd {cwd or '?'}")
+    for pid, rows in sorted(dead.items(), key=lambda x: -sum(p["rss_kb"] for p in x[1])):
+        print(f"DEAD-SESSION: terminal gone  {describe(table[pid])}  cwd {table[pid].get('cwd') or '?'}  "
+              f"with {len(rows) - 1} child process(es), {mb(sum(p['rss_kb'] for p in rows))} in all")
     bad = 0
     targets = []
     if a.kill:
@@ -891,15 +952,45 @@ def sweep(a):
     if a.kill_pid:
         allowed = {p["pid"] for p, _, _ in leftover + suspects}
         for pid in a.kill_pid:
-            if pid in allowed:
+            if pid in dead:
+                targets += [p["pid"] for p in dead[pid]]  # what it left running goes with it
+            elif pid in allowed:
                 targets.append(pid)
             else:
-                print(f"SKIPPED: pid {pid} is not a LEFTOVER or SUSPECT in this sweep"); bad += 1
+                print(f"SKIPPED: pid {pid} is not a LEFTOVER, SUSPECT or DEAD-SESSION in this sweep"); bad += 1
     if targets:
+        targets = list(dict.fromkeys(targets))
         left = kill_all(targets)
         print(f"STOPPED: {len(targets) - len(left)}" + (f"  FAILED: {' '.join(map(str, left))}" if left else ""))
         bad += len(left)
     return 1 if bad else 0
+
+
+# ---------- preflight ----------
+
+PREFLIGHT_MODES = ("off", "list", "stop-leftovers")
+
+
+def preflight_mode(repo):
+    """fleet.preflight of the repo's merged config; "list" when it does not resolve."""
+    try:
+        v = (json.loads(cfg(repo, "resolve", "--format", "json")).get("config") or {}).get("fleet", {}).get("preflight")
+    except Exception as e:
+        print(f"PREFLIGHT: the config does not resolve ({type(e).__name__}); listing only", file=sys.stderr)
+        return "list"
+    if v is False:  # YAML reads a bare `off` as false
+        return "off"
+    return v if v in PREFLIGHT_MODES else "list"
+
+
+def preflight(a):
+    """The sweep a campaign or fleet runs before it launches. A SUSPECT or DEAD-SESSION is only ever listed."""
+    mode = preflight_mode(a.repo)
+    print(f"PREFLIGHT: {mode}")
+    if mode == "off":
+        return 0
+    return sweep(argparse.Namespace(kill=mode == "stop-leftovers", kill_pid=None, min_age=30, all_users=False,
+                                    show_in_use=False))
 
 
 # ---------- session end ----------
@@ -987,6 +1078,7 @@ def main(argv=None):
     sw = sp.add_parser("sweep"); sw.add_argument("--kill", action="store_true")
     sw.add_argument("--kill-pid", type=int, nargs="*"); sw.add_argument("--min-age", type=int, default=30)
     sw.add_argument("--all-users", action="store_true")
+    pf = sp.add_parser("preflight"); pf.add_argument("--repo", default=".")
     rp = sp.add_parser("reap"); rp.add_argument("pids", type=int, nargs="+")
     sp.add_parser("owner")
     tg = sp.add_parser("tag"); tg.add_argument("dir")
@@ -1011,6 +1103,8 @@ def main(argv=None):
         return 1 if bad else 0
     if a.cmd == "sweep":
         return sweep(a)
+    if a.cmd == "preflight":
+        return preflight(a)
     if a.cmd == "reap":
         left = kill_all(a.pids)
         return 1 if left else 0

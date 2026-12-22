@@ -84,6 +84,7 @@ limits:
   heavy_load_wait_minutes: 20  # past this the heavy run starts anyway
   heavy_slots: 0          # heavy runs at once, machine-wide (0 = CPUs / 4, at least 1); per machine in config.local.yaml
 fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at once, one Claude Code session each
+  preflight: list         # process sweep before a campaign or fleet launches: off | list | stop-leftovers
   backend: auto           # auto: hc (herdr) when its server answers, else tmux, else headless claude -p
   permission_mode: bypassPermissions  # every worker's --permission-mode; the guard hooks still apply
   models: {}              # --model per lane, e.g. {S: sonnet}; unlisted lanes use the account default
@@ -112,6 +113,8 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   pr_poll_seconds: 120    # how often one node's PRs are read through the fleet
   min_free_pct: 10        # hold new starts while free memory is under this percent (0 = off)
   swap_growth_mb: 512     # hold new starts while used swap grew this much in 5 minutes (0 = off)
+  max_swap_pct: 60        # hold new starts while used swap is at or above this percent of installed memory (0 = off)
+  critical_swap_pct: 100  # at this used swap also pause heavy and QA nodes until it eases (0 = off)
   max_load: 2.0           # hold new starts while the 1-minute load per CPU is above this (0 = off)
   max_emulators: 1        # hold heavy nodes while this many emulators or simulators run (0 = off)
   hold_max_minutes: 30    # held this long with nothing of the campaign running: start one node anyway (also ends an unknown usage's one at a time)

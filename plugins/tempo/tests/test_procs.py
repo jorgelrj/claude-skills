@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 The process table is a fake one and the cache a temp folder: no real session or process is touched.
 """
+import argparse
 import contextlib
 import io
 import json
@@ -542,6 +543,130 @@ class Sweep(unittest.TestCase):
         for p in table.values():
             p["uid"] = 0
         self.assertEqual(self.sweep(table, windows=True), {20})
+
+
+class DeadSession(unittest.TestCase):
+    """#298: a Claude Code session whose terminal is gone was never listed."""
+
+    def table(self):
+        rows = (proc(1, 0, "/sbin/launchd"),
+                proc(10, 1, "claude"), proc(11, 10, "/bin/zsh -c stuck"), proc(12, 11, "sleep 999"),  # dead
+                proc(20, 1, "claude -p go"),  # headless: orphaned, but its stdin is no revoked terminal
+                proc(30, 2, "claude"),  # its terminal is up
+                proc(40, 1, "node /r/server.js", env="TEMPO_TAG=000000000000 TEMPO_OWNER=10 TEMPO_SVC=api"))
+        return {p["pid"]: dict(p, age_s=3 * 3600, rss_kb=1024) for p in rows}
+
+    def sweep(self, table, kill=False, kill_pid=None, dead=(10,)):
+        out, killed = io.StringIO(), []
+        a = argparse.Namespace(kill=kill, kill_pid=kill_pid, min_age=30, all_users=False)
+        with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                mock.patch.object(tempo_procs, "registry", return_value={"000000000000": str(SCRIPTS)}), \
+                mock.patch.object(tempo_procs.tempo_os, "uid", return_value=0), \
+                mock.patch.object(tempo_procs.tempo_os, "WINDOWS", False), \
+                mock.patch.object(tempo_procs, "dead_session", lambda pid: pid in dead), \
+                mock.patch.object(tempo_procs, "kill_all", lambda pids: killed.extend(pids) or []), \
+                mock.patch.object(sys, "stdout", out):
+            code = tempo_procs.sweep(a)
+        return out.getvalue(), sorted(killed), code
+
+    def test_a_dead_session_is_listed_with_its_children_and_a_headless_one_is_not(self):
+        out, killed, _ = self.sweep(self.table())
+        lines = [l for l in out.splitlines() if l.startswith("DEAD-SESSION: terminal")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("pid 10 ", lines[0])
+        self.assertIn("with 2 child process(es), 3 MB in all", lines[0])
+        self.assertIn("DEAD-SESSION: 1 (3 MB)", out)
+        self.assertIn("IN USE: scripts", out)  # what it owns is stopped only once you name it
+        self.assertEqual(killed, [])
+
+    def test_kill_leaves_a_dead_session_and_naming_it_stops_its_tree(self):
+        _, killed, _ = self.sweep(self.table(), kill=True)
+        self.assertEqual(killed, [])
+        _, killed, code = self.sweep(self.table(), kill_pid=[10])
+        self.assertEqual((killed, code), ([10, 11, 12], 0))
+        out, killed, code = self.sweep(self.table(), kill_pid=[20, 11])
+        self.assertEqual((killed, code), ([], 1))
+        self.assertIn("SKIPPED: pid 20", out)
+
+    def test_a_leftover_child_of_a_dead_session_is_still_leftover(self):
+        table = self.table()
+        table[11] = dict(table[11], env="TEMPO_TAG=000000000000 TEMPO_OWNER=999 TEMPO_SVC=web")
+        _, killed, _ = self.sweep(table, kill=True)
+        self.assertEqual(killed, [11])
+
+    def test_a_marked_dead_session_keeps_its_children_and_none_shows_in_use(self):
+        table = self.table()
+        table[10] = dict(table[10], env="TEMPO_TAG=ffffffffffff")  # an unregistered task
+        table[12] = dict(table[12], env="TEMPO_TAG=000000000000 TEMPO_OWNER=10")
+        out, killed, _ = self.sweep(table, kill_pid=[10])
+        self.assertEqual(killed, [10, 11, 12])
+        self.assertNotIn("pid 12 ", out)
+
+    def test_a_child_another_live_session_marked_stays_out(self):
+        table = self.table()
+        table[12] = dict(table[12], env="TEMPO_TAG=000000000000 TEMPO_OWNER=30")
+        _, killed, _ = self.sweep(table, kill_pid=[10])
+        self.assertEqual(killed, [10, 11])
+
+    @unittest.skipIf(os.name == "nt", "no pty on Windows")
+    def test_dead_session_reads_a_real_revoked_terminal(self):
+        import pty
+        import signal
+        if sys.platform == "darwin" and not shutil.which("lsof"):
+            self.skipTest("no lsof")
+        r, w = os.pipe()
+        leader, fd = pty.fork()
+        if leader == 0:  # the terminal's session leader: its exit hangs the terminal up
+            child = os.fork()
+            if child == 0:
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                time.sleep(60)
+                os._exit(0)
+            os.write(w, str(child).ljust(20).encode())
+            logged = os.fork()
+            if logged == 0:  # nohup: stdin stays on the terminal, stdout goes to a file
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+                time.sleep(60)
+                os._exit(0)
+            os.write(w, str(logged).ljust(20).encode())
+            time.sleep(1)
+            os._exit(0)
+        pid = int(os.read(r, 20))
+        nohup = int(os.read(r, 20))
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        self.addCleanup(os.kill, nohup, signal.SIGKILL)
+        self.assertFalse(tempo_procs.dead_session(pid))  # its terminal is still up
+        os.waitpid(leader, 0)
+        os.close(fd)
+        end = time.monotonic() + 10
+        while not tempo_procs.dead_session(pid) and time.monotonic() < end:
+            time.sleep(0.2)
+        self.assertTrue(tempo_procs.dead_session(pid))
+        self.assertFalse(tempo_procs.dead_session(nohup))
+
+
+class Preflight(unittest.TestCase):
+    """#290: the sweep before a campaign or fleet launches."""
+
+    def run_preflight(self, value):
+        out, seen = io.StringIO(), []
+        config = json.dumps({"config": {"fleet": {} if value is None else {"preflight": value}}})
+        with mock.patch.object(tempo_procs, "cfg", return_value=config), \
+                mock.patch.object(tempo_procs, "sweep", lambda a: seen.append(a) or 0), \
+                mock.patch.object(sys, "stdout", out):
+            tempo_procs.main(["preflight", "--repo", "/r"])
+        return out.getvalue().strip(), seen
+
+    def test_the_mode_decides_whether_it_sweeps_and_stops(self):
+        for value, mode, kill in ((None, "list", False), ("list", "list", False), ("stop-leftovers", "stop-leftovers", True)):
+            said, seen = self.run_preflight(value)
+            self.assertEqual(said, f"PREFLIGHT: {mode}")
+            self.assertEqual((seen[0].kill, seen[0].kill_pid, seen[0].show_in_use), (kill, None, False))
+        for value in ("off", False):
+            self.assertEqual(self.run_preflight(value), ("PREFLIGHT: off", []))
 
 
 @contextlib.contextmanager
