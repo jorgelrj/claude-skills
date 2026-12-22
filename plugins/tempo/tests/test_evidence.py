@@ -396,6 +396,46 @@ class Render(Base):
         self.assertEqual(code, 2, out)
         self.assertIn("the pushed head cannot be checked", out)
 
+    def test_a_chain_of_stamp_only_moves_keeps_the_qa_pass_and_says_so(self):
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+
+        def commit(text, *extra):
+            (self.repo / "a.txt").write_text(text)
+            subprocess.run(git + ["add", "a.txt"], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", text, *extra], check=True)
+            return subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+        qa_head = commit("1")
+        reworded = commit("1")  # the same tree as the QA head: the first FROM of a chain
+        first = commit("2")
+        again = commit("2")  # the same tree as `first`: the next FROM
+        pushed = commit("3")
+        (self.task / "qa-r2.md").write_text(REPORT.replace("0123456789abcdef0123", qa_head))
+        moves = self.task / "stamp-moves.txt"
+
+        def refused(text):
+            if text is not None:
+                moves.write_text(text)
+            code, out = self.render("--head", pushed)
+            self.assertEqual(code, 2, out)
+            self.assertIn("with another tree: QA again first", out)
+
+        refused(None)
+        refused("")
+        refused(f"{reworded} {first}\n")  # stops short of the pushed head
+        refused(f"{again} {pushed}\n")  # does not start at the QA head
+        refused(f"{reworded} {first}\n{pushed} {pushed}\n")  # a gap in the middle
+        refused(f"{reworded} {'f' * 40}\nnot-a-line\n")  # a head git does not know
+        refused(f"{'f' * 40} {pushed}\n")
+        moves.write_text(f"{reworded} {first}\n\n{again} {pushed}\n")
+        code, out = self.render("--head", pushed)
+        self.assertEqual(code, 0, out)
+        body = self.out.read_text()
+        self.assertTrue(body.endswith(
+            "\n---\n\nThe branch was updated onto its base after QA with a conflict only in the docs stamp: the pushed "
+            f"`{pushed[:10]}` was not retested; QA checked `{qa_head[:10]}`.\n"), body)
+
     def test_a_doc_only_move_keeps_the_qa_pass_and_says_so(self):
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)

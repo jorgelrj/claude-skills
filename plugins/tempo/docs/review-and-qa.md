@@ -55,7 +55,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### The audit before the PR
 
-Before GATE-PR the verifier audits the run read-only (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head, the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
+Before GATE-PR the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
 
 ### The review audit (check 6)
 

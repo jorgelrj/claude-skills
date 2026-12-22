@@ -37,6 +37,10 @@ cannot follow the cd, so it stops the rm with its "Dangerous rm operation" promp
 unattended worker waits on Jorge (issue #235; a worker reset a scratch repo this way). The reason says to use a fresh
 `mktemp -d` folder removed by absolute path. TEMPO_ALLOW_RM=1 in the command lets one through.
 
+It also denies a command that waits on standard input nobody feeds: `cat > f` or `tee f` with no pipe, heredoc or `<`, and
+a bare `read`. The Bash tool's stdin never ends, so the command hangs until its timeout, moves to the background and
+stays there after the task is done (issue #285: a builder lost 2 minutes and the session never went idle).
+
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
 """
 import json
@@ -59,6 +63,12 @@ WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.
 # Only where a command starts (line start, after ; & | ( $( or a backtick, also behind sudo or xargs): a grep for
 # the word, a file name or a message that mentions it is not a kill.
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
+
+
+def quoted_parens_hidden(command):
+    """command with the parentheses inside quotes replaced: a quoted `Program Files (x86)` interpreter is a path, not
+    a subshell."""
+    return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
 
 
 def detaches(command):
@@ -307,6 +317,116 @@ def cd_rm_glob(command):
     return _cd_glob(command, 0, [False])
 
 
+OPENS = {"for", "while", "until", "if", "case", "select"}
+CLOSES = {"done", "fi", "esac"}
+BOUNDED = {"timeout", "xargs"}  # timeout ends the wait, xargs gives its command an empty stdin
+REDIRECT = re.compile(r"&>>?|[<>]+[&|]?-?")
+
+
+LEADS = {"{", "do", "then", "else", "elif", "if", "while", "until", "!", "time"}
+
+
+def _simple(text):
+    """(words, fed) for each simple command at the top level of a shell text, fed when a pipe or a `<` gives it its
+    standard input. What sits in (...), $(...), backticks, { }, a loop, an if or a case is left out: such a block may
+    be fed as a whole (`x | while read l`, `{ cat > f; } < g`), and this check only names what is sure to wait."""
+    out, words, word, i, n = [], [], "", 0, len(text)
+    depth, piped, fed = 0, False, False
+
+    def flush_word():
+        nonlocal word, depth
+        first = all(w in LEADS for w in words)  # `do if`, `then for`: still where a command starts
+        if word == "{" or (first and word in OPENS):
+            depth += 1
+        elif first and (word == "}" or word in CLOSES):
+            depth = max(0, depth - 1)
+        if word:
+            words.append(word)
+        word = ""
+
+    def flush_cmd(pipe=False):
+        nonlocal words, piped, fed
+        flush_word()
+        if words:
+            if not depth and words[0] != "}" and words[0] not in CLOSES:
+                out.append((words, piped or fed))
+            words, piped, fed = [], pipe, False
+
+    while i < n:
+        c, two = text[i], text[i:i + 2]
+        if c == "\\":
+            word += "" if two == "\\\n" else two
+            i += 2
+        elif c == "'" or two == "$'":
+            k = i + (1 if c == "'" else 2)
+            while k < n and text[k] != "'":
+                k += 2 if c == "$" and text[k] == "\\" else 1
+            word += text[i:k + 1]
+            i = k + 1
+        elif c == '"':
+            k = i + 1
+            while k < n and text[k] != '"':
+                k = _end(text, k + 1, "(", ")") if text[k:k + 2] == "$(" else k + (2 if text[k] == "\\" else 1)
+            word += text[i:k + 1]
+            i = k + 1
+        elif c == "(" or two in ("$(", "<(", ">("):
+            k = _end(text, i if c == "(" else i + 1, "(", ")")
+            word += text[i:k]
+            i = k
+        elif c == "`":
+            k = text.find("`", i + 1)
+            k = n if k < 0 else k + 1
+            word += text[i:k]
+            i = k
+        elif c == "#" and not word:
+            k = text.find("\n", i)
+            i = n if k < 0 else k
+        elif c in " \t":
+            flush_word()
+            i += 1
+        elif c in "<>" or two == "&>":
+            m = REDIRECT.match(text, i)
+            if word.isdigit():
+                word = ""
+            flush_word()
+            fed = fed or "<" in m.group()
+            words.append(m.group())
+            i = m.end()
+            while i < n and text[i] in " \t":
+                i += 1
+        elif c in ";&|\n)":
+            flush_cmd(c == "|" and two != "||")
+            i += 2 if two in ("||", "&&", "|&", ";;") else 1
+        else:
+            word += c
+            i += 1
+    flush_cmd()
+    return out
+
+
+def stdin_wait(command):
+    """The first cat, tee or read that waits on a standard input nothing feeds, or None."""
+    for words, fed in _simple(_blank_heredocs(command)):
+        i = _head(words)
+        if fed and words[0] == "exec":  # `exec < f` feeds every command after it
+            return None
+        if i >= len(words) or fed or BOUNDED & set(words[:i]):
+            continue
+        name, args, k = os.path.basename(words[i].lstrip("\\")), [], i + 1
+        while k < len(words):
+            if REDIRECT.fullmatch(words[k]):
+                k += 2
+                continue
+            args.append(words[k])
+            k += 1
+        if "--help" in args or "--version" in args:
+            continue
+        if name == "tee" or (name == "cat" and all(a.startswith("-") for a in args)) or (
+                name == "read" and not any(re.match(r"-[A-Za-z]*[tu]", a) for a in args)):
+            return " ".join(words[i:])
+    return None
+
+
 DECLARE = {"export", "local", "typeset", "declare", "readonly"}
 RUNS_VAR = re.compile(r'"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?')
 TEMPO_SCRIPT = re.compile(r"tempo_[a-z_]+\.py")
@@ -483,7 +603,11 @@ def main():
             cdglob = None if "TEMPO_ALLOW_RM=1" in command else cd_rm_glob(command)
         except Exception:
             cdglob = None
-        if not kills and not rm and not cdglob and not var:
+        try:
+            waits = stdin_wait(command)
+        except Exception:
+            waits = None
+        if not kills and not rm and not cdglob and not var and not waits:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -492,7 +616,7 @@ def main():
             # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
             # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
             # scripts, not by a Bash command.
-            if bg and not detaches(command) and WATCH.fullmatch(command.strip()):
+            if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
                 return 0
         sys.path.insert(0, SCRIPTS)
         import tempo_procs
@@ -530,6 +654,11 @@ def main():
         return 0
     if var:
         _deny(_var_reason(var))
+        return 0
+    if waits:
+        _deny(f"TEMPO guard: `{waits}` waits on standard input and nothing feeds it, so the command would hang until its "
+              "timeout and stay behind as a background shell after the task ends. Feed it (a heredoc, a pipe or < file), "
+              "write an empty file with `: > file`, or drop it if it is a leftover. Do not ask the user.")
         return 0
     if kills:
         print(json.dumps({"hookSpecificOutput": {

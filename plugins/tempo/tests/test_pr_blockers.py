@@ -245,7 +245,7 @@ class Look(unittest.TestCase):
                 return 0, json.dumps({k: v for k, v in full.items() if k in want}), ""
             return 0, json.dumps([{"name": "ci-gate", "bucket": "pass"}]), ""
 
-        with mock.patch.object(tempo_ci, "gh_run", gh_run), mock.patch.object(tempo_fleet.shutil, "which", return_value="/bin/gh"):
+        with mock.patch.object(tempo_ci, "gh_run", gh_run), mock.patch.object(tempo_fleet.tempo_os.shutil, "which", return_value="/bin/gh"):
             out = tempo_fleet.pr_look(self.U)
         self.assertEqual(len([c for c in calls if c[:2] == ("pr", "view")]), 1)
         return out

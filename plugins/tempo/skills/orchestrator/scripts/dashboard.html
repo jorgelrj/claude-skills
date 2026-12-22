@@ -667,7 +667,7 @@ function md(src) { return mdBlocks(String(src).replace(/\r\n?/g, '\n').split('\n
 // Campaigns (/api/campaigns, tempo_campaign.py status_body). The engine judges every node and orders the needs; the page
 // only draws them. An action is text to copy into a session, never run from here.
 const NODE = {DONE: 'ok', STARTING: 'run', QUEUED: 'run', RUNNING: 'run', 'CI-WAIT': 'run', WAITING: 'need', BLOCKED: 'warn', STALLED: 'warn',
-              LIMIT: 'warn', ORPHANED: 'warn', FAILED: 'bad', ABORTED: 'bad', 'BLOCKED-BY': 'bad', SKIPPED: 'off'};
+              LIMIT: 'warn', PAUSED: 'warn', ORPHANED: 'warn', FAILED: 'bad', ABORTED: 'bad', 'BLOCKED-BY': 'bad', SKIPPED: 'off'};
 const CI = {green: 'ok', pending: 'run', red: 'bad', '?': 'off'};
 const CAMP = {RUNNING: 'run', DONE: 'ok', PAUSED: 'warn', LIMIT: 'warn', CAPPED: 'warn', ORPHANED: 'bad', PARTIAL: 'bad', STOPPED: 'off'};
 function hhmm(sec) {

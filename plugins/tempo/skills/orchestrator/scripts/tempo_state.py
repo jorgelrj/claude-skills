@@ -190,6 +190,24 @@ Usage: tempo_state.py <command> <task-dir> [args]
   child     <dir> NAME --folder DIR            (register a child task: a repo of a workspace task, or a slice S-n)
   child     <dir> NAME --drop                  (mark a child dropped from the plan: CHILD-STOPPED (b), orchestrator
                                                 6.6.9. It stays listed as DROPPED; the parent's later steps skip it)
+  pause     <dir>                              (a fleet worker parks on `tempo_fleet.py pause`: writes `paused`
+                                                  {pause, at, by}, keeps status RUNNING, stops the services the task
+                                                  and its children started, keeps the worktrees, prints `PAUSED:`.
+                                                  Refused on a child (the line names the parent to park),
+                                                  unless RUNNING, while an agent of the task or of a child is
+                                                  in flight, while the Next action is NIL, at stage CI-WAIT on
+                                                  a line a resume would not continue, and while the whole task
+                                                  only watches its CI (no child has other work).
+                                                  With no pause left in the fleet record it prints that it was
+                                                  withdrawn and the Next action)
+  pause     <dir> --clear                      (the resume side, run on every resume: removes `paused`. On a task
+                                                  with no parent it takes one fleet message off the record's
+                                                  `wakes_due` and then keeps the pause. With none due (a resume by
+                                                  hand) a parked task's pause goes when the worker is PAUSED, or when
+                                                  it is that one and no fleet wake answered it; it stays on a WAITING
+                                                  worker and when it is newer)
+            (under a fleet worker whose record carries a pause, `init`, `log`, `set`, `agent`, `wo`, `bump` and
+             `child` print a last line `PAUSE: ...`, unless the task ended or waits on Jorge. Orchestrator 2.5.1)
   tracker   <dir>                              (refresh children from their state.json, write tracker.md)
   show      <dir> [--json]
   adopt     <dir>                              (build state.json from a hand-written state.md)
@@ -335,6 +353,179 @@ def followup_ready(s, f):
     return f["status"] == "OPEN" and all((find_pr(s, u) or {}).get("state") == "MERGED" for u in f.get("after", []))
 
 
+# The Next actions a task may park on at stage CI-WAIT (and never one with `post QA`, written before its push). Each
+# must be continued by `commands/resume.md` 4.2 without loss: add a line here only with its way back there.
+CI_WAIT_PARKS_RE = re.compile(r"^(?:CI round \d+:|CI-WAIT: update PR|CI-WAIT: read the PR reviews|CI-WAIT: follow-up F-)"
+                              r"|AUDIT answered ->")
+PAUSE_LINE_AFTER = ("init", "log", "set", "agent", "wo", "bump", "child")  # the commands a worker steps with
+
+
+def top_folder(d, st):
+    """The folder of the top task above this one, following `parent` (itself with none). A relative `parent` is read
+    as given, else from the child's repo root; a parent whose state cannot be read is the top. None on a loop."""
+    cur = Path(d).resolve()
+    seen = {cur}
+    while st.get("parent"):
+        par = Path(st["parent"])
+        cands = [par] if par.is_absolute() else [par, cur.parent.parent / par]
+        cur = next((c for c in cands if (c / "state.json").is_file()), par).resolve()
+        if cur in seen:
+            return None
+        seen.add(cur)
+        try:
+            st = json.loads((cur / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            break
+    return cur
+
+
+def own_record(d, st):
+    """(key, record) of this task's fleet record, else None. The key is state.json `fleet` (`init` writes it); the
+    record counts only when it is this task's (a child's: its top task's), so an old task or a test run never reads
+    another worker's record. Any error reads as none."""
+    try:
+        key = st.get("fleet")
+        if not key:
+            return None
+        rec = json.loads((tempo_procs.HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8"))
+        own = top_folder(d, st)
+        if own is None:
+            return None
+        if rec.get("task_dir"):
+            mine = Path(rec["task_dir"]).resolve() == own
+        else:
+            mine = own.parent == (Path(rec["cwd"]) / ".tempo").resolve()
+        return (key, rec) if mine else None
+    except Exception:
+        return None
+
+
+def pause_request(d, st):
+    """(key, pause, record) when this task's fleet record asks it to pause, else None."""
+    got = own_record(d, st)
+    return (got[0], got[1]["pause"], got[1]) if got and got[1].get("pause") else None
+
+
+def asked_by(by):
+    return "the user" if by == "you" else f"campaign {str(by).split(':', 1)[-1]}"
+
+
+def parks_in(d, st):
+    """The folder whose `pause` parks the worker: a child's is its top task's, the only `paused` the fleet reads."""
+    return (st.get("parent") and top_folder(d, st)) or Path(d)
+
+
+def print_pause_line(d, st):
+    if st.get("status") in ENDED or st.get("status") == "WAITING-ON-JORGE":
+        return
+    got = pause_request(d, st)
+    if got:
+        print(f"PAUSE: asked by {asked_by(got[1].get('by'))}. Start no new agent, let those in flight finish, record "
+              f"their results and the Next action, then run `pause {parks_in(d, st).as_posix()}` (orchestrator 2.5.1)")
+
+
+def live_children(st, path="", seen=None):
+    """(name by path as `a/S-1`, folder, state or None) of each child at every level that is not dropped, nor under
+    a dropped one; a folder is listed once."""
+    seen = set() if seen is None else seen
+    out = []
+    for name, c in (st.get("children") or {}).items():
+        if c.get("dropped") or not c.get("folder"):
+            continue
+        folder = Path(c["folder"]).resolve()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        try:
+            cs = json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cs = None
+        out.append((path + name, c["folder"], cs))
+        if cs:
+            out += live_children(cs, f"{path}{name}/", seen)
+    return out
+
+
+def pause_refusal(d, st):
+    """Why the task may not park now, else None."""
+    import tempo_fleet  # only here: it imports more than a state command needs
+    if st.get("parent"):
+        return (f"this is a child task and its parent parks, once no child has an agent in flight: run "
+                f"`pause {parks_in(d, st).as_posix()}`")
+    if st["status"] != "RUNNING":
+        return f"the task is {st['status']}, not RUNNING"
+    kids = live_children(st)
+    flying = [v["label"] for v in st["agents"].values()]
+    flying += [f"{name}: {v['label']}" for name, _, cs in kids if cs for v in (cs.get("agents") or {}).values()]
+    if flying:
+        return f"agents still in flight: {', '.join(flying)}; let them finish and record them"
+    for who, t in [("", st)] + [(f"child {name}: ", cs) for name, _, cs in kids if cs and cs.get("status") == "RUNNING"]:
+        if not t.get("next"):
+            return f"{who}the Next action is NIL; record the exact next step (`set --next`)"
+    watching = work = False
+    for who, t in [("", st)] + [(f"child {name}: ", cs) for name, _, cs in kids if cs and cs.get("status") == "RUNNING"]:
+        line = str(t.get("next") or "")
+        if t.get("stage") != "CI-WAIT" or ("post QA" not in line and CI_WAIT_PARKS_RE.search(line)):
+            work = True
+        elif tempo_fleet.watch_parked(t) or (who and line.startswith("Workspace 6.8")):
+            watching = True
+        else:
+            return (f"{who}a resume would watch again and lose the Next action `{line}`: finish that step first")
+    if watching and not work:
+        return "the task only watches its CI: keep the watch, do not park"
+    return None
+
+
+def pause_task(d, st, lock):
+    why = pause_refusal(d, st)
+    if why:
+        print(f"tempo_state: pause refused: {why}", file=sys.stderr)
+        return 1
+    import tempo_fleet
+    req, parked = pause_request(d, st), None
+    if req:  # read again under the record's lock: a `resume` that withdraws it takes the same lock
+        with tempo_fleet.Locked(req[0]):
+            parked = pause_request(d, st)
+            if parked:
+                # forget the last wake: after an answer the task parks for the same id again, and the supervisor
+                # would take this park as already woken
+                rec = tempo_fleet.load(req[0])
+                rec["woke_pause"] = None
+                tempo_fleet._save(rec)
+                st["paused"] = {"pause": parked[1].get("at"), "at": now(), "by": parked[1].get("by")}
+                save(d, st)
+    if not parked:
+        print(f"NOT PAUSED: the pause was withdrawn; go on. Next action: {st['next']}")
+        return 0
+    tempo_procs.event(d, ev="pause", state=f"{st['stage']}/{st['status']}")
+    if lock:
+        lock.close()  # a teardown can take 90 s: never under the lock
+    for folder in [d] + [Path(f) for _, f, _ in live_children(st)]:  # a services stop skips RUNNING children
+        teardown(folder, services_only=True)
+    print(f"PAUSED: {d.as_posix()}  asked by {asked_by(st['paused']['by'])}. Write one line and end your turn")
+    return 0
+
+
+def clear_pause(d, st):
+    mark = st.pop("paused", None)
+    # every resume runs this, parked or not, so the fleet's message is taken off; a child's never touches the record
+    own, kept = None if st.get("parent") else own_record(d, st), False
+    if own:
+        import tempo_fleet
+        kept = tempo_fleet.on_clear(own[0], mark.get("pause") if mark else None)
+    if mark:
+        save(d, st)
+        tempo_procs.event(d, ev="pause", clear=True, state=f"{st['stage']}/{st['status']}")
+        print(f"STATE: {d.as_posix()}/state.md  pause mark cleared")
+    else:
+        print(f"STATE: {d.as_posix()}/state.md  nothing to clear")
+    if kept:
+        print(f"STATE: the pause stays, since a fleet message brought this turn; `tempo_fleet.py resume {own[0]}` "
+              f"lifts it")
+    print_pause_line(d, st)
+    return 0
+
+
 def load(d):
     p = Path(d) / "state.json"
     if not p.is_file():
@@ -344,6 +535,8 @@ def load(d):
 
 def save(d, s):
     d = Path(d)
+    if s.get("status") in ENDED:
+        s.pop("paused", None)
     for name, text in (("state.json", json.dumps(s, indent=2, ensure_ascii=False) + "\n"), ("state.md", render(s))):
         tmp = d / f".{name}.{os.getpid()}.tmp"
         tmp.write_text(text, encoding="utf-8")
@@ -390,7 +583,8 @@ def render(s):
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
-            + ([f"Dropped: {s['dropped']['why']}"] if s.get("dropped") else []))
+            + ([f"Dropped: {s['dropped']['why']}"] if s.get("dropped") else [])
+            + ([f"Paused: at {s['paused']['at']}, asked by {asked_by(s['paused']['by'])}"] if s.get("paused") else []))
     section(3, "Stage log", [log_line(e) for e in s["log"]] +
             [f"{g['at']} | {g['stage']} | GATE {g['gate']} | Jorge: {g['answer']}" for g in s.get("gates", [])] +
             ([f"{s['stage']} running since {s['stage_since']}"] if s.get("stage_since") and s["status"] == "RUNNING" else []))
@@ -580,25 +774,41 @@ def activity(d, path):
     return max(times)
 
 
-def watch(d, path, idle, poll, agent=None):
-    start, seen = time.time(), False
+def watch(d, items, idle, poll):
+    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended."""
+    start, seen, left = time.time(), set(), list(items)
     while True:
-        if agent:  # done once `agent done` took the id it saw in flight off the list
-            try:
-                live = agent in json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
-            except (OSError, ValueError):
-                live = True  # unreadable for a moment: not done
-            if seen and not live:
-                print(f"DONE: {path}"); return 0
-            seen = seen or live
         try:
-            last = max(activity(d, path), start)
-        except FileNotFoundError:  # only the output file's getmtime raises it
-            print(f"GONE: {path}"); return 0
-        quiet = time.time() - last
-        if quiet >= idle:
-            print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active"); return 0
-        time.sleep(min(poll, max(0.1, idle - quiet)))
+            flight = json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
+        except (OSError, ValueError):
+            flight = None  # unreadable for a moment: nobody is done
+        waits = []
+        for item in list(left):
+            path, agent = item
+            if agent and flight is not None:  # done once the state took the id it saw in flight off the list
+                if agent in flight:
+                    seen.add(agent)
+                elif agent in seen:
+                    print(f"DONE: {path}", flush=True)
+                    left.remove(item)
+                    continue
+            try:
+                last = max(activity(d, path), start)
+            except FileNotFoundError:  # only the output file's getmtime raises it
+                print(f"GONE: {path}", flush=True)
+                left.remove(item)
+                continue
+            quiet = time.time() - last
+            if quiet >= idle:
+                print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
+                rest = [p for p, _ in left if p != path]
+                if rest:
+                    print(f"UNWATCHED: {' '.join(rest)}  (start a new watcher for them)")
+                return 0
+            waits.append(idle - quiet)
+        if not left:
+            return 0
+        time.sleep(min(poll, max(0.1, min(waits))))
 
 
 def fix_only_note(c):
@@ -687,7 +897,9 @@ NOT_PRODUCTION = re.compile(
     r"|(^|/)(test|tests|__tests__|spec|integration_test|testdata|fixtures|__fixtures__|__snapshots__)/"
     r"|^\.github/workflows/|^\.circleci/|^\.buildkite/|^\.gitlab-ci\.ya?ml$|^\.travis\.ya?ml$"
     r"|^azure-pipelines\.ya?ml$|^bitbucket-pipelines\.ya?ml$|(^|/)Jenkinsfile$)")
-SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(Path.home() / ".claude" / "projects")
+# Where Claude Code keeps subagent metadata: the session's own config dir, which CLAUDE_CONFIG_DIR may move (#284).
+SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
+    Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
 
 
 def section(text, n):
@@ -1318,9 +1530,9 @@ def main(argv=None):
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
     s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True)
+    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
-    wa.add_argument("--agent", help="the agent id `agent start` listed: DONE when `agent done` takes it off")
+    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
     dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
     for x in ("--question", "--choice", "--why"):
         dc.add_argument(x)
@@ -1348,11 +1560,12 @@ def main(argv=None):
     nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
     nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
-    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id")
+    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
     ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
     ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
+    pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
     pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
     pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
     pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
@@ -1391,7 +1604,10 @@ def main(argv=None):
         print_audit(result, missing, unreviewed, notes, classes)
         return 1 if result == "FAIL" else 0
     if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
-        return watch(d, a.file, a.idle, a.poll, a.agent)
+        ids = a.agent or [None] * len(a.file)
+        if len(ids) != len(a.file):
+            sys.exit("tempo_state: watch needs one --agent per --file")
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
     tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
     looked = {}  # pr refresh: what GitHub says, read before the lock so gh never holds it
     if a.cmd == "pr" and a.action == "refresh":
@@ -1421,7 +1637,13 @@ def main(argv=None):
     def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
         return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
 
+    agent_rows = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
+
     def emit(st):
+        if a.cmd == "agent":
+            for row in agent_rows:
+                tempo_procs.event(d, ev="agent", action=a.action, **row, state=f"{st['stage']}/{st['status']}")
+            return
         given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
         if closed is not None:
             given["closed"] = closed
@@ -1446,12 +1668,16 @@ def main(argv=None):
         if a.draft: st["draft"] = True
         if a.from_task: st["from"] = a.from_task
         if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
-        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}"); return 0
+        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}")
+        print_pause_line(d, st)
+        return 0
 
     if a.cmd == "adopt":
         st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
     st = load(d)
+    if a.cmd == "pause":
+        return clear_pause(d, st) if a.clear else pause_task(d, st, lock)
     if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
         if lock:
             lock.close()
@@ -1619,6 +1845,7 @@ def main(argv=None):
         closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
         for aid in closed:
             st["agents"].pop(aid)  # its output is logged, so it is no longer in flight
+        remember_agents(st, closed)
         if st["status"] in ENDED and a.to:
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
@@ -1661,10 +1888,14 @@ def main(argv=None):
             sys.exit("tempo_state: --hold is for the review counter only")
         if a.counter == "review" and not a.hold and c.pop("review_held", False):  # the round's count was taken already
             c["review_open"] = c["review"]
-            save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it"); return 0
+            save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it")
+            print_pause_line(d, st)
+            return 0
         if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not round_started(c["review"]):
             # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
-            save(d, st); emit(st); print(f"REUSED: review round {c['review']} was counted and never started; review it"); return 0
+            save(d, st); emit(st); print(f"REUSED: review round {c['review']} was counted and never started; review it")
+            print_pause_line(d, st)
+            return 0
         if a.counter == "review":
             c.pop("review_open", None)
         c[a.counter] = c.get(a.counter, 0) + 1  # a task from before 0.27.0 has no ci key
@@ -1676,7 +1907,9 @@ def main(argv=None):
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
                 c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
-            save(d, st); emit(st); print(line); return code
+            save(d, st); emit(st); print(line)
+            print_pause_line(d, st)
+            return code
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
     elif a.cmd == "wo":
@@ -1690,6 +1923,12 @@ def main(argv=None):
             cur["started"] = now()
         if a.status in ("DONE", "BLOCKED"):
             cur["finished"] = now()
+            nn = re.search(r"\d+$", a.wo)  # its report is in: the builder is no longer in flight
+            closed = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
+            for aid in closed:
+                st["agents"].pop(aid)
+            remember_agents(st, closed)
+            closed = closed or None
         elif a.status:
             cur.pop("finished", None)
     elif a.cmd == "wait":
@@ -1789,25 +2028,41 @@ def main(argv=None):
         (d / "decisions.md").write_text(render_decisions(st), encoding="utf-8")
     elif a.cmd == "agent":
         if a.action == "start":
-            if not (a.label and a.output):
-                sys.exit("tempo_state: agent start needs --label and --output")
-            hole = [x for x in (a.label, a.output) if UNFILLED.search(x)]
+            starts = []
+            for word in a.id:
+                label, sep, aid = word.rpartition("=")
+                if sep:  # tempo_prompt.py wrote prompts/<label>.json with the output path beside the prompt
+                    try:
+                        rec = json.loads((d / "prompts" / f"{label}.json").read_text(encoding="utf-8"))
+                        starts.append((aid, rec["label"], rec["output"], rec["prompt"]))
+                    except (OSError, ValueError, KeyError):
+                        sys.exit(f"tempo_state: agent start: no prompts/{label}.json; write the prompt with tempo_prompt.py, "
+                                 "or pass the id alone with --label and --output")
+                else:
+                    starts.append((aid, a.label, a.output, a.prompt))
+            if any(not (label and output) for _, label, output, _ in starts) or (len(starts) > 1 and any("=" not in w for w in a.id)):
+                sys.exit("tempo_state: agent start needs --label and --output for one id, or <label>=<id> for each of several")
+        for aid, label, output, prompt in starts if a.action == "start" else []:
+            hole = [x for x in (label, output) if UNFILLED.search(x)]
             if hole:
                 sys.exit(f"tempo_state: agent start: '{hole[0]}' has an unfilled part (a lens, a number). "
                          "Pass the agent's real label and output path, e.g. --label scout-CODE-PATHS "
                          "--output .tempo/T-001/explore/CODE-PATHS.md")
-            if a.label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", a.output):
+            if label.startswith("reviewer-") and not re.search(r"(?:^|/)review/[^/]+\.md$", output):
                 sys.exit(f"tempo_state: agent start: a reviewer's --output is the review file it writes "
-                         f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{a.output}': the review audit "
+                         f"(review/<lens>-r<N>.md, review/order-<NN>.md), not '{output}': the review audit "
                          "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
-            st["agents"][a.id] = {"label": a.label, "output": a.output, "prompt": a.prompt, "started": now()}
+            st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
+            agent_rows.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
-            if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", a.output):
+            if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
                 st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
-        else:
-            st["agents"].pop(a.id, None)
-        remember_agents(st, [a.id])
+        if a.action == "done":
+            for aid in a.id:
+                st["agents"].pop(aid, None)
+                agent_rows.append({"id": aid})
+        remember_agents(st, [w.rpartition("=")[2] for w in a.id])
     elif a.cmd == "child":
         if a.drop:
             # a blocks-start dependent of a stopped child may never have been registered: list it as dropped
@@ -1934,6 +2189,8 @@ def main(argv=None):
     elif a.cmd == "wait" and a.file:
         teardown(d, services_only=True)
         print(waiting_line(d, st))
+    if a.cmd in PAUSE_LINE_AFTER:
+        print_pause_line(d, st)
     if a.cmd == "reviews" and st["review_audit"]["result"] == "FAIL":
         return 1
     return 0

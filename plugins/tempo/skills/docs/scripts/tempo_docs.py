@@ -10,9 +10,9 @@ ADR numbers), `ack` (<home>/.acks.json), `stage` (copies in a task folder) and `
 Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --repo R  the repo (default: the working directory). --home H the docs home, repo-relative (default docs).
   --adr A   an ADR folder, repo-relative (default <home>/adr). An absolute --home or --adr inside R is made
-            relative; one outside R is exit 2, unless it is a LOCAL folder (below). status and links take --adr
-            more than once (per-area ADR folders): the first is the default. Every other command works on one
-            folder: a second --adr is exit 2.
+            relative; one outside R is exit 2, unless it is a LOCAL folder (below). status, links, stamp, ack
+            and deliver take --adr more than once (per-area ADR folders): the first is the default, and stamp, ack
+            and deliver take the same folders as status. The adr commands work on one folder: a second --adr is exit 2.
   A LOCAL home (or ADR folder) is one git does not track: under a .tempo folder (.tempo/docs, the default home
   TEMPO's config gives) or gitignored, and holding no tracked file (a committed .tempo/docs is TRACKED: one that a
   .gitignore re-includes, with !.tempo/, .tempo/*, !.tempo/config.yaml and !.tempo/docs/). Its docs
@@ -54,14 +54,17 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     commit (or the UNKNOWN fallback commit), the last commit
                                                     that changed both the doc and the path, the doc's first
                                                     commit. The doc's history follows renames, and a commit
-                                                    that only renames it does not count. So a doc edit
+                                                    that only renames it does not count. In a tracked home a
+                                                    commit that changes only files of the docs home, an ADR
+                                                    folder or .tempo is no change of a cited folder. So a doc edit
                                                     acknowledges only the paths its own commit changed, and
                                                     a new stamp acknowledges every doc.
       GONE <doc> <- <path>                          a cited path git does not track at HEAD that was in the
                                                     tree of any commit that changed the doc
                                                     Acks (<home>/.acks.json, see ack): a (doc, path) pair whose
-                                                    ack holds the path's object id at HEAD is never STALE, whatever
-                                                    the history says (an ack survives a squash merge).
+                                                    ack holds the path's object id at HEAD (a folder: that id, or
+                                                    the ids of the files under it) is never STALE, whatever the
+                                                    history says (an ack survives a squash merge).
                                                     A LOCAL doc has no history. A cited path is STALE when its ack's
                                                     object id differs from HEAD's (n: the commits that changed it
                                                     after the ack's sha, when HEAD descends from it; when the ack's
@@ -208,10 +211,17 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
                                                     hold it); a tracked doc's citations are read at S. A doc may be
                                                     given from the home, from the repo or absolute. A delivery that
                                                     edits a tracked doc in a commit of its own (no code) acks it
-                                                    there: the history alone keeps counting the code commits. The file: {"version": 1, "docs": {"<doc>": {"sha":
+                                                    there: the history alone keeps counting the code commits. The
+                                                    file: {"version": 1, "docs": {"<doc>": <entry>}}, sorted keys,
+                                                    2-space indent, newline style kept; tracked with a tracked
+                                                    home, untracked with a local one. A tracked doc inside the
+                                                    repo: <entry> is {"paths": {"<path>": "<id>"}}, a cited folder
+                                                    as {"<file under it>": "<id>"} without
+                                                    the files of the docs home, the ADR folders and .tempo (a
+                                                    commit of only those changes no cited folder), so two
+                                                    branches that ack after changing files far apart merge clean. Any other doc: {"sha":
                                                     "<sha12>", "date": "<S's commit date>", "paths": {"<path>":
-                                                    "<id>"}}}}, sorted keys, 2-space indent, newline style kept;
-                                                    tracked with a tracked home, untracked with a local one.
+                                                    "<id>"}}.
                                                     --workspace: acks at each repo's HEAD, sha "" and "repos":
                                                     {"<repo folder>": "<its HEAD sha12>"}. --worktree <repo
                                                     folder>=<worktree path> (repeatable, with --workspace): that
@@ -241,6 +251,24 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
       docs-workspace/ for the workspace layer (the default with --workspace; a workspace task stages there in the
       parent task folder: pass --workspace or --layer workspace). staged, status --task-dir, adr next --task-dir
       and apply take the same --layer.
+  deliver --apply F [--apply F ...] --bars CMD --message M [--ack-message M] [--commit-arg X ...]
+          [--task-dir D [--layer L] [--workspace W [--worktree <repo>=<path> ...]]]
+      Lands what the doc checks of a docs delivery wrote (docs skill 7.7.2), one file F per doc: a line
+      `DOC: <doc>`, then the FILE / ANCHOR / REPLACE-WITH / WHY blocks, or `DOCS: no updates required`. Each ANCHOR is
+      replaced as a whole line (an empty REPLACE-WITH removes it). TRACKED home: the edits are committed in --repo (a clean tree, the integration
+      worktree) as M, then every doc is acked at that commit and .acks.json committed as the ack message
+      (default `docs: confirm docs current`). LOCAL home (--task-dir): the edits go to the staged copies, the
+      other docs to acks.txt, and nothing is committed.
+      DELIVERED <doc> <n edits>
+      CONFIRMED <doc>                               no updates required: acked only
+      FALLBACK <doc>: <why>                         nothing of this doc was applied or acked: a builder's work. An
+                                                    anchor that is not exactly one line of the doc, `append to`, a
+                                                    new ADR or an ADR edit, a MORE: line, or a file not in this form
+      ALREADY <doc>                                 F ends with the APPLIED: line an earlier deliver wrote into it:
+                                                    skipped, so a lost session can run the same call again
+      DELIVER: OK <n> CONFIRMED <n> FALLBACK <n>[  HEAD: <sha>]
+      CMD is `<cfg> bars --repo <repo>`: it is asked with --paths <the docs>, and anything but BARS: NONE is exit 2
+      before a file changes.
   staged --task-dir D [--diff] [--layer L]
       STAGED <doc> NEW|CHANGED|UNCHANGED            per staged copy (NEW: no base)
       DELETE <doc>                                  per staged deletion
@@ -292,13 +320,16 @@ Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
 Exit 0 ok (findings included), 2 usage or IO error (an `ERROR: <reason>` line on stderr).
 """
 import argparse
+import contextlib
 import datetime
 import difflib
 import hashlib
+import io
 import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -969,9 +1000,22 @@ def shallow_bounds(ctx):
         return True, set()
 
 
+def left_names(ctx):
+    """(the home's stamp file, the folder prefixes citations skip: the docs home, .tempo, each ADR folder),
+    repo-relative, resolved once per run."""
+    return cached(ctx, ("left", ctx.home, tuple(ctx.adrs)), lambda: (
+        rel(ctx.repo, ctx.home / ACKS),
+        (rel(ctx.repo, ctx.home), ".tempo", *(rel(ctx.repo, a) for a in ctx.adrs))))
+
+
 def is_doc_path(ctx, p, doc_rels):
-    return (p in doc_rels or inside(p, rel(ctx.repo, ctx.home)) or inside(p, ".tempo")
-            or any(inside(p, rel(ctx.repo, a)) for a in ctx.adrs))
+    return p in doc_rels or any(inside(p, x) for x in left_names(ctx)[1])
+
+
+def left_out(ctx, p):
+    """True for a repo-relative path that a tracked doc's cited folder leaves out: the stamp file and what
+    citations skip, which change with the docs themselves. It is in no folder record and is no change of one."""
+    return p == left_names(ctx)[0] or is_doc_path(ctx, p, ())
 
 
 def is_adr(ctx, d):
@@ -987,17 +1031,20 @@ def adr_info(ctx, folder):
 def stale_docs(ctx, judged, floor):
     """[{doc, paths, commits}] from [(doc, its commits newest first without pure renames, live cited paths)].
     One log of every commit after the docs' first commits, indexed per cited path; a commit counts for a path
-    when it is not an ancestor of any of the path's bases (first, floor, last commit of the doc and the path)."""
+    when it changes a file that is not left_out and it is not an ancestor of any of the path's bases (first,
+    floor, last commit of the doc and the path; that last one may be a commit of left-out files)."""
     log = code_log(ctx, sorted({real[-1] for _, real, _ in judged}))
     wanted = set().union(*(live for _, _, live in judged))
-    touches = {}
+    touches, changes = {}, {}  # per cited path: every commit under it; those that change a file not left out
     for sha, _, files in log:
         for f in files:
-            parts = f.split("/")
+            parts, counts = f.split("/"), not left_out(ctx, f)
             for i in range(1, len(parts) + 1):
                 k = "/".join(parts[:i])
                 if k in wanted:
                     touches.setdefault(k, set()).add(sha)
+                    if counts:
+                        changes.setdefault(k, set()).add(sha)
     plans, bases = [], set()
     for drel, real, live in judged:
         for p in sorted(live):
@@ -1017,7 +1064,7 @@ def stale_docs(ctx, judged, floor):
     stale = {}
     for drel, p, b in plans:
         bm = sum(bit[x] for x in b)
-        hits = {c for c in touches[p] if not anc.get(c, 0) & bm}
+        hits = {c for c in changes.get(p, ()) if not anc.get(c, 0) & bm}
         if hits:
             paths, commits = stale.setdefault(drel, (set(), set()))
             paths.add(p)
@@ -1028,7 +1075,7 @@ def stale_docs(ctx, judged, floor):
 # ---------- acks, staged docs and local docs ----------
 
 def load_acks(ctx):
-    """{doc key: {sha, date, paths}} from <home>/.acks.json; {} when there is none."""
+    """{doc key: {paths[, sha, date, repos]}} from <home>/.acks.json; {} when there is none."""
     try:
         data = json.loads((ctx.home / ACKS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1104,6 +1151,26 @@ def object_ids(ctx, rev, cites):
             r = rows[n] if n < len(rows) else " missing"
             res[c] = None if r.endswith((" missing", " ambiguous")) or " " not in r else r.split()[0]
     return res
+
+
+def folder_files(ctx, c, rev):
+    """{file path relative to the cited folder c: object id} of the files git tracks under it at rev, subfolders
+    included (a submodule: its commit id); {} when c is no folder there."""
+    loc = locate(ctx, c)
+    if not loc:
+        return {}
+
+    def listing():
+        rows = (r.split("\t", 1) for r in (git(loc[0], "ls-tree", "-r", "-z", rev) or "").split("\0") if r)
+        return {path: meta.split()[2] for meta, path in rows}
+    pre = f"{loc[1]}/" if loc[1] else ""
+    files = cached(ctx, ("files", loc[0], rev), listing)
+    return {f[len(pre):]: i for f, i in files.items() if f.startswith(pre)}
+
+
+def tracked_map(ctx, c, files):
+    """What a tracked entry records of the cited folder c (files: folder_files): all but the left_out ones."""
+    return {f: i for f, i in files.items() if not left_out(ctx, posixpath.join(c, f))}
 
 
 def ack_base(ctx, folder, ack):
@@ -1350,7 +1417,16 @@ def status(ctx, a):
     for d, cites, tracked, live, ack in entries:
         drel, lab, conf = ctx.vrel(d), ctx.label(d), ctx.key(d) in confirmed
         ap, bl = paths_of(ack), baseline.get(ctx.key(d))
-        current = set(live) if conf else {p for p in live if p in ap and head.get(p) and ap[p] == head[p]}
+        def covered_at_head(p):
+            files = folder_files(ctx, p, "HEAD")  # empty: p is no folder at HEAD
+            return bool(files), tracked_map(ctx, p, files)
+
+        def same(p):
+            if not isinstance(ap[p], dict):
+                return ap[p] == head[p]
+            is_folder, files = cached(ctx, ("covered", p), lambda: covered_at_head(p))
+            return is_folder and tracked_map(ctx, p, ap[p]) == files
+        current = set(live) if conf else {p for p in live if p in ap and head.get(p) and same(p)}
         if bl is not None:  # confirmed by the task: judged from its baseline (stage or stage --ack time) only
             stale, commits, gone = judge_baseline(ctx, cites, live, bl, head)
             current = live - stale
@@ -1374,8 +1450,8 @@ def status(ctx, a):
         judged.append((drel, [s for s, pure in hist if not pure] or [hist[-1][0]], live - current))
     found_gone = gone_paths(ctx, gone_q)
     res["gone"] += [{"doc": d, "path": p} for d, ps, _ in gone_q for p in ps if (d, p) in found_gone]
-    if judged:
-        res["stale"] += stale_docs(ctx, judged, floor)
+    by_history = stale_docs(ctx, judged, floor) if judged else []
+    res["stale"] += by_history
     res["stale"].sort(key=lambda e: e["doc"])
     if base:
         if base == "ROOT":
@@ -1420,11 +1496,12 @@ def status(ctx, a):
     res["verdict"] = "MISSING" if not ctx.home.is_dir() else ("STALE" if count else "OK")
     if since:
         changed = task_paths(ctx, since)
-        hit = lambda paths: any(inside(f, p) for p in paths for f in changed)
+        hit = lambda paths, files: any(inside(f, p) for p in paths for f in files)
+        covered = [f for f in changed if not left_out(ctx, f)] if by_history else []
         for e in res["stale"]:
-            e["task"] = hit(e["paths"])
+            e["task"] = hit(e["paths"], covered if e in by_history else changed)
         for g in res["gone"]:
-            g["task"] = hit([g["path"]])
+            g["task"] = hit([g["path"]], changed)
         res["task_count"] = sum(e["task"] for e in res["stale"] + res["gone"])
         res["earlier_count"] = len(res["stale"]) + len(res["gone"]) - res["task_count"]
     return res
@@ -1501,7 +1578,9 @@ def doc_path(ctx, value, home_only=False):
 def ack_entries(ctx, docs, rev, docs_file=None, texts=None):
     """{doc key: {sha, date, paths[, repos]}}: for each doc, the object id at rev of every live path it cites (GONE:
     a path rev does not hold that is on the disk). A tracked doc's citations are read at rev. A workspace
-    (--workspace) acks at each repo's HEAD: sha "", repos {repo folder: its HEAD sha12}. No git: sha "", no path."""
+    (--workspace) acks at each repo's HEAD: sha "", repos {repo folder: its HEAD sha12}. No git: sha "", no path.
+    A tracked doc inside the repo (no staged text, no local home) gets {paths} alone, a cited folder as
+    tracked_map: no line of the committed stamp file changes unless what it records did."""
     if not docs:
         return {}
     sha, date, full = "", datetime.date.today().isoformat(), None
@@ -1516,8 +1595,10 @@ def ack_entries(ctx, docs, rev, docs_file=None, texts=None):
     doc_rels = {ctx.vrel(d) for d in set(doc_set(ctx, docs_file)) | set(docs)}
     out = {}
     for d in docs:
+        local = ctx.home_local and inside(d.as_posix(), ctx.home.as_posix())
+        tracked = bool(full) and not ctx.workspace and texts is None and not ctx.outside(d) and not local
         text = (texts or {}).get(d)
-        if text is None and full and not ctx.outside(d) and not (ctx.home_local and inside(d.as_posix(), ctx.home.as_posix())):
+        if text is None and full and not ctx.outside(d) and not local:
             text = git(ctx.repo, "show", f"{full}:{ctx.prefix}{rel(ctx.repo, d)}")
         text = text if text is not None else d.read_text(encoding="utf-8", errors="replace")
         cites = {p for p in citations(text, ctx.vrel(d)) if not is_doc_path(ctx, p, doc_rels)}
@@ -1527,7 +1608,12 @@ def ack_entries(ctx, docs, rev, docs_file=None, texts=None):
             cites = set()
         live = sorted(p for p in cites if at_rev(ctx, p, rev) or on_disk(ctx, p))
         ids = object_ids(ctx, rev, live)
-        e = {"sha": sha, "date": date, "paths": {p: ids.get(p) or "GONE" for p in live}}
+        paths = {p: ids.get(p) or "GONE" for p in live}
+        if tracked:
+            found = {p: folder_files(ctx, p, rev) for p in paths}  # empty: a file, or not at rev
+            e = {"paths": {p: tracked_map(ctx, p, found[p]) if found[p] else i for p, i in paths.items()}}
+        else:
+            e = {"sha": sha, "date": date, "paths": paths}
         if ctx.workspace:
             e["repos"] = {repo_key(ctx, f): (git(f, "rev-parse", "HEAD") or "").strip()[:12]
                           for f in sorted({locate(ctx, p)[0] for p in live})}
@@ -1630,6 +1716,150 @@ def cmd_stage(ctx, a):
             record_baseline(ctx, root, list(dict.fromkeys(checked)))
     except OSError as e:
         raise Fail(f"cannot stage in {root}: {e}")
+
+
+BLOCK_RE = re.compile(r"^FILE:[ \t]*(?P<file>[^\n]+?)[ \t]*\nANCHOR:[ \t]*(?P<anchor>[^\n]+?)[ \t]*\nREPLACE-WITH:[ \t]*\n(?P<text>.*?)\n?^WHY:[^\n]*$",
+                      re.M | re.S)
+
+
+def read_proposals(path):
+    """(doc, [(anchor, text)], why not) of one doc check's file. No edits and no reason: no updates required."""
+    try:
+        text = Path(path).read_text(encoding="utf-8").replace("\r\n", "\n")
+    except OSError as e:
+        raise Fail(f"--apply {path}: {e}")
+    m = re.search(r"^DOC:[ \t]*(.+?)[ \t]*$", text, re.M)
+    if not m:
+        raise Fail(f"--apply {path}: no DOC: line")
+    doc, body = m.group(1).strip("`"), text[m.end():]
+    blocks = list(BLOCK_RE.finditer(body))
+    rest = BLOCK_RE.sub("", body).strip()
+    if not blocks:
+        return doc, [], None if re.match(r"DOCS: no updates required\b", rest) else "not in the proposal form"
+    if re.search(r"^MORE:", rest, re.M):
+        return doc, [], "more than 8 proposals"
+    if rest.strip("`\n "):
+        return doc, [], "text outside the proposal form"
+    for b in blocks:
+        if b["file"].strip("`") != doc:
+            return doc, [], f"a block for {b['file']}"
+        if re.match(r'"?append to\b', b["anchor"], re.I):
+            return doc, [], f"anchor: {b['anchor']}"
+        if re.search(r"^(FILE|ANCHOR|REPLACE-WITH):", b["text"], re.M):
+            return doc, [], "a block with no WHY line"
+    return doc, [(b["anchor"], b["text"]) for b in blocks], None
+
+
+def edit_doc(raw, edits):
+    """The doc's bytes with each anchor line replaced, or (None, why). Its newline style is kept."""
+    text = raw.decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+    spots = {}
+    for anchor, new in edits:
+        hits = [i for i, x in enumerate(lines) if x.strip() == anchor.strip()]
+        if len(hits) != 1:
+            return None, f"anchor {'not found' if not hits else 'on ' + str(len(hits)) + ' lines'}: {anchor}"
+        if hits[0] in spots:
+            return None, f"two proposals for one line: {anchor}"
+        spots[hits[0]] = new
+    return nl.join(y for i, x in enumerate(lines) for y in ((spots[i].split("\n") if spots[i] else []) if i in spots else [x])).encode("utf-8"), None
+
+
+def cmd_deliver(ctx, a):
+    local = ctx.home_local
+    if local and not a.task_dir:
+        raise Fail("a LOCAL home needs --task-dir")
+    if not local and git(ctx.repo, "status", "--porcelain", "--untracked-files=no") != "":
+        raise Fail(f"{ctx.repo} is not a clean git tree")
+    root = stage_root(ctx, a) if local else None
+    todo, confirmed, back, seen, done, landed = [], [], [], set(), [], []
+    for f in a.apply:  # every doc is read and judged before the first write
+        doc, edits, why = read_proposals(f)
+        p = doc_path(ctx, doc, local)
+        if p in seen:
+            raise Fail(f"two files for {doc}")
+        seen.add(p)
+        if re.search(r"^APPLIED: \S+\s*\Z", Path(f).read_text(encoding="utf-8"), re.M):
+            done.append(doc)
+            continue
+        staged = root / "new" / ctx.key(p) if local else None
+        source = staged if local and staged.exists() else p
+        if not why and not source.is_file():
+            why = "no such doc"
+        if not why and not local and git(ctx.repo, "ls-files", "--error-unmatch", "--", str(p)) is None:
+            why = "not a tracked file of this repo"  # a rollback could not bring it back
+        if not why and edits and any(inside(p.as_posix(), x.as_posix()) for x in ctx.adrs):
+            why = "an ADR"
+        if not why and edits:
+            try:
+                new, why = edit_doc(source.read_bytes(), edits)
+            except UnicodeDecodeError:
+                why = "not UTF-8"
+        if why:
+            back.append((doc, why))
+        elif edits:
+            todo.append((doc, p, new, len(edits)))
+            landed.append(f)
+        else:
+            confirmed.append((doc, p))
+            landed.append(f)
+    if todo or confirmed:
+        paths = [str(p) if ctx.outside(p) else rel(ctx.repo, p) for _, p, *_ in todo] or [rel(ctx.repo, ctx.home / ".acks.json")]
+        if not local:
+            r = subprocess.run([*shlex.split(a.bars), "--paths", *paths], capture_output=True, text=True, encoding="utf-8")
+            if not r.stdout.startswith("BARS: NONE"):
+                raise Fail(f"not a doc-only change ({(r.stdout or r.stderr or 'no answer').strip().splitlines()[0]}): {' '.join(paths)}")
+    head = ""
+    stage = lambda **kw: cmd_stage(ctx, argparse.Namespace(**{**vars(a), "doc": None, "ack": None, "delete": None, "new": False, **kw}))
+    with contextlib.redirect_stdout(io.StringIO()):  # stage prints its own lines
+        if local:
+            if todo:
+                stage(doc=[str(p) for _, p, *_ in todo])
+                for _, p, new, _ in todo:
+                    (root / "new" / ctx.key(p)).write_bytes(new)
+                stage(doc=[str(p) for _, p, *_ in todo])  # the baseline, read from the edited copy
+            if confirmed:
+                stage(ack=[str(p) for _, p in confirmed])
+        elif todo or confirmed:
+            start, acks = git(ctx.repo, "rev-parse", "HEAD").strip(), ctx.home / ".acks.json"
+            old_acks = acks.read_bytes() if acks.is_file() else None
+
+            def commit(message, *files):
+                if git(ctx.repo, "add", "--", *files) is None:
+                    raise Fail(f"git add {' '.join(files)} failed")
+                if git(ctx.repo, "diff", "--cached", "--quiet") is None:
+                    r = subprocess.run(["git", "-C", str(ctx.repo), "commit", "-q", "-m", message, *a.commit_arg], capture_output=True,
+                                       text=True, stdin=subprocess.DEVNULL)
+                    if r.returncode:
+                        raise Fail(f"git commit failed: {(r.stderr or r.stdout).strip()[:300]}")
+            try:
+                if todo:
+                    for _, p, new, _ in todo:
+                        p.write_bytes(new)
+                    commit(a.message, *[str(p) for _, p, *_ in todo])
+                write_acks(ctx, [p for _, p, *_ in todo] + [p for _, p in confirmed], "HEAD")
+                commit(a.ack_message, str(acks))
+            except (Fail, OSError) as e:  # all or nothing: the tree was clean, so this drops only our own edits
+                git(ctx.repo, "reset", "-q", "--hard", start)
+                if old_acks is not None:
+                    acks.write_bytes(old_acks)
+                else:
+                    acks.unlink(missing_ok=True)
+                raise Fail(f"nothing delivered: {e}")
+            head = "  HEAD: " + git(ctx.repo, "rev-parse", "HEAD").strip()
+    for f in landed:
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(f"\nAPPLIED: {head.split()[-1] if head else 'staged'}\n")
+    for doc in done:
+        print(f"ALREADY {doc}")
+    for doc, _, _, n in todo:
+        print(f"DELIVERED {doc} {n}")
+    for doc, _ in confirmed:
+        print(f"CONFIRMED {doc}")
+    for doc, why in back:
+        print(f"FALLBACK {doc}: {why}")
+    print(f"DELIVER: OK {len(todo)} CONFIRMED {len(confirmed)} FALLBACK {len(back)}{head}")
 
 
 def diff_lines(a_text, b_text, a_name, b_name):
@@ -2330,6 +2560,17 @@ def main(argv=None):
     s.add_argument("--worktree", action="append")
     s.add_argument("--layer", choices=tuple(LAYERS))
     s.set_defaults(fn=cmd_stage)
+    s = sub.add_parser("deliver", parents=[common])
+    s.add_argument("--apply", action="append", required=True)
+    s.add_argument("--bars", required=True)
+    s.add_argument("--message", required=True)
+    s.add_argument("--ack-message", default="docs: confirm docs current")
+    s.add_argument("--commit-arg", action="append", default=[])
+    s.add_argument("--task-dir")
+    s.add_argument("--workspace")
+    s.add_argument("--worktree", action="append")
+    s.add_argument("--layer", choices=tuple(LAYERS))
+    s.set_defaults(fn=cmd_deliver)
     s = sub.add_parser("staged", parents=[common])
     s.add_argument("--task-dir", required=True)
     s.add_argument("--diff", action="store_true")

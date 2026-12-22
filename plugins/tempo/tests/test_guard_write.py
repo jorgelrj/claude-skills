@@ -53,6 +53,11 @@ class Denied(unittest.TestCase):
                     ".tempo/T-002/qa/hypotheses.md"):
             self.assertEqual(self.no("tempo:investigator", rel), "investigator", rel)
 
+    def test_a_scout_writes_only_its_reply(self):
+        self.assertIsNone(self.no("tempo:scout", ".tempo/T-001/explore/CODE-PATHS.md"))
+        for rel in ("src/app.py", ".tempo/T-001/task.md", "explore/CODE-PATHS.md", ".tempo/T-001/explore/../spec.md"):
+            self.assertEqual(self.no("tempo:scout", rel), "scout", rel)
+
     def test_relative_path_reads_from_cwd(self):
         self.assertIsNone(guard.denied("tempo:qa", ".tempo/T-001/qa-r1.md", str(self.repo)))
         self.assertEqual(guard.denied("tempo:qa", "lib/a.dart", str(self.repo)), "qa")
@@ -93,7 +98,7 @@ class Hook(unittest.TestCase):
         out = json.loads(self.hook("tempo:reviewer", src))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn(".tempo/<task-id>/review/*", out["permissionDecisionReason"])
-        self.assertIn("nowhere", json.loads(self.hook("tempo:scout", task / "context.md"))["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn(".tempo/<task-id>/explore/*", json.loads(self.hook("tempo:scout", task / "context.md"))["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(self.hook("tempo:reviewer", task / "review" / "security-r1.md"), "")
         self.assertEqual(self.hook("tempo:builder", src), "")
         self.assertEqual(self.hook(None, src), "")  # the main session

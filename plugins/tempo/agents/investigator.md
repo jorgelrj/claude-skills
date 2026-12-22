@@ -43,7 +43,7 @@ Reply: `INVESTIGATION: <path>  CHECK: PASS|FAIL`, `ANSWERS: <facts> FACT, <infer
 ## Rules
 - You SHALL NOT edit source files. In a TEMPO session the `guard_write.py` hook refuses your Write anywhere but `.tempo/<task-id>/hypotheses.md` and `.tempo/<task-id>/investigation.md`.
 - Bash is read-only. You SHALL NOT run migrations, deploys or commands that write outside the task folder.
-- You MAY run the existing test suite for the area to see its current state.
+- You MAY run one existing test file for the area to see its current state, never a whole suite.
 
 ## Reply
 - `HYPOTHESES: <path>  CHECK: PASS|FAIL`

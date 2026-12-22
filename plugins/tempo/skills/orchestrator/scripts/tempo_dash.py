@@ -174,7 +174,8 @@ def model(aid):
     if aid not in MODELS:
         if aid not in META and time.time() - SCANNED[0] > 30:  # a new agent's metadata: scan again, at most every 30 s
             SCANNED[0] = time.time()
-            for f in glob.glob(str(Path.home() / ".claude/projects/*/*/subagents/agent-*.meta.json")):
+            config = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+            for f in glob.glob(os.path.join(glob.escape(config), "projects/*/*/subagents/agent-*.meta.json")):
                 META[Path(f).name[6:-10]] = f
         try:
             meta = json.loads(text(META[aid]))

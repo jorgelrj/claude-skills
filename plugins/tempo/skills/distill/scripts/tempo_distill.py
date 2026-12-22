@@ -381,7 +381,8 @@ def fleet_block(d, s):
             continue
         try:
             subprocess.run([sys.executable, str(FLEET), "status", k, "--json"], capture_output=True, text=True,
-                           timeout=120, stdin=subprocess.DEVNULL)
+                           timeout=120, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "TEMPO_FLEET_SCOPE": "all"})  # --repo may be another project's
         except (OSError, subprocess.TimeoutExpired):
             pass
         after = status(k)

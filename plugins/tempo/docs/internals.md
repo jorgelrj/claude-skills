@@ -16,7 +16,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 
 ## Models
 
-Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
+Each agent's model is set in its frontmatter: `opus` for the architect, investigator, reproducer, reviewer, verifier and QA; `sonnet` for triage, scout, builder and integrator. The orchestrator passes `sonnet` only where it names an override (orchestrator §5.8): the architect in S and M and on an L amend with only LOW notes, the correctness and spec reviewers in S and M on diffs of 150 lines or fewer, the per-order reviewer, and the verifier on 3 candidates or fewer with none HIGH, on an all-LOW round, and in mode AUDIT. The investigator, reproducer, security reviewer and QA stay on Opus.
 
 ### Agent effort
 
@@ -34,7 +34,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 
 ### The review audit's agent check
 
-`reviews` counts a lens as run only when an `agent start` event wrote its raw findings file (its `--output` is `review/<lens>-<round>.md`; an older event that recorded the Agent tool's live output file is read by its `reviewer-<name>` label instead, and `agent start` now refuses such an output for a reviewer) with an agent id found as `~/.claude/projects/*/*/subagents/agent-<id>.meta.json` (`TEMPO_SUBAGENTS` overrides the folder), or that an earlier `agent start`, `agent done` or `reviews --record` found there and kept in `state.json` `agents_seen` (by the id's first word: an older reviewer event's id carries its lens after a space): Claude Code deletes old sessions' metadata, and a review that ran stays counted after that cleanup. When the machine keeps no such metadata at all, it prints `NOTE: AGENTS: UNVERIFIED` and does not fail. Rounds are ordered by the findings files' times, since `rN`, `ciN` and `qaM` rounds share no counter. The head check tolerates rebases: a path counts as unreviewed only when the task's own changed lines for it differ between the reviewed range and the current one, and doc-only paths are left out.
+`reviews` counts a lens as run only when an `agent start` event wrote its raw findings file (its `--output` is `review/<lens>-<round>.md`; an older event that recorded the Agent tool's live output file is read by its `reviewer-<name>` label instead, and `agent start` now refuses such an output for a reviewer) with an agent id found as `~/.claude/projects/*/*/subagents/agent-<id>.meta.json` (`CLAUDE_CONFIG_DIR` moves `~/.claude`; `TEMPO_SUBAGENTS` overrides the `projects` folder), or that an earlier `agent start`, `agent done` or `reviews --record` found there and kept in `state.json` `agents_seen` (by the id's first word: an older reviewer event's id carries its lens after a space): Claude Code deletes old sessions' metadata, and a review that ran stays counted after that cleanup. When the machine keeps no such metadata at all, it prints `NOTE: AGENTS: UNVERIFIED` and does not fail. Rounds are ordered by the findings files' times, since `rN`, `ciN` and `qaM` rounds share no counter. The head check tolerates rebases: a path counts as unreviewed only when the task's own changed lines for it differ between the reviewed range and the current one, and doc-only paths are left out.
 
 ## What a task folder holds
 
@@ -42,11 +42,12 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 |---|---|---|
 | `state.json`, `state.md`, `events.jsonl` | `tempo_state.py` | stage, status, stage log, counters, agents in flight, PRs, history |
 | `task.md` | triage | the Task Card: type, clarity, lane, sources, Done-when steps, questions |
+| `prompts/` | `tempo_prompt.py`, orchestrator | each agent's prompt, and the facts they share (`common.json`) |
 | `explore/<LENS>.md`, `context.md` | scouts, orchestrator | files a change could touch, existing code that already does part of it |
 | `hypotheses.md`, `repro.md` | investigator, reproducer | bug hypotheses; the failing test and root cause |
 | `spec.md`, `explain.md`, `plan.md` | architect, orchestrator | criteria, design, state model; the plain-words explanation; the cross-repo or plan-only plan |
 | `wo-NN.md`, `report-NN.md` | architect, builders | Work Orders and their reports |
-| `integration.md` | integrator | merge result and the bars it ran |
+| `integration.md` | `tempo_integrate.py`, integrator | merge result and the bars it ran |
 | `review/<lens>-rN.md`, `findings-rN.md` | reviewers, verifier | raw and verified findings per round |
 | `qa-rN.md`, `qa/` | QA | the QA report per round, evidence |
 | `esc-N.md`, `decisions.md` | orchestrator, `tempo_state.py decide` | each stop and its answer; what autopilot accepted |
@@ -61,12 +62,12 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | Agent | Role |
 |---|---|
 | `agents/triage.md` | Classifies the request (feature, known bug, user-feedback bug), checks clarity, sizes it S, M or L, picks the route, writes the Task Card. |
-| `agents/scout.md` | Read-only explorer for one lens (CODE-PATHS, DATA-MODEL, PATTERNS-AND-TESTS, CONSUMED-BEHAVIOUR, CROSS-REPO); several run in parallel. |
+| `agents/scout.md` | Explores through one lens (CODE-PATHS, DATA-MODEL, PATTERNS-AND-TESTS, CONSUMED-BEHAVIOUR, CROSS-REPO) and writes only its `explore/` file; several run in parallel. |
 | `agents/investigator.md` | Turns user feedback about a bug into facts, signals and ranked, testable hypotheses (mode HYPOTHESES); answers closed questions about the code with evidence for `/tempo:investigate` (mode QUESTIONS). Has no Edit tool. |
-| `agents/reproducer.md` | Writes the failing test that shows a bug, then the root cause and the bug's criteria. |
+| `agents/reproducer.md` | Goes from a bug report to its root cause in one run (mode BUG): the hypotheses when the report is user feedback, the failing test, then the cause and the bug's criteria. |
 | `agents/architect.md` | Writes the Spec, cuts it into Work Orders (or stacked slices), writes the cross-repo plan, and amends any of them. |
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
-| `agents/integrator.md` | Merges the Work Order branches into the task branch and runs the bars; rebases onto a newer base; folds fixups before the PR. |
+| `agents/integrator.md` | Merges the Work Order branches into the task branch and runs the bars, when `tempo_integrate.py` hands the integrate over; rebases onto a newer base. |
 | `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
 | `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before GATE-PR. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
@@ -95,6 +96,10 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_procs.py` | starts and tracks long-lived processes, tears a task down, sweeps for leftovers, the task registry |
 | `orchestrator/scripts/tempo_stale.py` | finds tasks nobody will resume, drops them with their children, archives and revives them |
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
+| `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, and refuses one that lacks something the role needs |
+| `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word; each in exactly one order |
+| `orchestrator/scripts/tempo_integrate.py` | the simple integrate (one order, or a fast-forward chain) without an agent; hands over a conflict, a red run, an advisory target or an ADR |
+| `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops |
 | `orchestrator/scripts/tempo_baseline.py` | which platform-target tests already fail on the base commit |
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR's checks, reviews and comments, collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
@@ -112,7 +117,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_os.py` | the calls that differ between macOS, Linux and native Windows |
 | `config/scripts/tempo_config.py` | checks, merges and renders the config: names, commands, bars, targets, QA surfaces, setup, docs, tickets, sync |
 | `document-standard/scripts/check_doc.py` | the structure check of handoff documents |
-| `docs/scripts/tempo_docs.py` | stale, gone and broken docs (and which a task caused), moves, ADR numbers and index, the docs stamp and acks, a local home's staged docs and their apply at the merge |
+| `docs/scripts/tempo_docs.py` | stale, gone and broken docs (and which a task caused), moves, ADR numbers and index, the docs stamp and acks, a delivery's edits (`deliver`), a local home's staged docs and their apply at the merge |
 | `distill/scripts/tempo_distill.py` | `.tempo/rules.md` (`rules edit N` rewrites one in place), each session's corrections and `## Learned` lines, and which session folders may be archived or deleted |
 
 ## Layout

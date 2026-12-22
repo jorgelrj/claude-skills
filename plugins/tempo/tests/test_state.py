@@ -409,6 +409,49 @@ class Watch(Base):
         self.state("agent", "done", "a1")
         self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {out}\n")
 
+    def test_several_agents_in_one_watch(self):
+        self.init()
+        files = [self.tmp / f"{x}.output" for x in "ab"]
+        for f, aid in zip(files, "ab"):
+            f.write_text("x")
+            self.state("agent", "start", aid, "--label", f"scout-{aid}", "--output", f".tempo/T-001/explore/{aid}.md")
+        extra = ["--file", files[1], "--agent", "a", "--agent", "b"]
+        p = self.watch(files[0], 30, *extra)
+        time.sleep(0.6)
+        self.state("agent", "done", "a")
+        time.sleep(0.8)
+        self.assertIsNone(p.poll())  # b still runs
+        self.state("agent", "done", "b")
+        self.assertEqual(p.communicate(timeout=10)[0], f"DONE: {files[0]}\nDONE: {files[1]}\n")
+        self.state("agent", "start", "a", "--label", "scout-a", "--output", ".tempo/T-001/explore/a.md")
+        out = self.watch(files[0], 1, *extra).communicate(timeout=10)[0]
+        self.assertIn(f"STALL: {files[0]}", out)
+        self.assertIn(f"UNWATCHED: {files[1]}", out)
+
+    def test_several_agents_start_from_their_prompt_records(self):
+        self.init()
+        (self.d / "prompts").mkdir()
+        for x in ("scout-A", "scout-B"):
+            (self.d / "prompts" / f"{x}.json").write_text(json.dumps(
+                {"label": x, "output": f"{self.d}/explore/{x[-1]}.md", "prompt": f"{self.d}/prompts/{x}.md"}))
+        self.state("agent", "start", "scout-A=a1", "scout-B=b2")
+        st = json.loads((self.d / "state.json").read_text())
+        self.assertEqual({k: v["label"] for k, v in st["agents"].items()}, {"a1": "scout-A", "b2": "scout-B"})
+        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["id"], e["label"]) for e in events if e["ev"] == "agent"], [("a1", "scout-A"), ("b2", "scout-B")])
+        self.state("agent", "done", "a1", "b2")
+        self.assertEqual(json.loads((self.d / "state.json").read_text())["agents"], {})
+        for bad in (["scout-C=c3"], ["c3", "d4", "--label", "x", "--output", "y.md"]):
+            r = subprocess.run(self.cmd("agent", "start", *bad), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_a_finished_order_takes_its_builder_off_the_list(self):
+        self.init()
+        self.state("agent", "start", "a1", "--label", "builder-WO-01", "--output", ".tempo/T-001/report-01.md")
+        self.state("agent", "start", "a2", "--label", "builder-WO-02", "--output", ".tempo/T-001/report-02.md")
+        self.state("wo", "WO-01", "--status", "DONE")
+        self.assertEqual(list(json.loads((self.d / "state.json").read_text())["agents"]), ["a2"])
+
     def test_stall_gone_and_a_busy_file(self):
         self.init()
         out = self.tmp / "agent.output"
@@ -792,6 +835,363 @@ class Explain(Base):
                                     "--why", "w", "--from", "explain.md"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("does not accept GATE-EXPLAIN", r.stderr)
+
+
+class PauseRequests(Base):
+    """#258: a fleet worker parks itself when its fleet record carries a pause."""
+
+    KEY = "K-1"
+
+    def setUp(self):
+        super().setUp()
+        self.env["TEMPO_FLEET"] = self.KEY
+        self.repo = self.tmp / "repo"
+        self.rec = self.tmp / "cache" / "fleet" / f"{self.KEY}.json"
+        self.rec.parent.mkdir(parents=True)
+
+    def fleet_rec(self, pause=True, **fields):
+        rec = {"key": self.KEY, "status": "RUNNING", "cwd": str(self.repo), "moves": 0, **fields}
+        if pause:
+            rec["pause"] = pause if isinstance(pause, dict) else {"at": 100.5, "by": "you"}
+        self.rec.write_text(json.dumps(rec))
+
+    def record(self):
+        return json.loads(self.rec.read_text())
+
+    def pause(self, *extra, code=0):
+        return self.state("pause", *extra, code=code)
+
+    def test_every_step_command_prints_the_pause_line_last(self):
+        self.fleet_rec(pause={"at": 1.0, "by": "campaign:camp-1"})
+        out = self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                         "--base-commit", "abc")
+        for args in (("log", "TRIAGE", "task.md", "PASS", "--next", "go"), ("set", "--lane", "M"),
+                     ("agent", "start", "a1", "--label", "scout", "--output", "explore/x.md"), ("agent", "done", "a1"),
+                     ("wo", "WO-01", "--status", "ISSUED"), ("bump", "review"), ("bump", "review"),
+                     ("child", "api", "--drop"), None):
+            if args:
+                out = self.state(*args)
+            last = out.strip().splitlines()[-1]
+            self.assertTrue(last.startswith("PAUSE: "), (args, out))
+            self.assertIn("campaign camp-1", last)
+            self.assertIn(f"pause {self.d.as_posix()}", last)
+        self.assertNotIn("PAUSE:", self.state("show"))
+
+    def test_no_line_while_waiting_on_jorge_or_ended_and_wait_keeps_its_last_line(self):
+        self.fleet_rec()
+        self.init()
+        out = self.state("wait", "esc-1.md")
+        self.assertTrue(out.strip().splitlines()[-1].startswith("TEMPO WAITING:"), out)
+        self.assertNotIn("PAUSE:", self.state("set", "--lane", "M"))
+        self.state("wait", "--clear")
+        self.assertNotIn("PAUSE:", self.state("set", "--status", "ABORTED"))
+
+    def test_another_tasks_record_or_a_broken_one_is_no_pause(self):
+        self.init()
+        for rec in ({"task_dir": str(self.tmp / "other" / ".tempo" / "T-9")}, {"cwd": str(self.tmp / "elsewhere")}):
+            self.fleet_rec(**rec)
+            self.assertNotIn("PAUSE:", self.state("set", "--next", "go"), rec)
+        self.fleet_rec(task_dir=str(self.d), cwd=str(self.tmp / "elsewhere"))
+        self.assertIn("PAUSE:", self.state("set", "--next", "go"))
+        self.fleet_rec(pause=False)
+        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
+        self.rec.write_text("{not json")
+        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
+        self.rec.unlink()
+        self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
+
+    def refused(self, why):
+        before = (self.d / "state.json").read_text()
+        r = subprocess.run(self.cmd("pause"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual((self.d / "state.json").read_text(), before)
+
+    def test_refused_with_an_agent_in_flight_or_no_next_action(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        self.state("agent", "start", "a1", "--label", "scout-CODE", "--output", "explore/x.md")
+        self.refused("scout-CODE")
+        self.state("agent", "done", "a1")
+        self.state("log", "TRIAGE", "task.md", "PASS")  # log clears the next action
+        self.refused("Next action")
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
+        self.refused("watch")
+        self.state("set", "--next", "go", "--status", "WAITING-ON-JORGE")
+        self.refused("WAITING-ON-JORGE")
+
+    def child(self, *args):
+        d = self.tmp / "api" / ".tempo" / "T-001"
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), args[0], str(d), *map(str, args[1:])],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return d, r.stdout
+
+    def test_a_workspace_childs_agent_or_missing_next_action_refuses_the_parents_pause(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        cd, out = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                             "--base-commit", "abc", "--parent", self.d)
+        self.assertIn("PAUSE:", out)  # a child reads the record through its parent folder
+        self.state("child", "api", "--folder", cd)
+        self.child("set", "--next", "go")
+        self.child("agent", "start", "b1", "--label", "builder-api", "--output", "report-01.md")
+        self.refused("builder-api")
+        self.child("agent", "done", "b1")
+        self.child("log", "TRIAGE", "task.md", "PASS")
+        self.refused("Next action")
+        self.state("child", "api", "--drop")
+        self.assertIn("PAUSED:", self.pause())
+
+    def test_a_childs_pause_line_names_the_parent_and_the_child_does_not_park(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        cd, _ = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                           "--base-commit", "abc", "--parent", self.d)
+        self.state("child", "api", "--folder", cd)
+        _, out = self.child("set", "--next", "go on")
+        last = out.strip().splitlines()[-1]
+        self.assertTrue(last.startswith("PAUSE: "), out)
+        self.assertIn(f"`pause {self.d.resolve().as_posix()}`", last)
+        before = (cd / "state.json").read_text()
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "pause", str(cd)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"`pause {self.d.resolve().as_posix()}`", r.stderr)
+        self.assertNotIn("PAUSED:", r.stdout)
+        self.assertEqual((cd / "state.json").read_text(), before)
+        self.assertIn("PAUSED:", self.pause())
+
+    def folder(self, repo, *args, parent=None):
+        """A task folder of its own under <tmp>/<repo>, registered as its parent's child."""
+        d = self.tmp / repo / ".tempo" / "T-001"
+        self.at(d, "init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                "--base-commit", "abc", "--parent", parent or self.d)
+        self.at(parent or self.d, "child", repo, "--folder", d)
+        if args:
+            self.at(d, "set", *args)
+        return d
+
+    def at(self, d, *args, code=0):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), args[0], str(d), *map(str, args[1:])],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    WATCH = ("--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 8")
+
+    def test_a_parent_parks_while_one_child_is_in_a_ci_round_and_another_watches(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
+        self.folder("api", "--stage", "CI-WAIT", "--next", "CI round 1: build the fix WO-09")
+        self.folder("web", *self.WATCH)
+        self.assertIn("PAUSED:", self.pause())
+
+    def test_a_parent_whose_children_all_watch_keeps_the_watch(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
+        self.folder("api", *self.WATCH)
+        self.folder("web", "--stage", "CI-WAIT", "--next", "Workspace 6.8: mark the PR ready")
+        self.refused("keep the watch, do not park")
+
+    def test_a_ci_update_recorded_as_the_next_action_parks(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
+        self.refused("keep the watch, do not park")
+        self.state("set", "--next", "CI-WAIT: update PR 7")
+        self.assertIn("PAUSED:", self.pause())
+
+    def test_a_slice_of_a_workspace_child_keeps_the_top_task_from_parking_and_is_stopped_with_it(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        child = self.folder("api", "--next", "go")
+        cut = self.folder("api-s1", parent=child)
+        top = f"`pause {self.d.resolve().as_posix()}`"
+        out = self.at(cut, "agent", "start", "b1", "--label", "builder-WO-01", "--output", "report-01.md")
+        self.assertIn(top, out.strip().splitlines()[-1])
+        self.assertIn(top, self.at(cut, "pause", code=1))
+        self.refused("builder-WO-01")
+        self.at(cut, "agent", "done", "b1")
+        self.at(cut, "log", "TRIAGE", "task.md", "PASS")  # log clears the next action
+        self.refused("Next action")
+        self.at(cut, "set", "--next", "go")
+        pid = self.service(cut)
+        out = self.pause()
+        self.assertIn("PAUSED:", out)
+        end = time.time() + 10
+        while tempo_os.alive(pid) and time.time() < end:
+            time.sleep(0.1)
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                pass
+        self.assertFalse(tempo_os.alive(pid), out)
+
+    def service(self, d):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "start", "--task", str(d), "--label", "svc",
+                            "--", "sleep 60"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        row = json.loads((d / "procs.json").read_text())
+        pid = (row if isinstance(row, list) else row["procs"])[0]["pid"]
+        self.addCleanup(lambda: tempo_os.alive(pid) and tempo_os.kill(pid, force=True, group=True))
+        return pid
+
+    def test_pause_parks_stops_services_keeps_worktrees_and_renders(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "build the next part")
+        cd, _ = self.child("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                           "--base-commit", "abc", "--parent", self.d)
+        self.state("child", "api", "--folder", cd)
+        self.child("set", "--next", "go")
+        tree = self.tmp / "repo" / ".tempo" / "worktrees" / "kept-tree"
+        tree.mkdir(parents=True)
+        pids = [self.service(self.d), self.service(cd)]
+        out = self.pause()
+        self.assertTrue(out.strip().splitlines()[-1].startswith("PAUSED:"), out)
+        for pid in pids:
+            end = time.time() + 10
+            while tempo_os.alive(pid) and time.time() < end:
+                time.sleep(0.1)
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except OSError:
+                    pass
+            self.assertFalse(tempo_os.alive(pid), out)
+        self.assertTrue(tree.is_dir())
+        st = self.json()
+        self.assertEqual((st["status"], st["paused"]["pause"], st["paused"]["by"]), ("RUNNING", 100.5, "you"))
+        self.assertIn("Paused:", (self.d / "state.md").read_text())
+        self.state("set", "--status", "ABORTED")
+        self.assertNotIn("paused", self.json())
+
+    def test_a_withdrawn_pause_says_go_on(self):
+        self.fleet_rec(pause=False)
+        self.init()
+        self.state("set", "--next", "build the next part")
+        out = self.pause()
+        self.assertIn("withdrawn", out)
+        self.assertIn("build the next part", out)
+        self.assertNotIn("paused", self.json())
+
+    def test_clear_takes_its_own_pause_and_leaves_a_newer_one(self):
+        self.init()
+        self.state("set", "--next", "go")
+        self.assertEqual(self.pause("--clear").count("PAUSE:"), 0)  # nothing to clear
+        for status, at, kept in (("RUNNING", 100.5, False), ("RUNNING", 200.0, True), ("PAUSED", 200.0, False)):
+            self.fleet_rec()
+            self.pause()
+            self.fleet_rec(pause={"at": at, "by": "you"}, status=status)
+            out = self.pause("--clear")
+            self.assertNotIn("paused", self.json())
+            self.assertEqual("pause" in self.record(), kept, (status, at))
+            self.assertEqual("PAUSE:" in out, kept, out)
+
+    def test_clear_by_hand_lifts_the_pause_and_an_answer_keeps_it(self):
+        self.init()
+        self.state("set", "--next", "go")
+        for status, woke, at, kept in (("PAUSED", 100.5, 100.5, False), ("WAITING", None, 100.5, True),
+                                       ("RUNNING", 100.5, 100.5, True), ("RELAUNCH", 100.5, 100.5, True),
+                                       ("RUNNING", 7.0, 100.5, False), ("RUNNING", None, 200.0, True)):
+            self.fleet_rec()
+            self.pause()
+            self.fleet_rec(pause={"at": at, "by": "you"}, status=status, woke_pause=woke)
+            out = self.pause("--clear")
+            self.assertNotIn("paused", self.json())
+            self.assertEqual("pause" in self.record(), kept, (status, woke, at))
+            self.assertEqual("PAUSE:" in out, kept, out)
+
+    def test_parking_forgets_the_last_wake(self):
+        self.fleet_rec(woke_pause=100.5)
+        self.init()
+        self.state("set", "--next", "go")
+        self.pause()
+        self.assertIsNone(self.record()["woke_pause"])
+
+    PARKS = ("CI round 2: build the fix", "CI-WAIT: update PR 7", "CI-WAIT: read the PR reviews",
+             "CI-WAIT: follow-up F-1", "CI-WAIT: AUDIT answered -> push")
+    FINISH_FIRST = ("CI-WAIT: updating PR 7", "CI-WAIT: integrate the resolved paths of PR 7, then QA",
+                    "CI-WAIT: post QA r2 on PR 7 (3.12.2), then watch", "CI round 2: push, then post QA r2 (3.12.2)")
+
+    def test_at_ci_wait_a_task_parks_only_on_a_line_a_resume_continues(self):
+        self.fleet_rec()
+        self.init()
+        for line in self.PARKS:
+            self.state("set", "--stage", "CI-WAIT", "--next", line)
+            self.assertIn("PAUSED:", self.pause(), line)
+        for line in self.FINISH_FIRST:
+            self.state("set", "--stage", "CI-WAIT", "--next", line)
+            self.refused("finish that step first")
+            self.refused(line)
+        for line in self.PARKS + self.FINISH_FIRST:
+            self.state("set", "--stage", "BUILD", "--next", line)
+            self.assertIn("PAUSED:", self.pause(), line)
+
+    def test_a_childs_line_at_ci_wait_is_judged_the_same_way(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        api = self.folder("api", "--stage", "CI-WAIT", "--next", "go")
+        for line in self.PARKS:
+            self.at(api, "set", "--next", line)
+            self.assertIn("PAUSED:", self.pause(), line)
+        for line in self.FINISH_FIRST:
+            self.at(api, "set", "--next", line)
+            self.refused("child api: ")
+            self.refused("finish that step first")
+
+    def test_an_update_in_progress_in_one_child_keeps_the_workspace_from_parking(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
+        api = self.folder("api", "--stage", "CI-WAIT", "--next", "CI-WAIT: updating PR 7")
+        self.folder("web", "--stage", "CI-WAIT", "--next", "CI round 1: build the fix")
+        self.refused("child api: ")
+        self.at(api, "set", "--next", "CI-WAIT: update PR 7")
+        self.assertIn("PAUSED:", self.pause())
+        cut = self.folder("api-s1", "--stage", "CI-WAIT", "--next", "CI-WAIT: updating PR 8", parent=api)
+        self.refused("child api/api-s1: ")
+        self.at(cut, "set", "--next", "CI-WAIT: update PR 8")
+        self.assertIn("PAUSED:", self.pause())
+
+    def test_clear_without_a_mark_takes_a_message_off_and_lifts_nothing(self):
+        self.init()
+        self.state("set", "--next", "go")
+        self.fleet_rec(wakes_due=1)
+        out = self.pause("--clear")
+        self.assertIn(f"tempo_fleet.py resume {self.KEY}", out)
+        self.assertEqual((self.record().get("wakes_due"), "pause" in self.record()), (None, True))
+        out = self.pause("--clear")  # by hand, never parked
+        self.assertNotIn("tempo_fleet.py resume", out)
+        self.assertTrue("pause" in self.record())
+
+    def test_a_childs_clear_changes_nothing_on_the_record(self):
+        self.fleet_rec(wakes_due=1)
+        self.init()
+        api = self.folder("api", "--next", "go")
+        before = self.record()
+        self.at(api, "pause", "--clear")
+        self.assertEqual(self.record(), before)
+
+    def test_a_count_too_high_keeps_the_pause_once(self):
+        self.fleet_rec()
+        self.init()
+        self.state("set", "--next", "go")
+        self.pause()
+        self.fleet_rec(status="PAUSED", wakes_due=1)
+        self.assertIn("PAUSE:", self.pause("--clear"))
+        self.assertTrue("pause" in self.record())
+        self.pause()
+        self.fleet_rec(status="PAUSED")
+        self.assertNotIn("PAUSE:", self.pause("--clear"))
+        self.assertNotIn("pause", self.record())
 
 
 class Claim(Base):
@@ -1190,6 +1590,14 @@ Inputs: review files · Issued by: {by}
         self.full_round(1)
         self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
 
+    def test_tempo_subagents_wins_over_claude_config_dir(self):
+        other = self.tmp / "claude"
+        (other / "projects" / "p" / "s" / "subagents").mkdir(parents=True)
+        (other / "projects" / "p" / "s" / "subagents" / "agent-other.meta.json").write_text("{}")
+        self.env["CLAUDE_CONFIG_DIR"] = str(other)  # TEMPO_SUBAGENTS, set in setUp, holds the reviewers
+        self.full_round(1)
+        self.assertEqual(self.audit().strip().splitlines()[-1], "REVIEWS: OK")
+
     def test_a_missing_lens_fails(self):
         self.full_round(1, lenses=("correctness",))
         out = self.audit(code=1)
@@ -1232,6 +1640,15 @@ Inputs: review files · Issued by: {by}
         self.reviewer("r1", "spec", aid="made-up", known=False)
         self.findings("findings-r1")
         self.assertIn("MISSING: r1 spec (agent made-up unknown to this machine)", self.audit(code=1))
+
+    def test_the_subagent_records_are_read_from_the_config_dir_the_session_uses(self):
+        self.reviewer("r1", "correctness")
+        self.reviewer("r1", "spec", known=False)
+        self.findings("findings-r1")
+        self.env.pop("TEMPO_SUBAGENTS")
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp)  # its projects/ folder is self.projects
+        self.assertIn("MISSING: r1 spec (agent aspecr1 unknown to this machine)", self.audit(code=1))
+        self.assertNotIn("r1 correctness", self.audit(code=1))
 
     def test_a_lens_that_ran_outlives_the_cleanup_of_its_subagent_metadata(self):
         self.reviewer("r1", "correctness")

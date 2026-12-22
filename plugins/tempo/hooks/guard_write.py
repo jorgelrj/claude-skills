@@ -28,7 +28,7 @@ ALLOWED = {
     "reviewer": ["review/*"],
     "verifier": ["findings*"],
     "qa": ["qa*"],
-    "scout": [],
+    "scout": ["explore/*"],
     "investigator": ["hypotheses.md", "investigation.md"],  # read-only: it answers, it never fixes (orchestrator 3.3, 13)
 }
 

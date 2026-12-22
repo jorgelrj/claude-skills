@@ -2,7 +2,10 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -p test_docs.py -v
 """
+import contextlib
 import datetime
+import importlib.util
+import io
 import json
 import os
 import re
@@ -1241,6 +1244,234 @@ class LocalHome(Repo):
         self.assertEqual(self.lines("links", *self.H, "--scope", "packages/api"),
                          ["BROKEN packages/api/index.md:1 missing.md", "LINKS: BROKEN 1"])
         self.assertEqual(self.lines("links", *self.H)[-1], "LINKS: BROKEN 2")
+
+
+class TrackedStamp(Repo):
+    """The stamp file of a tracked home: each cited folder is recorded file by file, with no commit sha and no date."""
+
+    def stamped(self):
+        for name in ("a", "b", "sub/c"):
+            self.write(f"src/{name}.py", "0\n")
+        self.write("docs/index.md", "# Docs\n- [Arch](arch.md)\n")
+        self.write("docs/arch.md", "The code lives in `src/`; the entry is `src/a.py`.\n")
+        self.commit("base")
+        self.lines("stamp")
+        self.commit("docs: refresh")
+
+    def entry(self, home="docs"):
+        return json.loads(self.read(f"{home}/.acks.json"))["docs"]["arch.md"]
+
+    def oid(self, path):
+        return self.git("rev-parse", f"HEAD:{path}").strip()
+
+    def test_a_tracked_entry_holds_the_files_of_a_folder_and_no_commit(self):
+        self.stamped()
+        self.assertEqual(self.entry(), {"paths": {
+            "src": {n: self.oid(f"src/{n}") for n in ("a.py", "b.py", "sub/c.py")},
+            "src/a.py": self.oid("src/a.py")}})
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_a_cited_folder_that_holds_the_home_merges_clean_and_reads_current(self):
+        names = "abcdefghij"
+        for name in names:
+            self.write(f"pkg/src/{name}.py", "0\n")
+        self.write("pkg/docs/index.md", "# Docs\n- [Arch](arch.md)\n")
+        self.write("pkg/docs/arch.md", "The package is `pkg/`.\n")
+        self.commit("base")
+        home = ("--home", "pkg/docs")
+        status = lambda: self.lines("status", *home)[-1]
+        self.lines("stamp", *home)
+        self.commit("docs: refresh")
+        self.assertEqual(status(), "DOCS: OK")
+        self.lines("ack", *home, "--doc", "arch.md")
+        self.commit("docs: confirm docs current")
+        self.assertEqual(status(), "DOCS: OK")
+        entry = json.loads(self.read("pkg/docs/.acks.json"))["docs"]["arch.md"]
+        self.assertEqual(sorted(entry["paths"]["pkg"]), [f"src/{n}.py" for n in names])
+        for branch, name in (("one", "a"), ("two", "j")):
+            self.git("checkout", "-q", "-b", branch, "main")
+            self.write(f"pkg/src/{name}.py", "1\n")
+            self.commit(branch)
+            self.assertEqual(status(), "DOCS: STALE 1")
+            self.lines("ack", *home, "--doc", "arch.md")
+            self.commit("docs: confirm docs current")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--squash", "one")
+        self.commit("one (squashed)")
+        self.git("checkout", "-q", "two")
+        self.git("rebase", "-q", "main")  # raises on a conflict
+        self.assertEqual(status(), "DOCS: OK")
+
+    def test_a_folder_whose_files_are_all_left_out_is_an_empty_map(self):
+        self.write("pkg/docs/arch.md", "See `pkg/`.\n")
+        self.commit("base")
+        self.lines("ack", "--home", "pkg/docs", "--doc", "arch.md")
+        self.commit("docs: confirm docs current")
+        self.assertEqual(json.loads(self.read("pkg/docs/.acks.json"))["docs"]["arch.md"], {"paths": {"pkg": {}}})
+        self.assertEqual(self.lines("status", "--home", "pkg/docs")[-1], "DOCS: OK")
+
+    def holding(self, *adr):
+        """A home inside a cited folder: arch.md cites pkg/, lib.md cites lib/, both stamped."""
+        for path in ("pkg/src/a.py", "pkg/src/b.py", "lib/x.py"):
+            self.write(path, "0\n")
+        self.write("pkg/docs/index.md", "# Docs\n- [Arch](arch.md)\n- [Lib](lib.md)\n")
+        self.write("pkg/docs/arch.md", "The package is `pkg/`.\n")
+        self.write("pkg/docs/lib.md", "The library is `lib/`.\n")
+        self.commit("base")
+        args = ("--home", "pkg/docs", *adr)
+        self.lines("stamp", *args)
+        self.commit("docs: refresh")
+        return args
+
+    def change_lib_then_ack(self, args):
+        self.write("lib/x.py", "1\n")
+        self.commit("lib")
+        self.lines("ack", *args, "--doc", "lib.md")
+        self.commit("docs: confirm docs current")
+
+    def test_a_commit_of_only_the_stamp_file_is_no_change_of_the_folder_that_holds_it(self):
+        args = self.holding()
+        self.write("pkg/src/a.py", "1\n")
+        self.write("pkg/docs/arch.md", "The package is `pkg/`, edited.\n")
+        self.commit("code and doc")
+        self.assertEqual(self.lines("status", *args)[-1], "DOCS: OK")
+        self.change_lib_then_ack(args)
+        self.assertEqual(self.lines("status", *args)[-1], "DOCS: OK")
+        self.write("pkg/src/b.py", "1\n")
+        self.commit("code alone")
+        self.assertEqual(self.lines("status", *args)[-1], "DOCS: STALE 1")
+
+    def test_a_commit_of_only_an_area_adr_is_no_change_of_its_folder(self):
+        args = self.holding("--adr", "pkg/docs/adr", "--adr", "pkg/adr")
+        (self.repo / "pkg/docs/.acks.json").unlink()
+        self.commit("history alone judges")
+        self.write("pkg/adr/0001-x.md", "# ADR-0001 X\n")
+        self.commit("adr")
+        self.assertEqual(self.lines("status", *args)[-1], "DOCS: OK")
+
+    def test_a_stamp_only_commit_of_the_task_does_not_tag_a_folder_stale_before_it(self):
+        args = self.holding()
+        self.write("pkg/src/a.py", "1\n")
+        self.write("lib/x.py", "1\n")
+        base = self.commit("before the task")
+        self.lines("ack", *args, "--doc", "lib.md")
+        self.commit("docs: confirm docs current")
+        line = next(l for l in self.lines("status", *args, "--since", base) if l.startswith("STALE "))
+        self.assertIn("pkg/docs/arch.md <- pkg", line)
+        self.assertFalse(line.endswith(" TASK"), line)
+
+    def test_status_resolves_no_more_paths_for_a_larger_cited_folder(self):
+        spec = importlib.util.spec_from_file_location("tempo_docs_counted", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        calls, real = [], mod.rel
+        mod.rel = lambda repo, p: calls.append(p) or real(repo, p)
+
+        def count(files):
+            for n in range(files):
+                self.write(f"src/{n}.py", "0\n")
+            self.commit(f"{files} files")
+            self.lines("stamp")
+            self.commit("docs: refresh")
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(mod.main(["status", "--repo", str(self.repo)]), 0)
+            self.assertTrue(out.getvalue().endswith("DOCS: OK\n"), out.getvalue())
+            return len(calls)
+
+        self.write("docs/index.md", "# Docs\n- [Arch](arch.md)\n")
+        self.write("docs/arch.md", "The code lives in `src/`.\n")
+        self.assertEqual(count(2), count(50))
+
+    def test_a_cited_path_the_commit_lacks_stays_gone(self):
+        self.stamped()
+        self.write("docs/arch.md", "See `src/new.py`.\n")
+        self.commit("docs: cite")
+        self.write("src/new.py", "n\n")  # on the disk only
+        self.lines("ack", "--doc", "docs/arch.md")
+        self.assertEqual(self.entry()["paths"], {"src/new.py": "GONE"})
+
+    def test_a_file_changed_added_or_deleted_in_a_cited_folder_is_stale_until_acked(self):
+        self.stamped()
+        self.write("docs/arch.md", "The code lives in `src/`.\n")
+        self.commit("docs: folder only")
+        self.lines("ack", "--doc", "docs/arch.md")
+        self.commit("docs: confirm docs current")
+        for what, change in (("change", lambda: self.write("src/sub/c.py", "1\n")),
+                             ("addition", lambda: self.write("src/new.py", "1\n")),
+                             ("deletion", lambda: (self.repo / "src/b.py").unlink())):
+            with self.subTest(what):
+                change()
+                self.commit(what)
+                self.assertEqual(self.lines("status")[-1], "DOCS: STALE 1")
+                self.lines("ack", "--doc", "docs/arch.md")
+                self.commit("docs: confirm docs current")
+                self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_a_stamp_file_with_tree_ids_is_still_read(self):
+        self.write("src/a.py", "0\n")
+        self.write("docs/arch.md", "The code lives in `src/`.\n")
+        self.commit("base")
+        self.write("src/a.py", "1\n")
+        sha = self.commit("code")
+        self.assertIn("STALE docs/arch.md <- src (1 commits)", self.lines("status"))  # the history alone
+        old = {"version": 1, "docs": {"arch.md": {"sha": sha[:12], "date": "2026-01-01",
+                                                  "paths": {"src": self.oid("src")}}}}
+        self.write("docs/.acks.json", json.dumps(old))
+        self.assertEqual(self.lines("status")[-1], "DOCS: OK")
+
+    def test_a_local_home_and_a_moved_one_keep_the_commit_and_the_tree_id(self):
+        self.stamped()
+        self.lines("move", "--from", "docs", "--to", ".tempo/docs", "--local")
+        e = self.entry(".tempo/docs")
+        self.assertEqual(sorted(e), ["date", "paths", "sha"])
+        self.assertEqual(e["paths"]["src"], self.oid("src"))
+
+
+class StampConflictText(unittest.TestCase):
+    """The rule for a rebase that conflicts only on a tracked home's stamp file, as the plugin's docs tell it."""
+    PLUGIN = SCRIPT.parents[3]
+
+    def text(self, path, start, end):
+        t = (self.PLUGIN / path).read_text(encoding="utf-8")
+        a = t.index(start)
+        return t[a:t.index(end, a + len(start))]
+
+    def test_the_integrator_takes_the_base_file_and_acks_again(self):
+        rule = self.text("agents/integrator.md", "4. On a conflict:", "4.1 Docs step")
+        step = self.text("agents/integrator.md", "4. ACK list", "## Running commands")
+        for words in ("ACTIVE or INACTIVE", "UPDATE on or off", "git checkout <that commit> -- <home>/.acks.json",
+                      "`--ours`", "git rebase --skip"):
+            self.assertIn(words, rule)
+        for words in ("-base", "ACK-SKIPPED <doc>: stale on the base", "docs: confirm docs current",
+                      "on the replayed tip", "stale on the task's tip",
+                      "cited paths differ", "names the same `paths`"):
+            self.assertIn(words, step)
+        self.assertNotIn("take the union", rule)
+        reply = self.text("agents/integrator.md", "## Reply", "Refused write")
+        for words in ("stale on the base", "stale on the task's tip", "cited paths differ"):
+            self.assertIn(words, reply)
+        self.assertIn(".acks.json", self.text("agents/integrator.md", "5.0.0 NONE", "5.0 FULL"))
+
+    def test_the_docs_skill_no_longer_takes_the_union(self):
+        rule = self.text("skills/docs/SKILL.md", "- 7.5.6 Integrator", "- 7.5.7")
+        self.assertIn("git checkout <that commit> -- <home>/.acks.json", rule)
+        for words in ("or on the replayed tip", "cited paths differ", "names the same `paths`"):
+            self.assertIn(words, rule)
+        self.assertNotIn("take the union", rule)
+
+    def test_a_stamp_only_update_is_not_retested(self):
+        step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
+        for words in ("stamp-moves.txt", ".acks.json", "resolved paths", "ACK-SKIPPED", "no QA"):
+            self.assertIn(words, step)
+        audit = self.text("agents/verifier.md", "## Mode AUDIT", "4. Repro guard")
+        self.assertEqual(audit.count("stamp-moves.txt") >= 2, True, audit)
+
+    def test_a_stamp_only_skip_needs_no_other_unchecked_change(self):
+        step = self.text("skills/orchestrator/SKILL.md", "- 2.5 `CONFLICT:`", "- 2.6 `CLOSED:`")
+        for words in ("sole change since the last QA-checked head", "doc-only move", "append `<R> <FROM>`",
+                      "a CI round that also changes code still runs its QA before its push"):
+            self.assertIn(words, step)
 
 
 class OfferText(unittest.TestCase):

@@ -65,6 +65,10 @@ class Base(unittest.TestCase):
         home = mock.patch.object(Path, "home", return_value=self.tmp / "home")  # no read of the real ~/.claude
         home.start()
         self.addCleanup(home.stop)
+        env = mock.patch.dict(os.environ)  # nor of the config folder the caller's shell names
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         live = mock.patch.object(tempo_dash, "LIVE_FILE", self.tmp / "cache" / "pr-live.json")
         live.start()
         self.addCleanup(live.stop)
@@ -350,6 +354,17 @@ class Api(Base):
                          [("old1", None), ("n1", at % 4), ("n2", at % 5), ("n3", None)])
         self.assertEqual(got[1]["started"], at % 1)
         self.assertEqual([a["model"] for a in got], [None, "sonnet", None, None])
+
+    def test_an_agents_model_is_read_under_claude_config_dir(self):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude")
+        meta = self.tmp / "claude" / "projects" / "p" / "session" / "subagents"
+        meta.mkdir(parents=True)
+        (meta / "agent-n1.meta.json").write_text(json.dumps({"model": "sonnet"}))
+        d = make_task(self.root / ".tempo" / "T-001")
+        (d / "events.jsonl").write_text(json.dumps(
+            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}) + "\n")
+        self.serve()
+        self.assertEqual([a["model"] for a in self.tasks()["T-001"]["agents"] if a["id"] == "n1"], ["sonnet"])
 
     def test_file_is_confined_to_the_task_folder(self):
         d = make_task(self.root / ".tempo" / "T-001")

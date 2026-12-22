@@ -128,7 +128,7 @@ class Config(unittest.TestCase):
                                "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512,
                                "max_load": 2.0, "max_emulators": 1, "hold_max_minutes": 30,
                                "usage_max_pct": {"five_hour": 95, "seven_day": 95}, "usage_stale_minutes": 15,
-                               "limit_max_waits": 3})
+                               "limit_max_waits": 3, "limit_pause_running": True})
         (self.repo / ".tempo" / "config.local.yaml").write_text("campaign:\n  max_weight: 4\n  lane_weight: {L: 4}\n  max_usd: 50\n"
                                                                 "  usage_max_pct: 90\n")
         self.assertIn("PASS: ", self.cfg("check"))
@@ -139,7 +139,8 @@ class Config(unittest.TestCase):
                          ("retries: 9", "campaign.retries"), ("poll_seconds: 1", "campaign.poll_seconds"), ("speed: 2", "speed"),
                          ("usage_max_pct: {five_hour: 101}", "campaign.usage_max_pct"),
                          ("usage_max_pct: {daily: 90}", "campaign.usage_max_pct"),
-                         ("usage_stale_minutes: 0", "campaign.usage_stale_minutes")):
+                         ("usage_stale_minutes: 0", "campaign.usage_stale_minutes"),
+                         ("limit_pause_running: 1", "campaign.limit_pause_running")):
             (self.repo / ".tempo" / "config.local.yaml").write_text(f"campaign:\n  {bad}\n")
             self.assertIn(why, self.cfg("check", code=1))
         (self.repo / ".tempo" / "config.local.yaml").unlink()
