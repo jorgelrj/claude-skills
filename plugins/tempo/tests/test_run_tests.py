@@ -1,4 +1,5 @@
 """Tests for run_tests.py: which tests a change picks, and that no failure, crash or hang is lost."""
+import json
 import os
 import shutil
 import signal
@@ -101,6 +102,7 @@ class Run(Runner):
         self.assertEqual(code, 1, out)
         self.assertIn(f"2 skipped: {why}", out)
         self.assertIn("MISSING DEPENDENCY", out)
+        self.assertNotIn("Install uv", out)  # uv may be there and have failed to fetch: the reasons say which
 
     def test_any_other_skip_is_named_and_passes(self):
         code, out = self.run_on(test_a="self.skipTest('no lsof')", test_b="self.skipTest('no lsof')")
@@ -153,6 +155,45 @@ class Reads(Runner):
         code, out = self.run_on()
         self.assertEqual(code, 1, out)
         self.assertIn("test_campaign reads docs/x.md", out)
+
+
+class Outsiders(Runner):
+    """The sweep ends what a job started, never a process that only mentions the job's folder or sits in it."""
+
+    def test_a_process_that_only_names_the_job_or_works_in_it_survives(self):
+        self.write("test_a", "import json, os, time, unittest\n\n\nclass T(unittest.TestCase):\n"
+                             "    def test_x(self):\n"
+                             "        marks = [f'{k}={v}' for k, v in os.environ.items() if k.startswith('TEMPO_TEST_JOB')]\n"
+                             "        with open(os.environ['PIDFILE'] + '.part', 'w') as f:\n"
+                             "            json.dump([os.path.dirname(os.environ['HOME']), marks], f)\n"
+                             "        os.rename(os.environ['PIDFILE'] + '.part', os.environ['PIDFILE'])\n"
+                             "        end = time.time() + 60\n"
+                             "        while not os.path.exists(os.environ['PIDFILE'] + '.go') and time.time() < end:\n"
+                             "            time.sleep(0.05)\n")
+        with open(self.root / "out.txt", "w", encoding="utf-8") as out:
+            run = subprocess.Popen(self.command(), env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.addCleanup(lambda: run.poll() is None and run.kill())
+        told, end = self.root / "pids", time.monotonic() + 60
+        while time.monotonic() < end and not told.exists():
+            time.sleep(0.05)
+        folder, marks = json.loads(told.read_text())
+        sleep = [sys.executable, "-c", "import time; time.sleep(120)"]
+        log = os.path.join(folder, "log.txt")
+        cwd = os.path.join(folder, "tmp")
+        outsiders = {
+            "names the log": subprocess.Popen([*sleep, log]),
+            "names the job's own mark": subprocess.Popen([*sleep, folder, *marks]),
+            "works in the folder": subprocess.Popen(sleep, cwd=cwd, env={**os.environ, "PWD": cwd}),
+            "has the log in another variable": subprocess.Popen(sleep, env={**os.environ, "WATCHED": log}),
+        }
+        for proc in outsiders.values():
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+        time.sleep(0.5)  # let each one become the program it was started as
+        (self.root / "pids.go").write_text("")
+        self.assertEqual(run.wait(90), 0, (self.root / "out.txt").read_text())
+        time.sleep(0.2)
+        self.assertEqual([what for what, proc in outsiders.items() if proc.poll() is not None], [])
 
 
 @unittest.skipIf(os.name == "nt", "POSIX signals and sessions")

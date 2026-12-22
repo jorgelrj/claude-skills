@@ -189,46 +189,59 @@ def kill_tree(proc):
     proc.wait()
 
 
-def naming(folder):
-    """The pids of the processes whose command line or environment names this job's folder, and no other. macOS does
-    not show the environment of its own protected programs, so only their command line counts."""
-    mark = re.compile(re.escape(os.path.join(folder.parent.name, folder.name)) + r"(?![\w.-])")
+def job_mark(folder):
+    """The variable that only one job's processes carry. Its name is the job's own, so a runner that a test starts inside
+    a job adds its mark to the outer one and does not replace it."""
+    return "TEMPO_TEST_JOB_" + re.sub(r"\W", "_", f"{folder.parent.name}_{folder.name}"), str(folder)
+
+
+def ps_lines(*flags):
+    """{pid: what ps shows for it}."""
+    args = ["ps", "-axww", *flags, "-o", "pid=,command="]
+    out = subprocess.run(args, capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+    return {int(pid): rest for pid, _, rest in (x.strip().partition(" ") for x in out.splitlines()) if pid.isdigit()}
+
+
+def marked(folder):
+    """The pids of the processes that have this job's mark in their environment. A command line, a working folder or
+    another variable that mentions the job's folder does not count. None on Windows, which does not show environments;
+    macOS does not show those of its own protected programs."""
+    name, value = job_mark(folder)
     found = []
+    if os.name == "nt":
+        return found
     if os.path.isdir("/proc/self"):
-        for entry in os.listdir("/proc"):
-            if entry.isdigit():
-                text = b""
-                for part in ("cmdline", "environ"):
-                    try:
-                        text += Path("/proc", entry, part).read_bytes() + b"\0"
-                    except OSError:
-                        pass
-                if mark.search(text.decode("utf-8", "replace")):
-                    found.append(int(entry))
+        entry = os.fsencode(f"{name}={value}")
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    if entry in Path("/proc", pid, "environ").read_bytes().split(b"\0"):
+                        found.append(int(pid))
+                except OSError:
+                    pass
     else:
-        args = (["powershell", "-NoProfile", "-Command",
-                 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }']
-                if os.name == "nt" else ["ps", "-axww", "-E", "-o", "pid=,command="])
+        # `ps -E` prints the command line and then the environment: what follows the command line is the environment
+        token = re.compile(r"(?:^| )" + re.escape(f"{name}={value}") + r"(?= |$)")
         try:
-            out = subprocess.run(args, capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+            commands, both = ps_lines(), ps_lines("-E")
         except (OSError, subprocess.TimeoutExpired):
-            return []
-        for line in out.splitlines():
-            pid, _, rest = line.strip().partition(" ")
-            if pid.isdigit() and mark.search(rest):
-                found.append(int(pid))
+            return found
+        for pid, line in both.items():
+            command = commands.get(pid)
+            if command is not None and line.startswith(command) and token.search(line[len(command):]):
+                found.append(pid)
     return [p for p in found if p != os.getpid()]
 
 
 def sweep(folder):
     """End what a job left behind, the processes that left its group included (Ctrl-C and kill_tree miss those)."""
     for _ in range(5):  # again for one that was being started while we looked
-        pids = naming(folder)
+        pids = marked(folder)
         if not pids:
             return
         for pid in pids:
             try:
-                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
         time.sleep(0.05)
@@ -266,7 +279,7 @@ def run_job(job, root, shared, timeout, running, stopping, fast):
     d = root / f"{module[5:]}-{index}"
     for sub in ("home", "cache", "tmp", "locks"):
         (d / sub).mkdir(parents=True)
-    env = {**os.environ, **shared, "HOME": str(d / "home"), "USERPROFILE": str(d / "home"),
+    env = {**os.environ, **shared, **dict([job_mark(d)]), "HOME": str(d / "home"), "USERPROFILE": str(d / "home"),
            "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"),
            "TMPDIR": str(d / "tmp"), "TEMP": str(d / "tmp"), "TMP": str(d / "tmp")}
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -415,7 +428,8 @@ def main(argv=None):
     missing = sum(n for why, n in reasons.items() if MISSING_PACKAGE.search(why))
     if missing:
         failed += 1
-        print(f"\nMISSING DEPENDENCY: {missing} tests did not run. Install uv, or `pip install pyyaml jsonschema`.")
+        print(f"\nMISSING DEPENDENCY: {missing} tests did not run for want of a Python package; the skip reasons above say "
+              "why. They need PyYAML and jsonschema: uv fetches both, or `pip install pyyaml jsonschema`.")
     print(f"\nRan {total} tests in {time.monotonic() - started:.1f}s: "
           f"{f'FAILED ({failed} problems)' if failed else 'OK'}, {skipped} skipped")
     if failed:
