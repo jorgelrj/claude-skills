@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **A worker's question that a session is watching no longer alerts you at once (#274).** A fleet or campaign worker's question is held while the session's watcher runs: no alert, reminder or digest row. The session runs `tempo_notify.py relay <file>` (new) when it asks you, and the alert goes out then. It also goes out when the question is `notify.session_hold_minutes` old (new key, default 10, `0` holds nothing) or the watcher stops; with no watching session it goes out at once, as before. A question the session answers with its own pick stays silent. `external` and `pause` waits and BLOCKED, STALLED and FAILED are unchanged. A fleet or campaign worker no longer sends a model-side push.
+
 ## Campaigns that stop asking at every step and deliver one stacked PR, review and QA beside the tests, a parallel test run, and swap protection (0.52.0)
 
 - **The tests run in parallel, and a prompt or doc change runs only its own (#304).** `python3 tests/run_tests.py` runs the suite in separate processes, each with its own HOME, `TEMPO_CACHE`, lock and temp folders, and reports every failure, crash and timeout. `--changed` runs the tests that read prompts and docs when nothing else changed, and every test otherwise. A fleet test cleanup no longer waits 15 seconds for a supervisor that never ends. See [docs/install.md](docs/install.md).

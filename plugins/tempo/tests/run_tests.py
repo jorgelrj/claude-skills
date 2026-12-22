@@ -46,7 +46,7 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 # setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
-    "test_prompt", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
+    "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",

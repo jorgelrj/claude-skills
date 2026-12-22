@@ -154,6 +154,8 @@ A worker the fleet gave up on does not fail the campaign. The campaign waits for
 
 The panel and the dashboard show a LIMIT campaign's window, percentage, reset time and how long until it, and the last usage reading of each window with its age.
 
+**A node's question and your alerts.** While a watcher of the campaign runs (`status <ID> --watch`, or the all-campaigns one), a node's question sends nothing to Pushover, Slack or the desktop banner; a fleet watcher does not count for a campaign node. You are alerted when the session asks you (it runs `tempo_notify.py relay <file>`), when the question is `notify.session_hold_minutes` old (default 10, `0` holds nothing), or when the watcher stops. With no watcher the alert goes out at once. A `status --wait` that returned with a change counts as watching for one more time limit. A question the session answers with `--by session` stays silent, also while the answer is queued; if the queued answer is dropped or refused, the question alerts as any other. A merge or re-review wait is not held ([README](../README.md#notifications)).
+
 ## Caps
 
 `campaign.max_usd` and `campaign.max_hours` stop new starts once reached; running nodes finish. The USD of a node comes from the fleet's records when a headless run reports it, else from the cost its worker's status line keeps (`tempo_usage.py record` sums the sessions of a worker, so hc and tmux workers count too); a node with neither counts as `$-`. A new fleet worker for a key starts at no cost: `start` clears the earlier worker's file. `resume <ID> --max-usd N --max-hours N` raises a cap and goes on.
