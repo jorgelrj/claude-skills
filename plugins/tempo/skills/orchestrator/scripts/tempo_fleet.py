@@ -100,10 +100,10 @@ Usage: tempo_fleet.py <command> ...
                        relaunch refuses words. A worker waiting on a question takes them as the answer;
                        without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
                        go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
-                       A workspace child's stop (in the child's folder) is such a question, and so is a --draft or
-                       HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer it. A green PR that waits on your
-                       merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
-                       worker the fleet watches there too).
+                       A stop of a workspace child or of a split task's slice (in its own folder) is such a
+                       question, and so is a --draft or HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer
+                       it. A green PR that waits on your merge or approval (pr.md at CI-WAIT) is no question: a bare
+                       resume picks it up (a headless worker the fleet watches there too).
   pause KEY [--by OWNER]
                        ask a worker to park at its next safe point, keeping its slot: it writes the request into the
                        worker's record (`pause pending` in its line) and returns at once; nothing is typed, ended or
@@ -130,8 +130,9 @@ Usage: tempo_fleet.py <command> ...
 Exit 0 ok, 1 error.
 
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
-(a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
-in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
+(a question for you, a workspace child's or a slice's included, or a PR that waits on your merge, approval or word),
+BLOCKED (a dialog or permission prompt in the
+session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
 asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
 after a resume), STARTING (launching; or words typed into a session with no task folder that is not yet seen
 working), LIMIT (waits for the usage limit to reset, then resumes by
@@ -507,8 +508,8 @@ def task_state(rec):
 
 
 def waiting_line(rec, st):
-    """The `TEMPO WAITING:` line of the task's open stop, or of each workspace child that waits (child_waits), one
-    per line; None when nothing waits."""
+    """The `TEMPO WAITING:` line of the task's open stop, or of each child or slice that waits (child_waits),
+    one per line; None when nothing waits."""
     if st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting"):
         return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
     lines = [f"TEMPO WAITING: {cs.get('task')} {cs.get('stage')} {(folder / cs['waiting']).as_posix()}"
@@ -519,8 +520,8 @@ def waiting_line(rec, st):
 def asked(st):
     """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
     raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
-    from the one answered. A workspace parent that does not wait itself asks what its waiting children ask: a child's
-    stop stays in the child's folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches the parent."""
+    from the one answered. A parent that does not wait itself asks what its waiting children or slices ask: their
+    stop stays in their own folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches a workspace parent."""
     if not st:
         return None
     if st.get("status") == "WAITING-ON-JORGE":
@@ -543,10 +544,11 @@ def quiet_since(rec):
 
 
 def child_states(st):
-    """(folder, state) of each child of a workspace parent that is not dropped and whose state.json reads. A workspace
-    parent has no PR of its own: its children carry them (orchestrator 6.8.1)."""
+    """(folder, state) of each child of a parent (a workspace task's child, a split task's slice) that is not dropped
+    and whose state.json reads. A workspace parent has no PR of its own: its children carry them (orchestrator
+    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
     out = []
-    if not st or st.get("flow") != "WORKSPACE" or not isinstance(st.get("children"), dict):
+    if not st or not isinstance(st.get("children"), dict):
         return out
     for c in st["children"].values():
         if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
@@ -567,7 +569,7 @@ def pr_of(st):
 
 
 def prs_all(st):
-    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each workspace child's."""
+    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each child's."""
     if not st:
         return []
     urls = [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
@@ -670,8 +672,8 @@ def gate_wait(st):
 
 
 def child_waits(st):
-    """(folder, state) of each workspace child that waits on Jorge with a question. A child's green PR waiting on its
-    merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
+    """(folder, state) of each workspace child or slice that waits on Jorge with a question. A child's green PR waiting
+    on its merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
     return [(folder, cs) for folder, cs in child_states(st)
             if cs.get("status") == "WAITING-ON-JORGE" and not pr_wait(cs)]
 
@@ -1838,7 +1840,7 @@ def wait_pr(st):
 
 def wait_text(rec, st):
     """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
-    waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
+    waiting child's or slice's, for a parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
     waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
     if pr_wait(st) and (st.get("next") or "").startswith("CI-WAIT: changes requested"):
         return (f"PR {wait_pr(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
@@ -3227,7 +3229,7 @@ def cmd_resume(a):
         st = task_state(rec)
         q = asked(st)
         if q and not words and not pr_wait(st):
-            # Never resume a task that waits on Jorge bare (itself, or a workspace child of it): resume step 5 would
+            # Never resume a task that waits on Jorge bare (itself, or a child or slice of it): resume step 5 would
             # take a COSTLY stop's recommendations as his go-ahead. Resend the answer he already gave, else ask him
             # again. A green PR that waits on his merge or approval (pr.md at CI-WAIT) is no question: the
             # orchestrator's own message says a bare /tempo:resume picks it up. A draft or HIGH-risk GATE-PR is one.

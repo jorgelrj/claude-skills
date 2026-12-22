@@ -524,6 +524,17 @@ class Visibility(Base):
         self.assertEqual((got["W-1"]["section"], got["W-1"]["reason"]), ("done", "dropped: gave up"))
         self.assertEqual(got["W-2"]["section"], "needs")  # a live parent still follows its child
 
+    def test_a_waiting_slice_puts_its_split_parent_under_needs_you(self):
+        tempo = self.root / ".tempo"
+        piece = make_task(tempo / "T-001-s1", status="WAITING-ON-JORGE", waiting="esc-3.md", flow="FEATURE")
+        make_task(tempo / "T-001", stage="SLICES", flow="FEATURE", children={"S-1": {"folder": str(piece)}})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 0)}
+        self.assertEqual((got["T-001"]["section"], got["T-001"]["reason"]),
+                         ("needs", "child S-1: waiting on you: esc-3.md"))
+        lines = tempo_dash.list_lines({"tasks": list(got.values()), "unreadable": []})
+        self.assertEqual(lines[0], "NEEDS YOU")
+        self.assertTrue(lines[1].startswith("  T-001  "), lines)
+
     def test_sections(self):
         tempo = self.root / ".tempo"
         child = make_task(self.tmp / "ws" / "app" / ".tempo" / "C-1", status="WAITING-ON-JORGE", waiting=".tempo/C-1/esc-1.md")

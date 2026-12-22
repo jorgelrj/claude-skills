@@ -4920,6 +4920,23 @@ class StateMachine(Base):
                                      task_dir=str(p), status="CI-WAIT", run_id="run1"))
         self.assertEqual(tempo_fleet.load("WS")["status"], "WAITING")
 
+    def test_a_slice_that_stops_for_you_is_never_resumed_bare(self):
+        self.term()
+        parent = self.task("K-1")
+        self.state("set", parent, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        piece = self.repo / ".tempo" / "T-001-s1"
+        self.state("init", piece, "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", parent)
+        self.state("child", parent, "S-1", "--folder", piece)
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        tempo_fleet.tick(self.record(terminal="t1", task="T-001", task_dir=str(parent)))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        out = self.fleet("resume", "K-1", code=1)
+        self.assertIn("waits on you", out)
+        self.assertIn("esc-3.md", out)
+        self.assertEqual((self.hc()["sent"], tempo_fleet.load("K-1")["status"]), ([], "WAITING"))
+
     def test_a_limit_reset_never_wakes_a_worker_being_stopped(self):
         self.term()
         d = self.task("K-1")
