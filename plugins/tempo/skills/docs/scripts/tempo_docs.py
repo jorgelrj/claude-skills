@@ -10,9 +10,9 @@ ADR numbers), `ack` (<home>/.acks.json), `stage` (copies in a task folder) and `
 Usage: tempo_docs.py <command> [--repo R] [--home H] [--adr A] [args]
   --repo R  the repo (default: the working directory). --home H the docs home, repo-relative (default docs).
   --adr A   an ADR folder, repo-relative (default <home>/adr). An absolute --home or --adr inside R is made
-            relative; one outside R is exit 2, unless it is a LOCAL folder (below). status, links, stamp and ack
-            take --adr more than once (per-area ADR folders): the first is the default, and stamp and ack take the
-            same folders as status. The adr commands work on one folder: a second --adr is exit 2.
+            relative; one outside R is exit 2, unless it is a LOCAL folder (below). status, links, stamp, ack
+            and deliver take --adr more than once (per-area ADR folders): the first is the default, and stamp, ack
+            and deliver take the same folders as status. The adr commands work on one folder: a second --adr is exit 2.
   A LOCAL home (or ADR folder) is one git does not track: under a .tempo folder (.tempo/docs, the default home
   TEMPO's config gives) or gitignored, and holding no tracked file (a committed .tempo/docs is TRACKED: one that a
   .gitignore re-includes, with !.tempo/, .tempo/*, !.tempo/config.yaml and !.tempo/docs/). Its docs
