@@ -249,6 +249,7 @@ import argparse
 import csv
 import datetime as dt
 import functools
+import hashlib
 import json
 import os
 import re
@@ -3783,8 +3784,9 @@ def new_record(plan, plan_path, repo, settings, cap, an):
             "nodes": {n["id"]: new_node() for n in plan["nodes"]}}
 
 
-def claims_path(cid):
-    return rec_dir(cid) / "claims.json"
+def claims_path(rec):
+    """One file per repo: the same campaign id in another repo claims other tickets, whose numbers may be the same."""
+    return rec_dir(rec["id"]) / f"claims.{hashlib.sha256(rec['repo'].encode()).hexdigest()[:16]}.json"
 
 
 def claim_nodes(rec, only=None):
@@ -3798,7 +3800,7 @@ def claim_nodes(rec, only=None):
             items.append(f"{p['id']}={text}")
         else:
             apart.append(text)
-    for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec["id"]), *items, apart=apart,
+    for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec), *items, apart=apart,
                                  again=f"claim {rec['id']}") if items else []:
         print(x)
 
@@ -3811,26 +3813,26 @@ def cmd_claim(a):
     return 0
 
 
-def show_claimed(cid, nodes):
+def show_claimed(rec, nodes):
     """After a stop, a skip or a replan: the tickets still claimed for work that will not go on."""
-    held = tempo_procs.claimed(claims_path(cid), nodes)
+    held = tempo_procs.claimed(claims_path(rec), nodes)
     if held:
         one = f" {nodes[0]}" if len(nodes) == 1 else ""
-        print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {cid}{one}")
+        print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {rec['id']}{one}")
 
 
 def given_up(rec):
     """The nodes whose tickets can be handed back: skipped or replanned out, and once the campaign is over each one
     neither done nor at work."""
     over = rec["state"] in FINAL_STATES
-    held = {e.get("item") for e in claim_entries(rec["id"])}
+    held = {e.get("item") for e in claim_entries(rec)}
     return sorted(i for i in held if i not in rec["nodes"] or rec["nodes"][i]["status"] == "SKIPPED"
                   or (over and rec["nodes"][i]["status"] != "DONE" and not may_run(rec["nodes"][i])))
 
 
-def claim_entries(cid):
+def claim_entries(rec):
     try:
-        return list(json.loads(claims_path(cid).read_text(encoding="utf-8")).values())
+        return list(json.loads(claims_path(rec).read_text(encoding="utf-8")).values())
     except (OSError, ValueError):
         return []
 
@@ -3839,14 +3841,14 @@ def cmd_unclaim(a):
     rec = must_load(a.id)
     nodes = given_up(rec)
     if a.node:
-        if a.node not in nodes and any(e.get("item") == a.node for e in claim_entries(a.id)):
+        if a.node not in nodes and any(e.get("item") == a.node for e in claim_entries(rec)):
             raise Refused(f"{a.node} is {rec['nodes'][a.node]['status']} and {a.id} is {rec['state']}: skip it or stop "
                           f"the campaign first")
         nodes = [a.node] if a.node in nodes else []
     if not nodes:
         print("UNCLAIM: nothing to hand back")
         return 0
-    print("\n".join(tempo_procs.tickets(rec["repo"], "unclaim", claims_path(a.id), *nodes)))
+    print("\n".join(tempo_procs.tickets(rec["repo"], "unclaim", claims_path(rec), *nodes)))
     return 0
 
 
@@ -3900,18 +3902,18 @@ def cmd_start(a):
         _save(rec)
     log(cid, f"start: {len(plan['nodes'])} nodes from {p}")
     if old:  # what the earlier campaign of this id finished is not this one's to hand back
-        tempo_procs.forget_claims(claims_path(cid), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
+        tempo_procs.forget_claims(claims_path(old), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
     claim_nodes(rec)  # before the supervisor: a worker's own start sync would hide what its card was
     rec = must_load(cid)
     if rec["state"] in FINAL_STATES:  # `stop` came during the claim
-        show_claimed(cid, given_up(rec))
+        show_claimed(rec, given_up(rec))
         raise Refused(f"{cid} is {rec['state']}: {rec.get('reason')}; nothing was started")
     try:
         pid = spawn_supervisor(cid)
     except RuntimeError as e:
         msg = str(e)
         update(cid, lambda r: r.update(state="STOPPED", reason=msg, ended=now()))
-        show_claimed(cid, given_up(load(cid)))
+        show_claimed(rec, given_up(load(cid)))
         raise Refused(msg)
     nw = max(an["waves"].values(), default=-1) + 1
     print(f"CAMPAIGN: {cid} RUNNING {len(plan['nodes'])} nodes, {nw} waves, supervisor {pid}")
@@ -4030,6 +4032,10 @@ def node_cmd(cid, nid, verb, words, by=None):
         if pick:
             update(cid, lambda r: r["nodes"][nid].setdefault("picks", []).append(pick))
 
+    def reclaim():  # an ended node goes on: its tickets may have been handed back since
+        if n["status"] in ("FAILED", "ABORTED"):
+            claim_nodes(must_load(cid), only=[nid])
+
     def refuse(r):
         m = must_node(r, nid)
         if r["state"] == "STOPPED":
@@ -4090,6 +4096,7 @@ def node_cmd(cid, nid, verb, words, by=None):
         for folder, seq in got.get("silenced") or []:  # outside the campaign lock: a cancel is a network call
             tempo_notify.cancel_emergency(folder, seq)
         picked()
+        reclaim()
         revive(cid)
         rec = load(cid)
         state = "" if rec["state"] == "RUNNING" else f"; the campaign is {rec['state']} ({rec.get('reason') or '-'})"
@@ -4108,6 +4115,7 @@ def node_cmd(cid, nid, verb, words, by=None):
         settle(cid, nid, got["claim"], r.returncode, got["held"], j, note)
     if r.returncode == 0:
         picked()
+        reclaim()
     # 127 (timed out or crashed) with a claim kept: a supervisor sends it again once it lapses
     if r.returncode == 0 or (r.returncode == 127 and got.get("held") is False):
         revive(cid)
@@ -4214,7 +4222,7 @@ def stop_campaign(a):
     if failed:
         kept = f"; {', '.join(failed)} may still run (fleet stop failed)"
     print(f"CAMPAIGN: {a.id} STOPPED stopped by you{kept}")
-    show_claimed(a.id, given_up(load(a.id)))
+    show_claimed(rec, given_up(load(a.id)))
     return 1 if failed else 0
 
 
@@ -4283,13 +4291,16 @@ def cmd_retry(a):
         if not claimed:
             raise changed()
 
+    again = [target]  # their tickets may have been handed back since
+
     def unblock(r):
-        for m in r["nodes"].values():
+        for i, m in r["nodes"].items():
             if m["status"] == "BLOCKED-BY" and m.get("blocked_by") == target:
+                again.append(i)
                 m.update(status="PENDING", blocked_by=None, reason="")
     update(a.id, unblock)
+    claim_nodes(must_load(a.id), only=again)
     revive(a.id)
-    claim_nodes(must_load(a.id), only=[target])  # it may have been handed back since it ended
     if status == "READY":
         print_waiting(a.id, target)
     else:
@@ -4360,7 +4371,7 @@ def cmd_skip(a):
     print(f"NODE: {a.id}/{a.node} SKIPPED")
     for e in outgoing(rec["plan"], a.node):
         print(f"WARN: {e['to']} depends on {a.node} ({e['kind']}): its edge now counts as met")
-    show_claimed(a.id, [a.node])
+    show_claimed(rec, [a.node])
     if rec["state"] != "STOPPED":
         revive(a.id)
     return 0
@@ -4533,11 +4544,11 @@ def replan_apply(a, new, diff, cnt, changed, edge_to, gone):
     plan_file.with_name("plan.md").write_text(render_plan(new, an, settings), encoding="utf-8")
     log(a.id, f"replan {k}: +{cnt['+']} -{cnt['-']} ~{cnt['~']}")
     print(f"REPLAN: applied +{cnt['+']} -{cnt['-']} ~{cnt['~']}")
-    if cnt["+"]:
+    if cnt["+"] or cnt["~"]:
         claim_nodes(must_load(a.id))
     if gone:
-        tempo_procs.forget_claims(claims_path(a.id), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
-        show_claimed(a.id, gone)
+        tempo_procs.forget_claims(claims_path(rec), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
+        show_claimed(rec, gone)
     return 0
 
 

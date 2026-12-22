@@ -299,6 +299,43 @@ class CampaignClaims(Claiming, tcamp.Base):
         self.assertEqual(self.statuses()["POD-11"], "To Do")
         self.assertIn("CLAIMED: POD-11", self.run_("retry", "camp-1", "POD-1"))
 
+    def test_a_retry_claims_the_nodes_it_unblocks(self):
+        self.begin()
+
+        def failed(r):
+            r["nodes"]["POD-1"]["status"] = "FAILED"
+            r["nodes"]["POD-2"].update(status="BLOCKED-BY", blocked_by="POD-1")
+            r["state"] = "PARTIAL"
+        tcamp.tc.update("camp-1", failed)
+        self.run_("unclaim", "camp-1")
+        self.assertEqual(self.statuses()["POD-2"], "To Do")
+        self.run_("retry", "camp-1", "POD-1")
+        self.assertEqual(self.statuses()["POD-2"], "In Progress")
+
+    def test_a_resume_of_an_ended_node_claims_again(self):
+        self.begin()
+        self.fleet_set("POD-1", status="FAILED")
+
+        def failed(r):
+            r["nodes"]["POD-1"].update(status="FAILED", fleet_created=self.clock, started_at=self.clock)
+            r["state"] = "PARTIAL"
+        tcamp.tc.update("camp-1", failed)
+        self.run_("unclaim", "camp-1", "POD-1")
+        self.assertEqual(self.statuses()["POD-1"], "To Do")
+        self.run_("resume", "camp-1", "POD-1", "--", "go")
+        self.assertEqual((self.statuses()["POD-1"], self.statuses()["POD-11"]), ("In Progress",) * 2)
+
+    def test_a_replan_that_makes_a_plan_node_a_build_claims_it(self):
+        self.begin()
+        new = self.plan([tcamp.node("POD-1"), tcamp.node("POD-2"), tcamp.node("POD-3")], [tcamp.edge("POD-1", "POD-2")])
+        self.write_plan(new, "next.json")
+        self.run_("replan", "camp-1", self.repo / ".tempo" / "campaigns" / "camp-1" / "next.json")
+        self.assertEqual(self.statuses()["POD-3"], "In Progress")
+
+    def test_the_same_id_in_another_repo_has_its_own_claims(self):
+        paths = {tcamp.tc.claims_path({"id": "camp-1", "repo": r}) for r in ("/a", "/b")}
+        self.assertEqual(len(paths), 2)
+
     def test_a_stop_during_the_claim_starts_nothing(self):
         real = tcamp.tc.claim_nodes
 
