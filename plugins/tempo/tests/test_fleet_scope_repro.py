@@ -82,9 +82,9 @@ class OtherProjectsWorkers(test_fleet.Base):
         self.until("OTHER-1", {"WAITING"})
         self.until("OTHER-2", {"RUNNING"})
 
-        # they count here: the running one holds this repo's only slot, and --after waits for it
+        # theirs holds no slot of this repo's cap (#309); --after still waits for it
         out = self.fleet_from(self.repo, "start", "MINE-1", "--repo", self.repo, "--", "my first")
-        self.assertIn("slot: 1 of 1 tasks running (OTHER-2)", out)
+        self.assertNotIn("slot:", out)
         out = self.fleet_from(self.repo, "start", "MINE-2", "--repo", self.repo, "--after", "OTHER-2", "--", "my second")
         self.assertIn("after OTHER-2", out)
 

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -34,6 +35,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(1, str(PLUGIN / "tests"))  # notify_standin, when run as `tests.test_fleet`
 import tempo_fleet  # noqa: E402
 import tempo_procs  # noqa: E402
+from test_campaign import hand_session, no_environment, worker_args  # noqa: E402
 
 PY = sys.executable
 
@@ -322,6 +324,7 @@ class Base(unittest.TestCase):
             self.assertEqual(shutil.which(n, path=path), str(self.bin / n))
         self.env = {**os.environ, "PATH": path, "FAKE": str(self.fake),
                     "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0",
+                    "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
                     "TEMPO_NOTIFY_FILE": str(self.tmp / "notify.yaml"), "TEMPO_PUSHOVER_API": "http://127.0.0.1:9",
                     "TEMPO_SLACK_API": "http://127.0.0.1:9/api", "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "STATE_PY": str(SCRIPTS / "tempo_state.py"),
                     "TEMPO_FLEET_POLL": "0.2", "TEMPO_FLEET_LIMIT_MARGIN": "0", "TEMPO_FLEET_CI_MAX": "5",
@@ -339,7 +342,8 @@ class Base(unittest.TestCase):
         os.chdir(self.repo)
         # in this process too: the module functions read the registry and run the fakes
         for p in (mock.patch.dict(os.environ, self.env, clear=True),
-                  mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache")):
+                  mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"),
+                  mock.patch.object(tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions")):
             p.start()
             self.addCleanup(p.stop)
         # after the patches, so it runs before they stop: while the registry is still this test's (#222)
@@ -2002,7 +2006,7 @@ class Queue(Base):
     def test_the_slot_reason_names_the_orphaned_workers(self):
         self.orphans()
         self.assertEqual(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")),
-                         "slot: 3 of 3 tasks running (K-1, K-2, K-3)")
+                         "slot: 3 of 3 tasks running (K-1, K-2, K-3), repo limit")
 
     def test_an_orphaned_relaunch_record_keeps_its_slot_whatever_its_terminal_does(self):
         # a RELAUNCH worker comes back by design (its old session may be gone): it still fills the cap
@@ -3710,7 +3714,7 @@ class Pause(Base):
         for pid in (None, 999999, os.getpid()):
             self.record("K-2", status="PAUSED", supervisor_pid=pid, pause={"at": 1.0, "by": "you"})
             me = self.record("K-3", status="QUEUED", cap=1)
-            self.assertEqual(tempo_fleet.slot_wait(me), "slot: 1 of 1 tasks running (K-2)", pid)
+            self.assertEqual(tempo_fleet.slot_wait(me), "slot: 1 of 1 tasks running (K-2), repo limit", pid)
 
     def test_a_queued_or_relaunching_worker_parks_and_goes_back_to_that_status(self):
         for status in ("QUEUED", "RELAUNCH"):
@@ -5027,6 +5031,224 @@ class StateMachine(Base):
         self.assertIsNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
         self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
 
+
+class MachineCap(Base):
+    """#309: the optional machine-wide cap counts every repo's fleet workers and hand-started TEMPO sessions."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.tmp / "other-project"
+        subprocess.run(["git", "init", "-q", str(self.other)], check=True)
+        self.sessions = self.tmp / "cache" / "sessions"
+
+    def cap_machine(self, value):
+        (self.tmp / "machine.json").write_text(json.dumps({"max_sessions": value}))
+
+    def hand(self, tid, **kw):
+        return hand_session(self, self.sessions, tid, **kw)
+
+    def theirs(self, key="B-1", **fields):
+        return self.record(key, repo=str(self.other), cwd=str(self.other),
+                           **{"status": "PAUSED", "cap": 5, **fields})
+
+    def why(self):
+        return tempo_fleet.slot_wait(self.record("Q-1", status="QUEUED"))
+
+    def test_every_repos_workers_and_hand_sessions_fill_the_machine_cap(self):
+        self.theirs()
+        hand = self.hand("T-HAND")
+        self.cap_machine(2)
+        self.assertEqual(self.why(), "slot: 2 of 2 sessions running (B-1, T-HAND), machine-wide limit")
+        hand.end()
+        self.assertIsNone(self.why())
+
+    def test_without_the_cap_nothing_on_the_machine_holds_a_start_back(self):
+        for i in range(5):
+            self.theirs(f"B-{i}")
+        self.hand("T-HAND")
+        self.assertIsNone(self.why())
+        for off in (None, 0):
+            self.cap_machine(off)
+            self.assertIsNone(self.why(), off)
+        (self.tmp / "machine.json").write_text("{}")
+        self.assertIsNone(self.why())
+
+    def test_an_invalid_cap_warns_and_applies_none(self):
+        self.theirs()
+        for text in ('{"max_sessions": true}', '{"max_sessions": false}', '{"max_sessions": -1}',
+                     '{"max_sessions": "2"}', '{"max_sessions": 1.5}', '[1]', "not json"):
+            (self.tmp / "machine.json").write_text(text)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(self.why(), text)
+            self.assertIn(f"WARN: {self.tmp / 'machine.json'}: max_sessions must be a whole number of 1 or more; "
+                          "no machine-wide cap", err.getvalue(), text)
+
+    def test_the_machine_file_is_found_under_xdg_and_home(self):
+        with mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": "", "XDG_CONFIG_HOME": str(self.tmp / "xdg"),
+                                          "HOME": str(self.tmp / "home")}):
+            for where in (self.tmp / "xdg", None):
+                if where is None:
+                    os.environ["XDG_CONFIG_HOME"] = ""
+                    where = self.tmp / "home" / ".config"
+                (where / "tempo").mkdir(parents=True)
+                (where / "tempo" / "machine.json").write_text('{"max_sessions": 7}')
+                self.assertEqual(tempo_procs.machine_cap(), 7, where)
+
+    def test_a_fleet_worker_counts_once_though_its_session_lists_its_task(self):
+        self.theirs()
+        self.hand("T-W", fleet="B-1")
+        self.cap_machine(2)
+        self.assertIsNone(self.why())
+
+    def test_a_task_resumed_by_hand_counts_while_its_worker_holds_no_slot(self):
+        self.cap_machine(1)
+        self.hand("T-X", fleet="B-1")
+        for status in ("QUEUED", "WAITING", "STALLED", "LIMIT", "CI-WAIT"):
+            with self.subTest(status):
+                self.theirs(status=status)
+                self.assertEqual(self.why(), "slot: 1 of 1 sessions running (T-X), machine-wide limit")
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        self.theirs(status="STARTING", supervisor_pid=dead.pid, terminal=None)  # orphaned, its worker ended
+        self.assertEqual(self.why(), "slot: 1 of 1 sessions running (T-X), machine-wide limit")
+
+    def test_a_record_that_holds_a_slot_counts_its_task_once(self):
+        self.cap_machine(2)
+        self.hand("T-X", fleet="B-1")
+        for status in ("PAUSED", "STARTING", "RUNNING", "RELAUNCH", "BLOCKED"):
+            with self.subTest(status), mock.patch.object(tempo_fleet, "sup_alive", lambda r: True):
+                self.theirs(status=status)
+                self.assertIsNone(self.why())
+
+    HOLDS = ("STARTING", "RUNNING", "RELAUNCH", "BLOCKED", "PAUSED")
+    NO_SLOT = ("QUEUED", "WAITING", "STALLED", "LIMIT", "CI-WAIT")
+
+    def by_status(self, no_slot_name, **session):
+        """One session on the task of B-1 (`fleet: B-1`), B-1 in each status: who the machine count names.
+        `no_slot_name`: the name while B-1 holds no slot (None: nobody)."""
+        self.cap_machine(1)
+        self.hand("T-X", fleet="B-1", **session)
+        for status in (*self.HOLDS, *self.NO_SLOT, "DONE", "FAILED", "ABORTED", None):
+            with self.subTest(status), mock.patch.object(tempo_fleet, "sup_alive", lambda r: True):
+                if status:
+                    self.theirs(status=status)
+                else:
+                    tempo_fleet.rec_path("B-1").unlink()
+                name = "B-1" if status in self.HOLDS else no_slot_name if status in self.NO_SLOT else "T-X"
+                self.assertEqual(self.why(), name and f"slot: 1 of 1 sessions running ({name}), machine-wide limit")
+
+    def test_a_workers_own_session_by_status_with_no_environment(self):
+        with no_environment():
+            self.by_status(None, args=worker_args("B-1"))
+
+    def test_a_workers_own_session_by_status_with_the_environment_only(self):
+        self.by_status(None, env={"TEMPO_FLEET": "B-1"})
+
+    def test_a_hand_session_by_status_with_no_environment(self):
+        with no_environment():
+            self.by_status("T-X")
+
+    def test_a_worker_at_a_limit_does_not_wait_for_its_own_open_session(self):
+        self.cap_machine(1)
+        self.hand("T-X", fleet="B-1", args=worker_args("B-1"))
+        with no_environment():
+            self.assertIsNone(tempo_fleet.slot_wait(self.theirs(status="LIMIT")))
+
+    def test_a_prompt_that_quotes_the_workers_name_is_a_hand_session(self):
+        self.theirs(status="WAITING")
+        self.hand("T-X", args=("why does --name tempo-fleet B-1 wait",))
+        with no_environment():
+            self.assertEqual(tempo_procs.hand_sessions(), ["T-X"])
+
+    def test_a_windows_row_names_its_worker_on_the_command_line(self):
+        self.theirs(status="WAITING")
+        command = ('claude -p go --session-id 0c0ffee0-1111-2222-3333-444455556666 --name "tempo-fleet B-1" '
+                   '--settings {}')
+        row = tempo_procs._parse_win(f"41\t1\t1024\t0\tC:\\claude.exe\t{command}", 0.0)[41]
+        self.assertTrue(tempo_procs._is_worker(row))
+
+    def test_the_command_line_of_worker_argv_gives_the_records_key(self):
+        rec = self.theirs("AV-1.2", session_id=str(uuid.uuid4()))
+        argv = tempo_fleet.worker_argv(rec, "go", True)
+        for line in (" ".join(argv), subprocess.list2cmdline(argv)):
+            self.assertEqual(tempo_procs.FLEET_ARGV_RE.findall(line), ["AV-1.2"], line)
+
+    def test_the_session_of_a_worker_with_no_slot_does_not_count(self):
+        self.cap_machine(1)
+        self.hand("T-W", fleet="B-1", env={"TEMPO_FLEET": "B-1"})
+        for status in ("WAITING", "STALLED", "LIMIT", "CI-WAIT"):
+            with self.subTest(status):
+                self.theirs(status=status)
+                self.assertIsNone(self.why())
+
+    def test_a_fleet_worker_that_resumed_tasks_without_its_key_counts_once(self):
+        # `claim` said EXISTS: no `init` wrote the fleet key; the worker's own environment names its record
+        self.theirs("B-1")
+        self.theirs("B-OLD", status="DONE")
+        worker = self.hand("T-HANDMADE", env={"TEMPO_FLEET": "B-1"})
+        other = self.hand("T-OTHER", fleet="B-OLD")
+        listed = [str(worker.folder), str(other.folder)]
+        other.end()
+        (self.sessions / f"{worker.pid}.json").write_text(json.dumps(listed))
+        self.cap_machine(2)
+        self.assertIsNone(self.why())
+
+    def test_a_session_whose_environment_names_an_ended_or_gone_worker_counts(self):
+        self.theirs("B-1", status="DONE")
+        self.hand("T-ENDED", env={"TEMPO_FLEET": "B-1"})
+        self.hand("T-GONE", env={"TEMPO_FLEET": "B-9"})
+        self.assertCountEqual(tempo_procs.hand_sessions(), ["T-ENDED", "T-GONE"])
+
+    def test_a_task_of_an_ended_or_gone_fleet_record_counts_as_resumed_by_hand(self):
+        self.theirs("B-1", status="DONE")
+        self.hand("T-OLD", fleet="B-1")
+        self.hand("T-GONE", fleet="B-9")
+        self.cap_machine(2)
+        self.assertRegex(self.why(), r"slot: 2 of 2 sessions running \((T-OLD, T-GONE|T-GONE, T-OLD)\), machine-wide limit")
+
+    def test_a_session_is_named_by_its_top_task(self):
+        hand = self.hand("T-TOP")
+        child = self.hand("T-CHILD", parent=str(hand.folder))
+        listed = json.loads((self.sessions / f"{child.pid}.json").read_text())
+        child.end()
+        (self.sessions / f"{hand.pid}.json").write_text(json.dumps([str(hand.folder), *listed]))
+        self.assertEqual(tempo_procs.hand_sessions(), ["T-TOP"])
+
+    def test_an_ended_session_does_not_count(self):
+        self.cap_machine(1)
+        self.hand("T-HAND").end()
+        self.assertIsNone(self.why())
+
+    def test_a_process_that_is_no_longer_claude_does_not_count(self):
+        self.cap_machine(1)
+        self.hand("T-HAND", exe="editor")
+        self.assertIsNone(self.why())
+
+    def test_a_session_whose_tasks_all_ended_does_not_count(self):
+        self.cap_machine(1)
+        for status in ("DONE", "FAILED", "ABORTED", "DROPPED"):
+            self.hand(f"T-{status}", status=status)
+        self.assertIsNone(self.why())
+
+    def test_a_session_whose_task_waits_on_ci_does_not_count(self):
+        self.cap_machine(1)
+        self.hand("T-CI", stage="CI-WAIT")
+        self.assertIsNone(self.why())
+
+    def test_the_repo_limit_is_named_before_the_machine_limit(self):
+        self.record("K-2", status="PAUSED")
+        self.cap_machine(1)
+        self.assertEqual(tempo_fleet.slot_wait(self.record("Q-1", status="QUEUED", cap=1)),
+                         "slot: 1 of 1 tasks running (K-2), repo limit")
+
+    def test_start_queues_on_the_machine_cap_and_runs_once_the_hand_session_ends(self):
+        self.cap_machine(1)
+        hand = self.hand("T-HAND")
+        self.fleet("start", "K-1", "--repo", self.repo, "--", "add a thing")
+        self.assertIn("slot: 1 of 1 sessions running (T-HAND), machine-wide limit", self.fleet("status"))
+        hand.end()
+        self.until("K-1", {"RUNNING"})
 
 if __name__ == "__main__":
     unittest.main()

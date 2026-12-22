@@ -635,7 +635,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 20,
-          "description": "TEMPO tasks the fleet (/tempo:fleet, tempo_fleet.py) runs at once on this machine, across every repo. A worker past it queues until one ends, waits on a question or waits on CI. Per machine: set it in config.local.yaml. Sessions you start by hand do not count."
+          "description": "TEMPO tasks of this repo (linked worktrees included) the fleet (/tempo:fleet, tempo_fleet.py) runs at once. Other repos' workers do not count. A worker past it queues until one ends, waits on a question or waits on CI. Per machine: set it in config.local.yaml. Sessions you start by hand do not count against it; the optional machine-wide cap (max_sessions in ~/.config/tempo/machine.json) counts them."
         },
         "max_parallel_children": {
           "type": "integer",

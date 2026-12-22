@@ -140,7 +140,9 @@ itself), PAUSED (parked on a `pause`; it waits for `resume`), CI-WAIT (the task 
 watches; it holds no slot), DONE, FAILED, ABORTED. A worker with no task folder whose session ends, whose headless run
 ends, or which stays quiet for `fleet.stall_minutes` is FAILED, "run ended with no task folder".
 Only STARTING, RUNNING, RELAUNCH, BLOCKED and PAUSED workers hold one of `limits.max_parallel_tasks` slots (a PAUSED
-one whatever its supervisor's state). A worker that
+one whatever its supervisor's state). That cap
+counts the workers of its repo only, linked worktrees included; the optional machine-wide cap (`max_sessions`,
+tempo_procs.machine_cap) also counts every repo's workers and the TEMPO sessions you started by hand. A worker that
 comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot and the account's
 limit as a queued worker does; one you answer or resume runs at once, even over the cap. An hc or tmux worker's own
 CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
@@ -341,31 +343,8 @@ def log(key, msg):
 # ---------------------------------------------------------------- scope (#269)
 
 SCOPE = None  # main() takes TEMPO_FLEET_SCOPE out of the environment into here; "all": a script acts for Jorge
-_REPO_IDS = {}  # path -> repo id, for this process: the watcher polls
-GIT_PICKS_REPO = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
-
-
-def repo_id(path):
-    """What names the repo of `path`: the git common dir of the nearest parent with `.git` (the same for every
-    worktree and subfolder), else the nearest workspace root (.tempo/workspace.yaml), else the resolved path (also
-    when git fails)."""
-    path = str(path)
-    if path not in _REPO_IDS:
-        real = Path(path).expanduser().resolve()
-        got = real
-        for d in (real, *real.parents):
-            if (d / ".git").exists():
-                # no --path-format: git before 2.31 echoes the option and exits 0; a relative answer is from `d`
-                r = run(["git", "-C", str(d), "rev-parse", "--git-common-dir"], timeout=10,
-                        env={k: v for k, v in os.environ.items() if k not in GIT_PICKS_REPO})
-                if r.returncode == 0 and r.stdout.strip():
-                    got = (d / r.stdout.strip()).resolve()
-                break
-            if (d / ".tempo" / "workspace.yaml").is_file():
-                got = d
-                break
-        _REPO_IDS[path] = str(got)
-    return _REPO_IDS[path]
+repo_id = tempo_procs.repo_id
+same_repo = tempo_procs.same_repo
 
 
 def here():
@@ -373,17 +352,6 @@ def here():
         return os.getcwd()
     except OSError:  # the folder was removed under a running watcher
         return os.environ.get("PWD") or os.sep
-
-
-def same_repo(a, b):
-    """Two repo ids name one repo: equal, or the same folder on disk spelt differently (a case-insensitive disk keeps
-    the case a path was typed in). Only stats, so it opens nothing of another project."""
-    if a == b:
-        return True
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
 
 
 def session_id():
@@ -1548,19 +1516,28 @@ def worker_alive(rec):
 
 
 def slot_wait(rec):
-    """Why the worker may not take a slot now (the account's usage limit, or the cap), else None. Call it under
+    """Why the worker may not take a slot now (the account's usage limit, its repo's cap or the machine-wide one),
+    else None. Call it under
     Locked("slots") and take the slot (status STARTING) in the same lock. An orphaned worker (its supervisor died)
     keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one always."""
     lim = limit_until()
     if lim:
         return f"account usage limit until {hhmm(lim)}"
-    busy = [r["key"] for r in records() if r["key"] != rec["key"]
-            and (r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
-                 or (r.get("status") in SLOT
-                     and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))))]
+    taken = [r for r in records() if r["key"] != rec["key"]
+             and (r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
+                  or (r.get("status") in SLOT
+                      and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))))]
+    rid = rec.get("repo_id") or (repo_id(rec["repo"]) if rec.get("repo") else None)
+    mine = [r["key"] for r in taken if tempo_procs.of_repo(r, rid)]
     cap = rec.get("cap") or 3
-    if len(busy) >= cap:
-        return f"slot: {len(busy)} of {cap} tasks running ({', '.join(busy)})"
+    if len(mine) >= cap:
+        return f"slot: {len(mine)} of {cap} tasks running ({', '.join(mine)}), repo limit"
+    most = tempo_procs.machine_cap()
+    if most:
+        keys = [r["key"] for r in taken]
+        names = keys + tempo_procs.hand_sessions(keys)
+        if len(names) >= most:
+            return f"slot: {len(names)} of {most} sessions running ({', '.join(names)}), machine-wide limit"
     return None
 
 

@@ -175,7 +175,9 @@ Own workers: a node follows the fleet record it adopted, or while its start runs
 whose `fleet start` was refused never had a worker, and no later record under its key is taken as its own.
 Admission: READY nodes start by priority, the critical path first, while the weights held stay within
 `campaign.max_weight` (an oversized node runs alone; a node that waits for your answer keeps its weight and slot, one
-waiting on a PR at GATE-PR, a merge or a re-review, or at CI-WAIT, holds neither), the fleet has free slots (a node whose fleet supervisor died,
+waiting on a PR at GATE-PR, a merge or a re-review, or at CI-WAIT, holds neither), a fleet slot is free (the repo's
+`limits.max_parallel_tasks` counts this repo's workers only, linked worktrees included; the optional machine-wide cap,
+`max_sessions`, also counts other repos' workers and hand-started TEMPO sessions) (a node whose fleet supervisor died,
 shown ORPHANED, keeps the weight and slot its record's stored status held; a node at work frees them only when its
 worker is known to have ended, one at a usage limit, queued or relaunching keeps them until repair or its end), and
 the machine is not short of memory, swapping or overloaded. With only usage readings older than
@@ -229,6 +231,7 @@ TEMPO_CAMPAIGN_POLL (supervisor poll seconds), TEMPO_CAMPAIGN_HANDSHAKE (seconds
 import argparse
 import csv
 import datetime as dt
+import functools
 import json
 import os
 import re
@@ -1483,13 +1486,31 @@ def waits_answer(n):
     return waiting and n.get("wait_kind") not in ("gate-pr", "merge", "review")
 
 
-def slots_taken(rec, fl, skip=()):
-    """The keys that take a fleet slot: the records of `fl` in one, and each node that holds() (it comes back
-    without admission), except one QUEUED in the fleet's own queue. Nodes in `skip` are left out both ways."""
-    keys = {r.get("key") for r in slot_records(fl)}
+def slots_taken(rec, fl, skip=(), every=False):
+    """The keys that take a fleet slot: the records of `fl` in one that are of the campaign's repo (`every`: of any
+    repo, for the machine-wide count), and each node that holds() (it comes back without admission), except one QUEUED
+    in the fleet's own queue. Nodes in `skip` are left out both ways."""
+    rid = None if every or not rec.get("repo") else tempo_procs.repo_id(rec["repo"])
+    keys = {r.get("key") for r in slot_records(fl) if tempo_procs.of_repo(r, rid)}
     keys |= {plan_node(rec, i).get("key") for i, n in rec["nodes"].items() if holds(rec, n)
              and (orphan_status(n) if n["status"] == "ORPHANED" else n["status"]) != "QUEUED"}
     return keys - {plan_node(rec, i).get("key") for i in skip}
+
+
+def no_slot(rec, fl, skip=(), started=(), sessions=None):
+    """Why no slot is free, or None: the repo's cap first, then the machine-wide one when set. `started`: the keys
+    started in this tick; `sessions`: gives tempo_procs.session_tasks(), so a caller can read it once."""
+    cap = int(rec.get("cap") or 3)
+    busy = sorted(slots_taken(rec, fl, skip=skip)) + list(started)
+    if len(busy) >= cap:
+        return f"waits for a fleet slot ({len(busy)} of {cap} busy), repo limit: {', '.join(busy)}"
+    most = tempo_procs.machine_cap()
+    if most:
+        names = sorted(slots_taken(rec, fl, skip=skip, every=True)) + list(started)
+        names += tempo_procs.hand_sessions(set(names), sessions() if sessions else None)
+        if len(names) >= most:
+            return f"waits for a machine slot ({len(names)} of {most} busy), machine-wide limit: {', '.join(names)}"
+    return None
 
 
 def has_room(rec, nid, fl):
@@ -1497,10 +1518,9 @@ def has_room(rec, nid, fl):
     held nodes'; else (False, why)."""
     if holds(rec, rec["nodes"][nid]):
         return True, ""
-    cap = int(rec.get("cap") or 3)
-    taken = len(slots_taken(rec, fl, skip=(nid,)))
-    if taken >= cap:
-        return False, f"waits for a fleet slot ({taken} of {cap} busy)"
+    full = no_slot(rec, fl, skip=(nid,))
+    if full:
+        return False, full
     w = int(rec["weights"].get(nid) or 1)
     held = held_weight(rec)
     mx = int(rec["settings"].get("max_weight") or DEFAULTS["max_weight"])
@@ -2135,7 +2155,6 @@ def resume_stalled(cid, nid, fl, due):
     def claim(r):
         m = r["nodes"].get(nid)
         if (not m or m.get("fleet_moves") != seen or not campaign_resumes(r, m) or m.get("queued_resume")
-                or len(slots_taken(r, fl, skip=due)) >= int(r.get("cap") or 3)
                 or r["state"] not in ("RUNNING", "LIMIT") or replanning(r)):
             return False
         t = now()
@@ -2148,6 +2167,10 @@ def resume_stalled(cid, nid, fl, due):
             if ref and t < float(ref.get("at") or 0) + LIMIT_RETRY_S:
                 return False
             k = int(m.get("limit_waits") or 0) + 1
+        full = no_slot(r, fl, skip=due)
+        if full:
+            m["reason"] = full  # written: the node says what holds its resume back
+            return
         m.update(limit_waits=k, limit_resume_moves=seen, limit_resume_at=t,
                  reason=f"usage limit reset: the campaign resumes it (wait {k} of {mx})")
         got["k"] = k
@@ -2387,8 +2410,8 @@ def admit(cid, fl, t):
     ready = [i for i in ready if i not in kept]
     # as fleet's slot_wait: a record whose fleet supervisor died (shown ORPHANED) keeps its slot while its worker
     # lives; only one fleet reports as ended (`worker_alive` false) frees it. A missing field counts as alive.
-    taken = slots_taken(rec, fl)
-    nbusy, cap, one = len(taken), int(rec.get("cap") or 3), False
+    nbusy, one = len(slots_taken(rec, fl)), False
+    sessions = functools.lru_cache(maxsize=None)(tempo_procs.session_tasks)  # one process listing for each call
     hold, idle_since = None, rec.get("idle_since")
     held = held_weight(rec)
     # the weight at work: a node that waits for your answer holds its weight, but runs nothing
@@ -2430,12 +2453,15 @@ def admit(cid, fl, t):
         """(starts, why, the emulator wait) for this tick; override: one node, the emulator rule ignored."""
         nonlocal m
         starts, why, emu_wait = [], {}, None
+        slotted.clear()
         h, heavy_new = held, 0
         for nid in ready:
-            full = len(taken - {plan_node(rec, nid).get("key")}) + len(starts) >= cap
+            full = no_slot(rec, fl, skip=(nid,), started=[plan_node(rec, i).get("key") for i in starts],
+                           sessions=sessions)
             if full or (one and starts):
-                why[nid] = (f"waits for a fleet slot ({nbusy} of {rec.get('cap')} busy)" if full
-                            else "waits: no fresh usage reading; one node at a time")
+                why[nid] = full or "waits: no fresh usage reading; one node at a time"
+                if full:
+                    slotted[nid] = full
                 continue
             w = int(rec["weights"].get(nid) or 1)
             heavy = bool(plan_node(rec, nid).get("heavy"))
@@ -2457,7 +2483,7 @@ def admit(cid, fl, t):
                 break
         return starts, why, emu_wait
 
-    starts, why = [], {}
+    starts, why, slotted = [], {}, {}
     if not hold:
         starts, why, emu_wait = pick(False)
         if not starts and emu_wait:
@@ -2482,6 +2508,11 @@ def admit(cid, fl, t):
         r["idle_since"] = idle_since
         r["swap"] = rec.get("swap") or []
         r["fleet_busy"] = nbusy
+        # a retry held by a slot says so beside its failure: `reason` stays what the retry's prompt quotes
+        for nid, n in r["nodes"].items():
+            n.pop("retry_wait", None)
+            if nid in slotted and n["status"] == "FAILED" and not n.get("queued_resume"):  # that one says it
+                n["retry_wait"] = slotted[nid]
         for nid, w in why.items():
             if r["nodes"][nid]["status"] == "READY":
                 r["nodes"][nid]["reason"] = w
@@ -2791,6 +2822,8 @@ def node_body(rec, nid, wave, t):
         reason = f"your {q['verb']} waits for admission ({q['why']})"
     else:
         reason = n.get("resume_note") or n.get("reason") or ""
+    if n["status"] == "FAILED" and rec["state"] == "RUNNING" and n.get("retry_wait") and not q:
+        reason = f"{reason} · {n['retry_wait']}"
     return {"id": nid, "key": p.get("key"), "ticket": p.get("ticket"), "title": p.get("title"), "flow": p.get("flow"),
             "lane": p.get("lane"), "heavy": bool(p.get("heavy")), "weight": int(rec["weights"].get(nid) or 1),
             "wave": wave, "status": n["status"], "reason": reason, "waits_on": waits,

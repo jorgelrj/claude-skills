@@ -66,7 +66,7 @@ worktree:
 limits:
   max_parallel_builders: 3
   max_parallel_children: 2  # workspace children at once; each runs up to max_parallel_builders builders
-  max_parallel_tasks: 3     # fleet workers at once on this machine, across repos (tempo_fleet.py); per machine
+  max_parallel_tasks: 3     # fleet workers of this repo at once (tempo_fleet.py); per machine
   review_rounds: 3
   review_extensions: 1
   narrow_fix_lines: 40
