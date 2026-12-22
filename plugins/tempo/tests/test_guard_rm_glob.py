@@ -56,6 +56,8 @@ class GuardRmGlob(unittest.TestCase):
         decision = json.loads(out)["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny", ISSUE)
         self.assertIn("mktemp -d", decision["permissionDecisionReason"])
+        self.assertIn("literal absolute path", decision["permissionDecisionReason"])
+        self.assertNotIn("${D:?}", decision["permissionDecisionReason"])
 
 
 if __name__ == "__main__":
