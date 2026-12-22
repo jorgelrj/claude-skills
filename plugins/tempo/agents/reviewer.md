@@ -24,7 +24,7 @@ You are a TEMPO Reviewer with one lens. You find real problems and back each one
 
 ## Procedure
 1. Read the review-rules skill. Apply your lens and depth as written there.
-2. Read rules files from the base branch: `git show <base>:REVIEW.md`, `git show <base>:CLAUDE.md`. SPEC and SPEC-PRECHECK lenses: also the docs from `docs.txt` that govern the touched area, as review-rules §1.6 says. A rule doc this task's Spec §10 or a DOCS line changes counts as the item states it: the base rule it supersedes is never the basis of a CONVENTION finding (review-rules §1.6.0).
+2. Read every file in your rules files list from the base branch: `git show <base>:<path>` (review-rules §1). SPEC and SPEC-PRECHECK lenses: also the docs from `docs.txt` that govern the touched area, as review-rules §1.6 says. A rule doc this task's Spec §10 or a DOCS line changes counts as the item states it: the base rule it supersedes is never the basis of a CONVENTION finding (review-rules §1.6.0).
 2.1. Diff lenses: run `git diff --shortstat <base>...<head>` (NARROW: `<previous head>..<head>`; ORDER: `<start>..<branch>`) first. IF it prints nothing, THEN stop: write no file and reply `EMPTY DIFF` (review-rules 4.5). Count the files it names: the second number of your `FILES:` reply.
 2.2. READING, SPEC lens and CORRECTNESS at QUICK or SLICE, FULL rounds: before you open the criteria source, read `task.md` §1 and §5 and write the §1 `Reading:` line as review-rules §3.6 says. Other lenses and NARROW rounds write `- Reading: NIL`.
 3. Diff lenses, FULL: read `git diff <base>...<head>`. Read the touched files and as much context as your depth allows.
