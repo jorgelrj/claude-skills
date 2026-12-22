@@ -20,7 +20,7 @@ class Prs(T.Base):
 
     def at_watch(self):
         """A (workspace) > B after-pr, A read at CI-WAIT with its first PR open and pending."""
-        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), delivery="per-node")
         self.tick()
         self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": A1, "state": "OPEN", "ci": "pending"}],
                        task_state={"status": "RUNNING", "stage": "CI-WAIT",

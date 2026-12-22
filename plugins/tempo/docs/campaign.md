@@ -32,6 +32,18 @@ add a CSV download to the reports page
 5. GATE-CAMPAIGN: you see the plan and every NEEDS-JORGE question of the whole campaign in one message, and give one yes. Before it you can drop a node, pin one, reorder, or change an edge's kind. A node whose question you leave unanswered is dropped.
 6. On your yes the campaign starts its supervisor, and the session watches it.
 
+## Delivery: one PR
+
+By default a campaign ends with **one stacked PR per repo** (`campaign.delivery: stack`). Each node still runs as its own task and opens its own PR; a node whose PR is green counts as finished, and you are not asked to merge it or alerted about it. At the end the session merges the node branches in dependency order (`tempo_campaign.py stack <ID>`, which keeps both sides of a `CHANGELOG.md` conflict and stops on any other), runs the whole suite and one review on the result, opens one PR that closes the GitHub issues, and closes the node PRs. You merge that one.
+
+With `campaign.delivery: per-node` (or when you ask for it at GATE-CAMPAIGN) you merge each node's PR. The plan then chains nodes that edit the same file with `stack` edges. A DONE node whose PR conflicts can be redone on the current base with `retry <ID> <node> --rebuild`.
+
+An `after-merge` edge still waits for your merge of that node's own PR, in either mode.
+
+## What your yes covers
+
+The GATE-CAMPAIGN yes covers the whole run. The session answers a worker's question with its recommendation, applies replans that only reorder or connect approved nodes, resumes, retries once, repairs and delivers, and tells you what it did. It asks you only about risk to data, access or a shared contract, money, anything irreversible, a question with nothing to recommend, or a change to the approved scope, and it keeps the rest running meanwhile. Its own picks are marked as such and listed in `summary.md`.
+
 ## The plan
 
 Each node is one ticket or request: its flow, lane, weight, priority, the request its worker gets, and the answers you gave (each goes into the request as `Decided: <answer>.`).
@@ -56,11 +68,13 @@ Ready nodes start by priority, then the critical path first, then the longest wo
 
 New starts wait (a hold) while:
 
-- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, or the load per CPU is over `max_load`;
+- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, used swap is at or above `max_swap_pct` percent of installed memory, or the load per CPU is over `max_load`;
 - the usage readings are older than `usage_stale_minutes`: then one node at a time, for `hold_max_minutes` at most (see [Stops, resumes and usage limits](#stops-resumes-and-usage-limits));
 - for a heavy node, `max_emulators` emulators or simulators are in use. The count is the emulators running on the machine (yours too), or the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA (or before their stage is known) when there are more (one may still be booting its emulator), plus the heavy nodes started in the same poll. A heavy node parked at CI-WAIT, waiting on you or in review frees its emulator slot unless an emulator is running (waiting on a question, it still keeps its weight and fleet slot). When this alone keeps every ready node waiting, it shows as the hold `emulators: 1 in use (max 1)`.
 
-Running nodes go on during a hold. When a hold lasts `hold_max_minutes` with nothing of the campaign running (nodes that wait for your answer run nothing), one node that fits starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
+Running nodes go on during a hold, except at critical swap: at `critical_swap_pct` (100% of installed memory) the campaign also pauses its heavy nodes and the ones at QA. Each parks at its next safe point, which stops its services. The episode ends once swap is under `max_swap_pct` (three quarters of `critical_swap_pct` when that is 0 or not below it), or has stayed under critical for `hold_max_minutes`; then they resume, one per poll. Until it ends nothing new starts. A node you resume yourself is left running.
+
+When a hold lasts `hold_max_minutes` with nothing of the campaign running (nodes that wait for your answer run nothing), one node that fits starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
 
 ## Statuses
 

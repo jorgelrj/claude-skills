@@ -17,7 +17,7 @@ Inputs: {{report-nn.md list}} · Issued by: integrator
 ## 4 Verification
 - Bars: {{FULL | NARROW | LOCAL | NONE}}: {{the packages, or the WHY of NONE}}
 - `{{test command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}
-- `{{typecheck or build command}}`: exit {{code}}, run {{id}}
+- `{{typecheck or build command}}`: exit {{code}}, run {{id}}, TREE {{sha}} {{clean | dirty}} AT {{tree top}}
 
 ## 5 Result
 {{PASS | FAIL}}

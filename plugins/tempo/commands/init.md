@@ -164,6 +164,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.stall_minutes` | machine | default |  |
 | `fleet.poll_seconds` | machine | default |  |
 | `fleet.notify` | machine | default |  |
+| `fleet.preflight` | machine | default |  |
+| `campaign.delivery` | machine | default | one stacked PR per repo at a campaign's end, or per-node PRs |
 | `campaign.max_weight` | machine | default | weights of a campaign's nodes started at once (config 2.12) |
 | `campaign.lane_weight` | machine | default |  |
 | `campaign.heavy_weight` | machine | default |  |
@@ -176,6 +178,8 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.min_free_pct` | machine | default |  |
 | `campaign.swap_growth_mb` | machine | default |  |
 | `campaign.max_load` | machine | default |  |
+| `campaign.max_swap_pct` | machine | default |  |
+| `campaign.critical_swap_pct` | machine | default |  |
 | `campaign.max_emulators` | machine | default |  |
 | `campaign.hold_max_minutes` | machine | default |  |
 | `campaign.usage_max_pct` | machine | default | plan usage percent per window at which the campaign waits (LIMIT) |

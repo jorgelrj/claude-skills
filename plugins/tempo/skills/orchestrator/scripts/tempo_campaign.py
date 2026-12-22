@@ -73,6 +73,19 @@ Usage: tempo_campaign.py <command> ...
                        with ID): started again, it prints nothing twice.
                        --wait is the same watcher, but it exits after the first poll that printed something (for a
                        caller with no Monitor tool: a background command, run again each time it returns).
+  stack ID [--branch B]
+                       stacked delivery (`campaign.delivery: stack`, the default): once the campaign is DONE or
+                       PARTIAL, merge every node's open PR branch, in dependency order, onto one branch per repo
+                       (default feat/campaign-<ID>, off origin/<the PRs' base>) in a worktree under the registry.
+                       A conflict in a CHANGELOG.md keeps both sides' lines. Any other stops it: `CONFLICT: <node>
+                       <files>` and the worktree (exit 1); resolve and commit there, then run it again. When all
+                       are in it prints `STACKED: <n> nodes <branch> base <base> worktree <path>` and `BODY: <file>`
+                       (the PR body: a section per node, a Closes line per GitHub issue). It pushes nothing, opens
+                       no PR and merges nothing into the base.
+  release ID --pr URL...
+                       after the stacked PR is open: for each node whose PR commits are all in the stack branch,
+                       end its parked task DONE, `tempo_fleet.py stop` its worker, and print `CLOSE: <url>` (a PR
+                       that is safe to close). `WARN: <node>: its PR stays open: <why>` (exit 1) for the rest.
   pause ID             start nothing new (no automatic retry, no resume after a usage limit either); running nodes
                        go on to their own stops (none is paused; a node paused at a LIMIT stays so until `resume ID`). Works in LIMIT too: PAUSED wins until `resume ID`.
   resume ID [--max-usd N] [--max-hours N]
@@ -98,6 +111,8 @@ Usage: tempo_campaign.py <command> ...
                        status row, then `SENT: ...` (the words were typed into the session) or `NOT SENT: ...` (they
                        were not: a new run starts with them, or the send failed). No `NOTIFY:` line: it runs fleet
                        with TEMPO_FLEET_NOTIFY_LINE=0.
+                       --by session (answer and resume NODE): the words are the campaign session's own pick, not
+                       yours: they reach the worker marked so, and summary.md lists them.
   answer ID NODE -- <text>
                        `tempo_fleet.py answer <key> -- <text>` for the node's open question, or a new decision for a
                        RUNNING node (as resume NODE -- <text>). Refused as a resume is. Queued like a resume when the node is WAITING, or
@@ -124,7 +139,8 @@ Usage: tempo_campaign.py <command> ...
                        waits on. Its BLOCKED-BY dependents go back to PENDING. The retry waits for admission like a
                        start: the node is READY until the weight cap, the fleet slots, a hold, PAUSED, CAPPED and
                        LIMIT let it run. A queued retry that the fleet never took runs again. Refused while the
-                       campaign is STOPPED or a resume of the node is on its way. --now resumes it at once, past all of those (also a node your own plain
+                       campaign is STOPPED or a resume of the node is on its way. --rebuild takes a DONE node whose open PR conflicts with its base: a fresh start
+                       that redoes the change on the current base and replaces that PR. --now resumes it at once, past all of those (also a node your own plain
                        retry queued, one gone back to PENDING on an unmet edge included); a fresh start (a closed PR, a fleet record that is gone) still waits for
                        admission.
   skip ID NODE [--stop]
@@ -174,6 +190,11 @@ counts as not running for the two rules that follow. Held with nothing of the ca
 retry of a FAILED node goes through admission the same way: a PAUSED or CAPPED campaign, or a hold, holds it (its
 claim checks the campaign is RUNNING again, after the fleet read). A node starts only while its incoming edges are
 met, read again as it is taken (a retry's fresh start onto a dependency that failed waits, and is BLOCKED-BY it).
+Swap: new starts wait while used swap is at or above `max_swap_pct` percent of installed memory. At
+`critical_swap_pct` each running heavy node and each node at QA is also asked to park (`tempo_fleet.py pause KEY --by
+campaign:ID`, which stops its services), once per episode; no start is forced by hold_max_minutes meanwhile, and no
+stalled worker resumed. The episode ends once swap is under max_swap_pct (three quarters of critical_swap_pct when
+that is 0 or not below it), or has stayed under critical for hold_max_minutes; then they are resumed, one a tick.
 Usage limits: the campaign is LIMIT (it starts and retries nothing; fleet parks and resumes the workers that hit the
 account's limit; at a usage window's LIMIT it also pauses its running nodes, see below) while a fleet worker waits out the account's usage limit, while a fresh reading of a window
 (five_hour, seven_day) is at or above campaign.usage_max_pct (95 each; an old reading counts until its window resets,
@@ -237,8 +258,14 @@ BACKENDS = ("auto", "hc", "tmux", "headless")
 DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
             "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
             "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512, "max_load": 2.0,
+            "max_swap_pct": 60, "critical_swap_pct": 100,
             "max_emulators": 1, "hold_max_minutes": 30, "usage_max_pct": {"five_hour": 95, "seven_day": 95},
-            "usage_stale_minutes": 15, "limit_max_waits": 3, "limit_pause_running": True}
+            "usage_stale_minutes": 15, "limit_max_waits": 3, "limit_pause_running": True,
+            "delivery": "stack"}
+DELIVERIES = ("stack", "per-node")
+# #246: words that open with this were picked by the campaign session; the orchestrator (4.3) never credits them to
+# Jorge
+SESSION_PICK = "[session pick, not from Jorge] "  # no apostrophe: the fleet session types it in a shell
 WINDOWS = tempo_usage.WINDOWS  # the account's usage windows: five_hour, seven_day
 NO_FOLDER = "run ended with no task folder"  # tempo_fleet.py's: a worker that failed with no task folder
 STALLED_RESET_S = 900  # a worker fleet gave up on with no known reset is resumed this long after it stalled
@@ -680,6 +707,8 @@ def validate(plan):
     src = plan.get("source")
     if src is not None and (not isinstance(src, dict) or src.get("kind") not in SOURCE_KINDS):
         errs.append(f"source.kind must be one of {', '.join(SOURCE_KINDS)}")
+    if plan.get("delivery") is not None and plan.get("delivery") not in DELIVERIES:
+        errs.append(f"delivery must be null or one of {', '.join(DELIVERIES)}")
     if plan.get("backend") is not None and plan.get("backend") not in BACKENDS:
         errs.append(f"backend must be null or one of {', '.join(BACKENDS)}")
     repo = plan.get("repo")
@@ -840,6 +869,28 @@ def settings_for(repo):
                                        f"estimates and weights use the campaign defaults"
 
 
+def delivery_of(plan, settings):
+    """`stack` or `per-node`: the plan's own choice (GATE-CAMPAIGN), else the settings read at start. A record from
+    before this setting has neither: per-node, as it started."""
+    return plan.get("delivery") or settings.get("delivery") or "per-node"
+
+
+def stacked(rec):
+    return delivery_of(rec["plan"], rec["settings"]) == "stack"
+
+
+def stack_ready(rec, nid):
+    """Stacked delivery: a node parked on its own PR's merge, every unmerged PR green and none with a changes request,
+    has done its part, one whose re-review request ended too. Conflicts and a BEHIND base are settled when the branches
+    are stacked."""
+    n = rec["nodes"][nid]
+    prs = [p for p in n.get("prs") or [] if p.get("state") != "MERGED"]
+    return bool(stacked(rec) and n["status"] in ("WAITING", "CI-WAIT") and n.get("wait_kind") in ("merge", "review")
+                and not n.get("queued_resume") and n.get("prs_at") and prs
+                and not any(p.get("review") == "changes-requested" for p in prs)
+                and pr_not_green(n, prs, nid) is None)
+
+
 def analyze(plan, settings):
     """Estimates, weights, waves and the critical path of a valid plan."""
     med = ledger_hours()
@@ -856,6 +907,9 @@ def warnings(plan, settings, a, own_keys=(), live_keys=None):
         if e.get("source") == "description":
             out.append(f"inferred edge {e['from']} > {e['to']} ({e['kind']}): {e['reason']}")
     live = live_fleet_keys() if live_keys is None else live_keys
+    if delivery_of(plan, settings) == "stack":
+        out += [f"edge {e['from']} > {e['to']} is after-merge: you merge {e['from']}'s own PR before {e['to']} "
+                f"starts" for e in plan.get("edges") or [] if e.get("kind") == "after-merge"]
     for n in plan["nodes"]:
         if n["key"] in live and n["key"] not in own_keys:
             out.append(f"{n['key']} is live in the fleet registry; start will refuse it until it ends")
@@ -887,7 +941,9 @@ def render_plan(plan, a, settings):
              f"{len(by)} nodes, {len(plan.get('edges') or [])} edges, {nw} waves; max weight "
              f"{settings.get('max_weight')}.  ",
              f"Critical path: {' > '.join(a['critical_path'])} (~{a['critical_hours']:g} h). Estimates ignore "
-             f"capacity and merge waits: they are a floor.", ""]
+             f"capacity and merge waits: they are a floor.", "",
+             "Delivery: " + ("one stacked PR per repo at the end; you merge that one."
+                             if delivery_of(plan, settings) == "stack" else "one PR per node; you merge each."), ""]
     for w in range(nw):
         lines += [f"## Wave {w}", ""]
         for i in [i for i in node_ids(plan) if a["waves"][i] == w]:
@@ -1035,7 +1091,9 @@ def max_retries(rec):
     return int(rec["settings"].get("retries") or 0)
 
 
-def is_final(rec, n):
+def is_final(rec, n, nid=None):
+    if nid and stack_ready(rec, nid):
+        return True
     if n.get("queued_resume"):  # your queued resume or answer is still to run
         return False
     return n["status"] in ("DONE", "SKIPPED", "BLOCKED-BY") or failed_final(rec, n)
@@ -1065,17 +1123,17 @@ def may_run(n):
 # ---------------------------------------------------------------- machine
 
 def machine():
-    """{"free_pct", "swap_mb", "load_per_cpu", "emulators"}; a signal that cannot be read is null (no hold from it).
+    """{"free_pct", "swap_mb", "ram_mb", "load_per_cpu", "emulators"}; a signal that cannot be read is null (no hold from it).
     $TEMPO_CAMPAIGN_MACHINE names a JSON file that replaces the probes."""
     f = os.environ.get("TEMPO_CAMPAIGN_MACHINE")
     if f:
         try:
             d = json.loads(Path(f).read_text(encoding="utf-8"))
-            return {"free_pct": d.get("free_pct"), "swap_mb": d.get("swap_mb"),
+            return {"free_pct": d.get("free_pct"), "swap_mb": d.get("swap_mb"), "ram_mb": d.get("ram_mb"),
                     "load_per_cpu": d.get("load_per_cpu"), "emulators": int(d.get("emulators") or 0)}
         except (OSError, ValueError):
             pass
-    out = {"free_pct": None, "swap_mb": None, "load_per_cpu": None, "emulators": 0}
+    out = {"free_pct": None, "swap_mb": None, "ram_mb": None, "load_per_cpu": None, "emulators": 0}
 
     def sh(cmd):
         try:
@@ -1089,6 +1147,8 @@ def machine():
             vm, total = sh(["vm_stat"]), sh(["sysctl", "-n", "hw.memsize"]).strip()
             ps = re.search(r"page size of (\d+) bytes", vm)
             pages = [re.search(rf"Pages {k}:\s*(\d+)", vm) for k in ("free", "inactive", "speculative")]
+            if total.isdigit() and int(total) > 0:
+                out["ram_mb"] = int(total) // (1024 * 1024)
             if ps and total.isdigit() and int(total) > 0 and all(pages):
                 out["free_pct"] = int(100 * sum(int(x.group(1)) for x in pages) * int(ps.group(1)) / int(total))
             m = re.search(r"used\s*=\s*([\d.]+)([MG])", sh(["sysctl", "vm.swapusage"]))
@@ -1100,6 +1160,7 @@ def machine():
                 k, _, v = line.partition(":")
                 info[k] = int(v.split()[0]) if v.split() else 0
             if info.get("MemTotal"):
+                out["ram_mb"] = info["MemTotal"] // 1024
                 out["free_pct"] = int(100 * info.get("MemAvailable", 0) / info["MemTotal"])
             if "SwapTotal" in info:
                 out["swap_mb"] = (info["SwapTotal"] - info.get("SwapFree", 0)) // 1024
@@ -1114,11 +1175,64 @@ def machine():
     return out
 
 
+def swap_pct(m):
+    """Used swap as a percent of installed memory (macOS grows its swap files, so their total says nothing), else
+    None."""
+    if m.get("swap_mb") is None or not m.get("ram_mb"):
+        return None
+    return int(100 * m["swap_mb"] / m["ram_mb"])
+
+
+def swap_over(m, settings, key):
+    """The reason used swap is at or over settings[key] percent, else None."""
+    top, got = int(settings.get(key) or 0), swap_pct(m)
+    if not top or got is None or got < top:
+        return None
+    return f"swap: {m['swap_mb']} MB used, {got}% of memory (max {top})"
+
+
+def release_pct(settings):
+    """The swap percent a critical episode ends under: max_swap_pct, or three quarters of critical_swap_pct when
+    that is off or not below it (one level would flap)."""
+    top, critical = int(settings.get("max_swap_pct") or 0), int(settings.get("critical_swap_pct") or 0)
+    return top if 0 < top < critical else critical * 3 // 4
+
+
+def note_pressure(cid, r, m, t):
+    """Critical swap: set at critical_swap_pct, held until swap is under release_pct, or has stayed under critical
+    for hold_max_minutes (swap can stay allocated long after its cause is gone). An unreadable swap changes
+    nothing."""
+    s, was = r["settings"], r.get("pressure")
+    if not int(s.get("critical_swap_pct") or 0):
+        r["pressure"] = None
+        return
+    got = swap_pct(m)
+    if got is None:
+        return
+    why = swap_over(m, s, "critical_swap_pct")
+    if why:
+        r["pressure"] = {"since": was["since"] if was else t, "why": why}
+        return
+    if not was:
+        return
+    eased = was.get("eased") or t
+    wait = int(s.get("hold_max_minutes") or 0) * 60
+    if got < release_pct(s) or (wait and t - eased >= wait):
+        r["pressure"] = None
+        log(cid, f"swap: {got}% of memory: no longer critical")
+    else:
+        was.update(eased=eased, why=f"swap: {m['swap_mb']} MB used, {got}% of memory (critical until under "
+                                    f"{release_pct(s)})")
+
+
 def machine_hold(m, settings, samples, t):
     """The reason the machine holds new starts, else None. samples: [[t, swap_mb], ...] kept by the supervisor."""
     lo = int(settings.get("min_free_pct") or 0)
     if lo and m.get("free_pct") is not None and m["free_pct"] < lo:
         return f"memory: {m['free_pct']}% free (min {lo})"
+    full = swap_over(m, settings, "max_swap_pct")
+    if full:
+        return full
     grow = int(settings.get("swap_growth_mb") or 0)
     if grow and m.get("swap_mb") is not None:
         old = [s for s in samples if s[0] <= t - 300]
@@ -1235,6 +1349,8 @@ def sync(rec, by_key, t, unknown=()):
         plan_flow = plan_node(rec, nid).get("flow") == "plan"
         settle_queued(rec["id"], nid, n, r)
         n["pause"] = (r or {}).get("pause")  # a plan node that is DONE keeps only its pause read on
+        if not n["pause"]:
+            n["swap_paused"] = None  # you resumed it, or it was lifted: a later pause is its own
         if plan_flow and n["status"] == "DONE":
             if r is not None:
                 n["fleet_moves"] = int(r.get("moves") or 0)  # settle_queued compares the next read against it
@@ -1572,6 +1688,10 @@ def request_text(rec, nid):
     for url in (rec["nodes"].get(nid) or {}).get("closed_prs") or []:
         text += (f" Campaign {rec['id']} note: an earlier PR for this, {url}, was closed without a merge; read its "
                  f"comments for why before you start.")
+    for url in (rec["nodes"].get(nid) or {}).get("stale_prs") or []:
+        text += (f" Campaign {rec['id']} note: an earlier PR for this, {url}, conflicts with its base. It is yours to "
+                 f"replace, not a duplicate: redo the change on the current base, using that PR as reference, and "
+                 f"close it once yours is open.")
     return text
 
 
@@ -1660,7 +1780,7 @@ def retry_due(rec, n):
             and not failed_without_folder(n))
 
 
-def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, fl=None):
+def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, fl=None, rebuild=False):
     """Retry a node (section 4.4): fleet resume of its ended record, else (no record, or a PR of its own closed
     without a merge) a fresh start through admission (READY).
     The node is claimed under the lock first (STARTING, or READY for a fresh start), only while its status is the
@@ -1695,7 +1815,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
     # stops, and its closed PR cannot be reopened by the flow (the orchestrator's advice is a new task). The new
     # worker is told of the closed PR (request_text)
     closed = [p["url"] for p in n.get("prs") or [] if p.get("state") == "CLOSED" and p.get("url")]
-    resume = old is not None and old.get("status") in FLEET_ENDED and not closed
+    resume = old is not None and old.get("status") in FLEET_ENDED and not closed and not rebuild
+    stale = [p["url"] for p in n.get("prs") or [] if p.get("state") == "OPEN" and p.get("url")] if rebuild else []
     moves = int(old.get("moves") or 0) if old is not None else None
     # the dollars spent so far: the record's, else (the record is gone) the last ones read from it
     prior = fleet_usd(old) if old else n.get("usd")
@@ -1706,6 +1827,8 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
             tempo_usage.forget_worker_usd(key)
         if closed:
             m["closed_prs"] = list(dict.fromkeys((m.get("closed_prs") or []) + closed))
+        if stale:
+            m.update(stale_prs=stale, conflicts=None)
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,
                  prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None,
                  retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
@@ -2074,15 +2197,21 @@ def pause_given_up(n):
     return bool(x) and int(x.get("n") or 0) >= LIMIT_REFUSALS
 
 
-def pause_running(cid, by_key):
+def pause_running(cid, by_key, pressure=False):
     """At a usage window's LIMIT, ask fleet to pause each node at work, once per LIMIT: a node you resumed is left
-    running until the next one. A failed call is tried again next tick."""
+    running until the next one. A failed call is tried again next tick. `pressure`: the same for critical swap,
+    heavy and QA nodes only (parking stops a task's services)."""
     rec = load(cid)
-    since = (rec.get("limit") or {}).get("since")
+    since = (rec.get("pressure" if pressure else "limit") or {}).get("since")
+    mark, why = ("swap_since", "critical swap") if pressure else ("pause_since", "usage limit")
     for nid, n in rec["nodes"].items():
         r = by_key.get(plan_node(rec, nid).get("key"))
         if n["status"] in NOT_STARTED or r is None or not ours(n, r):
             continue
+        if pressure:
+            stage = fleet_stage(r) or n.get("stage")
+            if not (plan_node(rec, nid).get("heavy") or stage in ("QA", "JOINT-QA")):
+                continue
         status = n["status"]
         if status == "ORPHANED":
             if orphan_gone(n):
@@ -2094,17 +2223,19 @@ def pause_running(cid, by_key):
         if status not in PAUSABLE:
             continue
         if pause:
-            if n.get("pause_since") != since or n.get("pause_refused"):
-                update(cid, lambda x: x["nodes"][nid].update(pause_since=since, pause_refused=None))
+            if n.get(mark) != since or n.get("pause_refused"):
+                extra = {"swap_paused": True} if pressure and paused_here(n, cid) else {}
+                update(cid, lambda x: x["nodes"][nid].update({mark: since, "pause_refused": None, **extra}))
             continue
-        if n.get("pause_since") == since:
+        if n.get(mark) == since:
             continue  # you resumed it
         got = fleet("pause", plan_node(rec, nid)["key"], "--by", campaign_owner(cid))
         if got.returncode != 0:
             log(cid, f"{nid}: fleet pause refused: {last_line(got)}")
             continue
-        log(cid, f"{nid}: usage limit: fleet pause")
-        update(cid, lambda x: x["nodes"][nid].update(pause_since=since))
+        log(cid, f"{nid}: {why}: fleet pause")
+        extra = {"swap_paused": True} if pressure else {}  # `sync` clears it once the pause is gone
+        update(cid, lambda x: x["nodes"][nid].update({mark: since, **extra}))
 
 
 def plan_done(rec, nid):
@@ -2140,18 +2271,23 @@ def lift_plan_pauses(cid):
 
 
 def resume_paused(cid):
-    """With no limit left, resume every node this campaign paused, whatever its status. Fleet clears the pause in
-    the write that resumes it, so nothing is claimed and nothing is sent twice. Returns how many were sent."""
-    sent = 0
+    """With no limit and no critical swap left, resume every node this campaign paused, whatever its status. Fleet
+    clears the pause in the write that resumes it, so nothing is claimed and nothing is sent twice. Nodes paused
+    for swap come back one a tick, so they do not all start their services at once. Returns how many were sent."""
+    sent, swapped = 0, 0
     for nid in list(load(cid)["nodes"]):
         rec = load(cid)  # read again before each: your `pause ID` may land between two resumes
-        if rec["state"] not in ("RUNNING", "CAPPED") or rec.get("limit"):
+        if rec["state"] not in ("RUNNING", "CAPPED") or rec.get("limit") or rec.get("pressure"):
             break
         n = rec["nodes"].get(nid)
         if (not n or n["status"] in NOT_STARTED or not paused_here(n, cid)
                 or campaign_resumes(rec, n)):  # the last: resume_stalled's
             continue
-        sent += lift_pause(cid, rec, nid, "usage limit reset")
+        if not n.get("swap_paused"):
+            sent += lift_pause(cid, rec, nid, "usage limit reset")
+        elif not swapped and lift_pause(cid, rec, nid, "swap is down"):
+            swapped, sent = 1, sent + 1
+            update(cid, lambda x: x["nodes"][nid].update(swap_paused=None))
     return sent
 
 
@@ -2262,10 +2398,13 @@ def admit(cid, fl, t):
     emus = int(s.get("max_emulators") or 0)
     m = None
     use = rec.get("usage") or {}
+    pressure = rec.get("pressure")
+    if pressure:
+        hold = pressure["why"]
     if ready:
         m = machine()
         samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
-        hold = machine_hold(m, s, samples, t)
+        hold = hold or machine_hold(m, s, samples, t)
         if m.get("swap_mb") is not None:
             samples.append([t, m["swap_mb"]])
         rec["swap"] = samples
@@ -2327,7 +2466,7 @@ def admit(cid, fl, t):
         idle_since = idle_since or t
     else:
         idle_since = None
-    override = bool(hold and not hold.startswith("usage unknown") and idle_since is not None
+    override = bool(hold and not pressure and not hold.startswith("usage unknown") and idle_since is not None
                     and int(s.get("hold_max_minutes") or 0) > 0 and t - idle_since >= int(s["hold_max_minutes"]) * 60)
     if override:
         starts, why, _ = pick(True)
@@ -2401,6 +2540,7 @@ def tick(cid):
     def first(r):
         if jump:  # the machine slept: the time asleep was no hold; machine samples from before say nothing now
             r.update(idle_since=None, swap=[], stale_since=None)
+            (r.get("pressure") or {}).pop("eased", None)
         r.update(ticked_at=t, ticked_mono=mono)
         sync(r, by_key, t, unknown)
     if jump:
@@ -2414,6 +2554,13 @@ def tick(cid):
             if j is not None and ours(n, j):
                 rec = update(cid, lambda r: apply_poll(r, nid, j, now()) if r["nodes"][nid]["status"] == n["status"]
                              else False) or rec
+    for nid, n in list(rec["nodes"].items()):  # which files a conflicting PR conflicts in, read once, outside the lock
+        clash = any(p.get("state") == "OPEN" and p.get("merge") == "conflicts" for p in n.get("prs") or [])
+        if not stacked(rec) and clash and n.get("conflicts") is None:
+            files = [f for h in node_branches(rec, nid)[0] for f in conflict_files(h["repo"], h["base"], h["branch"])]
+            rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=files)) or rec
+        elif not clash and n.get("conflicts") is not None:
+            rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=None)) or rec
     # step 4: a FAILED node with retries left is run again by admission (step 8), so caps, pause and holds apply
     use = usage_now(rec["settings"], t)  # files only, outside the lock
     due = []
@@ -2443,11 +2590,15 @@ def tick(cid):
             log(cid, "the usage limit reset: running again")
         # the stale clock runs only while the campaign runs: a pause, cap or limit starts it over, so a resume
         # starts one node at a time until a fresh reading comes, however long it was stopped
+        note_pressure(cid, r, load_m, t)
         if use.get("state") != "stale" or r["state"] != "RUNNING":
             r["stale_since"] = None
         elif not r.get("stale_since"):
             r["stale_since"] = t
+    load_m = machine()  # outside the lock
     rec = update(cid, steps)
+    if rec.get("pressure") and rec["state"] in ("RUNNING", "LIMIT", "CAPPED"):
+        pause_running(cid, by_key, pressure=True)
     on = rec["settings"].get("limit_pause_running", DEFAULTS["limit_pause_running"])  # an older record lacks it
     if rec["state"] == "LIMIT" and on and usage_limits(rec, use, t):
         pause_running(cid, by_key)  # outside the lock, as every fleet call
@@ -2456,7 +2607,7 @@ def tick(cid):
         if again is not None:
             fl, by_key = again, {r.get("key"): r for r in again}
             rec = update(cid, lambda r: sync(r, by_key, t))
-    if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit"):
+    if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit") and not rec.get("pressure"):
         # its `fleet resume` ignores the fleet cap, so one is sent only while a slot is free; the rest stay due
         left = {i for i in due if not rec["nodes"][i].get("queued_resume")}
         for nid in [i for i in due if i in left]:  # fleet gave up on these; nothing else holds the account
@@ -2473,9 +2624,9 @@ def tick(cid):
     if rec["state"] == "RUNNING" and fresh:
         admit(cid, fl, t)
     def end(r):  # judged on the record as it is now: a command or retry that came in keeps the campaign going
-        if r["state"] in FINAL_STATES or not all(is_final(r, n) for n in r["nodes"].values()):
+        if r["state"] in FINAL_STATES or not all(is_final(r, n, i) for i, n in r["nodes"].items()):
             return False
-        ok = all(n["status"] in ("DONE", "SKIPPED") for n in r["nodes"].values())
+        ok = all(n["status"] in ("DONE", "SKIPPED") or stack_ready(r, i) for i, n in r["nodes"].items())
         r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
                  hold=None, supervisor_pid=None)
         for nid, n in r["nodes"].items():
@@ -2693,7 +2844,7 @@ def needs_of(rec, nodes, state):
     for x in nodes:
         n = rec["nodes"][x["id"]]
         open_pr = next((p["url"] for p in x["prs"] if p.get("state") == "OPEN"), None)
-        if (x["status"] in ("WAITING", "CI-WAIT", "RUNNING") and not blocked(x)
+        if (not stacked(rec) and x["status"] in ("WAITING", "CI-WAIT", "RUNNING") and not blocked(x)
                 and (x["status"] != "RUNNING" or running_green(x))
                 and (n.get("wait_kind") == "merge" or (n.get("wait_kind") == "review" and read(x)))):  # a request that ended
             merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge or approval", open_pr))
@@ -2749,9 +2900,16 @@ def needs_of(rec, nodes, state):
                 elif closed and st not in NOT_STARTED:
                     need(kind, x, f"{x['id']}'s PR {closed} was closed without a merge; its worker still runs",
                          pr=closed, actions=[act("Skip", f"/tempo:campaign skip {cid} {x['id']} --stop")])
+            elif kind == "blocked-pr" and stacked(rec) and (st == "DONE" or stack_ready(rec, x["id"])) \
+                    and not any(p.get("review") == "changes-requested" for p in x["prs"]):
+                continue  # its conflicts are settled when the branches are stacked
             elif kind == "blocked-pr" and blockers(x) and (st == "DONE" or (st in ("WAITING", "CI-WAIT", "RUNNING")
                                                           and n.get("wait_kind") in ("merge", "review"))):
                 url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
+                files = n.get("conflicts") or []
+                if "conflicts" in words and files:
+                    words += (f" (only {', '.join(files)}: a rebase is enough)" if all(map(is_changelog, files))
+                              else f" (in {', '.join(files)}: a rebase may not be enough; retry --rebuild redoes it)")
                 need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url,
                      actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
             elif kind == "blocked-pr" and st in ("WAITING", "CI-WAIT") and n.get("wait_kind") == "review" and not read(x):
@@ -3146,6 +3304,12 @@ def write_summary(rec):
         lines.append(f"- {nid} {n['status']} {p.get('title') or ''}{reason}".rstrip())
         for pr in n.get("prs") or []:
             lines.append(f"  - PR {pr['url']}  state {pr['state']}  ci {pr['ci']}")
+    picks = [(nid, d) for nid in order for d in rec["nodes"][nid].get("picks") or []]
+    if picks:
+        lines += ["", "## Decisions the campaign session took", ""]
+        lines += [f"- {nid}: {d}" for nid, d in picks]
+    if stacked(rec):
+        lines += ["", "## Delivery", "", f"One stacked PR: run `stack {rec['id']}`. The node PRs above are its parts."]
     lines += ["", "## Merge order", ""]
     k = 0
     for nid in order:
@@ -3167,6 +3331,304 @@ def write_summary(rec):
         out = rec_dir(rec["id"]) / "summary.md"
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
+
+
+# ---------------------------------------------------------------- node branches, stacked delivery
+
+def git(repo, *args, timeout=120):
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                              env={**os.environ, "GIT_EDITOR": "true", "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def is_changelog(path):
+    return Path(path).name == "CHANGELOG.md"
+
+
+def read_state(d):
+    try:
+        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def node_branches(rec, nid):
+    """(heads, left) of a node's open PRs. heads: [{repo, branch, base, url}] for each task branch with an open PR
+    (a workspace task: each child's); left: the open PR urls whose branch the task state does not name. A PR `stack`
+    took is read from what it saved: `release` records the stacked PR on the task, which then names it no more."""
+    n = rec["nodes"][nid]
+    open_urls = [p["url"] for p in n.get("prs") or [] if p.get("state") == "OPEN"]
+    if not open_urls:
+        return [], []
+    saved = rec.get("stacked") or {}
+    folders = []
+    st = read_state(n.get("task_dir")) if n.get("task_dir") else None
+    if st:
+        folders.append((Path(n["task_dir"]), st))
+        for child in (st.get("children") or {}).values():  # keyed by repo or slice; the folder is in the entry
+            if isinstance(child, dict) and child.get("folder") and not child.get("dropped"):
+                cs = read_state(child["folder"])
+                if cs:
+                    folders.append((Path(child["folder"]), cs))
+    heads = [saved[u] for u in open_urls if u in saved]
+    for d, s in folders:
+        main = next((e for e in s.get("prs") or [] if e.get("main")), None)
+        url = s.get("pr") or (main or {}).get("url")
+        if url in open_urls and url not in saved and s.get("task_branch"):
+            heads.append({"dir": str(d), "repo": str((main or {}).get("checkout") or d.parent.parent), "branch": s["task_branch"],
+                          "base": (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"), "url": url})
+    return heads, [u for u in open_urls if u not in {h["url"] for h in heads}]
+
+
+def node_branch_map(rec):
+    """{task branch: (node, the branch it was built on)} of every node whose task state says, delivered or not."""
+    out = {}
+    for nid, n in rec["nodes"].items():
+        st = read_state(n["task_dir"]) if n.get("task_dir") else None
+        if not st:
+            continue
+        for s in [st] + [read_state(c["folder"]) for c in (st.get("children") or {}).values()
+                         if isinstance(c, dict) and c.get("folder")]:
+            if s and s.get("task_branch"):
+                main = next((e for e in s.get("prs") or [] if e.get("main")), None)
+                out[s["task_branch"]] = (nid, (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"))
+    return out
+
+
+def root_base(rec, h, owners, included):
+    """(base, None): the first branch under head h that no node owns. (None, node): h is built on that node's branch,
+    which is neither in the stack nor merged."""
+    base, seen = h["base"], set()
+    while base in owners and base not in seen:
+        seen.add(base)
+        nid, below = owners[base]
+        prs = rec["nodes"][nid].get("prs") or []
+        if nid not in included and not (prs and all(p.get("state") == "MERGED" for p in prs)):
+            return None, nid
+        base = below
+    return base, None
+
+
+def head_ref(repo, branch):
+    """The branch on origin (what its PR shows), else the local one."""
+    for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
+        if git(repo, "rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            return ref
+    return None
+
+
+def conflict_files(repo, base, branch):
+    """The files a merge of the branch into origin/<base> conflicts in; [] when it merges or git cannot say."""
+    git(repo, "fetch", "--quiet", "origin", base, branch)
+    head = head_ref(repo, branch)
+    if not head:
+        return []
+    r = git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", f"origin/{base}", head)
+    return r.stdout.split()[1:] if r.returncode == 1 else []
+
+
+def union_resolve(wt, path):
+    """Keep both sides' lines of a conflicted file. False when a side deleted it (or git cannot)."""
+    blobs = []
+    for stage in (2, 1, 3):  # ours, base, theirs
+        r = git(wt, "show", f":{stage}:{path}")
+        if r.returncode != 0:
+            if stage != 1:
+                return False
+        blobs.append(r.stdout if r.returncode == 0 else "")
+    tmp = [Path(wt) / f"{path}.tempo-{i}" for i in range(3)]
+    try:
+        for f, text in zip(tmp, blobs):
+            f.write_text(text, encoding="utf-8")
+        r = git(wt, "merge-file", "-p", "--union", *map(str, tmp))
+        if r.returncode < 0 or r.returncode >= 127:
+            return False
+        (Path(wt) / path).write_text(r.stdout, encoding="utf-8")
+    finally:
+        for f in tmp:
+            f.unlink(missing_ok=True)
+    return git(wt, "add", "--", path).returncode == 0
+
+
+def merge_one(wt, ref, msg):
+    """Merge ref into the stack worktree. [] when it is in, else the files left in conflict."""
+    r = git(wt, "merge", "--no-ff", "-m", msg, ref)
+    if r.returncode == 0:
+        return []
+    files = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
+    if not files:
+        raise Refused(f"git merge of {ref} failed: {last_line(r)}")
+    left = [f for f in files if not (is_changelog(f) and union_resolve(wt, f))]
+    if not left and git(wt, "commit", "--no-edit").returncode != 0:
+        raise Refused(f"could not commit the merge of {ref} in {wt}")
+    return left
+
+
+def closes(node):
+    for word in (node.get("ticket"), node.get("key")):
+        m = re.fullmatch(r"(?:gh-|#)(\d+)", str(word or ""))
+        if m:
+            return f"Closes #{m.group(1)}"
+    return ""
+
+
+def cmd_stack(a):
+    rec = must_load(a.id)
+    if rec["state"] not in ("DONE", "PARTIAL"):
+        raise Refused(f"{a.id} is {rec['state']}; stack once it is DONE or PARTIAL")
+    repos, left, included = {}, [], set()
+    owners = node_branch_map(rec)
+    for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
+        if rec["nodes"][nid]["status"] != "DONE" and not stack_ready(rec, nid):
+            continue
+        heads, other = node_branches(rec, nid)
+        left += [(nid, u) for u in other]
+        for h in heads:
+            root, under = root_base(rec, h, owners, included)
+            if under:
+                print(f"WARN: {nid}: {h['url']} is left out: it is built on {under}, which is not delivered")
+                continue
+            included.add(nid)
+            repos.setdefault(h["repo"], []).append({**h, "node": nid, "root": root})
+    for nid, url in left:
+        print(f"WARN: {nid}: {url} stays its own PR: its task state names no branch for it")
+    if not repos:
+        print("STACK: no open node PR to combine")
+        return 0
+    branch = a.branch or f"feat/campaign-{a.id}"
+    for repo, heads in repos.items():
+        bases = sorted({h["root"] for h in heads})
+        if len(bases) != 1:
+            raise Refused(f"{repo}: the node PRs target {', '.join(bases)}; one stacked PR has one base")
+        base = bases[0]
+        wt = rec_dir(a.id) / "stack" / Path(repo).name
+        r = git(repo, "fetch", "--quiet", "origin")
+        if r.returncode != 0:
+            raise Refused(f"{repo}: git fetch failed: {last_line(r)}")
+        if not (wt / ".git").exists():
+            git(repo, "worktree", "prune")
+            have = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+            r = git(repo, "worktree", "add", str(wt), *([branch] if have else
+                                                         ["-b", branch, "--no-track", f"origin/{base}"]))
+            if r.returncode != 0:
+                raise Refused(f"{repo}: git worktree add failed: {last_line(r)}")
+        if git(wt, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0 \
+                or git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            raise Refused(f"{wt} has uncommitted work (a conflict not committed yet?); commit it, then stack again")
+        for h in heads:
+            ref = head_ref(repo, h["branch"])
+            if not ref:
+                raise Refused(f"{h['node']}: branch {h['branch']} is not in {repo}")
+            if git(wt, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
+                continue
+            bad = merge_one(wt, ref, f"campaign {a.id}: {h['node']} ({h['url']})")
+            if bad:
+                print(f"CONFLICT: {h['node']} {' '.join(bad)}")
+                print(f"WORKTREE: {wt}")
+                return 1
+        done = {h["url"]: {**h, "into": branch} for h in heads}
+        update(a.id, lambda r: r.setdefault("stacked", {}).update(done))
+        body = wt.with_name(f"{wt.name}.pr.md")
+        lines = [f"Campaign {a.id}: {rec.get('title') or ''}".rstrip(), ""]
+        for h in heads:
+            p = plan_node(rec, h["node"])
+            # with several repos an issue number names a different issue in each: nothing is closed by number there
+            lines += [f"## {h['node']}: {p.get('title') or ''}".rstrip(), "", f"From {h['url']}.",
+                      closes(p) if len(repos) == 1 else f"Ticket: {p.get('ticket') or p.get('key')}", ""]
+        body.write_text("\n".join(lines), encoding="utf-8")
+        print(f"STACKED: {len(heads)} nodes {branch} base {base} worktree {wt}")
+        print(f"BODY: {body}")
+    return 0
+
+
+def not_delivered(rec, nid, heads, left, parked):
+    """Why the node's PRs must stay open and its worker alive, else None: all their commits are in the stack branch."""
+    if left:
+        return f"{', '.join(left)} is not in the stacked branch"
+    for h in heads:
+        branch = ((rec.get("stacked") or {}).get(h["url"]) or {}).get("into")
+        if not branch:
+            return f"{h['url']} is not stacked yet: run stack {rec['id']}"
+        if git(h["repo"], "fetch", "--quiet", "origin").returncode != 0:
+            return f"{h['repo']}: git fetch failed"
+        ref = head_ref(h["repo"], h["branch"])
+        if not ref or git(h["repo"], "merge-base", "--is-ancestor", ref, f"refs/heads/{branch}").returncode != 0:
+            return f"{h['branch']} has commits {branch} lacks: run stack {rec['id']} again, then push"
+    if parked:
+        j = fleet_one(plan_node(rec, nid)["key"])
+        if j is None or j.get("status") not in ("WAITING", "CI-WAIT"):
+            return "its worker runs again, or could not be read: try once it is parked"
+        if any(p.get("review") == "changes-requested" for p in j.get("pr_status") or []):
+            return "a changes request stands on its PR"
+    return None
+
+
+def end_task(d, pr=None):
+    """A delivered node's task ends DONE (not ABORTED, as a bare fleet stop would leave it), so /tempo:cleanup
+    finishes it once the stacked PR merged. pr: that PR, recorded as the task's main one, so its merge is what
+    applies the task's staged docs."""
+    st = read_state(d) or {}
+    for args in (["wait", d, "--clear"], ["set", d, *(["--pr", pr] if pr else []), "--stage", "DONE"]):
+        try:
+            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), *args], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return str(e)
+        if r.returncode != 0:
+            if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): its merge wait stands again
+                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "wait", d, st["waiting"]],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            return last_line(r)
+    return None
+
+
+def same_repo(url, prs):
+    """The stacked PR of url's repository, else None."""
+    return next((p for p in prs if p.rsplit("/pull/", 1)[0] == url.rsplit("/pull/", 1)[0]), None)
+
+
+def cmd_release(a):
+    rec = must_load(a.id)
+    if rec["state"] not in ("DONE", "PARTIAL"):
+        raise Refused(f"{a.id} is {rec['state']}; release once it is DONE or PARTIAL")
+    bad = 0
+    for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
+        n = rec["nodes"][nid]
+        parked = stack_ready(rec, nid)
+        if n.get("reason") == "delivered in the stacked PR":  # released before
+            for p in n.get("prs") or []:
+                if p.get("state") == "OPEN" and p.get("url") in (rec.get("stacked") or {}):
+                    print(f"CLOSE: {p['url']}")
+            continue
+        if not parked and n["status"] != "DONE":
+            continue
+        heads, left = node_branches(rec, nid)
+        if not heads and not left:
+            continue
+        why = not_delivered(rec, nid, heads, left, parked)
+        if not why and not all(same_repo(h["url"], a.pr) for h in heads):
+            why = "no --pr names the stacked PR of its repo"
+        if not why:  # a DONE node too: its task's main PR must be the one that merges, or cleanup drops its staged docs
+            ends = [(h["dir"], same_repo(h["url"], a.pr)) for h in heads]
+            if n.get("task_dir") and n["task_dir"] not in [d for d, _ in ends]:
+                ends.append((n["task_dir"], None))  # a workspace parent, after its children
+            why = next(filter(None, (end_task(d, pr) for d, pr in ends)), None)
+            if not why and parked:
+                end, text = stop_own(n, plan_node(rec, nid)["key"], "delivered in the stacked PR")
+                why = None if end else text
+            if not why and parked:
+                update(a.id, lambda r: r["nodes"][nid].update(status="DONE", reason="delivered in the stacked PR",
+                                                              wait_kind=None, ended_at=now()))
+        if why:
+            bad = 1
+            print(f"WARN: {nid}: its PR stays open: {why}")
+            continue
+        for h in heads:
+            print(f"CLOSE: {h['url']}")
+    return bad
 
 
 # ---------------------------------------------------------------- commands
@@ -3279,7 +3741,7 @@ def cmd_pause(a):
 
 def cmd_resume(a):
     if a.node:
-        return node_cmd(a.id, a.node, "resume", a.words)
+        return node_cmd(a.id, a.node, "resume", a.words, a.by)
     rec = must_load(a.id)
     shown = shown_state(rec)
     if rec["state"] in FINAL_STATES:
@@ -3321,13 +3783,20 @@ def cmd_resume(a):
     return 0
 
 
-def node_cmd(cid, nid, verb, words):
+def node_cmd(cid, nid, verb, words, by=None):
     rec = must_load(cid)
     n = must_node(rec, nid)
     key = plan_node(rec, nid)["key"]
     text = " ".join(words or []).strip()
     if verb == "answer" and not text:
         raise Refused("no answer: answer ID NODE -- <text>")
+    pick = text if by == "session" and text else None
+    if pick:
+        text = SESSION_PICK + pick
+
+    def picked():
+        if pick:
+            update(cid, lambda r: r["nodes"][nid].setdefault("picks", []).append(pick))
 
     def refuse(r):
         m = must_node(r, nid)
@@ -3382,6 +3851,7 @@ def node_cmd(cid, nid, verb, words):
             r["wake"] = True
     update(cid, claim)
     if "why" in got:
+        picked()
         revive(cid)
         rec = load(cid)
         state = "" if rec["state"] == "RUNNING" else f"; the campaign is {rec['state']} ({rec.get('reason') or '-'})"
@@ -3398,6 +3868,8 @@ def node_cmd(cid, nid, verb, words):
         note = got["replaced"] and (f"queued {got['replaced']} dropped: a second command replaced it, and that one "
                                     f"did not get through")
         settle(cid, nid, got["claim"], r.returncode, got["held"], j, note)
+    if r.returncode == 0:
+        picked()
     # 127 (timed out or crashed) with a claim kept: a supervisor sends it again once it lapses
     if r.returncode == 0 or (r.returncode == 127 and got.get("held") is False):
         revive(cid)
@@ -3405,7 +3877,7 @@ def node_cmd(cid, nid, verb, words):
 
 
 def cmd_answer(a):
-    return node_cmd(a.id, a.node, "answer", a.text)
+    return node_cmd(a.id, a.node, "answer", a.text, a.by)
 
 
 def release_pauses(rec, ids):
@@ -3485,10 +3957,15 @@ def cmd_retry(a):
         print(f"NOTE: {a.node} waits on {target}, which did not finish: retrying {target}")
         n = rec["nodes"][target]
     closed = any(p.get("state") == "CLOSED" for p in n.get("prs") or [])
+    rebuild = bool(a.rebuild)
+    if rebuild and not (n["status"] == "DONE" and any(p.get("state") == "OPEN" and p.get("merge") == "conflicts"
+                                                      for p in n.get("prs") or [])):
+        raise Refused(f"{target} is {n['status']}; retry --rebuild takes a DONE node whose open PR conflicts")
     queued = n.get("retry_queued") if a.now and n["status"] in ("READY", "PENDING") else None
     if n["status"] == "PENDING" and queued != "resume":  # an unmet edge sent your queued resume back
         queued = None
-    if not queued and n["status"] not in ("FAILED", "ABORTED") and not (closed and n["status"] in FLEET_ENDED):
+    if not queued and not rebuild and n["status"] not in ("FAILED", "ABORTED") \
+            and not (closed and n["status"] in FLEET_ENDED):
         raise Refused(f"{target} is {n['status']}; retry takes a FAILED, ABORTED or BLOCKED-BY node, or one whose "
                       f"PR was closed")
     if rec["state"] == "STOPPED":
@@ -3505,10 +3982,10 @@ def cmd_retry(a):
         return Refused(f"{target} changed meanwhile (now {load(a.id)['nodes'][target]['status']}); see status {a.id}")
 
     status = "READY"
-    if a.now or closed:
+    if a.now or closed or rebuild:
         # the count is reset in run_again's own claim: a separate write first would let a tick see a retry due and
         # run the node at the same time
-        status = run_again(a.id, target, "retried by you", count=False, reset=True)
+        status = run_again(a.id, target, "retried by you", count=False, reset=True, rebuild=rebuild)
         if status is None:
             raise changed()
         if status == "READY":
@@ -3831,10 +4308,12 @@ def main(argv=None):
     rs.add_argument("words", nargs="*")
     rs.add_argument("--max-usd", type=float)
     rs.add_argument("--max-hours", type=float)
+    rs.add_argument("--by", choices=["session"])
     an = sp.add_parser("answer")
     an.add_argument("id")
     an.add_argument("node")
     an.add_argument("text", nargs="*")
+    an.add_argument("--by", choices=["session"])
     so = sp.add_parser("stop")
     so.add_argument("id")
     so.add_argument("--keep-workers", action="store_true")
@@ -3842,6 +4321,13 @@ def main(argv=None):
     rt.add_argument("id")
     rt.add_argument("node")
     rt.add_argument("--now", action="store_true")
+    rt.add_argument("--rebuild", action="store_true")
+    sg = sp.add_parser("stack")
+    sg.add_argument("id")
+    sg.add_argument("--branch")
+    rl = sp.add_parser("release")
+    rl.add_argument("id")
+    rl.add_argument("--pr", action="append", required=True, help="the stacked PR's URL, one per repo")
     sk = sp.add_parser("skip")
     sk.add_argument("id")
     sk.add_argument("node")
@@ -3872,7 +4358,7 @@ def main(argv=None):
         return supervise(a.id)
     cmds = {"check": cmd_check, "start": cmd_start, "status": cmd_status, "pause": cmd_pause, "resume": cmd_resume,
             "answer": cmd_answer, "stop": cmd_stop, "retry": cmd_retry, "skip": cmd_skip, "replan": cmd_replan,
-            "repair": cmd_repair}
+            "repair": cmd_repair, "stack": cmd_stack, "release": cmd_release}
     try:
         return cmds[a.cmd](a)
     except Refused as e:

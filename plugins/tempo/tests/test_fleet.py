@@ -358,9 +358,11 @@ class Base(unittest.TestCase):
 
     def supervisors_end(self):
         """The supervisor tells after it writes a status (DONE): let each one finish its last banner while the stubs are
-        still on PATH, before the cleanup that removes them. A supervisor that does not end is killed by the next cleanup."""
+        still on PATH, before the cleanup that removes them. Only an ended worker's supervisor exits by itself; any
+        other stays up for as long as its worker does, and the next cleanup kills it."""
         end = time.time() + 15
-        while time.time() < end and any(r.get("supervisor_pid") and tempo_fleet.sup_alive(r) for r in tempo_fleet.records()):
+        while time.time() < end and any(r.get("supervisor_pid") and r.get("status") in tempo_fleet.ENDED
+                                        and tempo_fleet.sup_alive(r) for r in tempo_fleet.records()):
             time.sleep(0.1)
 
     def kill_supervisors(self):

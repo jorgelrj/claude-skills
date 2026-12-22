@@ -1157,6 +1157,142 @@ class Admission(Base):
         self.assertEqual(self.started(), ["A"])
 
 
+class SwapPressure(Base):
+    """#289: used swap, not only its growth, holds starts; critical swap parks heavy and QA nodes."""
+
+    def swap(self, pct):
+        self.set_machine(swap_mb=160 * pct, ram_mb=16000)
+
+    def running(self, **settings):
+        self.swap(10)
+        self.campaign(self.plan([node("H", heavy=True, lane="S"), node("L", lane="S"), node("H2", heavy=True, lane="S"),
+                                 node("Q", lane="S")]), max_weight=12, max_emulators=0, **settings)
+        self.cap = 4
+        self.tick()
+
+    def keys(self, verb):
+        return [c[1] for c in self.calls(verb)]
+
+    def test_full_swap_holds_new_starts_with_no_growth(self):
+        self.swap(70)
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.assertEqual(self.started(), [])
+        self.assertEqual(self.rec()["hold"], "swap: 11200 MB used, 70% of memory (max 60)")
+        self.swap(59)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+
+    def test_both_thresholds_at_zero_turn_the_level_rules_off(self):
+        self.swap(150)
+        self.campaign(self.plan([node("A")]), max_swap_pct=0, critical_swap_pct=0)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+
+    def test_critical_swap_parks_heavy_and_qa_nodes_once_and_brings_them_back_one_a_tick(self):
+        self.cap = 4
+        self.running()
+        self.assertEqual(sorted(self.started()), ["H", "H2", "L", "Q"])
+        self.fleet_set("Q", task_state={"status": "RUNNING", "stage": "QA"})
+        self.swap(110)
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["H", "H2", "Q"])
+        self.assertEqual(self.rec()["hold"], "swap: 17600 MB used, 110% of memory (max 100)")
+        for k in ("H", "H2", "Q"):
+            self.fleet_set(k, status="PAUSED")
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), 3)
+        self.set_machine(swap_mb=None, ram_mb=16000)  # one failed probe ends nothing
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.swap(80)  # under critical, not yet under max_swap_pct
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.assertTrue(self.rec()["pressure"])
+        self.swap(40)
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)
+        self.assertIsNone(self.rec()["pressure"])
+        self.tick()
+        self.tick()
+        self.assertEqual(sorted(self.keys("resume")), ["H", "H2", "Q"])
+
+    def parked(self, **settings):
+        self.running(**settings)
+        self.swap(110)
+        self.tick()
+        for k in ("H", "H2"):
+            self.fleet_set(k, status="PAUSED")
+        self.tick()
+
+    def test_swap_that_stays_under_critical_ends_the_episode_after_hold_max_minutes(self):
+        self.parked(hold_max_minutes=30)
+        self.swap(65)
+        self.tick()
+        self.at(self.clock + 29 * 60)
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.at(self.clock + 120)
+        self.tick()
+        self.assertIsNone(self.rec()["pressure"])
+        self.tick()
+        self.assertEqual(sorted(self.keys("resume")), ["H", "H2"])
+
+    def test_time_asleep_does_not_count_as_eased(self):
+        self.parked(hold_max_minutes=30)
+        self.swap(90)
+        self.tick()
+        self.slept += 3600
+        self.at(self.clock + 3600)
+        self.tick()
+        self.assertTrue(self.rec()["pressure"])
+        self.assertEqual(self.keys("resume"), [])
+
+    def test_a_usage_limit_in_the_same_tick_keeps_the_swap_mark(self):
+        import tempo_usage
+        self.running()
+        tempo_usage.store({"five_hour": {"used_pct": 96, "resets_at": self.clock + 7200}}, self.clock, "statusline")
+        self.swap(110)
+        self.tick()
+        self.assertEqual([self.rec()["nodes"][k]["swap_paused"] for k in ("H", "H2")], [True, True])
+
+    def test_with_max_swap_off_the_episode_ends_under_three_quarters_of_critical(self):
+        self.parked(max_swap_pct=0)
+        for pct in (99, 80):
+            self.swap(pct)
+            self.tick()
+            self.assertEqual(self.keys("resume"), [])
+        self.swap(70)
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)
+
+    def test_a_node_the_user_resumed_drops_its_swap_mark(self):
+        self.parked()
+        with self.fleet_locked() as s:
+            s["records"]["H"].pop("pause")
+            s["records"]["H"]["status"] = "RUNNING"
+        self.tick()
+        self.assertIsNone(self.rec()["nodes"]["H"]["swap_paused"])
+
+    def test_a_node_the_user_resumed_is_not_parked_again_in_the_same_episode(self):
+        self.running()
+        self.swap(110)
+        self.tick()
+        with self.fleet_locked() as s:
+            s["records"]["H"].pop("pause")
+        n = len(self.keys("pause"))
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), n)
+
+    def test_hold_max_minutes_starts_nothing_at_critical_swap(self):
+        self.swap(110)
+        self.campaign(self.plan([node("A")]), hold_max_minutes=1)
+        self.tick()
+        self.at(self.clock + 120)
+        self.tick()
+        self.assertEqual(self.started(), [])
+
+
 class Sync(Base):
     def test_a_lost_start_goes_back_to_ready(self):
         self.campaign(self.plan([node("A")]))
@@ -1321,7 +1457,7 @@ class Sync(Base):
 
     def test_a_headless_worker_parked_at_your_merge_is_a_merge_need(self):
         # fleet's merge_watch keeps a headless worker whose green PR waits on you at CI-WAIT, not WAITING
-        self.campaign(self.plan([node("A")]))
+        self.campaign(self.plan([node("A")]), delivery="per-node")
         self.tick()
         u = "https://github.com/o/r/pull/12"
         self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": u, "state": "OPEN", "ci": "pending"}])
@@ -4827,7 +4963,7 @@ class WorkspaceNodePrs(Base):
     def stuck_on_merge(self):
         """A (workspace) > B after-pr. A's first PR was read at its watch, then it merged and the second PR, marked
         ready, went green and approved: the worker says it waits on a merge."""
-        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), delivery="per-node")
         self.tick()
         self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": self.A1, "state": "OPEN", "ci": "pending"}],
                        task_state={"status": "RUNNING", "stage": "CI-WAIT",
@@ -4853,6 +4989,181 @@ class WorkspaceNodePrs(Base):
     def test_an_open_green_second_pr_meets_an_after_pr_edge(self):
         self.stuck_on_merge()
         self.assertIn("B", self.started(), self.rec()["nodes"]["B"]["reason"])
+
+
+class Stacked(Base):
+    """#240: one stacked PR by default."""
+
+    def origin(self, branches):
+        """self.repo with an origin holding main and one branch per {name: {file: text}}, each off main."""
+        def g(*a):
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                  check=True, capture_output=True, text=True).stdout
+        bare = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        g("config", "user.name", "t")
+        g("config", "user.email", "t@t")
+        g("checkout", "-q", "-b", "main")
+        (self.repo / "CHANGELOG.md").write_text("## Unreleased\n\n- old\n")
+        (self.repo / "code.py").write_text("x = 0\n")
+        g("add", "CHANGELOG.md", "code.py")
+        g("commit", "-q", "-m", "base")
+        g("remote", "add", "origin", str(bare))
+        g("push", "-q", "origin", "main")
+        for name, files in branches.items():
+            g("checkout", "-q", "-b", name, "main")
+            for f, text in files.items():
+                (self.repo / f).write_text(text)
+            g("commit", "-q", "-am", name)
+            g("push", "-q", "origin", name)
+        g("checkout", "-q", "main")
+        return g
+
+    def park(self, key, n, merge=None):
+        """The worker of `key` parked on its own green PR's merge, its task state on branch feat/<key>."""
+        url = f"https://github.com/o/r/pull/{n}"
+        d = self.repo / ".tempo" / key
+        d.mkdir(parents=True, exist_ok=True)
+        self.fleet_set(key, task_dir=str(d))
+        (d / "state.json").write_text(json.dumps({"task_branch": f"feat/{key}", "base_branch": "main", "pr": url,
+                                                  "prs": []}))
+        self.wait_as(key, "merge")
+        pr = {"url": url, "state": "OPEN", "ci": "green", **({"merge": merge} if merge else {})}
+        self.fleet_set(key, pr_status=[pr])
+
+    def two_parked(self, a, b, **settings):
+        self.origin({"feat/A": a, "feat/B": b})
+        self.campaign(self.plan([node("A", ticket="gh-1"), node("B", ticket="gh-2")]), **settings)
+        self.tick()
+        self.park("A", 1)
+        self.park("B", 2)
+        self.tick()
+        self.at(self.clock + 121)
+        self.tick()
+
+    LOG_A = {"CHANGELOG.md": "## Unreleased\n\n- A\n- old\n"}
+    LOG_B = {"CHANGELOG.md": "## Unreleased\n\n- B\n- old\n"}
+
+    def test_parked_green_nodes_finish_the_campaign_and_ask_for_no_merge(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.assertEqual(self.rec()["state"], "DONE")
+        self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
+
+    def test_per_node_delivery_still_asks(self):
+        self.two_parked(self.LOG_A, self.LOG_B, delivery="per-node")
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.assertEqual([x["kind"] for x in tc.status_body()["campaigns"][0]["needs_you"]], ["merge", "merge"])
+
+    def test_stack_keeps_both_changelog_lines_and_writes_the_body(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        out = self.run_main("stack", "camp-1")
+        self.assertIn("STACKED: 2 nodes feat/campaign-camp-1 base main", out)
+        wt = tc.rec_dir("camp-1") / "stack" / "repo"
+        self.assertEqual((wt / "CHANGELOG.md").read_text(), "## Unreleased\n\n- A\n- B\n- old\n")
+        body = wt.with_name("repo.pr.md").read_text()
+        self.assertIn("Closes #1", body)
+        self.assertIn("Closes #2", body)
+        self.assertIn("STACKED:", self.run_main("stack", "camp-1"))  # again: nothing left to merge
+
+    def test_stack_stops_on_a_real_conflict_and_goes_on_once_committed(self):
+        self.two_parked({"code.py": "x = 1\n"}, {"code.py": "x = 2\n"})
+        out = self.run_main("stack", "camp-1", code=1)
+        self.assertIn("CONFLICT: B code.py", out)
+        wt = tc.rec_dir("camp-1") / "stack" / "repo"
+        self.assertIn("uncommitted", self.run_main("stack", "camp-1", code=1))
+        (wt / "code.py").write_text("x = 3\n")
+        subprocess.run(["git", "-C", str(wt), "commit", "-q", "-am", "resolve"], check=True)
+        self.assertIn("STACKED: 2 nodes", self.run_main("stack", "camp-1"))
+
+    def test_release_stops_the_parked_workers(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.assertIn("not stacked yet", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1))
+        self.assertEqual(self.calls("stop"), [])
+        self.run_main("stack", "camp-1")
+        with mock.patch.object(tc, "end_task", lambda d, pr: None):
+            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
+        self.assertIn("CLOSE: https://github.com/o/r/pull/1", out)
+        self.assertEqual([c[1] for c in self.calls("stop")], ["A", "B"])
+        self.assertEqual(self.st("A"), "DONE")
+        self.assertIn("CLOSE: https://github.com/o/r/pull/2", self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9"))
+
+    def test_a_release_that_failed_partway_completes_and_a_done_node_records_the_stacked_pr(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.run_main("stack", "camp-1")
+        tc.update("camp-1", lambda r: r["nodes"]["B"].update(status="DONE", wait_kind=None))
+        ended = []
+
+        def end(d, pr):  # as the real one: the task now names the stacked PR, not the node's
+            ended.append((Path(d).name, pr))
+            f = Path(d) / "state.json"
+            f.write_text(json.dumps({**json.loads(f.read_text()), "pr": pr or "x"}))
+        args = ("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
+        with mock.patch.object(tc, "end_task", end):
+            with mock.patch.object(tc, "stop_own", lambda *a, **k: (None, "fleet could not be read")):
+                self.assertIn("A: its PR stays open", self.run_main(*args, code=1))
+            out = self.run_main(*args)
+        self.assertIn("CLOSE: https://github.com/o/r/pull/1", out)
+        self.assertIn("CLOSE: https://github.com/o/r/pull/2", out)
+        self.assertIn(("B", "https://github.com/o/r/pull/9"), ended)
+
+    def test_release_keeps_a_pr_that_gained_commits_after_the_stack(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        self.run_main("stack", "camp-1")
+        for args in (["checkout", "-q", "feat/B"], ["commit", "-q", "--allow-empty", "-m", "late"],
+                     ["push", "-q", "origin", "feat/B"]):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True)
+        with mock.patch.object(tc, "end_task", lambda d, pr: None):
+            out = self.run_main("release", "camp-1", "--pr", "https://github.com/o/r/pull/9", code=1)
+        self.assertIn("B: its PR stays open: feat/B has commits", out)
+        self.assertNotIn("CLOSE: https://github.com/o/r/pull/2", out)
+        self.assertEqual([c[1] for c in self.calls("stop")], ["A"])
+
+    def test_a_node_stacked_on_another_one_is_part_of_the_same_stack(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        d = self.repo / ".tempo" / "B" / "state.json"
+        d.write_text(json.dumps({**json.loads(d.read_text()), "base_branch": "feat/A"}))
+        self.assertIn("STACKED: 2 nodes feat/campaign-camp-1 base main", self.run_main("stack", "camp-1"))
+
+    def test_a_node_built_on_one_that_is_not_delivered_is_left_out(self):
+        self.two_parked(self.LOG_A, self.LOG_B)
+        d = self.repo / ".tempo" / "B" / "state.json"
+        d.write_text(json.dumps({**json.loads(d.read_text()), "base_branch": "feat/A"}))
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
+        out = self.run_main("stack", "camp-1")
+        self.assertIn("B: https://github.com/o/r/pull/2 is left out: it is built on A", out)
+        self.assertNotIn("STACKED:", out)
+
+    def test_the_conflict_need_names_the_files_and_rebuild_redoes_the_node(self):
+        g = self.origin({"feat/A": {"code.py": "x = 1\n"}})
+        (self.repo / "code.py").write_text("x = 9\n")
+        g("commit", "-q", "-am", "base moves")
+        g("push", "-q", "origin", "main")
+        self.campaign(self.plan([node("A")]), delivery="per-node")
+        self.tick()
+        self.park("A", 1, merge="conflicts")
+        self.tick()
+        self.at(self.clock + 121)
+        self.tick()
+        (need,) = tc.status_body()["campaigns"][0]["needs_you"]
+        self.assertIn("in code.py: a rebase may not be enough", need["text"])
+        self.assertIn("--rebuild takes a DONE node", self.run_main("retry", "camp-1", "A", "--rebuild", code=1))
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.at(self.clock + 121)
+        self.tick()
+        self.run_main("retry", "camp-1", "A", "--rebuild")
+        self.tick()
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertIn("conflicts with its base", self.calls("start")[-1][-1])
+
+    def test_a_session_pick_is_marked_and_listed(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.ask("A")
+        self.tick()
+        self.run_main("answer", "camp-1", "A", "--by", "session", "--", "(a) keep it")
+        self.assertEqual(self.calls("answer")[0][-1], tc.SESSION_PICK + "(a) keep it")
+        self.assertIn("- A: (a) keep it", tc.write_summary(self.rec()).read_text())
 
 
 class Guard(Base):

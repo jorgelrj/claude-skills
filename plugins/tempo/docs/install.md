@@ -51,16 +51,30 @@ After editing files, restart Claude Code (Option A), or run `/plugin marketplace
 
 ## Run the tests
 
-From the repo root:
+From the repo root, run every test in parallel:
 
 ```bash
-uv run --with pytest --with pyyaml --with jsonschema python -m pytest plugins/tempo/tests -q
+uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py
 ```
 
-Or, with PyYAML and jsonschema importable by `python3`:
+Or, with PyYAML and jsonschema importable by `python3`: `python3 plugins/tempo/tests/run_tests.py`.
+
+It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure and why tests were skipped, and exits with a code other than 0 when a test fails, a job crashes or passes `--timeout` (900 seconds), or tests are skipped for want of PyYAML or jsonschema (uv is not installed and they cannot be imported, or uv could not fetch them). Ctrl-C, SIGTERM and SIGHUP stop every job, and the run exits 130. On Linux and macOS a job that ends also ends the processes it left behind, known by a `TEMPO_TEST_JOB_…` variable in their environment; a process that only names the job's folder or works in it is left alone. A process started with a new environment that lacks the variable survives, as does one of macOS's own programs, whose environment `ps` hides. On Windows only the job's process tree is ended, on a timeout or a stop. `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`.
+
+### After a change to prompts or docs only
+
+```bash
+uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py --changed
+```
+
+`--changed` compares the working tree, untracked files included, with the merge base of `origin/develop` (or `--changed <base>`). When every changed path is a `.md` file under `plugins/tempo/agents`, `commands`, `docs` or `skills`, or TEMPO's `README.md` or `CHANGELOG.md`, it runs only the tests that read those files, in seconds. Any other path runs every test: code, tests, config, templates (scripts read them), another plugin, or a path it does not know. So does an empty change list, or a git error. `--list` says what would run.
+
+The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test, a `setUpClass` or a file's import opens a prompt or doc file and `FAST` does not list that test, class or file. It does not see a file opened by a script the test starts, so list such a test by hand.
+
+### One at a time
 
 ```bash
 python3 -m unittest discover -s plugins/tempo/tests -v
 ```
 
-Without uv and without those modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
+This takes about 20 minutes. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
