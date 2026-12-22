@@ -569,14 +569,14 @@ def standing_request(reviews):
     return "changes-requested" if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()) else ""
 
 
-def pr_look(url):
+def pr_look(url, ignored=()):
     """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
     `review-required`) from the same `pr view` answer, each only when there is a word. With reviewDecision empty,
     `review` is `changes-requested` when the latest decisive review of any author (the `reviews` field of the same
-    call) requests changes."""
+    call) requests changes. A check in `ignored` (pr.ignored_checks) counts as passed."""
     out = {"url": url, "state": "?", "ci": "?"}
     if not tempo_os.which("gh"):
         return out
@@ -594,20 +594,34 @@ def pr_look(url):
         review = REVIEW_WORDS.get(view.get("reviewDecision") or "", "") or standing_request(view.get("reviews"))
         out.update({k: v for k, v in (("merge", merge), ("review", review)) if v})
         try:
-            out["ci"] = ci_word(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT))
+            out["ci"] = ci_word(tempo_ci.skip_ignored(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT), ignored)[0])
         except gone:
             pass
     return out
 
 
-def pr_status(st):
+def ignored_checks(st, task_dir):
+    """{PR url: names} from the rules.json CI-WAIT wrote beside each OPEN PR's files (pr.ignored_checks of its own repo)."""
+    tasks = ([(Path(task_dir), st)] if task_dir else []) + child_states(st)
+    out = {}
+    for folder, t in tasks:
+        for url, _, _, files in pr_watches(Path(folder), t, "."):
+            try:
+                out[url] = tempo_ci.read_rules(files / "rules.json")["ignored_checks"]
+            except (OSError, ValueError, AttributeError):
+                pass
+    return out
+
+
+def pr_status(st, task_dir=None):
     """pr_look of each of the task's PRs (prs_all), a few at a time; [] and no gh call when it has none."""
     urls = prs_all(st)
     if not urls:
         return []
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
-        return list(pool.map(pr_look, urls))
+        ignored = ignored_checks(st, task_dir)
+        return list(pool.map(lambda u: pr_look(u, ignored.get(u, ())), urls))
 
 
 def pr_lines(looks):
@@ -1992,6 +2006,8 @@ def ci_step(rec, st):
     for url, number, checkout, files in watches:
         cmd = [sys.executable, str(CI_PY), "watch", "--pr", number, "--repo", checkout,
                "--ack", str(files / "reviews-read.txt"), "--known-red", str(files / "known-red.txt")]
+        if (files / "rules.json").exists():  # the worker wrote it from this PR's own repo (orchestrator 3.12.1 step 1)
+            cmd += ["--rules", str(files / "rules.json")]
         for name in rec.get("required_checks") or []:
             cmd += ["--require", name]
         if st.get("flow") == "WORKSPACE" and int(rec.get("merge_wait_minutes") or 0) > 0:
@@ -2805,7 +2821,7 @@ def worker_lines(rec, st, status=None):
     out = [line_of(rec, st)]
     if (status or rec["status"]) == "WAITING" and waiting_line(rec, st):
         out.append(waiting_line(rec, st))
-    out += pr_lines(pr_status(st))
+    out += pr_lines(pr_status(st, rec.get("task_dir")))
     return out
 
 
@@ -3013,20 +3029,20 @@ def cmd_status(a):
                 print(line_of(rec, st))
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
-                for x in pr_lines(pr_status(st)):
+                for x in pr_lines(pr_status(st, rec.get("task_dir"))):
                     print(x)
                 return 0
             if deadline and now() > deadline:
                 st = task_state(rec)
                 print(line_of(rec, st))
-                for x in pr_lines(pr_status(st)):
+                for x in pr_lines(pr_status(st, rec.get("task_dir"))):
                     print(x)
                 return 0
             time.sleep(min(15.0, poll_seconds(rec)))
     if a.key:
         rec = settle_dropped(load_allowed(a.key))
         st = task_state(rec)
-        looks = pr_status(st)
+        looks = pr_status(st, rec.get("task_dir"))
         if a.json:
             extra = {"worker_alive": worker_alive(rec)} if orphaned(rec) else {}
             print(json.dumps({**rec, **extra, "task_state": st, "line": line_of(rec, st), "pr_status": looks,

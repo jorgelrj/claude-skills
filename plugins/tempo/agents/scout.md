@@ -67,7 +67,7 @@ OPEN QUESTIONS
 No vague words. Name the file, the symbol and the value.
 
 ## Rules
-- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
+- Never use a zsh expansion flag (`${(f)VAR}`) or a nested expansion (`${${VAR}%/}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`. Run a probe script from a file (`python3 <file>`, `zsh -f <file>`), never as `sh -c '<script>'` in a command that also names `rm`, even as test data.
 
 ## Reply
 - `SCOUT: <path>  FILES: <count marked CHANGE>`

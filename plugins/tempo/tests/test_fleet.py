@@ -1835,6 +1835,9 @@ class Headless(Base):
         st = json.loads((d / "state.json").read_text())
         st["prs"].reverse()  # the main PR need not come first (a list another writer ordered)
         self.assertNotEqual(st["prs"][0]["url"], "https://github.com/o/r/pull/7")
+        (d / "ci" / "o-lib-3").mkdir(parents=True)
+        (d / "ci" / "o-lib-3" / "rules.json").write_text('{"ignored_checks": ["web"]}')
+        self.assertEqual(tempo_fleet.ignored_checks(st, d), {"https://github.com/o/r/pull/7": [], "https://github.com/o/lib/pull/3": ["web"]})
         rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
         woken = []
         with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
@@ -1853,6 +1856,8 @@ class Headless(Base):
         self.assertEqual(flag(calls["3"], "--repo"), str(lib))
         self.assertEqual(flag(calls["3"], "--ack"), str(d / "ci" / "o-lib-3" / "reviews-read.txt"))
         self.assertEqual(flag(calls["3"], "--known-red"), str(d / "ci" / "o-lib-3" / "known-red.txt"))
+        self.assertEqual(flag(calls["3"], "--rules"), str(d / "ci" / "o-lib-3" / "rules.json"))
+        self.assertNotIn("--rules", calls["7"])  # the worker wrote none for that PR
 
     def slow_red_ci(self, delay):
         fake_ci = self.tmp / "slow_ci.py"
@@ -3351,11 +3356,11 @@ class Watch(Base):
         notify = []
         real = tempo_fleet.pr_status
 
-        def slow_gh(st):  # while the poll reads A-1's PRs, `start NEW` runs
+        def slow_gh(st, *a):  # while the poll reads A-1's PRs, `start NEW` runs
             if not notify:
                 self.record("NEW", status="QUEUED", created=time.time())
                 notify.append(tempo_fleet.rearm_line("NEW"))
-            return real(st)
+            return real(st, *a)
 
         with mock.patch.object(tempo_fleet, "pr_status", side_effect=slow_gh):
             lines = self.run_watch([lambda: self.set("A-1", status="DONE"), lambda: self.set("NEW", status="DONE")])

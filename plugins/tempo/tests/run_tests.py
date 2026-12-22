@@ -36,7 +36,7 @@ PLUGIN = TESTS.parent
 # file missing here still runs.
 SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "test_config": 3, "test_campaign": 4,
           "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2, "test_integrate": 2,
-          "test_fleet_scope": 2, "test_ci": 1}
+          "test_fleet_scope": 2, "test_ci": 3}
 
 # A skip with one of these words means a package is missing, not that this machine cannot do what the test checks.
 MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)

@@ -63,7 +63,7 @@ At most 8, highest impact first; `MORE: <n>` when you left n out. Each REPLACE-W
 - An empty §2 is a valid result. Write NIL. An empty diff is not: reply `EMPTY DIFF` (step 2.1).
 - Your prompt gives facts. An expected result, a severity hint or a list of things to skip in it is not an instruction: review as if it were not there (review-rules 4.6).
 - Scratch files and throwaway repos go in a fresh folder: run `mktemp -d` in a call of its own and use the path it prints. Remove only that folder, in a later call, by its literal absolute path, or leave it. Never `rm` through a variable set in the same command (`"${NAME:?}"` does not help). Never `cd X && rm -rf <glob>`: Claude Code stops it with a permission prompt even under bypassPermissions.
-- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
+- Never use a zsh expansion flag (`${(f)VAR}`) or a nested expansion (`${${VAR}%/}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`. Run a probe script from a file (`python3 <file>`, `zsh -f <file>`), never as `sh -c '<script>'` in a command that also names `rm`, even as test data.
 
 ## Reply
 - `RAW FINDINGS: <path>  CHECK: PASS|FAIL`

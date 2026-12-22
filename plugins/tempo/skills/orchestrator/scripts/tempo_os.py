@@ -5,6 +5,7 @@ and os.kill(pid, 0) there terminates the process instead of probing it, so nothi
 calls os.kill, os.killpg or fcntl.
 """
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -197,6 +198,13 @@ def shell(cmd):
     """argv that runs a command line through bash. On Windows that is Git Bash: a bare `bash` there can be the
     WSL launcher in System32, which runs the command in Linux, not in this checkout."""
     return [git_bash() or "bash", "-c", cmd]
+
+
+def split(line):
+    """The words of a command line given as one argument (`--cfg "uv run --quiet <path>"`). On Windows a Git Bash path
+    (`/c/Users/x`) becomes `C:/Users/x`: a program started without bash does not know the first form (#174)."""
+    words = shlex.split(line)
+    return [re.sub(r"^/([A-Za-z])/", lambda m: m[1].upper() + ":/", w) for w in words] if WINDOWS else words
 
 
 def command(cmd):

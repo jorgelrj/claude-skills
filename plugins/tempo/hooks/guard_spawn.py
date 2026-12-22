@@ -31,7 +31,13 @@ follows the assignment and prompts all the same (#307, #257). The reason says to
 the folder in one call and remove it in a later one, or leave it.
 
 It also denies a zsh expansion flag (`${(f)VAR}`) outside single quotes, comments and quoted heredoc bodies. Claude Code
-cannot read one and stops with a permission prompt (#307). The reason gives a `while read -r` rewrite.
+cannot read one and stops with a permission prompt (#307). The reason gives a `while read -r` rewrite. A nested zsh
+expansion (`${${D}%/}`, `${$(cmd)%/}`) prompts too, also in the script of a `zsh -c`, and is denied the same way (#319).
+
+It also denies a `sh -c` script (bash, zsh, dash, ksh) that holds a zsh flag or a quote inside a quoted `${...}` when the
+command names rm anywhere, even as text in a heredoc: Claude Code then prompts "This shell -c script runs rm and could
+not be checked", though nothing is removed (#319: a verifier's probe stopped a worker). The reason says to run the script
+from a file, which does not prompt.
 
 It also denies running a shell variable that this same command set to several words:
 `C="uv run --quiet .../tempo_config.py"; $C check`. zsh does not split a variable into words, so the call fails
@@ -267,7 +273,7 @@ def _head(words):
             i += 1
             while i < n and (words[i].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
                 takes = re.fullmatch(r"-[A-Za-z]", words[i]) and i + 1 < n and not words[i + 1].startswith("-")
-                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
+                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir", *SHELLS) else 1
             continue
         break
     return i
@@ -415,9 +421,11 @@ QUOTES = ('"', "<<", QUOTED_BRACE)  # the contexts that are quoted text
 GLOB_FLAG = re.compile(r"#(?:q[^)\s]*|[A-Za-z][\w,.]*)\)")  # after a (: (#i), (#q.), not a comment
 
 
-# flag: the first `${(...)...}` the shell would expand, or None. doubt: a `'` sits in a quoted `${...}` after a pattern
+# flag: the first `${(...)...}`, `${${...}...}` or `${$(...)...}` the shell would expand, or None. requote: a `"` sits
+# inside a quoted `${...}`. doubt: a `'` sits in a quoted `${...}` after a pattern
 # operator. open: a quote or a bracket never closes. comments: {where each starts: where it ends}.
-Scan = collections.namedtuple("Scan", "flag doubt open comments")
+Scan = collections.namedtuple("Scan", "flag doubt open comments requote")
+ZSH_ONLY = ("${(", "${${", "${$(")
 # a bash pattern operator after the parameter of a `${`: #, %, /, ^ or ,
 PATTERN_OPERATOR = re.compile(r"\$\{!?(?:[A-Za-z_]\w*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?[#%/^,]")
 
@@ -439,7 +447,7 @@ def _scan(text, bash=False, heredoc=False, subs=None, ends=None):
     starts = {}  # where the body of a substitution opened in quoted text starts, by its place in `inside`
     opened = {}  # where the " of a string starts, by its place in `inside`
     pattern = {}  # whether a quoted ${ has a pattern operator, by its place in `inside`
-    flag, doubt, unended, comments, escaped = None, False, False, {}, None
+    flag, doubt, unended, comments, escaped, requote = None, False, False, {}, None, False
     i, n = 0, len(text)
 
     def close():
@@ -453,7 +461,7 @@ def _scan(text, bash=False, heredoc=False, subs=None, ends=None):
             i += 2
             escaped = i if text[i - 1:i] != "\n" else None
             continue
-        if flag is None and text.startswith("${(", i):
+        if flag is None and text.startswith(ZSH_ONLY, i):
             flag = text[i:_end(text, i + 1, "{", "}")]
         if text.startswith("$(", i):
             if subs is not None and top in QUOTES:
@@ -476,6 +484,7 @@ def _scan(text, bash=False, heredoc=False, subs=None, ends=None):
                 continue
             if top == QUOTED_BRACE:  # a " opens a string of its own; a ' or # is plain text, except in a pattern
                 if c == '"':
+                    requote = True
                     opened[len(inside)] = i
                     inside.append('"')
                 elif c == "}":
@@ -535,11 +544,12 @@ def _scan(text, bash=False, heredoc=False, subs=None, ends=None):
                 if not (m.group(1) or m.group(2)):
                     body = _scan("\n".join(lines[:end]), bash, True, subs)
                     flag, doubt, unended = flag or body.flag, doubt or body.doubt, unended or body.open
+                    requote = requote or body.requote
                 i += len("\n".join(lines[:end + 1])) + 1
             pending = []
             continue
         i += 1
-    return Scan(flag, doubt, unended or len(inside) > 1, comments)
+    return Scan(flag, doubt, unended or len(inside) > 1, comments, requote)
 
 
 def _readings(text):
@@ -555,8 +565,39 @@ def _readings(text):
 
 
 def zsh_flag(command):
-    """The first zsh expansion flag the command would expand, or None."""
+    """The first zsh expansion flag or nested zsh expansion the command would expand, or None."""
     return next((flag for flag in (_scan(command, bash).flag for bash in _readings(command)) if flag), None)
+
+
+def _shell_scripts(command, depth=0):
+    """(shell, script) for each script the command gives to sh, bash, zsh, dash or ksh with -c, quotes removed, those inside them included."""
+    for bash in _readings(command):
+        texts = [_blank_heredocs(command), *_quoted_substitutions(command, bash)]
+        for words in (w for text in texts for w in _commands(text, bash=bash)):
+            i = _head(words)
+            if i >= len(words) or os.path.basename(words[i].lstrip("\\")) not in SHELLS:
+                continue
+            for j, w in enumerate(words[i + 1:-1], i + 1):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                    script = _shape(words[j + 1], keep=True)
+                    yield os.path.basename(words[i].lstrip("\\")), script
+                    if depth < 3:
+                        yield from _shell_scripts(script, depth + 1)
+                    break
+
+
+def unchecked_script(command):
+    """What in a `sh -c` script Claude Code stops the command for, or None: a nested zsh expansion, always; a zsh flag, or
+    in a zsh script a quote inside a quoted `${...}`, only when the command names rm somewhere (#319, checked live on
+    2.1.356: the same quotes in a bash script never prompted)."""
+    names_rm = re.search(r"(?<![\w-])rm(?:dir)?\b", command)  # not `docker run --rm`
+    for shell, script in _shell_scripts(command):
+        flag = zsh_flag(script)
+        if flag and (names_rm or not flag.startswith("${(")):
+            return flag
+        if names_rm and shell == "zsh" and any(_scan(script, bash).requote for bash in _readings(script)):
+            return 'a quote inside "${...}"'
+    return None
 
 
 def _quoted_substitutions(command, bash=False):
@@ -866,10 +907,14 @@ def main():
         except Exception:
             flag = None
         try:
+            script = None if "TEMPO_ALLOW_RM=1" in command else unchecked_script(command)
+        except Exception:
+            script = None
+        try:
             waits = stdin_wait(command)
         except Exception:
             waits = None
-        if not kills and not rm and not cdglob and not var and not waits and not flag:
+        if not kills and not rm and not cdglob and not var and not waits and not flag and not script:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -909,10 +954,17 @@ def main():
               "asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
         return 0
     if flag:
-        _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag. Claude Code cannot read one and stops the command "
+        _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag or a nested expansion. Claude Code cannot read one and stops the command "
               "with a permission prompt that blocks the task until Jorge answers. Split lines with "
               "`while IFS= read -r x; do ...; done` (fed by a pipe or a file), join or change case with `paste` or `tr`, "
-              "and pass lines as arguments with `| xargs <command>`. Do not ask the user.")
+              "and pass lines as arguments with `| xargs <command>`. Replace a nested expansion with two steps "
+              "(`E=${D%/}`, then `$E`). Do not ask the user.")
+        return 0
+    if script:
+        _deny(f"TEMPO guard: the script of a shell -c holds {script[:80]}, which Claude Code cannot check, so it stops the "
+              "command with a permission prompt that blocks the task until Jorge answers, even when nothing is removed. "
+              "Write the script to a file (the Write tool, or a heredoc with a quoted delimiter) and run that file: "
+              "`zsh -f <file>`, `bash <file>` or `python3 <file>`. Do not ask the user.")
         return 0
     if var:
         _deny(_var_reason(var))
