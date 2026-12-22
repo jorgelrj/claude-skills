@@ -32,6 +32,12 @@ add a CSV download to the reports page
 5. GATE-CAMPAIGN: you see the plan and every NEEDS-JORGE question of the whole campaign in one message, and give one yes. Before it you can drop a node, pin one, reorder, or change an edge's kind. A node whose question you leave unanswered is dropped.
 6. On your yes the campaign starts its supervisor, and the session watches it.
 
+### Your tickets are claimed at the start
+
+Where a tracker's `sync:` is set ([config.md](config.md#trackers-and-ticket-sync)), `start` claims every node's ticket and its sub-tasks right away, before a node's turn comes: assigned to you and moved to `sync.start`. A ticket that is already under way or done is left as it is, one assigned to someone else is left with a `WARN:`, and a `plan` node's ticket is not claimed. `resume` of a stopped campaign and a `replan` that adds nodes do the same, and `retry` does for its node. When the tracker is too slow a `WARN:` says so, and `tempo_campaign.py claim <ID>` goes on.
+
+`skip`, `stop` and `replan` name the tickets still claimed and change none of them, since you may resume. `unclaim <ID> [node]` hands them back: each gets the status it had and loses the assignee TEMPO set. A ticket that moved on since is left alone.
+
 ## Delivery: one PR
 
 By default a campaign ends with **one stacked PR per repo** (`campaign.delivery: stack`). Each node still runs as its own task and opens its own PR; a node whose PR is green counts as finished, and you are not asked to merge it or alerted about it. At the end the session merges the node branches in dependency order (`tempo_campaign.py stack <ID>`, which keeps both sides of a `CHANGELOG.md` conflict and stops on any other), runs the whole suite and one review on the result, opens one PR that closes the GitHub issues, and closes the node PRs. You merge that one.
@@ -102,6 +108,7 @@ A failed node is retried once by itself (`campaign.retries`): the fleet resumes 
 | Pause, or resume a paused or capped campaign (a LIMIT one resumes by itself) | `/tempo:campaign pause <ID>`, `resume <ID>` |
 | Run a failed or blocked node again | `/tempo:campaign retry <ID> <node>` (`--now`: at once) |
 | Leave a node out | `/tempo:campaign skip <ID> <node>` |
+| Hand back the tickets of a skipped node, or of a stopped campaign | `/tempo:campaign unclaim <ID> [node]` |
 | Stop it: the supervisor and the workers end | `/tempo:campaign stop <ID>` |
 | Continue a stopped campaign | `/tempo:campaign resume <ID>` |
 | Take over a campaign whose supervisor died | `/tempo:campaign repair` |

@@ -184,7 +184,7 @@ class Base(unittest.TestCase):
         self.set_machine()
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_CAMPAIGN_FLEET": str(self.fake_py),
                     "FAKE_FLEET_STATE": str(self.state_file), "TEMPO_CAMPAIGN_MACHINE": str(self.machine_file),
-                    "TEMPO_CAMPAIGN_POLL": "0.2", "TEMPO_OWNER": "0",
+                    "TEMPO_CAMPAIGN_POLL": "0.2", "TEMPO_OWNER": "0", "TEMPO_CLAIM": "0",
                     "TEMPO_MACHINE_FILE": str(self.tmp / "no-machine.json"),
                     "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home")}  # no real usage reading leaks in
         self.env.pop("TEMPO_FLEET", None)

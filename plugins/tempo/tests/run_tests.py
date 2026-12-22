@@ -56,6 +56,8 @@ FAST = (
     "test_docs.OfferText", "test_docs.StampConflictText", "test_docs.Templates",
     "test_fleet.Backend.test_a_fleet_worker_text_never_opens_the_dialog",
     "test_fleet.Backend.test_resume_reads_a_retry_note_as_no_answer",
+    "test_fleet.Backend.test_resume_reads_marked_words_as_the_answer",
+    "test_fleet.Backend.test_the_dialog_question_itself_holds_the_waiting_line_and_the_recommendation",
     "test_fleet.StateMachine.test_a_resume_routes_the_words_to_a_waiting_task_at_every_level",
     "test_fleet.Backend.test_resume_reshow_names_the_dialog_for_a_non_fleet_session",
     "test_fleet.Backend.test_resume_reshow_states_the_order_message_then_dialog_then_end",
