@@ -4966,6 +4966,12 @@ class StateMachine(Base):
         st["children"]["lib"]["dropped"] = True
         self.assertEqual((tempo_fleet.child_states(st), tempo_fleet.asked(st)), ([], None))
 
+    def test_a_resume_routes_the_words_to_a_waiting_task_at_every_level(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
+        step = next(x for x in resume if x.startswith("6.1 Children."))
+        self.assertIn("at every level", step)
+        self.assertIn("the one waiting task at any level", step)
+
     def test_a_limit_reset_never_wakes_a_worker_being_stopped(self):
         self.term()
         d = self.task("K-1")
