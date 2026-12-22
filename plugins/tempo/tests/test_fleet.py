@@ -4937,6 +4937,35 @@ class StateMachine(Base):
         self.assertIn("esc-3.md", out)
         self.assertEqual((self.hc()["sent"], tempo_fleet.load("K-1")["status"]), ([], "WAITING"))
 
+    def test_a_waiting_slice_of_a_split_workspace_child_is_the_workers_wait(self):
+        ws, lib = self.tmp / "ws", self.tmp / "lib"
+        subprocess.run(["git", "init", "-q", str(lib)], check=True)
+        p, c, piece = ws / ".tempo" / "W-1", lib / ".tempo" / "W-1", lib / ".tempo" / "W-1-s1"
+        for d, tid, flow, parent in ((p, "W-1", "WORKSPACE", None), (c, "W-1", "FEATURE", p), (piece, "W-1-s1", "FEATURE", c)):
+            self.state("init", d, "--task", tid, "--flow", flow, "--title", "t", "--base-branch", "main",
+                       "--base-commit", "abc", *(["--parent", parent] if parent else []), fleet=None if parent else "K-1")
+        self.state("child", p, "lib", "--folder", c)
+        self.state("child", c, "S-1", "--folder", piece)
+        self.state("set", p, "--stage", "BUILD", "--next", "6.6.8: children build")
+        self.state("set", c, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        self.state("set", piece, "--stage", "REVIEW", "--next", "x")
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        self.term()
+        line = f"TEMPO WAITING: W-1-s1 REVIEW {(piece / 'esc-3.md').as_posix()}"
+        tempo_fleet.tick(self.record(terminal="t1", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p)))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        os.chdir(ws)
+        self.assertIn(line, self.fleet("status", "K-1"))
+        self.assertIn(line, self.fleet("status", "--watch", "--max", "0.1").splitlines())
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"):
+            tempo_fleet.cmd_answer(mock.Mock(key="K-1", text=["take", "b"]))
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume W-1 take b"]])
+        # a dropped child hides its whole subtree
+        st = json.loads((p / "state.json").read_text())
+        st["children"]["lib"]["dropped"] = True
+        self.assertEqual((tempo_fleet.child_states(st), tempo_fleet.asked(st)), ([], None))
+
     def test_a_limit_reset_never_wakes_a_worker_being_stopped(self):
         self.term()
         d = self.task("K-1")

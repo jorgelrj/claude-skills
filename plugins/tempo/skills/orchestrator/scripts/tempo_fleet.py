@@ -544,38 +544,50 @@ def quiet_since(rec):
 
 
 def child_states(st):
-    """(folder, state) of each child of a parent (a workspace task's child, a split task's slice) that is not dropped
-    and whose state.json reads. A workspace parent has no PR of its own: its children carry them (orchestrator
+    """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
+    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
+    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
     6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
-    out = []
-    if not st or not isinstance(st.get("children"), dict):
-        return out
-    for c in st["children"].values():
-        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
-            continue
-        try:
-            out.append((Path(c["folder"]), json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
-            continue
+    out, seen = [], set()
+
+    def walk(parent):
+        children = parent.get("children") if isinstance(parent, dict) else None
+        for c in children.values() if isinstance(children, dict) else []:
+            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+                continue
+            folder = Path(c["folder"])
+            key = folder.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                cs = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            out.append((folder, cs))
+            walk(cs)
+
+    walk(st)
     return out
+
+
+def own_prs(st):
+    """The PR urls state.json records for this task itself: its main PR, then its other PRs (empty ones too)."""
+    return [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
 
 
 def pr_of(st):
     """The task's main PR, else its first one; a workspace parent's is its first child's."""
     if not st:
         return None
-    own = st.get("pr") or next((p.get("url") for p in st.get("prs") or [] if isinstance(p, dict) and p.get("url")), None)
-    return own or next((p for p in (pr_of(cs) for _, cs in child_states(st)) if p), None)
+    return next((u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u), None)
 
 
 def prs_all(st):
     """Every PR url of the task, deduped in order: its main PR, its other PRs, then each child's."""
     if not st:
         return []
-    urls = [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
-    for _, cs in child_states(st):
-        urls += prs_all(cs)
-    return list(dict.fromkeys(u for u in urls if u))
+    return list(dict.fromkeys(u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u))
 
 
 GH_TIMEOUT = 10  # seconds per gh call in `status`: a slow or offline gh gives `?`, never a hung notifier
