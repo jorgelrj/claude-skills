@@ -23,7 +23,10 @@ It fast-forwards the task branch in the integration worktree (made and set up wh
   LAST            the same, then each touched package's whole test folder, and --extra
   NARROW          plus build (not at WAVE) and the target lines
   FULL            the full test command, build, lint and the target lines, instead of all of the above
-Prints
+With --merge-only it stops once the orders are taken in, bars and targets known and no command run (orchestrator
+3.9.1), and prints
+  INTEGRATE: MERGED  HEAD: <hash>  BARS: <bars>  TARGETS: <names|NIL>    exit 0
+Else it prints
   INTEGRATE: DONE  REPORT: <path>
   RESULT: PASS  HEAD: <hash>  BARS: <bars>            exit 0
 or, for anything it does not decide itself,
@@ -331,6 +334,10 @@ class Integrate:
         bars = m.group(1)
         always, slow = (re.findall(rf"^{w}: (.+)$", why, re.M) for w in ("ALWAYS", "SLOW"))
         targets = self.targets(paths, bars, why)
+        if a.merge_only:  # the review starts on this head; the same call without the flag runs the bars
+            names = ", ".join(n for n, c in targets if not c.startswith("#")) or "NIL"
+            print(f"INTEGRATE: MERGED  HEAD: {head}  BARS: {bars}  TARGETS: {names}")
+            return 0
         files = set(git(self.wt, "ls-files").splitlines())
         tests_only = a.kind == "FIX" and all(is_test(p) for p in paths)
         ci = []
@@ -411,6 +418,7 @@ def main(argv=None):
         p.add_argument(name, action="append", default=[])
     p.add_argument("--critical", action="store_true")
     p.add_argument("--full-done", action="store_true")
+    p.add_argument("--merge-only", action="store_true")
     a = p.parse_args(argv)
     if any(not re.fullmatch(r"WO-\d+=\S+", x) for x in a.order):
         p.error("--order takes WO-NN=<branch>")

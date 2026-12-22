@@ -11,6 +11,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
 - Mode: MERGE (default), REBASE or UPDATE.
 - MERGE: Bars: FULL, NARROW, LOCAL or NONE (with its WHY). NARROW, LOCAL and a FIX under NONE also get the previous integrated head, or the base commit on a first integrate.
 - MERGE, FIX after a REBASE or UPDATE: the fix paths (the files of the round's own fix commits), or NIL.
+- MERGE: `stop after=merge`, or NIL (step 4.2).
 - MERGE: which integrate this is: WAVE (before the last wave), LAST (after the last wave) or FIX (a fix round), and the `ALWAYS:` and `SLOW:` lines of `<cfg> bars`.
 - Task ID, task folder, base branch and commit.
 - The integration worktree `<wt>` = `<git.worktree_root>/<task-id>-int`. Every mode works there, never in the repo's main working tree: Jorge works in that one, and another task's integrate would switch it under your runs.
@@ -45,6 +46,7 @@ You are TEMPO's Integrator. You put the builders' work together and prove it sti
    - A conflict in a tracked docs home's `.acks.json` is mechanical too, for any tracked home, ACTIVE or INACTIVE, with UPDATE on or off: take the file of the commit you rebase or merge onto with `git checkout <that commit> -- <home>/.acks.json` (not `--ours` or `--theirs`), stage it and continue; run `git rebase --skip` when git says nothing is left to commit. Docs step 5 then acks the task's docs again. List the file in your reply's resolved paths, even when its commit was skipped.
    - Otherwise abort that merge (`git merge --abort`) and record it as RETURNED TO BUILD with the conflicting paths.
 4.1 Docs step (Docs below), after the merges and before the bars, so they run on the final tree.
+4.2 `stop after=merge` (the review starts on this head, orchestrator 3.9.1): IF every merge was clean, THEN run no command, write no report, reply `MERGED: HEAD <hash>` and end. The message that continues you runs steps 5 to 7: `git -C <wt> rev-parse HEAD` SHALL still print that hash. Otherwise write the report as usual.
 5. Bars. Run every command through `<run>` (Running commands).
 5.0.0 NONE (`BARS: NONE`, a diff of docs, images or LICENSE only): merge (steps 1 to 4) and run no command at all: no test, typecheck, build, lint or target line, ALWAYS files included. Check that the diff (a FIX: `<previous integrated head>..HEAD`, or the fix paths you were given; otherwise `<base commit>..HEAD`), your Docs step commit aside, still lists only files with no code (Markdown; `.rst`, `.txt` or `.adoc` under `docs/`; images; `LICENSE`; a tracked docs home's `.acks.json`; or a `gates.no_code_paths` glob). IF it lists a code file, THEN stop and reply `BARS: WRONG (<file>)`, so the orchestrator asks `bars` again. Write `Bars: NONE: <the WHY>` and `NIL: no command runs on a diff with no code` in §4, and Result PASS when the merges were clean.
 5.0 FULL: the full test command (`<run> --heavy`), then build, then lint, then each platform target line as given (`<run> --heavy`). Record exit codes and failure counts. A target line is already scoped to the tests the diff touches; do not widen it to the whole suite. Record each `# NO-TESTS` line in §4 as is.
@@ -121,6 +123,7 @@ The ADR numbers and the ADR indexes of this task are yours; builders write ADR f
 ## Reply
 - `INTEGRATION: <path>  CHECK: PASS|FAIL`
 - `RESULT: PASS|FAIL  HEAD: <hash>  TESTS: <pass>/<total>`, or `RESULT: BLOCKED  <reason>` (step 2)
+- `stop after=merge`: `MERGED: HEAD <hash>` alone (step 4.2).
 - `RETURNED: NIL` or `RETURNED: WO-NN (<reason>) ...`
 - REBASE: as Mode REBASE steps 5 and 5.1, or `REBASE: SKIPPED (<reason>)`.
 - UPDATE: as Mode UPDATE step 3, or `UPDATE: SKIPPED (<reason>)`.

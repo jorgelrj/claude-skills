@@ -17,7 +17,7 @@ Inputs: {{spec.md | repro.md}}, integration.md{{; STANDALONE mode: criteria.md}}
 - DW-{{n}}: {{PASS | FAIL | BLOCKED | STAGE | NOT BUILT}}. By: {{AC tags that prove it | the later stage that does it | Jorge's answer Q-n, only for a Task Card line marked NOT BUILT}}. Observed: {{what shows the step was done, or what is missing}}
 
 ## 4 Regression check
-- Integrate at {{head}}, bars {{FULL | NARROW | LOCAL}}: {{result}}. {{Commands run for commits after that head, or NIL}}{{; STANDALONE mode: the test-one runs on the packages the PR changes, or `NOT RUN: <why>`}}
+- Integrate at {{head}}, bars {{FULL | NARROW | LOCAL}}: {{result, or `still running; it gates the ship`}}. {{Commands run for commits after that head, or NIL}}{{; STANDALONE mode: the test-one runs on the packages the PR changes, or `NOT RUN: <why>`}}
 
 ## 5 Failures returned to build
 - {{AC tag}} to {{WO-nn | PR author (STANDALONE)}}: {{evidence}}. NIL if none.
