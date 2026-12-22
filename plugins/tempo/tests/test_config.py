@@ -123,7 +123,7 @@ class Config(unittest.TestCase):
 
     def test_campaign_keys_have_defaults_and_are_checked(self):
         cfg = json.loads(self.cfg("resolve"))["config"]["campaign"]
-        self.assertEqual(cfg, {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
+        self.assertEqual(cfg, {"delivery": "stack", "max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
                                "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
                                "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512,
                                "max_swap_pct": 60, "critical_swap_pct": 100, "max_load": 2.0, "max_emulators": 1, "hold_max_minutes": 30,
@@ -140,7 +140,8 @@ class Config(unittest.TestCase):
                          ("usage_max_pct: {five_hour: 101}", "campaign.usage_max_pct"),
                          ("usage_max_pct: {daily: 90}", "campaign.usage_max_pct"),
                          ("usage_stale_minutes: 0", "campaign.usage_stale_minutes"),
-                         ("limit_pause_running: 1", "campaign.limit_pause_running")):
+                         ("limit_pause_running: 1", "campaign.limit_pause_running"),
+                         ("delivery: both", "campaign.delivery")):
             (self.repo / ".tempo" / "config.local.yaml").write_text(f"campaign:\n  {bad}\n")
             self.assertIn(why, self.cfg("check", code=1))
         (self.repo / ".tempo" / "config.local.yaml").unlink()

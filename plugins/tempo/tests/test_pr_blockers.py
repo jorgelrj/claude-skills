@@ -124,6 +124,9 @@ class Fleet(unittest.TestCase):
 
 
 class Campaign(test_campaign.Base):
+    def campaign(self, plan, **settings):  # these are about merge needs, which per-node delivery raises
+        return super().campaign(plan, delivery="per-node", **settings)
+
     U = "https://github.com/o/r/pull/4"
 
     def step(self, mem):
@@ -371,6 +374,9 @@ class CiStep(test_fleet.Base):
 
 
 class NeedsOfAReview(test_campaign.Base):
+    def campaign(self, plan, **settings):  # these are about merge needs, which per-node delivery raises
+        return super().campaign(plan, delivery="per-node", **settings)
+
     """AC-9 (c): the campaign's needs of a node parked on a re-review."""
     U = "https://github.com/o/r/pull/4"
 

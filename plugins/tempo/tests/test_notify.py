@@ -753,6 +753,25 @@ class Queue(Base):
 
 
 class Kinds(Base):
+    def test_a_merge_wait_a_stacked_campaign_covers_sends_nothing(self):
+        camp = self.cache / "campaigns" / "c"
+        camp.mkdir(parents=True)
+        rec = {"state": "RUNNING", "settings": {"delivery": "stack"}, "plan": {},
+               "nodes": {"K": {"task_dir": str(self.repo / ".tempo" / "T-QA")}}}
+        (camp / "campaign.json").write_text(json.dumps(rec))
+        d = self.task("T-QA", f="pr.md", text="# PR\n", fleet="K", wait=False)
+        self.st(d, "set", "--stage", "SHIP")
+        self.st(d, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
+        self.st(d, "wait", "pr.md", now=NOW0)
+        self.at(NOW0)
+        self.assertIn("alert: a campaign's stacked delivery covers this merge wait", self.alert(d))
+        self.tick(at(300))
+        self.assertEqual(self.reqs(), [])
+        rec["state"] = "STOPPED"
+        (camp / "campaign.json").write_text(json.dumps(rec))
+        self.tick(at(301))
+        self.assertTrue(self.reqs())
+
     def test_each_kind_has_its_wording_and_ladder(self):
         a = self.task("T-QA", wait=False)
         self.st(a, "wait", "esc-1.md", "--kind", "pause", now=NOW0)

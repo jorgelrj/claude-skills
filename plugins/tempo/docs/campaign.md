@@ -32,6 +32,18 @@ add a CSV download to the reports page
 5. GATE-CAMPAIGN: you see the plan and every NEEDS-JORGE question of the whole campaign in one message, and give one yes. Before it you can drop a node, pin one, reorder, or change an edge's kind. A node whose question you leave unanswered is dropped.
 6. On your yes the campaign starts its supervisor, and the session watches it.
 
+## Delivery: one PR
+
+By default a campaign ends with **one stacked PR per repo** (`campaign.delivery: stack`). Each node still runs as its own task and opens its own PR; a node whose PR is green counts as finished, and you are not asked to merge it or alerted about it. At the end the session merges the node branches in dependency order (`tempo_campaign.py stack <ID>`, which keeps both sides of a `CHANGELOG.md` conflict and stops on any other), runs the whole suite and one review on the result, opens one PR that closes the GitHub issues, and closes the node PRs. You merge that one.
+
+With `campaign.delivery: per-node` (or when you ask for it at GATE-CAMPAIGN) you merge each node's PR. The plan then chains nodes that edit the same file with `stack` edges. A DONE node whose PR conflicts can be redone on the current base with `retry <ID> <node> --rebuild`.
+
+An `after-merge` edge still waits for your merge of that node's own PR, in either mode.
+
+## What your yes covers
+
+The GATE-CAMPAIGN yes covers the whole run. The session answers a worker's question with its recommendation, applies replans that only reorder or connect approved nodes, resumes, retries once, repairs and delivers, and tells you what it did. It asks you only about risk to data, access or a shared contract, money, anything irreversible, a question with nothing to recommend, or a change to the approved scope, and it keeps the rest running meanwhile. Its own picks are marked as such and listed in `summary.md`.
+
 ## The plan
 
 Each node is one ticket or request: its flow, lane, weight, priority, the request its worker gets, and the answers you gave (each goes into the request as `Decided: <answer>.`).

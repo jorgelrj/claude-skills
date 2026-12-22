@@ -165,6 +165,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `fleet.poll_seconds` | machine | default |  |
 | `fleet.notify` | machine | default |  |
 | `fleet.preflight` | machine | default |  |
+| `campaign.delivery` | machine | default | one stacked PR per repo at a campaign's end, or per-node PRs |
 | `campaign.max_weight` | machine | default | weights of a campaign's nodes started at once (config 2.12) |
 | `campaign.lane_weight` | machine | default |  |
 | `campaign.heavy_weight` | machine | default |  |

@@ -102,6 +102,7 @@ fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at on
   poll_seconds: 30
   notify: true            # OS notification when a worker waits on you, stalls or ends
 campaign:                 # tempo_campaign.py and /tempo:campaign: a planned batch run on the fleet; read at start
+  delivery: stack         # stack: one PR per repo at the end, combining the nodes' branches; per-node: one PR per node
   max_weight: 6           # sum of the weights of the campaign's nodes that may hold a start at once
   lane_weight: {S: 1, M: 2, L: 3}  # a node's weight by lane, when the plan gives none
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
