@@ -157,6 +157,34 @@ def read_state(d):
         return None
 
 
+def child_states(st):
+    """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
+    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
+    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
+    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
+    out, seen = [], set()
+
+    def walk(parent):
+        children = parent.get("children") if isinstance(parent, dict) else None
+        for c in children.values() if isinstance(children, dict) else []:
+            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+                continue
+            folder = Path(c["folder"])
+            key = folder.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                cs = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            out.append((folder, cs))
+            walk(cs)
+
+    walk(st)
+    return out
+
+
 def waits_on(st, seq):
     return bool(st) and st.get("status") == "WAITING-ON-JORGE" and bool(st.get("waiting")) \
         and _int(st.get("wait_seq")) == _int(seq)
@@ -471,9 +499,7 @@ def _record_holds(rec, d):
         return False
     if Path(top).resolve() in (d, *d.parents):
         return True
-    children = (read_state(top) or {}).get("children")
-    return isinstance(children, dict) and any(
-        isinstance(c, dict) and c.get("folder") and _same_dir(c["folder"], d) for c in children.values())
+    return any(_same_dir(folder, d) for folder, _ in child_states(read_state(top)))
 
 
 def _campaigns():
@@ -579,18 +605,13 @@ def held(d, st, notify, now):
 
 
 def question_waits(d):
-    """(folder, seq) of each open question wait of the worker in `d`: the task's own and each waiting child's."""
+    """(folder, seq) of each open question wait of the worker in `d`: the task's own, then each waiting child's and
+    slice's at every level (child_states)."""
     st = read_state(d) if d else None
     if not st:
         return []
     out = [(Path(d).resolve(), _int(st.get("wait_seq")))] if asks(st) else []
-    if st.get("flow") == "WORKSPACE" and isinstance(st.get("children"), dict):
-        for c in st["children"].values():
-            if isinstance(c, dict) and c.get("folder") and not c.get("dropped"):
-                cs = read_state(c["folder"])
-                if asks(cs):
-                    out.append((Path(c["folder"]).resolve(), _int(cs.get("wait_seq"))))
-    return out
+    return out + [(folder.resolve(), _int(cs.get("wait_seq"))) for folder, cs in child_states(st) if asks(cs)]
 
 
 def all_held(waits):

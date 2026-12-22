@@ -637,6 +637,14 @@ class Notify(Base):
         for k in kids.values():
             self.assertIsNone(self.answered(Path(k["folder"])))
 
+    def test_a_retry_note_undoes_an_earlier_pick(self):
+        import tempo_notify
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        tempo_notify.answered(d, 1)
+        tempo_fleet.wake(rec, "retry: The campaign was stopped and runs again.", by_you=True)
+        self.assertIsNone(self.answered(d))
+
     def test_a_question_reported_again_alerts(self):
         import tempo_notify
         d, rec = self.held_worker(watched=False)

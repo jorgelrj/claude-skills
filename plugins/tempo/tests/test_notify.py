@@ -1281,6 +1281,19 @@ class Session(Base):
         self.watcher("campaigns/watcher.camp-1.state")
         self.assertTrue(self.held(d))
 
+    def test_slice_questions_are_counted_and_held_at_every_level(self):
+        self.watcher()
+        top = self.worker(wait=False, flow="WORKSPACE")
+        child = self.task("T-QA-a", fleet="K-1")
+        split = self.task("T-QA-b", fleet="K-1", wait=False)
+        slice_ = self.task("T-QA-b-s1", fleet="K-1", since=self.now(), repo=self.tmp / "other-repo")
+        for parent, key, folder in ((split, "S-1", slice_), (top, "a", child), (top, "b", split)):
+            st = self.state(parent)
+            st.setdefault("children", {})[key] = {"folder": str(folder)}
+            N.write_json(parent / "state.json", st)
+        self.assertEqual([f for f, _ in N.question_waits(top)], [child.resolve(), slice_.resolve()])
+        self.assertTrue(self.held(slice_))
+
     def test_same_key_campaign_of_another_repo_is_ignored(self):
         other = self.tmp / "other"
         other.mkdir()

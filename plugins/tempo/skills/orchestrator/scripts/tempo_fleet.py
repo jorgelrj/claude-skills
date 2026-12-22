@@ -22,11 +22,11 @@ the process's command line). A session the fleet did not start is never touched.
 Scope (#269): `status`, `answer`, `resume` and the watcher cover only the workers this session started
 ($CLAUDE_CODE_SESSION_ID) or whose repo is the current folder's (worktrees and subfolders are the same repo; outside
 git, the workspace root, else the folder itself). Another project's worker is not listed and its task is not read;
-naming its KEY exits 1 with the repo to run from. The cap, the usage limit, --after, `stop`, `repair` and the alerts
-reach every worker. TEMPO_FLEET_SCOPE=all, for scripts that act for you (a campaign, distill), lifts the scope for one
+naming its KEY exits 1 with the repo to run from. The machine-wide cap, the usage limit, --after, `stop`, `repair`
+and the alerts reach every worker; `limits.max_parallel_tasks` counts only its own repo's. TEMPO_FLEET_SCOPE=all, for scripts that act for you (a campaign, distill), lifts the scope for one
 command; it is never passed on to a supervisor or a worker.
 
-Registry (user level, so the cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
+Registry (user level, so the machine-wide cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
 $TEMPO_CACHE or ~/.cache/tempo. <KEY>.json is one worker's record, logs/<KEY>.log the supervisor's log,
 logs/<KEY>.jsonl a headless worker's stream-json, ledger.tsv one row per finished worker.
 
@@ -516,32 +516,7 @@ def quiet_since(rec):
     return max(times)
 
 
-def child_states(st):
-    """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
-    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
-    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
-    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
-    out, seen = [], set()
-
-    def walk(parent):
-        children = parent.get("children") if isinstance(parent, dict) else None
-        for c in children.values() if isinstance(children, dict) else []:
-            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
-                continue
-            folder = Path(c["folder"])
-            key = folder.resolve()
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                cs = json.loads((folder / "state.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            out.append((folder, cs))
-            walk(cs)
-
-    walk(st)
-    return out
+child_states = tempo_notify.child_states  # one walk for the fleet and the notifier
 
 
 def own_prs(st):
@@ -1756,6 +1731,9 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
     # #245: words that open with `retry:` are a note (the campaign's retry), never the answer to an open question
     note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
     answer_words = None if note else words
+    if note:  # a retry or a revived campaign: a question still open was not settled by an earlier pick
+        for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
+            tempo_notify.unsilence(folder)
     answered = asked(st) if (answer_words or pr_wait(st)) else None
     # the `next` text state.json holds as the answer goes in: the status row says `answer sent` while it still shows it
     # Only an answer to an open question sets it; a later decision for a worker with no question open leaves the hold
