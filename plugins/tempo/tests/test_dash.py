@@ -535,6 +535,19 @@ class Visibility(Base):
         self.assertEqual(lines[0], "NEEDS YOU")
         self.assertTrue(lines[1].startswith("  T-001  "), lines)
 
+    def test_a_waiting_slice_of_a_split_child_puts_the_workspace_under_needs_you(self):
+        tempo = self.root / ".tempo"
+        piece = make_task(tempo / "T-001-s1", status="WAITING-ON-JORGE", waiting="esc-3.md", flow="FEATURE")
+        child = make_task(self.tmp / "lib" / ".tempo" / "T-001", stage="SLICES", flow="FEATURE",
+                          children={"S-1": {"folder": str(piece)}})
+        make_task(tempo / "W-1", flow="WORKSPACE", children={"lib": {"folder": str(child)}})
+        got = {t["task"]: t for t in tempo_dash.tasks([str(self.root)], 0)}
+        self.assertEqual((got["W-1"]["section"], got["W-1"]["reason"]),
+                         ("needs", "child lib: child S-1: waiting on you: esc-3.md"))
+        lines = tempo_dash.list_lines({"tasks": list(got.values()), "unreadable": []})
+        self.assertEqual(lines[0], "NEEDS YOU")
+        self.assertTrue(lines[1].startswith("  W-1  "), lines)
+
     def test_sections(self):
         tempo = self.root / ".tempo"
         child = make_task(self.tmp / "ws" / "app" / ".tempo" / "C-1", status="WAITING-ON-JORGE", waiting=".tempo/C-1/esc-1.md")
