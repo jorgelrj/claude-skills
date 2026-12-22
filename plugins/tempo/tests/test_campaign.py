@@ -3505,6 +3505,24 @@ class UsageLimits(Base):
         self.assertEqual(self.started(), ["A", "B", "C", "D"])
         self.assertEqual(self.rec()["nodes"]["E"]["reason"], "waits: no fresh usage reading; one node at a time")
 
+    def test_a_stale_reading_stays_stale_through_a_stop_and_a_resume(self):
+        self.usage(five=80, seven=20)
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), hold_max_minutes=30)
+        t0 = self.clock
+        self.tick()
+        self.tick()
+        self.at(t0 + 20 * 60)
+        self.tick()
+        self.assertIsNotNone(self.rec()["stale_since"])
+        self.run_main("stop", "camp-1")
+        self.at(t0 + 140 * 60)
+        self.run_main("resume", "camp-1")
+        self.tick()
+        resumed = [c[1] for c in self.calls("resume")]
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual([self.rec()["nodes"][x]["reason"] for x in "ABC" if x not in resumed],
+                         ["waits: no fresh usage reading; one node at a time"] * 2)
+
     def test_the_watcher_tells_of_a_stall_the_campaign_stopped_resuming(self):
         self.stall_a(3600, limit_max_waits=1)
         mem = {}
@@ -5186,6 +5204,364 @@ class Guard(Base):
         self.assertEqual(hook(f"python3 '{SCRIPTS}/tempo_campaign.py' status --watch"), "")
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py status --wait; sleep 999"))
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py _supervise camp-1"))
+
+
+class ResumeStopped(Base):
+    """#300: `resume ID` revives a STOPPED campaign; the nodes `stop` ended go on."""
+
+    def running(self, nodes=("A",), edges=(), **settings):
+        self.campaign(self.plan([node(x, lane="S") for x in nodes], edges), **settings)
+        self.tick()
+        self.tick()
+
+    def stop_and_resume(self, *between):
+        self.run_main("stop", "camp-1")
+        for f in between:
+            f()
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.tick()
+
+    def test_nodes_that_ended_without_the_stop_stay_ended(self):
+        self.cap = 5
+        self.running("ABCD", retries=0)
+        self.fleet_set("D", status="FAILED", reason="boom")
+        self.tick()
+        self.fleet_set("A", status="ABORTED")  # before the stop, which the campaign has not read yet
+        self.run_main("skip", "camp-1", "B", "--stop")
+        self.stop_and_resume()
+        self.assertEqual([self.st(x) for x in "ABCD"], ["ABORTED", "SKIPPED", "RUNNING", "FAILED"])
+        self.assertEqual([c[1] for c in self.calls("resume")], ["C"])
+        self.assertEqual(sorted(self.started()), ["A", "B", "C", "D"])
+
+    def test_the_stopped_worker_is_told_the_campaign_was_stopped(self):
+        self.running()
+        self.stop_and_resume()
+        words = self.calls("resume")[0][-1]
+        self.assertTrue(words.startswith(tc.RETRY_NOTE), words)
+        self.assertIn("stopped", words)
+        self.assertNotIn("failed", words)
+
+    def test_a_node_stopped_before_the_campaign_read_its_worker_keeps_that_worker(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()  # started, its fleet record not read yet
+        self.stop_and_resume()
+        self.assertEqual(([c[1] for c in self.calls("resume")], self.started(), self.st("A")),
+                         (["A"], ["A"], "RUNNING"))
+
+    def test_a_campaign_stopped_with_no_mark_on_its_nodes_revives_too(self):
+        self.running()
+
+        def unmark():
+            tc.update("camp-1", lambda r: r["nodes"]["A"].pop("stop_ended", None) and None)
+        self.stop_and_resume(unmark)
+        self.assertEqual(([c[1] for c in self.calls("resume")], self.st("A")), (["A"], "RUNNING"))
+
+    def test_resume_twice_sends_the_worker_one_resume(self):
+        self.running()
+        self.stop_and_resume()
+        self.assertIn("nothing to resume", self.run_main("resume", "camp-1", code=1))
+        self.tick()
+        self.assertEqual(len(self.calls("resume")), 1)
+
+    def test_kept_workers_are_followed_again_with_no_second_start_or_resume(self):
+        self.running()
+        self.run_main("stop", "camp-1", "--keep-workers")
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertEqual((self.st("A"), self.started(), self.calls("resume")), ("DONE", ["A"], []))
+
+    def test_a_node_whose_record_is_gone_starts_fresh(self):
+        self.running()
+        self.stop_and_resume(lambda: self.fleet_drop("A"))
+        self.assertEqual((self.started(), self.calls("resume"), self.st("A")), (["A", "A"], [], "RUNNING"))
+
+    def test_a_node_whose_pr_closed_during_the_stop_starts_fresh(self):
+        self.running()
+        url = "https://github.com/o/r/pull/7"
+        self.stop_and_resume(lambda: self.fleet_set("A", pr_status=[{"url": url, "state": "CLOSED"}]))
+        self.assertEqual((self.started(), self.calls("resume")), (["A", "A"], []))
+        self.assertIn(url, self.calls("start")[-1][-1])
+
+    def test_a_node_whose_closed_pr_the_campaign_had_read_starts_fresh(self):
+        self.running()
+        url = "https://github.com/o/r/pull/7"
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(prs=[{"url": url, "state": "CLOSED", "ci": "-"}]))
+        self.stop_and_resume()
+        self.assertEqual((self.started(), self.calls("resume")), (["A", "A"], []))
+
+    def test_resume_waits_for_a_stop_that_is_still_stopping_workers(self):
+        self.running("AB")
+
+        def spawn(cid):  # as the real one: the new supervisor's pid is in the record
+            tc.update(cid, lambda r: r.update(supervisor_pid=4242))
+            return 4242
+        got, waited = [], []
+        thread = threading.Thread(target=lambda: got.append(tc.main(["resume", "camp-1"])), daemon=True)
+
+        def resume():
+            thread.start()
+            thread.join(1)
+            waited.append(thread.is_alive())
+        with mock.patch.object(tc, "spawn_supervisor", spawn):
+            with self.inside(("stop", "A"), resume):
+                self.run_main("stop", "camp-1")
+            thread.join(10)
+        self.assertEqual((waited, got), ([True], [0]))
+        r = self.rec()
+        self.assertEqual((r["state"], r["supervisor_pid"]), ("RUNNING", 4242))
+        self.assertEqual([r["nodes"][x]["retry_queued"] for x in "AB"], ["resume", "resume"])
+        self.tick()
+        self.tick()
+        self.assertEqual(sorted(c[1] for c in self.calls("resume")), ["A", "B"])
+
+    def test_stop_and_resume_of_a_missing_campaign_make_no_folder(self):
+        for verb in ("stop", "resume"):
+            self.run_main(verb, "camp-9", code=3)
+        self.assertFalse(tc.rec_dir("camp-9").exists())
+
+    @contextlib.contextmanager
+    def failing_stop(self, key):
+        real = tc.fleet
+
+        def fleet(*args, **kw):
+            if args[:2] == ("stop", key):
+                return subprocess.CompletedProcess(args, 127, "", "timed out after 120 seconds")
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", fleet):
+            yield
+
+    def stop_failing_at_a(self):
+        self.running("AB")
+        with self.failing_stop("A"):
+            self.run_main("stop", "camp-1", code=1)
+
+    def resume_and_tick(self):
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.tick()
+
+    def resumed(self):
+        return sorted(c[1] for c in self.calls("resume"))
+
+    def test_a_node_whose_stop_failed_and_whose_worker_then_ended_is_resumed(self):
+        self.stop_failing_at_a()
+        self.fleet_set("A", status="ABORTED", reason="stopped by you")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["A", "B"], "RUNNING"))
+
+    def test_a_second_stop_keeps_the_node_whose_first_stop_failed(self):
+        self.stop_failing_at_a()
+        self.fleet_set("A", status="ABORTED", reason="stopped by you")
+        self.run_main("stop", "camp-1")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["A", "B"], "RUNNING"))
+
+    def test_a_node_whose_stop_failed_and_still_runs_is_followed(self):
+        self.stop_failing_at_a()
+        self.assertTrue(self.rec()["nodes"]["A"].get("stop_ended"))
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["B"], "RUNNING"))
+        self.assertNotIn("stop_ended", self.rec()["nodes"]["A"])
+
+    def test_a_node_whose_stop_failed_and_then_finished_stays_done(self):
+        self.stop_failing_at_a()
+        self.fleet_set("A", status="DONE")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["B"], "DONE"))
+
+    def test_resume_is_refused_while_a_marked_node_cannot_be_read(self):
+        self.stop_failing_at_a()
+        with mock.patch.object(tc, "own_fleet", lambda n, key: ("unknown", None)):
+            self.refused_unchanged("fleet could not be read for A")
+
+    def stop_dies_in(self, key):
+        class Died(Exception):
+            pass
+
+        def die():
+            raise Died()
+        with self.assertRaises(Died):
+            with self.inside(("stop", key), die, after=True):
+                self.run_main("stop", "camp-1")
+
+    def test_a_stop_that_dies_half_way_leaves_every_node_resumable(self):
+        self.running("AB")
+        self.stop_dies_in("A")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), [self.st(x) for x in "AB"]), (["A"], ["RUNNING", "RUNNING"]))
+
+    def test_a_stop_that_dies_does_not_revive_a_node_ended_before_it(self):
+        self.running("AB")
+        self.fleet_set("A", status="ABORTED")
+        self.stop_dies_in("B")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["B"], "ABORTED"))
+
+    # ---- the table of what a stop ended (live nodes, claims, ended nodes with a sent command)
+
+    def anew(self):
+        self.save_fleet({"records": {}})
+        self.state_file.with_name(self.state_file.name + ".calls").unlink(missing_ok=True)
+        self.running("AB", retries=0)  # no automatic retry: only the revive sends a resume
+
+    def claim_a(self, key="A", record="ABORTED", age=300, moved=0):
+        """The node is STARTING on a fleet resume over its ended record, `age` seconds old; `moved`: status changes
+        of the record since the claim."""
+        self.fleet_set(key, status=record, reason="boom")
+        moves = self.fleet_state()["records"][key]["moves"]
+        tc.update("camp-1", lambda r: r["nodes"][key].update(
+            status="STARTING", retry_moves=moves - moved, fleet_moves=moves - moved, retry_at=self.clock - age))
+
+    def test_a_resume_that_never_reached_the_fleet_is_resumed_after_a_stop(self):
+        for case, key, record, dies in (("retry", "A", "ABORTED", False), ("automatic retry", "A", "FAILED", False),
+                                        ("the stop dies first", "B", "ABORTED", True)):
+            with self.subTest(case):
+                self.anew()
+                self.claim_a(key, record)
+                if dies:
+                    self.stop_dies_in("A")
+                else:
+                    self.run_main("stop", "camp-1")
+                self.assertNotIn(["stop", key], self.calls("stop"))  # there is no worker to stop
+                self.resume_and_tick()
+                self.assertEqual((self.resumed().count(key), self.st(key)), (1, "RUNNING"))
+
+    def test_a_resume_still_on_its_way_at_the_stop_is_sent_once_when_it_never_lands(self):
+        self.anew()
+        self.claim_a(age=0)
+        self.run_main("stop", "camp-1", code=1)
+        self.resume_and_tick()
+        self.assertEqual(self.resumed(), ["B"])
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["A", "B"], "RUNNING"))
+
+    def test_a_resume_that_landed_and_whose_worker_then_ended_stays_ended(self):
+        for record in ("ABORTED", "FAILED"):
+            with self.subTest(record):
+                self.anew()
+                self.claim_a(record=record, moved=2)
+                self.run_main("stop", "camp-1")
+                self.resume_and_tick()
+                self.assertEqual((self.resumed(), self.st("A")), (["B"], record))
+
+    def test_an_ended_node_with_a_sent_command_keeps_its_status_through_a_stop(self):
+        for status, record in (("DONE", "DONE"), ("DONE", None), ("ABORTED", "ABORTED"), ("ABORTED", None)):
+            with self.subTest(f"{status}, record {record or 'gone'}"):
+                self.anew()
+                if record:
+                    self.fleet_set("A", status=record)
+                    moves = self.fleet_state()["records"]["A"]["moves"]
+                else:
+                    moves = self.rec()["nodes"]["A"]["fleet_moves"]
+                    self.fleet_drop("A")
+                q = {"verb": "resume", "words": "", "moves": moves, "sent_at": self.clock - 300, "why": None,
+                     "open": False}
+                tc.update("camp-1", lambda r: r["nodes"]["A"].update(status=status, reason="as it ended",
+                                                                     fleet_moves=moves, queued_resume=q))
+                self.run_main("stop", "camp-1")
+                a = self.rec()["nodes"]["A"]
+                self.assertEqual((a["status"], a["reason"], a["queued_resume"], a.get("stop_ended")),
+                                 (status, "as it ended", None, None))
+                self.resume_and_tick()
+                self.assertEqual((self.resumed(), self.st("A")), (["B"], status))
+
+    def test_the_other_rows_of_what_a_stop_ends(self):
+        def sent(status):
+            def f():
+                moves = self.fleet_state()["records"]["A"]["moves"]
+                q = {"verb": "resume", "words": "", "moves": moves, "sent_at": self.clock - 300, "why": None,
+                     "open": False}
+                tc.update("camp-1", lambda r: r["nodes"]["A"].update(status=status, fleet_moves=moves,
+                                                                     queued_resume=q))
+            return f
+
+        def lapsed():  # a claim over a worker that runs again
+            moves = self.fleet_state()["records"]["A"]["moves"]
+            tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="STARTING", retry_moves=moves - 1,
+                                                                 retry_at=self.clock - 300))
+
+        def lapsed_gone():
+            lapsed()
+            self.fleet_drop("A")
+
+        def start_claim(record):
+            def f():
+                tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="STARTING", started_at=self.clock,
+                                                                     fleet_created=None))
+                if record:
+                    self.fleet_set("A", status=record, created=self.clock)
+                else:
+                    self.fleet_drop("A")
+            return f
+        # case: (at the stop, fleet resumes of A, fleet starts of A, A's status after)
+        rows = {"ended, its sent command runs": (sent("DONE"), 1, 1, "RUNNING"),
+                "live, record gone": (lambda: self.fleet_drop("A"), 0, 2, "RUNNING"),
+                "start claim, running": (start_claim("RUNNING"), 1, 1, "RUNNING"),
+                "start claim, ended": (start_claim("DONE"), 0, 1, "DONE"),
+                "start claim, record gone": (start_claim(None), 0, 2, "RUNNING"),
+                "lapsed claim, running": (lapsed, 1, 1, "RUNNING"),
+                "lapsed claim, record gone": (lapsed_gone, 0, 2, "RUNNING")}
+        for case, (at_stop, resumes, starts, status) in rows.items():
+            with self.subTest(case):
+                self.anew()
+                at_stop()
+                self.run_main("stop", "camp-1")
+                self.resume_and_tick()
+                self.assertEqual((self.resumed().count("A"), self.started().count("A"), self.st("A")),
+                                 (resumes, starts, status))
+                self.assertNotIn("stop_ended", self.rec()["nodes"]["A"])
+
+    def test_an_unreadable_fleet_list_does_not_revive_a_node_ended_before_the_stop(self):
+        self.anew()
+        self.fleet_set("A", status="ABORTED")
+        with mock.patch.object(tc, "fleet_records", lambda: None):
+            self.run_main("stop", "camp-1")
+        self.resume_and_tick()
+        self.assertEqual((self.resumed(), self.st("A")), (["B"], "ABORTED"))
+
+    def refused_unchanged(self, want, *args):
+        before = self.rec()
+        out = self.run_main("resume", "camp-1", *args, code=1)
+        self.assertIn(want, out)
+        self.assertEqual(self.rec(), before)
+
+    def test_resume_over_a_cap_is_refused_and_changes_nothing(self):
+        self.running(max_hours=5)
+        self.fleet_set("A", runs=[{"usd": 4}])
+        self.tick()
+        self.run_main("stop", "camp-1")
+        self.refused_unchanged("max_usd 3 reached", "--max-usd", "3")
+        self.at(self.clock + 6 * 3600)
+        self.refused_unchanged("max_hours 5 reached")
+        self.run_main("resume", "camp-1", "--max-hours", "10")
+        self.assertEqual(self.rec()["state"], "RUNNING")
+
+    def test_resume_is_refused_while_another_live_campaign_has_a_key(self):
+        self.running()
+        self.fleet_set("A", status="DONE")  # a finished node's key counts too
+        self.tick()
+        tc.update("camp-1", lambda r: r.update(state="STOPPED"))
+        self.campaign(self.plan([node("A")], cid="camp-2"))
+        self.refused_unchanged("A (camp-2)")
+
+    def test_a_node_command_on_a_stopped_campaign_points_to_resume(self):
+        self.running("ABC", [edge("B", "C")])
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        tc.update("camp-1", lambda r: r["nodes"]["C"].update(status="PENDING"))
+        self.run_main("stop", "camp-1")
+        before = self.rec()
+        for nid in "ABC":  # ended by the stop, done, not started
+            for verb in ("retry", "resume"):
+                with self.subTest(f"{verb} {nid}"):
+                    out = self.run_main(verb, "camp-1", nid, code=1)
+                    self.assertIn("camp-1 is STOPPED; resume camp-1 continues it", out)
+        self.assertEqual(self.rec(), before)
 
 
 if __name__ == "__main__":

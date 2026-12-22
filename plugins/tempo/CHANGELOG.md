@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **`/tempo:campaign resume <ID>` revives a stopped campaign (#300).** It continues in the same record: done nodes stay done, the tasks `stop` ended go on in their own workers, and unstarted nodes start. History and cost stay in one place. `pause <ID>` is still the way to only hold new starts.
+
 ## Campaigns that stop asking at every step and deliver one stacked PR, review and QA beside the tests, a parallel test run, and swap protection (0.52.0)
 
 - **The tests run in parallel, and a prompt or doc change runs only its own (#304).** `python3 tests/run_tests.py` runs the suite in separate processes, each with its own HOME, `TEMPO_CACHE`, lock and temp folders, and reports every failure, crash and timeout. `--changed` runs the tests that read prompts and docs when nothing else changed, and every test otherwise. A fleet test cleanup no longer waits 15 seconds for a supervisor that never ends. See [docs/install.md](docs/install.md).

@@ -85,7 +85,7 @@ The campaign:
 - LIMIT: it waits out a usage limit. Nothing new starts, running nodes are paused at a usage window's limit (`campaign.limit_pause_running`), and it goes back to RUNNING by itself at the reset.
 - CAPPED: a cap was reached (`max_usd` or `max_hours`). Nothing new starts. Nodes the campaign paused at a usage limit are still resumed at the reset.
 - DONE: every node is DONE or skipped. PARTIAL: it ended with nodes failed or blocked.
-- STOPPED: you stopped it.
+- STOPPED: you stopped it. `resume <ID>` continues it in the same record (see [Pause, stop, resume](#stops-resumes-and-usage-limits)).
 - ORPHANED: its supervisor died. Run `/tempo:campaign repair`. It is shown, never stored. Nodes whose workers still run keep their weight and fleet slots until `repair` hands them to a new supervisor or their workers end.
 
 A node is PENDING (waits on an edge; the reason names the first one not met), READY, or a fleet status once started (STARTING, QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, PAUSED, ORPHANED, DONE, FAILED, ABORTED). The campaign adds BLOCKED-BY, for a node that waits on a node that failed, and SKIPPED.
@@ -102,7 +102,8 @@ A failed node is retried once by itself (`campaign.retries`): the fleet resumes 
 | Pause, or resume a paused or capped campaign (a LIMIT one resumes by itself) | `/tempo:campaign pause <ID>`, `resume <ID>` |
 | Run a failed or blocked node again | `/tempo:campaign retry <ID> <node>` (`--now`: at once) |
 | Leave a node out | `/tempo:campaign skip <ID> <node>` |
-| End it | `/tempo:campaign stop <ID>` |
+| Stop it: the supervisor and the workers end | `/tempo:campaign stop <ID>` |
+| Continue a stopped campaign | `/tempo:campaign resume <ID>` |
 | Take over a campaign whose supervisor died | `/tempo:campaign repair` |
 
 A worker's question never stops the campaign: other nodes keep starting while there is room beside the one that waits. The watcher (`tempo_campaign.py status <ID> --watch`, run by the session with the Monitor tool) prints one `NEEDS YOU:` line per poll for every new question, a `NODE:` line when a node changes, and a `HOLD:` line when new starts begin or stop waiting. The session shows you each question and relays your answer through the fleet. Each session watches its own campaign, so two sessions with a campaign each never take each other's watcher or lines. `status --watch` with no ID watches every campaign.
@@ -141,7 +142,8 @@ A worker the fleet gave up on does not fail the campaign. The campaign waits for
 
 - `pause <ID>`: nothing new starts, no retry, no resume after a usage limit. Running nodes go on to their next stop. It works from RUNNING, LIMIT or CAPPED, and wins over LIMIT until you resume.
 - `resume <ID>`: a PAUSED or CAPPED campaign runs again (`resumed by you`). If a limit still holds, the next poll makes it LIMIT again. It also reads `limits.max_parallel_tasks` from the repo's config again and takes the new value, on a RUNNING campaign too, without stopping a worker; a config that does not resolve changes nothing.
-- `stop <ID>`: the supervisor ends and every worker is stopped (`--keep-workers` keeps them).
+- `stop <ID>`: the supervisor ends and every worker is stopped (`--keep-workers` keeps them). To only hold new starts, use `pause <ID>`.
+- `resume <ID>` on a STOPPED campaign: it runs again in the same record, with its start time and cost. DONE and SKIPPED nodes stay, as do FAILED nodes with no retry left and nodes ABORTED before the stop. Each node `stop` ended is queued and, once admitted, its worker is resumed and told the campaign was stopped; it starts fresh when its fleet record is gone or its PR was closed. A node whose stop failed is continued the same way once its worker has ended ABORTED or FAILED (or its fleet record is gone), and is followed while it still runs; when the fleet cannot read it, the resume is refused and nothing changes. A task whose resume or retry had not reached the fleet when you stopped counts as at work, and is continued. Kept workers are followed again, with no second start. Nodes not started start when their edges are met. It is refused, and nothing changes, while the campaign is over `max_usd` or `max_hours` (raise it with `--max-usd` or `--max-hours`; hours count from the first start) or while one of its keys belongs to another live campaign. `resume <ID> <node>` and `retry` are refused on a STOPPED campaign. A campaign that ended DONE or PARTIAL is not resumed as a whole: retry or resume its nodes.
 
 **A crash, a reboot, a closed laptop.** Every decision is written to the registry before it is acted on. When the supervisor is gone, the campaign shows ORPHANED with a `campaign-orphaned` need; the workers keep running under their own fleet supervisors. `repair <ID>` (or `resume <ID>`) starts a new supervisor, which picks up from the saved state and never starts a node twice. After a sleep, the hold timers start over.
 
