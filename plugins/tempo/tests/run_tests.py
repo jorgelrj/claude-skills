@@ -46,7 +46,7 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 # setUpModule needs the whole file listed; one read in setUpClass, the whole class.
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
-    "test_prompt", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
+    "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",
@@ -56,6 +56,7 @@ FAST = (
     "test_docs.OfferText", "test_docs.StampConflictText", "test_docs.Templates",
     "test_fleet.Backend.test_a_fleet_worker_text_never_opens_the_dialog",
     "test_fleet.Backend.test_resume_reads_a_retry_note_as_no_answer",
+    "test_fleet.StateMachine.test_a_resume_routes_the_words_to_a_waiting_task_at_every_level",
     "test_fleet.Backend.test_resume_reshow_names_the_dialog_for_a_non_fleet_session",
     "test_fleet.Backend.test_resume_reshow_states_the_order_message_then_dialog_then_end",
     "test_fleet.Backend.test_the_escalation_step_and_the_resume_reshow_exclude_fleet_workers_from_the_dialog",

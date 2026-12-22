@@ -141,6 +141,7 @@ task:
 # fallback for its repos.
 # notify:
 #   enabled: true
+#   session_hold_minutes: 10      # a worker's question waits this long for a watching session, then alerts (0 = off)
 #   tick_minutes: 5
 #   quiet_hours: {start: "22:00", end: "07:00"}   # null: off
 #   stale_after_days: 3

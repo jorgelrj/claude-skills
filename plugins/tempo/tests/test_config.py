@@ -1484,6 +1484,7 @@ class Notify(unittest.TestCase):
         n = s["notify"]
         self.assertEqual((n["enabled"], n["tick_minutes"], n["quiet_hours"], n["stale_after_days"]), (True, 5, None, 3))
         self.assertEqual(n["desktop"], {"enabled": True})
+        self.assertEqual(n["session_hold_minutes"], 10)
         self.assertEqual(n["pushover"], {"enabled": True, "user_key": None, "app_token": None, "priority": 0, "sound": None,
                                          "emergency_after_minutes": None, "emergency_retry_seconds": 300,
                                          "emergency_expire_seconds": 3600})
@@ -1501,7 +1502,7 @@ class Notify(unittest.TestCase):
         for bad in ("tick_minutes: 0", "quiet_hours: {start: '25:00', end: '07:00'}", "bogus: 1", "pushover: {priority: 3}",
                     "pushover: {emergency_retry_seconds: 10}", "pushover: {emergency_expire_seconds: 20000}",
                     "kinds: {question: {ladder: [0]}}", "kinds: {other: {alert: true}}", "fleet: {remote_statuses: [LOST]}",
-                    "stale_after_days: 0"):
+                    "stale_after_days: 0", "session_hold_minutes: -1", "session_hold_minutes: 1.5"):
             self.write(f"version: 1\nnotify:\n  {bad}\n")
             r = self.run_cfg("check")
             self.assertEqual(r.returncode, 1, bad)

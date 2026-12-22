@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 """
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -774,6 +775,49 @@ class Quiet(Base):
             self.assertIn("`<run> stop <id>`", text, p.name)
 
 
+# A `'` in a quoted `${...}` is plain text to zsh and, after a pattern operator, a quote to bash (#307, #257).
+# DENY and PASS join the deny and allow lists of the flag and rm tests; PRE, HIT, SUF and INERT are combined.
+DENY = [
+    """echo "${p//'/_}"; for j in ${(f)J}; do echo 'x' "$j"; done""",
+    """n="${n//'/}"; for j in ${(f)J}; do echo "$j"; done; echo 'done'""",
+    """echo "${p%'}" ${(f)P} 'x'""",
+    """n="${n#'}"; echo ${(f)J} 'x'""",
+    """echo "${q:-/'${(f)P}'}" """,
+    """echo "$(echo "${q%'}")" ${(f)P} 'z'""",
+    """echo "${p%'"x'"}" ${(f)P} 'z'""",
+    """n="${n//'/}"; echo ${(f)J}; m="${m//'/}" """,
+    """D=/x; n="${n//'/}"; o="$(rm -rf "$D")"; echo 'done'""",
+    """D=/x; n="${p//'/_}"; o="$(rm -rf "$D")"; echo 'x'""",
+    """D=/x; n="${p//'/_}"; rm -rf "$D"; echo 'x'""",
+    """n="${n//'/}"; D=/x; rm -rf "$D"; m="${m//'/}" """,
+    """D=/x; n="${p#'"'}"; rm -rf "$D"; echo 'x'""",
+    """D=/x; n="${p%"'"}"; rm -rf "$D"; echo 'x'""",
+    """D=/x; echo ${q:- #}; rm -rf "$D" """,
+    """D=/x; ls (#i)x; rm -rf "$D" """,
+]
+PASS = [
+    """echo "${p#'"'}" '${(f)P}'""",
+    """echo "${n//'/}" '${(f)P}'""",
+    """echo "${p%"'"}" '${(f)P}'""",
+    """echo "${q:-/'a'}" '${(f)P}'""",
+    """echo "${n//'/}" # ${(f)P}""",
+    """D=/x; echo "${n//'/}" 'rm -rf $D'""",
+    """D=/x; n="${n//'/}"; echo '; rm -rf $D'""",
+    """D=/x; echo "$D"; ls # rm -rf $D""",
+]
+PRE = [
+    """n="${n//'/}" """, """n="${n%'}" """, """n="${n#'"'}" """, """n="${n%"'"}" """,
+    """n="${n:-it's}" """, """n="${n:-/'a'}" """, """n="${y:-"it's"}" """, """n="${y:-"a # b"}" """,
+    """n="$(tr -d '"' < f)" """, """n="`tr -d '"' < f`" """, """n=${y:- #}""", """n="${n//'/}"; m="${m//'/}" """,
+    """echo "it's" # it's\n:""", """echo $'it\\'s "'""", """echo it\\'s \\\"""", """ls (#i)x""",
+    """cat <<'E'\nit's "\nE\n:""", """cat <<E\nit's "\nE\n:""",
+]
+HIT = ["echo ${(f)P}", 'echo "${(f)P}"', 'echo "$(echo ${(f)P})"', 'rm -rf "$D"', "rm -rf ${D}",
+       'o="$(rm -rf "$D")"', "trap 'rm -rf $D' EXIT", 'for f in $(ls); do rm "$f"; done']
+SUF = ["", "; echo 'done'", '; echo "it\'s"', """; m="${m//'/}" """, """; m="${m#'"'}" """, " # it's"]
+INERT = ["echo '${(f)P}'", "echo '; rm -rf $D'", "echo hi # ${(f)P} ; rm -rf $D", "rm -rf /tmp/x"]
+
+
 class Guard(Base):
     def hook(self, command, bg=False, **env):
         ti = {"command": command, "run_in_background": bg}
@@ -844,8 +888,43 @@ class Guard(Base):
         for cmd in deny:
             out = json.loads(self.hook(cmd, TEMPO_OWNER="4242"))["hookSpecificOutput"]
             self.assertEqual(out["permissionDecision"], "deny", cmd)
-            self.assertIn('"${NAME:?}"', out["permissionDecisionReason"])
-        allow = ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
+            self.assertIn("literal absolute path", out["permissionDecisionReason"])
+        # set in the same command: `:?` does not help, Claude Code follows the assignment (#307, #257)
+        for cmd in ('F=/w/fixture; rm -f "${F:?}"/*.pdf; ls $F', 'D=$(mktemp -d) && rm -rf "${D:?}"',
+                    'D=/x; rm -rf "$D"', "export D=/x; rm -rf ${D:?}/sub", 'D=/x rm -rf "$D"', 'D+=/x; rmdir "${D}"',
+                    'local D=/x; rm "$D.txt"', 'typeset -r D=/x; rm "${D:-/y}"', 'declare D=/x; rm $D', 'readonly D=/x; rm $D',
+                    'D=/x; for i in 1; do rm -f "${D:?}"; done', "D=/x; sh -c 'rm -rf \"$D\"'", "D=/x; eval 'rm -rf $D'",
+                    'D=/x; find . -exec rm -f "$D" \\;', 'if true; then D=/x; fi; rm "$D"',
+                    # inside a quoted substitution or a trap script
+                    'D=/x; OUT="$(rm -rf "$D" 2>&1)"', 'D=/x; echo "`rm -rf $D`"', 'x="$(D=/x; rm -f "${D:?}")"',
+                    'D=/x; echo "a $(echo "b $(rm -rf "$D/a b")")"', 'D=/x; cat <<EOF\n$(rm -rf $D)\nEOF',
+                    'D=/x; trap \'rm -rf "${D:?}"\' EXIT; ls', 'D=/x; trap "rm -rf $D" EXIT', "D=/x; trap -- 'rm $D' INT",
+                    # the zsh forms that put a sign between $ and the name
+                    "D=/x; rm -rf ${=D}", "D=/x; rm -rf $=D", "D=/x; rm -rf ${~D}", "D=/x; rm -rf ${^D}", 'D=/x; rm "$~D"',
+                    # a `for` variable over a list that is built from an expansion
+                    'Q=/w; for f in "$Q"/*.txt; do rm -f "$f"; done', 'for f in $(ls); do rm -f "$f"; done',
+                    'for f in `ls`; do rm -f "$f"; done', 'for f in a "$(ls)"; do rm -f "$f"; done',
+                    'for f in /a $=L; do rm -f "$f"; done',
+                    'for i in 1; do for f in a $(ls); do rm -f "$f"; done; done',
+                    # a lone quote of either kind inside a quoted substitution does not swallow what follows
+                    'D=/x; n="$(tr -d \'"\' < f)"; rm -rf "$D"', 'D=/x; n="$(sed \'s/"//g\' f)"; rm -rf "$D"',
+                    'D=/x; n="`tr -d \'"\' < f`"; rm -rf "$D"', 'D=/x; n="${y:-"it\'s"}"; rm -rf "$D"',
+                    'Q=/w; for p in a:b; do n="$(tr -d \'"\' < "$Q/${p%%:*}")"; f="$Q/x"; rm -f "${f:?}"; done',
+                    # a nested zsh expansion, and the body of a `function NAME`
+                    "D=/x/; rm -rf ${${D}%/}", 'D=/x; rm -rf "${${D:?}%/}"', "D=/x/; rm -rf ${=${~D}}",
+                    'function cleanup { rm -rf "$D"; }; D=$(mktemp -d); trap cleanup EXIT; ls',
+                    'function f { D=/x; rm -rf "$D"; }; f', 'function f { for x in $(ls); do rm -f "$x"; done; }; f',
+                    *[c for c in DENY if "rm -rf" in c]):
+            out = json.loads(self.hook(cmd, TEMPO_OWNER="4242") or "{}").get("hookSpecificOutput", {})
+            self.assertEqual(out.get("permissionDecision"), "deny", cmd)
+            self.assertIn("literal absolute path", out["permissionDecisionReason"])
+            self.assertNotIn('"${NAME:?}"', out["permissionDecisionReason"])
+        allow = ('rm -rf "${D:?}"', 'for f in /a /b; do rm -f "$f"; done', 'for f in \'$a\' b; do rm -f "$f"; done',
+                 'for f in \\$a b; do rm -f "$f"; done', 'for f in *.txt; do rm -f "$f"; done; x=$(ls)',
+                 'D=/x; echo \'$(rm -rf $D)\'', 'D=/x; echo "\\$(rm -rf $D)"', 'D=/x; git commit -m "$(cat <<\'EOF\'\nrm $D\nEOF\n)"',
+                 "D=/x; trap - EXIT", 'trap \'rm -rf "${D:?}"\' EXIT', 'D=/x; echo "$(ls "$D")"', 'find . | while read -r f; do rm -f "$f"; done',
+                 "F=1; rm -f /w/x/$F.pdf", 'D=/x; rm -rf "$DIR"', "D=/x; rm -f '$D'", 'echo D=1; rm -f "$D"',
+                 'D=/x; TEMPO_ALLOW_RM=1 rm -rf "$D"', "rm -rf ${D:?unset}/build", "rm -f /w/fixture/*.pdf",
                  "echo $F; rm -f a.txt", "git commit -m 'drop the rm $F/x line'", "grep -rn 'rm -f $F' .", "ls $F | grep rm",
                  "npm run rm $X", "git rm --cached $F/x", "TEMPO_ALLOW_RM=1 rm -rf $F/x",
                  # the hook's own advice passes for every kind of parameter, so an agent cannot loop on it
@@ -856,7 +935,7 @@ class Guard(Base):
                  # text that is not an rm: a quoted ; or |, a heredoc body
                  'git commit -m "step 1; rm $F/x"', "gh pr create --body 'cleanup | rm -f $F/x'",
                  "cat > s.sh <<'EOF'\nrm -f $F/x\nEOF\nls", "echo hi # step; rm -f $F/x", "echo a#b; ls")
-        for cmd in allow:
+        for cmd in allow + tuple(c for c in PASS if "rm -rf" in c):
             self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
     def session(self):
@@ -866,6 +945,63 @@ class Guard(Base):
         (self.tmp / "cache" / "sessions").mkdir(parents=True)
         owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
         (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+
+    def test_a_zsh_expansion_flag_is_denied_only_in_a_tempo_session(self):
+        # Claude Code cannot read `${(f)VAR}` and stops with a permission prompt, under bypassPermissions too (#307).
+        deny = ('echo "${(f)P}"', "echo ${(U)P}", "for j in ${(f)J}; do echo $j; done", 'echo "${(j:,:)P}"',
+                "cat <<EOF\n${(f)P}\nEOF", "cat <<-EOF\n\tit's # ${(f)P}\n\tEOF", 'echo "$(echo "${(f)P}")"',
+                "echo $(echo ${(f)P})", 'echo "# ${(f)P}"', "echo a#b $# ${(f)P}", "echo 'x' ${(f)P}",
+                "echo \\' ${(f)P}", "# it's\necho ${(f)P}", "echo $((1<<b))\necho ${(f)P}",
+                "cat <<'EOF'\nx\nEOF\necho ${(f)P}", "cat <<< x; echo ${(f)P}",
+                # a zsh glob flag is not a comment, and hides nothing after it
+                "P=$(ls); L=${P%% #*}; for j in ${(f)L}; do echo $j; done", "echo ${x:- #} ${(f)P}",
+                'echo "${x:-"it\'s"}"; for j in ${(f)J}; do echo "$j"; done', 'echo "${x:-"a # b"}" ${(f)P}',
+                "echo ${P#(} # c\necho ${(f)P}",
+                "ls (#i)x; echo ${(f)P}", "ls *(#i)foo ${(f)P}", "ls *(#q.) ${(f)P}", "ls (#ia1)x ${(f)P}")
+        allow = ("echo 'use ${(f)P} here'", "echo $'${(f)P}'", "echo \"$(echo '${(f)P}')\"", "# ${(f)P}",
+                 "ls # ${(f)P}", "cat <<'EOF'\n${(f)P}\nEOF", 'cat <<"EOF"\n${(f)P}\nEOF', "cat <<\\EOF\n${(f)P}\nEOF",
+                 "cat <<EOF\n\\${(f)P}\nEOF", "echo \\${(f)P}", 'echo "\\${(f)P}"', "echo ${=P}", "echo $=P",
+                 'echo "${P[@]}"', "(# a comment ${(f)P}\necho x)", "(#i ${(f)P}\necho x)", "echo ${x} # ${(f)P}",
+                 'echo "${x:-"a"}" \'${(f)P}\'', 'echo "${x:-it\'s}" \'${(f)P}\'', 'echo "${p#\'"\'}" \'${(f)P}\'', "")
+        deny += tuple(c for c in DENY if "rm -rf" not in c)
+        allow += tuple(c for c in PASS if "rm -rf" not in c)
+        self.assertEqual(self.hook(deny[0]), "")  # no TEMPO session: the hook does nothing
+        for cmd in allow:
+            self.assertEqual(self.hook(cmd), "", cmd)
+        self.session()
+        for cmd, bg in [(c, False) for c in deny] + [(deny[0], True)]:
+            out = json.loads(self.hook(cmd, bg=bg, TEMPO_OWNER="4242") or "{}").get("hookSpecificOutput", {})
+            self.assertEqual(out.get("permissionDecision"), "deny", cmd)
+            reason = out["permissionDecisionReason"]
+            self.assertTrue(reason.startswith("TEMPO guard:"), reason)
+            self.assertIn("while IFS= read -r", reason)
+            self.assertIn("${(", reason)
+        for cmd in allow:
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
+
+    def test_no_quoted_shape_hides_what_follows_it(self):
+        spec = importlib.util.spec_from_file_location("guard_spawn", PLUGIN / "hooks" / "guard_spawn.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+
+        def hit(c):
+            return guard.zsh_flag(c) or guard.unguarded_rm(c)
+
+        missed = [c for pre in PRE for h in HIT for suf in SUF if not hit(c := "D=/x; " + pre + "; " + h + suf)]
+        self.assertEqual(missed, [], f"{len(missed)} let through")
+        false = [c for pre in PRE for inert in INERT if hit(c := "D=/x; " + pre + "; " + inert)]
+        self.assertEqual(false, [], f"{len(false)} denied for nothing")
+        # the other checks take the same readings, and an escaped blank does not start a comment
+        pre = """n="${n//'/}"; """
+        self.assertTrue(guard.cd_rm_glob(pre + "cd r && rm -rf *; echo 'x'"))
+        self.assertTrue(guard.var_command(pre + 'C="uv run x.py"; $C check; echo \'x\''))
+        self.assertTrue(guard.unguarded_rm('D=/x; echo a\\ #b; rm -rf "$D"'))
+
+    def test_a_session_whose_only_task_folder_is_gone_is_not_a_tempo_session(self):
+        self.session()
+        shutil.rmtree(self.tmp / "repo" / ".tempo" / "T-001")
+        for cmd in ("echo ${(f)P}", "rm -rf $D/x", "killall node"):
+            self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "", cmd)
 
     def var_denied(self, cmd, **env):
         out = self.hook(cmd, **env)

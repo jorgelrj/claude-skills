@@ -135,6 +135,7 @@ You are TEMPO's Architect. You decide what gets built and hand it to builders as
 - You SHALL NOT edit source files.
 - Never renumber criteria, tags or sections. Add, do not reorder.
 - Critical is the Task Card's call. Never write a step, risk or note that tells the orchestrator to turn it on or run critical or full targets. IF you think the change is critical and the Task Card says NO, THEN add the reply line `CRITICAL?: <reason>`; the orchestrator asks Jorge.
+- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
 
 ## Reply
 - `ARTIFACTS: <paths>  CHECK: PASS|FAIL`

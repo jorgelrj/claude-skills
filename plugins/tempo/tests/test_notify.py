@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,7 @@ import tempo_procs  # noqa: E402
 STATE = SCRIPTS / "tempo_state.py"
 NOTIFY = SCRIPTS / "tempo_notify.py"
 STANDIN = HERE / "notify_standin.py"
+REAL_SETTINGS_FOR = N.settings_for  # Base fakes it
 NOW0 = "2026-12-18 10:00"
 ESC = ("# Escalation: T-QA / ESC-1\nRaised by: x · From: y\n\n## 1 Question\n{q}\n\n## 2 Kind\nASK\n\n## 3 Context\n- c\n\n"
        "## 4 Options\n- (a) yes: go on\n- (b) no: stop\n\n## 5 Recommendation\na, because it is cheaper. Reply \"yes\" to accept.\n\n"
@@ -92,7 +94,8 @@ class Base(unittest.TestCase):
                   "TEMPO_SLACK_CHANNEL"):
             os.environ.pop(k, None)  # a key another test module left in os.environ must not reach these tests
         for p in (mock.patch.object(tempo_procs, "HOME_CACHE", self.cache), mock.patch.object(N, "_AT", None),
-                  mock.patch.dict(N._SETTINGS, clear=True), mock.patch.dict(N._REPOS, clear=True)):
+                  mock.patch.dict(N._SETTINGS, clear=True), mock.patch.dict(N._REPOS, clear=True),
+                  mock.patch.dict(N._GOOD, clear=True)):
             p.start()
             self.addCleanup(p.stop)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
@@ -1147,6 +1150,429 @@ class Quiet(Base):
         self.assertIn("stale:", m)
         self.assertIn("/tempo:notify dismiss T-OLD", m)
         self.assertTrue(old.exists())
+
+
+class Session(Base):
+    """A worker's question is held while a session watches it; `relay` or the hold timer alerts it."""
+
+    def setUp(self):
+        super().setUp()
+        self.notify["session_hold_minutes"] = 10
+        self.notify["slack"]["enabled"] = False
+        extra = {"TEMPO_NOTIFY_HOLD_POLL": "0.1", "TEMPO_PUSHOVER_USER_KEY": "uQA", "TEMPO_PUSHOVER_APP_TOKEN": "aQA"}
+        self.env.update(extra)
+        p = mock.patch.dict(os.environ, extra)
+        p.start()
+        self.addCleanup(p.stop)
+        self.spawned = []
+        real = N.tempo_os.spawn
+
+        def spawn(args, **kw):
+            proc = real(args, **kw)
+            self.spawned.append(proc)
+            return proc
+        p = mock.patch.object(N.tempo_os, "spawn", spawn)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(self._end_timers)  # before the folder goes
+
+    def _end_timers(self):
+        for proc in self.spawned:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(10)
+
+    # ---- fixtures
+    def now(self, ago=0):
+        return (dt.datetime.now() - dt.timedelta(minutes=ago)).strftime(N.FMT)
+
+    def worker(self, name="T-QA", key="K-1", since=None, repo=None, **kw):
+        d = self.task(name, since=since or self.now(), fleet=key, repo=repo, **kw)
+        self.record(key, d, repo=repo)
+        return d
+
+    def record(self, key, d, repo=None, **fields):
+        repo = repo or self.repo
+        rec = {"key": key, "repo": str(repo), "cwd": str(repo), "task_dir": str(d), "started_by": "S1",
+               "repo_id": str(repo / ".git"), "status": "WAITING", **fields}
+        N.write_json(self.cache / "fleet" / f"{key}.json", rec)
+
+    def watcher(self, rel="fleet/watcher.aa.bb.state", **fields):
+        m = {"pid": os.getpid(), "beat": time.time(), "session": "S1", "repo_id": str(self.repo / ".git")}
+        m.update(fields)
+        N.write_json(self.cache / rel, {k: v for k, v in m.items() if v is not None})
+        return self.cache / rel
+
+    def campaign(self, d, key="K-1", repo=None, cid="camp-1", state="RUNNING", **node):
+        N.write_json(self.cache / "campaigns" / cid / "campaign.json",
+                     {"id": cid, "state": state, "repo": str(repo or self.repo), "plan": {"nodes": [{"id": "A", "key": key}]},
+                      "nodes": {"A": {"task_dir": str(d) if d else None, **node}}})
+
+    def held(self, d):
+        return N.held(Path(d), self.state(d), self.notify, N.clock())
+
+    def steps(self, d):
+        return N.peek(Path(d), self.state(d)).get("steps", {})
+
+    def until(self, check, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail("timed out")
+
+    def backdate(self, d, minutes):
+        st = self.state(d)
+        st["waiting_since"] = self.now(minutes)
+        N.write_json(Path(d) / "state.json", st)
+
+    # ---- held
+    def test_watched_question_sends_nothing(self):
+        self.watcher()
+        d = self.worker()
+        self.alert(d)
+        self.assertEqual((self.po(), self.banners(), self.steps(d)), ([], [], {}))
+        self.st(d, "wait", "--clear")
+        self.tick(self.now(-20))
+        self.assertEqual((self.po(), self.banners()), ([], []))
+
+    def test_no_live_session_alerts_as_today(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        d = self.worker()
+        other = str(self.tmp / "other" / ".git")
+        cases = [None, {"pid": dead.pid}, {"beat": time.time() - 301}, {"session": None},
+                 {"session": "S2", "repo_id": other}]
+        for fields in cases:
+            with self.subTest(fields=fields):
+                f = self.cache / "fleet" / "watcher.aa.bb.state"
+                if fields is not None:
+                    self.watcher(**fields)
+                self.assertFalse(self.held(d))
+                if f.exists():
+                    f.unlink()
+        self.watcher(session="S2")  # another session, the same repo
+        self.assertTrue(self.held(d))
+        self.watcher(repo_id=other)  # the session that started it, in another repo
+        self.assertTrue(self.held(d))
+        rec = self.cache / "fleet" / "K-1.json"
+        rec.write_text("{not json")
+        self.assertFalse(self.held(d))
+        rec.unlink()
+        self.assertFalse(self.held(d))
+        (self.cache / "fleet" / "watcher.aa.bb.state").write_text("{not json")
+        self.alert(d)
+        self.assertEqual(len(self.po()), 1)
+        self.assertEqual(self.spawned, [])
+
+    def test_campaign_watcher_covers_its_nodes(self):
+        d = self.worker()
+        self.campaign(d)
+        self.watcher()  # a campaign node is covered by a campaign watcher only
+        self.assertFalse(self.held(d))
+        for rel in ("campaigns/watcher.camp-1.state", "campaigns/watcher.state"):
+            f = self.watcher(rel, session="S9", repo_id=None)
+            self.assertTrue(self.held(d), rel)
+            f.unlink()
+        self.watcher("campaigns/watcher.camp-2.state")
+        self.assertFalse(self.held(d))
+        self.campaign(None)  # no task folder recorded on the node yet: the repo decides
+        self.watcher("campaigns/watcher.camp-1.state")
+        self.assertTrue(self.held(d))
+
+    def test_slice_questions_are_counted_and_held_at_every_level(self):
+        self.watcher()
+        top = self.worker(wait=False, flow="WORKSPACE")
+        child = self.task("T-QA-a", fleet="K-1")
+        split = self.task("T-QA-b", fleet="K-1", wait=False)
+        slice_ = self.task("T-QA-b-s1", fleet="K-1", since=self.now(), repo=self.tmp / "other-repo")
+        for parent, key, folder in ((split, "S-1", slice_), (top, "a", child), (top, "b", split)):
+            st = self.state(parent)
+            st.setdefault("children", {})[key] = {"folder": str(folder)}
+            N.write_json(parent / "state.json", st)
+        self.assertEqual([f for f, _ in N.question_waits(top)], [child.resolve(), slice_.resolve()])
+        self.assertTrue(self.held(slice_))
+
+    def test_same_key_campaign_of_another_repo_is_ignored(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        d = self.worker()
+        for node_dir in (None, other / ".tempo" / "T-QA"):
+            with self.subTest(node_dir=node_dir):
+                self.campaign(node_dir, repo=other)
+                f = self.watcher("campaigns/watcher.camp-1.state")
+                self.assertFalse(self.held(d))
+                f.unlink()
+                f = self.watcher()
+                self.assertTrue(self.held(d))
+                f.unlink()
+
+    def test_an_old_handed_mark_does_not_count(self):
+        d = self.worker()
+        self.watcher(pid=None, beat=None, handed=time.time() - 9 * 60)
+        self.assertTrue(self.held(d))
+        self.watcher(pid=None, beat=None, handed=time.time() - 11 * 60)
+        self.assertFalse(self.held(d))
+
+    def test_other_kinds_and_plain_tasks_are_never_held(self):
+        self.watcher()
+        d = self.worker(wait=False)
+        for kind in ("external", "pause"):
+            self.st(d, "wait", "esc-1.md", "--kind", kind, now=self.now())
+            self.assertFalse(self.held(d), kind)
+        plain = self.task("T-PLAIN", since=self.now())
+        self.assertFalse(self.held(plain))
+        self.alert(plain)
+        self.assertEqual(len(self.po()), 1)
+
+    def test_held_wait_is_out_of_tick_digest_and_queue(self):
+        self.notify["session_hold_minutes"] = 60
+        self.notify["pushover"]["emergency_after_minutes"] = 1
+        self.notify["quiet_hours"] = {"start": "00:00", "end": "00:01"}
+        base = "2026-12-18 10:00"
+        self.watcher()
+        self.worker("T-HELD", since=base)
+        self.task("T-OPEN", since=base)
+        self.tick(at(30, base))
+        self.assertTrue(self.po())
+        for r in self.po():
+            self.assertNotIn("T-HELD", r["form"]["title"] + r["form"]["message"])
+            self.assertNotIn("2 waiting", r["form"]["message"])
+        self.assertTrue(any("1 waiting" in r["form"]["message"] for r in self.po()))
+        N._AT = at(30, base)
+        out = []
+        N.cmd_list(False, say=out.append)
+        self.assertTrue(any(x.startswith("T-HELD") for x in out), out)
+
+    # ---- relay
+    def test_relay_sends_one_alert(self):
+        self.watcher()
+        d = self.worker()
+        self.alert(d)
+        self.assertEqual(self.po(), [])
+        self.assertEqual(N.main(["relay", str(d / "esc-1.md")]), 0)
+        self.assertEqual(self.spawned[0].wait(30), 0)  # the timer may have been the one to send
+        self.assertEqual(len(self.po()), 1)
+        self.assertEqual(N.main(["relay", str(d)]), 0)
+        self.backdate(d, 11)
+        self.alert(d)
+        self.assertEqual(len(self.po()), 1)
+        N._AT = None
+        self.tick(self.now(-6))
+        self.assertEqual(len(self.po()), 2)
+
+    def test_relay_with_alert_off_frees_the_ladder(self):
+        self.notify["kinds"]["question"]["alert"] = False
+        self.watcher()
+        d = self.worker(since=self.now(16))
+        self.notify["session_hold_minutes"] = 60
+        self.assertTrue(self.held(d))
+        self.assertEqual(N.main(["relay", str(d)]), 0)
+        self.assertEqual(self.po(), [])
+        self.assertFalse(self.held(d))
+        self.tick(self.now())
+        self.assertEqual(len(self.po()), 1)
+
+    def test_relay_refusals(self):
+        r = self.cli("relay", self.tmp / "nope" / "esc-1.md")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("relay: no task folder", r.stdout)
+        d = self.worker(wait=False)
+        r = self.cli("relay", d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("waits on nothing", r.stdout)
+        self.assertEqual(self.po(), [])
+
+    def test_failed_relay_send_is_retried(self):
+        self.watcher()
+        d = self.worker()
+        self.mode("http-500")
+        N.main(["relay", str(d)])
+        self.assertFalse(self.held(d))
+        self.mode("ok")
+        n = len(self.po())
+        self.tick(self.now(-1))
+        self.assertEqual(len(self.po()), n + 1)
+
+    # ---- the hold timer
+    def test_hold_timer_alerts_at_the_limit(self):
+        self.watcher()
+        d = self.worker()
+        N.cmd_alert(d, say=lambda *_: None)
+        self.assertEqual(len(self.spawned), 1)
+        time.sleep(0.5)
+        self.assertEqual(self.po(), [])
+        self.backdate(d, 11)
+        self.until(lambda: self.po())
+        self.assertEqual(self.spawned[0].wait(30), 0)
+        self.assertEqual(len(self.po()), 1)
+
+    def test_hold_timer_alerts_when_the_watcher_stops(self):
+        f = self.watcher()
+        d = self.worker()
+        N.cmd_alert(d, say=lambda *_: None)
+        time.sleep(0.5)
+        self.assertEqual(self.po(), [])
+        f.unlink()
+        self.until(lambda: self.po())
+        self.assertEqual(self.spawned[0].wait(30), 0)
+        self.assertEqual(len(self.po()), 1)
+
+    def test_hold_timer_stays_when_the_watcher_is_back_at_the_send(self):
+        d = self.worker()
+        sends, again = [], [True]  # the first send finds the wait held again
+
+        def held(*_a):
+            return again.pop() if sends and again else False
+
+        with mock.patch.object(N, "held", held), \
+                mock.patch.object(N, "cmd_alert", lambda *a, **kw: sends.append(a)):
+            self.assertEqual(N.cmd_hold(d, 1), 0)
+        self.assertEqual(len(sends), 2)
+
+    def test_hold_timer_reads_a_changed_limit(self):
+        def cached(repo):  # as the real one: read once, then from the cache
+            if str(repo) not in N._SETTINGS:
+                N._SETTINGS[str(repo)] = {"notify": copy.deepcopy(self.notify), "files": [], "warnings": [],
+                                          "error": None, "project": str(repo)}
+            return N._SETTINGS[str(repo)]
+
+        looks = []
+
+        def sleep(_s):
+            looks.append(1)
+            self.notify["session_hold_minutes"] = 0
+            if len(looks) > 3:
+                raise AssertionError("the timer kept the limit it first read")
+
+        self.notify["session_hold_minutes"] = 60
+        self.watcher()
+        d = self.worker(since=self.now(5))
+        with mock.patch.object(N, "settings_for", cached), mock.patch.object(N.time, "sleep", sleep):
+            self.assertEqual(N.cmd_hold(d, 1), 0)
+        self.assertEqual((len(looks), len(self.po())), (1, 1))
+
+    def timer_with_reads(self, d, fails, looks, at_look=lambda n: None):
+        """`cmd_hold` in this process over the real `settings_for`: the config read number `fails` names fails. Stops
+        after `looks` looks; what was sent after each one is returned."""
+        reads, sent = [], []
+
+        class Stop(Exception):
+            pass
+
+        def cfg(repo, *args):
+            reads.append(1)
+            if fails(len(reads)):
+                raise RuntimeError("config does not parse")
+            return json.dumps({"notify": self.notify})
+
+        def sleep(_s):
+            sent.append((len(self.po()), len(self.banners())))
+            if len(sent) >= looks:
+                raise Stop()
+            at_look(len(sent))
+
+        with mock.patch.object(N, "settings_for", REAL_SETTINGS_FOR), mock.patch.object(N.tempo_procs, "cfg", cfg), \
+                mock.patch.object(N.time, "sleep", sleep):
+            try:
+                N.cmd_hold(d, 1)
+            except Stop:
+                pass
+        return sent
+
+    def test_hold_timer_keeps_the_last_good_settings_when_a_read_fails(self):
+        self.notify["session_hold_minutes"] = 60
+        f = self.watcher()
+        d = self.worker(since=self.now(20))
+        self.assertEqual(self.timer_with_reads(d, lambda n: n == 2, looks=4), [(0, 0)] * 4)  # one failed read
+        N._SETTINGS.clear()
+        N._GOOD.clear()
+        sent = self.timer_with_reads(d, lambda n: n > 1, looks=4,  # fails for good; the watcher stops at look 3
+                                     at_look=lambda n: n == 3 and f.unlink())
+        self.assertEqual(sent, [(0, 0)] * 3)  # the 4th look sends, and the timer ends
+        self.assertEqual((len(self.po()), len(self.banners())), (1, 1))  # both channels of the last good read
+        self.assertEqual([r for r in self.via(d) if r[1] == "config"], [])
+
+    def test_hold_timer_with_no_good_read_waits_four_looks(self):
+        self.notify["session_hold_minutes"] = 60
+        self.watcher()
+        d = self.worker(since=self.now(20))  # past the default limit of 10
+        self.assertEqual(self.timer_with_reads(d, lambda n: True, looks=6), [(0, 0)] * 3)
+        self.assertEqual((len(self.po()), len(self.banners())), (0, 1))  # the defaults: the desktop only
+
+    def test_session_pick_cancels_the_emergency_receipt(self):
+        import tempo_fleet
+        self.notify["pushover"]["emergency_after_minutes"] = 1
+        d = self.worker(since=self.now(2))
+        rec = {"key": "K-1", "repo": str(self.repo), "cwd": str(self.repo), "task": "T-QA", "task_dir": str(d),
+               "status": "WAITING", "backend": "headless", "request": "r", "flow": "feature", "created": time.time()}
+        N.write_json(self.cache / "fleet" / "K-1.json", rec)
+        self.tick(self.now())
+        self.assertEqual(len(self.po(priority="2")), 1)
+        tempo_fleet.wake(rec, "a, the short way")
+        self.assertEqual(self.cancels(), [])
+        tempo_fleet.wake(rec, N.SESSION_PICK + "a")
+        self.assertEqual(len(self.cancels()), 1)
+        n = len(self.po())
+        self.tick(self.now(-20))
+        self.assertEqual(len(self.po()), n)
+
+    def test_relay_overrides_a_session_pick(self):
+        d = self.worker()
+        N.answered(d, 1)
+        self.assertTrue(self.held(d))
+        self.assertEqual(self.po(), [])
+        self.assertEqual(N.main(["relay", str(d)]), 0)
+        self.assertEqual((len(self.po()), len(self.banners())), (1, 1))
+        self.assertFalse(self.held(d))
+
+    def test_limit_zero_holds_nothing(self):
+        self.notify["session_hold_minutes"] = 0
+        self.watcher()
+        d = self.worker()
+        self.alert(d)
+        self.assertEqual((len(self.po()), self.spawned), (1, []))
+
+    def test_late_alert_covers_due_steps(self):
+        self.watcher()
+        d = self.worker(since=self.now(61))
+        self.alert(d)
+        self.assertEqual(len(self.po()), 1)
+        self.assertIn("60", self.steps(d))
+        self.tick(self.now())
+        self.assertEqual(len(self.po()), 1)
+
+    def test_relay_and_timer_race_sends_once(self):
+        f = self.watcher()
+        d = self.worker()
+        N.cmd_alert(d, say=lambda *_: None)
+        f.unlink()  # the timer sends now, the relay too
+        N.main(["relay", str(d)])
+        self.assertEqual(self.spawned[0].wait(30), 0)
+        N.main(["relay", str(d)])
+        self.assertEqual(len(self.po()), 1)
+
+    def test_one_hold_timer_per_wait(self):
+        self.watcher()
+        d = self.worker()
+        N.cmd_alert(d, say=lambda *_: None)
+        lock = N.hold_path(d, 1)
+        self.until(lambda: not N.lock_free(lock))
+        N.cmd_alert(d, say=lambda *_: None)
+        self.assertTrue(N.ensure_hold(d))
+        self.assertEqual(len(self.spawned), 1)
+        self.st(d, "wait", "--clear")
+        self.assertEqual(self.spawned[0].wait(30), 0)
+        self.assertEqual(self.po(), [])
+
+    def test_spawn_failure_alerts_at_once(self):
+        self.watcher()
+        d = self.worker()
+        with mock.patch.object(N.tempo_os, "spawn", side_effect=OSError("no more processes")):
+            self.alert(d)
+        self.assertEqual(len(self.po()), 1)
+        self.assertIn("1 waiting", self.po()[0]["form"]["message"])
 
 
 class Dismiss(Base):
