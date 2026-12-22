@@ -3805,6 +3805,11 @@ def claim_nodes(rec, only=None):
         print(x)
 
 
+def held_back_by(rec, nid):
+    """The nodes that go on once `nid` no longer holds them back."""
+    return [i for i, m in rec["nodes"].items() if m["status"] == "BLOCKED-BY" and m.get("blocked_by") == nid]
+
+
 def cmd_claim(a):
     rec = must_load(a.id)
     if rec["state"] in FINAL_STATES:
@@ -4034,7 +4039,7 @@ def node_cmd(cid, nid, verb, words, by=None):
 
     def reclaim():  # an ended node goes on: its tickets may have been handed back since
         if n["status"] in ("FAILED", "ABORTED"):
-            claim_nodes(must_load(cid), only=[nid])
+            claim_nodes(must_load(cid), only=[nid, *held_back_by(rec, nid)])
 
     def refuse(r):
         m = must_node(r, nid)
@@ -4372,7 +4377,10 @@ def cmd_skip(a):
     for e in outgoing(rec["plan"], a.node):
         print(f"WARN: {e['to']} depends on {a.node} ({e['kind']}): its edge now counts as met")
     show_claimed(rec, [a.node])
+    freed = held_back_by(rec, a.node)
     if rec["state"] != "STOPPED":
+        if freed:
+            claim_nodes(must_load(a.id), only=freed)
         revive(a.id)
     return 0
 

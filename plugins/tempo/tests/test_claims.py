@@ -299,17 +299,26 @@ class CampaignClaims(Claiming, tcamp.Base):
         self.assertEqual(self.statuses()["POD-11"], "To Do")
         self.assertIn("CLAIMED: POD-11", self.run_("retry", "camp-1", "POD-1"))
 
-    def test_a_retry_claims_the_nodes_it_unblocks(self):
+    def test_a_retry_a_resume_or_a_skip_claims_the_nodes_it_unblocks(self):
+        for verb in (("retry", "camp-1", "POD-1"), ("resume", "camp-1", "POD-1", "--", "go"), ("skip", "camp-1", "POD-1")):
+            with self.subTest(verb[0]):
+                self.unblocks(verb)
+
+    def unblocks(self, verb):
+        if tcamp.tc.load("camp-1"):
+            self.run_("stop", "camp-1")
+            self.fleet_drop("POD-1")
         self.begin()
+        self.fleet_set("POD-1", status="FAILED")
 
         def failed(r):
-            r["nodes"]["POD-1"]["status"] = "FAILED"
+            r["nodes"]["POD-1"].update(status="FAILED", fleet_created=self.clock, started_at=self.clock)
             r["nodes"]["POD-2"].update(status="BLOCKED-BY", blocked_by="POD-1")
             r["state"] = "PARTIAL"
         tcamp.tc.update("camp-1", failed)
         self.run_("unclaim", "camp-1")
         self.assertEqual(self.statuses()["POD-2"], "To Do")
-        self.run_("retry", "camp-1", "POD-1")
+        self.run_(*verb)
         self.assertEqual(self.statuses()["POD-2"], "In Progress")
 
     def test_a_resume_of_an_ended_node_claims_again(self):
