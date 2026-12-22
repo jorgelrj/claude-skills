@@ -25,6 +25,8 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 | Ship | (the orchestrator) | the pushed branch, the PR, `pr.md` | every flow |
 | CI-WAIT | (the orchestrator) | `findings-ci-N.md` per red round | when `limits.ci_rounds` is above 0 |
 
+Review starts as soon as the merge commit exists, while Integrate's tests still run, and QA once review passes, unless it would share a database, server, port or device with them. Nothing ships until all three passed on the same head; red tests void that review and QA, which run again on the fixed head ([Review](review-and-qa.md#review-beside-the-integrates-tests)).
+
 The main session runs the stages. Each agent starts with a fresh context and reads only the documents it is handed, so every handoff is a file in `.tempo/<task-id>/`.
 
 ```mermaid

@@ -72,6 +72,8 @@ def checkout_tasks(cwd):
 
 def sections(s):
     secs = list(FLOW_SECTIONS.get(s.get("flow")) or SECTIONS.get(s.get("stage"), []))
+    if s.get("overlap"):  # review and QA run beside the integrate (3.9.1)
+        secs += [x for x in ("3.10", "3.11") if x not in secs]
     if s.get("explain") and s.get("stage") in ("SPEC", "HANDOFF", "TRIAGE", "EXPLORE", "ROOT-CAUSE"):
         secs.append("3.6.1")
     if s.get("mode") == "PLAN-ONLY" and "3.13" not in secs:

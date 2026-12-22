@@ -171,6 +171,15 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
                                                    ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
+  overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
+                                                  orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
+                                                  TREE lines all name H (never an integration-docs-* one), `log` of REVIEW,
+                                                  QA, SHIP or CI-WAIT, `set --stage` to one of them, BUILD or DONE,
+                                                  `log --to BUILD`, `set --pr` and `bump review --hold` are refused.
+                                                  A drop, FAILED or ABORTED keeps it for a revive. `log ... INTEGRATE <report> FAIL`
+                                                  voids what ran on H: the review and QA files written since move to
+                                                  void/<H>/ and the review count is given back. Another head voids
+                                                  the open one first; the same head again changes nothing)
   wo        <dir> WO-NN [--worktree P] [--branch B] [--status S]
                                                  (an order issued again after DONE starts a new timed run)
   wait      <dir> ESC-FILE | --clear            (a wait stops the task's services: tempo_procs.py teardown --services-only,
@@ -583,6 +592,8 @@ def render(s):
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
       + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
+            + ([f"Integrate running on {s['overlap']['head']}: its review and QA count only once it passes"]
+               if s.get("overlap") else [])
             + ([f"Dropped: {s['dropped']['why']}"] if s.get("dropped") else [])
             + ([f"Paused: at {s['paused']['at']}, asked by {asked_by(s['paused']['by'])}"] if s.get("paused") else []))
     section(3, "Stage log", [log_line(e) for e in s["log"]] +
@@ -842,6 +853,63 @@ def past_limit(c, counter):
     if lim and c[counter] > lim:
         return 1, f"LIMIT: {counter} rounds {c[counter]} of {lim}{fix_only_note(c) if counter == 'review' else ''}; raise LOOP-LIMIT"
     return 0, None
+
+
+# What `overlap` holds back until the integrate it runs beside has passed (orchestrator 3.9.1).
+OVERLAP_HELD = {"REVIEW", "QA", "SHIP", "CI-WAIT", "DONE"}
+
+
+def overlap_files(d):
+    """{relative path: mtime} of the review and QA files of a task. Order checks and doc proposals are not the
+    head's: they stay."""
+    found = [*d.glob("findings-*.md"), *d.glob("qa-r*.md"), *d.glob("review/*.md")]
+    return {f.relative_to(d).as_posix(): f.stat().st_mtime_ns for f in found
+            if not f.name.startswith(("order-", "docs-delivery-"))}
+
+
+def report_refuses(d, head, artifact):
+    """Why `artifact` cannot pass the open integrate of `head`, or None: it has to be a code integrate's report
+    whose runs (`TREE: <sha>`) were all on that head. An earlier round's integration.md names an earlier one."""
+    path = Path(artifact) if Path(artifact).is_absolute() else d / artifact
+    if path.name.startswith("integration-docs-"):
+        return f"{path.name} is a no-code integrate's report"
+    try:
+        trees = re.findall(r"\bTREE:?\s+([0-9a-f]{7,40})\b", path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return f"there is no {path.name}"
+    if not trees:
+        return f"{path.name} names no run's TREE"
+    other = [t for t in trees if not (t.startswith(head) or head.startswith(t))]
+    return f"{path.name} ran on {other[0]}, another head" if other else None
+
+
+def void_overlap(d, st):
+    """The integrate of the overlap's head did not pass: what ran beside it counts for nothing. Its files move to
+    void/<head>/ and the review count goes back to what it was, so the integrate FAIL counts as it always did."""
+    o = st.pop("overlap", None)
+    if not o:
+        return None
+    moved = [k for k, v in overlap_files(d).items() if o["files"].get(k) != v]
+    root, n = d / "void" / o["head"][:12], 1
+    while root.exists():
+        n += 1
+        root = d / "void" / f"{o['head'][:12]}-{n}"
+    for name in moved:
+        to = root / name
+        to.parent.mkdir(parents=True, exist_ok=True)
+        tempo_os.replace(d / name, to)
+    c = st["counters"]
+    if o.get("took"):
+        rounds = [x for x in c.pop("review_fix_only", []) if x != c["review"]]
+        if rounds:
+            c["review_fix_only"] = rounds
+        c.pop("review_open", None)
+        if o["took"] == "held":
+            c["review_held"] = True
+        else:
+            c["review"] -= 1
+            c.pop("review_held", None)
+    return f"VOID: the review and QA of {o['head']} count for nothing ({len(moved)} files moved to void/); run them again on the new head"
 
 
 GATE_FILES = {"GATE-SPEC": "spec.md", "GATE-PLAN": "plan.md"}
@@ -1555,6 +1623,7 @@ def main(argv=None):
     b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
     w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
     w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
+    ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
     nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
@@ -1805,6 +1874,11 @@ def main(argv=None):
         if a.stage in BUILT_STAGES and st.get("explain") and (a.mode or st.get("mode", "FULL")) == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
                      f"Jorge's own reply before stage {a.stage}")
+        held_back = (a.stage if a.stage in OVERLAP_HELD | {"BUILD"} else "DONE" if a.status == "DONE"
+                     else "SHIP" if a.pr else None)  # `--pr` records SHIP in the stage log
+        if st.get("overlap") and held_back:
+            sys.exit(f"tempo_state: the integrate of {st['overlap']['head']} has not passed: log it before stage "
+                     f"{held_back} (orchestrator 3.9.1)")
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
             st["counters"].pop("review_open", None)
@@ -1819,6 +1893,20 @@ def main(argv=None):
             closed = list(st["agents"])
             st["agents"] = {}
     elif a.cmd == "log":
+        held_back = next((x for x in (a.stage, a.to) if x in OVERLAP_HELD), "BUILD" if a.to == "BUILD" else None)
+        if st.get("overlap") and held_back and not (a.stage == "INTEGRATE" and a.result != "BLOCKED"):
+            sys.exit(f"tempo_state: the integrate of {st['overlap']['head']} has not passed: log it before {held_back} "
+                     "(orchestrator 3.9.1)")
+        if a.stage == "INTEGRATE" and st.get("overlap"):
+            if a.result == "FAIL":
+                if a.to in OVERLAP_HELD:
+                    sys.exit(f"tempo_state: a red integrate does not move on to {a.to} (orchestrator 3.9.1)")
+            elif a.result == "PASS":
+                why = report_refuses(d, st["overlap"]["head"], a.artifact)
+                if why:
+                    sys.exit(f"tempo_state: the integrate of {st['overlap']['head']} is still open: {why} "
+                             "(orchestrator 3.9.1)")
+                del st["overlap"]
         if a.stage != st["stage"]:
             print(f"WARNING: logging {a.stage} while the current stage is {st['stage']}. Its start time is when "
                   f"{st['stage']} began. Run `set --stage {a.stage}` when that stage starts, so its time is its own.",
@@ -1860,6 +1948,8 @@ def main(argv=None):
             sys.exit(refused)
         if a.to:
             st["stage"] = a.to
+        if a.stage == "INTEGRATE" and a.result == "FAIL":
+            note = void_overlap(d, st)  # after every refusal above: it moves files
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
@@ -1886,8 +1976,14 @@ def main(argv=None):
         c = st["counters"]
         if a.hold and a.counter != "review":
             sys.exit("tempo_state: --hold is for the review counter only")
+        o = st.get("overlap")
+        if o and a.hold:
+            sys.exit(f"tempo_state: log the integrate of {o['head']} first: a FAIL gives this review's count back, then "
+                     "`bump review --hold` counts the FAIL (orchestrator 3.9.1)")
         if a.counter == "review" and not a.hold and c.pop("review_held", False):  # the round's count was taken already
             c["review_open"] = c["review"]
+            if o:
+                o["took"] = "held"
             save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it")
             print_pause_line(d, st)
             return 0
@@ -1904,6 +2000,8 @@ def main(argv=None):
             c["review_held"] = True
         elif a.counter == "review" and not code:  # open until its first reviewer starts
             c["review_open"] = c["review"]
+        if o and a.counter == "review" and code != 2:  # a red integrate takes this count back
+            o["took"] = "new"
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
                 c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
@@ -1912,6 +2010,13 @@ def main(argv=None):
             return code
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
+    elif a.cmd == "overlap":
+        head = a.head.strip()
+        if not re.fullmatch(r"[0-9a-f]{7,40}", head):
+            sys.exit(f"tempo_state: overlap --head takes a commit hash, not '{head}'")
+        if (st.get("overlap") or {}).get("head") != head:
+            note = void_overlap(d, st)
+            st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
         for k in ("worktree", "branch", "status"):

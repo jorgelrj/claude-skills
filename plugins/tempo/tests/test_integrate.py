@@ -117,6 +117,14 @@ class Integrate(unittest.TestCase):
         self.assertIn(f"HEAD: {tip}", self.run_it("WAVE", orders=("WO-01=wo-1", "WO-02=wo-2")))
         self.assertIn("`test -f src/c.txt`", self.report())
 
+    def test_merge_only_takes_the_order_in_and_runs_nothing(self):
+        self.config(bars="BARS: NARROW  WHY: routine change", targets="web\ttrue\nslow\t# DEFERRED whole suite")
+        out = self.run_it("LAST", "--merge-only")
+        self.assertEqual(out, f"INTEGRATE: MERGED  HEAD: {self.tip}  BARS: NARROW  TARGETS: web\n")
+        self.assertEqual(self.git("rev-parse", "feat/x"), self.tip)
+        self.assertFalse((self.d / "integration.md").exists())
+        self.assertIn(f"RESULT: PASS  HEAD: {self.tip}", self.run_it("LAST"))  # the second call finds the order merged
+
     def test_everything_else_goes_to_the_agent_and_writes_no_report(self):
         self.git("checkout", "-q", "-b", "wo-2", "main")
         self.commit({"src/d.txt": "1"})
