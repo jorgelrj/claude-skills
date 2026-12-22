@@ -3234,7 +3234,10 @@ class Watch(Base):
             steps.pop(0)()
 
         out = io.StringIO()
-        with mock.patch.object(tempo_fleet.time, "sleep", side_effect=sleep), contextlib.redirect_stdout(out):
+        # the fleet's own `time` only: the global `time.sleep` is also what a subprocess wait (repo_id's git) calls
+        clock = mock.Mock(wraps=tempo_fleet.time)
+        clock.sleep.side_effect = sleep
+        with mock.patch.object(tempo_fleet, "time", clock), contextlib.redirect_stdout(out):
             code = tempo_fleet.watch(**kw)
         self.assertEqual(code, 0)
         return out.getvalue().splitlines()
