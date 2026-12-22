@@ -100,10 +100,10 @@ Usage: tempo_fleet.py <command> ...
                        relaunch refuses words. A worker waiting on a question takes them as the answer;
                        without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
                        go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
-                       A workspace child's stop (in the child's folder) is such a question, and so is a --draft or
-                       HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer it. A green PR that waits on your
-                       merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
-                       worker the fleet watches there too).
+                       A stop of a workspace child or of a split task's slice (in its own folder) is such a
+                       question, and so is a --draft or HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer
+                       it. A green PR that waits on your merge or approval (pr.md at CI-WAIT) is no question: a bare
+                       resume picks it up (a headless worker the fleet watches there too).
   pause KEY [--by OWNER]
                        ask a worker to park at its next safe point, keeping its slot: it writes the request into the
                        worker's record (`pause pending` in its line) and returns at once; nothing is typed, ended or
@@ -130,8 +130,9 @@ Usage: tempo_fleet.py <command> ...
 Exit 0 ok, 1 error.
 
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
-(a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
-in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
+(a question for you, a workspace child's or a slice's included, or a PR that waits on your merge, approval or word),
+BLOCKED (a dialog or permission prompt in the
+session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
 asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
 after a resume), STARTING (launching; or words typed into a session with no task folder that is not yet seen
 working), LIMIT (waits for the usage limit to reset, then resumes by
@@ -507,8 +508,8 @@ def task_state(rec):
 
 
 def waiting_line(rec, st):
-    """The `TEMPO WAITING:` line of the task's open stop, or of each workspace child that waits (child_waits), one
-    per line; None when nothing waits."""
+    """The `TEMPO WAITING:` line of the task's open stop, or of each child or slice that waits (child_waits),
+    one per line; None when nothing waits."""
     if st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting"):
         return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
     lines = [f"TEMPO WAITING: {cs.get('task')} {cs.get('stage')} {(folder / cs['waiting']).as_posix()}"
@@ -519,8 +520,8 @@ def waiting_line(rec, st):
 def asked(st):
     """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
     raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
-    from the one answered. A workspace parent that does not wait itself asks what its waiting children ask: a child's
-    stop stays in the child's folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches the parent."""
+    from the one answered. A parent that does not wait itself asks what its waiting children or slices ask: their
+    stop stays in their own folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches a workspace parent."""
     if not st:
         return None
     if st.get("status") == "WAITING-ON-JORGE":
@@ -543,37 +544,50 @@ def quiet_since(rec):
 
 
 def child_states(st):
-    """(folder, state) of each child of a workspace parent that is not dropped and whose state.json reads. A workspace
-    parent has no PR of its own: its children carry them (orchestrator 6.8.1)."""
-    out = []
-    if not st or st.get("flow") != "WORKSPACE" or not isinstance(st.get("children"), dict):
-        return out
-    for c in st["children"].values():
-        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
-            continue
-        try:
-            out.append((Path(c["folder"]), json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
-            continue
+    """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
+    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
+    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
+    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
+    out, seen = [], set()
+
+    def walk(parent):
+        children = parent.get("children") if isinstance(parent, dict) else None
+        for c in children.values() if isinstance(children, dict) else []:
+            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+                continue
+            folder = Path(c["folder"])
+            key = folder.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                cs = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            out.append((folder, cs))
+            walk(cs)
+
+    walk(st)
     return out
+
+
+def own_prs(st):
+    """The PR urls state.json records for this task itself: its main PR, then its other PRs (empty ones too)."""
+    return [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
 
 
 def pr_of(st):
     """The task's main PR, else its first one; a workspace parent's is its first child's."""
     if not st:
         return None
-    own = st.get("pr") or next((p.get("url") for p in st.get("prs") or [] if isinstance(p, dict) and p.get("url")), None)
-    return own or next((p for p in (pr_of(cs) for _, cs in child_states(st)) if p), None)
+    return next((u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u), None)
 
 
 def prs_all(st):
-    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each workspace child's."""
+    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each child's."""
     if not st:
         return []
-    urls = [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
-    for _, cs in child_states(st):
-        urls += prs_all(cs)
-    return list(dict.fromkeys(u for u in urls if u))
+    return list(dict.fromkeys(u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u))
 
 
 GH_TIMEOUT = 10  # seconds per gh call in `status`: a slow or offline gh gives `?`, never a hung notifier
@@ -670,8 +684,8 @@ def gate_wait(st):
 
 
 def child_waits(st):
-    """(folder, state) of each workspace child that waits on Jorge with a question. A child's green PR waiting on its
-    merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
+    """(folder, state) of each workspace child or slice that waits on Jorge with a question. A child's green PR waiting
+    on its merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
     return [(folder, cs) for folder, cs in child_states(st)
             if cs.get("status") == "WAITING-ON-JORGE" and not pr_wait(cs)]
 
@@ -1838,7 +1852,7 @@ def wait_pr(st):
 
 def wait_text(rec, st):
     """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
-    waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
+    waiting child's or slice's, for a parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
     waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
     if pr_wait(st) and (st.get("next") or "").startswith("CI-WAIT: changes requested"):
         return (f"PR {wait_pr(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
@@ -2175,6 +2189,8 @@ def _headless_step(rec):
     runs = rec.get("runs") or []
     if rec["status"] in ("WAITING", "STALLED") and (not runs or runs[-1].get("end")):
         return None  # this run was read already; an answer or a resume starts the next
+    if st:  # a state.json that cannot be read says nothing about the answered question
+        rec = forget_answered(rec, asked(st))
     if b.probe(rec, strict=no_folder(rec, st)).get("alive"):
         if rec["status"] != "RUNNING":
             update(rec["key"], status="RUNNING", reason=None)
@@ -2275,6 +2291,18 @@ def no_answer(rec, e):
     return poll_seconds(rec)
 
 
+def forget_answered(rec, question):
+    """The record, without `answered` once state.json no longer asks that question (`question`: asked now)."""
+    if not rec.get("answered") or rec["answered"] == question:
+        return rec
+    with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
+        cur = load(rec["key"])
+        if cur is not None and cur.get("answered") and cur["answered"] != question:
+            cur.update(answered=None, updated=now())
+            _save(cur)
+        return cur or rec
+
+
 def _session_step(rec):
     began = rec["status"]
     b = backend_of(rec)
@@ -2291,13 +2319,7 @@ def _session_step(rec):
         return None
     st = task_state(rec)
     question = asked(st)
-    if rec.get("answered") and rec["answered"] != question:
-        with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
-            cur = load(rec["key"])
-            if cur is not None and cur.get("answered") and cur["answered"] != question:
-                cur.update(answered=None, updated=now())
-                _save(cur)
-            rec = cur or rec
+    rec = forget_answered(rec, question)
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
@@ -3227,7 +3249,7 @@ def cmd_resume(a):
         st = task_state(rec)
         q = asked(st)
         if q and not words and not pr_wait(st):
-            # Never resume a task that waits on Jorge bare (itself, or a workspace child of it): resume step 5 would
+            # Never resume a task that waits on Jorge bare (itself, or a child or slice of it): resume step 5 would
             # take a COSTLY stop's recommendations as his go-ahead. Resend the answer he already gave, else ask him
             # again. A green PR that waits on his merge or approval (pr.md at CI-WAIT) is no question: the
             # orchestrator's own message says a bare /tempo:resume picks it up. A draft or HIGH-risk GATE-PR is one.

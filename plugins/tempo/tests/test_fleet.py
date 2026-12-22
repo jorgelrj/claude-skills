@@ -4920,6 +4920,88 @@ class StateMachine(Base):
                                      task_dir=str(p), status="CI-WAIT", run_id="run1"))
         self.assertEqual(tempo_fleet.load("WS")["status"], "WAITING")
 
+    def test_a_slice_that_stops_for_you_is_never_resumed_bare(self):
+        self.term()
+        parent = self.task("K-1")
+        self.state("set", parent, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        piece = self.repo / ".tempo" / "T-001-s1"
+        self.state("init", piece, "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", parent)
+        self.state("child", parent, "S-1", "--folder", piece)
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        tempo_fleet.tick(self.record(terminal="t1", task="T-001", task_dir=str(parent)))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        out = self.fleet("resume", "K-1", code=1)
+        self.assertIn("waits on you", out)
+        self.assertIn("esc-3.md", out)
+        self.assertEqual((self.hc()["sent"], tempo_fleet.load("K-1")["status"]), ([], "WAITING"))
+
+    def test_a_waiting_slice_of_a_split_workspace_child_is_the_workers_wait(self):
+        ws, lib = self.tmp / "ws", self.tmp / "lib"
+        subprocess.run(["git", "init", "-q", str(lib)], check=True)
+        p, c, piece = ws / ".tempo" / "W-1", lib / ".tempo" / "W-1", lib / ".tempo" / "W-1-s1"
+        for d, tid, flow, parent in ((p, "W-1", "WORKSPACE", None), (c, "W-1", "FEATURE", p), (piece, "W-1-s1", "FEATURE", c)):
+            self.state("init", d, "--task", tid, "--flow", flow, "--title", "t", "--base-branch", "main",
+                       "--base-commit", "abc", *(["--parent", parent] if parent else []), fleet=None if parent else "K-1")
+        self.state("child", p, "lib", "--folder", c)
+        self.state("child", c, "S-1", "--folder", piece)
+        self.state("set", p, "--stage", "BUILD", "--next", "6.6.8: children build")
+        self.state("set", c, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        self.state("set", piece, "--stage", "REVIEW", "--next", "x")
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        self.term()
+        line = f"TEMPO WAITING: W-1-s1 REVIEW {(piece / 'esc-3.md').as_posix()}"
+        tempo_fleet.tick(self.record(terminal="t1", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p)))
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        os.chdir(ws)
+        self.assertIn(line, self.fleet("status", "K-1"))
+        self.assertIn(line, self.fleet("status", "--watch", "--max", "0.1").splitlines())
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"):
+            tempo_fleet.cmd_answer(mock.Mock(key="K-1", text=["take", "b"]))
+        self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume W-1 take b"]])
+        # a dropped child hides its whole subtree
+        st = json.loads((p / "state.json").read_text())
+        st["children"]["lib"]["dropped"] = True
+        self.assertEqual((tempo_fleet.child_states(st), tempo_fleet.asked(st)), ([], None))
+
+    def test_a_headless_split_worker_drops_the_answer_once_its_question_is_gone(self):
+        parent = self.task("K-1")
+        piece = self.repo / ".tempo" / "T-001-s1"
+        self.state("init", piece, "--task", "T-001-s1", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
+                   "--base-commit", "abc", "--parent", parent)
+        self.state("child", parent, "S-1", "--folder", piece)
+        self.state("set", parent, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
+        (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
+        self.state("wait", piece, "esc-3.md")
+        q = tempo_fleet.asked(json.loads((parent / "state.json").read_text()))
+        self.record(backend="headless", task="T-001", task_dir=str(parent), runs=[{"start": time.time() - 5}],
+                    answered=q, answer="take b", answer_at=time.time(), answer_next="Slices S-1 to S-3")
+
+        def step():
+            with mock.patch.object(tempo_fleet.Headless, "probe", return_value={"alive": True, "status": "working"}):
+                tempo_fleet.tick(tempo_fleet.load("K-1"))
+            return tempo_fleet.load("K-1")
+
+        self.assertEqual(step()["answered"], q)
+        self.assertIn("answer sent", self.fleet("status", "K-1"))
+        state = (parent / "state.json").read_text()
+        (parent / "state.json").write_text("{")  # a state that cannot be read says nothing about the question
+        self.assertEqual(step()["answered"], q)
+        (parent / "state.json").write_text(state)
+        self.state("wait", piece, "--clear")
+        self.assertIsNone(step()["answered"])
+        out = self.fleet("status", "K-1")
+        self.assertNotIn("answer sent", out)
+        self.assertTrue(out.splitlines()[0].endswith("Slices S-1 to S-3"), out)
+
+    def test_a_resume_routes_the_words_to_a_waiting_task_at_every_level(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text().splitlines()
+        step = next(x for x in resume if x.startswith("6.1 Children."))
+        self.assertIn("at every level", step)
+        self.assertIn("the one waiting task at any level", step)
+
     def test_a_limit_reset_never_wakes_a_worker_being_stopped(self):
         self.term()
         d = self.task("K-1")
