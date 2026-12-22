@@ -174,6 +174,11 @@ counts as not running for the two rules that follow. Held with nothing of the ca
 retry of a FAILED node goes through admission the same way: a PAUSED or CAPPED campaign, or a hold, holds it (its
 claim checks the campaign is RUNNING again, after the fleet read). A node starts only while its incoming edges are
 met, read again as it is taken (a retry's fresh start onto a dependency that failed waits, and is BLOCKED-BY it).
+Swap: new starts wait while used swap is at or above `max_swap_pct` percent of installed memory. At
+`critical_swap_pct` each running heavy node and each node at QA is also asked to park (`tempo_fleet.py pause KEY --by
+campaign:ID`, which stops its services), once per episode; no start is forced by hold_max_minutes meanwhile, and no
+stalled worker resumed. The episode ends once swap is under max_swap_pct (three quarters of critical_swap_pct when
+that is 0 or not below it), or has stayed under critical for hold_max_minutes; then they are resumed, one a tick.
 Usage limits: the campaign is LIMIT (it starts and retries nothing; fleet parks and resumes the workers that hit the
 account's limit; at a usage window's LIMIT it also pauses its running nodes, see below) while a fleet worker waits out the account's usage limit, while a fresh reading of a window
 (five_hour, seven_day) is at or above campaign.usage_max_pct (95 each; an old reading counts until its window resets,
@@ -237,6 +242,7 @@ BACKENDS = ("auto", "hc", "tmux", "headless")
 DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
             "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
             "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512, "max_load": 2.0,
+            "max_swap_pct": 60, "critical_swap_pct": 100,
             "max_emulators": 1, "hold_max_minutes": 30, "usage_max_pct": {"five_hour": 95, "seven_day": 95},
             "usage_stale_minutes": 15, "limit_max_waits": 3, "limit_pause_running": True}
 WINDOWS = tempo_usage.WINDOWS  # the account's usage windows: five_hour, seven_day
@@ -1065,17 +1071,17 @@ def may_run(n):
 # ---------------------------------------------------------------- machine
 
 def machine():
-    """{"free_pct", "swap_mb", "load_per_cpu", "emulators"}; a signal that cannot be read is null (no hold from it).
+    """{"free_pct", "swap_mb", "ram_mb", "load_per_cpu", "emulators"}; a signal that cannot be read is null (no hold from it).
     $TEMPO_CAMPAIGN_MACHINE names a JSON file that replaces the probes."""
     f = os.environ.get("TEMPO_CAMPAIGN_MACHINE")
     if f:
         try:
             d = json.loads(Path(f).read_text(encoding="utf-8"))
-            return {"free_pct": d.get("free_pct"), "swap_mb": d.get("swap_mb"),
+            return {"free_pct": d.get("free_pct"), "swap_mb": d.get("swap_mb"), "ram_mb": d.get("ram_mb"),
                     "load_per_cpu": d.get("load_per_cpu"), "emulators": int(d.get("emulators") or 0)}
         except (OSError, ValueError):
             pass
-    out = {"free_pct": None, "swap_mb": None, "load_per_cpu": None, "emulators": 0}
+    out = {"free_pct": None, "swap_mb": None, "ram_mb": None, "load_per_cpu": None, "emulators": 0}
 
     def sh(cmd):
         try:
@@ -1089,6 +1095,8 @@ def machine():
             vm, total = sh(["vm_stat"]), sh(["sysctl", "-n", "hw.memsize"]).strip()
             ps = re.search(r"page size of (\d+) bytes", vm)
             pages = [re.search(rf"Pages {k}:\s*(\d+)", vm) for k in ("free", "inactive", "speculative")]
+            if total.isdigit() and int(total) > 0:
+                out["ram_mb"] = int(total) // (1024 * 1024)
             if ps and total.isdigit() and int(total) > 0 and all(pages):
                 out["free_pct"] = int(100 * sum(int(x.group(1)) for x in pages) * int(ps.group(1)) / int(total))
             m = re.search(r"used\s*=\s*([\d.]+)([MG])", sh(["sysctl", "vm.swapusage"]))
@@ -1100,6 +1108,7 @@ def machine():
                 k, _, v = line.partition(":")
                 info[k] = int(v.split()[0]) if v.split() else 0
             if info.get("MemTotal"):
+                out["ram_mb"] = info["MemTotal"] // 1024
                 out["free_pct"] = int(100 * info.get("MemAvailable", 0) / info["MemTotal"])
             if "SwapTotal" in info:
                 out["swap_mb"] = (info["SwapTotal"] - info.get("SwapFree", 0)) // 1024
@@ -1114,11 +1123,64 @@ def machine():
     return out
 
 
+def swap_pct(m):
+    """Used swap as a percent of installed memory (macOS grows its swap files, so their total says nothing), else
+    None."""
+    if m.get("swap_mb") is None or not m.get("ram_mb"):
+        return None
+    return int(100 * m["swap_mb"] / m["ram_mb"])
+
+
+def swap_over(m, settings, key):
+    """The reason used swap is at or over settings[key] percent, else None."""
+    top, got = int(settings.get(key) or 0), swap_pct(m)
+    if not top or got is None or got < top:
+        return None
+    return f"swap: {m['swap_mb']} MB used, {got}% of memory (max {top})"
+
+
+def release_pct(settings):
+    """The swap percent a critical episode ends under: max_swap_pct, or three quarters of critical_swap_pct when
+    that is off or not below it (one level would flap)."""
+    top, critical = int(settings.get("max_swap_pct") or 0), int(settings.get("critical_swap_pct") or 0)
+    return top if 0 < top < critical else critical * 3 // 4
+
+
+def note_pressure(cid, r, m, t):
+    """Critical swap: set at critical_swap_pct, held until swap is under release_pct, or has stayed under critical
+    for hold_max_minutes (swap can stay allocated long after its cause is gone). An unreadable swap changes
+    nothing."""
+    s, was = r["settings"], r.get("pressure")
+    if not int(s.get("critical_swap_pct") or 0):
+        r["pressure"] = None
+        return
+    got = swap_pct(m)
+    if got is None:
+        return
+    why = swap_over(m, s, "critical_swap_pct")
+    if why:
+        r["pressure"] = {"since": was["since"] if was else t, "why": why}
+        return
+    if not was:
+        return
+    eased = was.get("eased") or t
+    wait = int(s.get("hold_max_minutes") or 0) * 60
+    if got < release_pct(s) or (wait and t - eased >= wait):
+        r["pressure"] = None
+        log(cid, f"swap: {got}% of memory: no longer critical")
+    else:
+        was.update(eased=eased, why=f"swap: {m['swap_mb']} MB used, {got}% of memory (critical until under "
+                                    f"{release_pct(s)})")
+
+
 def machine_hold(m, settings, samples, t):
     """The reason the machine holds new starts, else None. samples: [[t, swap_mb], ...] kept by the supervisor."""
     lo = int(settings.get("min_free_pct") or 0)
     if lo and m.get("free_pct") is not None and m["free_pct"] < lo:
         return f"memory: {m['free_pct']}% free (min {lo})"
+    full = swap_over(m, settings, "max_swap_pct")
+    if full:
+        return full
     grow = int(settings.get("swap_growth_mb") or 0)
     if grow and m.get("swap_mb") is not None:
         old = [s for s in samples if s[0] <= t - 300]
@@ -1235,6 +1297,8 @@ def sync(rec, by_key, t, unknown=()):
         plan_flow = plan_node(rec, nid).get("flow") == "plan"
         settle_queued(rec["id"], nid, n, r)
         n["pause"] = (r or {}).get("pause")  # a plan node that is DONE keeps only its pause read on
+        if not n["pause"]:
+            n["swap_paused"] = None  # you resumed it, or it was lifted: a later pause is its own
         if plan_flow and n["status"] == "DONE":
             if r is not None:
                 n["fleet_moves"] = int(r.get("moves") or 0)  # settle_queued compares the next read against it
@@ -2074,15 +2138,21 @@ def pause_given_up(n):
     return bool(x) and int(x.get("n") or 0) >= LIMIT_REFUSALS
 
 
-def pause_running(cid, by_key):
+def pause_running(cid, by_key, pressure=False):
     """At a usage window's LIMIT, ask fleet to pause each node at work, once per LIMIT: a node you resumed is left
-    running until the next one. A failed call is tried again next tick."""
+    running until the next one. A failed call is tried again next tick. `pressure`: the same for critical swap,
+    heavy and QA nodes only (parking stops a task's services)."""
     rec = load(cid)
-    since = (rec.get("limit") or {}).get("since")
+    since = (rec.get("pressure" if pressure else "limit") or {}).get("since")
+    mark, why = ("swap_since", "critical swap") if pressure else ("pause_since", "usage limit")
     for nid, n in rec["nodes"].items():
         r = by_key.get(plan_node(rec, nid).get("key"))
         if n["status"] in NOT_STARTED or r is None or not ours(n, r):
             continue
+        if pressure:
+            stage = fleet_stage(r) or n.get("stage")
+            if not (plan_node(rec, nid).get("heavy") or stage in ("QA", "JOINT-QA")):
+                continue
         status = n["status"]
         if status == "ORPHANED":
             if orphan_gone(n):
@@ -2094,17 +2164,19 @@ def pause_running(cid, by_key):
         if status not in PAUSABLE:
             continue
         if pause:
-            if n.get("pause_since") != since or n.get("pause_refused"):
-                update(cid, lambda x: x["nodes"][nid].update(pause_since=since, pause_refused=None))
+            if n.get(mark) != since or n.get("pause_refused"):
+                extra = {"swap_paused": True} if pressure and paused_here(n, cid) else {}
+                update(cid, lambda x: x["nodes"][nid].update({mark: since, "pause_refused": None, **extra}))
             continue
-        if n.get("pause_since") == since:
+        if n.get(mark) == since:
             continue  # you resumed it
         got = fleet("pause", plan_node(rec, nid)["key"], "--by", campaign_owner(cid))
         if got.returncode != 0:
             log(cid, f"{nid}: fleet pause refused: {last_line(got)}")
             continue
-        log(cid, f"{nid}: usage limit: fleet pause")
-        update(cid, lambda x: x["nodes"][nid].update(pause_since=since))
+        log(cid, f"{nid}: {why}: fleet pause")
+        extra = {"swap_paused": True} if pressure else {}  # `sync` clears it once the pause is gone
+        update(cid, lambda x: x["nodes"][nid].update({mark: since, **extra}))
 
 
 def plan_done(rec, nid):
@@ -2140,18 +2212,23 @@ def lift_plan_pauses(cid):
 
 
 def resume_paused(cid):
-    """With no limit left, resume every node this campaign paused, whatever its status. Fleet clears the pause in
-    the write that resumes it, so nothing is claimed and nothing is sent twice. Returns how many were sent."""
-    sent = 0
+    """With no limit and no critical swap left, resume every node this campaign paused, whatever its status. Fleet
+    clears the pause in the write that resumes it, so nothing is claimed and nothing is sent twice. Nodes paused
+    for swap come back one a tick, so they do not all start their services at once. Returns how many were sent."""
+    sent, swapped = 0, 0
     for nid in list(load(cid)["nodes"]):
         rec = load(cid)  # read again before each: your `pause ID` may land between two resumes
-        if rec["state"] not in ("RUNNING", "CAPPED") or rec.get("limit"):
+        if rec["state"] not in ("RUNNING", "CAPPED") or rec.get("limit") or rec.get("pressure"):
             break
         n = rec["nodes"].get(nid)
         if (not n or n["status"] in NOT_STARTED or not paused_here(n, cid)
                 or campaign_resumes(rec, n)):  # the last: resume_stalled's
             continue
-        sent += lift_pause(cid, rec, nid, "usage limit reset")
+        if not n.get("swap_paused"):
+            sent += lift_pause(cid, rec, nid, "usage limit reset")
+        elif not swapped and lift_pause(cid, rec, nid, "swap is down"):
+            swapped, sent = 1, sent + 1
+            update(cid, lambda x: x["nodes"][nid].update(swap_paused=None))
     return sent
 
 
@@ -2262,10 +2339,13 @@ def admit(cid, fl, t):
     emus = int(s.get("max_emulators") or 0)
     m = None
     use = rec.get("usage") or {}
+    pressure = rec.get("pressure")
+    if pressure:
+        hold = pressure["why"]
     if ready:
         m = machine()
         samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
-        hold = machine_hold(m, s, samples, t)
+        hold = hold or machine_hold(m, s, samples, t)
         if m.get("swap_mb") is not None:
             samples.append([t, m["swap_mb"]])
         rec["swap"] = samples
@@ -2327,7 +2407,7 @@ def admit(cid, fl, t):
         idle_since = idle_since or t
     else:
         idle_since = None
-    override = bool(hold and not hold.startswith("usage unknown") and idle_since is not None
+    override = bool(hold and not pressure and not hold.startswith("usage unknown") and idle_since is not None
                     and int(s.get("hold_max_minutes") or 0) > 0 and t - idle_since >= int(s["hold_max_minutes"]) * 60)
     if override:
         starts, why, _ = pick(True)
@@ -2401,6 +2481,7 @@ def tick(cid):
     def first(r):
         if jump:  # the machine slept: the time asleep was no hold; machine samples from before say nothing now
             r.update(idle_since=None, swap=[], stale_since=None)
+            (r.get("pressure") or {}).pop("eased", None)
         r.update(ticked_at=t, ticked_mono=mono)
         sync(r, by_key, t, unknown)
     if jump:
@@ -2443,11 +2524,15 @@ def tick(cid):
             log(cid, "the usage limit reset: running again")
         # the stale clock runs only while the campaign runs: a pause, cap or limit starts it over, so a resume
         # starts one node at a time until a fresh reading comes, however long it was stopped
+        note_pressure(cid, r, load_m, t)
         if use.get("state") != "stale" or r["state"] != "RUNNING":
             r["stale_since"] = None
         elif not r.get("stale_since"):
             r["stale_since"] = t
+    load_m = machine()  # outside the lock
     rec = update(cid, steps)
+    if rec.get("pressure") and rec["state"] in ("RUNNING", "LIMIT", "CAPPED"):
+        pause_running(cid, by_key, pressure=True)
     on = rec["settings"].get("limit_pause_running", DEFAULTS["limit_pause_running"])  # an older record lacks it
     if rec["state"] == "LIMIT" and on and usage_limits(rec, use, t):
         pause_running(cid, by_key)  # outside the lock, as every fleet call
@@ -2456,7 +2541,7 @@ def tick(cid):
         if again is not None:
             fl, by_key = again, {r.get("key"): r for r in again}
             rec = update(cid, lambda r: sync(r, by_key, t))
-    if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit"):
+    if rec["state"] in ("RUNNING", "LIMIT") and not rec.get("limit") and not rec.get("pressure"):
         # its `fleet resume` ignores the fleet cap, so one is sent only while a slot is free; the rest stay due
         left = {i for i in due if not rec["nodes"][i].get("queued_resume")}
         for nid in [i for i in due if i in left]:  # fleet gave up on these; nothing else holds the account

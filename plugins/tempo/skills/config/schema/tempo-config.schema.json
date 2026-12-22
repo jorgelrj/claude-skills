@@ -384,6 +384,10 @@
           "enum": ["auto", "hc", "tmux", "headless"],
           "description": "Where a worker's Claude Code session runs. auto: a herdr terminal (hc) when its server answers, else tmux, else headless claude -p."
         },
+        "preflight": {
+          "enum": ["off", "list", "stop-leftovers", false],
+          "description": "The process sweep /tempo:campaign and /tempo:fleet run before they launch. list (default) shows leftovers, suspects and dead sessions; stop-leftovers also stops the LEFTOVER ones; off runs none. A suspect or dead session is never stopped without your word."
+        },
         "permission_mode": {
           "enum": ["default", "manual", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan"],
           "description": "--permission-mode of every worker. bypassPermissions (the default) runs every tool without a prompt; TEMPO's guard hooks still apply. A mode that prompts leaves an hc or tmux worker BLOCKED until you answer in its session, and denies the tool in a headless one."
@@ -523,6 +527,16 @@
           "type": "integer",
           "minimum": 0,
           "description": "New starts wait while used swap grew this much over the last 5 minutes. 0 turns it off."
+        },
+        "max_swap_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "New starts wait while used swap is at or above this percent of installed memory. 0 turns it off."
+        },
+        "critical_swap_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "At this used swap, as a percent of installed memory, the campaign also pauses its heavy and QA nodes (their services stop) until swap is back under max_swap_pct (or has stayed under critical for hold_max_minutes). 0 turns it off."
         },
         "max_load": {
           "type": "number",

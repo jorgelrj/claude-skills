@@ -56,11 +56,13 @@ Ready nodes start by priority, then the critical path first, then the longest wo
 
 New starts wait (a hold) while:
 
-- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, or the load per CPU is over `max_load`;
+- free memory is under `min_free_pct` (on macOS the share of free + inactive + speculative pages, from `vm_stat`; on Linux `MemAvailable`), swap grew by `swap_growth_mb` in the last 5 minutes, used swap is at or above `max_swap_pct` percent of installed memory, or the load per CPU is over `max_load`;
 - the usage readings are older than `usage_stale_minutes`: then one node at a time, for `hold_max_minutes` at most (see [Stops, resumes and usage limits](#stops-resumes-and-usage-limits));
 - for a heavy node, `max_emulators` emulators or simulators are in use. The count is the emulators running on the machine (yours too), or the campaign's heavy nodes at work at BUILD, INTEGRATE, QA or JOINT-QA (or before their stage is known) when there are more (one may still be booting its emulator), plus the heavy nodes started in the same poll. A heavy node parked at CI-WAIT, waiting on you or in review frees its emulator slot unless an emulator is running (waiting on a question, it still keeps its weight and fleet slot). When this alone keeps every ready node waiting, it shows as the hold `emulators: 1 in use (max 1)`.
 
-Running nodes go on during a hold. When a hold lasts `hold_max_minutes` with nothing of the campaign running (nodes that wait for your answer run nothing), one node that fits starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
+Running nodes go on during a hold, except at critical swap: at `critical_swap_pct` (100% of installed memory) the campaign also pauses its heavy nodes and the ones at QA. Each parks at its next safe point, which stops its services. The episode ends once swap is under `max_swap_pct` (three quarters of `critical_swap_pct` when that is 0 or not below it), or has stayed under critical for `hold_max_minutes`; then they resume, one per poll. Until it ends nothing new starts. A node you resume yourself is left running.
+
+When a hold lasts `hold_max_minutes` with nothing of the campaign running (nodes that wait for your answer run nothing), one node that fits starts anyway. An unknown usage works its own way: it starts one node at a time for `hold_max_minutes` after the readings went stale, then lifts. That clock runs only while the campaign is RUNNING: a pause, a cap or a usage limit starts it over, so after a resume the campaign starts one node at a time again until a fresh reading comes. A usage limit is no hold: it is the LIMIT state.
 
 ## Statuses
 

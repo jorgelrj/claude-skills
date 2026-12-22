@@ -126,7 +126,7 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg, {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_weight": 1,
                                "lane_hours": {"S": 0.75, "M": 2, "L": 4}, "retries": 1, "max_usd": None, "max_hours": None,
                                "poll_seconds": 60, "pr_poll_seconds": 120, "min_free_pct": 10, "swap_growth_mb": 512,
-                               "max_load": 2.0, "max_emulators": 1, "hold_max_minutes": 30,
+                               "max_swap_pct": 60, "critical_swap_pct": 100, "max_load": 2.0, "max_emulators": 1, "hold_max_minutes": 30,
                                "usage_max_pct": {"five_hour": 95, "seven_day": 95}, "usage_stale_minutes": 15,
                                "limit_max_waits": 3, "limit_pause_running": True})
         (self.repo / ".tempo" / "config.local.yaml").write_text("campaign:\n  max_weight: 4\n  lane_weight: {L: 4}\n  max_usd: 50\n"

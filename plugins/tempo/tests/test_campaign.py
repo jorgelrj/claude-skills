@@ -1157,6 +1157,142 @@ class Admission(Base):
         self.assertEqual(self.started(), ["A"])
 
 
+class SwapPressure(Base):
+    """#289: used swap, not only its growth, holds starts; critical swap parks heavy and QA nodes."""
+
+    def swap(self, pct):
+        self.set_machine(swap_mb=160 * pct, ram_mb=16000)
+
+    def running(self, **settings):
+        self.swap(10)
+        self.campaign(self.plan([node("H", heavy=True, lane="S"), node("L", lane="S"), node("H2", heavy=True, lane="S"),
+                                 node("Q", lane="S")]), max_weight=12, max_emulators=0, **settings)
+        self.cap = 4
+        self.tick()
+
+    def keys(self, verb):
+        return [c[1] for c in self.calls(verb)]
+
+    def test_full_swap_holds_new_starts_with_no_growth(self):
+        self.swap(70)
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.assertEqual(self.started(), [])
+        self.assertEqual(self.rec()["hold"], "swap: 11200 MB used, 70% of memory (max 60)")
+        self.swap(59)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+
+    def test_both_thresholds_at_zero_turn_the_level_rules_off(self):
+        self.swap(150)
+        self.campaign(self.plan([node("A")]), max_swap_pct=0, critical_swap_pct=0)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+
+    def test_critical_swap_parks_heavy_and_qa_nodes_once_and_brings_them_back_one_a_tick(self):
+        self.cap = 4
+        self.running()
+        self.assertEqual(sorted(self.started()), ["H", "H2", "L", "Q"])
+        self.fleet_set("Q", task_state={"status": "RUNNING", "stage": "QA"})
+        self.swap(110)
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["H", "H2", "Q"])
+        self.assertEqual(self.rec()["hold"], "swap: 17600 MB used, 110% of memory (max 100)")
+        for k in ("H", "H2", "Q"):
+            self.fleet_set(k, status="PAUSED")
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), 3)
+        self.set_machine(swap_mb=None, ram_mb=16000)  # one failed probe ends nothing
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.swap(80)  # under critical, not yet under max_swap_pct
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.assertTrue(self.rec()["pressure"])
+        self.swap(40)
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)
+        self.assertIsNone(self.rec()["pressure"])
+        self.tick()
+        self.tick()
+        self.assertEqual(sorted(self.keys("resume")), ["H", "H2", "Q"])
+
+    def parked(self, **settings):
+        self.running(**settings)
+        self.swap(110)
+        self.tick()
+        for k in ("H", "H2"):
+            self.fleet_set(k, status="PAUSED")
+        self.tick()
+
+    def test_swap_that_stays_under_critical_ends_the_episode_after_hold_max_minutes(self):
+        self.parked(hold_max_minutes=30)
+        self.swap(65)
+        self.tick()
+        self.at(self.clock + 29 * 60)
+        self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        self.at(self.clock + 120)
+        self.tick()
+        self.assertIsNone(self.rec()["pressure"])
+        self.tick()
+        self.assertEqual(sorted(self.keys("resume")), ["H", "H2"])
+
+    def test_time_asleep_does_not_count_as_eased(self):
+        self.parked(hold_max_minutes=30)
+        self.swap(90)
+        self.tick()
+        self.slept += 3600
+        self.at(self.clock + 3600)
+        self.tick()
+        self.assertTrue(self.rec()["pressure"])
+        self.assertEqual(self.keys("resume"), [])
+
+    def test_a_usage_limit_in_the_same_tick_keeps_the_swap_mark(self):
+        import tempo_usage
+        self.running()
+        tempo_usage.store({"five_hour": {"used_pct": 96, "resets_at": self.clock + 7200}}, self.clock, "statusline")
+        self.swap(110)
+        self.tick()
+        self.assertEqual([self.rec()["nodes"][k]["swap_paused"] for k in ("H", "H2")], [True, True])
+
+    def test_with_max_swap_off_the_episode_ends_under_three_quarters_of_critical(self):
+        self.parked(max_swap_pct=0)
+        for pct in (99, 80):
+            self.swap(pct)
+            self.tick()
+            self.assertEqual(self.keys("resume"), [])
+        self.swap(70)
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)
+
+    def test_a_node_the_user_resumed_drops_its_swap_mark(self):
+        self.parked()
+        with self.fleet_locked() as s:
+            s["records"]["H"].pop("pause")
+            s["records"]["H"]["status"] = "RUNNING"
+        self.tick()
+        self.assertIsNone(self.rec()["nodes"]["H"]["swap_paused"])
+
+    def test_a_node_the_user_resumed_is_not_parked_again_in_the_same_episode(self):
+        self.running()
+        self.swap(110)
+        self.tick()
+        with self.fleet_locked() as s:
+            s["records"]["H"].pop("pause")
+        n = len(self.keys("pause"))
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), n)
+
+    def test_hold_max_minutes_starts_nothing_at_critical_swap(self):
+        self.swap(110)
+        self.campaign(self.plan([node("A")]), hold_max_minutes=1)
+        self.tick()
+        self.at(self.clock + 120)
+        self.tick()
+        self.assertEqual(self.started(), [])
+
+
 class Sync(Base):
     def test_a_lost_start_goes_back_to_ready(self):
         self.campaign(self.plan([node("A")]))

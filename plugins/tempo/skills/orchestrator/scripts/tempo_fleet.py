@@ -180,7 +180,8 @@ NO_FOLDER = "run ended with no task folder"  # the reason's start; tempo_campaig
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
             "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
-            "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True}
+            "max_usd": None, "stall_minutes": 45, "poll_seconds": 30, "notify": True,
+            "preflight": "list"}  # read by tempo_procs.py preflight
 # Claude Code's usage-limit banner ("You've hit your limit · resets 3:30pm (UTC)", "Claude usage limit reached.",
 # "5-hour limit reached ∙ resets 3pm", "Your limit will reset at 5pm"). A line counts only when the banner starts it
 # (after the UI's glyphs) and the line is short, and only the last lines of an idle session are read, so a task, a
