@@ -16,6 +16,12 @@ Review and QA answer different questions:
 
 ## Review
 
+### Review beside the integrate's tests
+
+Once the Work Order branches are merged, the reviewers start on that head while the integrate still runs its tests, and QA starts when review passes. QA then works in its own worktree, and waits for the integrate instead when both would use the same database, server, port or device.
+
+Nothing ships until integrate, review and QA have all passed on the same head. A red integrate voids the review and QA that ran beside it: their files move to `void/`, no review round is spent on them (the red integrate counts as one, as before), and both run again on the fixed head. `tempo_state.py` refuses to move on while the integrate is open. CI rounds keep the old order.
+
 ### Depth and lenses
 
 | Depth | Lane | Lenses |

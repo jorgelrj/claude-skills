@@ -269,6 +269,82 @@ class Counters(Base):
         self.assertEqual(self.json()["stage"], "BUILD")
 
 
+class Overlap(Base):
+    """Review and QA beside the integrate's run (orchestrator 3.9.1)."""
+
+    def write(self, name, text="x"):
+        p = self.d / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def start(self, head="a" * 40):
+        self.init()
+        self.state("set", "--stage", "INTEGRATE")
+        self.state("overlap", "--head", head)
+
+    def round_ran(self):
+        n = self.review_round() and self.json()["counters"]["review"]
+        for name in (f"review/correctness-r{n}.md", f"findings-r{n}.md", "qa-r1.md"):
+            self.write(name)
+
+    def counters(self):
+        c = self.json()["counters"]
+        return c["review"], bool(c.get("review_held"))
+
+    def test_nothing_moves_on_until_the_integrate_passed(self):
+        self.start()
+        self.round_ran()
+        self.assertIn("Integrate running on " + "a" * 40, (self.d / "state.md").read_text())
+        for args in (("log", "REVIEW", "findings-r1.md", "PASS"), ("log", "QA", "qa-r1.md", "PASS"),
+                     ("log", "INTEGRATE", "integration.md", "BLOCKED", "--to", "QA"), ("set", "--stage", "SHIP"),
+                     ("set", "--status", "DONE"), ("bump", "review", "--hold"),
+                     ("log", "INTEGRATE", "integration.md", "FAIL", "--to", "REVIEW")):
+            r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("tempo_state:", r.stderr, args)
+        self.assertTrue((self.d / "findings-r1.md").exists())
+        self.state("log", "INTEGRATE", "integration.md", "PASS", "--to", "REVIEW")
+        self.assertNotIn("overlap", self.json())
+        self.state("log", "REVIEW", "findings-r1.md", "PASS", "--to", "QA")
+        self.assertEqual(self.counters(), (1, False))
+
+    def test_a_red_integrate_voids_the_round_and_counts_only_itself(self):
+        self.write("findings-r0.md")  # an earlier round's file and an order check are not this head's
+        self.write("review/order-01.md")
+        self.start()
+        self.round_ran()
+        out = self.state("log", "INTEGRATE", "integration.md", "FAIL", "--to", "BUILD")
+        self.assertIn("VOID:", out)
+        for name in ("review/correctness-r1.md", "findings-r1.md", "qa-r1.md"):
+            self.assertFalse((self.d / name).exists(), name)
+            self.assertTrue((self.d / "void" / ("a" * 12) / name).exists(), name)
+        self.assertTrue((self.d / "findings-r0.md").exists() and (self.d / "review/order-01.md").exists())
+        self.state("bump", "review", "--hold")
+        self.assertEqual(self.counters(), (1, True))  # one FAIL, one round: the voided review cost none
+
+        # the fix: the held count is taken by the next overlapped round, and a second FAIL still counts
+        self.state("overlap", "--head", "b" * 40)
+        self.round_ran()
+        self.state("log", "INTEGRATE", "integration.md", "FAIL")
+        self.state("bump", "review", "--hold")
+        self.assertEqual(self.counters(), (2, True))
+        self.state("overlap", "--head", "c" * 40)
+        self.round_ran()
+        self.state("log", "INTEGRATE", "integration.md", "PASS", "--to", "REVIEW")
+        self.assertEqual(self.counters(), (2, False))
+
+    def test_another_head_voids_the_open_one_and_the_same_head_keeps_it(self):
+        self.start()
+        self.round_ran()
+        self.state("overlap", "--head", "a" * 40)
+        self.assertTrue((self.d / "findings-r1.md").exists())
+        self.assertIn("VOID:", self.state("overlap", "--head", "b" * 40))
+        self.assertFalse((self.d / "findings-r1.md").exists())
+        self.assertEqual(self.counters(), (0, False))
+        self.assertIn("STATE:", self.review_round())  # counts afresh: nothing reused from the voided one
+        self.assertEqual(self.counters(), (1, False))
+
+
 class Critical(Base):
     def test_a_dropped_child_stays_listed_as_dropped(self):
         self.init()
