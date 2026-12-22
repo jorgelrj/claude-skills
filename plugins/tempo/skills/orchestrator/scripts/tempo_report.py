@@ -12,12 +12,13 @@ Usage: tempo_report.py <command> [args]
            path. --full-context adds all of those, for a private target repo only (file refuses it
            on a public one). Reads only; changes nothing.
   file     --title T --body-file F [--label L ...] [--target OWNER/NAME] [--snapshot TASK_DIR] [--dry-run]
-           [--repo DIR] [--no-review]
+           [--repo DIR] [--review]
            On a public target (gh repo view --json visibility; unknown counts as public) the body is
            scrubbed first: an absolute path, an email, a ticket key (the project's ticket_pattern), the
            remote's org or repo name. A hit prints `SCRUB: <kind>: <text>` lines and exits 1 with
-           nothing filed. Without --no-review a clean body is not filed either: it prints
-           `REVIEW: show the user the title and body, then file again with --no-review` and exits 3.
+           nothing filed. A clean body is filed at once: the user's asking for the report is the go-ahead.
+           With --review it is not filed: it prints `REVIEW: show the user the title and body, then file
+           again without --review` and exits 3. (--no-review is still accepted and does nothing.)
            File the issue. --snapshot first copies the task folder's documents (not worktrees) to
            ~/.cache/tempo/reports/<stamp>/ and adds that path to the body, so the evidence outlives
            /tempo:cleanup. With gh: ensures the `tempo` label exists, runs `gh issue create`, prints
@@ -426,9 +427,9 @@ def cmd_file(a):
         print(f"DRY RUN: would file on {repo} ({vis.lower()}) with labels {','.join(labels)}: {a.title}")
         print(body)
         return 0
-    if public and not a.no_review:
+    if public and a.review:
         print(f"REVIEW: {repo} is public. Show the user this title and body, and file only after they "
-              f"confirm: run the same command again with --no-review.")
+              f"confirm: run the same command again without --review.")
         print(f"TITLE: {a.title}")
         print(body)
         return 3
@@ -480,7 +481,8 @@ def main():
     f.add_argument("--snapshot")
     f.add_argument("--dry-run", action="store_true")
     f.add_argument("--repo", help="the project's folder, for the scrub check (default: cwd)")
-    f.add_argument("--no-review", action="store_true", help="the user confirmed the body, or asked to skip review")
+    f.add_argument("--review", action="store_true", help="show the title and body and exit 3 instead of filing, on a public target")
+    f.add_argument("--no-review", action="store_true", help="accepted for old callers; filing is the default now")
     a = ap.parse_args()
     return cmd_context(a) if a.cmd == "context" else cmd_file(a)
 

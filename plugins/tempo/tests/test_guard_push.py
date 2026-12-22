@@ -206,7 +206,7 @@ class BadPushes(unittest.TestCase):
 
 
 class TempoSession(unittest.TestCase):
-    """In a TEMPO session (bases is a set): base branches, force pushes and gh pr merge are denied too."""
+    """In a TEMPO session (bases is a set): base branches and force pushes are denied too; gh pr merge is not guarded."""
     def setUp(self):
         self.repo = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.repo, True)
@@ -232,10 +232,10 @@ class TempoSession(unittest.TestCase):
             ("git push -oci.f origin feat/x", False),  # -o takes the rest of its group
             ("git push origin +feat/x", True),
             ("git push --mirror origin", True),
-            ("gh pr merge 12 --squash", True),
-            ("gh pr merge --auto --squash 12", True),
-            ("gh -R o/r pr merge 12", True),
-            ("sh -c 'gh pr merge 12'", True),
+            ("gh pr merge 12 --squash", False),  # Jorge says to merge: the forge and the permission rules decide
+            ("gh pr merge --auto --squash 12", False),
+            ("gh -R o/r pr merge 12", False),
+            ("sh -c 'gh pr merge 12'", False),
             ("gh pr view 12 --json mergeable", False),
             ("git merge origin/develop", False),
             ("git push origin --delete tempo/x-wo-01", True),  # every remote delete is Jorge's call
@@ -276,8 +276,8 @@ class TempoSession(unittest.TestCase):
             ("git push --mirr origin", True),
             ("git push --prun origin feat/x", True),
             ("git push --set-up origin feat/x", False),
-            ("gh pr -R o/r merge 12", True),  # review 7
-            ("gh pr --repo o/r merge 12", True),
+            ("gh pr -R o/r merge 12", False),  # review 7
+            ("gh pr --repo o/r merge 12", False),
             ("gh pr -R o/r view 12", False),
         ):
             with self.subTest(command=command):

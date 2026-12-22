@@ -11,7 +11,7 @@ Task Execution & Multi-agent Pipeline Orchestrator. A Claude Code plugin that ta
 - **Bugs are reproduced before they are fixed.** A bug task writes a failing test first, and the fix must turn it green.
 - **"Done" means shown working.** QA runs the product (the API, the web app in a browser, the mobile app on an emulator) and saves evidence per acceptance criterion. A passing test alone does not pass a criterion that changes behaviour.
 - **The run is on disk.** Every stage writes a document in `.tempo/<task-id>/`, so a task survives a closed session and resumes where it stopped.
-- **TEMPO never merges.** It opens the PR, and you or your CI merge it.
+- **TEMPO never merges on its own.** It opens the PR, and you or your CI merge it. When you tell a session to merge a PR, it merges it: no hook stops `gh pr merge`, and the forge's branch protection and your permission rules decide.
 
 ## How it works
 
@@ -175,7 +175,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 
 ## Before adopting
 
-- **Hooks.** The plugin installs guards on Bash, Write and Edit. In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, `gh pr merge`, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
+- **Hooks.** The plugin installs guards on Bash, Write and Edit. In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
 - **Network.** At each session start, `hooks/check_update.py` fetches TEMPO's `plugin.json` from GitHub to tell you about updates. PRs, checks and comments go through `gh` as your account.
 - **`gh auth`.** Sign `gh` in on every machine that runs TEMPO.
 - **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`.
