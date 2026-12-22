@@ -1,6 +1,6 @@
 ---
 description: Run several TEMPO tasks at once, one Claude Code session each (herdr, else tmux, else headless), from one batch you approve once. Also shows, answers, resumes and stops them.
-argument-hint: <tickets or requests, one per line> [--repo DIR] [--backend hc|tmux|headless] | status [KEY] | answer KEY <text> | resume KEY [words] | stop KEY|--all | repair
+argument-hint: <tickets or requests, one per line> [--repo DIR] [--backend hc|tmux|headless] | status [KEY] | answer KEY <text> | resume KEY [words] | pause KEY | stop KEY|--all | repair
 ---
 
 TEMPO fleet: $ARGUMENTS
@@ -15,6 +15,7 @@ TEMPO fleet: $ARGUMENTS
    - `status [KEY]`: `<fleet> status [KEY]`. With a KEY that waits on a question, also show me the question, options and recommendation from the file its `TEMPO WAITING:` line names.
    - `answer KEY <text>`: `<fleet> answer KEY -- <text>`. It types `/tempo:resume <task> <text>` into the worker's session, or starts a new run with it, and prints `SENT: <key> <n> chars to <backend>:<terminal>` or `NOT SENT: <key> <reason>` (a `NOT SENT:` line means the words did not land: say so). On a RUNNING hc or tmux worker it gives a new decision, as `resume` does.
    - `resume KEY [words]`: `<fleet> resume KEY -- [words]`. Without words it never resumes a task that waits on a question bare: it resends the answer I already gave, else it refuses and prints the question. A workspace child that waits on me counts as a question (its `TEMPO WAITING:` line names the child's file), and so does a draft or HIGH-risk GATE-PR (`pr.md` outside CI-WAIT): only my words answer it. A green PR that waits on my merge or approval (`pr.md` at CI-WAIT) is no question: a bare resume picks it up. With words it refuses a headless worker that is running (wait for it or stop it) and any worker starting a run or about to relaunch; on a RUNNING hc or tmux worker it types them in and prints the `SENT:` or `NOT SENT:` line.
+   - `pause KEY`: `<fleet> pause KEY`. The worker parks at its next safe point and keeps its slot (`pause pending`, then PAUSED); `resume KEY` continues it.
    - `stop KEY` or `stop --all`: `<fleet> stop KEY` (or `--all`). It ends only sessions the fleet started and marks each task ABORTED.
    - `repair`: `<fleet> repair`.
 3. Otherwise the words are a batch: one ticket key or request per line (or separated by `;`). IF it is empty, THEN ask me for the batch and stop. The repo is `--repo` when given, else the current checkout (a workspace root, a folder with `.tempo/workspace.yaml` that is no git repo, works too: `<fleet> start` accepts it and the workers run workspace tasks there).
