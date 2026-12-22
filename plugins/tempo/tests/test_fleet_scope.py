@@ -1,5 +1,5 @@
 """#269: the watcher and the control words (`status`, `answer`, `resume`) reach only the workers this session or this
-repo started, while the cap, `--after`, `stop`, `repair` and campaigns keep their reach.
+repo started, while `--after`, `stop`, `repair`, the usage limit and campaigns keep their reach.
 
 On the fakes and the temp registry of test_fleet.Base; every side runs from its own folder with its own session id.
 
@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_campaign  # noqa: E402
 import test_fleet  # noqa: E402
 import test_fleet_scope_repro as repro  # noqa: E402
+import tempo_fleet  # noqa: E402
 
 PY, SCRIPTS = test_fleet.PY, test_fleet.SCRIPTS
 FLEET = SCRIPTS / "tempo_fleet.py"
@@ -480,13 +481,21 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         self.assertEqual(out.strip(), "tempo_fleet: THEIR-1 is already in the fleet: another project uses that key; "
                          "pick another one")
 
+    def test_a_linked_worktrees_worker_counts_against_the_repos_cap(self):
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "x")
+        wt = self.tmp / "linked"
+        self.git(self.repo, "worktree", "add", "-q", wt)
+        self.worker(wt, "WT-1", status="PAUSED")
+        mine = self.record("MINE-1", status="QUEUED", cap=1)
+        self.assertEqual(tempo_fleet.slot_wait(mine), "slot: 1 of 1 tasks running (WT-1), repo limit")
+
     # ---- what keeps its reach
-    def test_other_projects_workers_count_toward_the_cap_the_limit_and_after(self):
+    def test_other_projects_workers_count_toward_the_limit_and_after_not_the_cap(self):
         self.config("limits:\n  max_parallel_tasks: 1\n")
         self.fleet_from(self.other, "start", "THEIR-1", "--repo", self.other, "--", "theirs", sid="Y")
         self.until("THEIR-1", {"RUNNING"})
         out = self.fleet_from(self.repo, "start", "MINE-1", "--repo", self.repo, "--", "x")
-        self.assertIn("slot: 1 of 1 tasks running (THEIR-1)", out)
+        self.assertNotIn("slot:", out)  # their worker takes no slot of this repo's cap (#309)
         out = self.fleet_from(self.repo, "start", "MINE-2", "--repo", self.repo, "--after", "THEIR-1", "--", "x")
         self.assertIn("after THEIR-1", out)
         self.worker(self.other, "THEIR-2", status="LIMIT", limit_until=time.time() + 3600)

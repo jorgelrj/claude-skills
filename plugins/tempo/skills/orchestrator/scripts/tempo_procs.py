@@ -99,6 +99,10 @@ TAG_RE = re.compile(r"\bTEMPO_TAG=([0-9a-f]{12})\b")
 OWNER_RE = re.compile(r"\bTEMPO_OWNER=(\d+)\b")
 SVC_RE = re.compile(r"\bTEMPO_SVC=(\S+)")
 RUN_RE = re.compile(r"\bTEMPO_RUN=(\S+)")
+# tempo_fleet.py's marks on a worker's session: the adjacent pair worker_argv writes (Windows quotes the name), and
+# the environment
+FLEET_ARGV_RE = re.compile(r'--session-id "?[0-9a-fA-F-]+"? --name "?tempo-fleet ([A-Za-z0-9][A-Za-z0-9._-]*)')
+FLEET_RE = re.compile(r"\bTEMPO_FLEET=(\S+)")
 CLAUDE_EXE = re.compile(r'(^"?|[/\\])claude(\.exe)?"?$|claude-code|@anthropic-ai[/\\]claude')
 # Unmarked orphans that look like dev tooling a session started for testing.
 SUSPECT_RE = re.compile(
@@ -275,6 +279,143 @@ def is_claude(pid, table):
     """True when the process runs Claude Code: `claude ...`, or `node .../claude-code/cli.js ...`."""
     p = table.get(pid)
     return bool(p) and any(CLAUDE_EXE.search(w) for w in re.findall(r'"[^"]*"|\S+', p["command"])[:2])
+
+
+# ---------- repo identity (#269) ----------
+
+_REPO_IDS = {}  # path -> repo id, for this process: the watcher polls
+GIT_PICKS_REPO = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+
+
+def repo_id(path):
+    """What names the repo of `path`: the git common dir of the nearest parent with `.git` (the same for every
+    worktree and subfolder), else the nearest workspace root (.tempo/workspace.yaml), else the resolved path (also
+    when git fails)."""
+    path = str(path)
+    if path not in _REPO_IDS:
+        real = Path(path).expanduser().resolve()
+        got = real
+        for d in (real, *real.parents):
+            if (d / ".git").exists():
+                # no --path-format: git before 2.31 echoes the option and exits 0; a relative answer is from `d`
+                try:
+                    r = subprocess.run(["git", "-C", str(d), "rev-parse", "--git-common-dir"], capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=10,
+                                       stdin=subprocess.DEVNULL,
+                                       env={k: v for k, v in os.environ.items() if k not in GIT_PICKS_REPO})
+                except (OSError, subprocess.TimeoutExpired):
+                    r = None
+                if r and r.returncode == 0 and r.stdout.strip():
+                    got = (d / r.stdout.strip()).resolve()
+                break
+            if (d / ".tempo" / "workspace.yaml").is_file():
+                got = d
+                break
+        _REPO_IDS[path] = str(got)
+    return _REPO_IDS[path]
+
+
+def same_repo(a, b):
+    """Two repo ids name one repo: equal, or the same folder on disk spelt differently (a case-insensitive disk keeps
+    the case a path was typed in). Only stats, so it opens nothing of another project."""
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def of_repo(record, rid):
+    """Whether a fleet record counts for the repo `rid`: it names that repo, or either side names none."""
+    theirs = record.get("repo_id") or (repo_id(record["repo"]) if record.get("repo") else None)
+    return theirs is None or rid is None or same_repo(theirs, rid)
+
+
+# ---------- the machine-wide cap (#309) ----------
+
+def machine_file():
+    """$TEMPO_MACHINE_FILE, else $XDG_CONFIG_HOME/tempo/machine.json, else ~/.config/tempo/machine.json."""
+    given = os.environ.get("TEMPO_MACHINE_FILE")
+    if given:
+        return Path(given).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "tempo" / "machine.json"
+
+
+def machine_cap():
+    """`max_sessions` of the machine file, or None (no file, no key, null or 0). Anything else that is not a whole
+    number of 1 or more warns on stderr and is None. Read on each call, so a change reaches running supervisors."""
+    f = machine_file()
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        n = data.get("max_sessions")
+        if n is None or (type(n) is int and n >= 0):
+            return n or None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        pass
+    print(f"WARN: {f}: max_sessions must be a whole number of 1 or more; no machine-wide cap", file=sys.stderr)
+    return None
+
+
+def _record_open(key):
+    """Whether the fleet record `key` has not ended."""
+    try:
+        status = json.loads((HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return status not in ENDED
+
+
+def _is_worker(p):
+    """Whether the session is a fleet worker whose record has not ended, whatever tasks it lists (its record counts it
+    while it holds a slot, and a worker with none is not counted). The key is the command line's, else the
+    environment's last (macOS shows it after the command). Windows shows no environment: the command line names the
+    worker there."""
+    keys = FLEET_ARGV_RE.findall(p.get("command") or "") or FLEET_RE.findall(p.get("env") or "")
+    return bool(keys) and _record_open(keys[-1])
+
+
+def session_tasks():
+    """[[(state, folder), ...]]: the open tasks (not ended, not waiting on CI) of each live Claude Code session
+    (register) that is no fleet worker's. One process listing."""
+    if not SESSIONS.exists():
+        return []
+    table, out = snapshot(), []
+    for f in sorted(SESSIONS.glob("*.json")):
+        if not f.stem.isdigit() or not is_claude(int(f.stem), table) or _is_worker(table[int(f.stem)]):
+            continue
+        try:
+            folders = [Path(x) for x in json.loads(f.read_text(encoding="utf-8"))]
+        except (OSError, ValueError, TypeError):
+            continue
+        held = []
+        for d in folders:
+            try:
+                st = json.loads((d / "state.json").read_text(encoding="utf-8"))
+                if st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
+                    continue
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue
+            held.append((st, d))
+        out.append(held)
+    return out
+
+
+def hand_sessions(counted=(), sessions=None):
+    """One name per session of session_tasks() (`sessions`: its answer, when already read) with a task the fleet count
+    does not hold already: the task id of its last listed top task, else of its last listed task. `counted`: the fleet
+    keys in that count; a task whose `fleet` key is one of them is counted there. A worker's task resumed by hand while
+    its record holds no slot counts here."""
+    names = []
+    for tasks in session_tasks() if sessions is None else sessions:
+        held = [(st, d) for st, d in tasks if not (st.get("fleet") and st["fleet"] in counted)]
+        if held:
+            st, d = ([x for x in held if not x[0].get("parent")] or held)[-1]
+            names.append(str(st.get("task") or d.name))
+    return names
 
 
 # ---------- tags, registry, ledger ----------
