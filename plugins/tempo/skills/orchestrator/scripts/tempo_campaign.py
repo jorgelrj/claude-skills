@@ -241,6 +241,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_usage  # noqa: E402
@@ -265,7 +266,7 @@ DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_wei
 DELIVERIES = ("stack", "per-node")
 # #246: words that open with this were picked by the campaign session; the orchestrator (4.3) never credits them to
 # Jorge
-SESSION_PICK = "[session pick, not from Jorge] "  # no apostrophe: the fleet session types it in a shell
+SESSION_PICK = tempo_notify.SESSION_PICK
 WINDOWS = tempo_usage.WINDOWS  # the account's usage windows: five_hour, seven_day
 NO_FOLDER = "run ended with no task folder"  # tempo_fleet.py's: a worker that failed with no task folder
 STALLED_RESET_S = 900  # a worker fleet gave up on with no known reset is resumed this long after it stalled
@@ -3131,11 +3132,16 @@ def watch_step(mem, since, only=None):
     is live. mem (id -> what was reported) is updated in place."""
     lines, live, t = [], False, now()
     recs = [r for r in records() if only is None or r.get("id") == only]
+    tempo_notify._SETTINGS.clear()  # the watcher lives for hours: each poll judges a hold by the settings of now
     for rec in recs:
         cid = rec["id"]
         c = campaign_body(rec, t)
         state = c["state"]
         live = live or state not in FINAL_STATES
+        for n in rec["nodes"].values():
+            if state not in FINAL_STATES and n.get("task_dir") and n.get("status") not in FLEET_ENDED:
+                for folder, _ in tempo_notify.question_waits(n["task_dir"]):
+                    tempo_notify.ensure_hold(folder)
         m = mem.get(cid)
         if m is not None and m.get("started") != rec.get("started"):
             m = None  # the id was used again: a new campaign
@@ -3250,7 +3256,8 @@ def watch(once=False, max_s=None, cid=None):
     home().mkdir(parents=True, exist_ok=True)
     with Locked(home(), lock):
         w = watch_file(cid)
-        w.update(pid=me, beat=now())
+        w.update(pid=me, beat=now(), session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+        w.pop("handed", None)
         w.setdefault("since", now())
         w.setdefault("seen", {})
         _save_watch(w, cid)
@@ -3279,6 +3286,8 @@ def watch(once=False, max_s=None, cid=None):
                 end = f"CAMPAIGN: the watcher ends after {max_s:g} s; start it again to keep watching"
             if end is not None:
                 w.update(pid=None, beat=None)
+                if end == "":
+                    w["handed"] = now()
             _save_watch(w, cid)
         if end is not None:
             if end:
@@ -3844,6 +3853,10 @@ def node_cmd(cid, nid, verb, words, by=None):
         clear_queued(m)
         m["queued_resume"] = {"verb": verb, "words": text, "moves": int(j.get("moves") or 0),
                               "sent_at": now() if ok else None, "why": None if ok else why, "open": ok}
+        if pick and not ok:  # the one question it answers stays silent while the entry waits to be sent
+            waits = tempo_notify.question_waits(j.get("task_dir") or m.get("task_dir"))
+            got["silenced"] = waits if len(waits) == 1 else []
+            m["queued_resume"]["waits"] = [[str(f), s] for f, s in got["silenced"]]
         if ok:
             got.update(claim=dict(m["queued_resume"]), held=held, replaced=old and old["verb"])
         else:
@@ -3851,6 +3864,8 @@ def node_cmd(cid, nid, verb, words, by=None):
             r["wake"] = True
     update(cid, claim)
     if "why" in got:
+        for folder, seq in got.get("silenced") or []:  # outside the campaign lock: a cancel is a network call
+            tempo_notify.cancel_emergency(folder, seq)
         picked()
         revive(cid)
         rec = load(cid)

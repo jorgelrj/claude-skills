@@ -125,6 +125,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   limit_pause_running: true  # at a usage window's LIMIT, pause running nodes at their next safe point, resume them at the reset
 notify:                   # alerts when a run waits on you; secrets go in ~/.config/tempo/notify.yaml, config.local.yaml or env vars
   enabled: true           # false: no alert is sent at all
+  session_hold_minutes: 10 # a fleet worker's question waits this long for a watching session to relay it, then alerts (0 = off)
   tick_minutes: 5         # how often the scheduled check for due reminders runs
   quiet_hours: null       # {start: "22:00", end: "07:00"}: Pushover and Slack hold sends inside it; the desktop banner is silent
   stale_after_days: 3     # a wait open longer than this gets no reminders; the digest lists it as stale

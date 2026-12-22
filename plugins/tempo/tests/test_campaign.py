@@ -4704,6 +4704,126 @@ class Supervisor(Base):
 
 
 class Watcher(Base):
+    # ---- a question the campaign session answers
+    def test_memory_names_its_session(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1"}), \
+                mock.patch.object(tc, "sleep", lambda s: None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tc.watch(once=False, max_s=-1, cid="camp-1"), 0)
+        w = tc.watch_file("camp-1")
+        self.assertEqual(w["session"], "S1")
+        self.assertNotIn("handed", w)
+
+    def test_wait_that_printed_still_covers(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.tick()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1"}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tc.watch(once=True), 0)
+        self.assertEqual(tc.watch_file()["handed"], self.clock)
+
+    def queued_pick(self, before=None, by=("--by", "session")):
+        """A draft PR's wait answered while its node has no room by weight; `before(d, st)` runs ahead of the answer."""
+        self.cap = 5
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4)
+        self.tick()
+        self.wait_as("A", "gate-pr")
+        self.tick()
+        self.tick()
+        d = self.repo / ".tempo" / "A"
+        d.mkdir(parents=True, exist_ok=True)
+        st = {"status": "WAITING-ON-JORGE", "stage": "GATE-PR", "waiting": "pr.md", "wait_seq": 1, "task": "A",
+              "fleet": "A", "waiting_since": "2026-12-18 10:00"}
+        (d / "state.json").write_text(json.dumps(st))
+        if before:
+            before(d, st)
+        self.run_main("answer", "camp-1", "A", *by, "--", "a")
+        return d, st
+
+    def test_queued_session_pick_cancels_the_emergency_receipt(self):
+        import tempo_notify
+        cancels = []
+
+        def emergency_sent(d, st):
+            with tempo_notify.Ledger(d) as L:
+                L.at_seq(st, 1)
+                L.data["receipt"] = {"id": "rcQA", "seq": 1, "expire": None}
+                L.save()
+
+        def cancel(notify, receipt):
+            cancels.append(receipt)
+            return {"ok": True, "final": True, "reason": ""}
+
+        with mock.patch.dict(os.environ), mock.patch.object(tempo_notify.channels, "cancel_receipt", cancel), \
+                mock.patch.object(tempo_notify, "settings_for", lambda repo: {"notify": {}, "error": None}):
+            os.environ.pop("TEMPO_NOTIFY", None)
+            self.queued_pick(before=emergency_sent, by=())
+            self.assertEqual(cancels, [])
+            self.run_main("answer", "camp-1", "A", "--by", "session", "--", "a")
+            self.assertEqual(cancels, ["rcQA"])
+
+    def poll_waiting(self):
+        """A RUNNING node whose task waits on a question, and the spawns the next polls make."""
+        import tempo_notify
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.tick()
+        d = self.repo / ".tempo" / "A"
+        d.mkdir(parents=True)
+        (d / "state.json").write_text(json.dumps(
+            {"status": "WAITING-ON-JORGE", "stage": "BUILD", "waiting": "esc-1.md", "wait_seq": 1, "task": "A",
+             "fleet": "A", "waiting_since": "2026-12-18 10:00"}))
+        r = self.rec()
+        r["nodes"]["A"]["task_dir"] = str(d)
+        tc._save(r)
+        spawned = []
+        for p in (mock.patch.dict(os.environ, {"TEMPO_NOTIFY_FILE": str(self.tmp / "notify.yaml")}),
+                  mock.patch.dict(tempo_notify._SETTINGS, clear=True), mock.patch.dict(tempo_notify._GOOD, clear=True),
+                  mock.patch.object(tempo_notify.tempo_os, "spawn", lambda args, **kw: spawned.append(args))):
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop("TEMPO_NOTIFY", None)
+        return d, spawned
+
+    def test_poll_starts_a_missing_hold_timer(self):
+        d, spawned = self.poll_waiting()
+        self.step({})
+        self.assertEqual([a[2:] for a in spawned], [["hold", str(d), "--seq", "1"]])
+
+    def test_a_failed_read_at_a_poll_keeps_the_last_settings(self):
+        import tempo_notify
+        _, spawned = self.poll_waiting()
+        (self.repo / ".tempo" / "config.yaml").write_text(
+            "version: 1\nnotify:\n  kinds: {question: {alert: false}}\n")
+        self.step({})
+        with mock.patch.object(tempo_notify.tempo_procs, "cfg", side_effect=RuntimeError("config does not parse")):
+            self.step({})
+        self.assertEqual(spawned, [])
+
+    def test_a_changed_setting_counts_at_the_next_poll(self):
+        _, spawned = self.poll_waiting()
+        for alert, timers in (("false", 0), ("true", 1), ("false", 1)):
+            (self.repo / ".tempo" / "config.yaml").write_text(
+                f"version: 1\nnotify:\n  kinds: {{question: {{alert: {alert}}}}}\n")
+            self.step({})
+            self.assertEqual(len(spawned), timers, f"alert {alert}")
+
+    def test_queued_session_pick_silences_the_wait(self):
+        import tempo_notify
+        d, st = self.queued_pick()
+        q = self.rec()["nodes"]["A"]["queued_resume"]
+        self.assertEqual((q["sent_at"], q["waits"]), (None, [[str(d), 1]]))
+        self.assertTrue(tempo_notify.held(d, st, {"session_hold_minutes": 10}, tempo_notify.clock()))
+
+    def test_a_dropped_queued_pick_ends_the_silence(self):
+        import tempo_notify
+        d, st = self.queued_pick()
+        self.fleet_drop("A")
+        self.tick()
+        self.assertIsNone(self.rec()["nodes"]["A"]["queued_resume"])
+        self.assertFalse(tempo_notify.held(d, st, {"session_hold_minutes": 10}, tempo_notify.clock()))
+
     def step(self, mem, since=0):
         return tc.watch_step(mem, since)[0]
 
