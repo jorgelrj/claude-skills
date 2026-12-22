@@ -467,6 +467,11 @@
       "additionalProperties": false,
       "description": "How tempo_campaign.py runs a campaign (/tempo:campaign, orchestrator 0.23). Read from the campaign's repo at start and stored in the campaign; most belong in config.local.yaml, since they describe this machine. The fleet's limits.max_parallel_tasks still caps workers underneath.",
       "properties": {
+        "delivery": {
+          "type": "string",
+          "enum": ["stack", "per-node"],
+          "description": "How a campaign delivers. stack (default): at the end the nodes' branches are combined into one PR per repo. per-node: each node's PR is merged on its own."
+        },
         "max_weight": {
           "type": "integer",
           "minimum": 1,

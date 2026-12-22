@@ -438,7 +438,7 @@ def scan(now, mark=False):
         if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
                 and event_start(d, st) is None:
             mark_seen(d, st, now)
-        out.append({"dir": d, "st": st, "why": why, "wait": wait_info(d, st, now) if st else None})
+        out.append({"dir": d, "st": st, "why": why, "wait": wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None})
     ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
     for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
         if e["wait"]:
@@ -815,6 +815,29 @@ def _off():
     return os.environ.get("TEMPO_NOTIFY") == "0"
 
 
+def stacked_merge_wait(d, st):
+    """A campaign worker's green PR in a live campaign that delivers one stacked PR: nobody has to merge it, so its
+    wait sends nothing (#274, #240). Unreadable records send as before."""
+    if not (st and st.get("fleet") and st.get("stage") == "CI-WAIT" and Path(st.get("waiting") or "").name == "pr.md"
+            and not str(st.get("next") or "").startswith("CI-WAIT: changes requested")):
+        return False
+    for f in (Path(tempo_procs.HOME_CACHE) / "campaigns").glob("*/campaign.json"):
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            # a day past its end too: the session is still building the stacked PR
+            if rec["state"] == "STOPPED" or (rec.get("ended") and time.time() - float(rec["ended"]) > 86400):
+                continue
+            plan = rec["plan"]
+            merged_by_you = {e["from"] for e in plan.get("edges") or [] if e.get("kind") == "after-merge"}
+            if (plan.get("delivery") or rec["settings"].get("delivery")) == "stack" and any(
+                    n.get("task_dir") and Path(n["task_dir"]).resolve() == Path(d).resolve() and i not in merged_by_you
+                    for i, n in rec["nodes"].items()):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
 def cmd_alert(d, seq=None, source="wait", say=print):
     if _off() or (source == "fleet" and os.environ.get("TEMPO_FLEET_NOTIFY") == "0"):
         return 0
@@ -829,6 +852,9 @@ def cmd_alert(d, seq=None, source="wait", say=print):
         return 0
     now = clock()
     c = context(d, st, now, seq)
+    if stacked_merge_wait(d, st):
+        say("alert: a campaign's stacked delivery covers this merge wait")
+        return 0
     if not kind_policy(c["notify"], c["kind"])["alert"]:
         say(f"alert: kind {c['kind']} sends no alert")
         return 0
