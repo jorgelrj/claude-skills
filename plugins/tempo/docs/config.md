@@ -65,7 +65,7 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.limit_retries`, `limit_max_hours`, `limit_wait_minutes` | 4, 6, 15 | how usage limits are waited out |
 | `fleet.on_limit` | unset | a shell command run at each limit; exit 0 resumes at once |
 | `fleet.max_usd` | unset | `--max-budget-usd` per headless run |
-| `fleet.stall_minutes`, `poll_seconds`, `notify` | 45, 30, `true` | when a quiet worker is STALLED, how often the supervisor looks, and OS notifications |
+| `fleet.stall_minutes`, `poll_seconds`, `notify` | 45, 30, `true` | when a quiet worker is STALLED (FAILED, `run ended with no task folder`, when it has none), how often the supervisor looks, and OS notifications |
 | `limits.max_parallel_tasks` | 3 | workers holding a slot at once, machine-wide |
 
 ## Notify
@@ -119,7 +119,7 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.lane_weight` | `{S: 1, M: 2, L: 3}` | a node's weight by lane |
 | `campaign.heavy_weight` | 1 | added for a node that needs an emulator, a simulator or live QA |
 | `campaign.lane_hours` | `{S: 0.75, M: 2, L: 4}` | the estimate per node until the fleet ledger has 3 DONE runs of its lane |
-| `campaign.retries` | 1 | automatic retries of a failed node |
+| `campaign.retries` | 1 | automatic retries of a failed node (none for `run ended with no task folder`) |
 | `campaign.max_usd`, `max_hours` | unset | caps on the campaign's USD (a node's headless runs' cost, else the session cost its hc or tmux worker's status line keeps) and wall-clock hours |
 | `campaign.poll_seconds`, `pr_poll_seconds` | 60, 120 | how often the supervisor looks, and how often it reads one node's PRs |
 | `campaign.min_free_pct`, `swap_growth_mb`, `max_load` | 10, 512, 2.0 | hold new starts under this free memory (on macOS the share of free + inactive + speculative pages), over this swap growth in 5 minutes, or over this load per CPU (0 turns each off) |

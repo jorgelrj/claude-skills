@@ -189,7 +189,9 @@ Campaign states: RUNNING, PAUSED, LIMIT, CAPPED (max_usd or max_hours), DONE, PA
 the supervisor died (a crash, a reboot): repair or resume ID takes it over without starting a node twice (a node
 STARTING with no fleet record after 120 s starts again; one with a record created since is adopted). Node states:
 PENDING, READY, STARTING, then fleet's (QUEUED, RUNNING, WAITING, BLOCKED, STALLED, LIMIT, CI-WAIT, ORPHANED, DONE,
-FAILED, ABORTED), BLOCKED-BY (a dependency failed) and SKIPPED. A FAILED node gets `campaign.retries` automatic retries.
+FAILED, ABORTED), BLOCKED-BY (a dependency failed) and SKIPPED. A FAILED node gets `campaign.retries` automatic retries,
+except one that is "run ended with no task folder": it waits for your retry or skip, and a resume fleet refuses
+for it starts no new session.
 Env (tests): TEMPO_CAMPAIGN_FLEET (the fleet script), TEMPO_CAMPAIGN_MACHINE (a JSON file of machine signals),
 TEMPO_CAMPAIGN_POLL (supervisor poll seconds), TEMPO_CAMPAIGN_HANDSHAKE (seconds start waits for the supervisor).
 """
@@ -228,6 +230,7 @@ DEFAULTS = {"max_weight": 6, "lane_weight": {"S": 1, "M": 2, "L": 3}, "heavy_wei
             "max_emulators": 1, "hold_max_minutes": 30, "usage_max_pct": {"five_hour": 95, "seven_day": 95},
             "usage_stale_minutes": 15, "limit_max_waits": 3}
 WINDOWS = tempo_usage.WINDOWS  # the account's usage windows: five_hour, seven_day
+NO_FOLDER = "run ended with no task folder"  # tempo_fleet.py's: a worker that failed with no task folder
 STALLED_RESET_S = 900  # a worker fleet gave up on with no known reset is resumed this long after it stalled
 LIMIT_RETRY_S = 300  # after fleet refused to resume a worker past its usage limit, try again this much later
 LIMIT_REFUSALS = 3  # fleet refused to resume one stall this often: it is a `stalled` need
@@ -1026,10 +1029,16 @@ def is_final(rec, n):
     return n["status"] in ("DONE", "SKIPPED", "BLOCKED-BY") or failed_final(rec, n)
 
 
+def failed_without_folder(n):
+    """n: a node or a fleet record. The work may be done and its PR open, so the campaign never retries this failure by itself: you decide."""
+    return n["status"] == "FAILED" and str(n.get("reason") or "").startswith(NO_FOLDER)
+
+
 def failed_final(rec, n):
     if n.get("queued_resume"):
         return False
-    return n["status"] == "ABORTED" or (n["status"] == "FAILED" and n.get("retries", 0) >= max_retries(rec))
+    return n["status"] == "ABORTED" or (n["status"] == "FAILED" and (failed_without_folder(n)
+                                                                    or n.get("retries", 0) >= max_retries(rec)))
 
 
 def live_node(n):
@@ -1236,10 +1245,12 @@ def sync(rec, by_key, t, unknown=()):
         shown = fleet_shown(r)
         if (n["status"] == "STARTING" and n.get("retry_moves") is not None and n["fleet_moves"] == n["retry_moves"]
                 and shown in FLEET_ENDED):  # a retry by fleet resume: the record still shows the old end
-            if t - float(n.get("retry_at") or 0) >= START_LOST_S:
+            if t - float(n.get("retry_at") or 0) < START_LOST_S:
+                continue
+            if not failed_without_folder(r):  # that failure is never sent again by itself: its record applies
                 n.update(status="READY", retry_queued="resume", retry_reason=r.get("reason") or n.get("reason"),
                          reason="the retry never reached the fleet; it runs again", retry_moves=None, ended_at=None)
-            continue
+                continue
         n["retry_moves"] = None
         st = {"RELAUNCH": "RUNNING"}.get(shown, shown)
         if st not in NODE_STATES or st in NOT_STARTED:
@@ -1630,7 +1641,8 @@ def start_node(cid, nid, why="", fl=None):
 
 def retry_due(rec, n):
     """A FAILED node with automatic retries left: admission runs it again (step 8), like a READY node."""
-    return n["status"] == "FAILED" and n.get("retries", 0) < max_retries(rec) and not n.get("queued_resume")
+    return (n["status"] == "FAILED" and n.get("retries", 0) < max_retries(rec) and not n.get("queued_resume")
+            and not failed_without_folder(n))
 
 
 def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, fl=None):
@@ -1723,7 +1735,9 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
     if r.returncode == 0:
         log(cid, f"{nid}: {why}: fleet resume")
         return "STARTING"
-    log(cid, f"{nid}: fleet resume refused ({last_line(r)}); a fresh start")
+    # a worker that failed with no task folder may still have its session open: no refusal starts a second one
+    keep = old.get("reason") if failed_without_folder(old) else None
+    log(cid, f"{nid}: fleet resume refused ({last_line(r)})" + ("" if keep else "; a fresh start"))
     known, now_rec = fleet_read(key)
     if not known:  # the claim stays (STARTING): `sync` reads the record later
         log(cid, f"{nid}: fleet could not be read for {key} after the refusal")
@@ -1731,17 +1745,30 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
             return None
         revive(cid)  # a supervisor must run to read it
         raise Refused(f"fleet resume was sent for {key} and could not be confirmed (fleet could not be read)")
-    live = now_rec is not None and ours(n, now_rec) and now_rec.get("status") not in FLEET_ENDED
+    mine = now_rec is not None and ours(n, now_rec)
+    live = mine and now_rec.get("status") not in FLEET_ENDED
+    # not sent: the record is gone or another worker's, or still shows the same end (one that moved is `sync`'s)
+    unsent = bool(keep) and (not mine or (now_rec.get("status") == "FAILED" and int(now_rec.get("moves") or 0) == moves))
+    note = None
+    if unsent:
+        keep = (now_rec.get("reason") if mine else None) or keep
+        note = (f"{keep}; your retry was not sent: {last_line(r)}. Answer the dialog or run /tempo:fleet stop {key}, "
+                f"then retry")
 
     def back(rec):
         m = rec["nodes"].get(nid)
         if not m or m["status"] != "STARTING" or m.get("retry_moves") != moves:
             return False  # a stop, skip or sync came in meanwhile
-        if live:  # someone resumed it meanwhile: follow that run, never start the key over it
+        if unsent:
+            m.update(status="FAILED", reason=keep, retry_moves=None, retry_queued=None, retry_reason=None,
+                     ended_at=now(), resume_note=note)
+        elif live or keep:  # it moved: follow that run, never start the key over it
             m["retry_moves"] = None
         else:
             fresh(m)
     rec = update(cid, back)
+    if note and not auto:
+        raise Refused(note)
     return rec["nodes"][nid]["status"] if rec and nid in rec["nodes"] else None
 
 
@@ -2556,7 +2583,8 @@ def needs_of(rec, nodes, state):
                     waited = f"; the campaign waited out {n.get('limit_waits') or 0} resets (campaign.limit_max_waits)"
                 else:
                     waited = ""
-                need(kind, x, f"{x['id']} stalled: {x['reason'] or 'the session went quiet'}{waited}",
+                need(kind, x, f"{x['id']} stalled: {x['reason'] or 'the session went quiet'}{waited}; read the "
+                     f"worker's screen first",
                      actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']} ")])
             elif kind == "orphaned" and st == "ORPHANED":
                 need(kind, x, f"{x['id']}'s fleet supervisor died", actions=[act("Repair", "/tempo:fleet repair")])

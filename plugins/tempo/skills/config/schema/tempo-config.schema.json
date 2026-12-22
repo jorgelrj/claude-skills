@@ -444,7 +444,7 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 1440,
-          "description": "A live session idle this long with no change to its task's state is STALLED, and you are told."
+          "description": "A live session idle this long with no change to its task's state is STALLED, and you are told. A worker with no task folder ends FAILED instead."
         },
         "poll_seconds": {
           "type": "integer",
@@ -489,7 +489,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 5,
-          "description": "Automatic retries of a FAILED node before it waits for you."
+          "description": "Automatic retries of a FAILED node before it waits for you. A node FAILED with 'run ended with no task folder' is not retried by itself."
         },
         "max_usd": {
           "type": ["number", "null"],

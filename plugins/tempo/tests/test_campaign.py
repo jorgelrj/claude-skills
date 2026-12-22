@@ -3090,7 +3090,7 @@ class UsageLimits(Base):
         need = tc.status_body()["campaigns"][0]["needs_you"]
         self.assertEqual(need[0]["kind"], "stalled")
         self.assertTrue(need[0]["text"].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be "
-                                                 "resumed"), need[0]["text"])
+                                                 "resumed; read the worker's screen first"), need[0]["text"])
         self.assertNotIn("waited out", need[0]["text"])
 
     def test_the_resume_at_a_reset_waits_for_a_free_slot(self):
@@ -3364,7 +3364,7 @@ class UsageLimits(Base):
         self.tick()  # its one wait is used: a need, which a NODE: line alone would not tell
         lines = tc.watch_step(mem, 0)[0]
         self.assertIn("NEEDS YOU: camp-1 stalled: A stalled: usage limit: gave up after 4 resumes; the campaign "
-                      "waited out 1 resets (campaign.limit_max_waits)", lines)
+                      "waited out 1 resets (campaign.limit_max_waits); read the worker's screen first", lines)
         self.tick()
         self.assertEqual(tc.watch_step(mem, 0)[0], [])  # told once
 
@@ -3382,7 +3382,8 @@ class UsageLimits(Base):
         needs = [x for x in got if x.startswith("NEEDS YOU")]
         self.assertEqual(len(needs), 1, got)
         self.assertTrue(needs[0].startswith("NEEDS YOU: camp-1 stalled: A stalled: "), needs[0])
-        self.assertTrue(needs[0].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be resumed"))
+        self.assertTrue(needs[0].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be resumed; "
+                                          "read the worker's screen first"), needs[0])
 
     def test_skip_stop_never_loses_a_worker_whose_retry_by_fleet_resume_still_runs(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), retries=1)
@@ -3842,6 +3843,141 @@ class Body(Base):
         self.assertEqual(c["needs_you"][-1]["actions"], [{"label": "Repair", "fill": "/tempo:campaign repair camp-1"}])
 
 
+class NoTaskFolderFailure(Base):
+    """#281: a worker that failed with no task folder is offered retry and skip, never retried by the campaign."""
+
+    REASON = "run ended with no task folder: the session ended: hc attach t1"
+
+    def failed_a(self):
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
+        self.tick()
+        self.fleet_set("A", status="FAILED", reason=self.REASON)
+        self.tick()
+        self.tick()
+
+    def needs(self):
+        return tc.status_body()["campaigns"][0]["needs_you"]
+
+    def test_the_reason_is_fleets(self):
+        import tempo_fleet
+        self.assertEqual(tc.NO_FOLDER, tempo_fleet.NO_FOLDER)
+
+    def test_it_is_final_at_once_with_retry_and_skip_and_no_automatic_retry(self):
+        self.failed_a()
+        self.assertEqual(self.calls("resume"), [])
+        self.assertEqual((self.st("A"), self.st("B")), ("FAILED", "BLOCKED-BY"))
+        need = self.needs()[0]
+        self.assertEqual(need["kind"], "failed")
+        self.assertEqual([x["label"] for x in need["actions"]], ["Retry", "Skip"])
+
+    def test_a_queued_resume_keeps_it_from_being_final(self):
+        rec = {"settings": {"retries": 1}}
+        n = {"status": "FAILED", "reason": self.REASON, "retries": 0}
+        self.assertEqual((tc.failed_final(rec, n), tc.retry_due(rec, n)), (True, False))
+        n["queued_resume"] = {"words": "x"}
+        self.assertEqual((tc.failed_final(rec, n), tc.retry_due(rec, n)), (False, False))
+
+    def test_retry_resumes_it_through_admission(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        self.tick()
+        self.assertEqual(len(self.calls("resume")), 1)
+        self.assertNotEqual(self.st("A"), "FAILED")
+
+    # ---- a refused retry never starts a second session
+
+    def assert_not_sent(self):
+        n = self.rec()["nodes"]["A"]
+        self.assertEqual((n["status"], n["reason"]), ("FAILED", self.REASON))
+        self.assertEqual((n["retry_moves"], n["retry_queued"], n["retry_reason"]), (None, None, None))
+        self.assertTrue(n["ended_at"])
+        self.assertEqual(n["resume_note"], f"{self.REASON}; your retry was not sent: tempo_fleet: A cannot be resumed. "
+                                           f"Answer the dialog or run /tempo:fleet stop A, then retry")
+        self.assertEqual(self.started(), ["A"])
+        need = self.needs()[0]
+        self.assertEqual((need["kind"], [x["label"] for x in need["actions"]]), ("failed", ["Retry", "Skip"]))
+        self.assertEqual(need["text"], f"A FAILED: {n['resume_note']}")
+        sent = len(self.calls("resume"))
+        self.tick()
+        self.assertEqual((len(self.calls("resume")), self.started(), self.st("B")), (sent, ["A"], "BLOCKED-BY"))
+
+    def test_a_refused_retry_of_a_worker_with_no_task_folder_starts_nothing(self):
+        for how in ("--now", "queued"):
+            with self.subTest(how):
+                shutil.rmtree(self.tmp / "cache", True)
+                self.state_file.unlink(missing_ok=True)
+                Path(str(self.state_file) + ".calls").unlink(missing_ok=True)
+                self.failed_a()
+                self.fleet_conf(resume_fails=True)
+                if how == "--now":
+                    out = self.run_main("retry", "camp-1", "A", "--now", code=1)
+                    self.assertIn("your retry was not sent: tempo_fleet: A cannot be resumed", out)
+                else:
+                    self.assertIn("NODE: camp-1/A READY", self.run_main("retry", "camp-1", "A"))
+                    self.tick()
+                self.tick()
+                self.assert_not_sent()
+
+    def test_an_unconfirmed_retry_of_such_a_worker_ends_failed_and_is_not_queued_again(self):
+        self.failed_a()
+        real, lost = tc.fleet, []
+
+        def never(*args, **kw):
+            if args[0] == "resume":
+                lost.append(1)
+            if args[0] == "resume" or (lost and args[0] == "status"):
+                return subprocess.CompletedProcess(args, 127, "", "timed out")
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", never):
+            self.assertIn("could not be confirmed", self.run_main("retry", "camp-1", "A", "--now", code=1))
+        self.assertEqual(self.st("A"), "STARTING")
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.tick()
+        n = self.rec()["nodes"]["A"]
+        self.assertEqual((n["status"], n["reason"], n["retry_queued"]), ("FAILED", self.REASON, None))
+        self.assertEqual((len(lost), self.calls("resume"), self.started()), (1, [], ["A"]))
+
+    def test_a_refused_retry_of_such_a_worker_follows_a_record_that_moved_and_never_starts_over_a_gone_one(self):
+        def ended_anew():
+            self.fleet_set("A", status="RUNNING")
+            self.fleet_set("A", status="FAILED")
+        for how, change in (("running again", lambda: self.fleet_set("A", status="RUNNING")),
+                            ("ended anew", ended_anew), ("gone", lambda: self.fleet_drop("A"))):
+            with self.subTest(how):
+                shutil.rmtree(self.tmp / "cache", True)
+                self.state_file.unlink(missing_ok=True)
+                Path(str(self.state_file) + ".calls").unlink(missing_ok=True)
+                self.failed_a()
+                self.fleet_conf(resume_fails=True)
+                with self.inside(("resume",), change):
+                    out = self.run_main("retry", "camp-1", "A", "--now", code=1 if how == "gone" else 0)
+                n = self.rec()["nodes"]["A"]
+                if how == "gone":
+                    self.assertEqual((n["status"], n["reason"]), ("FAILED", self.REASON))
+                else:
+                    self.assertIn("NODE: camp-1/A STARTING fleet resumed it", out)
+                    self.assertEqual((n["status"], n["retry_moves"]), ("STARTING", None))
+                    self.tick()
+                    self.assertEqual(self.st("A"), "RUNNING" if how == "running again" else "FAILED")
+                self.assertEqual(self.started(), ["A"])
+
+    def test_skip_marks_it_skipped_without_stop(self):
+        self.failed_a()
+        self.assertIn("SKIPPED", self.run_main("skip", "camp-1", "A"))
+        self.assertEqual(self.st("A"), "SKIPPED")
+        self.assertEqual(self.calls("stop"), [])
+
+    def test_a_stalled_need_says_to_read_the_screen_first(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", status="STALLED", reason="quiet for 45 min")
+        self.tick()
+        need = self.needs()[0]
+        self.assertEqual(need["kind"], "stalled")
+        self.assertIn("quiet for 45 min; read the worker's screen first", need["text"])
+
+
 class Docs(unittest.TestCase):
     def read(self, rel):
         return (PLUGIN / rel).read_text(encoding="utf-8")
@@ -3852,6 +3988,15 @@ class Docs(unittest.TestCase):
         end = next((i for i in range(start + 1, len(lines)) if lines[i][:3].strip().rstrip(".").isdigit()
                     and lines[i][0].isdigit()), len(lines))
         return "\n".join(lines[start:end])
+
+    def test_step_10_says_to_read_the_screen_of_a_stalled_node_first(self):
+        lines = self.step(10).splitlines()
+        for bullet in ("`NEEDS YOU: <ID> stalled:", "`NODE:` lines"):
+            with self.subTest(bullet):
+                line = next(x for x in lines if x.strip().startswith(f"- {bullet}"))
+                self.assertIn("read the worker's screen first", line)
+        node_line = next(x for x in lines if x.strip().startswith("- `NODE:` lines"))
+        self.assertIn("run ended with no task folder", node_line)
 
     def test_step_10_names_the_monitor_ceiling(self):
         s = self.step(10)

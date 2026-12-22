@@ -105,7 +105,9 @@ Usage: tempo_fleet.py <command> ...
                        merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
                        worker the fleet watches there too).
   stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
-                       ABORTED through tempo_state.py. A queued worker is just dropped.
+                       ABORTED through tempo_state.py. A queued worker is just dropped. An ended worker is left as it
+                       is, except that `stop KEY` closes the open session of one that is FAILED with "run ended with
+                       no task folder"; it stays FAILED.
   repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
                        how the run ended.
   backend [--json]     print which backend auto would pick, and why.
@@ -114,9 +116,12 @@ Exit 0 ok, 1 error.
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
 (a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
 in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
-asking; a run that ends inside a CI round stalls too), LIMIT (waits for the usage limit to reset, then resumes by
+asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
+after a resume), STARTING (launching; or words typed into a session with no task folder that is not yet seen
+working), LIMIT (waits for the usage limit to reset, then resumes by
 itself), CI-WAIT (the task waits on its PR's checks, or a headless worker's green PR on your merge, which the fleet
-watches; it holds no slot), DONE, FAILED, ABORTED.
+watches; it holds no slot), DONE, FAILED, ABORTED. A worker with no task folder whose session ends, whose headless run
+ends, or which stays quiet for `fleet.stall_minutes` is FAILED, "run ended with no task folder".
 Only STARTING, RUNNING, RELAUNCH and BLOCKED workers hold one of `limits.max_parallel_tasks` slots. A worker that
 comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot and the account's
 limit as a queued worker does; one you answer or resume runs at once, even over the cap. An hc or tmux worker's own
@@ -154,6 +159,7 @@ SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED"}
 PROBED = SLOT - {"RELAUNCH"}  # the stored statuses whose worker should be running in its session now
 NEEDS_YOU = {"WAITING", "BLOCKED", "STALLED"}
 TASK_ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
+NO_FOLDER = "run ended with no task folder"  # the reason's start; tempo_campaign.py mirrors it
 LEDGER_HEAD = "ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr\n"
 DEFAULTS = {"backend": "auto", "permission_mode": "bypassPermissions", "models": {}, "effort": {}, "keep_plugins": [],
             "chain_status_line": True, "ci_detach": True, "limit_retries": 4, "limit_max_hours": 6, "limit_wait_minutes": 15, "on_limit": None,
@@ -448,6 +454,28 @@ def _read_state(d):
         return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def unread_state(rec):
+    """The state.json that cannot be read and could be this worker's own, else None: none once its task is known, and
+    one older than the record is another task's."""
+    if rec.get("task"):
+        return None
+    for sj in (Path(rec["cwd"]) / ".tempo").glob("*/state.json"):
+        try:
+            sj.read_text(encoding="utf-8")
+        except (FileNotFoundError, ValueError):
+            continue
+        except OSError:
+            try:
+                if sj.stat().st_mtime < rec["created"] - 1:
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            return sj
+    return None
 
 
 def task_state(rec):
@@ -868,6 +896,14 @@ class Unreachable(RuntimeError):
     run. Never read as the session's end."""
 
 
+class StateUnread(Unreachable):
+    """A state.json that could be the worker's own cannot be read: the worker is not ended."""
+
+    def __init__(self, path):
+        super().__init__(f"{path} cannot be read")
+        self.path = path
+
+
 class NotOurs(Exception):
     pass
 
@@ -999,10 +1035,11 @@ class Hc:
             return {"alive": False}
         return {"alive": info.get("state") == "live", "status": self.status(info), "turn": info.get("turn")}
 
-    def read(self, rec, lines=40):
+    def read(self, rec, lines=40, strict=False):
+        """The screen; "" when the read failed, None when strict."""
         self.info(rec)
         r = run(["hc", "read", rec["terminal"], "--lines", str(lines)], timeout=30)
-        return r.stdout if r.returncode == 0 else ""
+        return r.stdout if r.returncode == 0 else None if strict else ""
 
     def send(self, rec, text):
         info = self.info(rec)
@@ -1128,9 +1165,9 @@ class Tmux:
         tail = "\n".join(self.read(rec, 0).splitlines()[-8:])
         return {"alive": True, "status": "working" if WORKING_RE.search(tail) else "idle", "turn": None}
 
-    def read(self, rec, lines=40):
+    def read(self, rec, lines=40, strict=False):
         r = run(["tmux", "capture-pane", "-p", "-t", f"={rec['terminal']}:", "-S", f"-{lines}"])
-        return r.stdout if r.returncode == 0 else ""
+        return r.stdout if r.returncode == 0 else None if strict else ""
 
     def send(self, rec, text):
         if self.info(rec) is None:
@@ -1187,11 +1224,11 @@ class Headless:
             raise Unreachable(f"ps -p {pid} did not answer")
         return r.returncode == 0 and rec["session_id"] in r.stdout
 
-    def probe(self, rec):
+    def probe(self, rec, strict=False):
         p = Headless.proc
         if p is not None and p.pid == rec.get("pid"):
             return {"alive": p.poll() is None, "status": "working" if p.poll() is None else None}
-        return {"alive": self.ours(rec), "status": "working"}
+        return {"alive": self.ours(rec, strict), "status": "working"}
 
     def read(self, rec, lines=40):
         return ""
@@ -1240,12 +1277,13 @@ def choose_backend(forced="auto"):
 
 # ---------------------------------------------------------------- stream-json (headless)
 
-def read_run_log(rec):
+def read_run_log(rec, strict=False):
     """What the newest headless run's stream-json says: limit reset, cost, turns, denials, error.
 
     A `claude -p` run ends with one summary event; the run is read from where it began (log_offset). The account
     refused the run when a rate-limit event says so, when the API answered 429, or when the summary's text reads
-    like the limit banner a live session shows (limit_line, the same test as the screen)."""
+    like the limit banner a live session shows (limit_line, the same test as the screen). strict: a log that exists
+    and cannot be read is Unreachable, not an empty run."""
     out = {"limit": False, "resets_at": None, "usd": None, "turns": 0, "denied": 0, "error": None}
     try:
         with open(log_path(rec["key"], "jsonl"), encoding="utf-8", errors="replace") as f:
@@ -1256,7 +1294,11 @@ def read_run_log(rec):
                     events.append(json.loads(raw))
                 except ValueError:
                     pass
-    except OSError:
+    except FileNotFoundError:
+        return out
+    except OSError as e:
+        if strict:
+            raise Unreachable(f"the run log cannot be read: {e}")
         return out
     events = [e for e in events if isinstance(e, dict)]
     infos = [e.get("rate_limit_info") or {} for e in events if e.get("type") == "rate_limit_event"]
@@ -1631,6 +1673,11 @@ def wake(rec, words=None, only_from=None, by_you=False):
         b = backend_of(rec)
         try:
             p = b.probe(rec)
+            if not p.get("alive") and failed_no_folder(rec):
+                # a new run next to a session that may still run: only an answer that it ended allows it
+                info = b.info(rec, strict=True)
+                if info is not None and info.get("state") == "live":
+                    raise RuntimeError("the session answered as ended and then as live; nothing was sent or launched")
             # a shell where claude did not start would take the words as a command: a new run instead. A screen that
             # cannot be read proves nothing, so what the supervisor saw there still holds
             def at_a_shell():
@@ -1642,7 +1689,9 @@ def wake(rec, words=None, only_from=None, by_you=False):
             if p.get("alive") and not at_a_shell():
                 b.send(rec, message)
                 log(rec["key"], f"sent: {message[:200]}")
-                return commit(rec, status="RUNNING", reason=None, limit_until=None, last_working=now(),
+                # with no task folder only a look that sees the session work says RUNNING
+                unseen = dict(status="STARTING", ended=None) if no_folder(rec, st) else dict(status="RUNNING")
+                return commit(rec, **unseen, reason=None, limit_until=None, last_working=now(),
                               notified=None, answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
                               answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now()) or rec
         except NotOurs as e:
@@ -1903,6 +1952,39 @@ def ci_step(rec, st):
     return 0
 
 
+def no_folder(rec, st):
+    """The worker never made a task folder: none was found now, and none before (`task`)."""
+    return st is None and not rec.get("task")
+
+
+def failed_no_folder(rec):
+    return rec.get("status") == "FAILED" and str(rec.get("reason") or "").startswith(NO_FOLDER)
+
+
+def answered_screen(b, rec):
+    """The screen of a worker with no task folder, whose end rests on answers: "" is an empty screen, None a session
+    that is gone, and a failed read of a session that still exists is Unreachable."""
+    screen = b.read(rec, 40, strict=True)
+    if screen is None and b.info(rec, strict=True) is not None:
+        raise Unreachable(f"the screen of {rec['terminal']} could not be read")
+    return screen
+
+
+def end_no_folder(rec, began, tail):
+    """End a worker with no task folder as FAILED, only while its record still has the status the step began with
+    (`began`): a resume, an answer or a stop that came in since wins. True when the write landed."""
+    unread = unread_state(rec)
+    if unread:
+        raise StateUnread(unread)
+    cur = update_if(rec["key"], (began,), status="FAILED", reason=NO_FOLDER + tail, ended=now())
+    if cur is None:
+        return False
+    cur = end_run(cur)
+    ledger(cur, "FAILED")
+    tell(cur, "FAILED", cur["reason"])
+    return True
+
+
 def tick(rec):
     """One supervisor step. Returns seconds to sleep, or None when the supervisor should exit."""
     status = rec["status"]
@@ -1941,6 +2023,14 @@ def tick(rec):
 
 
 def headless_step(rec):
+    try:
+        return _headless_step(rec)
+    except Unreachable as e:
+        return no_answer(rec, e)
+
+
+def _headless_step(rec):
+    began = rec["status"]
     b = backend_of(rec)
     st = task_state(rec)
     if rec["status"] == "CI-WAIT" and (ci_parked(st) or merge_watch(rec, st)):
@@ -1948,17 +2038,23 @@ def headless_step(rec):
     runs = rec.get("runs") or []
     if rec["status"] in ("WAITING", "STALLED") and (not runs or runs[-1].get("end")):
         return None  # this run was read already; an answer or a resume starts the next
-    if b.probe(rec).get("alive"):
+    if b.probe(rec, strict=no_folder(rec, st)).get("alive"):
         if rec["status"] != "RUNNING":
             update(rec["key"], status="RUNNING", reason=None)
+        if no_folder(rec, st):  # seen at work: one `ps` that does not answer later is not a stall
+            update(rec["key"], last_working=now())
         return poll_seconds(rec)
+    st = task_state(rec)  # again: the run may have written it just before it ended
     if runs and not runs[-1].get("end"):
-        info = read_run_log(rec)
+        info = read_run_log(rec, strict=no_folder(rec, st))
+        if no_folder(rec, st) and not info["limit"]:
+            unread = unread_state(rec)
+            if unread:
+                raise StateUnread(unread)  # the run stays open while its end is held
         rec = end_run(rec, turns=info["turns"], usd=info["usd"])
         rec = update(rec["key"], denied=(rec.get("denied") or 0) + info["denied"]) or rec
     else:  # this run's log was read when it ended (e.g. it stopped at CI-WAIT): count nothing twice
         info = {"limit": False, "resets_at": None, "error": None}
-    st = task_state(rec)
     # A stopped or failed task you resumed keeps its old status until the new run's resume writes it: a run that
     # ended before then (a usage limit, an early error) did not end the task. A DONE task's bare resume writes
     # nothing (resume 5.3): its run's end is the end.
@@ -1982,8 +2078,11 @@ def headless_step(rec):
     if ci_parked(st) and rec["fleet"].get("ci_detach", True):
         update(rec["key"], status="CI-WAIT", reason=st.get("next"))
         return 0
+    error = f" ({info['error']})" if info["error"] else ""
+    if no_folder(rec, st):
+        return None if end_no_folder(rec, began, error) else poll_seconds(rec)
     where = f"at {st['stage']}: {st.get('next')}" if st else "before the task folder existed"
-    why = f"the run ended {where}" + (f" ({info['error']})" if info["error"] else "")
+    why = f"the run ended {where}{error}"
     rec = update(rec["key"], status="STALLED", reason=why) or rec
     tell(rec, "STALLED", why)
     return None
@@ -2004,23 +2103,39 @@ def never_started(rec, p, st, screen):
 def session_step(rec):
     try:
         return _session_step(rec)
-    except Unreachable as e:  # the session may still run: never read a failed probe as its end; look again later
-        log(rec["key"], f"backend did not answer: {e}")
-        # A backend that stays down must not hide a stall: past the stall time a working worker is STALLED and
-        # Jorge is told, and the supervisor keeps looking, so a backend that answers again picks the worker up.
-        # Only a worker that should be working (a slot holder) can stall: one stopped for Jorge (WAITING), parked at
-        # CI-WAIT or waiting on a usage limit is quiet by design and stays put, its reason and answer flow intact.
-        rec = load(rec["key"]) or rec
-        stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
-        if rec["status"] in SLOT and now() - quiet_since(rec) > stall:
+    except Unreachable as e:
+        return no_answer(rec, e)
+
+
+def no_answer(rec, e):
+    """The session or run may still go on: never read a failed look as its end; look again later."""
+    held = isinstance(e, StateUnread)
+    log(rec["key"], f"end held: {e}" if held else f"backend did not answer: {e}")
+    # A backend that stays down must not hide a stall: past the stall time a working worker is STALLED and
+    # Jorge is told, and the supervisor keeps looking, so a backend that answers again picks the worker up.
+    # Only a worker that should be working (a slot holder) can stall: one stopped for Jorge (WAITING), parked at
+    # CI-WAIT or waiting on a usage limit is quiet by design and stays put, its reason and answer flow intact.
+    rec = load(rec["key"]) or rec
+    stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
+    # a held end stalls a WAITING or STALLED worker too: it was about to end, and only this reason says why not
+    statuses = SLOT | {"WAITING", "STALLED"} if held else SLOT
+    if rec["status"] in statuses and now() - quiet_since(rec) > stall:
+        if held:
+            why = (f"quiet for {int(stall // 60)} min and {e.path} cannot be read, so the worker is not ended; "
+                   f"fix or remove that file: {backend_of(rec).attach(rec)}")
+        else:
             why = (f"quiet for {int(stall // 60)} min and the {rec['backend']} backend does not answer; "
                    f"the session may still run: {backend_of(rec).attach(rec)}")
-            rec = update(rec["key"], status="STALLED", reason=why) or rec
-            tell(rec, "STALLED", why)
-        return poll_seconds(rec)
+        if rec["status"] == "STALLED" and rec.get("reason") == why:
+            return poll_seconds(rec)
+        cur = update_if(rec["key"], (rec["status"],), status="STALLED", reason=why)
+        if cur is not None:
+            tell(cur, "STALLED", why)
+    return poll_seconds(rec)
 
 
 def _session_step(rec):
+    began = rec["status"]
     b = backend_of(rec)
     if not rec.get("terminal"):  # its launch failed: no session to watch; `resume KEY` starts one
         if rec["status"] != "STALLED":
@@ -2050,9 +2165,13 @@ def _session_step(rec):
     if st and st.get("status") in TASK_ENDED and not unseen:
         return finish(rec, st)
     if not p.get("alive"):
+        if no_folder(rec, st):  # this end is final: a backend that could not be asked raises Unreachable instead
+            info = b.info(rec, strict=True)
+            if info is not None and info.get("state") == "live":
+                return poll_seconds(rec)
         screen = ""
         try:
-            screen = b.read(rec, 40)
+            screen = (answered_screen(b, rec) if no_folder(rec, st) else b.read(rec, 40)) or ""
         except NotOurs:
             pass
         hit, reset = screen_limit(screen)
@@ -2068,6 +2187,8 @@ def _session_step(rec):
         if st and st.get("status") == "WAITING-ON-JORGE":
             stop_for_jorge(rec, st, ended=True, again=True)
             return None
+        if no_folder(rec, st):
+            return None if end_no_folder(rec, began, f": the session ended: {b.attach(rec)}") else poll_seconds(rec)
         where = f"at {st['stage']}" if st else "before the task folder existed"
         rec = update(rec["key"], status="STALLED", reason=f"the session ended {where}") or rec
         tell(rec, "STALLED", rec["reason"])
@@ -2097,7 +2218,13 @@ def _session_step(rec):
     # end, so task text about limits does not count). Then CI-WAIT: the worker sits idle while its own watcher runs,
     # and that is no stall. Only at the watch: inside a CI round (the stage stays CI-WAIT, 3.12.1 step 5) an idle
     # session stalled.
-    screen = b.read(rec, 40)
+    if no_folder(rec, st):
+        screen = answered_screen(b, rec)
+        # gone since the probe, or (tmux, whose probe reads the screen itself) working on a screen the probe missed
+        if screen is None or (rec["backend"] == "tmux" and WORKING_RE.search("\n".join(screen.splitlines()[-8:]))):
+            return poll_seconds(rec)
+    else:
+        screen = b.read(rec, 40)
     hit, reset = screen_limit(screen)
     if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
         return handle_limit(rec, reset)
@@ -2121,13 +2248,32 @@ def _session_step(rec):
         tell(rec, "STALLED", why)
         return poll_seconds(rec)
     if now() - quiet_since(rec) > stall:
+        if no_folder(rec, st):
+            tail = f": quiet for {int(stall // 60)} min: {b.attach(rec)}"
+            return None if end_no_folder(rec, began, tail) else poll_seconds(rec)
         where = f"at {st['stage']}" if st else "before the task folder existed"
         why = f"quiet for {int(stall // 60)} min {where}: {b.attach(rec)}"
         rec = update(rec["key"], status="STALLED", reason=why) or rec
         tell(rec, "STALLED", why)
         return poll_seconds(rec)
+    if no_folder(rec, st) and rec.get("sent_at"):
+        # words were typed in (a resume, an answer, a limit's reset) and the session is not working: it is not
+        # RUNNING. Seen at work since, it stopped again; never seen, its turn gets a grace to start.
+        sent = rec["sent_at"]
+        if (rec.get("last_working") or 0) > sent or now() - sent >= DONE_GRACE:
+            why = f"idle after a resume, before the task folder existed: {b.attach(rec)}"
+            if rec["status"] != "STALLED" or rec.get("reason") != why:
+                cur = update_if(rec["key"], (began,), status="STALLED", reason=why)
+                if cur is not None:
+                    tell(cur, "STALLED", why)
+        elif rec["status"] != "STARTING":
+            update_if(rec["key"], (began,), status="STARTING", reason=None)
+        return poll_seconds(rec)
     if rec["status"] != "RUNNING":
-        update(rec["key"], status="RUNNING", reason=None)
+        if no_folder(rec, st):
+            update_if(rec["key"], (began,), status="RUNNING", reason=None)
+        else:
+            update(rec["key"], status="RUNNING", reason=None)
     return poll_seconds(rec)
 
 
@@ -2162,6 +2308,7 @@ def supervise(key):
             rec = load(key)
             if rec is None or rec.get("stop"):
                 return 0
+            began = now()
             try:
                 wait = tick(rec)
             except Exception as e:  # a bug must not leave the worker unwatched without a word
@@ -2173,7 +2320,8 @@ def supervise(key):
                     cur = load(key)
                     if cur is None or cur.get("supervisor_pid") != os.getpid():
                         return 0
-                    if cur.get("status") != "RELAUNCH":  # else an answer came in while this step ran: carry it out
+                    # else an answer came in while this step ran (a RELAUNCH, or words typed in): carry it out
+                    if cur.get("status") != "RELAUNCH" and not (cur.get("sent_at") or 0) >= began:
                         cur["supervisor_pid"] = None
                         _save(cur)
                         log(key, "supervisor done")
@@ -2850,13 +2998,33 @@ def cmd_resume(a):
     return 0
 
 
+def close_failed_session(rec):
+    """`stop` of a worker that failed with no task folder: its session is still open, so close it. Nothing of the
+    record changes. Returns what the STOP line adds."""
+    b = backend_of(rec)
+    try:
+        info = b.info(rec, strict=True)
+        if info is None or info.get("state", "live") != "live":
+            return ""
+        b.end(rec)
+    except NotOurs as e:
+        return f"; left the session alone: {e}"
+    except Unreachable as e:
+        return f"; could not end the session, it may still run: {e}; end it yourself ({b.attach(rec)}, then exit)"
+    return "; closed its session"
+
+
 def stop_one(key):
     rec = load(key)
     if rec is None:
         print(f"tempo_fleet: no worker {key}", file=sys.stderr)
         return 1
     if rec["status"] in ENDED:
-        print(f"STOP: {key} already {rec['status']}")
+        note = ""
+        if (failed_no_folder(rec)
+                and rec.get("backend") in ("hc", "tmux") and rec.get("terminal")):
+            note = close_failed_session(rec)
+        print(f"STOP: {key} already {rec['status']}{note}")
         return 0
     rec = update(key, stop=True) or rec
     if sup_alive(rec):
