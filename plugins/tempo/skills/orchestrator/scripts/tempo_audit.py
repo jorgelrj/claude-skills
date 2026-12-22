@@ -20,7 +20,6 @@ It never prints FAIL: only the verifier fails an audit, so a slip in a document'
 import argparse
 import json
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +27,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
 import check_doc  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+import tempo_os  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -109,7 +111,7 @@ def check_qa(d, repo, a):
     paths = git(repo, "diff", "--name-only", "--no-renames", f"{seen}..{a.head}").splitlines()
     if not a.cfg:
         raise Unclear(f"the tree moved since {qa.name}, and no --cfg says whether only docs did")
-    r = subprocess.run([*shlex.split(a.cfg), "bars", "--repo", str(repo), "--paths", *paths], capture_output=True, text=True)
+    r = subprocess.run([*tempo_os.split(a.cfg), "bars", "--repo", str(repo), "--paths", *paths], capture_output=True, text=True)
     if r.returncode or not re.search(r"^BARS: NONE\b", r.stdout, re.M):
         raise Unclear(f"code moved since {qa.name}: {', '.join(paths[:5])}")
     return f"{qa.name} PASS, and only docs moved since"

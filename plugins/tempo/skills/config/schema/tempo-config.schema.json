@@ -12,6 +12,11 @@
     }
   ],
   "$defs": {
+    "verdict_texts": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 2},
+      "description": "Plain text looked for anywhere in the comment or review body, case ignored."
+    },
     "language": {
       "type": ["string", "null"],
       "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
@@ -175,6 +180,35 @@
           "type": "array",
           "items": {"type": "string", "pattern": "^[^;&|`$()<>\\s,\"']+$"},
           "description": "Checks CI-WAIT waits for before it reads a round (limits.ci_rounds above 0): until one reports it counts as pending. Name the ones that appear late, such as a commit status posted when its run ends (ai-review). No shell characters, parentheses, spaces or commas: the spawn guard allows the watcher only with plain arguments, and the watcher splits a --require value on commas and spaces, so require a gate check such as ci-gate rather than a matrix job named 'flutter (core)'."
+        },
+        "ignored_checks": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "description": "Checks CI-WAIT never waits for and never reads as red, by exact name: those that are red on every base branch and that the team merges past. One that failed is still named in the green line and the report. A check only this PR breaks does not belong here."
+        },
+        "reviewers": {
+          "type": "array",
+          "description": "Reviewers whose verdict decides whether a PR is done, bots included, when they post it as a comment or a COMMENTED review. CI-WAIT waits for their answer to the last push (reviewer_wait_minutes), reads a blocked verdict as a changes request, and names each verdict in its report. An APPROVED or CHANGES_REQUESTED review counts without any text.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["login"],
+            "properties": {
+              "login": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\[bot\\])?$", "description": "GitHub login; a bot's with or without [bot]."},
+              "blocked": {"$ref": "#/$defs/verdict_texts", "description": "Texts that mean blocked, e.g. [\"Changes requested\", \"Verdict: Blocked\"]. Read first."},
+              "suggestions": {"$ref": "#/$defs/verdict_texts", "description": "Texts that mean approved with suggestions. Read second."},
+              "approved": {"$ref": "#/$defs/verdict_texts", "description": "Texts that mean approved. Read last. With no text of any kind, any comment or review of this login is an answer."}
+            }
+          }
+        },
+        "reviewer_wait_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How long after a push CI-WAIT waits for each of pr.reviewers to answer it, once the checks are done. Past it the watch goes on and says who has not answered. Default 30; 0 does not wait."
+        },
+        "open_findings": {
+          "enum": ["block", "list"],
+          "description": "What a new comment from one of pr.reviewers does when their verdict is not blocked. block (default): CI-WAIT stops and handles it, as any comment. list: it is only named in the report. A blocked verdict and everyone else's comments always stop."
         },
         "qa_comment": {
           "type": "boolean",
@@ -773,7 +807,8 @@
                   "start": {"type": "string", "description": "Status (Jira: transition or target status name) when the task starts building."},
                   "pr": {"type": "string", "description": "Status when the task's PR opens."},
                   "merged": {"type": "string", "description": "Status when CI-WAIT sees the PR merged (limits.ci_rounds above 0). Leave it out when the repo's CI moves the ticket on merge."},
-                  "project": {"type": "string", "pattern": "^[^/\\s]+/[0-9]+$", "description": "GitHub only: owner/number of the Projects board whose Status field moves, e.g. my-org/4."}
+                  "project": {"type": "string", "pattern": "^[^/\\s]+/[0-9]+$", "description": "GitHub only: owner/number of the Projects board whose Status field moves, e.g. my-org/4."},
+                  "qa_comment": {"type": "boolean", "description": "Post a short QA summary on the ticket once its PR is open: the result of each of the card's criteria and the link to the QA comment on the PR. Default false: the end-of-run message says it was not posted and where the evidence is."}
                 }
               }
             }

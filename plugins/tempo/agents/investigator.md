@@ -44,7 +44,7 @@ Reply: `INVESTIGATION: <path>  CHECK: PASS|FAIL`, `ANSWERS: <facts> FACT, <infer
 - You SHALL NOT edit source files. In a TEMPO session the `guard_write.py` hook refuses your Write anywhere but `.tempo/<task-id>/hypotheses.md` and `.tempo/<task-id>/investigation.md`.
 - Bash is read-only. You SHALL NOT run migrations, deploys or commands that write outside the task folder.
 - You MAY run one existing test file for the area to see its current state, never a whole suite.
-- Never use a zsh expansion flag (`${(f)VAR}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`.
+- Never use a zsh expansion flag (`${(f)VAR}`) or a nested expansion (`${${VAR}%/}`): Claude Code stops the command with a permission prompt. Split lines with `while read -r`. Run a probe script from a file (`python3 <file>`, `zsh -f <file>`), never as `sh -c '<script>'` in a command that also names `rm`, even as test data.
 
 ## Reply
 - `HYPOTHESES: <path>  CHECK: PASS|FAIL`

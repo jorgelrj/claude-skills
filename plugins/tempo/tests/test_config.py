@@ -1291,7 +1291,7 @@ class Config(unittest.TestCase):
         self.assertEqual(rows["docs.rules"]["file"], "default")
         self.assertEqual({r["flag"] for r in rows.values()}, {"UNRECORDED"})
         self.cfg("keys", "limits.qa", code=1)  # a prefix matches whole parts: limits.qa is not limits.qa_rounds
-        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 13)
+        self.assertEqual(len(self.cfg("keys", "pr", "distill").splitlines()), 17)
         self.assertEqual(self.cfg("keys", "limits.qa_rounds"), "limits.qa_rounds\t3\tdefault\t-\tUNRECORDED\n")
         self.cfg("keys", "nothing", code=1)
 
@@ -1305,7 +1305,7 @@ class Config(unittest.TestCase):
         self.assertEqual(answers.read_text(), before)  # a rerun that changes nothing writes nothing
         self.assertIn("RECORDED", self.cfg("record", "--source", "answered", "git.base_branch"))  # a new source is a change
         self.cfg("record", "--source", "detected", "git.base_branch")
-        self.assertIn("not a config key: pr.reviewers", self.cfg("record", "--source", "answered", "pr.reviewers", code=1))
+        self.assertIn("not a config key: pr.no_such_key", self.cfg("record", "--source", "answered", "pr.no_such_key", code=1))
 
         self.write(OLD.replace("base_branch: develop", "base_branch: main"))  # the code moved on: the record is stale
         flags = {r["key"]: (r["flag"], r["source"], r["note"]) for r in json.loads(self.cfg("keys", "--format", "json"))}

@@ -74,6 +74,9 @@ if a[:1] == ["api"] and "/pulls/" in a[1] and a[1].endswith("/comments"):
         sys.stderr.write((d / "review-comments.err").read_text()); sys.exit(1)
     out("review-comments.json")
 if a[:1] == ["api"] and "/issues/" in a[1] and a[1].endswith("/comments"): out("issue-comments.json")
+if a[:2] == ["api", "graphql"]: out("threads.json")
+if a[:1] == ["api"] and "/activity?" in a[1]: out("activity.json")
+if a[:1] == ["api"] and "/commits/" in a[1]: out("commit.json")
 if a[:1] == ["api"]: out("job-" + a[1].rsplit("/", 1)[-1] + ".json")
 if a[:2] == ["run", "list"]: out("runs-prt.json" if "--event" in a else "runs.json")
 if a[:2] == ["run", "download"]:
@@ -141,10 +144,10 @@ class StubBase(unittest.TestCase):
     def put(self, name, data):
         (self.tmp / name).write_text(data if isinstance(data, str) else json.dumps(data))
 
-    def ci(self, *args):
+    def ci(self, *args, code=0):
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), *map(str, args), "--pr", "7", "--repo", str(self.tmp)],
                            capture_output=True, text=True, env=self.env, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
 
@@ -714,7 +717,7 @@ class GreenMax(StubBase):
 
         def sleep(s):
             clock[0] += s
-        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "until": ""}
+        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": []}
         out = io.StringIO()
         with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
                 mock.patch.object(tempo_ci, "pr_checks", lambda *a, **k: next(polls)), \
@@ -727,6 +730,119 @@ class GreenMax(StubBase):
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class Reviewers(StubBase):
+    """#278: a reviewer whose verdict is the text of a comment, and checks the team merges past."""
+    BOT = {"login": "review-bot", "blocked": ["Changes requested", "Blocked"], "suggestions": ["Approved with suggestions"],
+           "approved": ["Approved"]}
+
+    def setUp(self):
+        super().setUp()
+        self.put("pr.json", {**PR, "url": "https://github.com/o/r/pull/7", "headRefName": "feat/x", "mergeable": "MERGEABLE",
+                             "reviewDecision": ""})
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
+        self.push(minutes_ago=5)
+        self.rules()
+
+    def ago(self, minutes):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+
+    def push(self, minutes_ago):
+        self.put("activity.json", [{"after": "abc123", "timestamp": self.ago(minutes_ago)}, {"after": "old", "timestamp": self.ago(900)}])
+
+    def rules(self, **kw):
+        self.put("rules-file.json", {"reviewers": [self.BOT], **kw})
+
+    def comment(self, body, minutes_ago, who="review-bot[bot]"):
+        return {"user": {"login": who}, "body": body, "created_at": self.ago(minutes_ago), "updated_at": self.ago(minutes_ago)}
+
+    def look(self, *more):
+        return self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "rules-file.json", *more)
+
+    def test_a_blocked_comment_is_a_changes_request_though_every_check_is_green(self):
+        self.put("issue-comments.json", [self.comment("## Verdict: BLOCKED\nrisk high, 3 findings", 1)])
+        self.assertTrue(self.look().splitlines()[-1].startswith("REVIEW: CHANGES_REQUESTED by review-bot; 1 new comments"), self.look())
+
+    def test_a_blocked_commented_review_is_one_too_and_stands_once_acked(self):
+        self.put("reviews.json", [{"user": {"login": "review-bot[bot]"}, "state": "COMMENTED", "body": "Changes requested: 2",
+                                   "submitted_at": self.ago(2), "commit_id": "abc123"}])
+        self.assertIn("REVIEW: CHANGES_REQUESTED by review-bot", self.look())
+        (self.tmp / "ack").write_text(self.ago(1))
+        out = self.look("--ack", self.tmp / "ack")
+        self.assertTrue(out.startswith("TIMEOUT: changes-requested by review-bot (before "), out)
+
+    def test_it_waits_for_the_answer_to_the_last_push_and_holds_other_comments_meanwhile(self):
+        self.put("issue-comments.json", [self.comment("Verdict: Approved", 60), self.comment("nit: rename this", 1, "ana")])
+        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
+
+    def test_past_the_wait_it_says_who_has_not_answered(self):
+        self.push(minutes_ago=45)
+        self.put("issue-comments.json", [self.comment("Verdict: Approved", 60)])
+        (self.tmp / "ack").write_text(self.ago(50))
+        out = self.look("--ack", self.tmp / "ack")
+        self.assertTrue(out.startswith("TIMEOUT: green"), out)
+        self.assertIn("reviewers: review-bot has not answered since the last push (before it: approved)", out)
+        self.rules(reviewer_wait_minutes=60)
+        self.assertEqual(self.look("--ack", self.tmp / "ack").strip(), "TIMEOUT: pending review by review-bot")
+
+    def test_an_approval_with_suggestions_is_named_and_its_findings_block_or_are_listed(self):
+        self.put("issue-comments.json", [self.comment("Approved with suggestions", 1)])
+        self.put("review-comments.json", [{**self.comment("rename this", 1), "path": "a.py", "line": 3}])
+        self.assertTrue(self.look().startswith("COMMENTS: 2 new"), self.look())
+        self.rules(open_findings="list")
+        out = self.look()
+        self.assertTrue(out.startswith("TIMEOUT: green"), out)
+        self.assertIn("reviewers: review-bot approved with suggestions; open findings, listed only: 2 (review-bot[bot] 2)", out)
+        self.put("issue-comments.json", [self.comment("Approved with suggestions", 2), self.comment("why not a set?", 1, "ana")])
+        self.assertTrue(self.look().startswith("COMMENTS: 1 new"), "a person's comment always stops")
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        self.assertTrue(self.look().startswith("REVIEW: CHANGES_REQUESTED by review-bot"), "a blocked verdict always stops")
+
+    def test_a_progress_comment_is_no_answer_unless_no_text_is_configured(self):
+        self.put("issue-comments.json", [self.comment("Review in progress...", 1)])
+        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
+        self.rules(reviewers=[{"login": "review-bot"}], open_findings="list")
+        self.assertIn("reviewers: review-bot commented, no verdict", self.look())
+
+    def test_an_unreadable_push_time_falls_back_to_the_commit(self):
+        self.put("activity.json", [])
+        self.put("commit.json", {"commit": {"committer": {"date": self.ago(45)}}})
+        self.assertIn("has not answered since the last push", self.look())
+
+    def test_merged_names_the_verdict(self):
+        self.put("pr.json", {**PR, "state": "MERGED", "url": "https://github.com/o/r/pull/7"})
+        self.put("issue-comments.json", [self.comment("Verdict: Approved", 1)])
+        out = self.look().splitlines()
+        self.assertEqual(out[-2:], ["REVIEWERS: review-bot approved", "MERGED: https://github.com/o/r/pull/7"])
+
+    def test_an_ignored_check_is_never_waited_for_nor_red_and_is_named(self):
+        self.rules(reviewers=[], ignored_checks=["web (chrome)", "slow"])
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "web (chrome)", "bucket": "fail"}, {"name": "slow", "bucket": "pending"}])
+        out = self.look()
+        self.assertTrue(out.startswith("TIMEOUT: green"), out)
+        self.assertIn("ignored red checks: web (chrome)", out)
+        self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}, {"name": "web (chrome)", "bucket": "fail"}])
+        self.assertEqual(self.look().strip(), "RED: ci-gate")
+        out = self.ci("collect", "--out", self.tmp / "e.md", "--rules", self.tmp / "rules-file.json")
+        self.assertIn("FAILED: 1", out)
+        self.assertIn("ignored here (pr.ignored_checks): web (chrome)", (self.tmp / "e.md").read_text())
+
+    def test_no_rules_file_changes_nothing_and_a_broken_one_is_an_error(self):
+        out = self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "none.json")
+        self.assertEqual(out.strip(), "TIMEOUT: green (every check passed; the PR is not merged yet)")
+        (self.tmp / "rules-file.json").write_text("{")
+        self.assertIn("ERROR: --rules", self.ci("watch", "--rules", self.tmp / "rules-file.json", code=1))
+
+    def test_reviewers_lists_each_verdict_and_unresolved_thread(self):
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        t = lambda done, body: {"isResolved": done, "path": "a.py", "line": None, "originalLine": 3,
+                                "comments": {"nodes": [{"author": {"login": "review-bot"}, "body": body, "url": "https://u"}]}}
+        page = lambda *n: json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": list(n)}}}}})
+        (self.tmp / "threads.json").write_text(page(t(False, "\nmissing migration\nmore"), t(True, "fixed")) + page(t(False, "<!-- agent-reply -->\nx")))
+        out = self.ci("reviewers", "--rules", self.tmp / "rules-file.json").splitlines()
+        self.assertRegex(out[0], r"^REVIEWER review-bot: blocked \(\d{4}-")
+        self.assertEqual(out[1:], ["OPEN a.py:3 review-bot: missing migration  https://u", "REVIEWERS: blocked 1  unanswered 0  open findings 1"])
+
+
 class Settle(StubBase):
     """Issue 170: the end-of-run check over several PRs, each red check named new or pre-existing against its own base."""
     def settle(self, *args, prs=(("7", "."),)):

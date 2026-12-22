@@ -3351,11 +3351,11 @@ class Watch(Base):
         notify = []
         real = tempo_fleet.pr_status
 
-        def slow_gh(st):  # while the poll reads A-1's PRs, `start NEW` runs
+        def slow_gh(st, *a):  # while the poll reads A-1's PRs, `start NEW` runs
             if not notify:
                 self.record("NEW", status="QUEUED", created=time.time())
                 notify.append(tempo_fleet.rearm_line("NEW"))
-            return real(st)
+            return real(st, *a)
 
         with mock.patch.object(tempo_fleet, "pr_status", side_effect=slow_gh):
             lines = self.run_watch([lambda: self.set("A-1", status="DONE"), lambda: self.set("NEW", status="DONE")])

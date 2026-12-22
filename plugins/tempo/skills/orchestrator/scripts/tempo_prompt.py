@@ -25,6 +25,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_os  # noqa: E402
+
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
@@ -92,7 +95,7 @@ def pairs(values, files):
 
 def cfg_facts(cfg, repo):
     def call(*args):
-        r = subprocess.run([*shlex.split(cfg), *args, "--repo", str(repo)], capture_output=True, text=True, encoding="utf-8")
+        r = subprocess.run([*tempo_os.split(cfg), *args, "--repo", str(repo)], capture_output=True, text=True, encoding="utf-8")
         if r.returncode and not r.stderr.startswith("NIL"):
             fail(f"{' '.join(args)}: {(r.stderr.strip() or r.stdout.strip() or 'no output').splitlines()[-1]}")
         return r

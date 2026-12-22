@@ -129,7 +129,27 @@ Every test, build and lint command runs through `tempo_run.py`: in the foregroun
 
 With `limits.ci_rounds` above 0, the task does not end at the PR. `tempo_ci.py watch` waits on the PR's checks, reviews and comments. A red check becomes `findings-ci-N.md`: each failing test is reproduced locally first, a test that passes twice locally gets one re-run of the failed jobs, and fixes go out as one push per round. A requested change or new comment is read and routed as a round, a reply, or a stop. A check that is red on the base too is named, not chased. Past the limit, or when the PR cannot move without a person, TEMPO raises CI-STUCK. On merge it cleans up its worktrees and branches and ends DONE. TEMPO never merges; the CI or you do.
 
+Some teams have a reviewer, often a bot, whose verdict is the text of a comment, and checks that are red on every branch. Four `pr` keys describe them:
+
+```yaml
+pr:
+  ignored_checks: ["web tests (chrome)"]   # never waited for, never red, still named in the report
+  reviewers:
+    - login: my-review-bot
+      blocked: ["Changes requested", "Verdict: Blocked"]
+      suggestions: ["Approved with suggestions"]
+      approved: ["Verdict: Approved"]
+  reviewer_wait_minutes: 30   # how long after a push to wait for their answer
+  open_findings: block        # or list: their comments under a verdict that is not blocked are only reported
+```
+
+A blocked verdict is a changes request even when every check is green. A verdict from before the last push does not count for the new head: the watch waits, then says who has not answered. The end-of-run report names each reviewer's verdict and every review thread still open. Without a text match, only an APPROVED or CHANGES_REQUESTED review counts; a reviewer with no texts at all has answered once they post anything.
+
 At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the GATE-PR message says when the PR waits on your approval: TEMPO's reviewers never approve on GitHub.
+
+## The ticket's criteria
+
+Every acceptance criterion and "how to test" step of the ticket, its comments included, becomes a `DW-n` line of the Task Card. The Spec maps each to a criterion, QA reports on each, and one that is not built carries your answer and its reason. Before the PR opens, TEMPO reads the ticket again: something added since that changes the scope stops the run and asks you. With `qa_comment: true` in the tracker's `sync:`, a short QA summary goes on the ticket when the PR opens; without it, the closing message says it was not posted and where the evidence is.
 
 ## The document checker
 
