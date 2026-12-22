@@ -14,16 +14,24 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
   preview  <task-dir>                                   print the alert text of the task's open wait
   list     [--json]                                     one row per open wait, and the receipts that could not be cancelled
   dismiss  <task-dir|task-id>                           no more reminders for this wait (a new wait alerts again)
+  relay    <waited-file|task-dir>                       the session asks Jorge a worker's question: send that wait's
+                                                        alert now and end its hold
+  hold     <task-dir> --seq N                           the hold timer (started detached): sends the alert of a held
+                                                        wait when the hold ends
   install [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]   schedule `tick` (tempo_notify_install.py)
   uninstall [--label L] [--scheduler launchd|systemd|cron]                           remove the scheduled job
   status [--label L]                                    installed or not, last tick, secrets the job cannot see, failed cancels
 Python API (tempo_fleet.py): alert(task_dir, seq=None, source="wait"), event(rec, status, text), failed_cancels().
 
+A fleet or campaign worker's question wait is held, with no alert, reminder or digest row, while the watcher of a
+session covers it, for up to notify.session_hold_minutes (default 10, 0: off) from when it was written. `relay`, the
+time limit or a watcher that stopped ends the hold. A wait the session answered with a pick of its own stays silent.
+
 Kill switches: TEMPO_NOTIFY=0 (no notifier runs), notify.enabled: false, TEMPO_FLEET_NOTIFY=0 (fleet sends only).
 Test aids: TEMPO_NOTIFY_NOW="YYYY-MM-DD HH:MM" is the clock (--at wins); TEMPO_PUSHOVER_API and TEMPO_SLACK_API move the
 channels to a stand-in server.
 Files under <cache> (TEMPO_CACHE or ~/.cache/tempo): notify/waits/<tag>.json (the wait ledger, one per task, lock <tag>.lock),
-notify/digest.json, notify/runner.json (this script and its python, rewritten by every run), notify/tick.log.
+notify/waits/<tag>.<seq>.hold (the lock of the wait's hold timer), notify/digest.json, notify/runner.json (this script and its python, rewritten by every run), notify/tick.log.
 No secret is written to any file or printed: reasons pass through channels.redact().
 """
 import argparse
@@ -50,11 +58,18 @@ LIMITS = {"pushover": 1024, "slack": 3000, "desktop": 240}
 TITLE_LIMIT = 250
 DEFAULT_KINDS = {"question": {"alert": True, "ladder": [15, 60, 240]}, "external": {"alert": True, "ladder": [240]},
                  "pause": {"alert": False, "ladder": []}}
-FALLBACK = {"enabled": True, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
+# The mark of an answer the campaign or fleet session picked itself, not Jorge's (no apostrophe: typed in a shell)
+SESSION_PICK = "[session pick, not from Jorge] "
+WATCHER_STALE = 300    # seconds: a watcher whose heartbeat is older is gone
+HOLD_POLL = 15.0       # seconds between two looks of a hold timer
+CAMPAIGN_FINAL = ("DONE", "PARTIAL", "STOPPED")
+FALLBACK = {"enabled": True, "session_hold_minutes": 10, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
             "desktop": {"enabled": True}, "pushover": {"enabled": False}, "slack": {"enabled": False},
             "kinds": DEFAULT_KINDS, "fleet": {"remote_statuses": ["BLOCKED", "STALLED", "FAILED"]}}
 _AT = None
 _SETTINGS = {}
+_GOOD = {}  # repo -> its last settings read well: a long-lived process judges by them while a read fails
+NO_GOOD_LOOKS = 4  # failed looks in a row before a hold timer that never read them acts on the defaults
 _REPOS = {}
 
 
@@ -168,19 +183,22 @@ def repo_of(d):
 
 def settings_for(repo):
     """{"notify", "files", "warnings", "error", "project"} for `repo`, cached for this run. The JSON comes through a pipe and is never
-    printed. When it cannot be read the answer is the defaults with the desktop only, and `error` says why."""
+    printed. When it cannot be read the answer is the last one this process read well; with none, the defaults with the
+    desktop only, and `error` says why."""
     key = str(repo)
     if key not in _SETTINGS:
         try:
             j = json.loads(tempo_procs.cfg(repo, "notify-settings", "--reveal"))
             if not isinstance(j.get("notify"), dict):
                 raise ValueError("no notify block")
-            _SETTINGS[key] = {"notify": j["notify"], "files": j.get("files") or [], "warnings": j.get("warnings") or [],
-                              "error": None, "project": j.get("project") or key}
+            _SETTINGS[key] = _GOOD[key] = {"notify": j["notify"], "files": j.get("files") or [],
+                                           "warnings": j.get("warnings") or [], "error": None,
+                                           "project": j.get("project") or key}
         except Exception as e:
             why = (getattr(e, "stderr", None) or str(e) or type(e).__name__).strip().splitlines()
             why = (why[-1] if why else type(e).__name__)[:300]
-            _SETTINGS[key] = {"notify": FALLBACK, "files": [], "warnings": [], "error": f"config: {why}", "project": key}
+            _SETTINGS[key] = _GOOD.get(key) or {"notify": FALLBACK, "files": [], "warnings": [],
+                                                "error": f"config: {why}", "project": key}
     return _SETTINGS[key]
 
 
@@ -257,8 +275,19 @@ class Ledger:
         self._park_receipt()
         D.update({"seq": 0, "steps": {}, "dismissed": False, "logged": False, "owner": own, "task": st.get("task"),
                   "dir": str(self.dir)})
-        D.pop("seen", None)
+        for k in ("seen", "relayed", "answered"):
+            D.pop(k, None)
         return True
+
+    def at_seq(self, st, seq):
+        """Move the ledger to wait `seq` of the task `st`; False when it is past it."""
+        changed = self.sync(st)
+        if self.data["seq"] < seq:
+            self.reset(seq, st.get("task"))
+            changed = True
+        if changed:
+            self.save()
+        return self.data["seq"] == seq
 
     def settle(self, st):
         """The wait this ledger is for ended (cleared, ended with the task, dismissed): park its receipt."""
@@ -399,6 +428,306 @@ def failed_cancels():
     return out
 
 
+# ---------------------------------------------------------------- the hold of a worker's question
+
+def asks(st):
+    """state.json waits on a question."""
+    return bool(st) and st.get("status") == "WAITING-ON-JORGE" and bool(st.get("waiting")) and derive_kind(st) == "question"
+
+
+def hold_limit(notify):
+    """notify.session_hold_minutes; 0: holding is off."""
+    return max(0, _int(notify.get("session_hold_minutes"), FALLBACK["session_hold_minutes"]))
+
+
+def _record(path):
+    """A registry record; None when there is none. Raises when it cannot be read."""
+    text = tempo_os.read_text(path)
+    return None if text is None else json.loads(text)
+
+
+def _same_dir(a, b):
+    if not a or not b:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return Path(a).resolve() == Path(b).resolve()
+
+
+def _common_dir(path):
+    """The repo of `path` as tempo_fleet.repo_id names it (the git common dir, else the path)."""
+    r = subprocess.run(["git", "-C", str(path), "rev-parse", "--git-common-dir"], capture_output=True, text=True,
+                       timeout=10, stdin=subprocess.DEVNULL)
+    return str((Path(path) / r.stdout.strip()).resolve()) if r.returncode == 0 and r.stdout.strip() else str(path)
+
+
+def _record_holds(rec, d):
+    """The fleet record is the one of the worker in folder `d`: under its cwd/.tempo, or its task folder or a child's."""
+    if rec.get("cwd") and (Path(rec["cwd"]) / ".tempo").resolve() in d.parents:
+        return True
+    top = rec.get("task_dir")
+    if not top:
+        return False
+    if Path(top).resolve() in (d, *d.parents):
+        return True
+    children = (read_state(top) or {}).get("children")
+    return isinstance(children, dict) and any(
+        isinstance(c, dict) and c.get("folder") and _same_dir(c["folder"], d) for c in children.values())
+
+
+def _campaigns():
+    """Every campaign record that is not over. Raises when one cannot be read."""
+    out = []
+    for f in (Path(tempo_procs.HOME_CACHE) / "campaigns").glob("*/campaign.json"):
+        rec = _record(f)
+        if rec and rec.get("state") not in CAMPAIGN_FINAL:
+            out.append(rec)
+    return out
+
+
+def _nodes_of(campaigns, d, st, rec):
+    """The ids of the campaigns that have this worker as a node: the plan key, and the node's recorded task folder,
+    else the campaign's repo. Never the key alone."""
+    folder = (rec or {}).get("task_dir") or d
+    out = []
+    for c in campaigns:
+        for p in c["plan"]["nodes"]:
+            if p.get("key") != st.get("fleet"):
+                continue
+            recorded = (c["nodes"].get(p["id"]) or {}).get("task_dir")
+            if _same_dir(recorded, folder) if recorded else _same_dir(c.get("repo"), (rec or {}).get("repo")):
+                out.append(c["id"])
+    return out
+
+
+def _alive(memory, limit):
+    """A watcher memory of a session whose watcher runs, or ended after printing a change less than one time limit ago."""
+    m = read_json(memory, {})
+    if not m.get("session"):
+        return None
+    if m.get("handed"):
+        return m if time.time() - float(m["handed"]) < limit * 60 else None
+    if not m.get("pid") or not tempo_os.alive(m["pid"]) or time.time() - float(m.get("beat") or 0) > WATCHER_STALE:
+        return None
+    return m
+
+
+def watched(d, st, limit, campaigns):
+    """A session's watcher covers the worker in `d`: a campaign node only by a campaign watcher of its campaign (or of
+    every campaign), any other worker by a fleet watcher of the session that started it or of its repo."""
+    cache = Path(tempo_procs.HOME_CACHE)
+    rec = _record(cache / "fleet" / f"{st['fleet']}.json")
+    if rec and not _record_holds(rec, d):
+        rec = None
+    ids = _nodes_of(campaigns, d, st, rec)
+    if ids:
+        names = ["watcher.state", *(f"watcher.{i}.state" for i in ids)]
+        return any(_alive(cache / "campaigns" / n, limit) for n in names)
+    if not rec:
+        return False
+    theirs = rec.get("repo_id") or (_common_dir(rec["repo"]) if rec.get("repo") else None)
+    for f in (cache / "fleet").glob("watcher.*.state"):
+        m = _alive(f, limit)
+        if m and (m["session"] == rec.get("started_by")
+                  or (theirs and m.get("repo_id") and (m["repo_id"] == theirs or _same_dir(m["repo_id"], theirs)))):
+            return True
+    return False
+
+
+def silenced(d, st, led, campaigns):
+    """The session answered this question with a pick of its own, and it was not relayed since."""
+    seq = _int(st.get("wait_seq"))
+    mine = led if led.get("seq") == seq else {}
+    if mine.get("relayed") == seq:
+        return False
+    if mine.get("answered") == seq:
+        return True
+    for c in campaigns:
+        for n in c["nodes"].values():
+            q = n.get("queued_resume") or {}
+            if str(q.get("words") or "").startswith(SESSION_PICK) \
+                    and any(_int(s) == seq and _same_dir(f, d) for f, s in q.get("waits") or []):
+                return True
+    return False
+
+
+def held(d, st, notify, now):
+    """The wait of `d` sends nothing for now: a worker's question, silenced, or watched, younger than the time limit,
+    not relayed and not alerted. Any read error: not held."""
+    if not (asks(st) and st.get("fleet")):
+        return False
+    try:
+        d = Path(d).resolve()
+        seq = _int(st.get("wait_seq"))
+        led = peek(d, st)
+        led = led if led.get("seq") == seq else {}
+        if led.get("relayed") == seq:
+            return False
+        campaigns = _campaigns()
+        if silenced(d, st, led, campaigns):
+            return True
+        limit = hold_limit(notify)
+        if not limit or led.get("steps", {}).get("alert"):
+            return False
+        since = parse_ts(st.get("waiting_since")) or event_start(d, st)
+        if since is None or (now - since).total_seconds() >= limit * 60:
+            return False
+        return watched(d, st, limit, campaigns)
+    except Exception:
+        return False
+
+
+def question_waits(d):
+    """(folder, seq) of each open question wait of the worker in `d`: the task's own and each waiting child's."""
+    st = read_state(d) if d else None
+    if not st:
+        return []
+    out = [(Path(d).resolve(), _int(st.get("wait_seq")))] if asks(st) else []
+    if st.get("flow") == "WORKSPACE" and isinstance(st.get("children"), dict):
+        for c in st["children"].values():
+            if isinstance(c, dict) and c.get("folder") and not c.get("dropped"):
+                cs = read_state(c["folder"])
+                if asks(cs):
+                    out.append((Path(c["folder"]).resolve(), _int(cs.get("wait_seq"))))
+    return out
+
+
+def all_held(waits):
+    """There is a wait and every one of the (folder, seq) `waits` is held."""
+    def one(d):
+        st = read_state(d)
+        return bool(st) and held(d, st, settings_for(repo_of(d))["notify"], clock())
+    return bool(waits) and all(one(d) for d, _ in waits)
+
+
+def _mark(d, seq, key):
+    st = read_state(d)
+    if waits_on(st, seq):
+        with Ledger(d) as L:
+            if L.at_seq(st, seq):
+                L.data[key] = seq
+                L.save()
+
+
+def cancel_emergency(d, seq):
+    """A pick silenced wait `seq`: cancel the emergency receipt sent for it, so Pushover stops repeating it. Never
+    raises."""
+    if _off():
+        return
+    try:
+        with Ledger(d) as L:
+            r = L.data.get("receipt")
+            if not r or _int(r.get("seq", L.data["seq"])) != seq:
+                return
+            L._park_receipt()
+            L.save()
+        s = settings_for(repo_of(d))
+        if not s["error"]:  # else it stays pending: the next tick cancels it
+            process_cancels(d, s["notify"], only_seq=seq)
+    except Exception:
+        pass
+
+
+def answered(d, seq, cancel=True):
+    """The session answered wait `seq` with a pick of its own. `cancel` False: the caller cancels the emergency receipt
+    itself, once it has saved what it must."""
+    _mark(d, seq, "answered")
+    if cancel:
+        cancel_emergency(d, seq)
+
+
+def unsilence(d):
+    """The question is asked again: the pick that silenced it no longer does."""
+    with Ledger(d) as L:
+        if L.data.pop("answered", None) is not None:
+            L.save()
+
+
+def allowed(notify, kind):
+    """An alert of this kind would be sent somewhere."""
+    return notify.get("enabled") is not False and kind_policy(notify, kind)["alert"] and bool(channels.active(notify))
+
+
+def hold_path(d, seq):
+    return ndir() / "waits" / f"{tempo_procs.tag(Path(d).resolve())}.{seq}.hold"
+
+
+def take_lock(path):
+    """The open, locked file, or None when another process holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+", encoding="utf-8")
+    try:
+        tempo_os.lock(f, block=False)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def lock_free(path):
+    f = take_lock(path)
+    if f:
+        f.close()
+    return bool(f)
+
+
+def ensure_hold(d):
+    """Start the hold timer of the worker's question wait in `d` unless one runs or the wait needs none. False only
+    when it cannot be started."""
+    if _off():
+        return True
+    try:
+        d = Path(d).resolve()
+        st = read_state(d)
+        if not (asks(st) and st.get("fleet")):
+            return True
+        seq = _int(st.get("wait_seq"))
+        led = peek(d, st)
+        led = led if led.get("seq") == seq else {}
+        if led.get("steps", {}).get("alert") or led.get("dismissed") or silenced(d, st, led, _campaigns()):
+            return True
+        if not allowed(settings_for(repo_of(d))["notify"], "question") or not lock_free(hold_path(d, seq)):
+            return True
+        env = {k: v for k, v in os.environ.items() if k not in ("TEMPO_TAG", "TEMPO_SVC", "TEMPO_RUN")}
+        tempo_os.spawn([sys.executable, str(Path(__file__).resolve()), "hold", str(d), "--seq", str(seq)],
+                       cwd=str(tempo_procs.HOME_CACHE), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def cmd_hold(d, seq):
+    """Wait with the hold of wait `seq`, then send its alert. Ends when the wait ended, was alerted or dismissed."""
+    if _off():
+        return 0
+    d = Path(d).resolve()
+    lock = take_lock(hold_path(d, seq))
+    if not lock:
+        return 0
+    try:
+        poll = min(HOLD_POLL, float(os.environ.get("TEMPO_NOTIFY_HOLD_POLL") or HOLD_POLL))
+        failed = 0  # looks in a row with no settings ever read well
+        while True:
+            st = read_state(d)
+            if not waits_on(st, seq):
+                return 0
+            led = peek(d, st)
+            if led.get("seq") == seq and (led.get("dismissed") or led.get("steps", {}).get("alert")):
+                return 0
+            _SETTINGS.clear()  # each look judges by the settings as they are now
+            s = settings_for(repo_of(d))
+            failed = failed + 1 if s["error"] else 0
+            if (not s["error"] or failed >= NO_GOOD_LOOKS) and not held(d, st, s["notify"], clock()):
+                cmd_alert(d, seq, say=lambda *_: None)
+                if not held(d, st, s["notify"], clock()):  # else the watcher came back and the send held it again
+                    return 0
+            time.sleep(poll)
+    finally:
+        lock.close()
+
+
 # ---------------------------------------------------------------- the registry and the queue
 
 def mark_seen(d, st, now):
@@ -438,7 +767,10 @@ def scan(now, mark=False):
         if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
                 and event_start(d, st) is None:
             mark_seen(d, st, now)
-        out.append({"dir": d, "st": st, "why": why, "wait": wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None})
+        w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
+        if w:
+            w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
+        out.append({"dir": d, "st": st, "why": why, "wait": w})
     ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
     for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
         if e["wait"]:
@@ -494,7 +826,7 @@ def open_waits(entries):
 
 
 def queue_line(waits):
-    live = [w for w in waits if not w["dismissed"]]
+    live = [w for w in waits if not w["dismissed"] and not w.get("held")]
     if not live:
         return ""
     o = max(live, key=lambda w: w["age"])
@@ -669,7 +1001,7 @@ def first_line(d, st):
 
 
 def digest_text(waits, channel, now, events=()):
-    live = [w for w in waits if not w["dismissed"]]
+    live = [w for w in waits if not w["dismissed"] and not w.get("held")]
     rows, stale = [], []
     for w in sorted(live, key=lambda w: -w["age"]):
         st = read_state(w["dir"]) or {}
@@ -861,11 +1193,42 @@ def cmd_alert(d, seq=None, source="wait", say=print):
     if c["notify"].get("enabled") is False:
         say("alert: notify.enabled is false")
         return 0
-    send_step(c, "alert", open_waits(scan(now)), say=lambda o, t: say(f"alert: {t}"))
-    if not c["error"]:  # a new seq cancels the receipt of the one before it
-        for line in process_cancels(d, c["notify"]):
-            say(f"alert: {line}")
+    if held(d, st, c["notify"], now):
+        with Ledger(d) as L:  # an older wait's receipt goes to the cancels list; nothing is claimed
+            L.at_seq(st, seq)
+        cancel_parked(c, say)
+        if ensure_hold(d):
+            say(f"alert: seq {seq} is held: a session watches this worker")
+            return 0
+    waits = open_waits(scan(now))
+    for w in waits:
+        if w["dir"].resolve() == d:  # it is being alerted, so it counts in the queue line
+            w["held"] = False
+    out = {}
+    send_step(c, "alert", waits, out=out, say=lambda o, t: say(f"alert: {t}"))
+    w = wait_info(d, st, now)
+    if w and st.get("fleet") and c["kind"] == "question" and hold_limit(c["notify"]):  # a hold can make it late
+        cover(c, w["age"], out, note=False)
+    cancel_parked(c, say)
     return 0
+
+
+def cancel_parked(c, say):
+    if not c["error"]:  # a new seq cancels the receipt of the one before it
+        for line in process_cancels(c["dir"], c["notify"]):
+            say(f"alert: {line}")
+
+
+def cover(c, age, alerted, note=True):
+    """The alert took the place of the ladder step already due: on each channel it went (or is held) for, that step
+    counts as passed. `note`: say so in state.json and the events too."""
+    due = [m for m in kind_policy(c["notify"], c["kind"])["ladder"] if m <= age]
+    if not due:
+        return
+    step = str(max(due))
+    for ch, o in alerted.items():
+        if o in ("ok", "held") and claim(c["dir"], c["seq"], c["task"], step, ch, hold=True)[0] == "held" and note:
+            record(c, step, ch, "skipped: covered by the alert", None)
 
 
 def alert(task_dir, seq=None, source="wait"):
@@ -874,6 +1237,24 @@ def alert(task_dir, seq=None, source="wait"):
         cmd_alert(task_dir, seq, source, say=lambda *_: None)
     except Exception:
         pass
+
+
+def cmd_relay(path, say=print):
+    """The session asks Jorge the question `path` belongs to: end the hold and send that wait's alert."""
+    if _off():
+        return 0
+    p = Path(path).resolve()
+    d = next((x for x in (p, *p.parents) if (x / "state.json").is_file()), None)
+    st = read_state(d) if d else None
+    if not st:
+        say(f"relay: no task folder at or above {path}")
+        return 1
+    seq = _int(st.get("wait_seq"))
+    if not waits_on(st, seq):
+        say(f"relay: {st.get('task')} waits on nothing")
+        return 0
+    _mark(d, seq, "relayed")
+    return cmd_alert(d, seq, say=say)
 
 
 def cmd_close(d, seq, say=print):
@@ -956,6 +1337,8 @@ def catch_up(c, waits, hold, say):
 
 
 def tick_wait(c, w, waits, say):
+    if w.get("held"):
+        return 0
     notify, kind, age = c["notify"], w["kind"], w["age"]
     pol = kind_policy(notify, kind)
     sent = 0
@@ -968,12 +1351,10 @@ def tick_wait(c, w, waits, say):
                           say=lambda o, t: said(say, c, "emergency", o, t))
     caught = catch_up(c, waits, hold, say) if pol["alert"] else {}  # alert off: no alert step, the ladder still runs
     sent += sum(1 for o in caught.values() if o == "ok")
+    cover(c, age, caught)  # the alert took this tick's place: the due step counts as passed
     due = [m for m in pol["ladder"] if m <= age]
     if due:
         step = str(max(due))
-        for ch, o in caught.items():  # the alert took this tick's place: the due step counts as passed
-            if o in ("ok", "held") and claim(c["dir"], c["seq"], c["task"], step, ch, hold=True)[0] == "held":
-                record(c, step, ch, "skipped: covered by the alert", None)
         sent += send_step(c, step, waits, age, hold=hold, skip=set(caught), say=lambda o, t: said(say, c, step, o, t))
     sent += retries(c, waits, age, quiet, say)
     return sent
@@ -1125,7 +1506,7 @@ def send_digest(waits, notify, channel, now, say, key=None, events=None):
     date = now.strftime("%Y-%m-%d")
     if not digest_claim(date, key):
         return 0
-    live = [w for w in waits if not w["dismissed"]]
+    live = [w for w in waits if not w["dismissed"] and not w.get("held")]
     events = [e for e in (held_events(now) if events is None else events) if key not in e.get("listed", [])]
     if not live and not events:  # nothing to say at the first tick of the day: no digest, and the day's claim is spent
         digest_finish(date, key, {"ok": True, "final": True, "reason": "", "receipt": None})
@@ -1320,6 +1701,8 @@ def main(argv=None):
     x = sp.add_parser("preview", parents=[common]); x.add_argument("dir")
     x = sp.add_parser("list", parents=[common]); x.add_argument("--json", action="store_true")
     x = sp.add_parser("dismiss", parents=[common]); x.add_argument("task")
+    x = sp.add_parser("relay", parents=[common]); x.add_argument("path")
+    x = sp.add_parser("hold", parents=[common]); x.add_argument("dir"); x.add_argument("--seq", type=int, required=True)
     a = p.parse_args(argv)
     write_runner()
     _AT = a.at
@@ -1336,6 +1719,10 @@ def main(argv=None):
             return cmd_preview(a.dir)
         if a.cmd == "list":
             return cmd_list(a.json)
+        if a.cmd == "relay":
+            return cmd_relay(a.path)
+        if a.cmd == "hold":
+            return cmd_hold(a.dir, a.seq)
         return cmd_dismiss(a.task)
     except Exception as e:
         print(f"tempo_notify: {a.cmd}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)

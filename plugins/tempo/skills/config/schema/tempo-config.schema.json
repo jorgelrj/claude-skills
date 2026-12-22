@@ -276,6 +276,7 @@
       "description": "Alerts when a run waits on you: the desktop banner, Pushover and Slack. The four secrets (pushover.user_key, pushover.app_token, slack.webhook_url, slack.bot_token) never go in a committed file: put each in .tempo/config.local.yaml or an env var, or keep a shared Slack target as a named destination under slack_destinations in ~/.config/tempo/notify.yaml and name it in a repo with slack.destination. The user notify file holds the other keys of this block at its top level, plus slack_destinations; its top-level slack block is read as the destination named default.",
       "properties": {
         "enabled": {"type": "boolean", "description": "false: no alert is sent at all."},
+        "session_hold_minutes": {"type": "integer", "minimum": 0, "description": "How long the question of a fleet or campaign worker is held back while a watching session can relay it, before it alerts. 0 turns holding off."},
         "tick_minutes": {"type": "integer", "minimum": 1, "description": "How often the scheduled check for due reminders runs."},
         "quiet_hours": {
           "oneOf": [

@@ -187,6 +187,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.limit_max_waits` | machine | default |  |
 | `campaign.limit_pause_running` | machine | default | at a usage window's LIMIT, pause running nodes and resume them at the reset |
 | `notify.enabled` | machine | default |  |
+| `notify.session_hold_minutes` | machine | default | minutes a worker's question waits for a watching session before it alerts (0 = off) |
 | `notify.tick_minutes` | machine | default |  |
 | `notify.quiet_hours` | machine | default |  |
 | `notify.stale_after_days` | machine | default |  |

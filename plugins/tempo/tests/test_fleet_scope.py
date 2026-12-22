@@ -261,7 +261,8 @@ class FleetScope(test_fleet.Base):
         def poll(folder, **kw):
             os.chdir(folder)
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), mock.patch.object(fleet.time, "sleep"):
+            # the fleet's own `time` only: a subprocess wait calls the global `time.sleep` too
+            with contextlib.redirect_stdout(out), mock.patch.object(fleet, "time", mock.Mock(wraps=fleet.time, sleep=mock.Mock())):
                 self.assertEqual(fleet.watch(**kw), 0)
             return out.getvalue()
 

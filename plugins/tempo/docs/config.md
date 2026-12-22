@@ -85,6 +85,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | Key | Default | Sets |
 |---|---|---|
 | `notify.enabled` | `true` | `false`: no alert is sent at all |
+| `notify.session_hold_minutes` | 10 | minutes a fleet or campaign worker's question is held while a session watches it, before it alerts by itself; `tempo_notify.py relay` alerts at once. `0`: nothing is held |
 | `notify.tick_minutes` | 5 | how often the scheduled check for due reminders runs |
 | `notify.quiet_hours` | `null` | `{start: "22:00", end: "07:00"}`, local time, may cross midnight: Pushover and Slack hold sends inside it, the desktop banner is silent; the digest goes out after `end` |
 | `notify.stale_after_days` | 3 | a wait open longer than this gets no reminders; the digest lists it as stale |

@@ -403,13 +403,18 @@ def tell(rec, status, text, title=None):
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
         return rec
+    parent_held = False
     if (rec.get("fleet") or {}).get("notify", True) and os.environ.get("TEMPO_FLEET_NOTIFY") != "0":
         st = task_state(rec) if status == "WAITING" else None
         tempo_notify._SETTINGS.clear()  # the supervisor lives for hours: a failed or old settings read must not stay
         if st and st.get("status") == "WAITING-ON-JORGE":
             tempo_notify.alert(task_dir(rec), st.get("wait_seq"), source="fleet")
+        elif status == "WAITING" and tempo_notify.all_held([(f, cs.get("wait_seq")) for f, cs in child_waits(st)]):
+            parent_held = True  # not marked as told: once a hold ends, the next report sends the banner
         else:
             tempo_notify.event(rec, status, text, title) if title else tempo_notify.event(rec, status, text)
+    if parent_held:
+        return rec
     return update(rec["key"], notified=mark) or rec
 
 
@@ -1737,6 +1742,17 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
     # question this answer is for. Remember which one, so it is neither reported nor answered twice.
     # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
     st = task_state(rec)
+    # a session pick answers the one question the worker has open; read before the words are in, as its resume clears it
+    picked = tempo_notify.question_waits(rec.get("task_dir")) \
+        if (words or "").startswith(tempo_notify.SESSION_PICK.rstrip()) else []
+
+    def silence():
+        if len(picked) == 1:
+            tempo_notify.answered(*picked[0], cancel=False)
+
+    def hush():  # after the record is saved: the cancel is a network call, and the worker's resume reads the record
+        if len(picked) == 1:
+            tempo_notify.cancel_emergency(*picked[0])
     # #245: words that open with `retry:` are a note (the campaign's retry), never the answer to an open question
     note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
     answer_words = None if note else words
@@ -1801,9 +1817,12 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                 log(rec["key"], f"sent: {message[:200]}")
                 # with no task folder only a look that sees the session work says RUNNING
                 unseen = dict(status="STARTING", ended=None) if no_folder(rec, st) else dict(status="RUNNING")
-                return recorded(dict(**unseen, reason=None, limit_until=None, last_working=now(), notified=None,
-                                     answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
-                                     answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now(), **pausing))
+                silence()
+                out = recorded(dict(**unseen, reason=None, limit_until=None, last_working=now(), notified=None,
+                                    answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
+                                    answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now(), **pausing))
+                hush()
+                return out
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
@@ -1812,7 +1831,11 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                   limit_wake=None, sent_at=None, **pausing)
     if rec.get("status") == "PAUSED":
         fields["reason"] = None  # a relaunch keeps its reason until the run starts: not `paused by ...`
-    return recorded(fields, only_from, relaunch=True)
+    out = recorded(fields, only_from, relaunch=True)
+    if out.get("pending") == relaunch:  # else another writer's record stands: nothing was recorded for relaunch
+        silence()
+        hush()
+    return out
 
 
 def wait_pr(st):
@@ -1862,6 +1885,9 @@ def stop_for_jorge(rec, st, ended=False, again=False):
             return cur
         cur.update(status="WAITING", reason=reason, limit_until=None, updated=now())
         _save(cur)
+    if again:
+        for folder, _ in tempo_notify.question_waits(task_dir(cur)):
+            tempo_notify.unsilence(folder)
     tell(cur, "WAITING", line)
     return cur
 
@@ -2820,12 +2846,16 @@ def watch_step(seen, since, mine=None):
     with Locked("watch"):
         shared = session_file().get("seen") or {}
     others = set()
+    tempo_notify._SETTINGS.clear()  # the watcher lives for hours: each poll judges a hold by the settings of now
     for rec in recs:
         key = rec["key"]
         st = task_state(rec) if rec.get("cwd") else None
         status = shown_status(rec)
         sig = watch_sig(rec, st, status)
         live = live or status not in ENDED
+        if status not in ENDED and st:
+            for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
+                tempo_notify.ensure_hold(folder)
         if started_here(rec):
             if shared.get(key) != sig:
                 got = worker_lines(rec, st, status) if tells(status) else []
@@ -2889,7 +2919,8 @@ def watch(once=False, max_s=None):
                 w = watch_file()
                 if "since" not in w:
                     w.update(new_watch())
-                w.update(pid=me, beat=now())
+                w.update(pid=me, beat=now(), session=session_id(), repo_id=repo_id(here()))
+                w.pop("handed", None)  # this watcher runs: an earlier one's mark says nothing now
                 _save_watch(w)
             break
         except tempo_os.Unreadable as e:
@@ -2944,6 +2975,8 @@ def watch(once=False, max_s=None):
                 end = f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching"
             if end is not None:
                 w.update(pid=None, beat=None)  # from now on start, answer and resume say no watcher runs
+                if end == "":  # `--wait` printed a change: its session still reads it for one time limit
+                    w["handed"] = now()
             _save_watch(w)
         if end is not None:
             if end:

@@ -523,7 +523,8 @@ class Notify(Base):
         p.start()
         self.addCleanup(p.stop)
         import tempo_notify
-        for q in (mock.patch.dict(tempo_notify._SETTINGS, clear=True), mock.patch.dict(tempo_notify._REPOS, clear=True)):
+        for q in (mock.patch.dict(tempo_notify._SETTINGS, clear=True), mock.patch.dict(tempo_notify._REPOS, clear=True),
+                  mock.patch.dict(tempo_notify._GOOD, clear=True)):
             q.start()
             self.addCleanup(q.stop)
 
@@ -537,6 +538,128 @@ class Notify(Base):
             return []
         rows = [json.loads(x) for x in self.log.read_text().splitlines() if x.strip()]
         return [r for r in rows if r["path"] == "/1/messages.json"]
+
+    # ---- a question a watching session relays
+    def held_worker(self, key="K-1", watched=True, question="esc-1.md", **fields):
+        extra = {"TEMPO_NOTIFY_HOLD_POLL": "0.1"}
+        self.env.update(extra)
+        os.environ.update(extra)
+        d = self.task(key)
+        (d / question).write_text("# Escalation\n\n## 1 Question\nWhich?\n")
+        self.state("wait", d, question)
+        rec = self.record(key, task=d.name, task_dir=str(d), terminal="t1", status="WAITING", started_by="S1",
+                          repo_id=str(self.repo / ".git"), **fields)
+        if watched:
+            self.watched()
+        self.addCleanup(shutil.rmtree, self.repo / ".tempo", True)  # a hold timer exits once its task is gone
+        return d, rec
+
+    def watched(self):
+        tempo_fleet.write_memory(tempo_fleet.home() / "watcher.aa.bb.state",
+                                 {"pid": os.getpid(), "beat": time.time(), "session": "S1"})
+
+    def terminal(self):
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "down": False, "terms": {"t1": {
+            "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+            "status": "idle", "turn": 1, "screen": "> "}}}))
+
+    def answered(self, d):
+        import tempo_notify
+        return tempo_notify.peek(d, json.loads((d / "state.json").read_text())).get("answered")
+
+    def test_watched_question_sends_nothing(self):
+        d, rec = self.held_worker()
+        tempo_fleet.tell(rec, "WAITING", "the question")
+        self.assertEqual((self.pushes(), self.notes()), ([], ""))
+
+    def test_unwatched_question_alerts_at_once(self):
+        d, rec = self.held_worker(watched=False)
+        tempo_fleet.tell(rec, "WAITING", "the question")
+        self.assertEqual(len(self.pushes()), 1)
+
+    def test_stalled_alerts_with_a_live_watcher(self):
+        d, rec = self.held_worker()
+        tempo_fleet.tell(rec, "STALLED", "quiet for 45 min")
+        self.assertEqual([r["form"]["message"] for r in self.pushes()], ["quiet for 45 min"])
+
+    def test_session_pick_silences_the_wait(self):
+        import tempo_notify
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        tempo_fleet.wake(rec, tempo_notify.SESSION_PICK + "a", by_you=True)
+        self.assertEqual(self.answered(d), 1)
+        tempo_notify.alert(d)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tempo_notify.cmd_tick()
+        self.assertEqual((self.pushes(), self.notes()), ([], ""))
+
+    def test_the_send_is_recorded_before_the_receipt_is_cancelled(self):
+        import tempo_notify
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        st = json.loads((d / "state.json").read_text())
+        with tempo_notify.Ledger(d) as L:  # an emergency was sent
+            L.at_seq(st, 1)
+            L.data["receipt"] = {"id": "rcQA", "seq": 1, "expire": None}
+            L.save()
+        seen = []
+
+        def cancel(notify, receipt):
+            seen.append((receipt, tempo_fleet.load("K-1").get("wakes_due"), self.answered(d)))
+            return {"ok": True, "final": True, "reason": ""}
+
+        with mock.patch.object(tempo_notify.channels, "cancel_receipt", cancel):
+            tempo_fleet.wake(rec, tempo_notify.SESSION_PICK + "a", by_you=True)
+        self.assertEqual([x[0] for x in self.hc()["sent"]], ["t1"])  # the words went into the live session
+        self.assertEqual(seen, [("rcQA", 1, 1)])
+
+    def test_user_answer_marks_nothing(self):
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        tempo_fleet.wake(rec, "a, the short way", by_you=True)
+        self.assertIsNone(self.answered(d))
+
+    def test_pick_with_two_waiting_children_marks_nothing(self):
+        import tempo_notify
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        self.state("wait", d, "--clear")
+        kids = {}
+        for name in ("T-002", "T-003"):
+            c = self.task("K-1", name)
+            (c / "esc-1.md").write_text("# Escalation\n")
+            self.state("wait", c, "esc-1.md")
+            kids[name] = {"folder": str(c)}
+        st = json.loads((d / "state.json").read_text())
+        st.update(flow="WORKSPACE", children=kids)
+        (d / "state.json").write_text(json.dumps(st))
+        tempo_fleet.wake(rec, tempo_notify.SESSION_PICK + "a", by_you=True)
+        for k in kids.values():
+            self.assertIsNone(self.answered(Path(k["folder"])))
+
+    def test_a_question_reported_again_alerts(self):
+        import tempo_notify
+        d, rec = self.held_worker(watched=False)
+        tempo_notify.answered(d, 1)
+        st = json.loads((d / "state.json").read_text())
+        tempo_fleet.stop_for_jorge(rec, st, again=True)
+        self.assertIsNone(self.answered(d))
+        self.assertEqual(len(self.pushes()), 1)
+
+    def test_parent_banner_is_skipped_while_children_are_held(self):
+        d, rec = self.held_worker()
+        self.state("wait", d, "--clear")
+        c = self.task("K-1", "T-002")
+        (c / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", c, "esc-1.md")
+        st = json.loads((d / "state.json").read_text())
+        st.update(flow="WORKSPACE", children={"a": {"folder": str(c)}})
+        (d / "state.json").write_text(json.dumps(st))
+        tempo_fleet.tell(rec, "WAITING", "the child's question")
+        self.assertEqual((self.pushes(), self.notes()), ([], ""))
+        (tempo_fleet.home() / "watcher.aa.bb.state").unlink()
+        tempo_fleet.tell(tempo_fleet.load("K-1"), "WAITING", "the child's question")
+        self.assertIn("TEMPO fleet K-1", self.notes())
 
     def test_each_fleet_send_reads_the_settings_again(self):
         # the supervisor lives for hours: a failed read of the settings, or an old one, must not stay
@@ -3115,7 +3238,10 @@ class Watch(Base):
             steps.pop(0)()
 
         out = io.StringIO()
-        with mock.patch.object(tempo_fleet.time, "sleep", side_effect=sleep), contextlib.redirect_stdout(out):
+        # the fleet's own `time` only: the global `time.sleep` is also what a subprocess wait (repo_id's git) calls
+        clock = mock.Mock(wraps=tempo_fleet.time)
+        clock.sleep.side_effect = sleep
+        with mock.patch.object(tempo_fleet, "time", clock), contextlib.redirect_stdout(out):
             code = tempo_fleet.watch(**kw)
         self.assertEqual(code, 0)
         return out.getvalue().splitlines()
@@ -3251,6 +3377,74 @@ class Watch(Base):
                          f"NOTIFY: the fleet watcher (pid {os.getpid()}) reports A-1's next change; nothing to start")
         tempo_fleet._save_watch({"pid": os.getpid(), "beat": time.time() - 600, "since": 0, "seen": {}})
         self.assertEqual(tempo_fleet.rearm_line("A-1"), NO_WATCHER)  # a watcher that stopped beating is gone
+
+    def poll_waiting(self, **env):
+        d = self.worker("A-1", "T-001")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.set("A-1", status="WAITING")
+        import tempo_notify
+        spawned = []
+        with mock.patch.dict(os.environ, env), mock.patch.dict(tempo_notify._SETTINGS, clear=True), \
+                mock.patch.dict(tempo_notify._GOOD, clear=True), \
+                mock.patch.object(tempo_notify.tempo_os, "spawn", lambda args, **kw: spawned.append(args)):
+            os.environ.pop("TEMPO_NOTIFY", None)
+            os.environ.update(env)
+            tempo_fleet.watch_step({}, 0)
+        return d, spawned
+
+    def test_poll_restarts_a_missing_hold_timer(self):
+        d, spawned = self.poll_waiting()
+        self.assertEqual([a[2:] for a in spawned], [["hold", str(d), "--seq", "1"]])
+
+    def test_poll_starts_no_timer_for_a_wait_that_never_alerts(self):
+        self.config("notify:\n  kinds: {question: {alert: false}}\n")
+        d, spawned = self.poll_waiting()
+        self.assertEqual(spawned, [])
+
+    def test_a_changed_setting_counts_at_the_next_poll(self):
+        d = self.worker("A-1", "T-001")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.set("A-1", status="WAITING")
+        import tempo_notify
+        spawned = []
+        with mock.patch.dict(os.environ), mock.patch.dict(tempo_notify._SETTINGS, clear=True), \
+                mock.patch.dict(tempo_notify._GOOD, clear=True), \
+                mock.patch.object(tempo_notify.tempo_os, "spawn", lambda args, **kw: spawned.append(args)):
+            os.environ.pop("TEMPO_NOTIFY", None)
+            for alert, timers in (("false", 0), ("true", 1), ("false", 1)):
+                self.config(f"notify:\n  kinds: {{question: {{alert: {alert}}}}}\n")
+                tempo_fleet.watch_step({}, 0)
+                self.assertEqual(len(spawned), timers, f"alert {alert}")
+
+    def test_a_failed_read_at_a_poll_keeps_the_last_settings(self):
+        d = self.worker("A-1", "T-001")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.set("A-1", status="WAITING")
+        import tempo_notify
+        spawned = []
+        self.config("notify:\n  kinds: {question: {alert: false}}\n")
+        with mock.patch.dict(os.environ), mock.patch.dict(tempo_notify._SETTINGS, clear=True), \
+                mock.patch.dict(tempo_notify._GOOD, clear=True), \
+                mock.patch.object(tempo_notify.tempo_os, "spawn", lambda args, **kw: spawned.append(args)):
+            os.environ.pop("TEMPO_NOTIFY", None)
+            tempo_fleet.watch_step({}, 0)
+            with mock.patch.object(tempo_notify.tempo_procs, "cfg", side_effect=RuntimeError("config does not parse")):
+                tempo_fleet.watch_step({}, 0)
+        self.assertEqual(spawned, [])
+
+    def test_wait_that_printed_still_covers(self):
+        self.record("A-1", status="WAITING", reason="a question")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1"}):
+            self.run_watch([], once=True)
+            w = tempo_fleet.watch_file()
+            self.assertEqual((w["session"], w["repo_id"], w["pid"]),
+                             ("S1", tempo_fleet.repo_id(str(self.repo)), None))
+            self.assertAlmostEqual(w["handed"], time.time(), delta=30)
+            self.run_watch([], max_s=0.000001)  # nothing new: it ends for another reason
+            self.assertNotIn("handed", tempo_fleet.watch_file())
 
     def test_the_command_line(self):
         self.record("A-1", status="WAITING", reason="a question")
