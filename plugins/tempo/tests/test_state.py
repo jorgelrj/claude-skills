@@ -277,6 +277,9 @@ class Overlap(Base):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
 
+    def report(self, head, name="integration.md"):
+        self.write(name, f"## 4 Verification\n- `t`: exit 0, run 1, TREE {head} clean AT /x\n")
+
     def start(self, head="a" * 40):
         self.init()
         self.state("set", "--stage", "INTEGRATE")
@@ -303,6 +306,7 @@ class Overlap(Base):
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("tempo_state:", r.stderr, args)
         self.assertTrue((self.d / "findings-r1.md").exists())
+        self.report("a" * 40)
         self.state("log", "INTEGRATE", "integration.md", "PASS", "--to", "REVIEW")
         self.assertNotIn("overlap", self.json())
         self.state("log", "REVIEW", "findings-r1.md", "PASS", "--to", "QA")
@@ -330,6 +334,7 @@ class Overlap(Base):
         self.assertEqual(self.counters(), (2, True))
         self.state("overlap", "--head", "c" * 40)
         self.round_ran()
+        self.report("c" * 40)
         self.state("log", "INTEGRATE", "integration.md", "PASS", "--to", "REVIEW")
         self.assertEqual(self.counters(), (2, False))
 
@@ -343,6 +348,43 @@ class Overlap(Base):
         self.assertEqual(self.counters(), (0, False))
         self.assertIn("STATE:", self.review_round())  # counts afresh: nothing reused from the voided one
         self.assertEqual(self.counters(), (1, False))
+
+
+    def refused(self, *args):
+        r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, (args, r.stdout, r.stderr))
+        self.assertIn("tempo_state:", r.stderr, args)
+
+    def test_an_ended_and_revived_task_keeps_the_open_integrate(self):
+        for end in (("drop", "--why", "x"), ("set", "--status", "FAILED"), ("set", "--status", "ABORTED")):
+            self.d = self.tmp / "repo" / ".tempo" / f"T-{end[-1]}"
+            self.start()
+            self.state(*end)
+            self.state("set", "--status", "RUNNING")
+            self.assertIn("overlap", self.json(), end)
+            self.refused("set", "--stage", "SHIP")
+            self.refused("log", "REVIEW", "findings-r1.md", "PASS")
+
+    def test_only_a_report_of_the_open_head_passes_it(self):
+        self.start()
+        self.refused("log", "INTEGRATE", "integration.md", "PASS")  # no report
+        self.report("b" * 40)  # an earlier round's
+        self.refused("log", "INTEGRATE", "integration.md", "PASS")
+        self.report("a" * 40, "integration-docs-1.md")
+        self.refused("log", "INTEGRATE", "integration-docs-1.md", "PASS")
+        self.write("integration.md", "## 4 Verification\n- NIL\n")  # names no head
+        self.refused("log", "INTEGRATE", "integration.md", "PASS")
+        self.assertIn("overlap", self.json())
+        self.report("a" * 12)  # a short sha of the same head
+        self.state("log", "INTEGRATE", "integration.md", "PASS")
+        self.assertNotIn("overlap", self.json())
+
+    def test_an_open_integrate_holds_back_a_build_and_a_pr(self):
+        self.start()
+        self.refused("set", "--stage", "BUILD")
+        self.refused("log", "BUILD", "report-01.md", "PASS", "--to", "BUILD")
+        self.refused("set", "--pr", "https://example.test/o/r/pull/1")
+        self.assertNotIn("SHIP", (self.d / "state.md").read_text())
 
 
 class Critical(Base):

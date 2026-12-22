@@ -50,6 +50,44 @@ class RefusedWriteTest(unittest.TestCase):
         self.assertIn("document-standard §7", rule)
 
 
+class Overlap(unittest.TestCase):
+    """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
+
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1]
+        self.skill = (root / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
+        self.rules = self.skill.split("#### 3.9.1 ")[1].split("### 3.10 ")[0]
+        self.reviewer = (root / "agents" / "reviewer.md").read_text(encoding="utf-8")
+
+    def step(self, start):
+        return next(x for x in self.rules.splitlines() if x.startswith(start))
+
+    def test_another_head_stops_the_old_agents_and_logs_the_pass(self):
+        six = self.step("6. ")
+        self.assertLess(six.index("stop what runs on H"), six.index("overlap <dir> --head <that head>"))
+        self.assertIn("log the PASS", six)
+
+    def test_a_red_integrate_stops_runs_and_says_what_comes_next(self):
+        seven = self.step("7. ")
+        for words in ("<run> stop <ID>", "agent <dir> done <agent id>", "teardown --worktree", "--next"):
+            self.assertIn(words, seven)
+
+    def test_a_resume_waits_on_the_run_it_may_still_have(self):
+        resume = self.step("A resume with")
+        for words in ("<run> status", "never start a second integrate", "-qa"):
+            self.assertIn(words, resume)
+        self.assertNotIn("dies with its session", self.rules)
+        self.assertIn("run <ID>", self.step("3. "))
+
+    def test_the_script_rule_names_the_second_call(self):
+        self.assertIn("the full call after its `--merge-only`", self.skill)
+        self.assertIn("INTEGRATE: AGENT", self.step("3. "))
+
+    def test_a_reviewer_is_told_the_integrate_shares_its_tree(self):
+        self.assertIn('integrate=RUNNING on <H>', self.step("3. "))
+        self.assertIn("integrate=RUNNING", self.reviewer)
+
+
 if __name__ == "__main__":
     unittest.main()
 
