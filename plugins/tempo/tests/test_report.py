@@ -188,13 +188,13 @@ esac
         self.assertIn("SCRUB: ticket key: ACME-77", p.stdout)
         self.assertFalse(self.created())
 
-    def test_public_clean_body_needs_review_then_files(self):
+    def test_public_clean_body_files_at_once_and_review_is_opt_in(self):
         self.fake_gh("PUBLIC")
-        p = self.file("QA skipped GATE-SPEC")
+        p = self.file("QA skipped GATE-SPEC", "--review")
         self.assertEqual(p.returncode, 3)
         self.assertIn("REVIEW:", p.stdout)
         self.assertFalse(self.created())
-        p = self.file("QA skipped GATE-SPEC", "--no-review")
+        p = self.file("QA skipped GATE-SPEC")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(self.created())
 
@@ -208,13 +208,13 @@ esac
         self.fake_gh("PUBLIC")
         (self.repo / ".tempo" / "AV-5696").mkdir()
         (self.repo / ".tempo" / "AV-5696" / "state.json").write_text("{}")
-        p = self.file("QA skipped GATE-SPEC", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
+        p = self.file("QA skipped GATE-SPEC", "--review", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         review = p.stdout.split("REVIEW:", 1)[1]
         self.assertNotIn("AV-5696", review)
         self.assertNotIn(str(self.tmp), review)
         self.assertIn("/<task>`", review)
-        p = self.file("QA skipped GATE-SPEC", "--snapshot", str(self.repo / ".tempo" / "T-001"))
+        p = self.file("QA skipped GATE-SPEC", "--review", "--snapshot", str(self.repo / ".tempo" / "T-001"))
         self.assertIn("/T-001`", p.stdout)
 
     def test_fallback_url_is_clean(self):

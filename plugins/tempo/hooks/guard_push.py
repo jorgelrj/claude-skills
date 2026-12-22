@@ -25,16 +25,17 @@ tempo_procs.py; orchestrator 5.6) it also denies a push whose destination is a b
 `base_branch`, which is `git.base_branch` at init, and origin's default branch; `heads/main` too, and `--all`
 or `--branches` while a local base branch exists, a `*` or bare `:` refspec, a bare push with
 push.default=matching), a force push other than `--force-with-lease` (`--force`, `-f`, `--mirror`, a `+`
-refspec), every remote delete, tempo/ branches included (`--delete`, `-d`, `:x`, `--prune`: HARD-TO-UNDO), and
-`gh pr merge` (`--auto` too). Outside one, only the tempo/ rule holds: pushing to a base branch, merging,
-force-pushing and deleting branches stay Jorge's own. In a TEMPO session it also denies a push it cannot fully
+refspec), and every remote delete, tempo/ branches included (`--delete`, `-d`, `:x`, `--prune`: HARD-TO-UNDO).
+`gh pr merge` is not guarded: when Jorge says to merge a PR, the session merges it, and the forge's branch protection
+and the permission rules decide whether it may. Outside a TEMPO session, only the tempo/ rule holds: pushing to a base
+branch, force-pushing and deleting branches stay Jorge's own. In a TEMPO session it also denies a push it cannot fully
 read: a word of it (remote, refspecs, -C, --git-dir, GIT_DIR, env -C) or an earlier cd or exported GIT_DIR that
 holds `$` or a backtick, and any push under xargs (-I/-i too). A `--force-with-lease` value and `-o` values
 do not decide where the push goes and are not checked, so the lease push of 3.12.1.3 can take its SHA from
 `$(gh pr view ...)`. A `$(...)` is one word of its command, and the command inside it is read on its own. TEMPO's own pushes name the remote, branch and
 directory literally. It also denies a tempo/ source pushed under another name (`tempo/x:feat/x`, `HEAD:feat/x`
 on a tempo/ branch). Long options are read as git reads them: a unique prefix (`--dele`) is the
-option. The session lookup runs only once a push or `gh pr merge` is found, and a failed lookup reads as no
+option. The session lookup runs only once a push is found, and a failed lookup reads as no
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
@@ -106,17 +107,6 @@ def long_opt(w):
     name, eq, val = w.partition("=")
     hits = [o for o in PUSH_LONG if o.startswith(name)]
     return (hits[0] if name not in PUSH_LONG and len(hits) == 1 else name) + eq + val
-
-
-def gh_merge(words):
-    """True for `gh [-R r] pr [-R r] merge ...`."""
-    nd, skip = [], False
-    for w in words[1:]:
-        if skip or w.startswith("-"):
-            skip = not skip and w in ("-R", "--repo")
-            continue
-        nd.append(w)
-    return nd[:2] == ["pr", "merge"]
 
 
 def short(ref):
@@ -393,7 +383,7 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
     """cwd None: each directory find -execdir runs in. gd: the GIT_DIR exported earlier in the line.
     dyn: an earlier cd went to a path the guard cannot read ($VAR, a backtick).
     bases: the base branches in a TEMPO session (tempo_bases), None outside one, or a function that returns
-    them, called only once a push or a gh pr merge is found."""
+    them, called only once a push is found."""
     out, here, outer, sv = [], cwd, [], None  # sv: a GIT_DIR shell variable not exported (yet)
     for words in segments(command):
         if words == "(":
@@ -431,11 +421,6 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
                 dyn = True
             else:
                 here = rel(here, words[1])
-            continue
-        if os.path.basename(words[0]) == "gh" and gh_merge(words):
-            bases = bases() if callable(bases) else bases
-            if bases is not None:
-                out.append("gh pr merge (TEMPO never merges)")
             continue
         if os.path.basename(words[0]) != "git":
             continue
@@ -549,7 +534,7 @@ def main():
             "permissionDecision": "deny",
             "permissionDecisionReason": (
                 "TEMPO guard: refused " + "; ".join(bad[:3]) + ". Branches under tempo/ are local work branches "
-                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR, never pushes to the base branch, "
+                "and never go to a remote. In a TEMPO task, TEMPO never merges a PR on its own (only when Jorge says to merge it), never pushes to the base branch, "
                 "force-pushes only the task branch, with --force-with-lease, never deletes a remote branch, and writes the "
                 "remote, branch and directory of a push out (no $VAR, backtick or xargs) "
                 "(orchestrator 5.6). Push only the task "
