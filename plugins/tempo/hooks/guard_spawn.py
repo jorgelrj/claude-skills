@@ -65,6 +65,12 @@ WATCH = re.compile(r"""[^;&|`$()<>\n]*(?:tempo_state\.py["']?\s+watch|tempo_ci\.
 KILLS = re.compile(r"(^|[;&|(\n`])\s*(sudo\s+|xargs\s+(-\S+\s+)*)?(pkill|killall)(\s|$)|\bkill\b[^;&|]*(\$\(|`)\s*pgrep\b|\bpgrep\b[^;&]*\|\s*xargs\b[^;&|]*\bkill\b")
 
 
+def quoted_parens_hidden(command):
+    """command with the parentheses inside quotes replaced: a quoted `Program Files (x86)` interpreter is a path, not
+    a subshell."""
+    return QUOTED.sub(lambda m: m[0].replace("(", "_").replace(")", "_"), command)
+
+
 def detaches(command):
     if WORDS.search(command):
         return True
@@ -610,7 +616,7 @@ def main():
             # fleet and campaign watchers (`tempo_fleet.py` or `tempo_campaign.py status --wait`/`--watch`) run as
             # background Bash commands; only when one is the whole command. Their supervisors are spawned by the
             # scripts, not by a Bash command.
-            if bg and not detaches(command) and WATCH.fullmatch(command.strip()):
+            if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
                 return 0
         sys.path.insert(0, SCRIPTS)
         import tempo_procs

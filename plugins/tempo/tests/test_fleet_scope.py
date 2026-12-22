@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -300,6 +301,7 @@ class FleetScope(test_fleet.Base):
             self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", sid="Z"), folder)
             self.assertIn("K-9  RUNNING", self.fleet_from(folder, "status", "K-9", sid="Z"), folder)
         self.assertIn("SENT: K-9", self.fleet_from(repo, "resume", "K-9", "--", "go", sid="Z"))
+        self.until("K-9", {"RUNNING"})  # with no task folder it is STARTING until a look sees it work (#281)
         self.assertIn("SENT: K-9", self.fleet_from(repo, "answer", "K-9", "--", "go", sid="Z"))
         _, log = self.watcher(spelt, "Z")
         self.fleet_from(repo, "stop", "K-9")
@@ -470,7 +472,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         line = [x for x in out.splitlines() if x.startswith("NOTIFY:")]
         self.assertEqual(line, [f"NOTIFY: K-1 belongs to {self.other}: run the fleet watcher from there with the "
                                 "Monitor tool (timeout_ms at its maximum; arm it again when it expires or exits): "
-                                f"python3 {FLEET} status --watch"])
+                                + shlex.join([sys.executable, str(FLEET), "status", "--watch"])])
 
     def test_start_on_a_key_live_in_another_project_says_to_pick_another(self):
         self.worker(self.other, "THEIR-1")

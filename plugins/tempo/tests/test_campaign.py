@@ -5,7 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 
 The fake fleet (TEMPO_CAMPAIGN_FLEET) keeps its records in the JSON file $FAKE_FLEET_STATE: `records` (key ->
-record, in fleet's shapes), `refuse` (key -> the reason start refuses it), `resume_fails`,
+record, in fleet's shapes), `refuse` (key -> the reason start refuses it), `resume_fails`, `pause_fails`,
 `required_checks` (given to new records) and `now` (the `created` of new records, so a test's clock and the fake's
 agree). Each call's argv goes to $FAKE_FLEET_STATE.calls. Machine signals come from the file $TEMPO_CAMPAIGN_MACHINE.
 """
@@ -14,10 +14,13 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -28,8 +31,10 @@ SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_campaign as tc  # noqa: E402
 REAL_SPAWN = tc.spawn_supervisor  # Base replaces it; the supervisor tests use the real one
+REAL_RESOLVE = tc.resolve_config  # Base replaces it too
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_usage  # noqa: E402
 
 PY = sys.executable
 
@@ -82,14 +87,32 @@ if a[0] == "start":
     save(); print("%s  RUNNING" % key); print("NOTIFY: the fleet watcher runs"); sys.exit(0)
 if r is None:
     sys.stderr.write("tempo_fleet: no worker %s\n" % key); sys.exit(1)
+if a[0] == "pause":
+    if s.get("pause_fails") or r["status"] in ENDED:
+        sys.stderr.write("tempo_fleet: %s cannot be paused\n" % key); sys.exit(1)
+    by = a[a.index("--by") + 1] if "--by" in a else "you"
+    if not r.get("pause"):
+        r["pause"] = {"at": s.get("now") or time.time(), "by": by}
+    elif by == "you":
+        r["pause"]["by"] = by
+    save(); print("%s  %s" % (key, r["status"])); sys.exit(0)
 if a[0] == "resume" and s.get("resume_fails"):
     sys.stderr.write("tempo_fleet: %s cannot be resumed\n" % key); sys.exit(1)
-r["status"] = "ABORTED" if a[0] == "stop" else "RUNNING"
-r["moves"] = r.get("moves", 0) + 1
+if a[0] == "resume" and "--by" in a:  # only its own pause, or a stall with none
+    mine = (r.get("pause") or {}).get("by") == a[a.index("--by") + 1]
+    if r["status"] in ENDED or (r.get("pause") and not mine) or (not r.get("pause") and r["status"] != "STALLED"):
+        print("RESUME: %s not yours; nothing sent" % key); sys.exit(0)
+if a[0] == "resume" and r.get("pause") and r["status"] not in ("PAUSED", "STALLED"):  # not parked: withdrawn
+    r.pop("pause"); save(); print("%s  %s" % (key, r["status"])); sys.exit(0)
+was, r["status"] = r["status"], "ABORTED" if a[0] == "stop" else "RUNNING"
+if a[0] in ("resume", "stop"):
+    r.pop("pause", None)
+r["moves"] = r.get("moves", 0) + (was != r["status"])  # as fleet's _save: status changes only
+r["writes"] = r.get("writes", 0) + 1
 save()
 print("STOP: %s ABORTED" % key if a[0] == "stop" else "%s  RUNNING" % key)
 if a[0] in ("answer", "resume"):
-    if len(a) > 2:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
+    if len(a) > 2 and "--by" not in a:  # words were given: fleet's SENT line, then (unless switched off) its NOTIFY line
         # as fleet's sent_line: the typed text is `/tempo:resume <task> <words>`
         print("SENT: %s %d chars to tmux:t" % (key, len("/tempo:resume %s %s" % (r.get("task") or key, a[-1]))))
     if os.environ.get("TEMPO_FLEET_NOTIFY_LINE") != "0":
@@ -148,6 +171,59 @@ class Base(unittest.TestCase):
                     os.killpg(int(pid), 9)
                 except (OSError, ValueError):
                     pass
+
+    # ---- a worker that waits
+    def ask(self, key):
+        """The worker of `key` stops at a question."""
+        self.wait_as(key, "question")
+
+    def wait_as(self, key, wait):
+        d = self.repo / ".tempo" / key
+        if wait in ("ci-wait", "no-line"):
+            self.fleet_set(key, status="CI-WAIT" if wait == "ci-wait" else "WAITING")
+            return
+        name, stage = {"question": ("esc-1.md", "BUILD"), "gate-pr": ("pr.md", "GATE-PR"),
+                       "merge": ("pr.md", "CI-WAIT"), "review": ("pr.md", "CI-WAIT")}[wait]
+        ts = {"status": "WAITING-ON-JORGE", "stage": stage, "waiting": name}
+        if wait in ("merge", "review"):
+            ts["next"] = ("CI-WAIT: changes requested on o/r#1" if wait == "review"
+                          else "CI-WAIT: green, waiting on merge")
+        self.fleet_set(key, status="WAITING", task_dir=str(d), task_state=ts,
+                       waiting_line=f"TEMPO WAITING: {key} {stage} {d / name}")
+
+    @contextlib.contextmanager
+    def inside(self, match, run, after=False):
+        """Run `run` once inside the first fleet call whose arguments start with `match` (before the call takes
+        effect, or after it)."""
+        real, seen = tc.fleet, []
+
+        def fleet(*args, **kw):
+            if seen or args[:len(match)] != match:
+                return real(*args, **kw)
+            seen.append(1)
+            if after:
+                r = real(*args, **kw)
+                run()
+                return r
+            run()
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", fleet):
+            yield
+        self.assertTrue(seen, match)
+
+    @contextlib.contextmanager
+    def before_write(self, name, run):
+        """Run `run` once just before the first record write made by a function called `name`."""
+        real, seen = tc.update, []
+
+        def update(cid, fn):
+            if not seen and fn.__name__ == name:
+                seen.append(1)
+                run()
+            return real(cid, fn)
+        with mock.patch.object(tc, "update", update):
+            yield
+        self.assertTrue(seen, name)
 
     # ---- the fake fleet
     def fleet_state(self):
@@ -694,19 +770,70 @@ class Admission(Base):
         self.assertEqual(body["counts"]["running"], 1)
         self.assertEqual(body["weight"]["used"], 2)
 
-    def test_an_orphaned_node_that_waited_on_you_holds_no_weight_and_does_not_run(self):
-        # F-1: a node WAITING on a question held nothing before its supervisor died; ORPHANED does not give it weight
-        self.campaign(self.plan([node(x) for x in "ABCD"]), max_weight=4)
+    def test_an_orphaned_node_that_waited_on_you_keeps_weight_and_slot_and_does_not_run(self):
+        for read_first in (True, False):
+            with self.subTest(question_read_first=read_first):
+                cid = f"camp-{int(read_first)}"
+                self.save_fleet({"records": {}})
+                self.cap = 2
+                keys = [f"{k}{int(read_first)}" for k in "ABC"]
+                self.campaign(self.plan([node(k, lane="S") for k in keys], cid=cid), max_weight=10)
+                self.tick(cid)
+                a = keys[0]
+                if read_first:
+                    self.ask(a)
+                    self.tick(cid)
+                    self.assertEqual(self.rec(cid)["nodes"][a]["wait_kind"], "question")
+                self.fleet_set(a, status="WAITING", shown="ORPHANED", terminal="t-A", pid=os.getpid(),
+                               worker_alive=True)
+                self.tick(cid)
+                self.tick(cid)
+                r = self.rec(cid)
+                self.assertEqual(r["nodes"][a]["status"], "ORPHANED")
+                self.assertEqual(r["nodes"][a]["wait_kind"], "question" if read_first else None)
+                self.assertEqual(self.st(keys[2], cid), "READY")
+                body = tc.status_body(cid)["campaigns"][0]
+                self.assertEqual((body["weight"]["used"], body["counts"]["running"]), (2, 1))
+
+    def test_only_a_wait_for_an_answer_holds_weight_and_a_slot(self):
+        for wait, c_starts in (("gate-pr", True), ("merge", True), ("review", True), ("ci-wait", True),
+                               ("no-line", False), ("question", False)):
+            with self.subTest(wait):
+                self.save_fleet({"records": {}})
+                self.cap = 2
+                cid = f"camp-{wait}"
+                keys = [f"{k}-{wait}" for k in "ABC"]
+                self.campaign(self.plan([node(k, lane="S") for k in keys], cid=cid), max_weight=10)
+                self.tick(cid)
+                self.wait_as(keys[0], wait)
+                self.tick(cid)
+                self.tick(cid)
+                self.assertEqual(self.st(keys[2], cid), "RUNNING" if c_starts else "READY")
+                self.assertEqual(tc.status_body(cid)["campaigns"][0]["weight"]["used"], 2)
+
+    def test_a_heavy_node_waiting_on_a_question_keeps_its_weight_but_no_emulator(self):
+        self.campaign(self.plan([node(x, lane="S", heavy=True) for x in "AB"]), max_emulators=1)
         self.tick()
+        self.assertEqual(self.started(), ["A"])
+        self.ask("A")
         self.tick()
-        for k in "AB":
-            self.fleet_set(k, status="WAITING", shown="ORPHANED", terminal=f"t-{k}", pid=os.getpid(), worker_alive=True)
+        self.assertEqual(self.started(), ["A", "B"])
+        self.assertEqual(tc.status_body()["campaigns"][0]["weight"]["used"], 4)
+
+    def test_hold_max_minutes_runs_while_every_held_node_waits_on_you(self):
+        self.campaign(self.plan([node(x, lane="S") for x in "ABD"], [edge("D", "B")]), hold_max_minutes=1)
+        t0 = self.clock
         self.tick()
-        r = self.rec()
-        self.assertEqual((r["nodes"]["A"]["status"], r["nodes"]["A"]["fleet_status"]), ("ORPHANED", "WAITING"))
-        self.assertEqual([k for k in "AB" if tc.holds(r, r["nodes"][k])], [])
-        self.assertEqual(self.started(), ["A", "B", "C", "D"])  # C and D fit: A and B hold no weight
-        self.assertEqual(tc.status_body()["campaigns"][0]["counts"]["running"], 2)  # C and D, not A and B
+        self.assertEqual(sorted(self.started()), ["A", "D"])
+        self.ask("A")
+        self.set_machine(free_pct=1)
+        self.fleet_set("D", status="DONE")
+        self.tick()
+        self.assertNotIn("B", self.started())
+        self.at(t0 + 61)
+        self.tick()
+        self.assertEqual(self.started()[2:], ["B"])
+        self.assertIn("B: fleet start ok (held too long: started anyway)", tc.log_path("camp-1").read_text())
 
     def test_an_orphaned_ci_wait_node_holds_no_weight(self):
         self.campaign(self.plan([node(x) for x in "AB"]), max_weight=2)
@@ -749,11 +876,12 @@ class Admission(Base):
         self.tick()
 
     def test_an_orphaned_limit_node_counts_its_slot_once(self):
-        # F-2: parked at LIMIT, its supervisor died, its session lives: its slot is reserved once, as before the crash
+        # F-2: parked at LIMIT, its supervisor died, its session lives: its slot is counted once, as before the crash
         self.limit_orphans()
         r = self.rec()
         self.assertEqual(r["nodes"]["A"]["status"], "ORPHANED")
-        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+        fl = tc.fleet_records()
+        self.assertEqual(len(tc.slots_taken(r, fl)) - len(tc.slot_records(fl)), 1)
 
     def test_a_full_fleet_of_orphaned_workers_with_one_at_limit_keeps_a_ready_node_waiting(self):
         self.limit_orphans()
@@ -764,7 +892,8 @@ class Admission(Base):
         # a LIMIT worker comes back by design (fleet wakes it at the reset): its old process says nothing
         self.limit_orphans(alive=False)
         r = self.rec()
-        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+        fl = tc.fleet_records()
+        self.assertEqual(len(tc.slots_taken(r, fl)) - len(tc.slot_records(fl)), 1)
         self.assertEqual(self.started(), ["A", "B", "C"])
         self.assertIn("waits for a fleet slot (3 of 3 busy)", self.rec()["nodes"]["D"]["reason"])
 
@@ -807,7 +936,8 @@ class Admission(Base):
         r = self.rec()
         self.assertEqual(r["nodes"]["A"]["status"], "ORPHANED")
         self.assertTrue(tc.holds(r, r["nodes"]["A"]))
-        self.assertEqual(tc.reserved_slots(r, {x["key"]: x for x in tc.fleet_records()}), 1)
+        fl = tc.fleet_records()
+        self.assertEqual(len(tc.slots_taken(r, fl)) - len(tc.slot_records(fl)), 1)
         self.assertEqual(self.started(), ["A", "B", "C"])
         self.assertIn("waits for a fleet slot (3 of 3 busy)", r["nodes"]["D"]["reason"])
 
@@ -830,7 +960,7 @@ class Admission(Base):
         self.assertEqual(r["nodes"]["B"]["reason"], "waits: 1 emulators in use (max 1)")
 
     def test_an_orphaned_record_or_node_follows_its_stored_status(self):
-        # the whole state table: (holds, reserved slots, busy, running) for each stored status and probe
+        # the whole state table: (holds, slots kept beyond the records', busy, running) for each stored status and probe
         rows = [  # name, stored status (None: none kept), reason, expected for a worker that is not gone, and gone
             ("STARTING", "STARTING", "", (True, 0, True, True), (False, 0, False, False)),
             ("RUNNING", "RUNNING", "", (True, 0, True, True), (False, 0, False, False)),
@@ -842,7 +972,7 @@ class Admission(Base):
              (True, 1, False, False)),
             ("STALLED not resumed", "STALLED", "quiet", (False, 0, False, False), (False, 0, False, False)),
             ("QUEUED", "QUEUED", "", (True, 0, False, True), (True, 0, False, True)),
-            ("WAITING", "WAITING", "", (False, 0, False, False), (False, 0, False, False)),
+            ("WAITING", "WAITING", "", (True, 1, False, False), (True, 1, False, False)),
             ("CI-WAIT", "CI-WAIT", "", (False, 0, False, True), (False, 0, False, True)),
         ]
         self.campaign(self.plan([node("A", lane="S")]))
@@ -857,7 +987,8 @@ class Admission(Base):
                         n["worker_alive"] = r["worker_alive"] = {"true": True, "none": None, "false": False}[probe]
                     else:
                         n.pop("worker_alive", None)
-                    got = (tc.holds(rec, n), tc.reserved_slots(rec, {"A": r}), bool(tc.slot_records([r])),
+                    kept = len(tc.slots_taken(rec, [r])) - len(tc.slot_records([r]))
+                    got = (tc.holds(rec, n), kept, bool(tc.slot_records([r])),
                            bool(tc.counts_running(rec, n)))
                     self.assertEqual(got, want)
 
@@ -1374,12 +1505,22 @@ class Failures(Base):
         self.fleet_set("A", status="FAILED", reason="boom")
         self.tick()
         self.assertEqual(self.st("B"), "BLOCKED-BY")
-        out = self.run_main("retry", "camp-1", "B")  # a BLOCKED-BY node: its failed blocker runs again
+        out = self.run_main("retry", "camp-1", "B", "--now")  # a BLOCKED-BY node: its failed blocker runs again
         self.assertIn("retrying A", out)
         self.assertIn("NODE: camp-1/A STARTING", out)
         self.assertEqual(self.st("B"), "PENDING")
         self.assertEqual(self.rec()["nodes"]["A"]["retries"], 0)
         self.run_main("retry", "camp-1", "B", code=1)  # B is PENDING now
+
+    def test_retry_by_default_waits_for_admission_and_unblocks_dependents(self):
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="FAILED", reason="boom")
+        self.tick()
+        out = self.run_main("retry", "camp-1", "B")
+        self.assertIn("NODE: camp-1/A READY it starts when admission lets it", out)
+        self.assertEqual((self.st("A"), self.st("B"), self.calls("resume")), ("READY", "PENDING", []))
+        self.assertEqual(self.rec()["nodes"]["A"]["retries"], 0)
 
     def test_a_tick_during_your_retry_does_not_run_the_node_twice(self):
         self.campaign(self.plan([node("A"), node("B")]))  # B runs on: the campaign stays live
@@ -1397,13 +1538,23 @@ class Failures(Base):
                 self.tick()  # the supervisor's tick lands while fleet resumes the node for you
             return real(*args, **kw)
         with mock.patch.object(tc, "fleet", fleet):
-            self.assertIn("NODE: camp-1/A STARTING", self.run_main("retry", "camp-1", "A"))
+            self.assertIn("NODE: camp-1/A STARTING", self.run_main("retry", "camp-1", "A", "--now"))
         self.assertEqual(len(self.calls("resume")), 1)
         n = self.rec()["nodes"]["A"]
         self.assertEqual((n["status"], n["retries"], n["fleet_created"]), ("STARTING", 0, created))
         self.tick()
         self.assertEqual(self.st("A"), "RUNNING")
         self.assertEqual(self.started(), ["A", "B"])  # never a fresh start over the live worker
+
+    def test_a_tick_runs_your_queued_retry_once(self):
+        self.campaign(self.plan([node("A"), node("B")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="FAILED", reason="boom")
+        self.tick()
+        self.run_main("retry", "camp-1", "A")
+        self.tick()
+        self.tick()
+        self.assertEqual((len(self.calls("resume")), self.st("A"), self.started()), (1, "RUNNING", ["A", "B"]))
 
     def test_skip_meets_the_edges_and_warns_per_dependent(self):
         self.campaign(self.plan([node("A"), node("B"), node("C")], [edge("A", "B", "stack"), edge("A", "C")]),
@@ -1567,6 +1718,1095 @@ class Failures(Base):
         self.assertIn("NOTIFY:", r.stdout)
 
 
+class RetryByYou(Base):
+    """#253: a retry by you waits for admission; --now starts it at once."""
+
+    def failed_a(self, *others, status="ABORTED", **settings):
+        self.campaign(self.plan([node("A"), *(others or [node("B")])]), retries=0, **settings)
+        self.tick()
+        self.fleet_set("A", status=status, reason="boom")
+        self.tick()
+
+    def resumed(self):
+        return [c for c in self.calls("resume") if c[1] == "A"]
+
+    def a(self):
+        return self.rec()["nodes"]["A"]
+
+    def usage(self, pct=97, resets_in=3 * 86400):
+        tempo_usage.store({"seven_day": {"used_pct": pct, "resets_at": self.clock + resets_in}}, self.clock,
+                          "statusline")
+
+    def test_a_fleet_list_read_earlier_keeps_a_queued_retry(self):
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), retries=0, max_weight=10)
+        self.tick()
+        self.tick()
+
+        def meanwhile():
+            self.fleet_set("B", status="ABORTED", reason="boom")
+            self.tick()
+            self.run_main("retry", "camp-1", "B")
+        with self.inside(("status", "C", "--json"), meanwhile):
+            self.run_main("resume", "camp-1", "C", "--", "x")
+        self.tick()
+        self.tick()
+        self.assertEqual([c[1] for c in self.calls("resume")], ["C", "B"])
+
+    def test_a_queued_retry_the_fleet_never_took_runs_again(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        real, lost = tc.fleet, []
+
+        def never(*args, **kw):
+            if args[0] == "resume":
+                lost.append(1)
+            if args[0] == "resume" or (lost and args[0] == "status"):
+                return subprocess.CompletedProcess(args, 127, "", "timed out")
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", never):
+            self.tick()
+        self.assertEqual((lost, self.resumed()), ([1], []))
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.resumed()), 1)
+
+    def test_a_retry_queued_as_the_campaign_ends_is_run(self):
+        self.cap = 1
+        self.campaign(self.plan([node("A", lane="S"), node("B", lane="S")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="ABORTED", reason="boom")
+        self.tick()
+        self.fleet_set("B", status="DONE")
+        self.fleet_set("OTHER", status="RUNNING")
+        with self.before_write("end", lambda: self.run_main("retry", "camp-1", "A")):
+            self.assertIsNotNone(self.tick())
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.fleet_set("OTHER", status="DONE")
+        self.tick()
+        self.assertEqual(len(self.resumed()), 1)
+
+    def test_a_retry_that_meets_a_stop_is_refused(self):
+        for extra, write in (((), "queue"), (("--now",), "claim")):
+            with self.subTest(write):
+                self.save_fleet({"records": {}})
+                self.state_file.with_name(self.state_file.name + ".calls").unlink(missing_ok=True)
+                self.failed_a()
+                with self.before_write(write, lambda: self.run_main("stop", "camp-1")):
+                    self.run_main("retry", "camp-1", "A", *extra, code=1)
+                self.assertEqual(self.resumed(), [])
+
+    def test_a_retry_at_a_full_fleet_waits_for_a_free_slot(self):
+        for status in ("ABORTED", "FAILED"):
+            with self.subTest(status):
+                self.save_fleet({"records": {}})
+                self.cap = 2
+                self.state_file.with_name(self.state_file.name + ".calls").unlink(missing_ok=True)
+                self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), retries=0)
+                self.tick()
+                self.fleet_set("A", status=status, reason="boom")
+                self.tick()
+                self.tick()
+                self.assertEqual((self.st("B"), self.st("C")), ("RUNNING", "RUNNING"))
+                out = self.run_main("retry", "camp-1", "A")
+                self.assertIn("NODE: camp-1/A READY it starts when admission lets it", out)
+                self.tick()
+                self.assertEqual(self.resumed(), [])
+                self.fleet_set("B", status="DONE")
+                self.tick()
+                self.assertEqual(len(self.resumed()), 1)
+
+    def test_a_retry_whose_weight_does_not_fit_waits(self):
+        self.failed_a(node("B", weight=4), max_weight=4)
+        self.tick()
+        self.assertEqual(self.st("B"), "RUNNING")
+        self.run_main("retry", "camp-1", "A")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.resumed(), [])
+        self.assertIn("waits for weight", self.a()["reason"])
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(len(self.resumed()), 1)
+
+    def test_the_queued_retry_runs_fleet_resume_with_the_failure(self):
+        self.failed_a()
+        created = self.a()["fleet_created"]
+        self.run_main("retry", "camp-1", "A")
+        self.assertEqual((self.a()["status"], self.a()["fleet_created"], self.resumed()), ("READY", created, []))
+        self.tick()
+        self.assertEqual(self.a()["status"], "STARTING")
+        words = self.resumed()[0][-1]
+        self.assertIn("after it failed: boom.", words)
+        self.assertNotIn("admission", words)
+        self.assertEqual((self.a().get("retry_queued"), self.a().get("retry_reason"), self.a()["retries"]),
+                         (None, None, 0))
+
+    def test_a_queued_retry_you_skip_during_the_tick_stays_skipped(self):
+        self.failed_a(node("B"), node("C"))
+        self.fleet_set("B", status="ABORTED", reason="boom")
+        self.tick()
+        self.run_main("retry", "camp-1", "A")
+        self.run_main("retry", "camp-1", "B")
+        real, skipped = tc.fleet, []
+
+        def fleet(*args, **kw):
+            if args[0] == "resume" and not skipped:
+                skipped.append(args[1])
+                other = "B" if args[1] == "A" else "A"
+                skipped.append(other)
+                self.run_main("skip", "camp-1", other)  # while the supervisor resumes the first one
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", fleet):
+            self.tick()
+        first, other = skipped
+        self.assertEqual(self.st(other), "SKIPPED")
+        self.assertEqual([c[1] for c in self.calls("resume")], [first])
+
+    def test_a_retry_in_a_usage_limit_says_it_waits_and_runs_after_the_reset(self):
+        self.failed_a()
+        self.usage(resets_in=3600)
+        self.tick()
+        out = self.run_main("retry", "camp-1", "A")
+        self.assertIn("NODE: camp-1/A READY waits: the campaign is LIMIT (", out)
+        self.assertIn("); it starts when admission lets it", out)
+        self.assertTrue(self.a()["reason"].startswith("waits: the campaign is LIMIT ("))
+        self.tick()
+        self.assertEqual((self.st("A"), self.resumed()), ("READY", []))
+        self.at(self.clock + 3601)
+        self.usage(pct=1)  # the running worker's status line reports after the reset
+        self.tick()
+        self.assertEqual((self.st("A"), len(self.resumed())), ("STARTING", 1))
+
+    def test_now_goes_over_the_weight_cap(self):
+        self.failed_a(node("B", weight=4), max_weight=4)
+        out = self.run_main("retry", "camp-1", "A", "--now")
+        self.assertIn("NODE: camp-1/A STARTING fleet resumed it", out)
+        self.assertEqual((self.st("A"), len(self.resumed())), ("STARTING", 1))
+
+    def test_now_goes_through_a_usage_limit(self):
+        self.failed_a()
+        self.usage()
+        self.tick()
+        out = self.run_main("retry", "camp-1", "A", "--now")
+        self.assertIn("NODE: camp-1/A STARTING", out)
+        self.assertEqual((self.rec()["state"], len(self.resumed())), ("LIMIT", 1))
+
+    def test_now_after_a_plain_retry_starts_it_at_once(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        self.run_main("retry", "camp-1", "A", code=1)  # queued: a plain retry has nothing to add
+        out = self.run_main("retry", "camp-1", "A", "--now")
+        self.assertIn("NODE: camp-1/A STARTING", out)
+        self.assertEqual(len(self.resumed()), 1)
+        self.assertIn("after it failed: boom.", self.resumed()[0][-1])
+
+    def test_now_leaves_a_queued_fresh_start_to_admission(self):
+        self.failed_a()
+        r = self.rec()
+        r["nodes"]["A"]["prs"] = [{"url": "https://github.com/o/r/pull/7", "state": "CLOSED", "ci": "-"}]
+        tc._save(r)
+        self.run_main("retry", "camp-1", "A")
+        self.assertEqual((self.st("A"), self.a()["retry_queued"]), ("READY", "fresh"))
+        before = self.a()
+        out = self.run_main("retry", "camp-1", "A", "--now")
+        self.assertIn("NODE: camp-1/A READY it starts when admission lets it", out)
+        self.assertEqual((self.a(), self.resumed(), self.started()), (before, [], ["A", "B"]))
+        self.tick()
+        self.assertEqual((self.started(), self.a()["retry_queued"]), (["A", "B", "A"], None))
+
+    def test_now_refuses_what_retry_refuses(self):
+        self.failed_a()
+
+        def refused(nid, want):
+            before = len(self.calls("resume") + self.calls("start") + self.calls("stop"))
+            out = self.run_main("retry", "camp-1", nid, "--now", code=1)
+            self.assertIn(want, out)
+            self.assertEqual(len(self.calls("resume") + self.calls("start") + self.calls("stop")), before)
+        refused("B", "B is RUNNING")
+        tc.update("camp-1", lambda r: r.update(replanning={"pid": os.getpid(), "at": self.clock}))
+        refused("A", "a replan of camp-1 is being applied")
+        tc.update("camp-1", lambda r: r.update(replanning=None, state="STOPPED"))
+        refused("A", "camp-1 is STOPPED")
+
+    def test_a_queued_node_resumed_by_hand_is_followed(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        tc.update("camp-1", lambda r: r.update(state="PAUSED", reason="paused by you"))
+        self.fleet_set("A", status="RUNNING", reason=None)
+        self.tick()
+        self.assertEqual((self.st("A"), self.a()["retry_queued"], self.resumed()), ("RUNNING", None, []))
+
+    def test_a_queued_node_counts_as_started_for_a_replan(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        rec = self.rec()
+        new = json.loads(json.dumps(rec["plan"]))
+        for field in ("key", "request"):
+            with self.subTest(field):
+                self.assertIn("A has started", tc.replan_refusal(rec, new, {"A": [field]}, set()) or "")
+
+    def test_a_queued_node_whose_record_is_deleted_starts_fresh(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        self.fleet_drop("A")
+        self.tick()
+        self.assertEqual((self.started(), self.resumed(), self.a()["retry_queued"]), (["A", "B", "A"], [], None))
+
+
+class FailedRead(Base):
+    """A `status KEY` that fails settles nothing: only a read, or fleet saying it has no such worker, does."""
+
+    failed_a, resumed, a = RetryByYou.failed_a, RetryByYou.resumed, RetryByYou.a
+
+    def unread(self, key="A", after=None):
+        """`status <key> --json` fails as for an unreadable record; after: only once that verb was called."""
+        real, seen = tc.fleet, []
+
+        def fleet(*args, **kw):
+            if args[0] == after:
+                seen.append(1)
+            if args[:2] == ("status", key) and (after is None or seen):
+                return subprocess.CompletedProcess(args, 1, "", f"tempo_fleet: cannot read {key}.json\n")
+            return real(*args, **kw)
+        return mock.patch.object(tc, "fleet", fleet)
+
+    def missed(self, key="A"):
+        real = tc.fleet_records
+
+        def records():
+            return [r for r in real() if r["key"] != key]
+        return mock.patch.object(tc, "fleet_records", records)
+
+    def test_a_queued_retry_stays_queued_until_the_read_works(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        with self.unread():
+            self.tick()
+        self.assertEqual((self.st("A"), self.a()["retry_queued"], self.resumed(), self.started()),
+                         ("READY", "resume", [], ["A", "B"]))
+        self.assertEqual(self.a()["reason"], "waits: fleet could not be read for A")
+        self.tick()
+        self.assertEqual((self.st("A"), len(self.resumed())), ("STARTING", 1))
+
+    def test_a_live_node_missed_by_the_list_and_unread_keeps_its_status(self):
+        self.campaign(self.plan([node("A")]), retries=0)
+        self.tick()
+        self.tick()
+        with self.missed(), self.unread():
+            self.tick()
+        self.assertEqual(self.st("A"), "RUNNING")
+
+    def test_a_lost_start_is_not_declared_while_the_key_cannot_be_read(self):
+        self.campaign(self.plan([node("A")]))
+        r = self.rec()
+        r["nodes"]["A"].update(status="STARTING", started_at=self.clock - tc.START_LOST_S - 1)
+        tc._save(r)
+        with self.unread():
+            self.tick()
+        self.assertEqual((self.st("A"), self.started()), ("STARTING", []))
+
+    def late_start(self):
+        """`fleet start` exits non-zero after it saved its record."""
+        real = tc.fleet
+
+        def fleet(*args, **kw):
+            r = real(*args, **kw)
+            if args[0] == "start":
+                return subprocess.CompletedProcess(args, 1, "", "tempo_fleet: cannot read A.json\n")
+            return r
+        return mock.patch.object(tc, "fleet", fleet)
+
+    def test_a_start_that_fails_and_cannot_be_read_back_waits_for_its_worker(self):
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), retries=1)
+        with self.late_start(), self.unread():
+            self.tick()
+        self.assertEqual((self.st("A"), self.a()["fleet_created"], self.started()), ("STARTING", None, ["A"]))
+        self.assertIn("fleet could not be read: waiting to see its worker", self.a()["reason"])
+        self.tick()
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B"), self.started()), ("RUNNING", "PENDING", ["A"]))
+        self.assertIsNotNone(self.a()["fleet_created"])
+
+    def test_skip_of_a_start_that_cannot_be_read_is_refused(self):
+        self.campaign(self.plan([node("A")]))
+        r = self.rec()
+        r["nodes"]["A"].update(status="STARTING", started_at=self.clock - tc.START_LOST_S - 1)
+        tc._save(r)
+        with self.unread(), mock.patch.object(tc, "sup_alive", lambda rec: True):
+            out = self.run_main("skip", "camp-1", "A", "--stop", code=1)
+        self.assertIn("fleet could not be read", out)
+        self.assertEqual(self.st("A"), "STARTING")
+
+    def test_retry_now_with_a_failing_read_is_refused(self):
+        self.failed_a()
+        with self.unread():
+            out = self.run_main("retry", "camp-1", "A", "--now", code=1)
+        self.assertIn("fleet could not be read for A; nothing sent", out)
+        self.assertEqual((self.st("A"), self.resumed(), self.started()), ("ABORTED", [], ["A", "B"]))
+
+    def test_a_refused_resume_that_cannot_be_read_back_starts_no_fresh_worker(self):
+        self.failed_a()
+        self.fleet_conf(resume_fails=True)
+        with self.unread(after="resume"):
+            out = self.run_main("retry", "camp-1", "A", "--now", code=1)
+        self.assertIn("fleet resume was sent for A and could not be confirmed (fleet could not be read)", out)
+        self.assertNotIn("nothing sent", out)
+        self.assertEqual((self.st("A"), self.started()), ("STARTING", ["A", "B"]))
+        self.assertIsNotNone(self.a()["retry_moves"])
+
+    def test_retry_now_takes_a_queued_retry_that_went_back_to_pending(self):
+        self.campaign(self.plan([node("Z"), node("A"), node("B")], [edge("Z", "A")]), retries=0)
+        self.tick()
+        self.fleet_set("Z", status="DONE")
+        self.tick()
+        self.tick()
+        self.fleet_set("A", status="ABORTED", reason="boom")
+        self.tick()
+        self.run_main("retry", "camp-1", "A")
+        r = self.rec()
+        r["nodes"]["Z"].update(status="RUNNING", prs=[])  # the edge into A is unmet again
+        self.fleet_set("Z", status="RUNNING")
+        tc._save(r)
+        self.tick()
+        self.assertEqual((self.st("A"), self.a()["retry_queued"]), ("PENDING", "resume"))
+        self.run_main("retry", "camp-1", "A", code=1)
+        out = self.run_main("retry", "camp-1", "A", "--now")
+        self.assertIn("NODE: camp-1/A STARTING", out)
+        self.assertEqual(len(self.resumed()), 1)
+
+    def test_a_queued_fresh_start_or_skipped_node_is_not_locked_for_a_replan(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        rec = self.rec()
+        new = json.loads(json.dumps(rec["plan"]))
+        for name, fields in (("fresh", {"retry_queued": "fresh", "fleet_created": None}),
+                             ("skipped", {"status": "SKIPPED"})):
+            with self.subTest(name):
+                got = json.loads(json.dumps(rec))
+                got["nodes"]["A"].update(fields)
+                self.assertIsNone(tc.replan_refusal(got, new, {"A": ["request"]}, {"A"}))
+
+
+class SupervisorUnreadable(Base):
+    def test_the_supervisor_survives_a_record_it_cannot_open(self):
+        self.campaign(self.plan([node("A")]))
+        real, raised, ticked = tc.load, [], []
+
+        def load(cid):
+            if not raised:
+                raised.append(1)
+                raise tempo_os.Unreadable("cannot read campaign.json")
+            return real(cid)
+
+        def tick(cid):
+            ticked.append(1)
+
+        real_update = tc.update
+        me = os.getpid()
+        real_update("camp-1", lambda r: r.update(supervisor_pid=me))
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(tc, "load", load), mock.patch.object(tc, "tick", tick), \
+                mock.patch.object(tc, "sleep", lambda s: None):
+            self.assertEqual(tc.supervise("camp-1"), 0)
+        self.assertEqual((raised, ticked), ([1], [1]))
+        self.assertIn("cannot read campaign.json", tc.log_path("camp-1").read_text())
+
+    def test_the_watcher_skips_a_poll_it_cannot_read(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.tick()  # A is RUNNING: the watcher has a line to print
+        real, raised = tc.records, []
+
+        def records():
+            if not raised:
+                raised.append(1)
+                raise tempo_os.Unreadable("cannot read campaign.json")
+            return real()
+        out = io.StringIO()
+        with mock.patch.object(tc, "records", records), mock.patch.object(tc, "sleep", lambda s: None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tc.watch(once=True), 0)
+        self.assertEqual(raised, [1])
+        self.assertIn("NODE: camp-1/A RUNNING", out.getvalue())
+
+
+class QueuedResume(Base):
+    """#254: `resume` or `answer` of a node with no slot waits for admission when there is no room."""
+
+    def full(self, *extra, status="ABORTED", cap=2, **settings):
+        """A ended (holding nothing), B and C fill the cap."""
+        self.cap = cap
+        settings.setdefault("max_weight", 10)
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"], *extra), retries=0, **settings)
+        self.tick()
+        self.fleet_set("A", status=status, reason="boom")
+        self.tick()
+        self.tick()
+        self.assertEqual([self.st(x) for x in "BC"], ["RUNNING", "RUNNING"])
+
+    def queue(self, *words):
+        return self.run_main("resume", "camp-1", "A", "--", *(words or ("go", "on")))
+
+    def a(self):
+        return self.rec()["nodes"]["A"]
+
+    def sent(self):
+        return [c for c in self.calls("resume") + self.calls("answer") if c[1] == "A"]
+
+    def free(self):
+        self.fleet_set("B", status="DONE")
+        self.tick()
+
+    def body_a(self):
+        return next(x for c in tc.status_body()["campaigns"] for w in c["waves"] for x in w if x["id"] == "A")
+
+    def test_a_resume_with_no_room_is_queued_and_sent_once(self):
+        self.full()
+        out = self.queue()
+        self.assertIn("NODE: camp-1/A ABORTED queued: your resume is sent when admission lets it "
+                      "(waits for a fleet slot (2 of 2 busy))", out)
+        self.assertIn("your resume waits for admission (waits for a fleet slot", self.body_a()["reason"])
+        self.tick()
+        self.assertEqual(self.sent(), [])
+        self.free()
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "go on"]])
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.st("A"), "RUNNING")
+
+    def test_a_second_resume_replaces_the_queued_one(self):
+        self.full()
+        self.queue("first")
+        self.queue("second")
+        self.free()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "second"]])
+
+    def test_a_paused_campaign_says_so_and_sends_after_its_resume(self):
+        self.full()
+        self.run_main("pause", "camp-1")
+        self.assertIn("the campaign is PAUSED (paused by you)", self.queue())
+        self.free()
+        self.assertEqual(self.sent(), [])
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_an_answer_at_gate_pr_or_a_merge_wait_is_queued_at_a_full_fleet(self):
+        for wait, verb in (("gate-pr", "answer"), ("merge", "resume")):
+            with self.subTest(wait):
+                self.save_fleet({"records": {}})
+                self.state_file.with_name(self.state_file.name + ".calls").unlink(missing_ok=True)
+                self.cap = 2
+                self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), max_weight=10)
+                self.tick()
+                self.wait_as("A", wait)
+                self.tick()
+                self.tick()
+                self.assertEqual(self.st("C"), "RUNNING")
+                self.assertIn("queued", self.run_main(verb, "camp-1", "A", "--", "yes"))
+                self.tick()
+                self.assertEqual(self.sent(), [])
+                self.free()
+                self.assertEqual(self.sent(), [[verb, "A", "--", "yes"]])
+
+    def test_an_answer_over_the_weight_cap_is_queued(self):
+        self.cap = 5
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4)
+        self.tick()
+        self.wait_as("A", "gate-pr")
+        self.tick()
+        self.tick()
+        self.assertIn("waits for weight (w4+2 over 4)", self.run_main("answer", "camp-1", "A", "--", "yes"))
+        self.free()
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_an_answer_to_a_worker_that_waits_on_nothing_goes_to_fleet_at_once(self):
+        self.full()
+        self.run_main("answer", "camp-1", "A", "--", "yes")
+        self.assertEqual(self.sent(), [["answer", "A", "--", "yes"]])
+
+    def test_an_answer_to_a_waiting_node_at_a_full_fleet_is_sent_at_once(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]))
+        self.tick()
+        self.ask("A")
+        self.tick()
+        out = self.run_main("answer", "camp-1", "A", "--", "go", "on")
+        self.assertIn("A  RUNNING", out)
+        self.assertIn("SENT: A", out)
+        self.assertIsNone(self.a()["queued_resume"])
+
+    def test_a_queued_resume_of_a_skipped_node_is_dropped(self):
+        self.full()
+        self.queue()
+        self.run_main("skip", "camp-1", "A")
+        self.free()
+        self.assertEqual((self.st("A"), self.sent()), ("SKIPPED", []))
+
+    def test_a_stopped_campaign_drops_the_queued_resume(self):
+        self.full()
+        self.queue()
+        self.run_main("stop", "camp-1")
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.sent(), [])
+
+    def test_a_worker_resumed_by_hand_drops_the_queued_resume(self):
+        self.full()
+        self.queue()
+        self.fleet_set("A", status="RUNNING")
+        self.tick()
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.body_a()["reason"], "queued resume dropped: the worker moved")
+        self.free()
+        self.assertEqual(self.sent(), [])
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertIsNone(self.a()["resume_note"])
+
+    def test_a_worker_that_moves_before_the_send_drops_the_queued_resume_with_its_note(self):
+        self.full()
+        self.queue()
+        real, moved = tc.own_fleet, []
+
+        def own_fleet(n, key):  # after the tick's fleet list, before the send
+            if not moved:
+                moved.append(1)
+                self.fleet_set("A", status="DONE")
+            return real(n, key)
+        with mock.patch.object(tc, "own_fleet", own_fleet):
+            self.free()
+        self.assertEqual((moved, self.sent()), ([1], []))
+        self.tick()
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertEqual(self.body_a()["reason"], "queued resume dropped: the worker moved")
+        self.tick()
+        self.assertEqual((self.body_a()["reason"], self.sent()), ("queued resume dropped: the worker moved", []))
+
+    def test_a_refused_queued_resume_quotes_fleet_and_is_not_sent_again(self):
+        self.full()
+        self.queue()
+        self.fleet_conf(resume_fails=True)
+        self.free()
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIsNone(self.a()["queued_resume"])
+        self.assertIn("cannot be resumed", self.body_a()["reason"])
+
+    def test_a_refused_direct_resume_clears_its_claim(self):
+        self.campaign(self.plan([node("A")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="ABORTED")
+        self.tick()
+        self.fleet_conf(resume_fails=True)
+        self.assertIn("cannot be resumed", self.run_main("resume", "camp-1", "A", code=1))
+        self.assertIsNone(self.a()["queued_resume"])
+
+    def crash(self, code):
+        real = tc.fleet
+
+        def fleet(*args, **kw):
+            if args[0] == "resume":
+                return subprocess.CompletedProcess(args, code, "", "timed out")
+            return real(*args, **kw)
+        return mock.patch.object(tc, "fleet", fleet)
+
+    def test_a_fleet_call_that_timed_out_is_sent_again_only_after_the_claim_lapses(self):
+        self.full()
+        self.queue()
+        t0 = self.clock
+        with self.crash(127):
+            self.free()
+        self.assertEqual(self.a()["queued_resume"]["sent_at"], t0)
+        self.at(t0 + 60)
+        self.tick()
+        self.assertEqual(self.sent(), [])
+        self.at(t0 + tc.START_LOST_S + 1)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "go on"]])
+
+    def test_a_claim_in_flight_refuses_another_command_skip_and_retry_and_stop_waits(self):
+        self.full()
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        with self.crash(127):
+            self.run_main("resume", "camp-1", "A", "--", "go", code=1)
+        for args in (("resume", "camp-1", "A"), ("skip", "camp-1", "A"), ("retry", "camp-1", "A")):
+            with self.subTest(args[0]):
+                self.assertIn("being resumed now", self.run_main(*args, code=1))
+        self.assertIn("being resumed by the fleet now", self.run_main("stop", "camp-1", code=1))
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.run_main("stop", "camp-1")
+
+    def test_a_retry_clears_the_queued_resume(self):
+        self.full()
+        self.queue()
+        self.run_main("retry", "camp-1", "A")
+        self.assertIsNone(self.a()["queued_resume"])
+        self.free()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("after it failed", self.sent()[0][-1])
+
+    def test_a_queued_resume_keeps_the_campaign_open_and_needs_nothing_from_you(self):
+        self.cap = 1
+        self.campaign(self.plan([node("A", lane="S"), node("B", lane="S")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="ABORTED")
+        self.tick()
+        self.queue()
+        self.fleet_set("B", status="DONE")
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
+
+    def test_a_queued_resume_of_a_done_plan_node_is_sent_once(self):
+        self.cap = 1
+        self.campaign(self.plan([node("A", lane="S", flow="plan"), node("B", lane="S")]))
+        self.tick()
+        self.fleet_set("A", status="WAITING", task_state={"status": "WAITING-ON-JORGE", "stage": "PLANNED"})
+        self.tick()
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "RUNNING"))
+        self.queue("build")
+        self.free()
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIsNone(self.a()["queued_resume"])
+
+    def planned_and_running(self, **settings):
+        """Plan node A is DONE and its worker runs a build you started: a resume leaves its status, so its moves."""
+        self.cap = 3
+        self.campaign(self.plan([node("A", lane="S", flow="plan"), node("B", lane="S")]), **settings)
+        self.tick()
+        self.fleet_set("A", status="WAITING", task_state={"status": "WAITING-ON-JORGE", "stage": "PLANNED"})
+        self.tick()
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), ("DONE", "RUNNING"))
+        self.fleet_set("A", status="RUNNING", task_state={"status": "RUNNING", "stage": "BUILD"})
+        self.tick()
+
+    def assert_sent_once_and_settled(self):
+        self.assertIsNone(self.a()["queued_resume"])
+        for _ in range(3):
+            self.at(self.clock + tc.START_LOST_S + 1)
+            self.tick()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "also X"]])
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.rec()["state"], "DONE")
+
+    def test_words_to_a_worker_that_already_runs_are_sent_once(self):
+        self.planned_and_running()
+        self.assertIn("SENT: A", self.queue("also X"))
+        self.assert_sent_once_and_settled()
+
+    def test_queued_words_to_a_worker_that_already_runs_are_sent_once(self):
+        self.planned_and_running(max_weight=1)
+        self.assertIn("queued", self.queue("also X"))
+        self.fleet_set("B", status="CI-WAIT")  # holds no weight: there is room now
+        self.tick()
+        self.assert_sent_once_and_settled()
+
+    def test_a_resume_of_a_worker_that_ended_since_the_last_poll_waits_for_room(self):
+        self.full()
+        self.fleet_set("B", status="ABORTED", reason="boom")  # not polled yet: B is stored RUNNING
+        self.assertIn("SENT: A", self.queue())
+        out = self.run_main("resume", "camp-1", "B", "--", "go")
+        self.assertIn("NODE: camp-1/B ABORTED queued:", out)
+        self.assertEqual([c[1] for c in self.calls("resume")], ["A"])
+
+    def test_an_answer_to_a_running_worker_that_holds_no_slot_waits_for_room(self):
+        self.full()
+        self.fleet_set("A", status="RUNNING", shown="ORPHANED", terminal="t-A", worker_alive=False)
+        self.tick()
+        self.assertIn("queued", self.run_main("answer", "camp-1", "A", "--", "yes"))
+        self.assertEqual(self.sent(), [])
+
+    def test_stop_stops_the_worker_of_a_lapsed_claim(self):
+        self.full()
+        self.queue()
+        real = tc.fleet
+
+        def late(*args, **kw):  # the resume arrives, but the call times out
+            r = real(*args, **kw)
+            return subprocess.CompletedProcess(args, 127, "", "timed out") if args[0] == "resume" else r
+        with mock.patch.object(tc, "fleet", late):
+            self.free()
+        self.at(self.clock + tc.START_LOST_S + 1)  # no tick ran since
+        self.run_main("stop", "camp-1")
+        self.assertIn(["stop", "A"], self.calls("stop"))
+        self.assertIsNone(self.a()["queued_resume"])
+
+    def late(self):
+        """A `fleet resume` that arrives, but whose call times out."""
+        real = tc.fleet
+
+        def fleet(*args, **kw):
+            r = real(*args, **kw)
+            return subprocess.CompletedProcess(args, 127, "", "timed out") if args[0] == "resume" else r
+        return mock.patch.object(tc, "fleet", fleet)
+
+    def lapsed(self, fake):
+        self.full()
+        self.queue()
+        with fake:
+            self.free()
+        self.at(self.clock + tc.START_LOST_S + 1)  # no tick ran since
+
+    def skip_lapsed(self, fake, arrived):
+        self.lapsed(fake)
+        before = self.a()["queued_resume"]
+        out = self.run_main("skip", "camp-1", "A", code=1)
+        self.assertIn("A: your resume may have reached its worker; skip it with --stop", out)
+        self.assertEqual((self.st("A"), self.a()["queued_resume"]), ("ABORTED", before))
+        out = self.run_main("skip", "camp-1", "A", "--stop")
+        self.assertEqual(["stop", "A"] in self.calls("stop"), arrived, out)
+        self.assertEqual((self.st("A"), self.a()["queued_resume"]), ("SKIPPED", None))
+        return out
+
+    def test_skip_of_a_lapsed_claim_needs_stop_and_stops_its_worker(self):
+        self.skip_lapsed(self.late(), True)
+
+    def test_skip_of_a_lapsed_claim_that_never_arrived_stops_nothing(self):
+        self.assertIn("already ABORTED", self.skip_lapsed(self.crash(127), False))
+
+    def test_replan_that_removes_a_node_with_a_lapsed_claim_needs_stop(self):
+        self.lapsed(self.late())
+        new = self.write_plan(self.plan([node("B", lane="S"), node("C", lane="S")]), "next.json")
+        out = self.run_main("replan", "camp-1", new, code=1)
+        self.assertIn("A is live; replan with --stop", out)
+        self.assertIn("A", self.rec()["nodes"])
+        self.run_main("replan", "camp-1", new, "--stop")
+        self.assertIn(["stop", "A"], self.calls("stop"))
+        self.assertNotIn("A", self.rec()["nodes"])
+
+    def two_of(self, cap=2, keys="ABC"):
+        self.cap = cap
+        self.campaign(self.plan([node(x, lane="S") for x in keys]), retries=0, max_weight=10)
+        self.tick()
+        self.tick()
+
+    def test_a_wait_that_became_a_question_since_the_last_poll_keeps_its_slot(self):
+        self.full()
+        self.wait_as("B", "gate-pr")
+        self.tick()
+        self.assertIn("SENT: B", self.run_main("answer", "camp-1", "B", "--", "new", "title"))
+        self.ask("B")  # no tick: B is stored at GATE-PR
+        self.assertIn("queued", self.queue())
+        self.tick()
+        self.assertIn("SENT: B", self.run_main("answer", "camp-1", "B", "--", "yes"))
+        self.assertEqual(self.sent(), [])
+
+    def test_a_wait_whose_read_failed_counts_as_a_question(self):
+        self.two_of(keys="ABCD")
+        self.wait_as("B", "gate-pr")
+        self.tick()  # C takes the slot
+        self.fleet_set("B", status="RUNNING")
+        self.ask("B")
+        self.fleet_set("A", status="DONE")
+        with mock.patch.object(tc, "fleet_one", lambda key: None):
+            self.tick()
+        r = self.rec()
+        self.assertEqual((r["nodes"]["B"]["wait_kind"], tc.holds(r, r["nodes"]["B"])), (None, True))
+        self.assertEqual(self.started(), ["A", "B", "C"])
+
+    def test_a_read_of_an_earlier_move_never_sets_the_kind_of_wait(self):
+        self.full()
+        self.wait_as("B", "gate-pr")
+        self.tick()
+        self.at(self.clock + 200)  # its PRs are read again
+
+        def moved():
+            self.fleet_set("B", status="RUNNING")
+            self.ask("B")
+            self.queue()
+        with self.inside(("status", "B", "--json"), moved, after=True):
+            self.tick()
+        self.assertNotEqual(self.rec()["nodes"]["B"]["wait_kind"], "gate-pr")
+
+    def ending(self, command):
+        """The next tick ends the campaign, and `command` runs just before it writes that."""
+        self.cap = 1
+        self.campaign(self.plan([node("A", lane="S"), node("B", lane="S")]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="ABORTED", reason="boom")
+        self.tick()
+        self.fleet_set("B", status="DONE")
+        self.fleet_set("OTHER", status="RUNNING")
+        with self.before_write("end", command):
+            return self.tick()
+
+    def test_a_resume_queued_as_the_campaign_ends_is_sent(self):
+        wait = self.ending(lambda: self.run_main("resume", "camp-1", "A", "--", "go"))
+        self.assertIsNotNone(wait)
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.fleet_set("OTHER", status="DONE")
+        self.tick()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "go"]])
+
+    def test_a_command_right_after_the_end_starts_a_new_supervisor(self):
+        self.cap = 1
+        self.campaign(self.plan([node("A", lane="S"), node("B", lane="S")]), retries=0)
+        with mock.patch.object(tc, "sup_alive", lambda rec: bool(rec.get("supervisor_pid"))):
+            tc.update("camp-1", lambda r: r.update(supervisor_pid=4242))
+            self.tick()
+            self.fleet_set("A", status="ABORTED", reason="boom")
+            self.tick()
+            self.fleet_set("B", status="DONE")
+            self.assertIsNone(self.tick())
+            with mock.patch.object(tc, "spawn_supervisor") as spawn:
+                self.run_main("resume", "camp-1", "A", "--", "go")
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_a_bare_resume_of_a_node_that_finished_since_the_last_poll_is_refused(self):
+        for cap in (3, 2):
+            with self.subTest(cap=cap):
+                self.save_fleet({"records": {}})
+                self.cap = cap
+                self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), retries=0, max_weight=10)
+                self.tick()
+                self.wait_as("A", "merge")
+                self.tick()
+                self.tick()
+                self.fleet_set("A", status="DONE")
+                self.assertIn("A is DONE: nothing to resume", self.run_main("resume", "camp-1", "A", code=1))
+                self.assertEqual(self.calls("resume"), [])
+
+    def test_a_claim_keeps_its_room_until_its_call_returned(self):
+        self.two_of()
+
+        def ends():
+            self.fleet_set("A", status="ABORTED", reason="boom")
+            self.tick()
+        with self.inside(("resume", "A"), ends):
+            self.run_main("resume", "camp-1", "A", "--", "w")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.assertEqual(self.st("A"), "RUNNING")
+
+    def test_an_answer_fleet_refuses_leaves_the_queued_resume(self):
+        self.full()
+        self.queue()
+        real = tc.fleet
+
+        def refusing(*args, **kw):
+            if args[0] == "answer":
+                return subprocess.CompletedProcess(args, 1, "", "not waiting")
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", refusing):
+            self.run_main("answer", "camp-1", "A", "--", "yes", code=1)
+        self.free()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "go on"]])
+
+    def test_a_refused_command_that_replaced_a_queued_one_leaves_a_note(self):
+        self.full()
+        self.queue()
+        self.fleet_set("B", status="DONE")  # room, and no tick
+        self.fleet_conf(resume_fails=True)
+        self.run_main("resume", "camp-1", "A", "--", "second", code=1)
+        self.assertEqual(self.body_a()["reason"],
+                         "queued resume dropped: a second command replaced it, and that one did not get through")
+
+    def test_a_timed_out_command_that_replaced_a_queued_one_leaves_a_note(self):
+        self.full()
+        self.queue()
+        self.fleet_set("B", status="DONE")  # room, and no tick
+        with self.crash(127):
+            self.run_main("resume", "camp-1", "A", code=1)
+        self.assertEqual(self.body_a()["reason"],
+                         "queued resume dropped: a second command replaced it, and that one did not get through")
+
+    def test_resume_with_a_config_that_is_not_valid_yaml_names_the_problem(self):
+        plan = self.plan([node("A")])
+        self.campaign(plan)
+        self.run_main("pause", "camp-1")
+        before = self.rec()
+        config = self.repo / ".tempo" / "config.yaml"
+        config.write_text("limits: [max_parallel_tasks: 9\n  bad: {yaml\n")
+        with mock.patch.object(tc, "resolve_config", REAL_RESOLVE):
+            for args, code in ((("resume", "camp-1"), 1), (("check", self.write_plan(plan, "next.json")), 0)):
+                with self.subTest(args[0]):
+                    out = self.run_main(*args, code=code)
+                    for part in (str(config), "not valid YAML", "line 2, column 6"):
+                        self.assertIn(part, out)
+        self.assertEqual(self.rec(), before)
+
+    def test_stop_during_a_resume_of_a_waiting_node_warns_and_a_second_stop_ends_it(self):
+        self.full()
+        self.wait_as("B", "gate-pr")
+        self.tick()
+        with self.inside(("resume", "B"), lambda: self.run_main("stop", "camp-1", code=1)):
+            self.run_main("resume", "camp-1", "B", "--", "go")
+        self.run_main("stop", "camp-1")
+        self.assertEqual(self.fleet_state()["records"]["B"]["status"], "ABORTED")
+
+    def test_skip_stop_never_skips_a_worker_resumed_since_its_stop(self):
+        self.full()
+
+        def resumed():
+            self.run_main("resume", "camp-1", "B", "--", "go")
+            self.tick()
+        with self.inside(("stop", "B"), resumed, after=True):
+            out = self.run_main("skip", "camp-1", "B", "--stop", code=1)
+        self.assertIn("B may run again since its stop", out)
+        self.assertNotEqual(self.st("B"), "SKIPPED")
+
+    def test_a_fleet_list_read_earlier_never_undoes_a_later_read(self):
+        self.full()
+        old = tc.fleet_records()
+        self.ask("B")
+        self.queue()  # a command reads the fleet and stores B's question
+        self.assertEqual(self.st("B"), "WAITING")
+        tc.update("camp-1", lambda r: tc.sync(r, {x["key"]: x for x in old}, self.clock))
+        self.assertEqual(self.st("B"), "WAITING")
+
+    def test_a_question_not_polled_yet_keeps_its_slot(self):
+        self.full()
+        self.ask("B")  # no tick
+        self.assertIn("queued", self.queue())
+        self.tick()
+        self.assertIn("SENT: B", self.run_main("answer", "camp-1", "B", "--", "yes"))
+        self.assertEqual(self.sent(), [])
+
+    def stall(self, key, reset_in=5):
+        self.fleet_set(key, status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + reset_in)
+
+    def test_an_answer_to_a_question_not_polled_yet_is_sent_at_once_after_a_lowered_cap(self):
+        self.two_of(keys="AB")
+        t0 = self.clock
+        self.stall("A")
+        self.tick()
+        tc.update("camp-1", lambda r: r.update(cap=1))
+        self.ask("B")
+        self.assertIn("SENT: B", self.run_main("answer", "camp-1", "B", "--", "yes"))
+        self.at(t0 + 10)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
+
+    def write_entry(self, key, verb, words):
+        def go(r):
+            n = r["nodes"][key]
+            n["queued_resume"] = {"verb": verb, "words": words, "moves": n["fleet_moves"], "sent_at": None,
+                                  "why": None}
+        tc.update("camp-1", go)
+
+    def test_a_queued_command_for_a_node_that_keeps_its_room_is_always_sent(self):
+        self.two_of(keys="AB")
+        t0 = self.clock
+        self.stall("A")
+        self.ask("B")
+        self.tick()
+        tc.update("camp-1", lambda r: r.update(cap=1))
+        self.write_entry("B", "answer", "go")
+        self.set_machine(free_pct=1)
+        self.at(t0 + 10)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("answer"), [["answer", "B", "--", "go"]])
+        self.assertEqual(self.calls("resume"), [])
+
+    def test_an_answer_to_a_gate_pr_not_polled_yet_waits_for_room(self):
+        self.two_of(keys="AB")
+        self.wait_as("B", "gate-pr")
+        self.fleet_set("OTHER", status="RUNNING")
+        self.assertIn("queued", self.run_main("answer", "camp-1", "B", "--", "yes"))
+        self.assertEqual(self.calls("answer"), [])
+
+    def test_a_refused_resume_is_not_sent_again_after_admission_wrote_why(self):
+        self.full()
+        self.queue("first")
+        self.fleet_conf(resume_fails=True)
+        fleet, machine = tc.fleet, tc.machine
+        claimed, noted, threads, got = threading.Event(), threading.Event(), [], []
+
+        def slow(*args, **kw):  # the second command's call ends only after admission wrote its `why`
+            if args[0] == "resume" and args[-1] == "second" and not claimed.is_set():
+                claimed.set()
+                noted.wait(30)
+            return fleet(*args, **kw)
+
+        def between():  # admission read the record and has not written yet: B ends, you resume A again
+            if not threads:
+                self.fleet_set("B", status="DONE")
+                threads.append(threading.Thread(
+                    target=lambda: got.append(tc.node_cmd("camp-1", "A", "resume", ["second"]))))
+                threads[0].start()
+                claimed.wait(30)
+            return machine()
+        with mock.patch.object(tc, "fleet", slow), mock.patch.object(tc, "machine", between), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.tick()
+            noted.set()
+            threads[0].join(30)
+        self.assertEqual(got, [1])
+        self.assertIsNone(self.a()["queued_resume"])
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.assertEqual(self.sent(), [["resume", "A", "--", "second"]])
+
+    def test_two_resumes_for_the_last_slot_give_it_to_one(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), retries=0)
+        self.tick()
+        self.fleet_set("A", status="ABORTED")
+        self.fleet_set("B", status="ABORTED")
+        self.run_main("pause", "camp-1")
+        self.tick()
+        self.run_main("resume", "camp-1")
+        self.fleet_set("OTHER", status="RUNNING")
+        real, out = tc.fleet, []
+
+        def racing(*args, **kw):
+            if args[0] == "resume" and not out:
+                out.append("")
+                out[0] = self.run_main("resume", "camp-1", "B")
+                self.tick()
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", racing):
+            self.run_main("resume", "camp-1", "A")
+        self.assertIn("queued", out[0])
+        self.assertEqual([c[1] for c in self.calls("resume")], ["A"])
+        self.assertEqual(self.started(), ["A", "B"])
+
+    def test_resume_takes_the_new_cap_on_a_running_campaign(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]))
+        self.tick()
+        with mock.patch.object(tc, "sup_alive", lambda rec: True):
+            tc.update("camp-1", lambda r: r.update(supervisor_pid=4242))
+            self.assertIn("nothing to resume", self.run_main("resume", "camp-1", code=1))
+            self.cap = 3
+            self.assertIn("fleet cap 2 -> 3", self.run_main("resume", "camp-1"))
+            self.assertEqual(self.rec()["cap"], 3)
+            self.tick()
+            self.assertEqual(self.started(), ["A", "B", "C"])
+            self.cap = 2
+            self.run_main("resume", "camp-1")
+            self.tick()
+        self.assertEqual((self.rec()["cap"], self.calls("stop")), (2, []))
+
+    def test_resume_with_a_config_that_does_not_resolve_changes_nothing(self):
+        self.campaign(self.plan([node("A")]))
+        self.run_main("pause", "camp-1")
+        before = self.rec()
+
+        def broken(repo):
+            raise RuntimeError("config.yaml: bad YAML")
+        with mock.patch.object(tc, "resolve_config", broken):
+            self.assertIn("bad YAML", self.run_main("resume", "camp-1", code=1))
+        self.assertEqual(self.rec(), before)
+
+
 class Caps(Base):
     def test_max_usd_caps_and_resume_raises_it(self):
         self.campaign(self.plan([node("A"), node("B")]), max_usd=5, max_weight=2)
@@ -1689,7 +2929,7 @@ class UsageLimits(Base):
 
     def test_a_threshold_crossed_with_two_running_nodes_lets_them_finish_and_resumes_at_the_reset(self):
         self.usage(five=50, seven=20)
-        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4)
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4, limit_pause_running=False)
         self.tick()
         self.assertEqual(self.started(), ["A", "B"])
         mem = {}
@@ -1700,7 +2940,8 @@ class UsageLimits(Base):
         r = self.rec()
         self.assertEqual(r["state"], "LIMIT")
         self.assertEqual(r["reason"], f"usage five_hour 96% (max 95); resumes at {tc.hhmm(t0 + 7200)}")
-        self.assertEqual(self.calls("stop"), [])  # the running nodes are never stopped or paused
+        self.assertEqual(self.calls("stop"), [])  # the running nodes are never stopped
+        self.assertEqual(self.calls("pause"), [])  # nor paused, with limit_pause_running off
         self.assertEqual((self.st("A"), self.st("B")), ("RUNNING", "RUNNING"))
         c = tc.status_body()["campaigns"][0]
         self.assertEqual(c["state"], "LIMIT")
@@ -1788,11 +3029,11 @@ class UsageLimits(Base):
         self.assertEqual([n["kind"] for n in tc.status_body()["campaigns"][0]["needs_you"]], [])
         self.at(t0 + 8 * 3600 + 1)
         self.tick()
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 1)
         self.assertEqual(self.rec()["state"], "RUNNING")
         self.tick()  # fleet runs it again: never resumed twice for one stall
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.st("A"), "RUNNING")
         # it gives up again, no reset known: resumed 15 min after it stalled
         t1 = self.clock
@@ -1838,11 +3079,11 @@ class UsageLimits(Base):
         self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
         self.at(t0 + 3700 + tc.START_LOST_S + 1)  # fleet never moved it: the claim was lost; take it again
         self.tick()
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
         self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 1)  # one wait, counted once
         self.tick()
         self.assertEqual(self.st("A"), "RUNNING")
-        self.assertEqual(self.calls("resume"), [["resume", "A"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
 
     def test_a_refused_resume_uses_no_wait_and_is_tried_again_later_then_needs_you(self):
         self.fleet_conf(resume_fails=True)
@@ -1867,8 +3108,166 @@ class UsageLimits(Base):
         need = tc.status_body()["campaigns"][0]["needs_you"]
         self.assertEqual(need[0]["kind"], "stalled")
         self.assertTrue(need[0]["text"].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be "
-                                                 "resumed"), need[0]["text"])
+                                                 "resumed; read the worker's screen first"), need[0]["text"])
         self.assertNotIn("waited out", need[0]["text"])
+
+    def test_the_resume_at_a_reset_waits_for_a_free_slot(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        t0 = self.clock
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=t0 + 5)
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+        for dt in (10, 200, 400):
+            self.at(t0 + dt)
+            self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 0)
+        self.fleet_set("OTHER", status="DONE")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
+        self.assertEqual(self.rec()["nodes"]["A"]["limit_waits"], 1)
+
+    def test_the_resume_at_a_reset_leaves_a_waiting_node_its_slot(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        t0 = self.clock
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=t0 + 5)
+        self.ask("B")
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+        self.at(t0 + 10)
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        self.assertIn("SENT: B", self.run_main("answer", "camp-1", "B", "--", "yes"))
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        self.fleet_set("OTHER", status="DONE")
+        self.tick()
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
+
+    def test_a_timed_out_resume_at_a_reset_takes_the_slot_for_that_tick(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        t0 = self.clock
+        for k in "AB":
+            self.fleet_set(k, status="STALLED", reason="usage limit: gave up", limit_reset_at=t0 + 5)
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+        real, sent = tc.fleet, []
+
+        def fleet(*args, **kw):
+            if args[0] == "resume":
+                sent.append(args[1])
+                return subprocess.CompletedProcess(args, 127, "", "timed out")
+            return real(*args, **kw)
+        self.at(t0 + 10)
+        with mock.patch.object(tc, "fleet", fleet):
+            self.tick()
+        self.assertEqual(len(sent), 1)
+
+    def stall(self, key):
+        self.fleet_set(key, status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + 5)
+
+    def test_the_resume_at_a_reset_leaves_a_node_with_a_queued_command_to_admission(self):
+        self.cap = 2
+        self.campaign(self.plan([node("A", lane="S")]))
+        self.tick()
+        t0 = self.clock
+        self.stall("A")
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+
+        def go(r):
+            n = r["nodes"]["A"]
+            n["queued_resume"] = {"verb": "resume", "words": "use plan B", "moves": n["fleet_moves"],
+                                  "sent_at": None, "why": None}
+        tc.update("camp-1", go)
+        self.at(t0 + 10)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--", "use plan B"]])
+
+    def test_words_for_a_stall_not_polled_yet_are_sent_once(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        t0 = self.clock
+        self.tick()
+        self.stall("A")
+        self.fleet_set("OTHER", status="RUNNING")  # A is still stored RUNNING
+        self.assertIn("SENT: A", self.run_main("resume", "camp-1", "A", "--", "use", "plan", "B"))
+        self.at(t0 + 10)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--", "use plan B"]])
+
+    def test_a_command_that_took_the_slot_since_the_tick_read_it_stops_the_resume_at_a_reset(self):
+        self.cap = 3
+        self.campaign(self.plan([node(x, lane="S") for x in "ABC"]), retries=0)
+        self.tick()
+        t0 = self.clock
+        self.stall("A")
+        self.fleet_set("C", status="ABORTED")
+        self.tick()
+        self.fleet_set("OTHER", status="RUNNING")
+        self.at(t0 + 10)
+        fl = tc.fleet_records()
+
+        def claim(r):
+            n = r["nodes"]["C"]
+            n["queued_resume"] = {"verb": "resume", "words": "", "moves": n["fleet_moves"], "sent_at": self.clock,
+                                  "why": None}
+        tc.update("camp-1", claim)
+        self.assertFalse(tc.resume_stalled("camp-1", "A", fl, {"A"}))
+        self.assertEqual(self.calls("resume"), [])
+
+    def test_a_third_refusal_that_timed_out_still_takes_the_slot_for_that_tick(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        self.tick()
+        t0 = self.clock
+        self.stall("A")
+        self.stall("B")
+        self.fleet_set("OTHER", status="RUNNING")
+        self.tick()
+
+        def refused(r):
+            n = r["nodes"]["A"]
+            n["limit_refused"] = {"moves": n["fleet_moves"], "at": 0, "n": tc.LIMIT_REFUSALS - 1, "why": "no"}
+        tc.update("camp-1", refused)
+        self.at(t0 + 10)
+        real, sent = tc.fleet, []
+
+        def timed_out(*args, **kw):
+            if args[0] != "resume":
+                return real(*args, **kw)
+            sent.append(args[1])
+            return subprocess.CompletedProcess(args, 127, "", "timed out")
+        with mock.patch.object(tc, "fleet", timed_out):
+            self.tick()
+        self.assertEqual(sent, ["A"])
+
+    def test_words_for_a_stall_are_refused_while_its_reset_resume_runs(self):
+        self.cap = 2
+        self.campaign(self.plan([node(x, lane="S") for x in "AB"]))
+        self.tick()
+        self.tick()
+        t0 = self.clock
+        self.stall("A")
+        self.tick()
+        self.at(t0 + 10)
+        out = []
+        with self.inside(("resume", "A"), lambda: out.append(
+                self.run_main("resume", "camp-1", "A", "--", "w", code=1))):
+            self.tick()
+        self.assertIn("A is being resumed now", out[0])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"]])
 
     def test_the_stale_reading_rule_is_off_with_the_threshold_off(self):
         self.usage(five=50, seven=20, age=60 * 60)
@@ -1910,7 +3309,7 @@ class UsageLimits(Base):
         self.assertEqual(self.rec()["state"], "LIMIT")
         self.at(t0 + 8 * 3600 + 1)
         self.tick()  # fleet resume ignores the cap: A's weight is taken in this same tick
-        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A"]], ["A"]))
+        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A", "--by", "campaign:camp-1"]], ["A"]))
         self.assertEqual(self.rec()["nodes"]["B"]["reason"], "waits for weight (w2+2 over 2)")
         self.tick()
         self.assertEqual((self.st("A"), self.started()), ("RUNNING", ["A"]))
@@ -1925,7 +3324,7 @@ class UsageLimits(Base):
         self.tick()
         self.at(t0 + 3601)
         self.tick()
-        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A"]], ["A"]))
+        self.assertEqual((self.calls("resume"), self.started()), ([["resume", "A", "--by", "campaign:camp-1"]], ["A"]))
         self.assertEqual(self.rec()["nodes"]["B"]["reason"], "waits for a fleet slot (1 of 1 busy)")
 
     def test_a_worker_parked_at_limit_keeps_its_weight_and_slot_after_the_reset(self):
@@ -1983,7 +3382,7 @@ class UsageLimits(Base):
         self.tick()  # its one wait is used: a need, which a NODE: line alone would not tell
         lines = tc.watch_step(mem, 0)[0]
         self.assertIn("NEEDS YOU: camp-1 stalled: A stalled: usage limit: gave up after 4 resumes; the campaign "
-                      "waited out 1 resets (campaign.limit_max_waits)", lines)
+                      "waited out 1 resets (campaign.limit_max_waits); read the worker's screen first", lines)
         self.tick()
         self.assertEqual(tc.watch_step(mem, 0)[0], [])  # told once
 
@@ -2001,7 +3400,8 @@ class UsageLimits(Base):
         needs = [x for x in got if x.startswith("NEEDS YOU")]
         self.assertEqual(len(needs), 1, got)
         self.assertTrue(needs[0].startswith("NEEDS YOU: camp-1 stalled: A stalled: "), needs[0])
-        self.assertTrue(needs[0].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be resumed"))
+        self.assertTrue(needs[0].endswith("; fleet refused to resume it 3 times: tempo_fleet: A cannot be resumed; "
+                                          "read the worker's screen first"), needs[0])
 
     def test_skip_stop_never_loses_a_worker_whose_retry_by_fleet_resume_still_runs(self):
         self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), retries=1)
@@ -2060,6 +3460,405 @@ class UsageLimits(Base):
         self.fleet_set("A", status="DONE")
         self.tick()
         self.assertEqual((self.st("A"), self.started(), self.calls("stop")), ("DONE", ["A"], []))
+
+
+class LimitPause(Base):
+    """#258: at a usage window's LIMIT the campaign pauses its running nodes and resumes them at the reset."""
+
+    def usage(self, five, reset=2 * 3600):
+        import tempo_usage
+        tempo_usage.store({"five_hour": {"used_pct": five, "resets_at": self.clock + reset}}, self.clock, "statusline")
+
+    def running(self, names="ABC", **settings):
+        settings.setdefault("max_weight", 4)
+        self.usage(50)
+        self.campaign(self.plan([node(x) for x in names]), **settings)
+        self.tick()
+
+    def limit(self):
+        self.t0 = self.clock
+        self.usage(96)
+        self.tick()
+
+    def reset(self):
+        self.at(self.t0 + 7201)
+        self.usage(2, 5 * 3600)
+        self.tick()
+
+    def paused(self, *keys):
+        for k in keys:
+            self.fleet_set(k, status="PAUSED")
+
+    def keys(self, verb):
+        return [c[1] for c in self.calls(verb)]
+
+    def needs(self):
+        return [n for n in tc.status_body()["campaigns"][0]["needs_you"] if n["kind"] == "stalled"]
+
+    def test_limit_asks_for_one_pause_per_running_node_and_shows_it_pending(self):
+        self.running()
+        self.limit()
+        self.assertEqual(self.calls("pause"), [["pause", "A", "--by", "campaign:camp-1"],
+                                               ["pause", "B", "--by", "campaign:camp-1"]])
+        self.tick()
+        self.assertEqual(len(self.calls("pause")), 2)
+        self.assertEqual(self.st("A"), "RUNNING")
+        self.assertTrue(self.rec()["nodes"]["A"]["reason"].startswith("pause pending"))
+
+    def test_queued_blocked_and_ci_wait_are_paused_and_a_waiting_node_only_once_it_runs(self):
+        self.running("ABCD", max_weight=12)
+        self.fleet_set("A", status="QUEUED")
+        self.fleet_set("B", status="BLOCKED")
+        self.fleet_set("C", status="WAITING")
+        self.limit()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+        self.fleet_set("C", status="CI-WAIT")
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B", "C"])
+
+    def test_an_orphaned_running_node_is_paused_and_one_whose_worker_is_gone_is_not(self):
+        self.running()
+        self.fleet_set("A", shown="ORPHANED", worker_alive=True)
+        self.fleet_set("B", shown="ORPHANED", worker_alive=False)
+        self.limit()
+        self.assertEqual(self.keys("pause"), ["A"])
+
+    def test_an_account_limit_that_resets_later_does_not_hide_the_window(self):
+        self.running()
+        self.fleet_set("other", status="LIMIT", limit_until=self.clock + 9 * 3600)
+        self.limit()
+        self.assertEqual(self.rec()["limit"]["source"], "fleet")
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+
+    def test_the_account_limit_alone_pauses_nothing(self):
+        self.running()
+        self.fleet_set("other", status="LIMIT", limit_until=self.clock + 3600)
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.st("A")), ("LIMIT", "RUNNING"))
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_a_worker_fleet_gave_up_on_pauses_nothing(self):
+        self.running()
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + 3600)
+        self.tick()
+        self.assertEqual(self.rec()["limit"]["source"], "gave-up")
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_a_failed_pause_is_tried_again(self):
+        self.running()
+        self.fleet_conf(pause_fails=True)
+        self.limit()
+        self.fleet_conf(pause_fails=False)
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "A", "B", "B"])
+        self.tick()
+        self.assertEqual(len(self.keys("pause")), 4)
+
+    def test_a_node_the_user_resumed_is_left_running_until_the_next_limit(self):
+        self.running()
+        self.limit()
+        with self.fleet_locked() as s:
+            s["records"]["A"].pop("pause")
+        self.tick()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+        self.reset()
+        self.assertEqual(self.rec()["state"], "RUNNING")
+        self.usage(96, 8 * 3600)  # the next window fills up too
+        self.tick()
+        self.assertEqual(self.keys("pause").count("A"), 2)
+
+    def test_the_setting_off_lets_running_nodes_go_on(self):
+        self.running(limit_pause_running=False)
+        self.limit()
+        self.assertEqual((self.rec()["state"], self.st("A"), self.st("B")), ("LIMIT", "RUNNING", "RUNNING"))
+        self.assertEqual(self.calls("pause"), [])
+
+    def test_saved_settings_without_the_key_pause(self):
+        self.running()
+        tc.update("camp-1", lambda r: r["settings"].pop("limit_pause_running"))
+        self.limit()
+        self.assertEqual(sorted(self.keys("pause")), ["A", "B"])
+
+    def test_at_the_reset_every_paused_node_is_resumed_before_a_start(self):
+        self.cap = 2
+        self.running(max_weight=8)
+        self.assertEqual(self.started(), ["A", "B"])
+        self.limit()
+        self.paused("A", "B")
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+        tc.update("camp-1", lambda r: r.update(cap=3))  # room for C, so the order of the calls shows
+        before = len(self.calls())
+        self.reset()
+        verbs = [c[:2] for c in self.calls()[before:] if c[0] in ("resume", "start")]
+        self.assertEqual(verbs, [["resume", "A"], ["resume", "B"], ["start", "C"]])
+        self.assertEqual(self.calls("resume"), [["resume", "A", "--by", "campaign:camp-1"],
+                                                ["resume", "B", "--by", "campaign:camp-1"]])
+        self.assertEqual((self.st("A"), self.st("B"), self.rec()["nodes"]["A"]["limit_waits"]),
+                         ("RUNNING", "RUNNING", 0))
+        self.tick()
+        self.assertEqual(len(self.calls("resume")), 2)
+
+    def test_a_pending_pause_is_withdrawn_at_the_reset_and_a_user_pause_is_left(self):
+        self.running()
+        self.fleet_set("A", pause={"at": 1, "by": "you"}, status="PAUSED")
+        self.limit()
+        self.assertEqual(self.keys("pause"), ["B"])
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["B"])
+        self.assertEqual(self.st("A"), "PAUSED")
+
+    def test_a_user_pause_on_top_of_the_campaigns_keeps_the_node_paused(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        with self.fleet_locked() as s:
+            s["records"]["A"]["pause"]["by"] = "you"
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["B"])
+
+    def test_a_take_over_after_the_tick_read_the_fleet_keeps_the_node_paused(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        real = tc.fleet_records
+
+        def read_then_take_over():
+            got = real()
+            with self.fleet_locked() as s:
+                if s["records"]["A"].get("pause"):
+                    s["records"]["A"]["pause"] = {"at": 9, "by": "you"}
+            return got
+
+        with mock.patch.object(tc, "fleet_records", read_then_take_over):
+            self.reset()
+        by_key = {x["key"]: x for x in tc.fleet_records()}
+        self.assertEqual((by_key["A"]["status"], by_key["A"]["pause"]), ("PAUSED", {"at": 9, "by": "you"}))
+        self.assertEqual(by_key["B"]["status"], "RUNNING")
+
+    def test_a_worker_fleet_gave_up_on_that_you_paused_is_not_resumed_at_the_reset(self):
+        self.running()
+        self.fleet_set("A", status="STALLED", reason="usage limit: gave up", limit_reset_at=self.clock + 3600,
+                       pause={"at": 1, "by": "you"})
+        self.tick()
+        self.at(self.clock + 3601)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls("resume"), [])
+
+    def test_a_campaign_paused_by_you_resumes_nothing_until_resume(self):
+        self.running()
+        self.run_main("pause", "camp-1")
+        self.tick()
+        self.assertEqual(self.calls("pause"), [])
+        self.run_main("resume", "camp-1")
+        self.limit()
+        self.paused("A", "B")
+        self.run_main("pause", "camp-1")
+        self.reset()
+        self.assertEqual(self.calls("resume"), [])
+        self.run_main("resume", "camp-1")
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+
+    def test_a_paused_node_keeps_its_weight_and_slot_once(self):
+        self.running(max_weight=4)
+        self.fleet_set("A", status="PAUSED", pause={"at": 1, "by": "you"}, shown="ORPHANED", worker_alive=False)
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        r = self.rec()
+        self.assertEqual(tc.held_weight(r), 4)
+        by_key = {x["key"]: x for x in tc.fleet_records()}
+        self.assertEqual(len(tc.slots_taken(r, list(by_key.values()))), 2)
+
+    def test_one_paused_node_with_cap_two_leaves_room_for_one_start(self):
+        self.cap = 2
+        self.running("ABCD", max_weight=20)
+        self.assertEqual(self.started(), ["A", "B"])
+        self.fleet_set("A", status="PAUSED", pause={"at": 1, "by": "you"})
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+
+    def test_a_refused_resume_is_tried_again_and_then_needs_you(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        self.fleet_set("B", pause={"at": 2, "by": "you"})
+        self.fleet_conf(resume_fails=True)
+        mem = {}
+        tc.watch_step(mem, 0)
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["A"])
+        self.assertEqual(self.st("A"), "PAUSED")
+        self.tick()
+        self.assertEqual(len(self.keys("resume")), 1)  # not before LIMIT_RETRY_S
+        for _ in range(4):
+            self.at(self.clock + tc.LIMIT_RETRY_S + 1)
+            self.tick()
+        self.assertEqual(len(self.keys("resume")), tc.LIMIT_REFUSALS)
+        need = self.needs()
+        self.assertEqual([n["node"] for n in need], ["A"])
+        self.assertIn("A cannot be resumed", need[0]["text"])
+        self.assertEqual(need[0]["actions"][0]["label"], "Resume")
+        told = [x for x in tc.watch_step(mem, 0)[0] if x.startswith("NEEDS YOU: camp-1 stalled:")]
+        self.assertEqual(len(told), 1)
+        self.assertEqual([x for x in tc.watch_step(mem, 0)[0] if "stalled" in x], [])
+        self.fleet_conf(resume_fails=False)
+        self.run_main("resume", "camp-1", "A")
+        self.tick()
+        self.assertEqual((self.st("A"), self.needs()), ("RUNNING", []))
+
+    def test_a_new_limit_clears_an_earlier_refusal(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(pause_refused={"pause": 1, "at": 0, "n": 3, "why": "x"}))
+        self.tick()
+        self.assertIsNone(self.rec()["nodes"]["A"]["pause_refused"])
+
+    def test_repair_during_limit_still_resumes_each_paused_node_once(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        self.tick()
+        dead = subprocess.Popen([PY, "-c", "pass"])
+        dead.wait()
+        tc.update("camp-1", lambda r: r.update(supervisor_pid=dead.pid))
+        self.assertIn("ORPHANED", self.run_main("status"))
+        self.run_main("repair")
+        self.tick()  # what the new supervisor runs: still LIMIT
+        self.assertEqual((self.rec()["state"], self.st("A"), self.st("B")), ("LIMIT", "PAUSED", "PAUSED"))
+        self.assertEqual(self.calls("resume"), [])
+        self.reset()
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+        self.assertEqual(len(self.keys("pause")), 2)
+
+    def capped_at_limit(self):
+        self.running(max_hours=1)
+        self.limit()
+        self.paused("A", "B")
+        self.at(self.t0 + 3601)
+        self.tick()
+        self.assertEqual(self.rec()["state"], "CAPPED")
+        self.assertEqual(self.calls("resume"), [])  # the limit still holds
+
+    def test_a_cap_during_the_limit_still_resumes_the_paused_nodes_and_starts_nothing(self):
+        self.cap = 2
+        self.capped_at_limit()
+        tc.update("camp-1", lambda r: r.update(cap=3))  # room for C: only the cap holds it
+        self.reset()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+        self.assertEqual((self.rec()["state"], self.st("A"), self.started()), ("CAPPED", "RUNNING", ["A", "B"]))
+
+    def test_your_pause_of_the_campaign_between_two_resumes_stops_the_rest(self):
+        self.cap = 2
+        self.capped_at_limit()
+        real = tc.fleet
+
+        def pause_after_a_resume(*args, **kw):
+            got = real(*args, **kw)
+            if args[0] == "resume":
+                self.run_main("pause", "camp-1")
+            return got
+
+        with mock.patch.object(tc, "fleet", pause_after_a_resume):
+            self.reset()
+        self.assertEqual((self.rec()["state"], self.keys("resume"), self.st("B")), ("PAUSED", ["A"], "PAUSED"))
+
+    def planned(self, others=("B",)):
+        """A limit with plan node P at work: its pause is pending, then its plan is written."""
+        self.usage(50)
+        self.campaign(self.plan([node("P", flow="plan")] + [node(x) for x in others]), max_weight=12)
+        self.tick()
+        self.limit()
+        d = str(self.repo / ".tempo" / "P")
+        self.fleet_set("P", status="WAITING", task_dir=d,
+                       task_state={"status": "WAITING-ON-JORGE", "stage": "PLANNED", "waiting": "plan.md"},
+                       waiting_line=f"TEMPO WAITING: P PLANNED {d}/plan.md")
+
+    def worker(self, key):
+        r = self.fleet_state()["records"][key]
+        return r["status"], (r.get("pause") or {}).get("by")
+
+    def done_with_a_pause_left(self):
+        """P is DONE and fleet refused to withdraw its pause, which then works again."""
+        self.planned()
+        self.fleet_conf(resume_fails=True)
+        self.tick()
+        self.assertEqual((self.st("P"), self.worker("P")), ("DONE", ("WAITING", "campaign:camp-1")))
+        self.fleet_conf(resume_fails=False)
+
+    def test_a_plan_finished_before_its_worker_parked_loses_the_pause(self):
+        self.planned()
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.st("P")), ("LIMIT", "DONE"))
+        self.assertEqual(self.worker("P"), ("WAITING", None))
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["P"])
+
+    def test_the_last_plan_node_loses_the_pause_as_the_campaign_ends(self):
+        self.planned(others=())
+        self.tick()
+        self.assertEqual((self.rec()["state"], self.worker("P")), ("DONE", ("WAITING", None)))
+
+    def test_a_campaign_that_ends_with_a_pause_it_could_not_withdraw_names_the_command(self):
+        self.planned(others=())
+        self.fleet_conf(resume_fails=True)
+        self.tick()
+        self.assertEqual(self.rec()["state"], "DONE")
+        self.assertIn("tempo_fleet.py resume P", tc.log_path("camp-1").read_text())
+
+    def test_your_pause_on_a_finished_plan_node_stays(self):
+        self.planned()
+        self.fleet_set("P", pause={"at": 2, "by": "you"})
+        self.tick()
+        self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertEqual((self.st("P"), self.worker("P")), ("DONE", ("WAITING", "you")))
+        self.assertNotIn("P", self.keys("resume"))
+
+    def test_stop_withdraws_the_pause_left_on_a_finished_plan_node(self):
+        for flags in ((), ("--keep-workers",)):
+            self.done_with_a_pause_left()
+            self.run_main("stop", "camp-1", *flags)
+            self.assertEqual(self.worker("P"), ("WAITING", None), flags)
+            self.setUp()
+
+    def test_a_replan_that_removes_a_finished_plan_node_withdraws_its_pause(self):
+        self.done_with_a_pause_left()
+        f = self.write_plan(self.plan([node("B")]), "new.json")
+        self.run_main("replan", "camp-1", f)
+        self.assertEqual((sorted(self.rec()["nodes"]), self.worker("P")), (["B"], ("WAITING", None)))
+
+    def test_a_refused_withdrawal_on_a_plan_node_needs_you_and_resume_works(self):
+        self.planned()
+        self.fleet_conf(resume_fails=True)
+        for _ in range(5):
+            self.tick()
+            self.at(self.clock + tc.LIMIT_RETRY_S + 1)
+        self.assertEqual(self.keys("resume").count("P"), tc.LIMIT_REFUSALS)
+        self.assertEqual([n["node"] for n in self.needs()], ["P"])
+        self.fleet_conf(resume_fails=False)
+        self.run_main("resume", "camp-1", "P")
+        self.assertEqual(self.worker("P"), ("WAITING", None))
+
+    def test_stop_keep_workers_withdraws_the_campaigns_pauses(self):
+        self.running()
+        self.limit()
+        self.paused("A")
+        self.fleet_set("B", pause={"at": 2, "by": "you"})
+        self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertEqual(self.keys("resume"), ["A"])
+
+    def test_stop_keep_workers_warns_when_a_resume_fails(self):
+        self.running()
+        self.limit()
+        self.fleet_conf(resume_fails=True)
+        out = self.run_main("stop", "camp-1", "--keep-workers")
+        self.assertIn("WARN: A:", out)
+        self.assertIn("tempo_fleet.py resume A", out)
 
 
 class Durability(Base):
@@ -2257,7 +4056,7 @@ class Body(Base):
                                                       "ready", "failed", "blocked_by", "skipped"]))
         self.assertEqual(c["counts"]["waiting"], 1)
         self.assertEqual(c["counts"]["running"], 1)
-        self.assertEqual(c["weight"], {"used": 2, "max": 6})
+        self.assertEqual(c["weight"], {"used": 4, "max": 6})
         self.assertIsNone(c["usd"])
         self.assertEqual([[x["id"] for x in w] for w in c["waves"]], [["A", "C"], ["B"]])
         a = c["waves"][0][0]
@@ -2461,6 +4260,141 @@ class Body(Base):
         self.assertEqual(c["needs_you"][-1]["actions"], [{"label": "Repair", "fill": "/tempo:campaign repair camp-1"}])
 
 
+class NoTaskFolderFailure(Base):
+    """#281: a worker that failed with no task folder is offered retry and skip, never retried by the campaign."""
+
+    REASON = "run ended with no task folder: the session ended: hc attach t1"
+
+    def failed_a(self):
+        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]))
+        self.tick()
+        self.fleet_set("A", status="FAILED", reason=self.REASON)
+        self.tick()
+        self.tick()
+
+    def needs(self):
+        return tc.status_body()["campaigns"][0]["needs_you"]
+
+    def test_the_reason_is_fleets(self):
+        import tempo_fleet
+        self.assertEqual(tc.NO_FOLDER, tempo_fleet.NO_FOLDER)
+
+    def test_it_is_final_at_once_with_retry_and_skip_and_no_automatic_retry(self):
+        self.failed_a()
+        self.assertEqual(self.calls("resume"), [])
+        self.assertEqual((self.st("A"), self.st("B")), ("FAILED", "BLOCKED-BY"))
+        need = self.needs()[0]
+        self.assertEqual(need["kind"], "failed")
+        self.assertEqual([x["label"] for x in need["actions"]], ["Retry", "Skip"])
+
+    def test_a_queued_resume_keeps_it_from_being_final(self):
+        rec = {"settings": {"retries": 1}}
+        n = {"status": "FAILED", "reason": self.REASON, "retries": 0}
+        self.assertEqual((tc.failed_final(rec, n), tc.retry_due(rec, n)), (True, False))
+        n["queued_resume"] = {"words": "x"}
+        self.assertEqual((tc.failed_final(rec, n), tc.retry_due(rec, n)), (False, False))
+
+    def test_retry_resumes_it_through_admission(self):
+        self.failed_a()
+        self.run_main("retry", "camp-1", "A")
+        self.tick()
+        self.assertEqual(len(self.calls("resume")), 1)
+        self.assertNotEqual(self.st("A"), "FAILED")
+
+    # ---- a refused retry never starts a second session
+
+    def assert_not_sent(self):
+        n = self.rec()["nodes"]["A"]
+        self.assertEqual((n["status"], n["reason"]), ("FAILED", self.REASON))
+        self.assertEqual((n["retry_moves"], n["retry_queued"], n["retry_reason"]), (None, None, None))
+        self.assertTrue(n["ended_at"])
+        self.assertEqual(n["resume_note"], f"{self.REASON}; your retry was not sent: tempo_fleet: A cannot be resumed. "
+                                           f"Answer the dialog or run /tempo:fleet stop A, then retry")
+        self.assertEqual(self.started(), ["A"])
+        need = self.needs()[0]
+        self.assertEqual((need["kind"], [x["label"] for x in need["actions"]]), ("failed", ["Retry", "Skip"]))
+        self.assertEqual(need["text"], f"A FAILED: {n['resume_note']}")
+        sent = len(self.calls("resume"))
+        self.tick()
+        self.assertEqual((len(self.calls("resume")), self.started(), self.st("B")), (sent, ["A"], "BLOCKED-BY"))
+
+    def test_a_refused_retry_of_a_worker_with_no_task_folder_starts_nothing(self):
+        for how in ("--now", "queued"):
+            with self.subTest(how):
+                shutil.rmtree(self.tmp / "cache", True)
+                self.state_file.unlink(missing_ok=True)
+                Path(str(self.state_file) + ".calls").unlink(missing_ok=True)
+                self.failed_a()
+                self.fleet_conf(resume_fails=True)
+                if how == "--now":
+                    out = self.run_main("retry", "camp-1", "A", "--now", code=1)
+                    self.assertIn("your retry was not sent: tempo_fleet: A cannot be resumed", out)
+                else:
+                    self.assertIn("NODE: camp-1/A READY", self.run_main("retry", "camp-1", "A"))
+                    self.tick()
+                self.tick()
+                self.assert_not_sent()
+
+    def test_an_unconfirmed_retry_of_such_a_worker_ends_failed_and_is_not_queued_again(self):
+        self.failed_a()
+        real, lost = tc.fleet, []
+
+        def never(*args, **kw):
+            if args[0] == "resume":
+                lost.append(1)
+            if args[0] == "resume" or (lost and args[0] == "status"):
+                return subprocess.CompletedProcess(args, 127, "", "timed out")
+            return real(*args, **kw)
+        with mock.patch.object(tc, "fleet", never):
+            self.assertIn("could not be confirmed", self.run_main("retry", "camp-1", "A", "--now", code=1))
+        self.assertEqual(self.st("A"), "STARTING")
+        self.at(self.clock + tc.START_LOST_S + 1)
+        self.tick()
+        self.tick()
+        n = self.rec()["nodes"]["A"]
+        self.assertEqual((n["status"], n["reason"], n["retry_queued"]), ("FAILED", self.REASON, None))
+        self.assertEqual((len(lost), self.calls("resume"), self.started()), (1, [], ["A"]))
+
+    def test_a_refused_retry_of_such_a_worker_follows_a_record_that_moved_and_never_starts_over_a_gone_one(self):
+        def ended_anew():
+            self.fleet_set("A", status="RUNNING")
+            self.fleet_set("A", status="FAILED")
+        for how, change in (("running again", lambda: self.fleet_set("A", status="RUNNING")),
+                            ("ended anew", ended_anew), ("gone", lambda: self.fleet_drop("A"))):
+            with self.subTest(how):
+                shutil.rmtree(self.tmp / "cache", True)
+                self.state_file.unlink(missing_ok=True)
+                Path(str(self.state_file) + ".calls").unlink(missing_ok=True)
+                self.failed_a()
+                self.fleet_conf(resume_fails=True)
+                with self.inside(("resume",), change):
+                    out = self.run_main("retry", "camp-1", "A", "--now", code=1 if how == "gone" else 0)
+                n = self.rec()["nodes"]["A"]
+                if how == "gone":
+                    self.assertEqual((n["status"], n["reason"]), ("FAILED", self.REASON))
+                else:
+                    self.assertIn("NODE: camp-1/A STARTING fleet resumed it", out)
+                    self.assertEqual((n["status"], n["retry_moves"]), ("STARTING", None))
+                    self.tick()
+                    self.assertEqual(self.st("A"), "RUNNING" if how == "running again" else "FAILED")
+                self.assertEqual(self.started(), ["A"])
+
+    def test_skip_marks_it_skipped_without_stop(self):
+        self.failed_a()
+        self.assertIn("SKIPPED", self.run_main("skip", "camp-1", "A"))
+        self.assertEqual(self.st("A"), "SKIPPED")
+        self.assertEqual(self.calls("stop"), [])
+
+    def test_a_stalled_need_says_to_read_the_screen_first(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", status="STALLED", reason="quiet for 45 min")
+        self.tick()
+        need = self.needs()[0]
+        self.assertEqual(need["kind"], "stalled")
+        self.assertIn("quiet for 45 min; read the worker's screen first", need["text"])
+
+
 class Docs(unittest.TestCase):
     def read(self, rel):
         return (PLUGIN / rel).read_text(encoding="utf-8")
@@ -2471,6 +4405,15 @@ class Docs(unittest.TestCase):
         end = next((i for i in range(start + 1, len(lines)) if lines[i][:3].strip().rstrip(".").isdigit()
                     and lines[i][0].isdigit()), len(lines))
         return "\n".join(lines[start:end])
+
+    def test_step_10_says_to_read_the_screen_of_a_stalled_node_first(self):
+        lines = self.step(10).splitlines()
+        for bullet in ("`NEEDS YOU: <ID> stalled:", "`NODE:` lines"):
+            with self.subTest(bullet):
+                line = next(x for x in lines if x.strip().startswith(f"- {bullet}"))
+                self.assertIn("read the worker's screen first", line)
+        node_line = next(x for x in lines if x.strip().startswith("- `NODE:` lines"))
+        self.assertIn("run ended with no task folder", node_line)
 
     def test_step_10_names_the_monitor_ceiling(self):
         s = self.step(10)
@@ -2499,6 +4442,23 @@ class Docs(unittest.TestCase):
         self.assertIn("hc and tmux workers' status lines keep it", self.read("commands/init.md"))
         self.assertIn("status line keeps", self.read("skills/config/schema/tempo-config.schema.json"))
         self.assertIn("`max_usd` cap counts hc and tmux workers", self.read("CHANGELOG.md"))
+
+    def test_no_command_in_campaign_md_needs_python3_on_path(self):
+        cmd = self.read("commands/campaign.md")
+        orch = self.read("skills/orchestrator/SKILL.md")
+        for name, rule, script in (("campaign", "0.23 Campaign", "tempo_campaign.py"),
+                                   ("fleet", "0.22 Fleet", "tempo_fleet.py")):
+            words = (f"`<{name}>` is `uv tool run --quiet python <orch>/scripts/{script}` when `uv` is on PATH, "
+                     f"else `python3 <orch>/scripts/{script}` (with `python` in place of `python3` when `python3` is "
+                     f"missing or is only the Microsoft Store alias)")
+            with self.subTest(name):
+                self.assertIn(words, cmd)
+                self.assertIn(f"{rule} script: {words}", orch)
+
+    def test_docs_state_that_a_resume_waits_for_room(self):
+        for rel in ("docs/campaign.md", "docs/fleet.md", "commands/campaign.md"):
+            self.assertIn("admission lets it", self.read(rel), rel)
+        self.assertIn("admission lets it", tc.__doc__)
 
     def test_campaign_docs_name_the_new_cells(self):
         d = self.read("docs/campaign.md")
@@ -2654,7 +4614,7 @@ class Watcher(Base):
                 return 0, json.dumps({k: v for k, v in view.items() if k in want}), ""
             return 0, json.dumps([{"name": "ci-gate", "bucket": "pass"}]), ""
 
-        with mock.patch.object(tempo_ci, "gh_run", gh_run), mock.patch.object(tempo_fleet.shutil, "which", return_value="/bin/gh"):
+        with mock.patch.object(tempo_ci, "gh_run", gh_run), mock.patch.object(tempo_fleet.tempo_os.shutil, "which", return_value="/bin/gh"):
             look = tempo_fleet.pr_look(u)
         self.campaign(self.plan([node("A")]))
         self.tick()
@@ -2804,7 +4764,8 @@ class EndToEnd(Base):
         out = self.cli("start", f)
         self.assertIn("CHECK: OK 2 nodes", out)
         self.assertRegex(out, r"CAMPAIGN: camp-1 RUNNING 2 nodes, 2 waves, supervisor \d+")
-        self.assertIn(f"WATCH: python3 {SCRIPTS / 'tempo_campaign.py'} status camp-1 --watch", out)
+        watch = shlex.join([sys.executable, str(SCRIPTS / "tempo_campaign.py"), "status", "camp-1", "--watch"])
+        self.assertIn(f"WATCH: {watch}", out)
         self.cli("start", f, code=1)  # already live
         self.until(lambda: "A" in self.fleet_state()["records"])
         self.fleet_set("A", status="DONE")
@@ -2849,7 +4810,7 @@ class FakeFleet(Base):
             self.fleet_state()  # never a half-written file
         for p in procs:
             self.assertEqual(p.wait(), 0)
-        self.assertEqual(self.fleet_state()["records"]["A"]["moves"], 12)
+        self.assertEqual(self.fleet_state()["records"]["A"]["writes"], 12)
 
 
 class WorkspaceNodePrs(Base):

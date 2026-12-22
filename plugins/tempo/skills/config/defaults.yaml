@@ -96,7 +96,8 @@ fleet:                    # tempo_fleet.py and /tempo:fleet: several tasks at on
   limit_wait_minutes: 15  # the wait when a limit names no reset time
   on_limit: null          # shell command run on a usage limit; exit 0 resumes at once (it switched accounts)
   max_usd: null           # --max-budget-usd per headless run
-  stall_minutes: 45       # a live session idle this long, its task unchanged, is STALLED and you are told
+  stall_minutes: 45       # a live session idle this long, its task unchanged, is STALLED and you are told;
+                          # with no task folder it ends FAILED instead
   poll_seconds: 30
   notify: true            # OS notification when a worker waits on you, stalls or ends
 campaign:                 # tempo_campaign.py and /tempo:campaign: a planned batch run on the fleet; read at start
@@ -104,7 +105,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   lane_weight: {S: 1, M: 2, L: 3}  # a node's weight by lane, when the plan gives none
   heavy_weight: 1         # added for a node that needs an emulator, simulator or live QA
   lane_hours: {S: 0.75, M: 2, L: 4}  # estimate per node while the fleet ledger has under 3 DONE rows for the lane
-  retries: 1              # automatic retries of a FAILED node
+  retries: 1              # automatic retries of a FAILED node (none for "run ended with no task folder")
   max_usd: null           # campaign cap in USD; headless runs report it, hc and tmux workers' status lines keep it
   max_hours: null         # campaign cap in wall-clock hours since start
   poll_seconds: 60        # how often the campaign's supervisor looks at its nodes
@@ -117,6 +118,7 @@ campaign:                 # tempo_campaign.py and /tempo:campaign: a planned bat
   usage_max_pct: {five_hour: 95, seven_day: 95}  # at or above this plan usage: LIMIT, nothing new starts until the reset (a number: both; null = off)
   usage_stale_minutes: 15 # a usage reading older than this is unknown: one node at a time until a fresh one (hold_max_minutes at most)
   limit_max_waits: 3      # resets the campaign waits out for a worker fleet gave up on, before it needs you
+  limit_pause_running: true  # at a usage window's LIMIT, pause running nodes at their next safe point, resume them at the reset
 notify:                   # alerts when a run waits on you; secrets go in ~/.config/tempo/notify.yaml, config.local.yaml or env vars
   enabled: true           # false: no alert is sent at all
   tick_minutes: 5         # how often the scheduled check for due reminders runs
