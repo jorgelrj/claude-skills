@@ -1,0 +1,544 @@
+"""Tests for tempo_db.py: the SQLite backend, its schema, its migrations and its refusals.
+
+Run: python3 -m unittest discover -s <plugin>/tests -v
+"""
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import tempo_db  # noqa: E402
+import tempo_os  # noqa: E402
+import tempo_python  # noqa: E402
+
+TABLES = {"schema_info", "machines", "repos", "checkouts", "tasks", "task_items", "events", "fleets", "campaigns",
+          "campaign_nodes", "attrs", "sessions", "session_tasks", "procs", "claims", "waits", "held_events",
+          "digests", "usage", "worker_usd", "fleet_ledger", "watchers", "leases", "imports", "imported_files"}
+TASK = "INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r', 'host/p', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
+    "INSERT INTO checkouts (uid, repo_uid, path, machine_id, updated_at, revision) VALUES ('c', 'r', '/x', 'm', '2026-12-23T14:26:40.000000Z', 1)", \
+    "INSERT INTO tasks (uid, checkout_uid, folder, label, status, machine_id, updated_at, revision) " \
+    "VALUES ('t', 'c', '.tempo/T-001', 'T-001', 'RUNNING', 'm', '2026-12-23T14:26:40.000000Z', 1)"
+UTC = r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z"
+NEWER_TABLE = tempo_db.Migration(2, ("CREATE TABLE later (uid TEXT PRIMARY KEY, note TEXT)",
+                                     "ALTER TABLE tasks ADD COLUMN extra TEXT"), True)
+BREAKING = tempo_db.Migration(2, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
+
+
+def plugin(*later):
+    """Be a plugin that also has the migrations `later`."""
+    every = [*tempo_db.MIGRATIONS, *later]
+    return mock.patch.multiple(tempo_db, MIGRATIONS=every, SCHEMA=every[-1].version)
+
+
+def sqlite_is(version):
+    return mock.patch.object(tempo_db.sqlite3, "sqlite_version_info", version)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="tempo-db-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / "tempo.db"
+
+    def open(self, path=None, **kw):
+        return tempo_db.open_backend({"backend": "sqlite", "location": str(path or self.path), "password_env": None}, **kw)
+
+    def seed(self):
+        store = self.open()
+        with store.write() as db:
+            for sql in TASK:
+                db.run(sql)
+        return store
+
+    def raw(self, sql, path=None):
+        con = sqlite3.connect(str(path or self.path))
+        try:
+            rows = con.execute(sql).fetchall()
+            con.commit()
+            return rows
+        finally:
+            con.close()
+
+    def listing(self):
+        return {p.name: digest(p) for p in self.dir.iterdir()}
+
+
+class AffectedVersions(Case):
+    FIXED = ((3, 44, 6), (3, 44, 99), (3, 50, 7), (3, 50, 99), (3, 51, 3), (3, 54, 1), (4, 0, 0))
+    AFFECTED = ((3, 6, 23), (3, 7, 0), (3, 44, 5), (3, 45, 0), (3, 50, 6), (3, 51, 0), (3, 51, 2), (3, 51), ())
+
+    def test_both_ends_of_each_range(self):
+        for version in self.FIXED:
+            self.assertFalse(tempo_python.affected(version), version)
+        for version in self.AFFECTED:
+            self.assertTrue(tempo_python.affected(version), version)
+
+    def test_every_open_is_refused_before_the_file_is_touched(self):
+        store = self.seed()
+        before = self.listing()
+        with sqlite_is((3, 51, 0)), mock.patch.dict(os.environ, {"TEMPO_CHECKOUT_STORE": "1", "TEMPO_CACHE": str(self.dir)}):
+            tries = {"open": self.open, "read": lambda: store.read().__enter__(),
+                     "write": lambda: store.write().__enter__(), "version": store.version,
+                     "min_plugin": store.min_plugin, "migrate": store.migrate, "status": store.status,
+                     "copy_to": lambda: store.copy_to(str(self.dir / "copy.db"))}
+            for name, call in tries.items():
+                with self.subTest(name), self.assertRaisesRegex(tempo_db.StoreError, r"3\.51\.0"):
+                    call()
+        self.assertEqual(self.listing(), before)
+
+    def test_a_missing_store_is_not_made(self):
+        with sqlite_is((3, 51, 0)), self.assertRaises(tempo_db.StoreError):
+            self.open(self.dir / "sub" / "tempo.db").migrate()
+        self.assertEqual(self.listing(), {})
+
+
+class Connection(Case):
+    def test_every_connection_uses_wal_full_and_foreign_keys(self):
+        store = self.seed()
+        for mode in (store.write, store.read):
+            with mode() as db:
+                self.assertEqual(db.one("PRAGMA journal_mode"), {"journal_mode": "wal"})
+                self.assertEqual(db.one("PRAGMA synchronous"), {"synchronous": 2})
+                self.assertEqual(db.one("PRAGMA foreign_keys"), {"foreign_keys": 1})
+        with self.assertRaises(tempo_db.StoreError), store.write() as db:
+            db.run("INSERT INTO checkouts (uid, repo_uid, path, machine_id, updated_at, revision) "
+                   "VALUES ('d', 'no-such', '/y', 'm', '2026-12-23T14:26:40.000000Z', 1)")
+
+    def test_the_handle_gives_dicts_and_row_counts(self):
+        store = self.seed()
+        with store.write() as db:
+            self.assertEqual(db.run("UPDATE tasks SET status = ? WHERE uid = ?", ("DONE", "t")), 1)
+            self.assertEqual(db.run("UPDATE tasks SET status = ? WHERE uid = ?", ("DONE", "no")), 0)
+        with store.read() as db:
+            self.assertEqual(db.one("SELECT uid, status FROM tasks"), {"uid": "t", "status": "DONE"})
+            self.assertEqual(db.all("SELECT uid FROM tasks"), [{"uid": "t"}])
+            self.assertIsNone(db.one("SELECT uid FROM tasks WHERE uid = ?", ("no",)))
+            self.assertEqual(db.all("SELECT task_uid FROM events"), [])
+        with self.assertRaises(tempo_db.StoreError):
+            db.all("SELECT uid FROM tasks")
+
+    def test_a_read_handle_refuses_every_write(self):
+        store = self.seed()
+        writes = (("run", "UPDATE tasks SET status = 'DONE'"), ("one", "DELETE FROM tasks"),
+                  ("all", "INSERT INTO claims (uid, record, claim_key, machine_id, updated_at, revision) "
+                          "VALUES ('u', 'r', 'k', 'm', '2026-12-23T14:26:40.000000Z', 1)"))
+        for call, sql in writes:
+            with self.subTest(call), store.read() as db:
+                with self.assertRaisesRegex(tempo_db.StoreError, "readonly"):
+                    getattr(db, call)(sql)
+                self.assertEqual(db.one("SELECT status FROM tasks"), {"status": "RUNNING"})
+        self.assertEqual(self.raw("SELECT status FROM tasks"), [("RUNNING",)])
+        self.assertEqual(self.raw("SELECT COUNT(*) FROM claims"), [(0,)])
+
+    def test_a_read_that_joins_a_write_refuses_writes_and_the_write_goes_on(self):
+        store = self.seed()
+        with store.write() as db:
+            with store.read() as inner:
+                with self.assertRaisesRegex(tempo_db.StoreError, "readonly"):
+                    inner.run("UPDATE tasks SET label = 'T-002'")
+                self.assertEqual(db.run("UPDATE tasks SET status = 'DONE'"), 1)
+                self.assertEqual(inner.one("SELECT status, label FROM tasks"), {"status": "DONE", "label": "T-001"})
+            self.assertEqual(db.run("UPDATE tasks SET stage = 'BUILD'"), 1)
+        self.assertEqual(self.raw("SELECT status, stage, label FROM tasks"), [("DONE", "BUILD", "T-001")])
+
+    def test_an_error_in_the_block_rolls_back_and_passes(self):
+        store = self.seed()
+        with self.assertRaises(KeyError), store.write() as db:
+            db.run("UPDATE tasks SET status = 'DONE'")
+            raise KeyError("x")
+        self.assertEqual(self.raw("SELECT status FROM tasks"), [("RUNNING",)])
+
+    def test_a_write_inside_a_write_joins_it(self):
+        store = self.seed()
+        with self.assertRaises(KeyError), store.write():
+            with self.open().write() as inner:
+                inner.run("UPDATE tasks SET status = 'DONE'")
+            with store.read() as db:
+                self.assertEqual(db.one("SELECT status FROM tasks"), {"status": "DONE"})
+            self.assertEqual(self.raw("SELECT status FROM tasks"), [("RUNNING",)])
+            raise KeyError("x")
+        self.assertEqual(self.raw("SELECT status FROM tasks"), [("RUNNING",)])
+
+    def test_a_caught_inner_failure_leaves_none_of_its_writes(self):
+        store = self.seed()
+        with store.write() as db:
+            db.run("UPDATE tasks SET status = 'DONE'")
+            with self.assertRaises(KeyError), store.write() as inner:
+                inner.run("UPDATE tasks SET label = 'T-002'")
+                raise KeyError("x")
+        self.assertEqual(self.raw("SELECT status, label FROM tasks"), [("DONE", "T-001")])
+
+    def test_a_write_inside_a_read_is_refused(self):
+        store = self.seed()
+        with store.read():
+            with store.read() as db:
+                self.assertEqual(db.one("SELECT uid FROM tasks"), {"uid": "t"})
+            with self.assertRaises(tempo_db.StoreError), store.write():
+                pass
+        with store.write():
+            pass
+
+    def test_a_read_is_one_snapshot_and_threads_do_not_share_it(self):
+        store = self.seed()
+
+        def change():
+            with store.write() as db:
+                db.run("UPDATE tasks SET status = 'DONE'")
+
+        with store.read() as db:
+            first = db.one("SELECT status FROM tasks")
+            t = threading.Thread(target=change)
+            t.start()
+            t.join(30)
+            self.assertEqual(db.one("SELECT status FROM tasks"), first)
+        self.assertEqual(self.raw("SELECT status FROM tasks"), [("DONE",)])
+
+    def test_a_busy_store_is_an_error_and_not_gone(self):
+        self.seed()
+        holder = sqlite3.connect(str(self.path), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(tempo_db.StoreError, "locked|busy"), self.open(limit=0.1).write():
+            pass
+
+    def test_processes_that_make_the_store_at_once_all_succeed(self):
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import tempo_db\n" \
+               "s = tempo_db.open_backend({'backend': 'sqlite', 'location': sys.argv[2]})\n" \
+               "with s.write() as db: db.run(\"INSERT INTO claims (uid, record, claim_key, machine_id, updated_at, revision)" \
+               " VALUES (?1, 'r', ?1, 'm', '2026-12-23T14:26:40.000000Z', 1)\", (sys.argv[3],))"
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), str(self.path), str(i)],
+                                  stderr=subprocess.PIPE, text=True) for i in range(8)]
+        for p in procs:
+            err = p.communicate(timeout=60)[1]
+            self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(self.raw("SELECT COUNT(*) FROM claims"), [(8,)])
+        self.assertEqual(self.raw("SELECT version FROM schema_info"), [(1,)])
+
+    def test_a_missing_store_reads_as_empty_and_is_not_made(self):
+        store = self.open(self.dir / "sub" / "tempo.db")
+        with store.read() as db:
+            self.assertEqual(db.all("SELECT uid FROM tasks"), [])
+            with self.assertRaises(tempo_db.StoreError):
+                db.run("DELETE FROM tasks")
+        self.assertEqual((store.version(), store.min_plugin()), (0, 0))
+        self.assertFalse(store.status()["exists"])
+        self.assertEqual(self.listing(), {})
+
+    def test_the_first_write_makes_the_store_and_its_folder(self):
+        path = self.dir / "a b #?%" / "tempo.db"
+        with self.open(path).write():
+            pass
+        self.assertTrue(path.is_file())
+        self.assertEqual((self.open(path).version(), self.open(path).min_plugin()), (1, 1))
+
+    def test_an_empty_file_is_made_into_a_store(self):
+        self.path.touch()
+        self.assertEqual(self.open().version(), 0)
+        self.open().migrate()
+        self.assertEqual(self.open().version(), 1)
+
+    def test_a_damaged_file_and_another_database_are_refused_unchanged(self):
+        for name, make in (("damaged", lambda: self.path.write_bytes(b"not a database " * 100)),
+                           ("other", lambda: self.raw("CREATE TABLE theirs (a)"))):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                make()
+                before = self.listing()
+                for call in (self.open().version, self.open().migrate, self.open().status):
+                    with self.assertRaisesRegex(tempo_db.StoreError, "tempo.db"):
+                        call()
+                self.assertEqual(self.listing(), before)
+
+    def test_status_names_the_interpreter_and_the_wal_size(self):
+        store = self.seed()
+        keep = sqlite3.connect(str(self.path))  # while one connection is open the WAL file stays
+        self.addCleanup(keep.close)
+        keep.execute("SELECT uid FROM tasks").fetchall()
+        with store.write() as db:
+            db.run("UPDATE tasks SET status = 'DONE'")
+        status = store.status()
+        self.assertEqual(status, {"location": str(self.path), "exists": True, "version": 1, "min_plugin": 1,
+                                  "journal_mode": "wal", "interpreter": sys.executable,
+                                  "sqlite": sqlite3.sqlite_version, "wal_size": status["wal_size"]})
+        self.assertGreater(status["wal_size"], 0)
+
+    def test_a_copy_holds_every_row_and_overwrites_nothing(self):
+        store = self.seed()
+        target = self.dir / "other" / "copy.db"
+        with store.write():
+            store.copy_to(str(target))
+        self.assertEqual(self.raw("SELECT uid FROM tasks", target), [("t",)])
+        if not tempo_os.WINDOWS:
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        before = digest(target)
+        for existing in (target, self.path):
+            with self.assertRaises(tempo_db.StoreError):
+                store.copy_to(str(existing))
+        self.assertEqual(digest(target), before)
+
+    def test_a_missing_store_is_not_copied(self):
+        with self.assertRaises(tempo_db.StoreError):
+            self.open().copy_to(str(self.dir / "copy.db"))
+        self.assertEqual(self.listing(), {})
+
+    def test_settings_that_name_no_store_are_refused(self):
+        for settings in ({"backend": "postgres", "location": str(self.path)}, {"backend": "sqlite", "location": None},
+                         {"backend": "sqlite", "location": ""}, {}):
+            with self.subTest(settings=settings), self.assertRaises(tempo_db.StoreError):
+                tempo_db.open_backend(settings)
+
+    def test_cannot_read_is_never_gone(self):
+        self.assertTrue(issubclass(tempo_db.StoreError, tempo_os.Unreadable))
+        self.assertTrue(issubclass(tempo_db.NotImported, tempo_db.StoreError))
+        self.assertFalse(issubclass(tempo_db.StoreError, OSError))
+        blocked = self.dir / "file"
+        blocked.write_text("x", encoding="utf-8")
+        with self.assertRaises(tempo_db.StoreError):
+            self.open(blocked / "tempo.db").migrate()
+
+
+class BackendContract(Case):
+    OPERATIONS = {"read", "write", "version", "min_plugin", "migrate", "status", "copy_to"}
+
+    def public(self, obj):
+        return {n for n in dir(obj) if not n.startswith("_")}
+
+    def test_the_backend_has_only_these_operations(self):
+        self.assertEqual(self.public(tempo_db.Backend), self.OPERATIONS)
+        self.assertEqual(self.public(tempo_db.SqliteBackend), self.OPERATIONS)
+        store = self.open()
+        self.assertIsInstance(store, tempo_db.SqliteBackend)
+        self.assertEqual(self.public(store), self.OPERATIONS)
+
+    def test_a_handle_has_only_one_all_and_run(self):
+        store = self.seed()
+        for mode in (store.read, store.write):
+            with mode() as db:
+                self.assertEqual(self.public(db), {"one", "all", "run"})
+        with self.open(self.dir / "none.db").read() as db:
+            self.assertEqual(self.public(db), {"one", "all", "run"})
+
+    def test_an_upsert_updates_the_row_in_place(self):
+        store = self.seed()
+        upsert = "INSERT INTO attrs (owner_uid, name, value, machine_id, updated_at, revision) " \
+                 "VALUES (?, ?, ?, 'm', '2026-12-23T14:26:40.000000Z', 1) ON CONFLICT (owner_uid, name) " \
+                 "DO UPDATE SET value = excluded.value, revision = attrs.revision + 1"
+        with store.write() as db:
+            db.run(upsert, ("t", "a", "1"))
+            db.run(upsert, ("t", "a", "2"))
+            self.assertEqual(db.all("SELECT value, revision FROM attrs"), [{"value": "2", "revision": 2}])
+
+
+class Schema(Case):
+    def columns(self, table):
+        return {r[1]: r for r in self.raw(f"PRAGMA table_info({table})")}
+
+    def test_the_tables_of_schema_1(self):
+        self.open().migrate()
+        self.assertEqual(tempo_db.SCHEMA, 1)
+        self.assertEqual([m.version for m in tempo_db.MIGRATIONS], [1])
+        found = {r[0] for r in self.raw("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertEqual(found, TABLES)
+        for table in TABLES:
+            self.assertLessEqual({"machine_id", "updated_at", "revision"}, set(self.columns(table)), table)
+        self.assertLessEqual({"uid", "checkout_uid", "folder", "label", "flow", "stage", "status", "fleet_uid",
+                              "parent_uid", "wait_seq", "written_at"}, set(self.columns("tasks")))
+        self.assertEqual(self.columns("sessions")["ended_at"][3], 0)  # nullable
+        self.assertEqual(self.columns("waits")["uid"][5], 1)  # its own key
+        self.assertLessEqual({"path", "import_group", "hash", "state", "backup_path", "backup_hash"},
+                             set(self.columns("imported_files")))
+        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(1, 1)])
+        self.assertTrue(self.raw("SELECT store_uid FROM schema_info")[0][0])
+
+    def test_every_time_column_is_utc_text(self):
+        self.open().migrate()
+        times = {(table, name): column[2] for table in TABLES for name, column in self.columns(table).items()
+                 if name.endswith("_at")}
+        self.assertLessEqual({("schema_info", "updated_at"), ("tasks", "written_at"), ("sessions", "ended_at"),
+                              ("imports", "imported_at")}, set(times))
+        self.assertEqual(set(times.values()), {"TEXT"}, times)
+        self.assertRegex(self.raw("SELECT updated_at FROM schema_info")[0][0], UTC)
+
+    def test_epoch_seconds_and_utc_text(self):
+        self.assertEqual(tempo_db.utc_text(1798036000.123456), "2026-12-23T14:26:40.123456Z")
+        self.assertEqual(tempo_db.utc_text(1798036000), "2026-12-23T14:26:40.000000Z")
+        self.assertEqual(tempo_db.utc_text(0), "1970-01-01T00:00:00.000000Z")
+        self.assertEqual(tempo_db.epoch_seconds("2026-12-23T14:26:40.123456Z"), 1798036000.123456)
+        times = [0, 999999999.999999, 1798036000, 1798036000.000001, 1798036000.5, 1798036001]
+        texts = [tempo_db.utc_text(t) for t in times]
+        self.assertEqual(sorted(texts), texts)
+        self.assertEqual({len(t) for t in texts}, {27})
+        for text in texts:
+            self.assertRegex(text, UTC)
+            self.assertEqual(tempo_db.utc_text(tempo_db.epoch_seconds(text)), text)
+
+    def test_the_time_zone_of_the_machine_does_not_count(self):
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import tempo_db\n" \
+               "print(tempo_db.utc_text(0), tempo_db.epoch_seconds('1970-01-01T00:00:01.000000Z'))"
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], env={**os.environ, "TZ": "Pacific/Auckland"},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.split(), ["1970-01-01T00:00:00.000000Z", "1.0"], r.stderr)
+
+    def test_two_machines_never_share_a_key(self):
+        store = self.open()
+        rows = {"imported_files": {"path": "/x/usage.json", "import_group": "fleet", "state": "imported"},
+                "imports": {"import_group": "tasks", "imported_at": "2026-12-23T14:26:40.123456Z"},
+                "leases": {"name": "heavy:0", "pid": 1},
+                "watchers": {"name": "fleet-watch:a", "level": 1},
+                "claims": {"record": "C-001", "claim_key": "12"}}
+
+        def insert(table, uid, machine):
+            row = {**rows[table], "uid": uid, "machine_id": machine, "updated_at": "x", "revision": 1}
+            with store.write() as db:
+                db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                       tuple(row.values()))
+
+        for table in rows:
+            with self.subTest(table):
+                insert(table, f"{table}-1", "one")
+                insert(table, f"{table}-2", "two")
+                with self.assertRaisesRegex(tempo_db.StoreError, "UNIQUE"):
+                    insert(table, f"{table}-3", "one")
+                self.assertEqual(self.columns(table)["uid"][5], 1)
+
+    def test_a_wait_without_a_task(self):
+        store = self.seed()
+        sql = "INSERT INTO waits (uid, task_uid, wait_seq, machine_id, updated_at, revision) VALUES (?, ?, ?, 'm', '2026-12-23T14:26:40.000000Z', 1)"
+        with store.write() as db:
+            for row in (("a", None, None), ("b", None, None), ("c", "t", 1), ("d", "t", None), ("e", "t", None)):
+                db.run(sql, row)
+        with self.assertRaises(tempo_db.StoreError), store.write() as db:
+            db.run(sql, ("f", "t", 1))
+
+    def refused(self, path, store):
+        for call in (store.version, store.min_plugin, store.migrate, store.status,
+                     lambda: store.read().__enter__(), lambda: store.write().__enter__(),
+                     lambda: store.copy_to(str(self.dir / "copy.db"))):
+            with self.assertRaises(tempo_db.StoreError) as raised:
+                call()
+            line = str(raised.exception)
+            for said in (str(path), "schema 2", "schema 1", "update TEMPO"):
+                self.assertIn(said, line)
+            self.assertNotIn("\n", line)
+
+    def test_a_breaking_newer_store_is_refused(self):
+        with plugin(BREAKING):
+            self.open().migrate()
+        self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(2, 2)])
+        before = digest(self.path)
+        self.refused(self.path, self.open())
+        self.assertEqual(digest(self.path), before)  # a reader may leave an empty -wal and a -shm beside it
+        self.assertFalse((self.dir / "copy.db").exists())
+
+    def test_a_breaking_upgrade_still_in_the_wal_changes_no_byte(self):
+        self.open().migrate()
+        keep = sqlite3.connect(str(self.path))
+        self.addCleanup(keep.close)
+        keep.execute("SELECT version FROM schema_info").fetchall()
+        with plugin(BREAKING):
+            self.open().migrate()
+        left = self.dir / "killed"  # what a killed newer plugin leaves: the file and its WAL
+        left.mkdir()
+        for suffix in ("", "-wal"):
+            shutil.copy(f"{self.path}{suffix}", left / f"tempo.db{suffix}")
+        before = {s: digest(left / f"tempo.db{s}") for s in ("", "-wal")}
+        self.refused(left / "tempo.db", self.open(left / "tempo.db"))
+        self.assertEqual({s: digest(left / f"tempo.db{s}") for s in before}, before)
+
+    def test_a_process_running_during_a_breaking_upgrade_is_refused(self):
+        store = self.seed()
+        with plugin(BREAKING):
+            self.open().migrate()
+        self.refused(self.path, store)
+
+    def test_an_additive_newer_store_still_opens(self):
+        self.seed()
+        with plugin(NEWER_TABLE):
+            with self.open().write() as db:
+                db.run("UPDATE tasks SET extra = 'kept'")
+                db.run("INSERT INTO later (uid, note) VALUES ('l', 'kept')")
+        with self.open().write() as db:
+            self.assertEqual(db.run("UPDATE tasks SET status = 'DONE' WHERE uid = 't'"), 1)
+        self.open().migrate()
+        self.assertEqual((self.open().version(), self.open().min_plugin()), (2, 1))
+        self.assertEqual(self.raw("SELECT status, extra FROM tasks"), [("DONE", "kept")])
+        self.assertEqual(self.raw("SELECT uid, note FROM later"), [("l", "kept")])
+
+    def test_additive_migrations_have_an_allowed_form(self):
+        for m in tempo_db.MIGRATIONS:
+            if m.additive:
+                self.assertEqual(not_additive(m.sql), [], m.version)
+        self.assertEqual(not_additive(NEWER_TABLE.sql), [])
+        self.assertEqual(not_additive((
+            "CREATE TABLE a (b TEXT UNIQUE, c TEXT REFERENCES tasks (uid) ON DELETE CASCADE)",
+            "CREATE UNIQUE INDEX a_b ON a (b)", "CREATE INDEX tasks_label ON tasks (label)")), [])
+        for bad in ("ALTER TABLE tasks ADD COLUMN a TEXT NOT NULL", "ALTER TABLE tasks ADD COLUMN a TEXT DEFAULT 'x'",
+                    "ALTER TABLE tasks ADD COLUMN a TEXT UNIQUE", "ALTER TABLE tasks ADD COLUMN a TEXT PRIMARY KEY",
+                    "ALTER TABLE tasks ADD COLUMN a TEXT CHECK (a <> '')",
+                    "ALTER TABLE tasks ADD COLUMN a TEXT REFERENCES fleets (uid)",
+                    "ALTER TABLE tasks RENAME COLUMN label TO name", "ALTER TABLE tasks DROP COLUMN label",
+                    "CREATE UNIQUE INDEX tasks_label ON tasks (label)",
+                    "CREATE TRIGGER t AFTER INSERT ON tasks BEGIN SELECT 1; END",
+                    "CREATE TABLE a (b TEXT REFERENCES tasks (uid))", "CREATE TABLE a AS SELECT uid FROM tasks",
+                    "DROP TABLE tasks", "UPDATE tasks SET label = ''"):
+            with self.subTest(bad):
+                self.assertEqual(not_additive((bad,)), [bad])
+
+    def test_migrates_in_one_transaction(self):
+        self.seed()
+        later = (NEWER_TABLE, tempo_db.Migration(3, ("UPDATE tasks SET extra = 'moved'",), False))
+        with plugin(*later):
+            with self.open().read() as db:
+                self.assertEqual(db.one("SELECT extra FROM tasks"), {"extra": "moved"})
+                self.assertEqual(db.one("SELECT version, min_plugin FROM schema_info"), {"version": 3, "min_plugin": 3})
+            self.open().migrate()
+            self.assertEqual(self.open().version(), 3)
+
+    def test_a_failed_migration_changes_nothing(self):
+        self.seed()
+        before = self.raw("SELECT * FROM schema_info"), self.raw("SELECT * FROM tasks")
+        failing = tempo_db.Migration(3, ("UPDATE tasks SET label = 'x'", "CREATE TABLE tasks (a TEXT)"), False)
+        with plugin(NEWER_TABLE, failing):
+            for call in (self.open().migrate, lambda: self.open().read().__enter__()):
+                with self.assertRaises(tempo_db.StoreError):
+                    call()
+        self.assertEqual((self.raw("SELECT * FROM schema_info"), self.raw("SELECT * FROM tasks")), before)
+        self.assertEqual(self.raw("SELECT name FROM sqlite_master WHERE name = 'later'"), [])
+        self.assertEqual(self.open().version(), 1)
+
+
+def not_additive(statements):
+    """The statements that are none of the forms an additive migration may hold."""
+    made = {m.group(1) for s in statements if (m := re.match(r"\s*CREATE TABLE (\w+)\s*\(", s, re.I))}
+    bad = []
+    for s in statements:
+        if re.match(r"\s*CREATE TABLE \w+\s*\(", s, re.I):
+            ok = all(re.match(r"\s*ON DELETE (CASCADE|SET NULL)\b", s[m.end():], re.I)
+                     for m in re.finditer(r"\bREFERENCES \w+\s*(\([^)]*\))?", s, re.I))
+        elif m := re.match(r"\s*ALTER TABLE \w+ ADD COLUMN \w+(.*)$", s, re.I | re.S):
+            ok = not re.search(r"\b(NOT NULL|DEFAULT|UNIQUE|PRIMARY KEY|CHECK|REFERENCES)\b", m.group(1), re.I)
+        elif m := re.match(r"\s*CREATE (UNIQUE )?INDEX \w+ ON (\w+)\b", s, re.I):
+            ok = not m.group(1) or m.group(2) in made
+        else:
+            ok = False
+        if not ok:
+            bad.append(s)
+    return bad
+
+
+if __name__ == "__main__":
+    unittest.main()

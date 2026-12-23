@@ -26,6 +26,12 @@ class SqliteVersions(unittest.TestCase):
         for version in ((3, 51, 0), (3, 51, 2), (3, 50, 4), (3, 45, 1), (3, 44, 5)):
             self.assertFalse(check_sqlite.accepts(version), version)
 
+    def test_the_rule_is_the_one_the_store_uses(self):
+        for version in ((3, 44, 6), (3, 45, 0)):
+            with mock.patch.object(check_sqlite.tempo_python, "affected", return_value=True) as rule:
+                self.assertFalse(check_sqlite.accepts(version))
+            rule.assert_called_once_with(version)
+
     def run_main(self, version):
         out = io.StringIO()
         with mock.patch.object(check_sqlite.sqlite3, "sqlite_version_info", version), contextlib.redirect_stdout(out):
