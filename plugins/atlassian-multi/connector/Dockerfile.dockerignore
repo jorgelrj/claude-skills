@@ -1,0 +1,4 @@
+*
+!connector/requirements.txt
+!connector/*.py
+!skills/atlassian-multi/scripts/atl.py
