@@ -147,8 +147,9 @@ class ReachableWrongOutcome(unittest.TestCase):
 
     def test_the_verifier_does_not_drop_it_for_the_criterias_silence(self):
         text = (AGENTS / "verifier.md").read_text(encoding="utf-8")
-        rule = next(x for x in text.splitlines() if x.strip().startswith("8. A candidate whose outcome"))
+        rule = next(x for x in text.splitlines() if x.strip().startswith("8. A correctness, security or spec candidate"))
         self.assertIn("the criteria's silence is no reason to drop it", rule)
+        self.assertIn("neither causes nor changes, or that a later slice builds, is still OUT OF SCOPE", rule)
 
     def test_the_ruling_reads_the_cards_assumptions(self):
         skill = ORCHESTRATOR.read_text(encoding="utf-8")
