@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+## Tickets claimed at the start of a batch, stopped campaigns that resume, alerts held while you watch, reviewer verdicts in CI-WAIT, and fewer permission prompts (0.53.0)
+
 - **A campaign or fleet claims its tickets at the start (#282).** Only a started node's ticket was assigned and moved, so queued ones and sub-tasks looked free to pick. Where a tracker's `sync:` is set, `start` now claims every node's ticket and its open sub-tasks (GitHub: sub-issues) at once: assigned to you, moved to `sync.start`. One already under way or done is left, one assigned to someone else is left with a `WARN:`, and a plan node's is not claimed. A resume of a stopped campaign and a replan that adds nodes do the same. `skip`, `stop` and `replan` name what is still claimed, and the new `unclaim` (campaign and fleet) gives each ticket back its old status and drops the assignee.
 - **A worker's Herdr space is named `tempo: <KEY>` (#283),** so you can tell it from a space you opened for that ticket.
 - **A question shown again in your own session carries everything in the dialog (#249).** The session opened the dialog and left the `TEMPO WAITING:` line inside a collapsed tool result. The dialog's question now holds that line, the question and the recommendation. Checked in two live sessions.
