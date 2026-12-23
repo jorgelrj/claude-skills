@@ -117,6 +117,49 @@ class QaStart(unittest.TestCase):
         for words in ("TaskStop", "<run> stop <ID>", "never the integrate's own run",
                       "agent <dir> done <agent id>", "--services-only", "git worktree remove"):
             self.assertIn(words, stop)
+        self.assertIn("void/<that head>/qa/", stop)  # else the next QA could cite the old head's evidence
+
+    def test_a_stopped_docs_check_runs_again(self):
+        self.assertIn("a new check for every doc whose check you stopped", self.rule(self.qa, "- Stop a void QA."))
+        self.assertIn("stopped before it wrote its file", self.rule(self.qa, "- QA not PASS."))
+
+
+class ReachableWrongOutcome(unittest.TestCase):
+    """A doubt whose wrong side a user can reach is a finding, never a kept reading (#323)."""
+
+    def test_reviewers_raise_it_as_a_candidate(self):
+        rules = (PLUGIN / "skills" / "review-rules" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(x for x in rules.split("### 3.6 READING")[1].splitlines() if x.startswith("5. "))
+        for words in ("wrong behaviour that a user or caller can reach", "calls unwanted", "§2 candidate",
+                      "not tagged READING", "accepts the outcome for this very case"):
+            self.assertIn(words, rule)
+        template = PLUGIN / "skills" / "artifact-templates" / "templates" / "raw-findings.md"
+        for p in (AGENTS / "reviewer.md", template):
+            self.assertIn("review-rules §3.6.5", p.read_text(encoding="utf-8"), p.name)
+
+    def test_the_ruling_reads_the_cards_assumptions(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        rule = next(x for x in skill.splitlines() if x.strip().startswith("- Set aside."))
+        self.assertIn("`task.md` §1 and §5", rule)
+        self.assertIn("THEN the ruling is UNDO", rule)
+
+
+class ReproTestLocalIds(unittest.TestCase):
+    """The committed reproduction test never names the local task id (#322)."""
+
+    def test_the_reproducer_has_the_rule_and_applies_it_before_the_commit(self):
+        text = (AGENTS / "reproducer.md").read_text(encoding="utf-8")
+        rule = next(x for x in text.splitlines() if x.startswith("- Local ids."))
+        for words in ("`T-NNN`", "`WO-NN`", "`.tempo/` paths", "test names", "commit message"):
+            self.assertIn(words, rule)
+        self.assertIn("Rules, Local ids", next(x for x in text.splitlines() if x.startswith("7. IF reproduced")))
+
+    def test_the_orchestrator_checks_the_test_and_each_order(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        repro = skill.split("### 3.4 REPRODUCE")[1].split("### 3.5 ")[0]
+        self.assertLess(repro.index("- Local ids in the test."), repro.index("- Repro guard."))
+        scope = next(x for x in skill.splitlines() if x.startswith("6. Scope check, for every order"))
+        self.assertIn("names this task's `T-NNN` id", scope)
 
 
 if __name__ == "__main__":

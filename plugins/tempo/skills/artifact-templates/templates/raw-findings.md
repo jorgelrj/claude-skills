@@ -19,4 +19,4 @@ DOCS (review-rules §3.3, only when docs.update is on; LOCAL home: judged on `<d
 - {{What this lens checked and found no issue in}}
 
 ## 4 Set aside
-- {{Each place you judged in the branch's favour, for the orchestrator to rule on: "<AC-n or the request's words>: read as <the reading taken> — instead of <the stricter reading> — if wrong: <what changes>". Or NIL}}
+- {{Each place you judged in the branch's favour, for the orchestrator to rule on: "<AC-n or the request's words>: read as <the reading taken> — instead of <the stricter reading> — if wrong: <what changes>". An "if wrong" that is wrong behaviour a user can reach, or an outcome the Task Card calls unwanted, is a §2 candidate, not a line here (review-rules §3.6.5). Or NIL}}
