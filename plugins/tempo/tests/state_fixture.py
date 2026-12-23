@@ -15,6 +15,8 @@ With the exports of one of these set:
     state_fixture.py hold <F> <seconds>                     hold the store's write lock that long
     state_fixture.py newer-schema <F> [--additive]          make the store a newer plugin's: both schema numbers go up;
                                                             --additive: a table is added and `version` alone goes up
+    state_fixture.py lose-store <F>                         remove the store (a --home fixture: only there can it be lost)
+    state_fixture.py break-store <F>                        overwrite the store with bytes that are no database
     state_fixture.py only-affected <F>                      remove the Python record and print the exports under which
                                                             no fixed Python is found; exit 1 when one still is
 
@@ -165,6 +167,33 @@ def newer_schema(additive):
     return 0
 
 
+def store_file():
+    import tempo_db
+    path = Path(tempo_db.location()["location"])
+    if not path.is_file():
+        sys.exit(f"state_fixture: there is no store at {path}")
+    return path
+
+
+def lose_store():
+    if os.environ.get("TEMPO_CACHE"):
+        sys.exit("state_fixture: a store under TEMPO_CACHE is never lost: make the fixture with --home")
+    path = store_file()
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    print(f"LOST: {path}")
+    return 0
+
+
+def break_store():
+    path = store_file()
+    for suffix in ("-wal", "-shm"):  # they could bring the pages back
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    path.write_bytes(b"not a database\n" * 300)
+    print(f"BROKEN: {path}")
+    return 0
+
+
 def only_affected(root):
     """No variable moves the fixed places that are searched, so this looks: with the record gone and nothing on PATH
     or among uv's Pythons, a fixed Python that is still found lies in one of them."""
@@ -184,7 +213,8 @@ def only_affected(root):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="state_fixture.py", description="A scratch store for live checks")
     sp = p.add_subparsers(dest="verb", required=True)
-    verbs = {name: sp.add_parser(name) for name in (*SETUPS, "access", "hold", "newer-schema", "only-affected")}
+    verbs = {name: sp.add_parser(name) for name in (*SETUPS, "access", "hold", "newer-schema", "lose-store",
+                                                "break-store", "only-affected")}
     for parser in verbs.values():
         parser.add_argument("root")
     verbs["make"].add_argument("--home", action="store_true")
@@ -218,6 +248,10 @@ def main(argv=None):
         return hold(a.seconds)
     if a.verb == "newer-schema":
         return newer_schema(a.additive)
+    if a.verb == "lose-store":
+        return lose_store()
+    if a.verb == "break-store":
+        return break_store()
     return only_affected(root)
 
 

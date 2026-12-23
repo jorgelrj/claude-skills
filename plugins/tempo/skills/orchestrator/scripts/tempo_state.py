@@ -231,6 +231,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -240,6 +241,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__" and sys.argv[1:2] == ["db"]:  # the db group opens the store: on a fixed Python, first of all
+    import tempo_python  # noqa: E402
+    tempo_python.switch()
 import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -2854,6 +2858,358 @@ def leased(name):
             "at": tempo_db.epoch_seconds(row["updated_at"])}
 
 
+# ---------- the db group: the store as a whole ----------
+#
+# These commands use the store, whatever STORE_GROUPS says.
+
+EXPORT_FORMAT = "tempo-export"
+
+
+class _Stop(Exception):
+    """A db command that ends without doing its work: what to say, and the exit code."""
+
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def _newer(db, location):
+    """Refuse a store with tables or columns this plugin does not know: it would leave them out."""
+    version = db.one("SELECT version FROM schema_info WHERE id = 1")["version"]
+    if version > tempo_db.SCHEMA:
+        raise _Stop(f"REFUSED: {location}: the store is at schema {version} and this TEMPO knows schema "
+                    f"{tempo_db.SCHEMA}: update TEMPO", 5)
+    return version
+
+
+def db_status(a):
+    found = _backend().status()
+    print(f"STORE: {tempo_db.shown(found['location'])}")
+    if not found["exists"]:
+        print("  there is no store yet: the first write makes it")
+    print(f"SCHEMA: version {found['version']}, min_plugin {found['min_plugin']}; this TEMPO knows schema "
+          f"{tempo_db.SCHEMA}")
+    print(f"JOURNAL: {found['journal_mode'] or '-'}, WAL size {found['wal_size']} bytes")
+    print(f"PYTHON: {found['interpreter']}, SQLite {found['sqlite']}")
+
+
+def db_export(a):
+    store = _backend()
+    found = store.status()
+    if not found["exists"]:
+        raise _Stop(f"REFUSED: there is no store at {found['location']}: nothing to export")
+    out = Path(os.path.abspath(os.path.expanduser(a.file)))
+    own = {os.path.realpath(found["location"] + suffix) for suffix in ("", "-wal", "-shm", ".making")}
+    if os.path.realpath(out) in own:
+        raise _Stop(f"REFUSED: {out} is the store itself")
+    if tempo_db.kept_by_sqlite(out):
+        raise _Stop(f"REFUSED: {out}: {tempo_db.SQLITE_NAMES}: name another file")
+    met = tempo_db.machine_file_met(out)
+    if met:
+        raise _Stop(f"REFUSED: {out}: {met}: name another file")
+    existed = os.path.lexists(out)
+    counts, lines = {}, []
+    with store.read() as db:  # one snapshot
+        version = _newer(db, found["location"])
+        machine = _machine(db)
+        for table, spec in tempo_db.TABLES.items():
+            rows = db.all(f"SELECT * FROM {table} ORDER BY {', '.join(spec.key)}")
+            counts[table] = len(rows)
+            lines += [_json({"table": table, "row": row}) for row in rows]
+    header = {"format": EXPORT_FORMAT, "schema": version, "machine_id": machine, "time": _stamp(), "rows": counts}
+    part = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with open(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write("".join(line + "\n" for line in (_json(header), *lines)))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(part, 0o600)
+            tempo_db._at("export-written")
+            now = store.status()["location"]  # the store may have moved to the output's path meanwhile
+            if os.path.realpath(out) in {os.path.realpath(now + suffix) for suffix in ("", "-wal", "-shm", ".making")}:
+                raise _Stop(f"REFUSED: {out} is the store itself")
+            _put_export(part, out, existed)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+    except OSError as e:
+        raise _Stop(f"REFUSED: {out}: {e}") from e
+    print(f"EXPORTED: {len(lines)} rows of {tempo_db.shown(found['location'])} to {out}")
+
+
+def _put_export(part, out, existed):
+    """Put the written export in place. Of the files that are there, only an earlier export is replaced; one that was
+    not there at the start is never replaced."""
+    if existed:
+        refused = f"REFUSED: {out} is no earlier export, so it is not replaced: name another file"
+        try:
+            if not stat.S_ISREG(os.stat(out).st_mode):  # a pipe would hold the read up for good
+                raise _Stop(refused)
+            with open(out, "rb") as f:
+                header = json.loads(f.readline(65536))
+        except FileNotFoundError:
+            existed = False  # it is gone by now
+        except (OSError, ValueError, RecursionError) as e:
+            raise _Stop(refused) from e
+        else:
+            if not isinstance(header, dict) or header.get("format") != EXPORT_FORMAT:
+                raise _Stop(refused)
+    if not existed:
+        try:
+            os.link(part, out)  # unlike a rename, it never replaces a file that came there meanwhile
+            return
+        except FileExistsError:
+            pass
+        except OSError:  # a file system without hard links
+            if not os.path.lexists(out):
+                tempo_os.replace(part, out)
+                return
+        raise _Stop(f"REFUSED: {out}: a file came there meanwhile")
+    tempo_os.replace(part, out)
+
+
+def _load_refused(file, reasons):
+    shown = [f"- {r}" for r in reasons[:10]]
+    if len(reasons) > 10:
+        shown.append(f"and {len(reasons) - 10} more")
+    return _Stop("\n".join([f"REFUSED: {file} is not loaded, nothing changed:", *shown]))
+
+
+def _storable(value):
+    """Whether a value of an export is one a column can hold."""
+    if type(value) is int:
+        return -2 ** 63 <= value < 2 ** 63
+    if type(value) is str:
+        return not any("\ud800" <= c <= "\udfff" for c in value)
+    return value is None or type(value) is float
+
+
+def _read_export(file):
+    """{table: rows} of an export file, checked as a whole before anything is read from or written to the store."""
+    try:
+        text = Path(file).expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise _load_refused(file, [f"it cannot be read: {e}"]) from e
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    foreign = _load_refused(file, ["it is not an export of `db export`"])
+    try:
+        header = json.loads(lines[0])
+        if header["format"] != EXPORT_FORMAT or type(header["schema"]) is not int:
+            raise foreign
+        counts = {table: int(n) for table, n in header["rows"].items()}
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as e:
+        raise foreign from e
+    if header["schema"] > tempo_db.SCHEMA:
+        raise _load_refused(file, [f"it has a newer schema ({header['schema']}) than this TEMPO knows "
+                                   f"({tempo_db.SCHEMA}): update TEMPO"])
+    if set(counts) - set(tempo_db.TABLES):
+        raise foreign
+    expected = sum(counts.values())
+    rows, known = {table: [] for table in tempo_db.TABLES}, {t: set(tempo_db.columns(t)) for t in tempo_db.TABLES}
+    for number, line in enumerate(lines[1:], 2):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError) as e:
+            if number == len(lines):
+                raise _load_refused(file, [f"it is cut short: expected {expected} rows, and line {number} is not "
+                                           "complete"]) from e
+            raise foreign from e
+        table, row = (entry.get("table"), entry.get("row")) if isinstance(entry, dict) else (None, None)
+        if (not isinstance(table, str) or table not in known or not isinstance(row, dict) or set(row) != known[table]
+                or not all(map(_storable, row.values()))):
+            raise foreign
+        rows[table].append(row)
+    wrong = [f"expected {counts.get(t, 0)} rows of {t}, found {len(found)}" for t, found in rows.items()
+             if counts.get(t, 0) != len(found)]
+    if wrong:
+        total = sum(map(len, rows.values()))
+        raise _load_refused(file, [f"it is cut short or changed: expected {expected} rows, found {total}", *wrong])
+    return rows
+
+
+# columns that record what a row's own machine has seen: a row gains them later with the same revision
+_BOOKKEEPING = {"tasks": ("marked_at",)}
+
+
+def _same_row(table, stored, row):
+    return all(stored[name] == value for name, value in row.items() if name not in _BOOKKEEPING.get(table, ()))
+
+
+def _load_rows(db, file, rows):
+    """Add the rows the store misses. Raises with the reasons, so that the transaction writes nothing."""
+    empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
+    tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
+    reasons, added = [], 0
+    for table, spec in tempo_db.TABLES.items():
+        for row in rows[table]:
+            key = {name: row[name] for name in spec.key}
+            of = tasks.get(row.get("uid") if table == "tasks" else row.get("task_uid", row.get("owner_uid")))
+            said = f"{table} {'/'.join(map(str, key.values()))}{f' of {of}' if of else ''}"
+            stored = db.one(f"SELECT * FROM {table} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+                            tuple(key.values()))
+            if stored and table == "machines":
+                if empty:  # the file's row takes the place of the one the new store made for itself
+                    _replace_row(db, table, key, row)
+                continue
+            if stored:
+                if not _same_row(table, stored, row):
+                    reasons.append(f"{said}: differs from the stored row with the same key")
+                continue
+            taken = None
+            for cols, partial in spec.unique:
+                if (partial and row[partial] is not None) or any(row[c] is None for c in cols):
+                    continue
+                where = [f"{c} = ?" for c in cols] + ([f"{partial} IS NULL"] if partial else [])
+                if db.one(f"SELECT 1 AS x FROM {table} WHERE {' AND '.join(where)}", tuple(row[c] for c in cols)):
+                    taken = cols
+            if taken:
+                same = "folder" if table == "tasks" else ", ".join(taken)
+                reasons.append(f"{said}: the store holds another row with the same {same}")
+                continue
+            try:
+                db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                       tuple(row.values()))
+                added += 1
+            except StoreError as e:
+                reasons.append(f"{said}: {e}")
+    if reasons:
+        raise _load_refused(file, reasons)
+    return added
+
+
+def _replace_row(db, table, key, row):
+    sets = [name for name in row if name not in key]
+    db.run(f"UPDATE {table} SET {', '.join(f'{n} = ?' for n in sets)} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+           (*(row[n] for n in sets), *key.values()))
+
+
+def db_load(a):
+    store = _backend()
+    try:
+        found = store.status()
+    except tempo_db.Lost:
+        found = None
+    if found and found["exists"]:
+        location = found["location"]
+        with store.read() as db:
+            _newer(db, location)
+    rows = _read_export(a.file)
+    added = []
+
+    def fill(db):
+        added.append(_load_rows(db, a.file, rows))
+
+    if found and found["exists"]:
+        with store.write() as db:
+            _newer(db, location)
+            fill(db)
+        location = store.status()["location"]  # the write went where the store is by then
+    else:
+        location = tempo_db.make(tempo_db.location(), fill)
+    print(f"LOADED: {added[-1]} rows of {a.file} into {tempo_db.shown(location)}")
+
+
+def db_new(a):
+    try:
+        found = _backend().status()
+        if found["exists"]:
+            raise _Stop(f"REFUSED: there is a readable store at {found['location']}: `db new` makes one only where "
+                        "none can be read")
+    except tempo_db.Lost:
+        pass
+    except tempo_db.Damaged:  # one whose moved_to leads to no store is damaged where it lies, and still named
+        try:
+            aside = tempo_db.set_aside(tempo_db.location()["location"])
+        except tempo_db.Refused as e:
+            raise _Stop(f"REFUSED: {e}") from e
+        if aside:
+            print(f"MOVED ASIDE: {tempo_db.shown(aside)}")
+    print(f"NEW: {tempo_db.shown(tempo_db.make(tempo_db.location()))}, an empty store")
+
+
+def _live_holders(db, table):
+    """Why the store may not move now: another session, a supervisor or a lease of this machine that is running."""
+    def runs(pid, start=None):
+        if pid in table:
+            return tempo_procs.alive(pid, start, table)
+        return tempo_os.alive(pid)  # it started after the table was read
+
+    machine, me = _machine(db), tempo_procs.find_owner(table)
+    for s in db.all("SELECT pid, start_token FROM sessions WHERE machine_id = ? AND ended_at IS NULL", (machine,)):
+        if s["pid"] != me and runs(s["pid"], s["start_token"]):
+            return f"another live TEMPO session works with the store (pid {s['pid']}): close it first"
+    for kind in ("fleet", "campaign"):
+        for key, uid, _ in _rows_of(db, kind):
+            pid = _attrs(db, uid).get("supervisor_pid")
+            command = table.get(pid, {}).get("command")
+            if type(pid) is int and runs(pid) and (tempo_os.WINDOWS or command is None or "_supervise" in command):
+                return (f"a live supervisor of the {kind} {tempo_db.shown(key)} (pid {pid}) works with the store: "
+                        "stop it first")
+    for held in db.all("SELECT name, pid, start_token FROM leases WHERE machine_id = ?", (machine,)):
+        if held["pid"] != os.getpid() and runs(held["pid"], held["start_token"]):
+            return f"a live lease, {tempo_db.shown(held['name'])}, is held by pid {held['pid']}: wait for it to end"
+    return None
+
+
+def db_use(a):
+    repo = Path(a.repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise _Stop(f"REFUSED: {repo} is not a folder")
+    store = _backend().status()  # the store itself first: one that cannot be read is refused whatever the repo says
+    here = store["location"]
+    try:
+        wanted = json.loads(tempo_procs.cfg(repo, "state-db"))
+    except subprocess.CalledProcessError as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read:\n{(e.stdout + e.stderr).strip()}") from e
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read: {e}") from e
+    if wanted["location"] is None:
+        print(f"NOTHING TO MOVE: the config of {repo} names no state.db.location. The store is at {tempo_db.shown(here)}")
+        return
+    target = os.path.abspath(os.path.expanduser(wanted["location"]))
+    if "\0" not in target and os.path.realpath(target) == os.path.realpath(here):  # move() refuses such a one
+        print(f"NOTHING TO MOVE: the store is already at {tempo_db.shown(here)}")
+        return
+    if os.environ.get("TEMPO_CACHE"):
+        raise _Stop("REFUSED: TEMPO_CACHE is set, so the store in use is that cache's and not the machine's: unset it")
+    table = tempo_procs.snapshot()
+    python = sys.executable if tempo_os.WINDOWS else "python3"  # Windows may have no python3 on PATH
+    again = [python, os.path.abspath(__file__), "db", "use", "--repo", str(repo)]
+    try:
+        done, start = tempo_db.move(tempo_db.location(), target, wanted.get("password_env"),
+                                    lambda db: _live_holders(db, table), again)
+    except tempo_db.Refused as e:
+        raise _Stop(f"REFUSED: {e}") from e
+    if done == "moved":
+        print(f"MOVED: the store is at {target}. It was at {tempo_db.shown(start)}, which now sends every open there")
+    elif done == "made":
+        print(f"NEW: {target}, an empty store: there was none at {tempo_db.shown(start)}")
+    else:
+        print(f"NOTHING TO MOVE: the store is already at {target}")
+
+
+DB_COMMANDS = {"status": db_status, "export": db_export, "load": db_load, "use": db_use, "new": db_new}
+
+
+def db_command(a):
+    def refused(text):  # it may quote the store: a place it moved to, a row of an export
+        print("\n".join(map(tempo_db.shown, str(text).split("\n"))), file=sys.stderr)
+
+    try:
+        DB_COMMANDS[a.action](a)
+    except _Stop as e:
+        refused(e)
+        return e.code
+    except StoreError as e:
+        refused(f"REFUSED: {e}")
+        return 5
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -2942,7 +3298,15 @@ def main(argv=None):
     rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
+    dbs = sp.add_parser("db", help="the store: status, export, load, use and new")
+    dbs = dbs.add_subparsers(dest="action", required=True)
+    dbs.add_parser("status"); dbs.add_parser("new")
+    dbs.add_parser("export").add_argument("file")
+    dbs.add_parser("load").add_argument("file")
+    dbs.add_parser("use").add_argument("--repo", required=True)
     a = p.parse_args(argv)
+    if a.cmd == "db":
+        return db_command(a)
     d = Path(a.dir)
     if a.cmd == "claim":
         owner = tempo_procs.find_owner()

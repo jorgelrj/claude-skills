@@ -178,5 +178,5 @@ task:
 state:
   db:                     # where the database for TEMPO's control state lies: one per machine
     backend: sqlite       # the only one
-    location: null        # an absolute or ~ path of the database file; null: ~/.tempo/tempo.db
+    location: null        # an absolute or ~ path of the database file; null names no place: it stays where it is
     password_env: null    # the name of an environment variable, never a password; sqlite ignores it

@@ -904,7 +904,7 @@
             },
             "location": {
               "type": ["string", "null"],
-              "description": "The database file: an absolute or ~ path, never with a password. null means ~/.tempo/tempo.db. Not on a network or cloud-synced folder."
+              "description": "The database file: an absolute or ~ path, never with a password. null names no place: the database stays where it is. Not on a network or cloud-synced folder."
             },
             "password_env": {
               "type": ["string", "null"],

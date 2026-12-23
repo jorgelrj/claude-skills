@@ -524,6 +524,33 @@ def redact_notify(cfg):
     return out
 
 
+def state_location_warning(cfg, repo):
+    """The WARN text when the repo names a place for the state database that differs from this machine's, else None.
+    It reads the machine file and opens no database."""
+    named = cfg["state"]["db"].get("location")
+    if not named:
+        return None
+    sys.path.insert(0, str(STATE_SCRIPT.parent))
+    import tempo_os
+    import tempo_procs
+    place = lambda p: os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    machine, path = str(Path.home() / ".tempo" / "tempo.db"), tempo_procs.machine_file()
+    try:
+        entry = json.loads(tempo_os.read_text(path) or "{}").get("state_db")
+        if entry is not None:
+            machine = entry["location"]
+        if place(named) == place(machine):
+            return None
+    except (tempo_os.Unreadable, ValueError, AttributeError, TypeError, KeyError) as e:
+        return f"state.db.location names {named}, and this machine's place cannot be read from {path}: {e}"
+    python = "python" if tempo_os.WINDOWS else "python3"  # Windows may have no python3
+    lines = tempo_os.command_lines([python, str(STATE_SCRIPT), "db", "use", "--repo", str(repo)])
+    move = lines[0][1] if len(lines) == 1 else " or in ".join(f"{shell}: {line}" for shell, line in lines)
+    joint = ", in " if len(lines) > 1 else ": "
+    return (f"state.db.location names {named}, but this machine's database is {machine} (the control state is still in "
+            f"the files, and only the db commands use the database). To move it{joint}{move}")
+
+
 def state_location_problem(value):
     """What is wrong with state.db.location, else None. The text never holds the value: it may carry a password."""
     value = ENV_REF.sub(lambda m: os.environ.get(m.group(1), m.group(0)), value)
@@ -3198,6 +3225,9 @@ def main(argv=None):
                 info["warnings"].append(info["_notify_perm"])
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
+            moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
+            if moved:
+                print("WARN: " + moved)
             for w in info["_notify_warns"]:  # already carry their WARN: prefix
                 print(w)
             print("PASS: " + ", ".join(info["files"])); return 0
@@ -3284,6 +3314,9 @@ def main(argv=None):
             sys.stderr.write("WARN: " + w + "\n")
 
         if a.cmd == "resolve":
+            moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
+            if moved:
+                sys.stderr.write("WARN: " + moved + "\n")
             doc = {"config": redact_notify(cfg), "sources": {k: v for k, v in info.items() if not k.startswith("_")}}
             if a.format == "json":
                 print(json.dumps(doc, indent=2, ensure_ascii=False))

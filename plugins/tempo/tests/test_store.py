@@ -5,16 +5,23 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 Every test has a HOME, a cache, a lock folder and a machine file of its own, and switches the import groups on in this
 process only.
 """
+import contextlib
+import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
+import socket
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +30,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_db  # noqa: E402
+import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_state  # noqa: E402
@@ -39,6 +47,43 @@ def git(folder, *args):
 
 def state(label="T-001", **more):
     return {**tempo_state.new_state(label, "FEATURE", "A title", "develop", "abc1234"), **more}
+
+
+def raw(path, sql, args=()):
+    """One statement on the file itself, past the store's rules."""
+    with contextlib.closing(sqlite3.connect(str(path))) as con, con:
+        return con.execute(sql, args).fetchall()
+
+
+def dump(path):
+    """Every row of every table of a store, read past its rules."""
+    with contextlib.closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as con:
+        return list(con.iterdump())
+
+
+def listing(folder):
+    """(name, size, mode) of what lies under a folder, the store's sidecars and a maker's lock file left out."""
+    return sorted((p.relative_to(folder).as_posix(), p.stat().st_size if p.is_file() else 0, p.stat().st_mode & 0o777)
+                  for p in folder.rglob("*") if not p.name.endswith(("-wal", "-shm", ".making")))
+
+
+def db(case, *args, code=0):
+    """`tempo_state.py db ...` as a person runs it; what it prints."""
+    r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", *map(str, args)], cwd=str(case.tmp),
+                       capture_output=True, text=True, timeout=120)
+    case.assertEqual(r.returncode, code, r.stdout + r.stderr)
+    return r.stdout + r.stderr
+
+
+@contextlib.contextmanager
+def other_process(*words):
+    """The pid of a process that runs for the block, with `words` in its command line."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *words])
+    try:
+        yield proc.pid
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 class Case(unittest.TestCase):
@@ -92,6 +137,48 @@ class Case(unittest.TestCase):
 
     def moved_rows(self, before):
         return sorted((t, json.loads(r)) for t, r in self.everything() - before)
+
+    def held(self, call, point, *args):
+        """A process of its own that runs `call` and stops at the step `point` until it is resumed. It says when it
+        waits for another maker, so no test has to guess with a sleep."""
+        head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "tempo_state.STORE_GROUPS |= {'tasks', 'fleet', 'campaign', 'notify', 'run'}\n"
+                "def at(point):\n"
+                "    if point in (sys.argv[2], 'making-waits'):\n"
+                "        print('at ' + point, flush=True)\n"
+                "        if point == sys.argv[2]:\n"
+                "            sys.stdin.readline()\n"
+                "tempo_db._at = at\n")
+        proc = subprocess.Popen([sys.executable, "-c", head + call, str(SCRIPTS), point, *map(str, args)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+        self.addCleanup(stop)
+        return proc
+
+    def reached(self, proc, point):
+        said = []
+        for line in iter(proc.stdout.readline, ""):
+            said.append(line)
+            if line.strip() == f"at {point}":
+                return
+        self.fail(f"the process never reached {point}: {''.join(said)}")
+
+    def resumed(self, proc, code=0):
+        out, _ = proc.communicate("\n", timeout=60)
+        self.assertEqual(proc.returncode, code, out)
+        return out
+
+    DB = "sys.exit(tempo_state.main(['db', *sys.argv[3:]]))\n"
+    CREATE = ("tempo_state.create(sys.argv[3], tempo_state.new_state('T-001', 'FEATURE', 'A title', 'develop', "
+              "'abc1234'))\n")
 
     def child(self, code, *args):
         """Run `code` in a process of its own, with the store switched on."""
@@ -1125,12 +1212,13 @@ class Location(Case):
         self.home_store()
         self.names(self.second)
         self.use()
-        before = (self.machine(), listing(self.tmp / "other"), listing(self.tmp / "home"))
+        # the store's folder, not the home: there `uv`, which reads the config, keeps a cache of its own
+        before = (self.machine(), listing(self.tmp / "other"), listing(self.tmp / "home" / ".tempo"))
         self.names(None)
         out = self.use()
         self.assertIn("names no", out)
         self.assertIn(str(self.second), out)
-        self.assertEqual((self.machine(), listing(self.tmp / "other"), listing(self.tmp / "home")), before)
+        self.assertEqual((self.machine(), listing(self.tmp / "other"), listing(self.tmp / "home" / ".tempo")), before)
 
     def test_the_place_the_store_is_at_is_nothing_to_move_also_with_a_live_lease(self):
         self.home_store()
@@ -1146,7 +1234,9 @@ class Location(Case):
         self.names(self.tmp / "other" / "tempo.db")
         self.use()
         self.assertTrue((self.tmp / "other" / "tempo.db").is_file())
-        self.assertFalse((self.tmp / "home" / ".tempo").exists())
+        # the place the store was not made at holds what its lock needs, and no store
+        self.assertEqual(sorted(p.name for p in (self.tmp / "home" / ".tempo").iterdir()),
+                         [".gitignore", "tempo.db.making"])
         self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.tmp / "other" / "tempo.db"))
 
     def test_use_refusals(self):
@@ -1183,6 +1273,12 @@ class Location(Case):
         self.second.write_text("not a database, but somebody's file\n" * 100, encoding="utf-8")
         refused("already holds")
         self.second.unlink()
+        for escape in ("a", "0"):  # a BEL, and the NUL that no path can even be resolved with
+            (self.repo / ".tempo" / "config.local.yaml").write_text(
+                f'state:\n  db:\n    location: "{self.tmp}/a\\{escape}b/tempo.db"\n', encoding="utf-8")
+            refused("control character")
+        self.assertFalse((self.tmp / "a\ab").exists())
+        self.names(self.second)
         self.use()
 
     def test_wal_that_cannot_be_turned_on_there_refuses(self):
@@ -1260,6 +1356,8 @@ class Location(Case):
         def powershell(word):
             return "'" + word.replace("'", "''") + "'"
 
+        python, script, *words, repo = again
+
         for line in self.renames(first, lines, "Move-Item "):
             self.assertTrue(line.startswith(f"Move-Item -LiteralPath {powershell(str(first))[:-1]}"), line)
             self.assertIn(f" -Destination {powershell(str(first) + '.moved-')[:-1]}", line)
@@ -1267,8 +1365,8 @@ class Location(Case):
             self.assertTrue(line.startswith(f'move "{first}'), line)
             self.assertIn(f'" "{first}.moved-', line)
             self.assertEqual(line.count('"'), 4, line)
-        self.assertIn("& " + " ".join(map(powershell, again)), lines)
-        self.assertIn(" ".join(f'"{word}"' for word in again), lines)
+        self.assertIn(f"& {powershell(python)} {powershell(script)} {' '.join(words)} {powershell(repo)}", lines)
+        self.assertIn(f'"{python}" "{script}" {" ".join(words)} "{repo}"', lines)
         self.assertLess(next(i for i, x in enumerate(lines) if "PowerShell" in x),
                         next(i for i, x in enumerate(lines) if "cmd.exe" in x))
 
@@ -1321,6 +1419,227 @@ class Location(Case):
                 self.assertEqual(self.next_of(), point)
                 self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
                 self.assertFalse(Path(f"{self.second}.part").exists())
+
+    def empty_target_with_a_wal(self):
+        """A store at the target that holds no rows, as a first write killed after its schema leaves it."""
+        r = self.child("import tempo_db\n"
+                       "tempo_db._at = lambda point: point == 'first-schema' and os.kill(os.getpid(), signal.SIGKILL)\n"
+                       "with tempo_db.open_backend({'backend': 'sqlite', 'location': sys.argv[2]}).write():\n"
+                       "    pass\n", self.second)
+        self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
+        self.assertGreater(os.path.getsize(f"{self.second}-wal"), 0)
+
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_use_killed_while_it_replaces_the_target(self):
+        self.home_store()
+        code = KILL_AT + "tempo_db.move(tempo_db.location(), sys.argv[3])\n"
+        for point in ("replace-store", "replace-wal", "replace-shm"):
+            with self.subTest(point):
+                shutil.rmtree(self.second.parent, True)
+                shutil.rmtree(self.first.parent, True)
+                (self.tmp / "machine" / "machine.json").unlink(missing_ok=True)
+                shutil.rmtree(self.repo / ".tempo", True)
+                self.made()
+                self.empty_target_with_a_wal()
+                r = self.child(code, point, self.second)
+                self.assertEqual(r.returncode, -signal.SIGKILL, r.stdout + r.stderr)
+                self.names(self.second)
+                self.use()
+                self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+                self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
+
+    def test_a_row_written_at_the_target_meanwhile_refuses(self):
+        self.home_store()
+        other = {"backend": "sqlite", "location": str(self.second), "password_env": None}
+        with tempo_db.open_backend(other).write():
+            pass
+
+        def at(point):
+            if point == "target-checked":
+                raw(self.second, "INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) "
+                                 "VALUES ('r', 'k', 'm', 'x', 1)")
+
+        before = (self.machine(), dump(self.first))
+        with mock.patch.object(tempo_db, "_at", at), \
+                self.assertRaisesRegex(tempo_db.Refused, "already holds rows"):
+            tempo_db.move(tempo_db.location(), str(self.second))
+        self.assertEqual((self.machine(), dump(self.first)), before)
+        self.assertEqual(raw(self.second, "SELECT uid FROM repos"), [("r",)])
+
+    def test_a_target_without_tables_gets_a_store(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        target = self.tmp / "other" / "tempo.db"
+        target.parent.mkdir()
+        raw(target, "PRAGMA user_version = 1")
+        self.assertGreater(target.stat().st_size, 0)
+        self.names(target)
+        self.use()
+        self.assertEqual(raw(target, "SELECT version FROM schema_info"), [(1,)])
+        self.made()
+
+    def test_a_first_write_while_a_missing_store_moves(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        default = self.tmp / "home" / ".tempo" / "tempo.db"
+        target = self.tmp / "other" / "tempo.db"
+        move = "tempo_db.move(tempo_db.location(), sys.argv[3])\n"
+        for first in ("the write", "the move"):
+            with self.subTest(first=first):
+                for folder in (default.parent, target.parent, self.tmp / "machine", self.repo / ".tempo"):
+                    shutil.rmtree(folder, True)
+                if first == "the write":
+                    writer = self.held(self.CREATE, "first-file", self.task)
+                    self.reached(writer, "first-file")
+                    mover = self.held(move, "none", target)
+                    self.reached(mover, "making-waits")
+                    self.resumed(writer)
+                    self.resumed(mover)
+                else:
+                    mover = self.held(move, "use-locked", target)
+                    self.reached(mover, "use-locked")
+                    writer = self.held(self.CREATE, "none", self.task)
+                    self.reached(writer, "making-waits")
+                    self.resumed(mover)
+                    self.resumed(writer)
+                    self.assertFalse(default.exists())
+                self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(target))
+                self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+                self.assertEqual([r["label"] for r in self.rows("tasks")], ["T-001"])
+
+    def test_a_first_write_into_a_file_without_tables_goes_to_the_named_place(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        default = self.tmp / "home" / ".tempo" / "tempo.db"
+        target = self.tmp / "other" / "tempo.db"
+        backend = tempo_db.open_backend(tempo_db.location())  # of the default place, before the store moved
+        self.names(target)
+        self.use()
+        raw(default, "PRAGMA user_version = 1")
+        with backend.write() as handle:
+            handle.run("INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r','k','m','x',1)")
+        self.assertEqual(raw(target, "SELECT uid FROM repos"), [("r",)])
+        self.assertEqual(raw(default, "SELECT count(*) FROM sqlite_master"), [(0,)])
+
+    def never_made(self):
+        """No store yet, in the scratch HOME: (the default place, the settings of it)."""
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.default = self.tmp / "home" / ".tempo" / "tempo.db"
+        return {"backend": "sqlite", "location": str(self.default), "password_env": None}
+
+    def test_a_block_inside_a_redirected_write_joins(self):
+        settings = self.never_made()
+        for led_by in ("machine.json", "moved_to"):
+            with self.subTest(led_by):
+                target = self.tmp / led_by / "tempo.db"
+                for folder in (self.default.parent, self.tmp / "machine", self.repo / ".tempo"):
+                    shutil.rmtree(folder, True)
+                self.names(target)
+                moved = []
+
+                def at(point):
+                    if point != "peeked" or moved:
+                        return
+                    moved.append(True)
+                    if led_by == "moved_to":  # a store is made and moved away, and the machine file not corrected
+                        with tempo_db.open_backend(settings).write():
+                            pass
+                        machine = self.machine()
+                        self.use()
+                        (self.tmp / "machine" / "machine.json").write_text(machine, encoding="utf-8")
+                    else:
+                        self.use()
+
+                insert = ("INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) "
+                          "VALUES (?, ?, 'm', 'x', 1)")
+                backend = tempo_db.open_backend(settings, limit=1.0)
+                with mock.patch.object(tempo_db, "_at", at), backend.write() as outer:
+                    outer.run(insert, ("o", "outer"))
+                    for number, inner in enumerate((backend, tempo_db.open_backend(settings, limit=1.0))):
+                        with inner.read() as read:
+                            self.assertIn({"uid": "o"}, read.all("SELECT uid FROM repos"))
+                        with inner.write() as write:
+                            write.run(insert, (f"i{number}", f"inner {number}"))
+                self.assertTrue(moved)
+                self.assertEqual(sorted(raw(target, "SELECT uid FROM repos")), [("i0",), ("i1",), ("o",)])
+
+    @unittest.skipIf(os.name == "nt", "file modes")
+    def test_an_adopted_store_is_for_its_owner_alone(self):
+        self.never_made()
+        target = self.tmp / "other" / "tempo.db"
+        with tempo_db.open_backend({"backend": "sqlite", "location": str(target), "password_env": None}).write():
+            pass
+        os.chmod(target, 0o644)
+        self.names(target)
+        self.use()
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+    def test_two_moves_of_a_store_never_made(self):
+        self.never_made()
+        first, second = self.tmp / "one" / "tempo.db", self.tmp / "two" / "tempo.db"
+        mover = self.held("tempo_db.move(tempo_db.location(), sys.argv[3])\n", "use-looked", first)
+        self.reached(mover, "use-looked")
+        self.names(second)
+        self.use()
+        self.made()
+        self.resumed(mover)
+        self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(first))
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+
+    def test_a_read_of_an_empty_file_goes_to_the_named_place(self):
+        settings = self.never_made()
+        target = self.tmp / "other" / "tempo.db"
+        backend = tempo_db.open_backend(settings)  # of the default place, before the store moved
+        self.names(target)
+        self.use()
+        with tempo_db.open_backend(tempo_db.location()).write() as handle:
+            handle.run("INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES ('r','k','m','x',1)")
+        self.default.write_bytes(b"")
+        with backend.read() as handle:
+            self.assertEqual(handle.all("SELECT uid FROM repos"), [{"uid": "r"}])
+        self.assertEqual(self.default.read_bytes(), b"")
+
+    def test_a_place_that_keeps_changing_is_refused(self):
+        self.never_made()
+        places, looks = [self.tmp / "one" / "tempo.db", self.tmp / "two" / "tempo.db"], []
+
+        def flips(backend):
+            looks.append(True)
+            backend._path = places[len(looks) % 2]
+
+        self.names(self.tmp / "other" / "tempo.db")
+        real, said = tempo_db.open_backend, io.StringIO()
+        with mock.patch.object(tempo_db.SqliteBackend, "_current", flips), contextlib.redirect_stderr(said), \
+                mock.patch.object(tempo_db, "open_backend", lambda settings: real(settings, limit=0.2)):
+            code = tempo_state.main(["db", "use", "--repo", str(self.repo)])
+        self.assertEqual(code, 5, said.getvalue())
+        self.assertIn("kept changing", said.getvalue())
+        held = [place for place in places if os.path.exists(f"{place}.making")]
+        self.assertTrue(held)
+        for place in held:
+            with open(f"{place}.making", "r+") as f:
+                tempo_os.lock(f, block=False)  # nobody holds it
+
+    def test_the_last_line_names_the_place_that_was_used(self):
+        self.never_made()
+        target = self.tmp / "other" / "tempo.db"
+        self.names(target)
+        mover = self.held(self.DB, "use-looked", "use", "--repo", self.repo)
+        self.reached(mover, "use-looked")
+        self.use()
+        out = self.resumed(mover)
+        self.assertIn(f"NOTHING TO MOVE: the store is already at {target}", out)
+        export = self.tmp / "a.jsonl"
+        self.made()
+        db(self, "export", export)
+        further = self.tmp / "further" / "tempo.db"
+        loader = self.held(self.DB, "connected", "load", export)
+        self.reached(loader, "connected")
+        self.names(further)
+        self.use()
+        out = self.resumed(loader)
+        self.assertIn(f"into {further}", out)
 
     def test_a_writer_during_the_move(self):
         self.home_store()
@@ -1438,21 +1757,6 @@ class Export(Case):
         db(self, "load", first)
         self.assertEqual([e["ev"] for e in tempo_state.events(self.task)], ["set"])
 
-    @unittest.skipIf(os.name == "nt", "SIGKILL")
-    def test_a_task_confirmed_after_the_export_loads(self):
-        code = ("tempo_state._confirm = lambda *a: os.kill(os.getpid(), signal.SIGKILL)\n"
-                "tempo_state.create(sys.argv[2], tempo_state.new_state('T', 'FEATURE', 'A', 'develop', 'abc'))\n")
-        self.assertEqual(self.child(code, self.task).returncode, -signal.SIGKILL)
-        out = self.tmp / "a.jsonl"
-        db(self, "export", out)
-        [row] = self.rows("tasks")
-        self.assertIsNone(row["marked_at"])
-        self.assertIsNotNone(tempo_state.read(self.task))
-        [confirmed] = self.rows("tasks")
-        self.assertIsNotNone(confirmed["marked_at"])
-        self.assertEqual({**confirmed, "marked_at": None}, row)  # nothing but the mark
-        self.assertIn("LOADED: 0 rows", db(self, "load", out))
-
     def test_a_marker_confirmed_since_the_export_is_no_conflict(self):
         stored = {"uid": "u", "revision": 1, "marked_at": "2026-01-02T03:04:05.000000Z"}
         self.assertTrue(tempo_state._same_row("tasks", stored, {**stored, "marked_at": None}))
@@ -1539,6 +1843,60 @@ class Export(Case):
         self.assertIn("knows schema 1", out)
         self.assertEqual(dump(path), before)
 
+    def test_export_never_replaces_a_store_that_came_there(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.made()
+        out = self.tmp / "other" / "tempo.db"
+        out.parent.mkdir()
+        exporter = self.held(self.DB, "export-written", "export", out)
+        self.reached(exporter, "export-written")
+        config = self.repo / ".tempo" / "config.local.yaml"
+        config.write_text(f"state:\n  db:\n    location: {out}\n", encoding="utf-8")
+        db(self, "use", "--repo", self.repo)
+        self.assertIn("is the store itself", self.resumed(exporter, code=1))
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+        self.assertEqual([p.name for p in out.parent.iterdir() if p.name.endswith(".tmp")], [])
+        other = self.tmp / "a.jsonl"
+        exporter = self.held(self.DB, "export-written", "export", other)
+        self.reached(exporter, "export-written")
+        other.write_text("came meanwhile\n", encoding="utf-8")
+        self.assertIn("meanwhile", self.resumed(exporter, code=1))
+        self.assertEqual(other.read_text(encoding="utf-8"), "came meanwhile\n")
+
+    def test_export_to_the_target_while_the_move_runs(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.made()
+        target = self.tmp / "other" / "tempo.db"
+        config = self.repo / ".tempo" / "config.local.yaml"
+        config.write_text(f"state:\n  db:\n    location: {target}\n", encoding="utf-8")
+        mover = self.held(self.DB, "renamed", "use", "--repo", self.repo)
+        self.reached(mover, "renamed")
+        self.assertIn("is no earlier export", db(self, "export", target, code=1))
+        self.resumed(mover)
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+
+    def test_export_replaces_only_an_earlier_export(self):
+        self.made()
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        first = out.read_bytes()
+        tempo_state.change(self.task, lambda st: st.update(next="later"))
+        db(self, "export", out)
+        self.assertNotEqual(out.read_bytes(), first)
+        database = self.tmp / "other.db"
+        with contextlib.closing(sqlite3.connect(database)) as con:
+            con.execute("CREATE TABLE t (x)")
+        kept = {"empty": b"", "text": b"notes\n", "other json": b'{"format": "x"}\n', "a list": b"[1]\n",
+                "not utf-8": b"\xff\xfe\x00", "deep": b"[" * 70000, "a database": database.read_bytes()}
+        for name, data in kept.items():
+            with self.subTest(name):
+                out.write_bytes(data)
+                self.assertIn(f"REFUSED: {out} is no earlier export", db(self, "export", out, code=1))
+                self.assertEqual(out.read_bytes(), data)
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.endswith(".tmp")], [])
+
     def test_export_never_writes_over_the_store(self):
         self.made()
         path = tempo_db.location()["location"]
@@ -1557,7 +1915,7 @@ class Export(Case):
 
 class Broken(Case):
     def home_store(self):
-        os.environ.pop("TEMPO_CACHE")
+        os.environ.pop("TEMPO_CACHE", None)
         os.environ["TEMPO_CHECKOUT_STORE"] = "1"
         self.store = self.tmp / "home" / ".tempo" / "tempo.db"
         self.made()
@@ -1599,6 +1957,695 @@ class Broken(Case):
         [kept] = self.store.parent.glob("tempo.db.broken-*-wal")
         self.assertEqual(kept.read_bytes(), b"left over")
 
+    def bytes_of(self, store):
+        return {suffix: (os.stat(f"{store}{suffix}").st_ino, Path(f"{store}{suffix}").read_bytes())
+                for suffix in ("", "-wal") if os.path.lexists(f"{store}{suffix}")} \
+            | {"-shm": os.stat(f"{store}-shm").st_ino}
+
+    def test_make_beside_a_store_made_meanwhile(self):
+        self.made()
+        export = self.tmp / "a.jsonl"
+        db(self, "export", export)
+        for number, command in enumerate((("new",), ("load", export))):
+            with self.subTest(command[0]):
+                os.environ["TEMPO_CACHE"] = str(self.tmp / f"cache-{number}")
+                store = Path(tempo_db.location()["location"])
+                maker = self.held(self.DB, "make-built", *command)
+                self.reached(maker, "make-built")
+                task = self.made(self.repo / ".tempo" / f"T-{number + 2}")
+                with contextlib.closing(sqlite3.connect(str(store))) as other:  # it stays open: the -wal is there
+                    other.execute("SELECT count(*) FROM tasks").fetchone()
+                    tempo_state.change(task, lambda st: st.update(next="before"))
+                    files = self.bytes_of(store)
+                    self.assertEqual(set(files), {"", "-wal", "-shm"})
+                    self.assertIn("a store was made here meanwhile", self.resumed(maker, code=5))
+                    self.assertEqual(self.bytes_of(store), files)
+                    tempo_state.change(task, lambda st: st.update(next="after"))
+                self.assertEqual(tempo_state.read(task)["next"], "after")
+                self.assertEqual([p for p in store.parent.iterdir() if "broken" in p.name or ".new-" in p.name], [])
+
+    def test_a_built_file_with_a_wal_is_not_placed(self):
+        store = Path(tempo_db.location()["location"])
+
+        def at(point):
+            if point == "make-built":
+                [part] = [p for p in store.parent.glob("tempo.db.new-*") if not p.name.endswith(("-wal", "-shm"))]
+                Path(f"{part}-wal").write_bytes(b"rows that were not folded in")
+
+        with mock.patch.object(tempo_db, "_at", at), \
+                self.assertRaisesRegex(tempo_state.StoreError, "-wal"):
+            tempo_db.make(tempo_db.location())
+        self.assertFalse(store.exists())
+        self.assertEqual(list(store.parent.glob("tempo.db.new-*")), [])
+
+    def test_two_new_at_a_damaged_store(self):
+        self.home_store()
+        self.damage()
+        second = self.held(self.DB, "aside", "new")
+        self.reached(second, "aside")
+        db(self, "new")
+        task = self.made(self.repo / ".tempo" / "T-002")
+        before = dump(self.store)
+        self.assertIn("readable", self.resumed(second, code=1))
+        self.assertEqual(dump(self.store), before)
+        self.assertEqual(tempo_state.read(task)["task"], "T-002")
+        self.assertEqual(len([p for p in self.store.parent.glob("tempo.db.broken-*")
+                              if not p.name.endswith(("-wal", "-shm"))]), 1)
+
+    def moved_store(self):
+        """A store at the default place A that has moved to B, the machine file still naming A."""
+        self.home_store()
+        other = self.tmp / "other" / "tempo.db"
+        named = (self.tmp / "machine" / "machine.json").read_text(encoding="utf-8")
+        tempo_db.move(tempo_db.location(), str(other))
+        (self.tmp / "machine" / "machine.json").write_text(named, encoding="utf-8")
+        return other
+
+    def unwritable_machine_file(self):
+        folder = self.tmp / "machine"
+        os.chmod(folder, 0o500)
+        self.addCleanup(lambda: folder.is_dir() and os.chmod(folder, 0o700))
+
+    def asides(self, store):
+        return [p for p in store.parent.glob("tempo.db.broken-*") if not p.name.endswith(("-wal", "-shm"))]
+
+    def empty_of(self, store, data):
+        for suffix in ("-wal", "-shm"):
+            Path(f"{store}{suffix}").unlink(missing_ok=True)
+        store.write_bytes(data)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_two_new_at_a_damaged_store_that_moved(self):
+        store = self.moved_store()
+        self.empty_of(store, b"not a database\n" * 300)
+        self.unwritable_machine_file()
+        first = self.held(self.DB, "aside-judged", "new")
+        self.reached(first, "aside-judged")
+        os.chmod(self.tmp / "machine", 0o700)
+        second = self.held(self.DB, "make-built", "new")
+        self.assertEqual(second.stdout.readline().strip(), "at making-waits")  # for the lock the first one holds
+        outs = [proc.communicate("\n", timeout=60)[0] for proc in (first, second)]
+        self.assertEqual(sorted(proc.returncode == 0 for proc in (first, second)), [False, True], outs)
+        self.assertNotIn("Traceback", "".join(outs))
+        self.assertEqual((len(self.asides(self.store)), self.asides(store)), (1, []))
+        self.assertEqual(self.rows("tasks"), [])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_a_new_that_is_late_at_a_moved_store_leaves_the_rows(self):
+        store = self.moved_store()
+        self.empty_of(store, b"not a database\n" * 300)
+        self.unwritable_machine_file()
+        first = self.held(self.DB, "aside", "new")
+        self.reached(first, "aside")
+        os.chmod(self.tmp / "machine", 0o700)
+        db(self, "new")
+        task = self.made(self.repo / ".tempo" / "T-002")
+        self.assertIn("readable", self.resumed(first, code=1))
+        self.assertEqual(tempo_state.read(task)["task"], "T-002")
+        self.assertEqual((len(self.asides(self.store)), self.asides(store)), (1, []))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_new_and_load_when_the_machine_file_cannot_be_corrected(self):
+        for how, command in (("damaged", "new"), ("gone", "new"), ("gone", "load")):
+            with self.subTest(how=how, command=command):
+                for folder in (self.tmp / "home", self.tmp / "other", self.tmp / "machine", self.repo / ".tempo"):
+                    if folder.exists():
+                        os.chmod(folder, 0o700)
+                        shutil.rmtree(folder)
+                store = self.moved_store()
+                old = {"backend": "sqlite", "location": str(self.tmp / "home" / ".tempo" / "tempo.db"),
+                       "password_env": None}
+                self.empty_of(store, b"not a database\n" * 300)
+                if how == "gone":
+                    store.unlink()
+                self.unwritable_machine_file()
+                if command == "load":  # there is nothing to load into until `db new` has made the store
+                    db(self, "load", self.out, code=5)
+                db(self, "new")
+                if command == "load":
+                    db(self, "load", self.out)
+                status = tempo_db.open_backend(old).status()
+                self.assertEqual((status["location"], status["exists"]), (old["location"], True))
+                with tempo_db.open_backend(old).read() as handle:
+                    self.assertEqual(len(handle.all("SELECT uid FROM tasks")), 1 if command == "load" else 0)
+                os.chmod(self.tmp / "machine", 0o700)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_an_emptied_file_at_the_new_place_is_damaged(self):
+        store = self.moved_store()
+        self.empty_of(store, b"")
+        self.unwritable_machine_file()
+        with self.assertRaisesRegex(tempo_state.StoreError, "damaged"):
+            tempo_state.change(self.task, lambda st: st.update(next="x"))
+        self.assertIn("damaged", db(self, "status", code=5))
+        self.assertEqual(store.read_bytes(), b"")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_status_new_and_load_at_an_emptied_new_place(self):
+        for held in ("nothing", "a database without tables"):
+            with self.subTest(held):
+                for folder in (self.tmp / "home", self.tmp / "other", self.tmp / "machine", self.repo / ".tempo"):
+                    if folder.exists():
+                        os.chmod(folder, 0o700)
+                        shutil.rmtree(folder)
+                store = self.moved_store()
+                old = {"backend": "sqlite", "location": str(self.tmp / "home" / ".tempo" / "tempo.db"),
+                       "password_env": None}
+                self.empty_of(store, b"")
+                if held != "nothing":
+                    with contextlib.closing(sqlite3.connect(store)) as con:
+                        con.execute("PRAGMA user_version=1")
+                self.unwritable_machine_file()
+                self.assertIn("db new", db(self, "status", code=5))
+                out = db(self, "new")
+                self.assertEqual((len(self.asides(self.store)), self.asides(store)), (1, []))
+                self.assertIn(f"MOVED ASIDE: {self.asides(self.store)[0]}", out)
+                self.assertIn(old["location"], db(self, "status"))
+                db(self, "load", self.out)
+                with tempo_db.open_backend(old).read() as handle:
+                    self.assertEqual(len(handle.all("SELECT uid FROM tasks")), 1)
+                os.chmod(self.tmp / "machine", 0o700)
+
+    def files_of(self, store):
+        """The bytes of the store file and of a -wal that holds any (a reader leaves an empty one); -shm is SQLite's
+        scratch."""
+        wal = Path(f"{store}-wal")
+        return store.read_bytes(), wal.read_bytes() if wal.exists() else b""
+
+    def set_aside_whole(self, *said):
+        before = self.files_of(self.store)
+        for args in (("status",), ("export", self.tmp / "b.jsonl"), ("load", self.out)):
+            with self.subTest(args[0]):
+                out = db(self, *args, code=5)
+                for text in (str(self.store), "db new", *said):
+                    self.assertIn(text, out)
+        self.assertEqual(self.files_of(self.store), before)
+        self.assertIn("MOVED ASIDE", db(self, "new"))
+        (aside,) = [p for p in self.store.parent.glob("tempo.db.broken-*") if not p.name.endswith(("-wal", "-shm"))]
+        self.assertEqual(self.files_of(aside), before)
+        self.assertEqual(self.rows("tasks"), [])
+
+    def test_a_schema_format_sqlite_does_not_know(self):
+        self.home_store()
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.store}{suffix}").unlink(missing_ok=True)
+        with open(self.store, "r+b") as f:
+            f.seek(47)
+            f.write(b"\xff")
+        self.set_aside_whole("unsupported file format")
+
+    def test_another_programs_schema_info(self):
+        for journal in ("delete", "wal"):
+            with self.subTest(journal):
+                shutil.rmtree(self.tmp / "home", True)
+                (self.tmp / "machine" / "machine.json").unlink(missing_ok=True)
+                shutil.rmtree(self.repo / ".tempo", True)
+                self.home_store()
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{self.store}{suffix}").unlink(missing_ok=True)
+                # ended without a close: in WAL mode its rows are only in the -wal
+                subprocess.run([sys.executable, "-c",
+                                "import os, sqlite3, sys\n"
+                                "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                                "con.execute('PRAGMA journal_mode=' + sys.argv[2])\n"
+                                "con.execute('CREATE TABLE schema_info (name TEXT)')\n"
+                                "con.execute(\"INSERT INTO schema_info VALUES ('theirs')\")\n"
+                                "os._exit(0)\n", str(self.store), journal], check=True)
+                self.assertEqual(Path(f"{self.store}-wal").exists(), journal == "wal")
+                self.set_aside_whole("not a TEMPO store", "no such column")
+
+    def test_on_windows_the_set_aside_file_is_not_opened_to_write(self):
+        self.home_store()
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{self.store}{suffix}").unlink(missing_ok=True)
+        subprocess.run([sys.executable, "-c",
+                        "import os, sqlite3, sys\n"
+                        "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                        "con.execute('PRAGMA journal_mode=wal')\n"
+                        "con.execute('CREATE TABLE schema_info (name TEXT)')\n"
+                        "os._exit(0)\n", str(self.store)], check=True)
+        before = self.files_of(self.store)
+        windows = types.SimpleNamespace(**{**vars(tempo_os), "WINDOWS": True})  # the lock stays this system's
+        with mock.patch.object(tempo_db, "tempo_os", windows):
+            aside = tempo_db.set_aside(str(self.store))
+        self.assertEqual(self.files_of(Path(aside)), before)
+
+    def test_an_error_that_says_nothing_about_the_file_is_not_damage(self):
+        for why in ("database is locked", "database table is busy", "database or disk is full", "disk I/O error",
+                    "attempt to write a readonly database", "unable to open database file"):
+            with self.subTest(why):
+                error = sqlite3.OperationalError(why)
+                self.assertNotIsInstance(tempo_db._failed("x", error), tempo_db.Damaged)
+
+                class Failing:  # the list of tables answers, the look at schema_info fails
+                    def execute(self, sql):
+                        if "sqlite_master" in sql:
+                            return [("schema_info",)]
+                        raise error
+
+                with self.assertRaises(sqlite3.OperationalError):
+                    tempo_db.SqliteBackend(self.tmp / "x.db")._row(Failing())
+
+    def test_a_write_version_sqlite_does_not_know_is_still_read(self):
+        self.home_store()
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.store}{suffix}").unlink(missing_ok=True)
+        with open(self.store, "r+b") as f:
+            f.seek(18)
+            f.write(b"\x03")
+        db(self, "status")
+        db(self, "export", self.tmp / "b.jsonl")
+        with self.assertRaisesRegex(tempo_state.StoreError, "readonly") as raised:
+            tempo_state.change(self.task, lambda st: st.update(next="x"))
+        self.assertNotIsInstance(raised.exception, tempo_db.Damaged)
+        self.assertIn("readable store", db(self, "new", code=1))
+        self.assertEqual(list(self.store.parent.glob("tempo.db.broken-*")), [])
+
+    def test_every_byte_of_the_schema_row(self):
+        """Every other value of each byte of the row's record, and of its cell header: the file is read, or it is
+        Damaged, or it needs a newer plugin. Nothing else comes out, a traceback or a bare SQLite text least of all."""
+        path = self.tmp / "small" / "tempo.db"
+        path.parent.mkdir()
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as con:
+            for statement in tempo_db.MIGRATIONS[0].sql:  # every table: the full check asks for them by name
+                con.execute(statement)
+            con.execute("INSERT INTO schema_info VALUES (1, 1, 1, 'store', 'from', NULL, 'machine', 'then', 1)")
+            size = con.execute("PRAGMA page_size").fetchone()[0]
+            page = con.execute("SELECT rootpage FROM sqlite_master WHERE name = 'schema_info'").fetchone()[0]
+        data = bytearray(path.read_bytes())
+        leaf = (page - 1) * size
+        cell = leaf + int.from_bytes(data[leaf + 8:leaf + 10], "big")
+        length = data[cell]  # one byte of payload length, then one of rowid
+        self.assertLess(length, 0x80)
+        odd, seen = {}, set()
+        backend = tempo_db.SqliteBackend(path)
+        for at in range(cell, cell + 2 + length):
+            was = data[at]
+            for value in range(256):
+                if value == was:
+                    continue
+                data[at] = value
+                path.write_bytes(data)
+                try:
+                    backend._peek()
+                    backend._check()
+                    with backend._open_file() as con:
+                        con.execute("SELECT * FROM schema_info").fetchall()
+                    seen.add("read")
+                except tempo_db.Damaged:
+                    seen.add("damaged")
+                except tempo_db.StoreError as e:
+                    if "update TEMPO" in str(e):
+                        seen.add("newer")
+                    else:
+                        odd.setdefault(f"StoreError: {str(e).replace(str(path), '')[:60]}", (at - cell, value))
+                except Exception as e:
+                    odd.setdefault(f"{type(e).__name__}: {str(e)[:60]}", (at - cell, value))
+            data[at] = was
+        self.assertEqual(odd, {})
+        self.assertEqual(seen, {"read", "damaged", "newer"})
+
+    def schema_rows(self):
+        """(name, the columns, the expression of one of them) of each schema_info the store cannot use."""
+        columns = tempo_db.columns("schema_info")
+        for column in columns:
+            yield f"no {column}", [c for c in columns if c != column], None
+        kinds = {"NULL": "NULL", "text": "'1'", "a blob": "x'31'", "a number": "7", "a real": "1.5", "zero": "0",
+                 "negative": "-1", "a NUL": "'a' || char(0) || 'b'", "not UTF-8": "CAST(x'ff' AS TEXT)"}
+        count = ("NULL", "text", "a blob", "a real", "zero", "negative")
+        either = ("a blob", "a number", "a NUL", "not UTF-8")  # NULL or a path
+        name = ("NULL", "a blob", "a number", "not UTF-8")
+        wrong = {"version": count, "min_plugin": count, "moved_to": either, "copied_from": either, "store_uid": name,
+                 "machine_id": name, "updated_at": ("not UTF-8",), "revision": ("not UTF-8",)}
+        for column, held in wrong.items():
+            for kind in held:
+                yield f"{column} {kind}", list(columns), (column, kinds[kind])
+
+    def reshape(self, pristine, columns, change=None):
+        """The store of `pristine` with a schema_info of these columns, none with a declared type, in one file."""
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.store}{suffix}").unlink(missing_ok=True)
+        self.store.write_bytes(pristine)
+        with contextlib.closing(sqlite3.connect(self.store, isolation_level=None)) as con:
+            con.execute(f"CREATE TABLE other ({', '.join(columns)})")
+            con.execute(f"INSERT INTO other SELECT {', '.join(columns)} FROM schema_info")
+            con.execute("DROP TABLE schema_info")
+            con.execute("ALTER TABLE other RENAME TO schema_info")
+            if change:
+                con.execute(f"UPDATE schema_info SET {change[0]} = {change[1]}")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return self.store.read_bytes()
+
+    def pristine_home_store(self):
+        self.home_store()
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return self.store.read_bytes()
+
+    def test_a_schema_row_the_store_cannot_use(self):
+        pristine = self.pristine_home_store()
+        for name, columns, change in self.schema_rows():
+            with self.subTest(name):
+                before = self.reshape(pristine, columns, change)
+                for args in (("status",), ("export", self.tmp / "b.jsonl")):
+                    said = db(self, *args, code=5)
+                    self.assertIn("db new", said)
+                    self.assertNotIn("Traceback", said)
+                self.assertEqual(self.store.read_bytes(), before)
+                self.assertIn("MOVED ASIDE", db(self, "new"))
+                (aside,) = [p for p in self.store.parent.glob("tempo.db.broken-*")
+                            if not p.name.endswith(("-wal", "-shm"))]
+                self.assertEqual(aside.read_bytes(), before)
+                for file in self.store.parent.glob("tempo.db.broken-*"):
+                    file.unlink()
+
+    def test_a_table_text_that_is_no_utf_8(self):
+        before = bytearray(self.pristine_home_store())
+        # the last copy is the one in use: a page that was split keeps the old bytes of the one before
+        # the name in SQLite's table of tables, which its error message quotes
+        before[before.rindex(b"tableschema_infoschema_info") + len(b"table")] = 0x80
+        self.store.write_bytes(bytes(before))
+        self.assertIn("db new", db(self, "status", code=5))
+        self.assertIn("MOVED ASIDE", db(self, "new"))
+        (aside,) = [p for p in self.store.parent.glob("tempo.db.broken-*") if not p.name.endswith(("-wal", "-shm"))]
+        self.assertEqual(aside.read_bytes(), bytes(before))
+
+    def test_a_newer_schema_may_have_other_columns(self):
+        pristine = self.pristine_home_store()
+        columns = [c for c in tempo_db.columns("schema_info") if c not in ("copied_from", "moved_to")]
+        before = self.reshape(pristine, columns, ("min_plugin", "2"))
+        for args in (("status",), ("export", self.tmp / "b.jsonl"), ("new",)):
+            with self.subTest(args[0]):
+                self.assertIn("update TEMPO", db(self, *args, code=5))
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def one_file(self, path):
+        with contextlib.closing(sqlite3.connect(path)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+    def put_back(self, pristine):
+        for file in self.store.parent.glob("tempo.db*"):
+            if file.name != "tempo.db.making":
+                file.unlink()
+        self.store.write_bytes(pristine)
+
+    def test_a_moved_to_that_leads_to_no_store(self):
+        pristine = self.pristine_home_store()
+        machine = self.tmp / "machine" / "machine.json"
+        named = machine.read_bytes()
+        others = self.tmp / "others"
+        cases = ("relative", "home", "a control character", "missing", "a folder", "a text file", "an empty file",
+                 "its own path", "a chain whose end is gone")
+        for case in cases:
+            with self.subTest(case):
+                shutil.rmtree(others, True)
+                others.mkdir()
+                self.put_back(pristine)
+                machine.write_bytes(named)
+                there = others / "tempo.db"
+                moved = {"relative": "somewhere/tempo.db", "home": "~/q.db",
+                         "a control character": f"{others}/a\x1bb.db", "missing": f"{others}/none/tempo.db",
+                         "its own path": str(self.store)}.get(case, str(there))
+                if case == "a folder":
+                    there.mkdir()
+                elif case == "a text file":
+                    there.write_text("somebody's notes\n" * 100, encoding="utf-8")
+                elif case == "an empty file":
+                    there.write_bytes(b"")
+                elif case == "a chain whose end is gone":
+                    there.write_bytes(pristine)
+                    raw(there, "UPDATE schema_info SET moved_to = ?", (str(others / "gone" / "tempo.db"),))
+                    self.one_file(there)
+                raw(self.store, "UPDATE schema_info SET moved_to = ?", (moved,))
+                self.one_file(self.store)
+                before = self.store.read_bytes()
+
+                def other_end():
+                    return sorted((str(p), p.read_bytes() if p.is_file() else None) for p in others.rglob("*")
+                                  if not p.name.endswith((".making", "-wal", "-shm")))
+
+                end = other_end()
+                for args in (("status",), ("export", self.tmp / "b.jsonl")):
+                    said = db(self, *args, code=5)
+                    self.assertIn(str(self.store), said)
+                    self.assertNotIn("\x1b", said)
+                    if case not in ("relative", "home", "a control character"):
+                        self.assertIn(moved, said)
+                    if case == "a chain whose end is gone":
+                        self.assertIn(str(others / "gone" / "tempo.db"), said)
+                self.assertEqual(machine.read_bytes(), named)
+                db(self, "new")
+                (aside,) = self.asides(self.store)
+                self.assertEqual(aside.read_bytes(), before)
+                self.assertEqual(other_end(), end)
+                self.assertFalse((self.repo / "somewhere").exists() or (self.tmp / "somewhere").exists())
+                self.assertIn(str(self.store), db(self, "status"))
+                db(self, "load", self.out)
+
+    def test_a_text_that_cannot_be_read(self):
+        pristine = self.pristine_home_store()
+        config = self.repo / ".tempo" / "config.local.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(f"state:\n  db:\n    location: {self.tmp}/next/tempo.db\n", encoding="utf-8")
+
+        def sql(*statements):
+            with contextlib.closing(sqlite3.connect(self.store, isolation_level=None)) as con:
+                for statement in statements:
+                    con.execute(statement)
+            self.one_file(self.store)
+
+        def patch(mark, offset, value=0x80):
+            data = bytearray(self.store.read_bytes())
+            data[data.rindex(mark) + offset] = value
+            self.store.write_bytes(bytes(data))
+
+        repo = ("INSERT INTO repos (uid, repo_key, machine_id, updated_at, revision) VALUES "
+                "('z', CAST(x'ff41' AS TEXT), 'm', 'x', 1)")
+        cases = {
+            "a table name of another program": lambda: (self.store.unlink(), sql("CREATE TABLE zzqq (x)"),
+                                                        patch(b"tablezzqqzzqq", 5)),
+            "a repo_key": lambda: sql(repo),
+            "a column name": lambda: patch(b"repo_key TEXT", 0),
+            "an index name": lambda: (sql("CREATE INDEX qqzz ON tasks (label)"), patch(b"indexqqzz", 5)),
+            "a blob": lambda: sql("UPDATE tasks SET label = x'31'"),
+            "a missing column": lambda: sql("ALTER TABLE tasks DROP COLUMN flow"),
+        }
+        for case, break_it in cases.items():
+            with self.subTest(case):
+                self.put_back(pristine)
+                break_it()
+                before = self.store.read_bytes()
+                for args in (("status",), ("export", self.tmp / "b.jsonl"), ("use", "--repo", self.repo)):
+                    said = db(self, *args, code=5)
+                    self.assertIn(str(self.store), said)
+                    self.assertIn("db new", said)
+                    self.assertNotIn("Traceback", said)
+                if case == "a repo_key":
+                    self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+                self.assertEqual(self.store.read_bytes(), before)  # a reader leaves at most an empty -wal
+                db(self, "new")
+                (aside,) = self.asides(self.store)
+                self.assertEqual(aside.read_bytes(), before)
+        with self.subTest("an ESC in the text of a table"):
+            self.put_back(pristine)
+            patch(b"CREATE TABLE repos", len(b"CREATE TABLE repos "), 0x1b)
+            for args in (("status",), ("export", self.tmp / "b.jsonl"), ("new",)):
+                said = db(self, *args, code=0 if args == ("new",) else 5)
+                self.assertNotIn("\x1b", said)
+
+    # ---- every byte, through the commands ----
+
+    BYTE_STEP = int(os.environ.get("TEMPO_BYTE_STEP", "17"))  # 1 takes every byte in use
+    BYTE_PART = os.environ.get("TEMPO_BYTE_PART", "1/1")  # "k/n": the k-th of n shares, to run them side by side
+    REASONS = (r"it is no database", r"a page of it is malformed", r"the text of its tables is damaged",
+               r"unsupported file format", r"a text in it is no UTF-8", r"not a TEMPO store(: no such column)?",
+               r"a table of TEMPO is missing", r"SQLite cannot read it", r"its full check failed",
+               r"it holds a blob, which no table of TEMPO does", r"a (table|column) of TEMPO is missing",
+               r"it holds nothing", r"it holds no tables", r"it is not a file",
+               r"\w+ of schema_info (cannot be read|holds no value TEMPO writes there)", r"it says it moved to .*")
+
+    def small_store(self, path, moved_to=None):
+        """A store in one file of small pages with a row in every table, every text of it marked."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as con:
+            con.execute("PRAGMA page_size=512")
+            for statement in tempo_db.MIGRATIONS[0].sql:
+                con.execute(statement)
+            con.execute("INSERT INTO schema_info VALUES (1, 1, 1, 'Zq-store', 'Zq-from', ?, 'Zq-machine', 'Zq-then', "
+                        "1)", (moved_to,))
+            made = {}
+            tables = [row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND "
+                                                    "name != 'schema_info' ORDER BY rowid")]
+            for table in tables:
+                columns = list(con.execute(f"PRAGMA table_info({table})"))
+                parents = {row[3]: row[2] for row in con.execute(f"PRAGMA foreign_key_list({table})")}
+                values = [made[parents[c[1]]] if c[1] in parents else 1 if c[2] == "INTEGER" else f"Zq-{table}-{c[1]}"
+                          for c in columns]
+                made[table] = values[0]
+                con.execute(f"INSERT INTO {table} VALUES ({', '.join('?' * len(values))})", values)
+            con.execute("PRAGMA journal_mode=WAL")
+        return path.read_bytes()
+
+    def command(self, *args):
+        """(exit code, what it printed) of `db ...`, run in this process. Nothing but the exit comes out of it."""
+        out, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = tempo_state.main(["db", *map(str, args)])
+        return code, out.getvalue() + errors.getvalue()
+
+    @staticmethod
+    def changed(was, turn):
+        return (0x80, was ^ 1, 0x1b, 0)[turn % 4]
+
+    def test_every_byte_through_the_commands(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.store = self.tmp / "home" / ".tempo" / "tempo.db"
+        pristine = self.small_store(self.store)
+        tempo_db._name_store(self.store)
+        machine = self.tmp / "machine" / "machine.json"
+        named, out = machine.read_bytes(), self.tmp / "out.jsonl"
+        self.assertEqual((self.command("status")[0], self.command("export", out)[0]), (0, 0))
+        out.unlink()
+        used = [i for i in range(len(pristine)) if any(pristine[max(i - 6, 0):i + 7])]
+        number, parts = map(int, self.BYTE_PART.split("/"))
+        chosen = list(enumerate(used[::self.BYTE_STEP]))[number - 1::parts]
+        answers, odd = set(), {}
+        for count, (turn, at) in enumerate(chosen):
+            data = bytearray(pristine)
+            data[at] = self.changed(data[at], turn)
+            if data[at] == pristine[at]:
+                data[at] = 0x80
+            self.put_back(bytes(data))
+            try:
+                status, said = self.command("status")
+                export, other = self.command("export", out)
+                out.unlink(missing_ok=True)
+                problem = None
+                if (status, export) not in ((0, 0), (5, 5)):
+                    problem = f"status {status}, export {export}: {said} {other}"
+                elif any(mark in said + other for mark in ("Zq-",)) and status:
+                    problem = f"text of the file: {said} {other}"
+                elif any(not c.isprintable() and c != "\n" for c in said + other):
+                    problem = f"not printable: {said!r} {other!r}"
+                elif machine.read_bytes() != named:
+                    problem = "machine.json changed"
+                reasons = re.findall(r"is damaged or is no database \((.*)\): run", said + other)
+                problem = problem or next((f"reason: {r}" for r in reasons
+                                           if not any(re.fullmatch(p, r) for p in self.REASONS)), None)
+                answer = (status, tuple(re.sub(r"[0-9]+", "N", r) for r in reasons))
+                if not problem and (answer not in answers or count % 50 == 0) and "update TEMPO" not in said:
+                    answers.add(answer)
+                    before = self.store.read_bytes()
+                    code, new = self.command("new")
+                    if status == 0 and not (code == 1 and "readable" in new):
+                        problem = f"new after 0: {code} {new}"
+                    elif status == 5:
+                        asides = self.asides(self.store)
+                        if code or len(asides) != 1 or asides[0].read_bytes() != before or self.command("status")[0]:
+                            problem = f"new after 5: {code} {new}"
+                    machine.write_bytes(named)
+            except Exception as e:
+                problem = f"raised {type(e).__name__}: {e}"
+                machine.write_bytes(named)
+            if problem:
+                odd.setdefault(re.sub(r"[0-9]+", "N", problem.replace(str(self.tmp), ""))[:150], (at, data[at]))
+        if "TEMPO_BYTE_STEP" in os.environ:
+            print(f"BYTES: {len(chosen)} changes of {len(used)} in use, {len(answers)} answers", file=sys.__stderr__)
+        self.assertEqual(odd, {})
+        self.assertGreater(len(chosen), 100 // parts)
+
+    def test_every_byte_of_a_moved_to(self):
+        """machine.json names the new place only after an open that found the store there, and nothing is made at a
+        place it does not name."""
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.store = self.tmp / "home" / ".tempo" / "tempo.db"
+        new = self.tmp / "n" / "tempo.db"
+        self.small_store(new)
+        pristine = self.small_store(self.store, str(new))
+        machine = self.tmp / "machine" / "machine.json"
+        tempo_db._name_store(self.store)
+        named = machine.read_bytes()
+        start = pristine.index(str(new).encode())
+
+        def files():
+            return {str(p) for p in self.tmp.rglob("*") if not p.name.endswith((".making", "-wal", "-shm"))}
+
+        before = files()
+        for at in range(start, start + len(str(new).encode())):
+            for turn in range(4):
+                data = bytearray(pristine)
+                data[at] = self.changed(data[at], turn)
+                self.put_back(bytes(data))
+                machine.write_bytes(named)
+                code, said = self.command("status")
+                with self.subTest(at=at - start, value=data[at]):
+                    self.assertIn(code, (0, 5), said)
+                    if code:
+                        self.assertEqual(machine.read_bytes(), named)
+                    self.assertEqual(files(), before)
+        self.put_back(pristine)
+        machine.write_bytes(named)
+        self.assertEqual(self.command("status")[0], 0)
+        self.assertEqual(json.loads(machine.read_text(encoding="utf-8"))["state_db"]["location"], str(new))
+
+    def test_a_write_that_waits_while_the_file_is_replaced(self):
+        self.made()
+        store = Path(tempo_db.location()["location"])
+        writer = self.held("tempo_state.change(sys.argv[3], lambda st: st.update(next='late'))\n", "connected",
+                           self.task)
+        self.reached(writer, "connected")
+        tempo_db.open_backend(tempo_db.location()).copy_to(str(self.tmp / "copy.db"))
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.lexists(f"{store}{suffix}"):
+                os.rename(f"{store}{suffix}", f"{self.tmp / 'aside.db'}{suffix}")
+        os.rename(self.tmp / "copy.db", store)
+        self.resumed(writer)
+        self.assertEqual(tempo_state.read(self.task)["next"], "late")
+        self.assertNotIn(("late",), raw(self.tmp / "aside.db", "SELECT json_extract(value, '$') FROM attrs "
+                                                               "WHERE name = 'next'"))
+
+    def test_an_open_makes_no_file_that_went_away(self):
+        self.made()
+        store = Path(tempo_db.location()["location"])
+        def gone(point):
+            if point == "peeked" and store.exists():
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{store}{suffix}").unlink(missing_ok=True)
+
+        with mock.patch.object(tempo_db, "_at", gone):
+            self.assertEqual(self.rows("tasks"), [])
+        self.assertFalse(store.exists())
+        shutil.rmtree(self.repo / ".tempo")
+        self.home_store()  # a store the machine file names: a write does not make it again
+        with mock.patch.object(tempo_db, "_at", lambda point: point == "peeked" and self.store.exists()
+                               and self.store.unlink()), \
+                self.assertRaisesRegex(tempo_state.StoreError, "is gone"):
+            tempo_state.change(self.task, lambda st: st.update(next="x"))
+        self.assertFalse(self.store.exists())
+
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_a_store_lost_after_a_killed_first_write_is_not_replaced(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        r = self.child("import tempo_db\n"
+                       "tempo_db._at = lambda point: point == 'first-schema' and os.kill(os.getpid(), signal.SIGKILL)\n"
+                       "tempo_state.create(sys.argv[2], tempo_state.new_state('T-001', 'BUG', 't', 'b', 'c'))\n",
+                       self.task)
+        self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
+        self.made()
+        for suffix in ("", "-wal", "-shm"):
+            (self.tmp / "home" / ".tempo" / f"tempo.db{suffix}").unlink(missing_ok=True)
+        with self.assertRaisesRegex(tempo_state.StoreError, "is gone"):
+            tempo_state.create(self.repo / ".tempo" / "T-002", state("T-002"))
+
     def test_a_store_under_the_cache_is_never_lost(self):
         self.made()
         shutil.rmtree(self.tmp / "cache")
@@ -1639,6 +2686,9 @@ class Broken(Case):
         os.chmod(self.store.parent, 0o500)
         self.addCleanup(os.chmod, self.store.parent, 0o700)
         self.refused("may not write", "db load", "db new")
+        with self.assertRaises(tempo_state.StoreError) as raised:
+            tempo_state.read(self.task)
+        self.assertNotIsInstance(raised.exception, tempo_db.Damaged)
         db(self, "new", code=5)
 
     def test_new_refuses_beside_a_readable_store(self):
@@ -1653,6 +2703,1030 @@ class Broken(Case):
         raw(path, "UPDATE schema_info SET version = 2, min_plugin = 2")
         self.assertIn("update TEMPO", db(self, "new", code=5))
         self.assertEqual(list(Path(path).parent.glob("*broken*")), [])
+
+
+KILL_AT = ("import tempo_db\n"
+           "def at(point):\n"
+           "    if point == sys.argv[2]:\n"
+           "        os.kill(os.getpid(), signal.SIGKILL)\n"
+           "tempo_db._at = at\n")
+
+
+class WaysOn(Case):
+    """Every state the store's place or the target of `db use` can be found in: what refuses it names a way on, and
+    that way then works. Nothing is deleted on the way, and what a link points to is left as it was."""
+
+    ROWS = "(uid, repo_key, machine_id, updated_at, revision) VALUES ('r', 'k', 'm', 'x', 1)"
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.home, self.other = self.tmp / "home", self.tmp / "other"
+        self.store = self.home / ".tempo" / "tempo.db"
+        self.target = self.other / "tempo.db"
+        self.machine = self.tmp / "machine" / "machine.json"
+        self.export = self.tmp / "a.jsonl"
+        self.replaced = False
+        self.made()
+        self.assertEqual(self.command("export", self.export)[0], 0)
+        self.close(self.store)
+        self.good = self.store.read_bytes()
+        self.addCleanup(self.writable)
+        short = mock.patch.object(tempo_db, "open_backend",  # a busy store is given up on soon
+                                  lambda settings, real=tempo_db.open_backend: real(settings, limit=0.3))
+        short.start()
+        self.addCleanup(short.stop)
+        short = mock.patch.object(tempo_db.SqliteBackend.__init__, "__defaults__", (0.3,))  # the looks at a target
+        short.start()
+        self.addCleanup(short.stop)
+
+    def command(self, *args):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            code = tempo_state.main(["db", *map(str, args)])
+        return code, said.getvalue()
+
+    def close(self, path):
+        """The store in one file."""
+        with contextlib.closing(sqlite3.connect(path)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+    # ---- the states ----
+
+    def writable(self):
+        for folder in (self.home, self.other, self.tmp / "volumes", self.tmp / "elsewhere"):
+            if folder.is_dir():
+                os.chmod(folder, 0o700)
+            for path in (folder, *folder.rglob("*")):
+                if not path.is_symlink() and path.exists():
+                    with contextlib.suppress(OSError):
+                        os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+    def fresh(self, named):
+        self.writable()
+        for folder in (self.home, self.other, self.tmp / "elsewhere"):
+            if folder.is_file():
+                folder.unlink()
+            shutil.rmtree(folder, True)
+        shutil.rmtree(self.tmp / "machine", True)
+        self.store.parent.mkdir(parents=True)
+        self.other.mkdir()
+        (self.tmp / "elsewhere").mkdir()
+        if named:
+            tempo_db._name_store(self.store)
+
+    def bytes_of_a_store(self, kind):
+        """The good store with one thing wrong."""
+        path = self.tmp / "elsewhere" / "made.db"
+        path.write_bytes(self.good)
+        if kind == "a damaged row":
+            raw(path, "UPDATE schema_info SET version = 'x'")
+        elif kind == "newer":
+            raw(path, "UPDATE schema_info SET version = 2, min_plugin = 2")
+        elif kind == "moved nowhere":
+            raw(path, "UPDATE schema_info SET moved_to = ?", (str(self.tmp / "elsewhere" / "none.db"),))
+        elif kind == "with rows":
+            raw(path, f"INSERT INTO repos {self.ROWS}")
+        elif kind == "another program's":
+            path.unlink()
+            raw(path, "CREATE TABLE theirs (x)")
+        elif kind == "without tables":
+            path.unlink()
+            raw(path, "PRAGMA user_version = 1")
+        self.close(path)
+        data = bytearray(path.read_bytes())
+        path.unlink()
+        if kind == "a damaged page":
+            data[4096:] = b"\xab" * (len(data) - 4096)
+        elif kind == "cut short":
+            del data[6000:]
+        elif kind == "no database":
+            data = bytearray(b"somebody's notes\n" * 300)
+        elif kind == "empty":
+            data = bytearray()
+        return bytes(data)
+
+    @staticmethod
+    def read_only_for_sqlite(data):
+        return data[:18] + b"\x03" + data[19:]  # the write version: SQLite reads the file and changes nothing
+
+    def put(self, state, place):
+        """Make `state` at `place`; what a person does when a refusal says so, or None."""
+        folder, elsewhere = place.parent, self.tmp / "elsewhere" / "kept"
+
+        def away(path=place):
+            return lambda: os.rename(path, self.tmp / "elsewhere" / "taken-away")
+
+        def socket_at(path):
+            before = os.getcwd()  # bound by a short name: the path is longer than a socket's may be
+            os.chdir(path.parent)
+            try:
+                with socket.socket(socket.AF_UNIX) as made:
+                    made.bind(path.name)
+            finally:
+                os.chdir(before)
+
+        kind, _, how = state.partition(", ")
+        if state == "nothing":
+            return None
+        if state == "no folder":
+            shutil.rmtree(folder)
+        elif state == "a left -wal and -shm":
+            for suffix in ("-wal", "-shm"):
+                Path(f"{place}{suffix}").write_bytes(b"left over")
+        elif state == "a folder":
+            place.mkdir()
+            (place / "inside").write_text("kept", encoding="utf-8")
+            return away()
+        elif state == "a pipe":
+            os.mkfifo(place)
+            return away()
+        elif state == "a socket":
+            socket_at(place)
+            return away()
+        elif state.startswith("a link to "):
+            to = state.removeprefix("a link to ")
+            if to == "itself":
+                place.symlink_to(place)
+            else:
+                if to == "a folder":
+                    elsewhere.mkdir()
+                elif to == "a pipe":
+                    os.mkfifo(elsewhere)
+                elif to != "nowhere":
+                    elsewhere.write_bytes(self.good if to == "a good store" else self.bytes_of_a_store("a damaged row"))
+                place.symlink_to(elsewhere)
+            return lambda: place.unlink()
+        elif state == "a file for its folder":
+            shutil.rmtree(folder)
+            folder.write_text("a file", encoding="utf-8")
+            return away(folder)
+        elif state == "its folder may not be written":
+            os.chmod(folder, 0o500)
+            return lambda: os.chmod(folder, 0o700)
+        else:
+            place.write_bytes(self.good if kind == "good" else self.bytes_of_a_store(kind))
+            if how == "may not be read":
+                os.chmod(place, 0o200)
+                return lambda: os.chmod(place, 0o600)
+            if how == "may not be written":
+                os.chmod(place, 0o400)
+                return lambda: os.chmod(place, 0o600)
+            if how == "in a folder that may not be entered":
+                os.chmod(folder, 0o600)
+                return lambda: os.chmod(folder, 0o700)
+            if how == "in a folder that may not be written":
+                os.chmod(folder, 0o500)
+                return lambda: os.chmod(folder, 0o700)
+            if how == "read-only for SQLite":
+                place.write_bytes(self.read_only_for_sqlite(place.read_bytes()))
+                return away()
+            if how == "busy":
+                holder = sqlite3.connect(place, isolation_level=None)
+                holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+                holder.execute("BEGIN EXCLUSIVE")
+                self.addCleanup(holder.close)
+                return holder.close
+            return away()
+        return None
+
+    STATES = ("nothing", "no folder", "a left -wal and -shm", "a folder", "a pipe", "a socket", "a link to a folder",
+              "a link to a pipe", "a link to nowhere", "a link to itself", "a link to a good store",
+              "a link to a damaged store", "a file for its folder", "its folder may not be written",
+              "good, may not be read", "good, in a folder that may not be entered", "good, may not be written",
+              "good, in a folder that may not be written", "a damaged row, may not be written", "empty",
+              "without tables", "no database", "another program's", "a damaged row", "a damaged page", "cut short",
+              "a damaged row, read-only for SQLite", "a damaged page, read-only for SQLite",
+              "moved nowhere, read-only for SQLite", "moved nowhere", "good, busy", "newer")
+
+    def can_make(self, state):
+        if os.name == "nt" and any(word in state for word in ("pipe", "socket", "link", "may not")):
+            self.skipTest("Windows has no such file or mode")
+        if "may not" in state and hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root may read and write everything")
+
+    def held(self):
+        """What is there, as {(device, inode): path}, and the bytes of everything outside the folder of the store."""
+        found = {}
+        for path in self.tmp.rglob("*"):
+            if "machine" in path.parts or path.name.endswith(("-shm", ".making", ".tmp", ".gitignore")) \
+                    or (path.name.endswith("-wal") and not path.lstat().st_size):
+                continue
+            with contextlib.suppress(OSError):
+                at = path.lstat()
+                found[at.st_dev, at.st_ino] = path
+        kept = self.tmp / "elsewhere" / "kept"
+        return found, kept.read_bytes() if kept.is_file() else None
+
+    def step(self, state, *args):
+        """One command: it ends with an exit of its own, deletes nothing and leaves what a link points to."""
+        os.chmod(self.home, 0o700)
+        before, linked = self.held()
+        code, said = self.command(*args)
+        self.assertNotIn("Traceback", said)
+        after, linked_after = self.held()
+        if not self.replaced:
+            self.assertEqual([str(before[at]) for at in before.keys() - after.keys()], [], said)
+        if "good store" not in state:
+            self.assertEqual(linked_after, linked, said)
+        return code, said
+
+    def test_the_store_s_place(self):
+        for state in self.STATES:
+            for named in (True, False):
+                with self.subTest(state, named=named):
+                    self.can_make(state)
+                    self.fresh(named)
+                    person = self.put(state, self.store)
+                    self.settle(state, person)
+
+    def settle(self, state, person):
+        """`db status`, then what its refusal names, until the store can be read and an export goes into it."""
+        said_so = []
+        for _ in range(4):
+            code, said = self.step(state, "status")
+            if not code:
+                code, said = self.step(state, "load", self.export)
+                if not code:
+                    return
+            elif "db new" in said:
+                code, said = self.step(state, "new")
+                if not code:
+                    continue
+            self.assertIn(str(self.tmp), said)
+            said_so.append(said)
+            self.assertIsNotNone(person, said_so)  # nothing is left to do but what the message says
+            busy = "database is locked" if state.endswith("busy") else r"(?!)"  # running it again is the way on
+            self.assertRegex(said, r"(?i)give .*access|remove the link|move it away|update TEMPO|run the command again|"
+                                   r"rename it|" + busy, said_so)
+            person()
+            person = None
+            if state == "newer" or state.endswith("read-only for SQLite") and state.startswith("good"):
+                self.step(state, "new")
+        self.fail(said_so)
+
+    def test_the_target_of_db_use(self):
+        config = mock.patch.object(tempo_procs, "cfg",  # what `<cfg> state-db` prints, without a process per row
+                                   return_value=json.dumps({"location": str(self.target), "password_env": None}))
+        config.start()
+        self.addCleanup(config.stop)
+        extra = ("good, busy", "with rows", "a damaged row, may not be written", "a link to a damaged store")
+        for state in dict.fromkeys((*self.STATES, *extra)):
+            for used in (True, False):
+                with self.subTest(state, a_store_in_use=used):
+                    self.can_make(state)
+                    if state in ("a link to a good store", "moved nowhere", "moved nowhere, read-only for SQLite"):
+                        self.skipTest("a readable store, or one with rows: the rows of the table cover it")
+                    self.fresh(False)
+                    if used:
+                        self.store.write_bytes(self.good)
+                        tempo_db._name_store(self.store)
+                    person = self.put(state, self.target)
+                    # what a move replaces by design: nothing of a person is in it
+                    self.replaced = state in ("empty", "without tables", "a left -wal and -shm")
+                    code, said = self.step(state, "use", "--repo", self.repo)
+                    for action in (person, lambda: os.rename(self.target, self.tmp / "elsewhere" / "moved-on")):
+                        if not code:
+                            break
+                        self.assertIn(str(self.target.parent), said)
+                        self.assertNotIn("db new", said)
+                        self.assertIsNotNone(action, said)
+                        self.assertRegex(said, r"(?i)move it away|name another place", said)
+                        action()  # then, where there is still a file in the way, it is moved as the message says
+                        code, said = self.step(state, "use", "--repo", self.repo)
+                    self.assertEqual(code, 0, said)
+                    self.assertEqual(self.step(state, "status")[0], 0)
+
+    # ---- what is on the way to a place ----
+
+    WAYS = ("a disk that is away, the store in it", "a disk that is away, the store one level down",
+            "a disk that is away, the store two levels down", "a file higher up", "a link to a good store that may not "
+            "be entered", "a link to a good store in a read-only folder", "a folder that is a link to a disk that is "
+            "away", "a loop of links higher up", "a folder that is a link to a file")
+
+    def on_the_way(self, way):
+        """Make `way`: (the place, what its refusal says, what a person does when they can bring the thing back or give
+        access, what they do once it is gone for good), None for what that state does not have."""
+        self.writable()
+        for folder in (self.tmp / "volumes", self.tmp / "away"):
+            shutil.rmtree(folder, True)
+        volumes, away, elsewhere = self.tmp / "volumes", self.tmp / "away", self.tmp / "elsewhere"
+        disk = volumes / "disk"
+        disk.mkdir(parents=True)
+        away.mkdir()
+
+        def a_store(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.good)
+            return path
+
+        def unplug():
+            os.rename(disk, away / "disk")
+            os.chmod(volumes, 0o500)
+
+        def plug_in():
+            os.chmod(volumes, 0o700)
+            os.rename(away / "disk", disk)
+
+        if way.startswith("a disk that is away"):
+            levels = ("in it", "one level down", "two levels down").index(way.rpartition(", the store ")[2])
+            place = a_store(disk.joinpath(*("a", "b")[:levels], "tempo.db"))
+            unplug()
+            return place, f"{disk} is not there, and TEMPO may not write {volumes}", plug_in, "take it out"
+        if way == "a file higher up":
+            (self.other / "file").write_text("a file", encoding="utf-8")
+            return (self.other / "file" / "sub" / "tempo.db", f"{self.other / 'file'} is no folder",
+                    lambda: os.rename(self.other / "file", away / "file"), None)
+        if way.startswith("a link to a good store"):
+            kept, mode = a_store(elsewhere / "locked" / "kept.db"), 0o600 if "entered" in way else 0o500
+            os.chmod(kept.parent, mode)
+            (self.other / "tempo.db").symlink_to(kept)
+            return (self.other / "tempo.db", f"give read and write access to {kept.parent}",
+                    lambda: os.chmod(kept.parent, 0o700), None)
+        link = self.other / "link"
+        if way == "a folder that is a link to a disk that is away":
+            a_store(disk / "t" / "tempo.db")
+            link.symlink_to(disk / "t")
+            unplug()
+            return link / "tempo.db", f"{link} is a link to {disk / 't'}, where nothing can be found", plug_in, link
+        if way == "a loop of links higher up":
+            link.symlink_to(self.other / "back")
+            (self.other / "back").symlink_to(link)
+            back = self.other / "back"
+
+            def unlink_both():  # the text names one link of the circle, then the one that is left leading nowhere
+                back.unlink()
+                link.unlink()
+
+            return link / "sub" / "tempo.db", f"{back} is a link to {link}", None, unlink_both
+        (elsewhere / "a-file").write_text("a file", encoding="utf-8")
+        link.symlink_to(elsewhere / "a-file")
+        return (link / "tempo.db", f"{link} is a link that leads to {elsewhere / 'a-file'}, which is no folder",
+                link.unlink, None)
+
+    def destroy(self):
+        """The disk is gone for good, with what was on it."""
+        shutil.rmtree(self.tmp / "away" / "disk", True)
+
+    def test_the_way_to_the_store(self):
+        self.can_make("a link, may not")
+        for way in self.WAYS:
+            for gone in (False, True):
+                with self.subTest(way, gone_for_good=gone):
+                    self.fresh(False)
+                    place, says, back, last = self.on_the_way(way)
+                    if (last if gone else back) is None:
+                        continue
+                    tempo_db._name_store(place)
+                    for command in (("status",), ("load", self.export), ("new",)):
+                        code, said = self.command(*command)
+                        self.assertEqual(code, 5, said)
+                        self.assertIn(says, said)
+                    if not gone:
+                        back()
+                        if "a good store" in way or "disk" in way:  # it is there again: nothing is made
+                            code, said = self.command("status")
+                            self.assertEqual(code, 0, said)
+                            self.assertIn(f"STORE: {place}", said)
+                            continue
+                    elif last == "take it out":
+                        self.destroy()
+                        self.assertIn(f"take state_db out of {self.machine}", said)
+                        data = json.loads(self.machine.read_text(encoding="utf-8"))
+                        del data["state_db"]
+                        self.machine.write_text(json.dumps(data), encoding="utf-8")
+                    else:
+                        self.destroy()
+                        self.assertIn("remove the link", said)
+                        getattr(last, "unlink", last)()
+                    code, said = self.command("status")
+                    if code:
+                        self.assertIn("`db new`", said)
+                    if code or "no store yet" in said:
+                        code, said = self.command("new")
+                        self.assertEqual(code, 0, said)
+                    self.assertEqual(self.command("load", self.export)[0], 0)
+                    self.assertEqual(self.command("status")[0], 0)
+
+    def test_the_way_to_the_target_of_db_use(self):
+        self.can_make("a link, may not")
+        wanted = {}
+        config = mock.patch.object(tempo_procs, "cfg",
+                                   lambda *a: json.dumps({"location": str(wanted["at"]), "password_env": None}))
+        config.start()
+        self.addCleanup(config.stop)
+        for way in self.WAYS:
+            for used in (True, False):
+                for gone in (False, True):
+                    with self.subTest(way, a_store_in_use=used, gone_for_good=gone):
+                        self.fresh(False)
+                        if used:
+                            self.store.write_bytes(self.good)
+                            tempo_db._name_store(self.store)
+                        place, says, back, last = self.on_the_way(way)
+                        if (last if gone else back) is None:
+                            continue
+                        wanted["at"] = place
+                        code, said = self.command("use", "--repo", self.repo)
+                        self.assertEqual(code, 1, said)
+                        self.assertIn(says, said)
+                        self.assertNotIn("state_db", said)  # the machine file names the store in use
+                        if "link" in way and "a file" not in way:
+                            self.assertNotRegex(said, r"(?i)\bmove \S+ away")
+                        if not gone:
+                            back()
+                        else:
+                            self.destroy()
+                            if last == "take it out":
+                                self.assertIn("name another place", said)
+                                wanted["at"] = self.target
+                            else:
+                                self.assertIn("remove the link", said)
+                                getattr(last, "unlink", last)()
+                        code, said = self.command("use", "--repo", self.repo)
+                        if code:  # a good store that came back holds rows, as AC-16 asks
+                            self.assertFalse(gone, said)
+                            self.assertIn("already holds rows", said)
+                            self.assertTrue("a good store" in way or "disk" in way, said)
+                        else:
+                            status = self.command("status")
+                            self.assertEqual(status[0], 0, status)
+                            self.assertIn(f"STORE: {wanted['at']}", status[1])
+
+    ODD = "a b\u00a0c\u3000d \U0001F469\u200d\U0001F4BB \u202ee's"
+
+    def test_the_rename_lines_work_in_every_shell(self):
+        if os.name == "nt":
+            self.skipTest("POSIX shells")
+        folder = self.tmp / self.ODD
+        folder.mkdir()
+        old, new = folder / "tempo.db", folder / "tempo.db.moved"
+        again = [sys.executable, "-c", "import os, sys; sys.stdout.buffer.write(os.fsencode(sys.argv[1]))", str(folder)]
+        text = tempo_db._way_back([(str(old), str(new))], again)
+        lines = text.split("\n")
+        self.assertEqual([tempo_db.shown(line) for line in lines], lines)  # the filter of a refusal changes nothing
+        self.assertEqual([c for c in text if not c.isprintable() and c != "\n"], [])
+        rename, run_again = [line.strip() for line in text.split("\n") if line.startswith("  ")]
+        for shell in filter(shutil.which, ("sh", "bash", "zsh", "dash", "fish")):
+            with self.subTest(shell):
+                old.write_text("kept", encoding="utf-8")
+                new.unlink(missing_ok=True)
+                said = subprocess.run([shell, "-c", f"{rename}\n{run_again}"], capture_output=True, timeout=60)
+                self.assertEqual((said.returncode, said.stdout), (0, os.fsencode(folder)), said.stderr)
+                self.assertEqual((old.exists(), new.read_text(encoding="utf-8")), (False, "kept"))
+
+    def test_the_rename_lines_on_windows_keep_spaces_and_joiners(self):
+        folder = "a\u00a0b\u3000c\U0001F469\u200d\U0001F4BB"
+        with mock.patch.object(tempo_os, "WINDOWS", True):
+            text = "\n".join(map(tempo_db.shown, tempo_db._way_back([(folder, "moved")], ["python", folder]).split("\n")))
+        self.assertEqual(text.count(folder), 4)  # the rename and the command again, for PowerShell and cmd.exe
+
+    def test_the_db_commands_print_a_place_without_what_cannot_be_printed(self):
+        self.fresh(False)
+        folder = self.tmp / "other" / "a\u202eb"
+        folder.mkdir()
+        tempo_db._name_store(folder / "tempo.db")
+        wanted = {"location": str(folder / "next.db"), "password_env": None}
+        config = mock.patch.object(tempo_procs, "cfg", lambda *a: json.dumps(wanted))
+        config.start()
+        self.addCleanup(config.stop)
+        said = []
+        said.append(self.command("new")[1])  # NEW
+        (folder / "tempo.db").write_bytes(b"no database\n" * 300)
+        said.append(self.command("new")[1])  # MOVED ASIDE
+        wanted["location"] = str(folder / "tempo.db")
+        said.append(self.command("use", "--repo", self.repo)[1])  # already at
+        wanted["location"] = None
+        said.append(self.command("use", "--repo", self.repo)[1])  # names none
+        (folder / "tempo.db").unlink()
+        tempo_db._write_machine_file({})
+        self.store.parent.rmdir()
+        self.store.parent.symlink_to(folder)
+        wanted["location"] = str(self.other / "tempo.db")
+        said.append(self.command("use", "--repo", self.repo)[1])  # there was none at
+        for text, words in zip(said, ("NEW:", "MOVED ASIDE:", "NOTHING TO MOVE", "NOTHING TO MOVE", "NEW:")):
+            self.assertIn(words, text)
+            self.assertNotIn("\u202e", text)
+
+    def config_names(self):
+        """A repo config for `db use` whose location the test sets in the dict it gets."""
+        wanted = {}
+        config = mock.patch.object(tempo_procs, "cfg",
+                                   lambda *a: json.dumps({"location": str(wanted["at"]), "password_env": None}))
+        config.start()
+        self.addCleanup(config.stop)
+        return wanted
+
+    def follow(self, command, gone):
+        """Run `command`, and while its refusal names a link that leads nowhere, do what it says once that is gone for
+        good: remove the link. The links that were named, and the last answer."""
+        named = []
+        for _ in range(4):
+            code, said = self.command(*command)
+            found = re.search(r": ([^:]+?) is a link to [^:]+?, where nothing can be found", said)
+            if not code or not found or not gone:
+                return named, code, said
+            self.assertIn("remove the link", said)
+            named.append(Path(found[1]))
+            named[-1].unlink()
+        self.fail(said)
+
+    def two_links(self):
+        """`links` leads to a good folder, and `links/b` in it to a disk that is away."""
+        real, disk = self.tmp / "elsewhere" / "real", self.tmp / "elsewhere" / "disk"
+        (real / "a").mkdir(parents=True)
+        (self.other / "links").symlink_to(real)
+        (real / "b").symlink_to(disk / "t")
+        return self.other / "links", disk
+
+    def test_two_links_one_after_the_other(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for gone in (False, True):
+            with self.subTest("the target of db use", gone_for_good=gone):
+                self.fresh(False)
+                links, disk = self.two_links()
+                store = links / "a" / "tempo.db"
+                store.write_bytes(self.good)
+                tempo_db._name_store(store)
+                wanted["at"] = links / "b" / "tempo.db"
+                named, code, said = self.follow(("use", "--repo", self.repo), gone)
+                if gone:
+                    self.assertEqual((named, code), ([self.tmp / "elsewhere" / "real" / "b"], 0), said)
+                    self.assertIn(f"STORE: {wanted['at']}", self.command("status")[1])
+                else:
+                    self.assertEqual(code, 1, said)
+                    self.assertIn(f"{self.tmp / 'elsewhere' / 'real' / 'b'} is a link to {disk / 't'}", said)
+                    self.assertNotIn(f"{links} is a link", said)
+                    self.assertIn(f"STORE: {store}", self.command("status")[1])
+            with self.subTest("the store behind them", gone_for_good=gone):
+                self.fresh(False)
+                links, disk = self.two_links()
+                tempo_db._name_store(links / "b" / "tempo.db")
+                named, code, said = self.follow(("status",), gone)
+                self.assertNotIn(links, named)
+                self.assertNotIn(f"{links} is a link", said)
+                if not gone:
+                    (disk / "t").mkdir(parents=True)
+                    (disk / "t" / "tempo.db").write_bytes(self.good)
+                    code, said = self.command("status")
+                    self.assertEqual(code, 0, said)
+
+    def test_a_chain_of_two_links_that_leads_nowhere(self):
+        self.can_make("a link")
+        self.fresh(False)
+        first, second = self.other / "first", self.tmp / "elsewhere" / "second"
+        second.symlink_to(self.tmp / "elsewhere" / "none")
+        first.symlink_to(second)
+        tempo_db._name_store(first / "tempo.db")
+        named, code, said = self.follow(("status",), True)
+        self.assertEqual(named, [second, first], said)
+        self.assertEqual(self.command("new")[0], 0)
+
+    def test_a_target_below_the_store_in_use(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for how in ("below the store", "below what the store is a link to", "below its -wal",
+                    "below the -wal of what the store is a link to"):
+            with self.subTest(how):
+                self.fresh(True)
+                real = self.tmp / "elsewhere" / "kept.db" if "link" in how else self.store
+                real.write_bytes(self.good)
+                if real != self.store:
+                    self.store.symlink_to(real)
+                held = None
+                if "-wal" in how:
+                    held = sqlite3.connect(self.store)  # a -wal with a row in it is there while this is open
+                    self.addCleanup(held.close)
+                    held.execute("PRAGMA wal_autocheckpoint=0")
+                    held.execute(f"INSERT INTO repos {self.ROWS}")
+                    held.commit()
+                in_the_way = Path(f"{real}-wal") if held else real
+                wanted["at"] = in_the_way / "state.db"
+                code, said = self.command("use", "--repo", self.repo)
+                self.assertEqual(code, 1, said)
+                self.assertIn(f"{in_the_way} belongs to the store in use", said)
+                self.assertIn("state.db.location", said)
+                self.assertNotRegex(said, r"(?i)\b(move|remove)\b")
+                wanted["at"] = self.target
+                code, said = self.command("use", "--repo", self.repo)
+                self.assertEqual(code, 0, said)
+
+    def files_but_sqlite_s_own(self):
+        """(name, bytes or None) of what lies under the test's folder, -wal and -shm files left out: a read of the
+        store may make and remove its own."""
+        return sorted((str(path.relative_to(self.tmp)), path.read_bytes() if path.is_file() else None)
+                      for path in self.tmp.rglob("*")
+                      if not path.name.endswith(("-wal", "-shm")) and ".tempo/T-" not in str(path))
+
+    def not_moved(self, wanted, at, store, says="belongs to the store in use"):
+        """`db use` to `at` is refused with `says`; nothing is made, changed or lost."""
+        wanted["at"] = at
+        rows = self.rows("repos", store)
+        before, machine = self.files_but_sqlite_s_own(), self.machine.read_bytes()
+        there = os.path.lexists(at)
+        code, said = self.command("use", "--repo", self.repo)
+        self.assertEqual(code, 1, said)
+        self.assertIn(says, said)
+        self.assertIn("name another place in state.db.location", said)
+        self.assertNotRegex(said, r"(?i)\b(move|remove) (it|/)")
+        self.assertEqual((self.files_but_sqlite_s_own(), self.machine.read_bytes()), (before, machine))
+        if at.is_file():  # what SQLite keeps there is its own, never a store
+            self.assertFalse(at.read_bytes().startswith(b"SQLite format 3"))
+        elif not there:
+            self.assertFalse(os.path.lexists(at) and not str(at).lower().endswith(("-wal", "-shm")))
+        self.assertEqual(self.rows("repos", store), rows)
+
+    def test_a_target_that_is_a_file_of_the_store_in_use(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for spelled in ("as it is", "through a link to the store", "by the name of the link", "through a linked folder",
+                        "in other case"):
+            for end in ("-wal", "-shm", "-journal", ".making", ".part", ".part-wal", ".new-123"):
+                for state in ("missing", "empty", "in use"):
+                    if end not in ("-wal", "-shm", "-journal") and state == "in use":
+                        continue
+                    with self.subTest(spelled, end=end, state=state):
+                        self.fresh(True)
+                        real = self.tmp / "elsewhere" / "kept.db" if "link" in spelled and "folder" not in spelled \
+                            else self.store
+                        real.write_bytes(self.good)
+                        if real != self.store:
+                            self.store.symlink_to(real)
+                        of = self.store if spelled == "by the name of the link" else real
+                        if spelled == "through a linked folder":
+                            (self.other / "alias").symlink_to(self.store.parent)
+                            of = self.other / "alias" / "tempo.db"
+                        elif spelled == "in other case":
+                            of = self.home / ".TEMPO" / "TEMPO.db"
+                            if not of.exists():
+                                self.skipTest("this file system tells the cases apart")
+                        at, holder = Path(f"{of}{end}"), None
+                        if state == "in use":
+                            holder = sqlite3.connect(self.store)
+                            self.addCleanup(holder.close)
+                            holder.execute("PRAGMA wal_autocheckpoint=0")
+                            holder.execute(f"INSERT INTO repos {self.ROWS}")
+                            holder.commit()
+                        elif state == "empty":
+                            at.write_bytes(b"")
+                        self.not_moved(wanted, at, self.store)
+                        if holder:
+                            holder.close()
+                            self.assertEqual(len(self.rows("repos", self.store)), 2)
+
+    def test_a_target_whose_own_file_is_the_store_in_use(self):
+        wanted = self.config_names()
+        for end in ("-wal", "-shm", "-journal", ".part", ".making"):
+            with self.subTest(end):
+                self.fresh(False)
+                store = Path(f"{self.target}{end}")
+                store.write_bytes(self.good)
+                tempo_db._name_store(store)
+                self.not_moved(wanted, self.target, store)
+
+    def test_a_folder_that_a_move_would_make_takes_no_name_of_the_store_s_files(self):
+        wanted = self.config_names()
+        for under in ("tempo.db-journal", "tempo.db-journal/deeper"):
+            with self.subTest(under):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                self.not_moved(wanted, self.store.parent / under / "tempo.db", self.store)
+                self.assertFalse(os.path.lexists(f"{self.store}-journal"))
+
+    def test_a_folder_that_holds_the_store_in_use_is_no_target(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for how in ("its folder", "a folder above", "the folder of the file it is a link to"):
+            with self.subTest(how):
+                self.fresh(True)
+                real = self.tmp / "elsewhere" / "deep" / "kept.db" if "link" in how else self.store
+                real.parent.mkdir(exist_ok=True)
+                real.write_bytes(self.good)
+                if real != self.store:
+                    self.store.symlink_to(real)
+                wanted["at"] = self.home if how == "a folder above" else real.parent
+                rows = self.rows("repos", self.store)
+                before, machine = self.files_but_sqlite_s_own(), self.machine.read_bytes()
+                code, said = self.command("use", "--repo", self.repo)
+                self.assertEqual(code, 1, said)
+                self.assertIn("the store in use lies in it: name another place in state.db.location", said)
+                self.assertNotRegex(said, r"(?i)move it away")
+                self.assertEqual((self.files_but_sqlite_s_own(), self.machine.read_bytes()), (before, machine))
+                self.assertEqual(self.rows("repos", self.store), rows)
+
+    def test_the_machine_file_is_no_target(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        cases = {"it": "it is TEMPO's machine.json", "its folder": "TEMPO's machine.json lies in it",
+                 "a folder above": "TEMPO's machine.json lies in it", "below it": "it lies below TEMPO's machine.json",
+                 "a link to it": "it is TEMPO's machine.json",
+                 "a link to its folder": "TEMPO's machine.json lies in it",
+                 "it in other case": "it is TEMPO's machine.json",
+                 "the file it is a link to": "it is TEMPO's machine.json",
+                 "the folder of the file it is a link to": "TEMPO's machine.json lies in it"}
+        for how, says in cases.items():
+            with self.subTest(how):
+                self.fresh(False)
+                machine = self.tmp / "machine" / "tempo" / "machine.json"
+                machine.parent.mkdir(parents=True)
+                kept = self.tmp / "elsewhere" / "dotfiles" / "machine.json"
+                with mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": str(machine)}):
+                    self.machine, usual = machine, self.machine
+                    self.addCleanup(setattr, self, "machine", usual)
+                    store = self.other / "tempo.db"
+                    store.write_bytes(self.good)
+                    tempo_db._name_store(store)
+                    if how.startswith("the"):  # linked after the last write: a write puts a file in the link's place
+                        kept.parent.mkdir()
+                        os.rename(machine, kept)
+                        machine.symlink_to(kept)
+                    if how == "a link to it":
+                        (self.other / "m.db").symlink_to(machine)
+                    if how == "a link to its folder":
+                        (self.other / "alias").symlink_to(machine.parent)
+                    at = {"it": machine, "its folder": machine.parent, "a folder above": machine.parent.parent,
+                          "below it": machine / "deeper" / "t.db", "a link to it": self.other / "m.db",
+                          "a link to its folder": self.other / "alias",
+                          "it in other case": machine.parent / "Machine.JSON", "the file it is a link to": kept,
+                          "the folder of the file it is a link to": kept.parent}[how]
+                    if how == "it in other case" and not at.exists():
+                        self.skipTest("this file system tells the cases apart")
+                    self.not_moved(wanted, at, store, says)
+                    self.machine = usual
+
+    SQLITE_S = "SQLite keeps names that end like that for itself"
+
+    def test_a_name_that_sqlite_keeps_is_no_target(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for name in ("z.db-wal", "z.db-shm", "z.db-journal", "z.db-WAL", "Z.DB-Journal", "a link to z.db-shm",
+                     "z.db-journal/deeper/t.db"):
+            with self.subTest(name):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                at = self.other / name
+                if name.startswith("a link"):
+                    at = self.other / "t.db"
+                    at.symlink_to(self.other / "z.db-shm")
+                self.not_moved(wanted, at, self.store, self.SQLITE_S)
+
+    def test_the_shared_memory_name_of_an_old_place_is_no_target(self):
+        wanted = self.config_names()
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        a, b = self.other / "a.db", self.other / "b.db"
+        for at in (a, b):
+            wanted["at"] = at
+            code, said = self.command("use", "--repo", self.repo)
+            self.assertEqual(code, 0, said)
+        for suffix in ("-shm", "-journal"):
+            self.not_moved(wanted, Path(f"{a}{suffix}"), b, self.SQLITE_S)
+        wanted["at"] = self.store
+        self.assertEqual(self.command("use", "--repo", self.repo)[0], 1)
+        self.assertEqual(self.command("status")[0], 0)
+        self.assertEqual(len(self.rows("repos", b)), 1)
+
+    def test_export_writes_no_name_that_sqlite_keeps(self):
+        self.can_make("a link")
+        for name in ("z-wal", "z-shm", "z-journal", "Z-Journal", "tempo.db-journal", "a link to z-wal",
+                     "a link named -shm"):
+            with self.subTest(name):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                out = self.store.with_name(name) if name.startswith("tempo") else self.other / name
+                if name == "a link to z-wal":
+                    out = self.other / "out.jsonl"
+                    out.symlink_to(self.other / "z-wal")
+                elif name == "a link named -shm":
+                    out = self.other / "out-shm"
+                    out.symlink_to(self.other / "out.jsonl")
+                self.assertEqual(self.command("status")[0], 0)  # the first open writes its Python record
+                before = self.files_but_sqlite_s_own()
+                code, said = self.command("export", out)
+                self.assertEqual(code, 1, said)
+                self.assertIn(self.SQLITE_S, said)
+                self.assertEqual(self.files_but_sqlite_s_own(), before)
+                if not name.startswith("a link"):
+                    self.assertFalse(os.path.lexists(out))
+
+    def test_neighbours_of_the_kept_names_are_ordinary(self):
+        wanted = self.config_names()
+        for name in ("beside machine.json", "tempo.db2", "my-wal.db", "x-wal.d/t.db"):
+            with self.subTest(name):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                if name == "x-wal.d/t.db":
+                    at = self.other / name
+                elif name.startswith("beside"):
+                    at = self.machine.with_name("next.db")
+                else:
+                    at = self.store.with_name(name)
+                self.assertEqual(self.command("export", f"{at}.jsonl" if at.parent.is_dir() else self.export)[0], 0)
+                wanted["at"] = at
+                code, said = self.command("use", "--repo", self.repo)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(len(self.rows("repos", at)), 1)
+
+    def kept_aside(self, part):
+        return [p for p in part.parent.glob(f"{part.name}.broken-*") if not p.name.endswith(("-wal", "-shm"))]
+
+    def test_a_move_keeps_a_file_that_is_not_its_own_at_the_part_name(self):
+        wanted = self.config_names()
+        for what in ("an export", "a copy of the store", "a store that moved on", "text with a -wal", "a -wal alone",
+                     "an empty file"):
+            with self.subTest(what):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                at, part = self.other / "x.db", self.other / "x.db.part"
+                if what == "an export":
+                    self.assertEqual(self.command("export", part)[0], 0)
+                elif what == "a copy of the store":
+                    part.write_bytes(self.good)
+                elif what == "a store that moved on":
+                    part.write_bytes(self.good)
+                    raw(part, "UPDATE schema_info SET copied_from = store_uid, moved_to = ?", (str(self.target),))
+                    self.close(part)
+                elif what == "text with a -wal":
+                    part.write_text("notes", encoding="utf-8")
+                    Path(f"{part}-wal").write_text("more notes", encoding="utf-8")
+                elif what == "a -wal alone":
+                    Path(f"{part}-wal").write_text("more notes", encoding="utf-8")
+                else:
+                    part.write_bytes(b"")
+                main = part if os.path.lexists(part) else Path(f"{part}-wal")
+                was = main.read_bytes()
+                wanted["at"] = at
+                code, said = self.command("use", "--repo", self.repo)
+                self.assertEqual(code, 0, said)
+                [aside] = self.kept_aside(part) or list(part.parent.glob(f"{part.name}.broken-*-wal"))
+                self.assertEqual(aside.read_bytes(), was)
+                if what == "text with a -wal":
+                    self.assertEqual(Path(f"{aside}-wal").read_text(encoding="utf-8"), "more notes")
+                self.assertFalse(os.path.lexists(part))
+                self.assertEqual(len(self.rows("tasks", at)), 1)
+
+    def test_a_folder_or_link_at_the_part_name_is_not_touched(self):
+        self.can_make("a link")
+        wanted = self.config_names()
+        for how in ("a folder", "a link to a folder", "a link to a file"):
+            for end in (".part", ".part-wal", ".part-shm"):
+                with self.subTest(how, end=end):
+                    self.fresh(True)
+                    part = self.other / f"x.db{end}"
+                    if how == "a link to a file":
+                        (self.tmp / "elsewhere" / "mine").write_text("mine", encoding="utf-8")
+                        part.symlink_to(self.tmp / "elsewhere" / "mine")
+                        store = self.store
+                    else:  # the store in use lies in it
+                        if how == "a folder":
+                            part.mkdir()
+                        else:
+                            (self.other / "real").mkdir()
+                            part.symlink_to(self.other / "real")
+                        store = part / "tempo.db"
+                    store.write_bytes(self.good)
+                    tempo_db._name_store(store)
+                    self.not_moved(wanted, self.other / "x.db", store, f"{part} is a folder or a link")
+
+    def test_a_move_removes_its_own_unfinished_copy(self):
+        wanted = self.config_names()
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        part = self.other / "x.db.part"
+        part.write_bytes(self.good)
+        raw(part, "UPDATE schema_info SET copied_from = store_uid, store_uid = 'the copy'")
+        self.close(part)
+        wanted["at"] = self.other / "x.db"
+        self.assertEqual(self.command("use", "--repo", self.repo)[0], 0)
+        self.assertEqual([p.name for p in self.other.glob("x.db.part*")], [])
+
+    def test_a_new_store_keeps_a_file_at_the_name_it_is_built_under(self):
+        for fails in (False, True):
+            with self.subTest("the build is refused first" if fails else "the store is made"):
+                self.fresh(True)
+                part = Path(f"{self.store}.new-{os.getpid()}")
+                part.write_text("mine", encoding="utf-8")
+                if fails:
+                    with mock.patch.object(tempo_db, "_ignore_store", side_effect=tempo_db.StoreError("no")):
+                        self.assertEqual(self.command("new")[0], 5)
+                    self.assertEqual(part.read_text(encoding="utf-8"), "mine")
+                else:
+                    code, said = self.command("new")
+                    self.assertEqual(code, 0, said)
+                    [aside] = self.kept_aside(part)
+                    self.assertEqual(aside.read_text(encoding="utf-8"), "mine")
+
+    BESIDE = ("machine.json", "machine-id", "python.json")
+
+    def test_the_files_beside_the_machine_file_are_no_target(self):
+        wanted = self.config_names()
+        for name in self.BESIDE:
+            for there in (True, False):
+                with self.subTest(name, there=there):
+                    self.fresh(True)
+                    self.store.write_bytes(self.good)
+                    self.assertEqual(self.command("status")[0], 0)
+                    at = self.machine.with_name(name)
+                    if not there and name != "machine.json":
+                        at.unlink(missing_ok=True)
+                    elif there:
+                        self.assertTrue(at.exists() or at.write_text("x", encoding="utf-8"))
+                    else:
+                        continue
+                    self.not_moved(wanted, at, self.store, f"it is TEMPO's {name}")
+
+    def test_export_writes_over_none_of_the_files_of_the_machine_file(self):
+        for name in self.BESIDE:
+            for there in (True, False):
+                with self.subTest(name, there=there):
+                    self.fresh(True)
+                    self.store.write_bytes(self.good)
+                    self.assertEqual(self.command("status")[0], 0)  # the first open writes its Python record
+                    at = self.machine.with_name(name)
+                    if not there:
+                        if name == "machine.json":
+                            continue  # the open of the store writes it again
+                        at.unlink(missing_ok=True)
+                    elif not at.exists():
+                        at.write_text("x", encoding="utf-8")
+                    before = self.files_but_sqlite_s_own()
+                    code, said = self.command("export", at)
+                    self.assertEqual(code, 1, said)
+                    self.assertIn(f"it is TEMPO's {name}", said)
+                    after = self.files_but_sqlite_s_own()
+                    if not there and name == "python.json":  # the open of the store writes its record again
+                        self.assertIn("path", json.loads(at.read_text(encoding="utf-8")))
+                        after = [file for file in after if not file[0].endswith(name)]
+                    self.assertEqual(after, before)
+
+    def test_a_file_of_a_store_never_made_is_no_target(self):
+        wanted = self.config_names()
+        self.fresh(False)
+        wanted["at"] = Path(f"{self.store}-wal")
+        code, said = self.command("use", "--repo", self.repo)
+        self.assertEqual(code, 1, said)
+        self.assertIn("belongs to the store in use", said)
+        self.assertFalse(wanted["at"].exists())
+
+    def test_a_link_to_a_folder_under_a_folder_that_may_not_be_written(self):
+        self.can_make("a link, may not")
+        for to in ("a folder", "a device"):
+            with self.subTest(to):
+                self.fresh(True)
+                locked = self.tmp / "elsewhere" / "locked"
+                (locked / "folder").mkdir(parents=True)
+                os.chmod(locked, 0o500)
+                self.store.symlink_to(locked / "folder" if to == "a folder" else os.devnull)
+                code, said = self.command("status")
+                self.assertIn("`db new`", said)
+                code, said = self.command("new")
+                self.assertEqual(code, 0, said)
+                self.assertEqual(self.command("status")[0], 0)
+                os.chmod(locked, 0o700)
+                shutil.rmtree(locked)
+
+    def test_a_line_break_in_the_command_to_run_again(self):
+        if os.name == "nt":
+            self.skipTest("POSIX shells")
+        word = "re\npo\u3000\n"
+        again = [sys.executable, "-c", "import os, sys; sys.stdout.buffer.write(os.fsencode(sys.argv[1]))", word]
+        text = "\n".join(map(tempo_db.shown, tempo_db._way_back([("a", "b")], again).split("\n")))
+        command = text.partition("run the same command again:\n  ")[2]
+        for shell in filter(shutil.which, ("sh", "bash", "zsh", "dash", "fish")):
+            with self.subTest(shell):
+                said = subprocess.run([shell, "-c", command], capture_output=True, timeout=60)
+                self.assertEqual((said.returncode, said.stdout), (0, os.fsencode(word)), said.stderr)
+
+    def test_no_chmod_goes_through_a_linked_sidecar(self):
+        self.can_make("a link")
+        self.fresh(False)
+        self.store.write_bytes(b"")
+        kept = self.tmp / "elsewhere" / "kept"
+        kept.write_bytes(b"")
+        os.chmod(kept, 0o644)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.store}{suffix}").symlink_to(kept)
+        tempo_db._make_private(self.store)
+        self.assertEqual((os.stat(self.store).st_mode & 0o777, os.stat(kept).st_mode & 0o777), (0o600, 0o644))
+
+    def test_a_stored_text_is_printed_without_what_cannot_be_printed(self):
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        with other_process() as pid:
+            self.run_sql("INSERT INTO leases (uid, name, pid, machine_id, updated_at, revision) SELECT 'l', ?, ?, "
+                         "machine_id, updated_at, 1 FROM schema_info", ("run:\x1b[31m\u202e\n", pid))
+            config = self.repo / ".tempo" / "config.local.yaml"
+            config.parent.mkdir(exist_ok=True)
+            config.write_text(f"state:\n  db:\n    location: {self.target}\n", encoding="utf-8")
+            code, said = self.command("use", "--repo", self.repo)
+        self.assertEqual(code, 1, said)
+        self.assertIn("run:?[31m??", said)
+        self.assertEqual([c for c in said if not c.isprintable() and c != "\n"], [])
+
 
 
 @unittest.skipIf(os.name == "nt", "file modes")
@@ -1679,6 +3753,228 @@ class HomeFolder(Case):
                              capture_output=True, text=True, check=True).stdout
         self.assertNotIn(".tempo", out)
         self.assertEqual([p for p in self.folder.iterdir() if p.is_dir()], [])
+
+    # ---- a store with rows is always named ----
+
+    def named(self):
+        """The store the machine file names, else None."""
+        machine = self.tmp / "machine" / "machine.json"
+        entry = json.loads(machine.read_text(encoding="utf-8")).get("state_db") if machine.exists() else None
+        return entry and entry["location"]
+
+    def nothing_left(self):
+        for folder in (self.folder, self.tmp / "machine", self.repo / ".tempo"):
+            shutil.rmtree(folder, True)
+
+    def killed(self, call, point, *args):
+        r = self.child(KILL_AT + call, point, *args)
+        self.assertEqual(r.returncode, -signal.SIGKILL, r.stdout + r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_a_killed_first_write_is_named_by_the_next_open(self):
+        store = self.folder / "tempo.db"
+        for point, named in (("first-file", False), ("first-schema", False), ("first-named", True)):
+            for next_open in ("write", "read"):
+                with self.subTest(point=point, next=next_open):
+                    self.nothing_left()
+                    self.killed(self.CREATE, point, self.task)
+                    self.assertEqual(self.named(), str(store) if named else None)
+                    self.assertTrue((self.folder / ".gitignore").is_file())
+                    if next_open == "write":
+                        self.made()
+                    else:
+                        self.assertIsNone(tempo_state.read(self.task))
+                    self.assertEqual(self.named(), str(store))
+
+    def empty_at_the_place(self, kind):
+        """An empty file, or a SQLite file without tables with a -wal and a -shm, readable by everybody."""
+        self.nothing_left()
+        self.folder.mkdir()
+        store = self.folder / "tempo.db"
+        if kind == "empty":
+            store.write_bytes(b"")
+            os.chmod(store, 0o644)
+            return store, (store,)
+        con = sqlite3.connect(store, isolation_level=None)  # open over the test, so that the -wal and -shm stay
+        self.addCleanup(con.close)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA user_version=1")
+        files = (store, Path(f"{store}-wal"), Path(f"{store}-shm"))
+        for file in files:
+            os.chmod(file, 0o644)
+        return store, files
+
+    def an_export(self):
+        out = self.tmp / "a.jsonl"
+        self.made()
+        db(self, "export", out)
+        return out
+
+    def load(self, out, code=0):
+        """`db load` in this process, so that a patch holds for it."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            got = tempo_state.main(["db", "load", str(out)])
+        self.assertEqual(got, code, said.getvalue())
+        return said.getvalue()
+
+    def test_a_file_without_tables_gets_the_mode(self):
+        out = self.an_export()
+        for kind in ("empty", "sqlite"):
+            for how in ("write", "read", "load"):
+                with self.subTest(kind=kind, how=how):
+                    store, files = self.empty_at_the_place(kind)
+                    before_rows = []
+
+                    def seen(point):
+                        if point == "first-file":  # before the store is opened for writing, so before any row
+                            before_rows.append([self.mode(f) for f in files if f.exists()])
+
+                    with mock.patch.object(tempo_db, "_at", seen):
+                        backend = tempo_db.open_backend(tempo_db.location())
+                        if how == "load":
+                            self.load(out)
+                        with (backend.write() if how == "write" else backend.read()) as _:
+                            opened = [f for f in (store, Path(f"{store}-wal"), Path(f"{store}-shm")) if f.exists()]
+                            self.assertEqual([self.mode(f) for f in opened], [0o600] * 3)
+                    self.assertEqual(before_rows[0], [0o600] * len(files))
+
+    def test_a_chmod_that_fails_writes_no_row(self):
+        out = self.an_export()
+        for kind in ("empty", "sqlite"):
+            with self.subTest(kind):
+                store, _ = self.empty_at_the_place(kind)
+                with mock.patch.object(os, "chmod", side_effect=PermissionError("not yours")):
+                    with self.assertRaisesRegex(tempo_state.StoreError, "not yours"):
+                        with tempo_db.open_backend(tempo_db.location()).write():
+                            pass
+                    self.assertIn("not yours", self.load(out, code=5))
+                self.assertEqual(raw(store, "SELECT name FROM sqlite_master"), [])
+
+    def test_a_finished_store_keeps_its_mode(self):
+        self.made()
+        store = self.folder / "tempo.db"
+        os.chmod(store, 0o644)
+        tempo_state.change(self.task, lambda st: st.update(next="x"))
+        self.assertEqual(self.mode(store), 0o644)
+
+    def test_status_names_an_unnamed_store(self):
+        self.made()
+        (self.tmp / "machine" / "machine.json").unlink()
+        db(self, "status")
+        self.assertEqual(self.named(), str(self.folder / "tempo.db"))
+
+    def test_a_removed_ignore_file_is_not_made_again(self):
+        self.made()
+        (self.folder / ".gitignore").unlink()
+        (self.tmp / "machine" / "machine.json").unlink()
+        self.made(self.repo / ".tempo" / "T-002")
+        self.assertFalse((self.folder / ".gitignore").exists())
+
+    def test_a_store_under_the_cache_is_never_named(self):
+        os.environ["TEMPO_CACHE"] = str(self.folder)
+        self.made()
+        db(self, "status")
+        self.assertIsNone(self.named())
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_a_first_write_that_cannot_name_the_store_writes_no_row(self):
+        machine = self.tmp / "machine"
+        machine.mkdir()
+        (machine / "machine-id").write_text("m1\n", encoding="utf-8")
+        os.chmod(machine, 0o500)
+        self.addCleanup(os.chmod, machine, 0o700)
+        for attempt in (1, 2):
+            with self.subTest(attempt), self.assertRaisesRegex(tempo_state.StoreError, "machine.json"):
+                tempo_state.create(self.task, state())
+        self.assertEqual(self.rows("tasks"), [])  # a read goes on
+        self.assertTrue((self.folder / ".gitignore").is_file())
+        db(self, "status")
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        self.assertIn("machine.json", db(self, "load", out, code=5))
+        self.assertIsNone(self.named())
+        os.chmod(machine, 0o700)
+        self.made()
+        self.assertEqual(self.named(), str(self.folder / "tempo.db"))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "file modes")
+    def test_a_make_that_cannot_name_the_store_makes_none(self):
+        machine = self.tmp / "machine"
+        machine.mkdir()
+        (machine / "machine-id").write_text("m1\n", encoding="utf-8")
+        os.chmod(machine, 0o500)
+        self.addCleanup(os.chmod, machine, 0o700)
+        self.assertIn("machine.json", db(self, "new", code=5))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [".gitignore", "tempo.db.making"])
+
+    def test_a_make_that_cannot_place_the_store_takes_its_name_back(self):
+        with mock.patch.object(os, "link", side_effect=OSError("no")), \
+                mock.patch.object(os, "rename", side_effect=OSError("no")), \
+                self.assertRaises(tempo_state.StoreError):
+            tempo_db.make(tempo_db.location())
+        self.assertIsNone(self.named())
+        self.assertFalse((self.folder / "tempo.db").exists())
+
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_a_killed_make_is_finished_by_the_same_command(self):
+        os.environ["TEMPO_CACHE"] = str(self.tmp / "cache")
+        self.made()
+        export = self.tmp / "a.jsonl"
+        db(self, "export", export)
+        os.environ.pop("TEMPO_CACHE")
+        run = "tempo_state.main(['db', *sys.argv[3:]])\n"
+        store = str(self.folder / "tempo.db")
+        for command in (("load", export), ("new",)):
+            for point in ("make-built", "make-named", "make-placed"):
+                with self.subTest(command=command[0], point=point):
+                    for folder in (self.folder, self.tmp / "machine"):
+                        shutil.rmtree(folder, True)
+                    self.killed(run, point, *command)
+                    self.assertEqual(self.named(), None if point == "make-built" else store)
+                    self.assertEqual(os.path.exists(store), point == "make-placed")
+                    self.assertTrue((self.folder / ".gitignore").is_file())
+                    if point == "make-named":
+                        self.assertIn("is gone", db(self, "status", code=5))
+                    # a new store that is in place is refused a second `db new`: it is finished already
+                    db(self, *command, code=1 if (command[0], point) == ("new", "make-placed") else 0)
+                    self.assertEqual(self.named(), store)
+                    self.assertEqual(len(self.rows("tasks")), 1 if command[0] == "load" else 0)
+
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_a_kill_leaves_nothing_for_git(self):
+        git(self.home, "init", "-q")
+
+        def listed():
+            return subprocess.run(["git", "-C", str(self.home), "status", "--porcelain", "--untracked-files=all"],
+                                  capture_output=True, text=True, check=True).stdout
+
+        for call, point, args in ((self.CREATE, "ignore-written", (self.task,)),
+                                  (self.DB, "ignore-written", ("new",)),
+                                  (self.DB, "make-built", ("new",))):
+            with self.subTest(point=point, call=args[0]):
+                self.nothing_left()
+                proc = self.held(call, point, *args)
+                self.reached(proc, point)
+                proc.kill()
+                proc.wait()
+                if point == "make-built":  # the built file is there, and git does not see it
+                    self.assertTrue(list(self.folder.glob("tempo.db.new-*")))
+                    self.assertNotIn(".tempo", listed())
+                self.made()
+                self.assertNotIn(".tempo", listed())
+                self.assertEqual((self.folder / ".gitignore").read_text(encoding="utf-8"),
+                                 "/tempo.db*\n/.gitignore\n")
+
+    def test_the_lock_of_a_maker_is_kept_and_is_no_store(self):
+        self.made()
+        lock = self.folder / "tempo.db.making"
+        self.assertEqual(self.mode(lock), 0o600)
+        lock.unlink()
+        for call in (lambda: tempo_state.read(self.task), lambda: tempo_state.change(self.task,
+                                                                                     lambda st: st.update(next="x"))):
+            call()
+        self.assertFalse(lock.exists())  # an open of a finished store leaves it alone
 
     def test_a_first_write_makes_them_too(self):
         self.made()
@@ -1710,7 +4006,7 @@ class HomeFolder(Case):
                     shutil.rmtree(folder, True)
                 tempo_db.move(tempo_db.location(), str(named))
                 self.made()
-                self.assertFalse(self.folder.exists())
+                shutil.rmtree(self.folder)  # its lock made it: the move back has to write the ignore file itself
                 r = self.child(code, point, home)
                 self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
                 if point in ("marked", "committed", "switched"):  # the home file may be the store in use already
@@ -1722,7 +4018,8 @@ class HomeFolder(Case):
     def test_moving_back_into_the_home_folder_adds_the_ignore_file(self):
         named = self.tmp / "other" / "tempo.db"
         tempo_db.move(tempo_db.location(), str(named))
-        self.assertFalse(self.folder.exists())
+        self.assertFalse((self.folder / "tempo.db").exists())
+        shutil.rmtree(self.folder)
         self.made()
         tempo_db.move(tempo_db.location(), str(self.folder / "tempo.db"))
         self.assertEqual((self.mode(self.folder), self.mode(self.folder / "tempo.db")), (0o700, 0o600))
@@ -1775,6 +4072,22 @@ class Fixture(Case):
         self.assertNotIn("TEMPO_CACHE", env)
         self.assertTrue((root / ".tempo" / "tempo.db").is_file())
         self.assertEqual(self.fixture(env, "hold", root, "0")[0], 0)
+
+    def test_lose_and_break_the_store(self):
+        root, env = self.made_fixture("make")
+        code, _, err = self.fixture(env, "lose-store", root)
+        self.assertEqual(code, 1)
+        self.assertIn("--home", err)
+        self.assertTrue((root / "cache" / "tempo.db").is_file())
+        shutil.rmtree(root)
+        root, env = self.made_fixture("make", "--home")
+        task = root / "repo" / ".tempo" / "T-001"
+        self.assertEqual(self.fixture(env, "lose-store", root)[0], 0)
+        self.assertIn("is gone", self.fixture(env, "access", root, "read", task)[2])
+        shutil.rmtree(root)
+        root, env = self.made_fixture("make", "--home")
+        self.assertEqual(self.fixture(env, "break-store", root)[0], 0)
+        self.assertIn("damaged", self.fixture(env, "access", root, "read", root / "repo" / ".tempo" / "T-001")[2])
 
     def test_empty_and_clones(self):
         root, _ = self.made_fixture("make", "--home", "--empty")

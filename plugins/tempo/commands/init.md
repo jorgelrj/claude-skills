@@ -221,7 +221,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `notify.kinds.pause.ladder` | machine | default |  |
 | `notify.fleet.remote_statuses` | machine | default |  |
 | `state.db.backend` | machine | default | `sqlite`, the only backend |
-| `state.db.location` | machine | default | the database file; unset means `~/.tempo/tempo.db`; only from my notes or an answer, then 7.3 |
+| `state.db.location` | machine | default | the database file; unset names no place, so the database stays where it is (`~/.tempo/tempo.db` until it is moved); only from my notes or an answer, then 7.3 |
 | `state.db.password_env` | machine | default | the name of an environment variable, never a password; sqlite ignores it |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |

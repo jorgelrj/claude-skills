@@ -5,6 +5,7 @@ Locks, kills and detach on Windows itself are only checked on a Windows machine.
 """
 import ntpath
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,22 @@ class Primitives(unittest.TestCase):
         p.wait(10)
         self.assertFalse(tempo_os.alive(p.pid))
         self.assertFalse(tempo_os.alive("x"))
+
+
+class CommandLines(unittest.TestCase):
+    def test_posix_powershell_and_cmd(self):
+        words = ["python", "/a b/it's.py", "db", "use", "--repo", "/r $x"]
+        with mock.patch.object(tempo_os, "WINDOWS", False):
+            [(shell, line)] = tempo_os.command_lines(words)
+        self.assertEqual((shell, shlex.split(line)), ("POSIX", words))
+        with mock.patch.object(tempo_os, "WINDOWS", True):
+            self.assertEqual(tempo_os.command_lines(words), [
+                ("PowerShell", "python '/a b/it''s.py' db use --repo '/r $x'"),
+                ("cmd.exe", 'python "/a b/it\'s.py" db use --repo "/r $x"')])
+            # a program that has to be quoted takes PowerShell's call operator
+            [(_, powershell), (_, cmd)] = tempo_os.command_lines(["C:\\Program Files\\python.exe", "-V"])
+            self.assertEqual(powershell, "& 'C:\\Program Files\\python.exe' -V")
+            self.assertEqual(cmd, '"C:\\Program Files\\python.exe" -V')
 
 
 class GitBash(unittest.TestCase):

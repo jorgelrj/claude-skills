@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
+STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
 
 
 def _runner():
@@ -93,7 +94,8 @@ class StateDb(unittest.TestCase):
         self.local = self.repo / ".tempo" / "config.local.yaml"
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
-                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml")}
+                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"),
+                    "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json")}
         self.env.pop("TEMPO_TEST_STATE_VAR", None)
 
     def cfg(self, *args, code=0, repo=None):
@@ -172,6 +174,65 @@ class StateDb(unittest.TestCase):
                     for cmd in ("state-db", "resolve", "keys"):
                         self.cfg(cmd, code=1)
                     path.unlink()
+
+    def machine_names(self, location):
+        f = self.tmp / "machine" / "machine.json"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(json.dumps({"state_db": {"backend": "sqlite", "location": str(location), "password_env": None}}))
+
+    def warnings(self, *args):
+        """The WARN lines of the command that name the db use command, from either stream."""
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), *args],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return [line for line in (r.stdout + r.stderr).splitlines() if line.startswith("WARN:") and "db use" in line]
+
+    def test_a_different_location_warns(self):
+        self.env["HOME"], self.env["USERPROFILE"] = str(self.tmp / "home"), str(self.tmp / "home")
+        for name, args in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"])):
+            if RUN[0] == "uv" and not self.env.get(name):
+                self.env[name] = subprocess.run(["uv", *args], capture_output=True, text=True).stdout.strip()
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        for cmd in ("resolve", "check"):
+            with self.subTest(cmd):
+                [line] = self.warnings(cmd)
+                self.assertIn(f"{self.tmp}/other/tempo.db", line)
+                self.assertIn(str(self.tmp / "home" / ".tempo" / "tempo.db"), line)
+                self.assertIn(f"tempo_state.py db use --repo {self.repo}", line)
+                self.assertIn("the control state is still in the files, and only the db commands use the database", line)
+        self.assertEqual(self.warnings("state-db"), [])
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: ~/.tempo/tempo.db}")
+        self.assertEqual(len(self.warnings("resolve")), 1)
+        self.machine_names("~/.tempo/tempo.db")
+        self.assertEqual(self.warnings("resolve"), [])
+        self.assertEqual(list(self.tmp.rglob("tempo.db*")), [])
+
+    def test_the_move_command_on_windows(self):
+        """The platform flag is replaced in a process that then runs `resolve`: the command is checked as text."""
+        wrapper = self.tmp / "as_windows.py"
+        wrapper.write_text(
+            '# /// script\n# dependencies = ["pyyaml>=6", "jsonschema>=4.18"]\n# ///\n'
+            "import sys\n"
+            f"sys.path[:0] = [{str(STATE_DIR)!r}, {str(CONFIG / 'scripts')!r}]\n"
+            "import tempo_os\nimport tempo_config\ntempo_os.WINDOWS = True\n"
+            "sys.exit(tempo_config.main(sys.argv[1:]))\n", encoding="utf-8")
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        r = subprocess.run([*RUN, str(wrapper), "--repo", str(self.repo), "resolve"], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [line] = [line for line in r.stderr.splitlines() if line.startswith("WARN:") and "db use" in line]
+        script = STATE_DIR / "tempo_state.py"
+        self.assertIn(f"PowerShell: python '{script}' db use --repo '{self.repo}'", line)
+        self.assertIn(f'cmd.exe: python "{script}" db use --repo "{self.repo}"', line)
+        self.assertNotIn("python3", line)
+
+    def test_no_location_gives_no_warning(self):
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: null}")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
 
     def test_check_names_the_workspace_block(self):
         bad = '{location: "postgres://u:hunter2@h/db"}'
