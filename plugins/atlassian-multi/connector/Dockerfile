@@ -5,14 +5,13 @@ WORKDIR /app
 COPY connector/requirements.txt .
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY skills/atlassian-multi/scripts/atl.py connector/server.py connector/auth.py ./
-RUN ln -s /app/atl.py /usr/local/bin/atl \
-    && useradd --system --uid 10001 connector \
-    && install -d -o connector -m 700 /data
+RUN useradd --system --uid 10001 connector \
+    && install -d -o connector -m 700 /data /key
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 \
-    ATL_CONFIG=/data/accounts.json CONNECTOR_DB=/data/connector.db
+    CONNECTOR_DB=/data/connector.db CONNECTOR_KEY_FILE=/key/connector.key
 USER connector
-VOLUME /data
+VOLUME ["/data", "/key"]
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=4)"]

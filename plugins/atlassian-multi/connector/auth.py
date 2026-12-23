@@ -1,12 +1,14 @@
 """Sign-in for the connector: OAuth 2.1 for exactly one person, with one password.
 
-The MCP SDK serves the OAuth endpoints and checks PKCE; this file decides who gets in.
+The MCP SDK serves the OAuth endpoints and checks PKCE; this file decides who gets in and what a token is.
 - Any client may register, but only with Claude's own callback, so a code can only ever go to Claude.
   A registration is a signed id, not a stored row, so strangers cannot fill the disk with them.
-- /sign-in asks for the owner's password before a code exists.
-- Tokens are random and stored as SHA-256 hashes. Refresh tokens rotate, and reusing an old one
-  signs that connection out.
+- /sign-in asks for the owner's password and the Atlassian accounts before a code exists.
+- The accounts, API tokens included, are never stored here. They are encrypted into the access and refresh
+  tokens, which Claude keeps and sends back; this server keeps only the key. The database holds the
+  password's hash and the ids that rotation and signing out need.
 """
+import asyncio
 import base64
 import collections
 import hashlib
@@ -16,14 +18,18 @@ import json
 import os
 import secrets
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs
 
 import anyio.to_thread
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mcp.server.auth.provider import (AccessToken, AuthorizationCode, AuthorizationParams, AuthorizeError, RefreshToken,
                                       RegistrationError, TokenError, construct_redirect_uri)
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -38,19 +44,51 @@ REFRESH_TTL = 90 * 24 * 60 * 60
 # Claude may repeat a refresh whose answer it never got; within this window the old token still works.
 ROTATION_GRACE = 2 * 60
 MAX_FAILURES, FAILURE_WINDOW = 5, 5 * 60
-MAX_FORM_BYTES = 16 * 1024
-
-
-def _hash(token):
-    return hashlib.sha256(token.encode()).hexdigest()
+MAX_FORM_BYTES = 32 * 1024
+# A token travels in a request header on every call. Past about this size proxies start refusing it.
+MAX_TOKEN_CHARS = 8 * 1024
 
 
 def _scrypt(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024 * 1024)
 
 
+class Vault:
+    """Encrypts what Claude carries for us (AES-256-GCM), with a key kept in a file of its own."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        if not self.path.exists():
+            self.new_key()
+
+    def new_key(self):
+        """Replaces the key, which makes every token given out so far unreadable."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent)  # mkstemp makes it 0600
+        with os.fdopen(fd, "wb") as f:
+            f.write(AESGCM.generate_key(256))
+        os.replace(tmp, self.path)
+
+    def _cipher(self):
+        return AESGCM(self.path.read_bytes())  # read each time, so a new key works at once
+
+    def seal(self, kind, data, ttl):
+        nonce = secrets.token_bytes(12)
+        text = json.dumps({**data, "exp": int(time.time()) + ttl}, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(nonce + self._cipher().encrypt(nonce, text, kind.encode())).decode().rstrip("=")
+
+    def open(self, kind, sealed):
+        """The data sealed as this kind, or None when it is not ours, altered, of another kind or expired."""
+        try:
+            raw = base64.urlsafe_b64decode(sealed.encode() + b"=" * (-len(sealed) % 4))
+            data = json.loads(self._cipher().decrypt(raw[:12], raw[12:], kind.encode()))
+        except (ValueError, InvalidTag):
+            return None
+        return data if data["exp"] >= time.time() else None
+
+
 class Store:
-    """The connector's own state: a signing key, the password's hash and the hashes of live tokens."""
+    """The connector's own state: a signing key, the password's hash and which refresh tokens are live."""
 
     def __init__(self, path):
         path = Path(path)
@@ -59,9 +97,8 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=5)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS tokens (
-                hash TEXT PRIMARY KEY, kind TEXT NOT NULL, family TEXT NOT NULL, client_id TEXT NOT NULL,
-                expires_at INTEGER NOT NULL, rotated_at INTEGER);
+            CREATE TABLE IF NOT EXISTS refresh (
+                id TEXT PRIMARY KEY, connection TEXT NOT NULL, expires_at INTEGER NOT NULL, rotated_at INTEGER);
         """)
         self.db.execute("INSERT OR IGNORE INTO meta VALUES ('signing_key', ?)", (secrets.token_bytes(32),))
         self.signing_key = self._meta("signing_key")
@@ -71,66 +108,76 @@ class Store:
         return row and row[0]
 
     def set_password(self, password):
-        """Saves the password and ends every existing sign-in."""
+        """Saves the password and ends every existing connection."""
         if len(password) < MIN_PASSWORD:
             raise ValueError(f"use at least {MIN_PASSWORD} characters")
         salt = secrets.token_bytes(16)
         self.db.execute("BEGIN IMMEDIATE")
         self.db.execute("INSERT OR REPLACE INTO meta VALUES ('password', ?)", (salt + _scrypt(password, salt),))
-        self.db.execute("DELETE FROM tokens")
+        self.db.execute("DELETE FROM refresh")
         self.db.execute("COMMIT")
 
     def password_record(self):
         return self._meta("password")
 
-    def add_token(self, token, kind, family, client_id, ttl):
-        self.db.execute("DELETE FROM tokens WHERE expires_at < ?", (int(time.time()),))
-        self.db.execute("INSERT INTO tokens VALUES (?, ?, ?, ?, ?, NULL)",
-                        (_hash(token), kind, family, client_id, int(time.time()) + ttl))
+    def add_refresh(self, connection):
+        """Records a new refresh token for a connection and returns its id."""
+        now, refresh_id = int(time.time()), secrets.token_hex(16)
+        self.db.execute("DELETE FROM refresh WHERE expires_at < ?", (now,))
+        self.db.execute("INSERT INTO refresh VALUES (?, ?, ?, NULL)", (refresh_id, connection, now + REFRESH_TTL))
+        return refresh_id
 
-    def token(self, token, kind):
-        """(family, client_id, expires_at, rotated_at) of a live token, or None."""
-        return self.db.execute("SELECT family, client_id, expires_at, rotated_at FROM tokens "
-                               "WHERE hash = ? AND kind = ? AND expires_at >= ?",
-                               (_hash(token), kind, int(time.time()))).fetchone()
+    def rotated_at(self, refresh_id):
+        """(when it was swapped for a new one, or None,) of a live refresh token; None if it is not live."""
+        return self.db.execute("SELECT rotated_at FROM refresh WHERE id = ? AND expires_at >= ?",
+                               (refresh_id, int(time.time()))).fetchone()
 
-    def mark_rotated(self, token):
-        self.db.execute("UPDATE tokens SET rotated_at = ? WHERE hash = ? AND rotated_at IS NULL",
-                        (int(time.time()), _hash(token)))
+    def mark_rotated(self, refresh_id):
+        self.db.execute("UPDATE refresh SET rotated_at = ? WHERE id = ? AND rotated_at IS NULL",
+                        (int(time.time()), refresh_id))
 
-    def revoke_family(self, family):
-        self.db.execute("DELETE FROM tokens WHERE family = ?", (family,))
+    def is_connected(self, connection):
+        return bool(self.db.execute("SELECT 1 FROM refresh WHERE connection = ? AND expires_at >= ? LIMIT 1",
+                                    (connection, int(time.time()))).fetchone())
+
+    def disconnect(self, connection):
+        self.db.execute("DELETE FROM refresh WHERE connection = ?", (connection,))
+
+
+# The SDK hands these back to us; repr=False keeps the accounts out of anything that prints them.
+class CodeWithAccounts(AuthorizationCode):
+    accounts: list = Field(repr=False)
+
+
+class AccessWithAccounts(AccessToken):
+    accounts: list = Field(repr=False)
+
+
+class RefreshWithAccounts(RefreshToken):
+    accounts: list = Field(repr=False)
+    connection: str
+    refresh_id: str
 
 
 class OwnerAuth:
     """The MCP SDK's OAuthAuthorizationServerProvider, plus the /sign-in page."""
 
-    def __init__(self, store, public_url, log):
+    def __init__(self, store, vault, public_url, check_accounts, log):
+        """check_accounts(text) turns what the owner pasted into ([account, ...], [problem, ...])."""
         self.store = store
+        self.vault = vault
+        self.check_accounts = check_accounts
         self.public_url = public_url
         self.resource = public_url + "/mcp"
         self.log = log
         self.codes = {}
         self.failures = collections.deque()
 
-    # ------------------------------------------------------------- signed values
+    # ------------------------------------------------------------- clients
 
     def _sign(self, purpose, text):
         digest = hmac.new(self.store.signing_key, f"{purpose}:{text}".encode(), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(digest).decode().rstrip("=")
-
-    def _seal(self, data):
-        text = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
-        return f"{text}.{self._sign('request', text)}"
-
-    def _unseal(self, sealed):
-        text, _, sig = sealed.partition(".")
-        if not hmac.compare_digest(sig.encode(), self._sign("request", text).encode()):
-            return None
-        data = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        return data if data["exp"] >= time.time() else None
-
-    # ------------------------------------------------------------- clients
 
     def _client(self, client_id, method):
         return OAuthClientInformationFull(
@@ -160,8 +207,8 @@ class OwnerAuth:
     async def authorize(self, client, params: AuthorizationParams):
         if params.resource and params.resource.rstrip("/") != self.resource:
             raise AuthorizeError("invalid_target", "that is not this server's address")
-        sealed = self._seal({"exp": time.time() + REQUEST_TTL, "client_id": client.client_id,
-                             "params": params.model_dump(mode="json")})
+        sealed = self.vault.seal("request", {"client_id": client.client_id, "params": params.model_dump(mode="json")},
+                                 REQUEST_TTL)
         return f"{self.public_url}/sign-in?request={sealed}"
 
     def _locked(self):
@@ -193,35 +240,43 @@ class OwnerAuth:
                     return _page("<p>That form is too large.</p>", 413)
             form = parse_qs(raw.decode("utf-8", errors="replace"))
             sealed = form.get("request", [""])[0]
-        pending = self._unseal(sealed)
+        pending = self.vault.open("request", sealed)
         if not pending:
             return _page("<p>This sign-in has expired. Go back to Claude and press Connect again.</p>", 400)
         if request.method == "GET":
             return _form(sealed)
         if self._locked():
             self.log.warning("sign-in refused: too many wrong passwords")
-            return _form(sealed, "Too many wrong passwords. Wait five minutes and try again.", 429)
+            return _form(sealed, "Too many wrong passwords. Wait five minutes and try again.", status=429)
         if not await self._password_ok(form.get("password", [""])[0]):
             self.log.warning("sign-in refused: wrong password")
-            return _form(sealed, "That password is not right.", 401)
+            return _form(sealed, "That password is not right. Paste the lines again too.", status=401)
+        accounts, problems = await anyio.to_thread.run_sync(self.check_accounts, form.get("accounts", [""])[0])
+        if not problems and len(self._access(pending["client_id"], "0" * 32, accounts)) > MAX_TOKEN_CHARS:
+            problems = ["That is more companies than one connection can carry. Leave some out."]
+        if problems:
+            return _form(sealed, *problems, "Nothing was saved, so paste all the lines again.", status=422)
         params = AuthorizationParams.model_validate(pending["params"])
         code = secrets.token_urlsafe(32)
-        self.codes = {k: v for k, v in self.codes.items() if v.expires_at > time.time()}
-        self.codes[code] = AuthorizationCode(
-            code=code, scopes=[SCOPE], expires_at=time.time() + CODE_TTL, client_id=pending["client_id"],
+        # In memory for the moment it takes Claude to trade the code, two minutes at most, and nowhere else.
+        asyncio.get_running_loop().call_later(CODE_TTL, self.codes.pop, code, None)
+        self.codes[code] = CodeWithAccounts(
+            accounts=accounts, code=code, scopes=[SCOPE], expires_at=time.time() + CODE_TTL, client_id=pending["client_id"],
             code_challenge=params.code_challenge, redirect_uri=params.redirect_uri,
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly, resource=self.resource)
-        self.log.info("signed in")
+        self.log.info("signed in with %d account(s)", len(accounts))
         return RedirectResponse(construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state),
                                 status_code=303, headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------- tokens
 
-    def _issue(self, client_id, family):
-        access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        self.store.add_token(access, "access", family, client_id, ACCESS_TTL)
-        self.store.add_token(refresh, "refresh", family, client_id, REFRESH_TTL)
-        return OAuthToken(access_token=access, token_type="Bearer", expires_in=ACCESS_TTL, refresh_token=refresh, scope=SCOPE)
+    def _access(self, client_id, connection, accounts):
+        return self.vault.seal("access", {"client": client_id, "connection": connection, "accounts": accounts}, ACCESS_TTL)
+
+    def _issue(self, client_id, connection, accounts):
+        refresh = {"client": client_id, "connection": connection, "accounts": accounts, "id": self.store.add_refresh(connection)}
+        return OAuthToken(access_token=self._access(client_id, connection, accounts), token_type="Bearer", expires_in=ACCESS_TTL,
+                          refresh_token=self.vault.seal("refresh", refresh, REFRESH_TTL), scope=SCOPE)
 
     async def load_authorization_code(self, client, authorization_code):
         return self.codes.get(authorization_code)
@@ -229,35 +284,35 @@ class OwnerAuth:
     async def exchange_authorization_code(self, client, authorization_code):
         if not self.codes.pop(authorization_code.code, None):
             raise TokenError("invalid_grant", "authorization code was already used")
-        return self._issue(client.client_id, secrets.token_hex(16))
+        return self._issue(client.client_id, secrets.token_hex(16), authorization_code.accounts)
 
     async def load_refresh_token(self, client, refresh_token):
-        row = self.store.token(refresh_token, "refresh")
-        if not row or row[1] != client.client_id:
+        data = self.vault.open("refresh", refresh_token)
+        live = data and data["client"] == client.client_id and self.store.rotated_at(data["id"])
+        if not live:
             return None
-        family, client_id, expires_at, rotated_at = row
-        if rotated_at and rotated_at < time.time() - ROTATION_GRACE:
+        if live[0] and live[0] < time.time() - ROTATION_GRACE:
             self.log.warning("an old refresh token was used again; that connection is signed out")
-            self.store.revoke_family(family)
+            self.store.disconnect(data["connection"])
             return None
-        return RefreshToken(token=refresh_token, client_id=client_id, scopes=[SCOPE], expires_at=expires_at)
+        return RefreshWithAccounts(token=refresh_token, client_id=data["client"], scopes=[SCOPE], expires_at=data["exp"],
+                                   accounts=data["accounts"], connection=data["connection"], refresh_id=data["id"])
 
     async def exchange_refresh_token(self, client, refresh_token, scopes):
-        row = self.store.token(refresh_token.token, "refresh")
-        if not row:
-            raise TokenError("invalid_grant", "refresh token does not exist")
-        self.store.mark_rotated(refresh_token.token)
-        return self._issue(client.client_id, row[0])
+        self.store.mark_rotated(refresh_token.refresh_id)
+        return self._issue(client.client_id, refresh_token.connection, refresh_token.accounts)
 
     async def load_access_token(self, token):
-        row = self.store.token(token, "access")
-        return row and AccessToken(token=token, client_id=row[1], scopes=[SCOPE], expires_at=row[2],
-                                   resource=self.resource, subject="owner")
+        data = self.vault.open("access", token)
+        if not data or not self.store.is_connected(data["connection"]):
+            return None
+        return AccessWithAccounts(token=token, client_id=data["client"], scopes=[SCOPE], expires_at=data["exp"],
+                                  resource=self.resource, subject="owner", accounts=data["accounts"])
 
     async def revoke_token(self, token):
-        row = self.store.token(token.token, "access") or self.store.token(token.token, "refresh")
-        if row:
-            self.store.revoke_family(row[0])
+        data = self.vault.open("access", token.token) or self.vault.open("refresh", token.token)
+        if data:
+            self.store.disconnect(data["connection"])
 
 
 # --------------------------------------------------------------------------- pages
@@ -273,9 +328,12 @@ _HEADERS = {
 }
 _STYLE = """
 :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-body { max-width: 24rem; margin: 15vh auto; padding: 0 1.25rem; }
+body { max-width: 36rem; margin: 10vh auto; padding: 0 1.25rem; }
 h1 { font-size: 1.25rem; }
-input, button { font: inherit; width: 100%; box-sizing: border-box; padding: .6rem .75rem; margin-top: .5rem; }
+input, textarea, button { font: inherit; width: 100%; box-sizing: border-box; padding: .6rem .75rem; margin-top: .5rem; }
+label { display: block; margin-top: 1rem; }
+textarea { font: 14px/1.5 ui-monospace, monospace; }
+code { font-size: .9em; }
 .error { color: light-dark(#b00020, #ff8a80); }
 """
 
@@ -286,14 +344,19 @@ def _page(body, status=200):
                         f"<h1>Jira connector</h1>{body}</html>", status, _HEADERS)
 
 
-def _form(sealed, error=None, status=200):
-    return _page((f'<p class="error" role="alert">{html.escape(error)}</p>' if error else "") + f"""
-<p>Claude (claude.ai) is asking to read the Jira issues of every account on this server. It cannot change anything.</p>
+def _form(sealed, *errors, status=200):
+    # Nothing typed is ever put back into the page. spellcheck is off because browsers may send that text away.
+    return _page("".join(f'<p class="error" role="alert">{html.escape(e)}</p>' for e in errors) + f"""
+<p>Claude (claude.ai) is asking to read the Jira issues of the companies you list below. It cannot change anything.</p>
 <p>Continue only if you just pressed Connect in your own Claude settings.</p>
-<form method="post" action="/sign-in">
+<form method="post" action="/sign-in" autocomplete="off">
 <input type="hidden" name="request" value="{html.escape(sealed)}">
 <input type="text" name="username" value="jira-connector" autocomplete="username" hidden>
 <label>Connector password
 <input type="password" name="password" autocomplete="current-password" required autofocus></label>
+<label>Companies, one per line: <code>name site email api-token</code>
+<textarea name="accounts" rows="6" required autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+placeholder="acme acme.atlassian.net me@acme.com ATATT3x..."></textarea></label>
+<p>The tokens are encrypted and handed to Claude to keep. This server does not store them.</p>
 <button>Allow Claude to read</button>
 </form>""", status)

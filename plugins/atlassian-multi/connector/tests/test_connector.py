@@ -3,11 +3,12 @@
 Run: python -m unittest discover -s plugins/atlassian-multi/connector/tests -v
 """
 import base64
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import logging
-import os
 import re
 import socket
 import stat
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -26,9 +28,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import auth  # noqa: E402
 import server  # noqa: E402
 
+REAL_SITE_RE = server.SITE_RE
 PASSWORD = "correct horse battery"
 VERIFIER = "v" * 64
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
+CLOUD_ID = "11111111-2222-3333-4444-555555555555"
 TOKENS = {"work": "work-secret-token", "client": "client-secret-token"}
 
 
@@ -37,6 +41,7 @@ class FakeJira:
 
     def __init__(self, email, token, projects, me):
         self.projects, self.me, self.requests, self.broken = projects, me, [], None
+        self.scoped = False  # as with a scoped token: refused on the site, accepted on the gateway
         self.auth = "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()
         site = self
 
@@ -47,15 +52,21 @@ class FakeJira:
             def _handle(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "null")
                 u = urlparse(self.path)
-                site.requests.append((self.command, u.path, body))
-                if self.headers.get("Authorization") != site.auth:
+                site.requests.append((self.command, u.path, body, self.headers.get("Authorization")))
+                if u.path == "/_edge/tenant_info":
+                    status, payload = 200, {"cloudId": CLOUD_ID}
+                elif site.scoped != u.path.startswith("/ex/jira/"):
+                    status, payload = 401, {"errorMessages": ["Client must be authenticated"]}
+                elif self.headers.get("Authorization") != site.auth:
                     status, payload = 401, {"errorMessages": ["Client must be authenticated"]}
                 elif site.broken:
                     status, payload = site.broken
                 else:
-                    status, payload = site.route(self.command, u.path, parse_qs(u.query), body)
+                    status, payload = site.route(self.command, u.path.replace("/ex/jira/" + CLOUD_ID, ""), parse_qs(u.query), body)
                 raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", raw.decode())
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -100,10 +111,10 @@ class Case(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.sites = {"work": FakeJira("me@work.com", TOKENS["work"], ["DB", "RM"], "Me at Work"),
                       "client": FakeJira("me@client.com", TOKENS["client"], ["CL"], "Me at Client")}
-        self.write_accounts()
-        os.environ["ATL_CONFIG"] = str(self.dir / "accounts.json")
-        server._live_projects.clear()
-        server._reindexed_at = float("-inf")
+        for name, value in (("SITE_RE", re.compile(r"http://127\.0\.0\.1:\d+")),
+                            ("GATEWAY", self.sites["client"].url + "/ex/jira/"), ("_seen", {})):
+            self.addCleanup(setattr, server, name, getattr(server, name))
+            setattr(server, name, value)
 
         self.logs = []
         handler = logging.Handler()
@@ -115,11 +126,12 @@ class Case(unittest.TestCase):
         self.store = auth.Store(self.dir / "state" / "connector.db")
         self.addCleanup(self.store.db.close)
         self.store.set_password(PASSWORD)
+        self.vault = auth.Vault(self.dir / "key" / "connector.key")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        self.uv = uvicorn.Server(uvicorn.Config(server.build_app(self.url, self.store), port=self.port, log_config=None,
+        self.uv = uvicorn.Server(uvicorn.Config(server.build_app(self.url, self.store, self.vault), port=self.port, log_config=None,
                                                 access_log=False))
         thread = threading.Thread(target=self.uv.run, daemon=True)
         thread.start()
@@ -129,12 +141,8 @@ class Case(unittest.TestCase):
         while not self.uv.started and time.time() < deadline:
             time.sleep(0.01)
 
-    def write_accounts(self, **changes):
-        accts = {a: {"site": s.url, "email": f"me@{a}.com", "token": TOKENS[a], "projects": list(s.projects), "spaces": []}
-                 for a, s in self.sites.items()}
-        for alias, change in changes.items():
-            accts[alias].update(change)
-        (self.dir / "accounts.json").write_text(json.dumps({"accounts": accts}))
+    def lines(self, **tokens):
+        return "\n".join(f"{a} {s.url} me@{a}.com {tokens.get(a, TOKENS[a])}" for a, s in self.sites.items())
 
     # ---- HTTP, with no redirect following
 
@@ -167,9 +175,10 @@ class Case(unittest.TestCase):
         self.assertTrue(location.startswith(self.url + "/sign-in?request="), location)
         return parse_qs(urlparse(location).query)["request"][0]
 
-    def code(self, client_id):
-        status, headers, _ = self.form("/sign-in", request=self.pending(client_id), password=PASSWORD)
-        self.assertEqual(status, 303)
+    def code(self, client_id, accounts=None):
+        status, headers, page = self.form("/sign-in", request=self.pending(client_id), password=PASSWORD,
+                                          accounts=accounts or self.lines())
+        self.assertEqual(status, 303, page)
         self.assertTrue(headers["Location"].startswith(auth.CLAUDE_CALLBACK + "?"))
         q = parse_qs(urlparse(headers["Location"]).query)
         self.assertEqual(q["state"], ["st"])
@@ -182,9 +191,9 @@ class Case(unittest.TestCase):
     def refresh(self, client_id, token):
         return self.form("/token", grant_type="refresh_token", client_id=client_id, refresh_token=token)
 
-    def connect(self):
+    def connect(self, accounts=None):
         client_id = self.register()[2]["client_id"]
-        status, _, tokens = self.trade(client_id, self.code(client_id))
+        status, _, tokens = self.trade(client_id, self.code(client_id, accounts))
         self.assertEqual(status, 200)
         return client_id, tokens
 
@@ -196,8 +205,10 @@ class Case(unittest.TestCase):
 
     def call(self, tool, **args):
         """(text, is_error) of a tool call from a signed-in Claude."""
-        if not hasattr(self, "access"):
+        if not hasattr(self, "access"):  # sign-in itself calls the sites, which the tests of one tool do not count
             self.access = self.connect()[1]["access_token"]
+            for site in self.sites.values():
+                site.requests.clear()
         status, _, r = self.rpc("tools/call", {"name": tool, "arguments": args}, self.access)
         self.assertEqual(status, 200, r)
         text = "".join(c["text"] for c in r["result"]["content"])
@@ -235,7 +246,7 @@ class SignIn(Case):
         client_id = self.register()[2]["client_id"]
         self.assertEqual(self.authorize(client_id)[0], 302)
         self.assertEqual(self.authorize(client_id[:-1] + ("A" if client_id[-1] != "A" else "B"))[0], 400)
-        again = auth.OwnerAuth(auth.Store(self.dir / "state" / "connector.db"), self.url, server.log)
+        again = auth.OwnerAuth(auth.Store(self.dir / "state" / "connector.db"), self.vault, self.url, None, server.log)
         self.addCleanup(again.store.db.close)
         import asyncio
         self.assertEqual(asyncio.run(again.get_client(client_id)).client_id, client_id)
@@ -256,6 +267,7 @@ class SignIn(Case):
         for fields in ({}, {"password": ""}, {"password": PASSWORD + "x"}):
             status, headers, _ = self.form("/sign-in", request=sealed, **fields)
             self.assertEqual((status, headers["Location"]), (401, None))
+        self.assertEqual([s.requests for s in self.sites.values()], [[], []])
 
     def test_guessing_is_stopped_even_for_the_right_password(self):
         sealed = self.pending(self.register()[2]["client_id"])
@@ -265,8 +277,9 @@ class SignIn(Case):
 
     def test_a_made_up_or_expired_request_is_refused(self):
         sealed = self.pending(self.register()[2]["client_id"])
-        text, sig = sealed.split(".")
-        for bad in ("", "x", "x.y", text + "." + sig[::-1], text[:-2] + "." + sig):
+        _, tokens = self.connect()
+        for bad in ("", "x", "x.y", "\u00e9", sealed[:-2], sealed[:40] + ("A" if sealed[40] != "A" else "B") + sealed[41:],
+                    tokens["access_token"]):
             self.assertEqual(self.form("/sign-in", request=bad, password=PASSWORD)[0], 400, bad)
         real, auth.time.time = auth.time.time, lambda: real() + auth.REQUEST_TTL + 1
         try:
@@ -295,51 +308,157 @@ class SignIn(Case):
         self.assertEqual(self.rpc("tools/list", token=second["access_token"])[0], 200)
         # Claude may ask again when the first answer got lost.
         self.assertEqual(self.refresh(client_id, first["refresh_token"])[0], 200)
-        self.store.db.execute("UPDATE tokens SET rotated_at = rotated_at - ?", (auth.ROTATION_GRACE + 1,))
+        self.store.db.execute("UPDATE refresh SET rotated_at = rotated_at - ?", (auth.ROTATION_GRACE + 1,))
         self.assertEqual(self.refresh(client_id, first["refresh_token"])[2]["error"], "invalid_grant")
         self.assertEqual(self.refresh(client_id, second["refresh_token"])[2]["error"], "invalid_grant")
         self.assertEqual(self.rpc("tools/list", token=second["access_token"])[0], 401)
 
-    def test_tokens_expire_and_a_refresh_token_is_no_access_token(self):
-        _, tokens = self.connect()
-        self.assertEqual(self.rpc("tools/list", token=tokens["refresh_token"])[0], 401)
-        self.store.db.execute("UPDATE tokens SET expires_at = 1")
-        self.assertEqual(self.rpc("tools/list", token=tokens["access_token"])[0], 401)
-
-    def test_a_new_password_signs_everything_out(self):
+    def test_tokens_expire_and_only_work_as_what_they_are(self):
         client_id, tokens = self.connect()
-        auth.Store(self.dir / "state" / "connector.db").set_password("another long password")  # as the CLI does
-        self.assertEqual(self.rpc("tools/list", token=tokens["access_token"])[0], 401)
-        self.assertEqual(self.refresh(client_id, tokens["refresh_token"])[2]["error"], "invalid_grant")
-        self.assertEqual(self.form("/sign-in", request=self.pending(client_id), password=PASSWORD)[0], 401)
+        self.assertEqual(self.rpc("tools/list", token=tokens["refresh_token"])[0], 401)
+        self.assertEqual(self.refresh(client_id, tokens["access_token"])[2]["error"], "invalid_grant")
+        self.assertEqual(self.refresh(self.register()[2]["client_id"], tokens["refresh_token"])[2]["error"], "invalid_grant")
+        real, auth.time.time = auth.time.time, lambda: real() + auth.ACCESS_TTL + 1
+        try:
+            self.assertEqual(self.rpc("tools/list", token=tokens["access_token"])[0], 401)
+            self.assertEqual(self.refresh(client_id, tokens["refresh_token"])[0], 200)
+        finally:
+            auth.time.time = real
 
-    def test_nothing_secret_is_readable_on_disk_or_in_the_log(self):
+    def test_a_new_password_or_key_ends_every_connection(self):
+        def cli_password():
+            auth.Store(self.dir / "state" / "connector.db").set_password("another long password")
+        for change, password in ((self.vault.new_key, PASSWORD), (cli_password, "another long password")):
+            client_id, tokens = self.connect()
+            change()
+            self.assertEqual(self.rpc("tools/list", token=tokens["access_token"])[0], 401)
+            self.assertEqual(self.refresh(client_id, tokens["refresh_token"])[2]["error"], "invalid_grant")
+            form = {"request": self.pending(client_id), "accounts": self.lines()}
+            self.assertEqual(self.form("/sign-in", password=password, **form)[0], 303)
+        self.assertEqual(self.form("/sign-in", password=PASSWORD, **form)[0], 401)
+
+    def test_the_set_password_command_changes_the_key_too(self):
         _, tokens = self.connect()
-        self.call("list_accounts", check=True)
-        self.write_accounts(client={"token": "client-expired-token"})
+        before = self.vault.path.read_bytes()
+        real, server.getpass.getpass = server.getpass.getpass, lambda prompt: ""
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                server.set_password(self.store, self.vault)
+        finally:
+            server.getpass.getpass = real
+        self.assertNotEqual(self.vault.path.read_bytes(), before)
+        self.assertEqual(self.rpc("tools/list", token=tokens["access_token"])[0], 401)
+        made = re.search(r"password manager: (\S{32})", out.getvalue()).group(1)
+        self.assertEqual(self.form("/sign-in", request=self.pending(self.register()[2]["client_id"]), password=made,
+                                   accounts=self.lines())[0], 303)
+
+    def test_no_jira_token_is_kept_or_shown_anywhere(self):
+        client_id, tokens = self.connect()
+        self.call("list_accounts")
+        pages = []
+        for accounts in (self.lines(client="client-wrong-token"), self.lines() + " extra-secret", "work evil.example x@y.z odd-secret"):
+            status, _, page = self.form("/sign-in", request=self.pending(client_id), password=PASSWORD, accounts=accounts)
+            self.assertEqual(status, 422)
+            pages.append(page)
+        pages.append(self.form("/sign-in", request=self.pending(client_id), password="wrong", accounts=self.lines())[2])
+        self.sites["client"].auth = "revoked"
         self.call("my_issues")
-        db = self.dir / "state" / "connector.db"
-        self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o600)
-        everything = db.read_bytes().decode("latin-1") + "\n".join(self.logs)
-        self.assertTrue("search_all_accounts took" in everything, "tool calls are logged by name")
-        for secret in (tokens["access_token"], tokens["refresh_token"], PASSWORD, "client-expired-token", *TOKENS.values()):
-            for form in (secret, base64.b64encode(f"me@client.com:{secret}".encode()).decode()):
-                self.assertFalse(form in everything, f"{secret} leaked")
+        self.call("search_issues", project="CL")
+        self.assertEqual(self.refresh(client_id, tokens["refresh_token"])[0], 200)
+        kept = [p for p in self.dir.rglob("*") if p.is_file()]
+        self.assertEqual({p.name for p in kept}, {"connector.db", "connector.key"})
+        self.assertEqual({stat.S_IMODE(p.stat().st_mode) for p in kept}, {0o600})
+        places = {"disk": "".join(p.read_bytes().decode("latin-1") for p in kept), "log": "\n".join(self.logs),
+                  "pages": "".join(pages), "Claude's side": json.dumps(tokens)}
+        self.assertTrue("search_all_accounts took" in places["log"], "tool calls are logged by name")
+        secrets = [PASSWORD, "client-wrong-token", "extra-secret", "odd-secret", *TOKENS.values()]
+        for where, text in places.items():
+            for secret in secrets + ([] if where == "Claude's side" else [tokens["access_token"], tokens["refresh_token"]]):
+                for form in (secret, base64.b64encode(secret.encode()).decode().rstrip("=")[:-1],
+                             base64.b64encode(f"me@client.com:{secret}".encode()).decode()):
+                    self.assertFalse(form in text, f"{secret} is in {where}")
+        self.assertFalse(any("me@work.com" in p for p in places.values()), "emails stay out too")
 
     def test_it_will_not_start_open(self):
         empty = auth.Store(self.dir / "empty" / "connector.db")
         self.addCleanup(empty.db.close)
         with self.assertRaisesRegex(ValueError, "no sign-in password"):
-            server.build_app("https://jira.example.com", empty)
+            server.build_app("https://jira.example.com", empty, self.vault)
         for url in ("", "http://jira.example.com", "https://jira.example.com/mcp", "jira.example.com"):
             with self.assertRaisesRegex(ValueError, "PUBLIC_URL"):
-                server.build_app(url, self.store)
+                server.build_app(url, self.store, self.vault)
         with self.assertRaises(ValueError):
             self.store.set_password("short")
 
     def test_another_host_name_is_refused(self):
         _, tokens = self.connect()
         self.assertEqual(self.rpc("tools/list", token=tokens["access_token"], Host="evil.example")[0], 421)
+
+
+class Accounts(Case):
+    def problems(self, accounts):
+        status, headers, page = self.form("/sign-in", request=self.pending(self.register()[2]["client_id"]),
+                                          password=PASSWORD, accounts=accounts)
+        self.assertEqual((status, headers["Location"]), (422, None), accounts)
+        return page
+
+    def test_only_atlassian_cloud_sites_are_accepted(self):
+        server.SITE_RE = REAL_SITE_RE
+        for site in ("evil.example", "acme.atlassian.net.evil.example", "http://acme.atlassian.net", "acme.atlassian.net:8443",
+                     "me@acme.atlassian.net", "evil.example/acme.atlassian.net", "evil.example#.atlassian.net",
+                     "a.b.atlassian.net", "127.0.0.1", "https://169.254.169.254/x", self.sites["work"].url):
+            self.assertIn("must be an Atlassian Cloud address", self.problems(f"work {site} me@work.com tok"), site)
+        self.assertEqual([s.requests for s in self.sites.values()], [[], []])
+        for site in ("acme", "acme.atlassian.net", "https://ACME.atlassian.net/browse/DB-1"):
+            self.assertEqual(server.parse_accounts(f"w {site} a@b.c t")[0]["w"]["site"], "https://acme.atlassian.net")
+
+    def test_what_is_wrong_with_a_line_is_said_without_repeating_it(self):
+        good = f"work {self.sites['work'].url} me@work.com tok"
+        for text, why in (("", "at least one company"), ("# only a note", "at least one company"),
+                          ("work tok", "Line 1 needs four things"), (good + "\n\n" + good, "Line 3: that name is already used"),
+                          (good.replace("work ", "a/b ", 1), "Line 1: the name can only"),
+                          (good.replace("me@work.com", "me"), "Line 1: the third thing should be the email")):
+            self.assertIn(why, self.problems(text))
+
+    def test_a_token_atlassian_refuses_stops_the_sign_in(self):
+        page = self.problems(self.lines(client="wrong"))
+        self.assertIn("client: Atlassian did not accept it.", page)
+        self.assertIn("HTTP 401", page)
+        self.assertNotIn("work: Atlassian", page)
+
+    def test_a_scoped_token_is_used_on_the_gateway(self):
+        self.sites["client"].scoped = True
+        text, _ = self.call("list_accounts")
+        self.assertIn(f"[client] {self.sites['client'].url} | scoped token | projects: CL", text)
+        self.assertIn("| full-access token | projects: DB, RM", text)
+        text, _ = self.call("get_issue", issue="CL-7")
+        self.assertIn(f"{self.sites['client'].url}/browse/CL-7", text)
+        self.assertEqual(self.sites["client"].requests[-1][1], f"/ex/jira/{CLOUD_ID}/rest/api/2/issue/CL-7/comment")
+        public = [r for r in self.sites["client"].requests if r[1] == "/_edge/tenant_info"]
+        self.assertTrue(all(r[3] is None for r in public), "the token must not go to the public page")
+
+    def test_a_redirect_is_not_followed_with_the_token(self):
+        self.call("list_accounts")
+        self.sites["work"].requests.clear()
+        self.sites["client"].broken = (302, (self.sites["work"].url + "/rest/api/2/stolen").encode())
+        self.assertIn("FAILED", self.call("list_accounts")[0])
+        self.assertNotIn("/rest/api/2/stolen", [r[1] for r in self.sites["work"].requests])
+
+    def test_too_many_companies_for_one_token(self):
+        many = "\n".join(f"c{i} {self.sites['work'].url} me@work.com {TOKENS['work']}" for i in range(80))
+        self.assertIn("more companies than one connection can carry", self.problems(many))
+
+    def test_connecting_again_replaces_the_list(self):
+        only_work = self.lines().splitlines()[0]
+        first, second = self.connect()[1]["access_token"], self.connect(only_work)[1]["access_token"]
+
+        def names(token):
+            r = self.rpc("tools/call", {"name": "list_accounts", "arguments": {}}, token)[2]
+            return re.findall(r"^\[(\w+)\]", r["result"]["content"][0]["text"], re.M)
+        with ThreadPoolExecutor(8) as pool:  # each call sees its own token's accounts, also at the same time
+            got = list(pool.map(names, [first, second] * 8))
+        self.assertEqual(got, [["client", "work"], ["work"]] * 8)
 
 
 class Tools(Case):
@@ -352,13 +471,10 @@ class Tools(Case):
 
     def test_list_accounts(self):
         text, _ = self.call("list_accounts")
-        self.assertEqual(text.splitlines(), [
-            f"[client] {self.sites['client'].url} | projects: CL", f"[work] {self.sites['work'].url} | projects: DB, RM"])
-        self.assertEqual(self.sites["work"].requests, [])
-        self.write_accounts(client={"token": "expired"})
-        text, _ = self.call("list_accounts", check=True)
-        self.assertIn("token works, signed in as Me at Work", text)
-        self.assertRegex(text, r"\[client\].*FAILED: .*401")
+        self.assertEqual(text.splitlines(), [f"[client] {self.sites['client'].url} | full-access token | projects: CL",
+                                             f"[work] {self.sites['work'].url} | full-access token | projects: DB, RM"])
+        self.sites["client"].auth = "revoked"
+        self.assertRegex(self.call("list_accounts")[0], r"\[client\].*FAILED: .*401.*reconnect the connector with a new one")
 
     def test_my_issues_reads_every_company(self):
         text, error = self.call("my_issues")
@@ -373,22 +489,31 @@ class Tools(Case):
         self.assertEqual(self.sites["work"].requests[-1][2]["jql"], "assignee = currentUser() ORDER BY updated DESC")
 
     def test_one_failing_company_does_not_hide_the_others(self):
-        breaks = {"expired token": lambda: self.write_accounts(client={"token": "expired"}),
-                  "no token": lambda: self.write_accounts(client={"token": ""}),
-                  "unreachable": lambda: self.write_accounts(client={"site": "http://127.0.0.1:1"}),
-                  "server error": lambda: setattr(self.sites["client"], "broken", (500, {"message": "down"})),
-                  "not json": lambda: setattr(self.sites["client"], "broken", (200, b"<html>maintenance</html>"))}
-        for name, break_it in breaks.items():
+        self.call("list_accounts")
+        client = self.sites["client"]
+        for name, broken in {"revoked token": (401, {"message": "no"}), "server error": (500, {"message": "down"}),
+                             "not json": (200, b"<html>maintenance</html>"), "odd json": (200, b"[]")}.items():
             with self.subTest(name):
-                self.write_accounts()
-                break_it()
+                client.broken = broken
                 text, error = self.call("my_issues")
                 self.assertFalse(error)
                 self.assertIn("1 of 2 account(s) answered. FAILED: client.", text)
                 self.assertIn("## client: FAILED, nothing from this account is included", text)
                 self.assertIn("[work]", text)
+                self.assertFalse(self.call("search_issues", project="DB")[1])
+
+    def test_a_failing_company_is_named_when_a_project_is_not_found(self):
+        self.access = self.connect()[1]["access_token"]
+        self.sites["client"].broken = (500, {"message": "down"})
+        text, error = self.call("search_issues", project="CL")
+        self.assertTrue(error)
+        self.assertIn("client FAILED", text)
+        text, error = self.call("search_issues", project="DB")
+        self.assertFalse(error)
+        self.assertIn("client FAILED", text)
 
     def test_all_failing_is_an_error(self):
+        self.call("list_accounts")
         for site in self.sites.values():
             site.broken = (500, {"message": "down"})
         text, error = self.call("my_issues")
@@ -400,10 +525,13 @@ class Tools(Case):
         self.assertFalse(error)
         self.assertIn("2 issue(s) (there are more", text)
         self.assertEqual(self.sites["work"].requests[-1][2]["jql"], 'project = "DB" AND (status = Open) ORDER BY created')
-        self.assertEqual(self.sites["client"].requests, [])
+        self.assertEqual([r[1] for r in self.sites["client"].requests], ["/rest/api/2/project/search"])
+        self.sites["client"].requests.clear()
+        self.call("search_issues", project="DB")
+        self.assertEqual(self.sites["client"].requests, [], "which project is where is remembered")
 
     def test_routing_refuses_instead_of_guessing(self):
-        self.write_accounts(client={"projects": ["CL", "DB"]})
+        self.sites["client"].projects.append("DB")
         text, error = self.call("search_issues", project="DB")
         self.assertTrue(error)
         self.assertIn("exist on several accounts (client, work); pass the account parameter", text)
@@ -416,7 +544,11 @@ class Tools(Case):
             self.assertIn(why, text)
 
     def test_a_new_project_is_found_without_a_sync(self):
+        self.call("list_accounts")
         self.sites["client"].projects.append("NEW")
+        self.assertTrue(self.call("search_issues", project="NEW")[1], "looked up a moment ago")
+        for who, (when, keys, error) in server._seen.items():
+            server._seen[who] = when - server.REINDEX_EVERY - 1, keys, error
         self.assertFalse(self.call("search_issues", project="NEW")[1])
         self.assertIn("projects: CL, NEW", self.call("list_accounts")[0])
 
@@ -447,17 +579,12 @@ class Tools(Case):
             server.MAX_CHARS = old
 
     def test_the_client_cannot_write(self):
-        client = server.client_for(["DB"])
+        client = server.ReadOnlyClient("work", {"site": self.sites["work"].url, "email": "me@work.com", "token": TOKENS["work"]})
         for method, path in (("POST", "/rest/api/2/issue"), ("PUT", "/rest/api/2/issue/DB-1"), ("DELETE", "/rest/api/2/issue/DB-1"),
                              ("POST", "/rest/api/2/issue/DB-1/comment")):
             with self.assertRaisesRegex(server.atl.ApiError, "only reads"):
                 client.request(method, path, body={}, read=True)
         self.assertEqual(self.sites["work"].requests, [])
-
-    def test_no_accounts_yet(self):
-        (self.dir / "accounts.json").unlink()
-        for tool, args in (("list_accounts", {}), ("my_issues", {}), ("search_issues", {"project": "DB"})):
-            self.assertTrue(self.call(tool, **args)[1])
 
 
 if __name__ == "__main__":

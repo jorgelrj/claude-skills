@@ -218,6 +218,7 @@ class Client:
         self.alias = alias
         self.acct = acct
         self.site = acct["site"]
+        self.base = acct.get("api_base") or self.site  # scoped tokens only work on Atlassian's API gateway
         self.dry_run = dry_run
         self._auth = None
 
@@ -230,7 +231,7 @@ class Client:
 
     def request(self, method, path, params=None, body=None, read=False):
         """read=True marks a POST that only reads (JQL search) so --dry-run still sends it."""
-        url = self.site + path
+        url = self.base + path
         if params:
             params = {k: v for k, v in params.items() if v is not None}
             if params:

@@ -9,7 +9,8 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL in .env}
     # Only this machine can reach the port; the tunnel or proxy in front adds HTTPS.
     ports: ["127.0.0.1:8765:8765"]
-    volumes: ["data:/data"]
+    # The encryption key has a volume of its own, so that backups can leave it out.
+    volumes: ["data:/data", "key:/key"]
     read_only: true
     tmpfs: ["/tmp"]
     cap_drop: [ALL]
@@ -27,3 +28,4 @@ services:
 
 volumes:
   data:
+  key:
