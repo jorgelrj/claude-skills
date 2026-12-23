@@ -5184,10 +5184,28 @@ class StateMachine(Base):
         st["paused"] = {"pause": tempo_fleet.load("K-1")["pause"]["at"]}  # what `tempo_state.py pause` leaves
         (d / "state.json").write_text(json.dumps(st))
         self.step()
-        self.assertEqual(tempo_fleet.load("K-1")["status"], "PAUSED")
+        paused = tempo_fleet.load("K-1")
+        self.assertEqual(paused["status"], "PAUSED")
         with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
             tempo_fleet.main(["resume", "K-1"])
         self.assertEqual(tempo_fleet.load("K-1")["status"], "RELAUNCH")
+        # or resumed by hand once more: followed to its end, never a stall
+        tempo_fleet._save({**paused, "pause": None})
+        st.pop("paused")
+        (d / "state.json").write_text(json.dumps(st))
+        self.assertGreater(self.step(), 0)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        self.state("set", d, "--stage", "DONE")
+        self.assertIsNone(self.step())
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
+
+    def test_a_parked_session_that_ends_by_itself_is_still_followed(self):
+        self.park_in_space()
+        self.step(idle=False)
+        self.set_hc("t1", state="finished")  # you closed it, or the fleet's kill landed late
+        self.assertGreater(self.step(), 0)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["session_closed"]), ("WAITING", True))
 
     def test_a_step_never_takes_back_the_time_an_answer_wrote(self):
         self.term()

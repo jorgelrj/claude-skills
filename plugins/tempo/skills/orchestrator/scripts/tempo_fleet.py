@@ -1633,7 +1633,8 @@ def finish(rec, st, claimed=False):
     if status == "DONE" and rec["backend"] in ("hc", "tmux"):
         try:
             backend_of(rec).end(rec)  # the conversation stays: claude --resume <session id>
-            rec = commit(rec, session_closed=True) or rec
+            if not backend_of(rec).probe(rec).get("alive"):
+                rec = commit(rec, session_closed=True) or rec
         except (NotOurs, Unreachable) as e:
             log(rec["key"], f"left the session alone: {e}")
     if not claimed:
@@ -2411,15 +2412,20 @@ def _session_step(rec):
     unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
     if st and st.get("status") in TASK_ENDED and not unseen:
         return finish(rec, st)
-    if not p.get("alive") and rec.get("session_closed") and rec["status"] == "WAITING":
-        # close_parked ended it, so its end is no stall. Keep looking: the task may go on or end outside the fleet
+    if not p.get("alive") and rec["status"] in ("WAITING", "PAUSED") and (rec.get("session_closed") or pr_wait(st)):
+        # close_parked ended it, or it ended while only its PR waits (a kill that landed after the check, a terminal you
+        # closed), so its end is no stall. Keep looking: the task may go on or end outside the fleet
         # (a `/tempo:resume` by hand), and `finish` must still run then.
+        if not rec.get("session_closed"):
+            rec = update(rec["key"], session_closed=True) or rec
         if runs and not runs[-1].get("end"):
             rec = end_run(rec)
         if question and rec.get("answered") != question:
             stop_for_jorge(rec, st, ended=True)
         elif not question and unwoken(rec, st):
             park_or_wake(rec, st)
+        elif rec["status"] == "PAUSED" and not rec.get("pause"):  # resumed by hand: it holds no slot
+            update_if(rec["key"], {"PAUSED"}, status="WAITING", reason="the task goes on outside the fleet")
         return poll_seconds(rec)
     if not p.get("alive"):
         if no_folder(rec, st):  # this end is final: a backend that could not be asked raises Unreachable instead
