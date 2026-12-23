@@ -657,27 +657,39 @@ def fmt_issue_line(issue):
     )
 
 
-def cmd_jira_search(args):
-    if not args.project:
-        apply_default(args, "project", "project") or die("name a project (-p KEY), or set jira.project in " + PROJECT_FILE)
-    c = jira_client(args, project=args.project)
-    where, order = split_order_by(args.jql)
-    jql = scope_clause("project", split_keys(args.project))
+def scoped_jql(projects, query):
+    """ANDs a JQL query with the project scope, keeping its ORDER BY at the end."""
+    where, order = split_order_by(query or "")
+    jql = scope_clause("project", split_keys(projects))
     if where:
         jql += f" AND ({where})"
     if order:
         jql += f" {order}"
-    fields = args.fields.split(",") if args.fields else ["summary", "status", "issuetype", "assignee", "priority", "updated"]
+    return jql
+
+
+def search_issues(client, jql, limit, fields):
+    """Runs a JQL search page by page; returns (issues, whether that was all of them)."""
     issues, token, is_last = [], None, True
-    while len(issues) < args.limit:
-        body = {"jql": jql, "maxResults": min(100, args.limit - len(issues)), "fields": fields}
+    while len(issues) < limit:
+        body = {"jql": jql, "maxResults": min(100, limit - len(issues)), "fields": fields}
         if token:
             body["nextPageToken"] = token
-        r = c.request("POST", "/rest/api/2/search/jql", body=body, read=True)
+        r = client.request("POST", "/rest/api/2/search/jql", body=body, read=True)
         issues += r.get("issues", [])
         token, is_last = r.get("nextPageToken"), r.get("isLast", True)
         if is_last or not token:
             break
+    return issues, is_last
+
+
+def cmd_jira_search(args):
+    if not args.project:
+        apply_default(args, "project", "project") or die("name a project (-p KEY), or set jira.project in " + PROJECT_FILE)
+    c = jira_client(args, project=args.project)
+    jql = scoped_jql(args.project, args.jql)
+    fields = args.fields.split(",") if args.fields else ["summary", "status", "issuetype", "assignee", "priority", "updated"]
+    issues, is_last = search_issues(c, jql, args.limit, fields)
     if args.json:
         return emit_json(issues)
     print(f"# {c.alias}: {len(issues)} issue(s){'' if is_last else ' (more available; raise --limit)'}  jql: {jql}")
@@ -685,38 +697,50 @@ def cmd_jira_search(args):
         print(fmt_issue_line(issue))
 
 
-def cmd_jira_get(args):
-    key, url = issue_key_from(args.key)
-    c = jira_client(args, key=key, url=url)
-    fields = args.fields or ("summary,status,issuetype,assignee,reporter,priority,labels,created,updated,"
-                             "description,parent,subtasks,issuelinks,comment,components,fixVersions")
-    issue = c.get(f"/rest/api/2/issue/{key}", fields=fields)
-    if args.json:
-        return emit_json(issue)
+ISSUE_FIELDS = ("summary,status,issuetype,assignee,reporter,priority,labels,created,updated,"
+                "description,parent,subtasks,issuelinks,comment,components,fixVersions")
+
+
+def issue_text(client, issue):
+    """An issue's header, links and description as text (no comments)."""
     f = issue["fields"]
-    print(f"# {issue['key']}: {f.get('summary')}")
-    print(f"{c.site}/browse/{issue['key']}  [{c.alias}]")
-    print(f"type: {name_of(f.get('issuetype'), 'name')} | status: {name_of(f.get('status'), 'name')} | "
-          f"priority: {name_of(f.get('priority'), 'name')}")
-    print(f"assignee: {name_of(f.get('assignee'))} | reporter: {name_of(f.get('reporter'))}")
+    out = [f"# {issue['key']}: {f.get('summary')}",
+           f"{client.site}/browse/{issue['key']}  [{client.alias}]",
+           f"type: {name_of(f.get('issuetype'), 'name')} | status: {name_of(f.get('status'), 'name')} | "
+           f"priority: {name_of(f.get('priority'), 'name')}",
+           f"assignee: {name_of(f.get('assignee'))} | reporter: {name_of(f.get('reporter'))}"]
     if f.get("labels"):
-        print("labels: " + ", ".join(f["labels"]))
+        out.append("labels: " + ", ".join(f["labels"]))
     if f.get("parent"):
-        print(f"parent: {f['parent']['key']} {f['parent']['fields'].get('summary', '')}")
+        out.append(f"parent: {f['parent']['key']} {f['parent']['fields'].get('summary', '')}")
     for st in f.get("subtasks") or []:
-        print(f"subtask: {st['key']} [{st['fields']['status']['name']}] {st['fields']['summary']}")
+        out.append(f"subtask: {st['key']} [{st['fields']['status']['name']}] {st['fields']['summary']}")
     for link in f.get("issuelinks") or []:
         other = link.get("outwardIssue") or link.get("inwardIssue")
         rel = link["type"]["outward"] if link.get("outwardIssue") else link["type"]["inward"]
-        print(f"link: {rel} {other['key']} {other['fields'].get('summary', '')}")
-    print(f"created: {f.get('created')} | updated: {f.get('updated')}")
-    print("\n## Description\n" + (f.get("description") or "(none)"))
-    comments = (f.get("comment") or {}).get("comments") or []
+        out.append(f"link: {rel} {other['key']} {other['fields'].get('summary', '')}")
+    out.append(f"created: {f.get('created')} | updated: {f.get('updated')}")
+    out.append("\n## Description\n" + (f.get("description") or "(none)"))
+    return "\n".join(out)
+
+
+def comments_text(shown, total):
+    out = [f"\n## Comments ({len(shown)} of {total})"]
+    for cm in shown:
+        out.append(f"\n--- {name_of(cm.get('author'))} @ {cm.get('created')} (id {cm['id']})\n{cm.get('body', '')}")
+    return "\n".join(out)
+
+
+def cmd_jira_get(args):
+    key, url = issue_key_from(args.key)
+    c = jira_client(args, key=key, url=url)
+    issue = c.get(f"/rest/api/2/issue/{key}", fields=args.fields or ISSUE_FIELDS)
+    if args.json:
+        return emit_json(issue)
+    print(issue_text(c, issue))
+    comments = (issue["fields"].get("comment") or {}).get("comments") or []
     if comments and args.comments:
-        shown = comments[-args.comments:]
-        print(f"\n## Comments ({len(shown)} of {len(comments)})")
-        for cm in shown:
-            print(f"\n--- {name_of(cm.get('author'))} @ {cm.get('created')} (id {cm['id']})\n{cm.get('body', '')}")
+        print(comments_text(comments[-args.comments:], len(comments)))
 
 
 def build_issue_fields(c, args, creating):

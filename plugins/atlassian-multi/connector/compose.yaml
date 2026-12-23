@@ -1,0 +1,29 @@
+name: jira-connector
+
+services:
+  jira-connector:
+    build:
+      context: ..
+      dockerfile: connector/Dockerfile
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL in .env}
+    # Only this machine can reach the port; the tunnel or proxy in front adds HTTPS.
+    ports: ["127.0.0.1:8765:8765"]
+    volumes: ["data:/data"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Skip this if a tunnel already runs on the machine.
+  tunnel:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    restart: unless-stopped
+
+volumes:
+  data:
