@@ -87,6 +87,94 @@ class Overlap(unittest.TestCase):
         self.assertIn('integrate=RUNNING on <H>', self.step("3. "))
         self.assertIn("integrate=RUNNING", self.reviewer)
 
+    def test_the_stop_of_a_void_qa_does_not_wait_for_the_integrate(self):
+        self.assertIn("Stop a void QA", self.step("5. "))
+
+
+class QaStart(unittest.TestCase):
+    """QA never runs on, or holds up the fix of, a head the round is about to change (#324)."""
+
+    def setUp(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        self.review = skill.split("### 3.10 REVIEW")[1].split("### 3.10.7 ")[0]
+        self.qa = skill.split("### 3.11 QA")[1].split("### 3.12 ")[0]
+
+    def rule(self, text, start):
+        return next(x for x in text.splitlines() if x.strip().startswith(start))
+
+    def test_set_aside_is_ruled_before_qa_starts(self):
+        self.assertIn("before QA starts", self.rule(self.review, "- Set aside."))
+        start = self.rule(self.qa, "- QA starts at once.")
+        self.assertIn("every Set aside line is ruled KEEP", start)
+        self.assertLess(start.index("rule on the §4 Set aside lines of the raw review files"),
+                        start.index("start QA and the docs checks once every line is KEEP"))
+        self.assertIn("IF a ruling is UNDO, THEN start no QA", start)
+        self.assertIn("does not hold QA", start)  # the hard stop opens no fix round, so QA must still run
+
+    def test_a_failed_round_stops_the_running_qa(self):
+        stop = self.rule(self.qa, "- Stop a void QA.")
+        self.assertIn("stop them at once, before you route the round", stop)
+        for words in ("TaskStop", "<run> stop <ID>", "never the integrate's own run",
+                      "agent <dir> done <agent id>", "--services-only", "git worktree remove"):
+            self.assertIn(words, stop)
+        self.assertIn("void/<that head>/", stop)  # else the next QA could cite the old head's evidence
+
+    def test_the_hard_stop_keeps_its_running_qa(self):
+        self.assertTrue(self.rule(self.qa, "- Stop a void QA.").startswith("- Stop a void QA. Not past the hard stop"))
+
+    def test_a_first_qa_is_never_cut_to_a_retest(self):
+        rule = self.rule(self.qa, "- Depth after a void QA.")
+        self.assertIn("IF the task has no logged `qa-rN.md`, THEN the next QA is a first QA", rule)
+        self.assertIn("every fix since the head of the last logged QA", rule)
+
+    def test_a_stopped_docs_check_runs_again(self):
+        self.assertIn("a new check for every doc whose check you stopped", self.rule(self.qa, "- Stop a void QA."))
+        self.assertIn("stopped before it wrote its file", self.rule(self.qa, "- QA not PASS."))
+
+
+class ReachableWrongOutcome(unittest.TestCase):
+    """A doubt whose wrong side a user can reach is a finding, never a kept reading (#323)."""
+
+    def test_reviewers_raise_it_as_a_candidate(self):
+        rules = (PLUGIN / "skills" / "review-rules" / "SKILL.md").read_text(encoding="utf-8")
+        rule = next(x for x in rules.split("### 3.6 READING")[1].splitlines() if x.startswith("5. "))
+        for words in ("wrong under every sensible reading", "calls unwanted", "stays a Set aside line", "§2 candidate",
+                      "not tagged READING", "accepts the outcome for this very case"):
+            self.assertIn(words, rule)
+        template = PLUGIN / "skills" / "artifact-templates" / "templates" / "raw-findings.md"
+        for p in (AGENTS / "reviewer.md", template):
+            self.assertIn("review-rules §3.6.5", p.read_text(encoding="utf-8"), p.name)
+
+    def test_the_verifier_does_not_drop_it_for_the_criterias_silence(self):
+        text = (AGENTS / "verifier.md").read_text(encoding="utf-8")
+        rule = next(x for x in text.splitlines() if x.strip().startswith("8. A correctness, security or spec candidate"))
+        self.assertIn("the criteria's silence is no reason to drop it", rule)
+        self.assertIn("neither causes nor changes, or that a later slice builds, is still OUT OF SCOPE", rule)
+
+    def test_the_ruling_reads_the_cards_assumptions(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        rule = next(x for x in skill.splitlines() if x.strip().startswith("- Set aside."))
+        self.assertIn("`task.md` §1 and §5", rule)
+        self.assertIn("THEN the ruling is UNDO", rule)
+
+
+class ReproTestLocalIds(unittest.TestCase):
+    """The committed reproduction test never names the local task id (#322)."""
+
+    def test_the_reproducer_has_the_rule_and_applies_it_before_the_commit(self):
+        text = (AGENTS / "reproducer.md").read_text(encoding="utf-8")
+        rule = next(x for x in text.splitlines() if x.startswith("- Local ids."))
+        for words in ("`T-NNN`", "`WO-NN`", "`.tempo/` paths", "test names", "commit message"):
+            self.assertIn(words, rule)
+        self.assertIn("Rules, Local ids", next(x for x in text.splitlines() if x.startswith("7. IF reproduced")))
+
+    def test_the_orchestrator_checks_the_test_and_each_order(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        repro = skill.split("### 3.4 REPRODUCE")[1].split("### 3.5 ")[0]
+        self.assertLess(repro.index("- Local ids in the test."), repro.index("- Repro guard."))
+        scope = next(x for x in skill.splitlines() if x.startswith("6. Scope check, for every order"))
+        self.assertIn("names this task's `T-NNN` id", scope)
+
 
 if __name__ == "__main__":
     unittest.main()
