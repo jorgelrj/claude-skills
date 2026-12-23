@@ -889,6 +889,32 @@
         }
       }
     },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Where the database for TEMPO's control state lies: one per machine.",
+          "properties": {
+            "backend": {
+              "enum": ["sqlite"],
+              "description": "The database engine. Only sqlite."
+            },
+            "location": {
+              "type": ["string", "null"],
+              "description": "The database file: an absolute or ~ path, never with a password. null means ~/.tempo/tempo.db. Not on a network or cloud-synced folder."
+            },
+            "password_env": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Name of the environment variable that holds the database password; never the password itself. sqlite ignores it."
+            }
+          }
+        }
+      }
+    },
     "repoFile": {
       "type": "object",
       "required": [
@@ -953,6 +979,9 @@
         },
         "notify": {
           "$ref": "#/$defs/notify"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
         }
       }
     },
@@ -1052,6 +1081,9 @@
         },
         "notify": {
           "$ref": "#/$defs/notify"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
         }
       }
     },
@@ -1134,6 +1166,9 @@
             },
             "notify": {
               "$ref": "#/$defs/notify"
+            },
+            "state": {
+              "$ref": "#/$defs/state"
             }
           },
           "description": "Settings every repo in the workspace starts from."

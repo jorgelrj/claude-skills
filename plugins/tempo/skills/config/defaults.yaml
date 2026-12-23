@@ -175,3 +175,8 @@ task:
   standing_decisions: []  # Jorge's standing answers; applied instead of GATE-CLARIFY
   autopilot: false        # true: every task runs as if --auto were given (orchestrator §4.5)
   explain: false          # true: every task runs as if --explain were given (orchestrator 1.0.4, 3.6.1)
+state:
+  db:                     # where the database for TEMPO's control state lies: one per machine
+    backend: sqlite       # the only one
+    location: null        # an absolute or ~ path of the database file; null: ~/.tempo/tempo.db
+    password_env: null    # the name of an environment variable, never a password; sqlite ignores it

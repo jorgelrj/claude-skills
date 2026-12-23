@@ -8,7 +8,7 @@ Set up TEMPO config here: $ARGUMENTS
 0. Rules for this command.
    - 0.1 Every key covered. Every key in the schema has a row in the table in §11: init infers it, asks about it, or keeps its default on purpose. Nothing is left at a default by accident. The plugin's tests fail when a schema key has no row.
    - 0.2 Infer first, then ask. Ask only about what the code, the git history, the CI files and the machine cannot answer. Every question carries the inferred value as its first option, marked `(Recommended)`, and says what it rests on.
-   - 0.3 Machine values go to `.tempo/config.local.yaml`, never `config.yaml`: the rows with area `machine`, and a test-worker flag in `commands.test_one` or `commands.test_local`.
+   - 0.3 Machine values go to `.tempo/config.local.yaml`, never `config.yaml`: the rows with area `machine`, and a test-worker flag in `commands.test_one` or `commands.test_local`. The one exception is a team default for `state.db` (7.3).
    - 0.4 Recorded. Each key's source (`detected`, `answered`, `guess`, `default`, `machine`) goes to `.tempo/init-answers.yaml` through `<cfg> record`, so a rerun asks only about what is new, a guess, or changed. Never edit that file by hand.
    - 0.5 `config.yaml` stays lean: a key equal to its default is not written (except `commands` and `git`), but it is still recorded, with source `default` or the source of the answer that kept it.
 1. Load the TEMPO `config` skill (listed as `tempo:config` when installed as a plugin). Resolve `<cfg>` as its §3.1 says.
@@ -17,7 +17,7 @@ Set up TEMPO config here: $ARGUMENTS
    - ELSE IF the working directory is inside a git repository, THEN scope is `repo`.
    - ELSE IF it holds two or more git repositories within 3 levels, THEN scope is `workspace`.
    - ELSE stop and tell me there is nothing to configure here.
-   - 2.1 IF a word above names an area from §11 (`commands`, `git`, `pr`, `ci`, `task`, `style`, `machine`, `worktree`, `docs`, `qa`), THEN run only those areas: detect, ask, write and record only their keys, and leave every other key and its record as it is. `/tempo:init machine` runs §5.13, §6.5 and §7.2 alone. No area word: every area.
+   - 2.1 IF a word above names an area from §11 (`commands`, `git`, `pr`, `ci`, `task`, `style`, `machine`, `worktree`, `docs`, `qa`), THEN run only those areas: detect, ask, write and record only their keys, and leave every other key and its record as it is. `/tempo:init machine` runs §5.13, §6.5, §7.2 and §7.3 alone. No area word: every area.
 3. Rerun. IF the target file exists, THEN read it and run `<cfg> keys` (with the areas' key prefixes when 2.1 narrowed the run). Each line is `key  value  file  source  flag`. Then:
    - 3.1 Ask again only about a key that §11 marks `ask` and whose flag is `UNRECORDED` or `GUESS`, or whose detected value from §5 now differs from its recorded one (the code changed). Show the recorded value next to the new one.
    - 3.2 Keep every `answered` value unless I change it. A `CHANGED` key whose file is `config` or `local` was edited by hand: keep the file's value and record it as `answered`, without asking.
@@ -67,7 +67,8 @@ Set up TEMPO config here: $ARGUMENTS
    - 6.6 An answer I give through Other is taken as written and recorded as `answered`. A question I dismiss keeps the recommended value, recorded as `guess` with the note `not answered`.
 7. Write.
    - 7.1 The config file from the skill's template (`templates/config.yaml` or `templates/workspace.yaml`). Replace `{{schema-path}}` with the absolute path of the schema. Keep the comments. Leave out keys equal to the defaults, except `commands` and `git` (0.5). On a rerun, change only the lines §3 listed.
-   - 7.2 The machine file `.tempo/config.local.yaml`: the `machine` keys that differ from the defaults, and `commands.test_one` / `commands.test_local` with the worker flag when 6.5 said yes. Start it with the schema comment line; `version` is optional there. Never write a machine key to `config.yaml`; IF `config.yaml` already holds one from an older init, THEN propose moving it and move it only with my yes. In a workspace, write one machine file per repo in scope, and one at the workspace root (`<workspace>/.tempo/config.local.yaml`) with the same machine keys: the workspace parent reads `limits.max_parallel_children` there.
+   - 7.2 The machine file `.tempo/config.local.yaml`: the `machine` keys that differ from the defaults, and `commands.test_one` / `commands.test_local` with the worker flag when 6.5 said yes. Start it with the schema comment line; `version` is optional there. Never write a machine key to `config.yaml`; IF `config.yaml` already holds one from an older init, THEN propose moving it and move it only with my yes (a `state.db` team default stays, 7.3). In a workspace, write one machine file per repo in scope, and one at the workspace root (`<workspace>/.tempo/config.local.yaml`) with the same machine keys: the workspace parent reads `limits.max_parallel_children` there.
+   - 7.3 The state database (`state.db.*`, §11). A location I choose (my notes, or an answer) goes to `.tempo/config.local.yaml` as `state.db.location`; IF I pick it as the team default, THEN to `config.yaml` instead. Write an absolute or `~` path, never one that holds a password. THEN, after the write, run `<state> db use --repo <repo>` (`<state>` is the orchestrator's state script, `python3` on its `scripts/tempo_state.py`, orchestrator skill 0.8), which moves the machine's data there; IF it exits non-zero, THEN show me its reason: the data stayed where it was. With no location chosen, write nothing and run nothing.
 8. Record every key in scope with `<cfg> record --source <source> <key> ...`, one call per source, plus one call per key that carries its own `--note` (the evidence for a detected value, what a guess rests on):
    - `detected` for what §5 found; `answered` for what I answered or wrote in the notes; `guess` for a value §5 could not confirm (a surface that did not start, a pattern from two branches); `default` for a key kept at its default on purpose (§11 `default`, and `ask` keys whose recommended value is the default and that I accepted); `machine` for the 6.5 keys I accepted as suggested.
    - Then `<cfg> keys` (with the areas' prefixes under 2.1) SHALL show no `UNRECORDED` and no `CHANGED` line. Fix what it shows.
@@ -219,6 +220,9 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `notify.kinds.pause.alert` | machine | default |  |
 | `notify.kinds.pause.ladder` | machine | default |  |
 | `notify.fleet.remote_statuses` | machine | default |  |
+| `state.db.backend` | machine | default | `sqlite`, the only backend |
+| `state.db.location` | machine | default | the database file; unset means `~/.tempo/tempo.db`; only from my notes or an answer, then 7.3 |
+| `state.db.password_env` | machine | default | the name of an environment variable, never a password; sqlite ignores it |
 | `distill.suggest_after` | style | ask | 6.4 |
 | `distill.abandoned_after_days` | style | default | |
 | `distill.stale_after_days` | style | default | |

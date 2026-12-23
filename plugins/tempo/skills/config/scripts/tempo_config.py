@@ -85,6 +85,7 @@ Commands:
                                          valid config; a linked worktree writes the main repo's file
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
+  state-db                               print the resolved state.db block as JSON; opens no store
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
                                          docs.home and the ADR folders when the home is active or set), index
                                          files first. json: rules, files (absolute), home and adr (relative to
@@ -255,6 +256,7 @@ SLACK_ENV_UNREAD = ("TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN", "TEMPO_S
 SLACK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SLACK_KEYS = ("webhook_url", "bot_token", "channel", "mention")
 ENV_REF = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+URL_PASSWORD = re.compile(r"[^/\\:@]+:[^/\\]+@")  # user:pass@ (a Windows drive such as C:\a@b is none)
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -283,7 +285,7 @@ def schema():
 
 
 def rule_text(err):
-    """What an error about a notify key says: the rule broken, never jsonschema's message, which quotes the
+    """What an error about a notify or state key says: the rule broken, never jsonschema's message, which quotes the
     offending value (and that may be a secret)."""
     v, val = err.validator, err.validator_value
     if v == "type":
@@ -318,7 +320,7 @@ def validate(data, path):
     for err in sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path)):
         loc = ".".join(str(p) for p in err.absolute_path) or "(top)"
         msg = err.message
-        if "notify" in [str(x) for x in err.absolute_path]:
+        if {"notify", "state"} & {str(x) for x in err.absolute_path}:
             msg = rule_text(err)
         elif err.validator == "unevaluatedProperties":
             msg = "unknown key(s): " + msg.split("(")[-1].rstrip(")").replace(" were unexpected", "").replace(" was unexpected", "")
@@ -522,6 +524,19 @@ def redact_notify(cfg):
     return out
 
 
+def state_location_problem(value):
+    """What is wrong with state.db.location, else None. The text never holds the value: it may carry a password."""
+    value = ENV_REF.sub(lambda m: os.environ.get(m.group(1), m.group(0)), value)
+    if URL_PASSWORD.search(value):
+        return "holds a password (user:pass@); name the environment variable that holds it in state.db.password_env"
+    if "${env:" in value:  # an unset variable: resolving the config names it
+        return None
+    home = value == "~" or value.startswith(("~/", "~" + os.sep))  # "~tempo.db" expands to nothing
+    if home or value.startswith(("${repo}", "${workspace}")) or os.path.isabs(value):
+        return None
+    return "SHALL be an absolute or ~ path, or null"
+
+
 def lint(data, path):
     """Rules the schema cannot express."""
     out = committed_secrets(data, path)
@@ -564,6 +579,11 @@ def lint(data, path):
     for loc, block in blocks:
         if not isinstance(block, dict):
             continue  # the schema names a wrong type
+        state = block.get("state") if isinstance(block.get("state"), dict) else {}
+        location = state["db"].get("location") if isinstance(state.get("db"), dict) else None
+        why = state_location_problem(location) if isinstance(location, str) else None
+        if why:
+            out.append(f"{path}: {loc + '.' if loc else ''}state.db.location: {why}")
         docs = block.get("docs") if isinstance(block.get("docs"), dict) else {}
         adr = docs.get("adr")
         folders = [("home", docs.get("home"))] + ([(f"adr.{k}", v) for k, v in adr.items()] if isinstance(adr, dict)
@@ -3103,6 +3123,7 @@ def main(argv=None):
     add("exclude")
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
+    add("state-db")
     add("validation")
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
     dc.add_argument("--ref", help="read the repo's docs and its home's stamp from this commit (git ls-tree), not the working tree")
@@ -3559,6 +3580,8 @@ def main(argv=None):
                 deps = ", ".join(e.get("depends_on", []) or []) or "-"
                 print(f"{name}\t{(Path(info['workspace']) / e['path']).resolve()}\tdepends_on: {deps}")
             return 0
+        if a.cmd == "state-db":
+            print(json.dumps(cfg["state"]["db"])); return 0
         if a.cmd == "validation":
             if not info.get("workspace"):
                 print("NIL: no workspace file found", file=sys.stderr); return 1

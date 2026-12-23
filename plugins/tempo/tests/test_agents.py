@@ -346,6 +346,30 @@ def frontmatter(text):
     return out
 
 
+class StateDbInit(unittest.TestCase):
+    """/tempo:init writes a chosen state.db.location to this machine's file and then moves the store."""
+
+    def setUp(self):
+        self.text = (PLUGIN / "commands" / "init.md").read_text(encoding="utf-8")
+        self.rule = next((l for l in self.text.splitlines() if l.strip().startswith("- 7.3 ")), "")
+
+    def test_the_location_goes_to_the_machine_file_or_as_a_team_default(self):
+        self.assertIn("state.db.location", self.rule)
+        self.assertIn("`.tempo/config.local.yaml`", self.rule)
+        self.assertRegex(self.rule, r"team default[^.]*`config\.yaml`")
+        for number in ("0.3 ", "7.2 "):
+            line = next(l for l in self.text.splitlines() if l.strip().startswith("- " + number))
+            self.assertIn("7.3", line, number)
+
+    def test_db_use_runs_after_the_write(self):
+        self.assertLess(self.rule.index("config.local.yaml"), self.rule.index("`<state> db use --repo <repo>`"))
+        self.assertIn("tempo_state.py", self.rule)
+
+    def test_an_area_run_of_machine_includes_it(self):
+        line = next(l for l in self.text.splitlines() if "/tempo:init machine` runs" in l)
+        self.assertIn("§7.3", line)
+
+
 class FrontmatterTest(unittest.TestCase):
     def test_every_key_is_one_claude_code_applies_to_a_plugin_agent(self):
         files = sorted(AGENTS.glob("*.md"))
