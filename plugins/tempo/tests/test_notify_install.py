@@ -485,6 +485,9 @@ class Systemd(Base):
 
     def test_a_default_run_without_systemctl_falls_back_to_cron(self):
         (self.bin / "systemctl").unlink()
+        (self.bin / "cat").symlink_to(shutil.which("cat"))  # the crontab stub needs it
+        self.env["PATH"] = str(self.bin)  # no `systemctl` anywhere, not even the system's
+        self.assertIsNone(shutil.which("systemctl", path=self.env["PATH"]))
         with mock.patch.object(I, "host", return_value="linux"), mock.patch.dict(os.environ, self.env, clear=True), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = I.main(["install"])
