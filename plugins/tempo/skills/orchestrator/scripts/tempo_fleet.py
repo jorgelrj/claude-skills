@@ -464,12 +464,24 @@ def task_dir(rec):
     return best.parent
 
 
+class TaskState(dict):
+    """A state.json as read. `written`: that file's write time, taken from the same open file as the text, so a write
+    in between cannot pair an old status with a new time. An attribute, not a key: `status --json` prints the keys."""
+    written = None
+
+
 def _read_state(d):
     """state.json of the task folder `d` (a Path), or None when it cannot be read. Takes no lock."""
     try:
-        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
+        with open(Path(d) / "state.json", encoding="utf-8") as f:
+            written = os.fstat(f.fileno()).st_mtime
+            st = json.loads(f.read())
     except (OSError, ValueError):
         return None
+    if isinstance(st, dict):
+        st = TaskState(st)
+        st.written = written
+    return st
 
 
 def unread_state(rec):
@@ -1484,7 +1496,7 @@ def settle_dropped(rec):
         if cur["status"] in ENDED or cur["status"] in ("RELAUNCH", "STARTING") or cur.get("stop") or sup_alive(cur):
             return cur
         st = _read_state(d)
-        if not st or st.get("status") != "DROPPED" or resumed_unseen(cur, st, d):
+        if not st or st.get("status") != "DROPPED" or resumed_unseen(cur, st):
             return cur
         cur.update(status="ABORTED", reason=f"dropped: {(st.get('dropped') or {}).get('why', '')}", ended=now(),
                    resumed_from=None, resumed_at=None, updated=now())
@@ -1591,18 +1603,13 @@ def _queued(rec, why):
     return poll_seconds(rec)
 
 
-def resumed_unseen(rec, st, d=None):
+def resumed_unseen(rec, st):
     """`resume` woke a task that had ended, and the new session has not written its state yet: the ended status in
-    state.json is the old one, not this session's end. `d`: the known task folder, so no folder lookup (which may
-    take the record's lock) runs; settle_dropped holds that lock."""
+    state.json is the old one, not this session's end. `st`: as `_read_state` gave it, with its write time."""
     since = rec.get("resumed_at")
     if not rec.get("resumed_from") or not since or st.get("status") != rec["resumed_from"]:
         return False
-    d = Path(d) if d is not None else task_dir(rec)
-    try:
-        return d is not None and os.path.getmtime(d / "state.json") <= since
-    except OSError:
-        return False
+    return st.written <= since
 
 
 def words_unseen(rec):
