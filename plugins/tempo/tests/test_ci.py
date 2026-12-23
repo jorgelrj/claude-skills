@@ -1402,6 +1402,16 @@ class Ready(StubBase):
         self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"),
                          f"{self.MERGE}; merged by a person\n")
 
+    def test_a_behind_pr_red_on_the_base_is_blocked_not_behind(self):
+        # without --ready this reads RED, which only BLOCKED replaces; a known-red one reads BEHIND either way
+        self.put("rules.json", [required_rule("server")])
+        self.checks(("server", "fail"))
+        self.base_runs("failure")
+        self.pr(mergeStateStatus="BEHIND")
+        self.assertEqual(self.ready(), f"BLOCKED: {self.URL}; required checks fail on the base too: server\n")
+        (self.tmp / "known").write_text("server\n")
+        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), f"BEHIND: {self.URL}\n")
+
     def test_a_comment_wins_over_a_base_failure(self):
         self.put("rules.json", [required_rule("server")])
         self.checks(("server", "fail"))

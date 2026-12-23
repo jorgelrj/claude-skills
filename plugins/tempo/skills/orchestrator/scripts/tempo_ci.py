@@ -838,7 +838,7 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
         last = time.time() + poll > end
         read = False  # this poll's answer came whole
         failure = None  # what this poll could not read
-        unreported, required_red, states = [], [], []  # --ready only
+        unreported, required_red, states, hits = [], [], [], []  # --ready only
         try:
             reported = pr_checks(cwd, pr)
             checks, ignored_red = skip_ignored(with_required(reported, require), rules["ignored_checks"])
@@ -853,6 +853,8 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
                 base_red += hits
                 required_red = [n for n in dict.fromkeys(base_red) if n in required]
             v = verdict(head, checks)
+            if hits and v and v[0] == "BEHIND":
+                v = None  # without --ready this reads RED, and only BLOCKED replaces a RED
             state, answered = waiting(checks), True
             if base_red and state.startswith("green"):
                 state += f"; red on the base too: {', '.join(base_red)}"
