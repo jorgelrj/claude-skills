@@ -4883,6 +4883,79 @@ class StateMachine(Base):
         self.state("set", p, "--stage", "CI-WAIT", "--next", parent_next)
         return ws, p, c
 
+    def resumed_on(self, old, **fields):
+        """A task that ended `old` 120 s ago, resumed 60 s ago: the new session has not written its state yet."""
+        d = self.task("K-1")
+        self.write_status(d, old)
+        os.utime(d / "state.json", (time.time() - 120,) * 2)
+        self.record(task="T-001", task_dir=str(d), resumed_from=old, resumed_at=time.time() - 60, **fields)
+        return d
+
+    def write_status(self, d, status):
+        st = json.loads((d / "state.json").read_text())
+        st["status"] = status
+        tmp = d / ".state.json.tmp"
+        tmp.write_text(json.dumps(st))
+        os.replace(tmp, d / "state.json")  # as tempo_state.py `save` does
+
+    @contextlib.contextmanager
+    def written_during_the_look(self, d, status):
+        """state.json is written between a look's read of it and its check of whether the status is the old one."""
+        real = tempo_fleet.resumed_unseen
+
+        def write_first(*args):
+            self.write_status(d, status)
+            return real(*args)
+
+        with mock.patch.object(tempo_fleet, "resumed_unseen", write_first):
+            yield
+
+    def look(self):
+        return tempo_fleet.tick(tempo_fleet.load("K-1"))
+
+    def status_now(self):
+        return tempo_fleet.load("K-1")["status"]
+
+    def test_a_resume_written_during_a_look_does_not_end_its_session(self):
+        self.term(status="working")
+        d = self.resumed_on("ABORTED", terminal="t1", runs=[{"start": time.time() - 60}])
+        with self.written_during_the_look(d, "RUNNING"):
+            self.assertIsNotNone(self.look())
+        self.assertEqual(self.status_now(), "RUNNING")
+        self.assertIsNotNone(self.look())
+        self.assertEqual(self.status_now(), "RUNNING")
+        self.write_status(d, "ABORTED")
+        self.assertIsNone(self.look())
+        self.assertEqual(self.status_now(), "ABORTED")
+
+    def test_a_new_end_written_during_a_look_ends_the_session_at_the_next_look(self):
+        self.term(status="working")
+        d = self.resumed_on("ABORTED", terminal="t1", runs=[{"start": time.time() - 60}])
+        with self.written_during_the_look(d, "ABORTED"):
+            self.assertIsNotNone(self.look())
+        self.assertEqual(self.status_now(), "RUNNING")
+        self.assertIsNone(self.look())
+        self.assertEqual(self.status_now(), "ABORTED")
+
+    def test_a_resume_written_during_a_look_does_not_end_a_paused_worker(self):
+        d = self.resumed_on("ABORTED", status="PAUSED", pause={"at": 1.0, "by": "you"})
+        with self.written_during_the_look(d, "RUNNING"):
+            self.assertIsNotNone(self.look())
+        self.assertEqual(self.status_now(), "PAUSED")
+
+    def test_a_resume_written_during_a_look_does_not_end_a_headless_task(self):
+        d = self.resumed_on("ABORTED", backend="headless", pid=None, log_offset=0, runs=[{"start": time.time() - 60}])
+        with self.written_during_the_look(d, "RUNNING"):
+            self.look()
+        self.assertEqual(self.status_now(), "STALLED")  # its run ended, its task did not
+
+    def test_a_resume_written_during_a_look_is_not_settled_as_dropped(self):
+        d = self.resumed_on("DROPPED", backend="headless", status="WAITING", supervisor_pid=None,
+                            runs=[{"start": time.time() - 9, "end": time.time() - 5}])
+        with self.written_during_the_look(d, "RUNNING"):
+            tempo_fleet.settle_dropped(tempo_fleet.load("K-1"))
+        self.assertEqual(self.status_now(), "WAITING")
+
     def test_a_headless_workspace_parent_at_ci_wait_watches_its_childrens_prs(self):
         ws, p, c = self.workspace()
         st = json.loads((p / "state.json").read_text())

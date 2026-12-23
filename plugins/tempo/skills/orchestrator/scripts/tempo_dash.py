@@ -699,7 +699,8 @@ def recorded():
     try:
         rec = json.loads(RECORD.read_text(encoding="utf-8"))
         cmd = (tempo_procs.snapshot().get(int(rec["pid"])) or {}).get("command", "") if tempo_os.WINDOWS else \
-            subprocess.run(["ps", "-o", "command=", "-p", str(int(rec["pid"]))], capture_output=True, text=True).stdout
+            subprocess.run(["ps", "-o", "command=", "-p", str(int(rec["pid"]))], capture_output=True,
+                           encoding="utf-8", errors="replace").stdout
         return rec if "tempo_dash.py" in cmd and int(rec["port"]) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None

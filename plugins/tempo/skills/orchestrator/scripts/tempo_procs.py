@@ -215,8 +215,9 @@ def snapshot(with_cwd=False):
         return out
     # macOS / BSD
     fmt = "pid=,ppid=,pgid=,rss=,uid=,etime=,lstart=,command="
-    base = subprocess.run(["ps", "-axww", "-o", fmt], capture_output=True, text=True).stdout
-    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,command="], capture_output=True, text=True).stdout
+    base = subprocess.run(["ps", "-axww", "-o", fmt], capture_output=True, encoding="utf-8", errors="replace").stdout
+    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,command="], capture_output=True,
+                          encoding="utf-8", errors="replace").stdout
     env_by = {}
     for line in envs.splitlines():
         f = line.split(None, 1)
@@ -233,7 +234,7 @@ def snapshot(with_cwd=False):
                     "env": env_by.get(pid, "")}
     if with_cwd and out:
         cw = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-u", str(os.getuid())],
-                            capture_output=True, text=True).stdout
+                            capture_output=True, encoding="utf-8", errors="replace").stdout
         pid = None
         for line in cw.splitlines():
             if line.startswith("p"):

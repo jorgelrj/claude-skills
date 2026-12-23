@@ -1449,7 +1449,7 @@ class Session(Base):
         self.notify["session_hold_minutes"] = 60
         self.watcher()
         d = self.worker(since=self.now(5))
-        with mock.patch.object(N, "settings_for", cached), mock.patch.object(N.time, "sleep", sleep):
+        with mock.patch.object(N, "settings_for", cached), mock.patch.object(N, "time", mock.Mock(wraps=time, sleep=sleep)):
             self.assertEqual(N.cmd_hold(d, 1), 0)
         self.assertEqual((len(looks), len(self.po())), (1, 1))
 
@@ -1474,7 +1474,7 @@ class Session(Base):
             at_look(len(sent))
 
         with mock.patch.object(N, "settings_for", REAL_SETTINGS_FOR), mock.patch.object(N.tempo_procs, "cfg", cfg), \
-                mock.patch.object(N.time, "sleep", sleep):
+                mock.patch.object(N, "time", mock.Mock(wraps=time, sleep=sleep)):
             try:
                 N.cmd_hold(d, 1)
             except Stop:
