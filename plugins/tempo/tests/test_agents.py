@@ -117,7 +117,15 @@ class QaStart(unittest.TestCase):
         for words in ("TaskStop", "<run> stop <ID>", "never the integrate's own run",
                       "agent <dir> done <agent id>", "--services-only", "git worktree remove"):
             self.assertIn(words, stop)
-        self.assertIn("void/<that head>/qa/", stop)  # else the next QA could cite the old head's evidence
+        self.assertIn("void/<that head>/", stop)  # else the next QA could cite the old head's evidence
+
+    def test_the_hard_stop_keeps_its_running_qa(self):
+        self.assertTrue(self.rule(self.qa, "- Stop a void QA.").startswith("- Stop a void QA. Not past the hard stop"))
+
+    def test_a_first_qa_is_never_cut_to_a_retest(self):
+        rule = self.rule(self.qa, "- Depth after a void QA.")
+        self.assertIn("IF the task has no logged `qa-rN.md`, THEN the next QA is a first QA", rule)
+        self.assertIn("every fix since the head of the last logged QA", rule)
 
     def test_a_stopped_docs_check_runs_again(self):
         self.assertIn("a new check for every doc whose check you stopped", self.rule(self.qa, "- Stop a void QA."))
@@ -130,12 +138,17 @@ class ReachableWrongOutcome(unittest.TestCase):
     def test_reviewers_raise_it_as_a_candidate(self):
         rules = (PLUGIN / "skills" / "review-rules" / "SKILL.md").read_text(encoding="utf-8")
         rule = next(x for x in rules.split("### 3.6 READING")[1].splitlines() if x.startswith("5. "))
-        for words in ("wrong behaviour that a user or caller can reach", "calls unwanted", "§2 candidate",
+        for words in ("wrong under every sensible reading", "calls unwanted", "stays a Set aside line", "§2 candidate",
                       "not tagged READING", "accepts the outcome for this very case"):
             self.assertIn(words, rule)
         template = PLUGIN / "skills" / "artifact-templates" / "templates" / "raw-findings.md"
         for p in (AGENTS / "reviewer.md", template):
             self.assertIn("review-rules §3.6.5", p.read_text(encoding="utf-8"), p.name)
+
+    def test_the_verifier_does_not_drop_it_for_the_criterias_silence(self):
+        text = (AGENTS / "verifier.md").read_text(encoding="utf-8")
+        rule = next(x for x in text.splitlines() if x.strip().startswith("8. A candidate whose outcome"))
+        self.assertIn("the criteria's silence is no reason to drop it", rule)
 
     def test_the_ruling_reads_the_cards_assumptions(self):
         skill = ORCHESTRATOR.read_text(encoding="utf-8")
