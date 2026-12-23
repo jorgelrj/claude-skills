@@ -678,5 +678,28 @@ def patched(cms):
         yield
 
 
+class NotUtf8(unittest.TestCase):
+    """A process with a byte that is not UTF-8 (0xE9, written as a surrogate) must not fail the process listing."""
+
+    def child(self, *args, **env):
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", *args], stdin=subprocess.PIPE,
+                             env={**os.environ, **env})
+        self.addCleanup(p.communicate)
+        return p
+
+    def test_a_process_with_such_a_byte_in_its_command_does_not_hide_the_others(self):
+        p = self.child("caf\udce9", "tail")
+        table = tempo_procs.snapshot()
+        self.assertIn(os.getpid(), table)
+        self.assertTrue(table[p.pid]["command"].endswith("tail"), table[p.pid]["command"])
+
+    def test_a_process_with_such_a_byte_in_its_environment_keeps_its_marks(self):
+        p = self.child(X="caf\udce9", TEMPO_OWNER="4242")
+        table = tempo_procs.snapshot()
+        self.assertIn(os.getpid(), table)
+        shown = 0 if os.name == "nt" else 4242  # Windows shows no environment
+        self.assertEqual(tempo_procs.marks(table[p.pid])["owner"], shown)
+
+
 if __name__ == "__main__":
     unittest.main()

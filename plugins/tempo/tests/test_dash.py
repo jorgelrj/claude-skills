@@ -1149,5 +1149,17 @@ class PageWithAStubEngine(unittest.TestCase):
         self.assertEqual(len(result.skipped), 4)
 
 
+class NotUtf8(Base):
+    def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "tempo_dash.py", "caf\udce9"],
+                             stdin=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        rec = {"pid": p.pid, "port": 1}
+        record = self.tmp / "dash.json"
+        record.write_text(json.dumps(rec))
+        with mock.patch.object(tempo_dash, "RECORD", record):
+            self.assertEqual(tempo_dash.recorded(), rec)
+
+
 if __name__ == "__main__":
     unittest.main()

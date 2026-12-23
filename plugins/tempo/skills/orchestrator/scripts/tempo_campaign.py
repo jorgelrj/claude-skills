@@ -2772,8 +2772,8 @@ def sup_alive(rec):
     if tempo_os.WINDOWS:
         return True
     try:
-        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return True
     return r.returncode == 0 and "_supervise" in r.stdout and rec["id"] in r.stdout

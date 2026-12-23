@@ -9,6 +9,7 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 
 - **Pull requests into `develop` run the whole test suite (#328).** A new workflow runs it on Linux and macOS with a pinned Python, after a check that its SQLite does not have the WAL-reset bug, as three parallel jobs per runner (`run_tests.py --part K/N`). The check is not required for merging.
 - **A resumed fleet worker is no longer dropped by a badly timed look (#328).** A resumed worker whose session wrote its state while the fleet was looking could be recorded as ABORTED and no longer watched. The fleet now takes the status and its write time from one read.
+- **One process with an odd byte no longer switches off the spawn guard on macOS (#328).** One running process with a byte that is not UTF-8 in its command or environment made TEMPO's process listing fail, and the spawn guard then let every command through. Such a byte is now replaced and every process is listed.
 
 ## Campaign sessions that close while a PR waits on its merge, rulings before QA, and stricter review findings (0.53.1)
 

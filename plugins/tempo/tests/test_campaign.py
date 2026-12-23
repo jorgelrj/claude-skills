@@ -5889,5 +5889,13 @@ class ResumeStopped(Base):
         self.assertEqual(self.rec(), before)
 
 
+class NotUtf8(Base):
+    def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "_supervise", "C-1", "caf\udce9"],
+                             stdin=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.assertTrue(tc.sup_alive({"supervisor_pid": p.pid, "id": "C-1"}))
+
+
 if __name__ == "__main__":
     unittest.main()
