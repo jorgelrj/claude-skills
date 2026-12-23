@@ -1901,7 +1901,8 @@ def stop_for_jorge(rec, st, ended=False, again=False):
     it (wake recorded `answered` for this question, or a RELAUNCH) is on its way and is never reported over.
     again: the answered question is still open and the run that had it ended: report it again all the same."""
     line = wait_text(rec, st)
-    reason = line + (" (session ended; the answer starts a new one)" if ended else "")
+    # a PR wait asks nothing: its line already says that `resume` picks it up
+    reason = line + (" (session ended; the answer starts a new one)" if ended and not pr_wait(st) else "")
     q = asked(st)
     with Locked(rec["key"]):
         cur = load(rec["key"])
@@ -1916,6 +1917,28 @@ def stop_for_jorge(rec, st, ended=False, again=False):
             tempo_notify.unsilence(folder)
     tell(cur, "WAITING", line)
     return cur
+
+
+def close_parked(rec, question):
+    """End the idle hc or tmux session of a worker whose PR only waits on a merge or a review (#325), and close its
+    space: nothing runs in it, and `resume KEY` starts a new session on the same task. Under the record's lock, on the
+    record and the session as they are now: one that was answered, resumed or stopped meanwhile, or that works or
+    shows a dialog, stays open. Whether it ended the session."""
+    with Locked(rec["key"]):
+        cur = load(rec["key"])
+        if (cur is None or cur.get("status") != "WAITING" or cur.get("stop") or cur.get("answered") == question
+                or cur.get("run_id") != rec.get("run_id")):
+            return False
+        b = backend_of(cur)
+        try:
+            if b.probe(cur).get("status") not in ("idle", "done"):
+                return False
+            b.end(cur)
+        except NotOurs as e:
+            log(rec["key"], f"left the session alone: {e}")
+            return False
+    log(rec["key"], "closed the session: its PR waits on a merge or a review")
+    return True
 
 
 def unanswered(rec, st):
@@ -2391,7 +2414,10 @@ def _session_step(rec):
         tell(rec, "STALLED", rec["reason"])
         return None
     if question and rec.get("answered") != question:
-        stop_for_jorge(rec, st)  # under the lock: an answer that came in during this step is not reported over
+        parked = rec["status"] == "WAITING"  # reported by an earlier step: the turn that parked it had time to end
+        rec = stop_for_jorge(rec, st)  # under the lock: an answer that came in during this step is not reported over
+        if parked and pr_wait(st) and close_parked(rec, question):
+            return 0  # the next step reads the session as ended
         return poll_seconds(rec)
     if p.get("status") == "blocked":
         if rec.get("limit_wake") and rec["status"] == "BLOCKED":
@@ -3090,7 +3116,10 @@ def cmd_status(a):
         for x in pr_lines(looks):
             print(x)
         print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
-        print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {backend_of(rec).attach(rec)}")
+        runs = rec.get("runs") or []
+        ended = rec["backend"] != "headless" and runs and runs[-1].get("end")  # no terminal is left to attach to
+        attach = f"claude --resume {rec.get('session_id')}  (its session ended)" if ended else backend_of(rec).attach(rec)
+        print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {attach}")
         print(f"  request: {rec['request'][:300]}")
         if rec.get("after"):
             print(f"  after: {', '.join(rec['after'])}")

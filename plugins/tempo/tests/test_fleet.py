@@ -5083,6 +5083,79 @@ class StateMachine(Base):
         tempo_fleet.tick(tempo_fleet.load("K-1"))
         self.assertEqual(tempo_fleet.load("K-1")["status"], "RUNNING")
 
+    def parked_on_merge(self, next_="CI-WAIT: green, waiting on merge", **fields):
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", next_)
+        (d / "pr.md").write_text("# PR\n")
+        self.state("wait", d, "pr.md")
+        return d, self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": 1}], **fields)
+
+    def step(self):
+        return tempo_fleet.tick(tempo_fleet.load("K-1"))
+
+    def test_a_worker_parked_on_its_merge_closes_its_session_and_space_and_resumes_in_a_new_one(self):
+        self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
+        self.term()
+        for next_ in ("CI-WAIT: green, waiting on merge", "CI-WAIT: changes requested by bo, waiting on their re-review"):
+            with self.subTest(next_):
+                shutil.rmtree(self.repo / ".tempo", True)
+                self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
+                self.term()
+                self.parked_on_merge(next_, space="sp1")
+                self.step()
+                self.assertIn("t1", self.hc()["terms"])  # the turn that parked it may still be ending
+                self.assertEqual(self.step(), 0)
+                self.assertNotIn("t1", self.hc()["terms"])
+                self.assertEqual(self.herdr()["closed"], ["sp1"])
+                before = tempo_fleet.load("K-1")
+                self.assertIsNone(self.step())  # nothing left to supervise
+                rec = tempo_fleet.load("K-1")
+                self.assertEqual((rec["status"], rec["reason"], rec["moves"]), ("WAITING", before["reason"], before["moves"]))
+                self.assertNotIn("the answer starts a new one", rec["reason"])
+                self.assertIn("claude --resume sid", self.fleet("status", "K-1"))
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
+            tempo_fleet.main(["resume", "K-1"])
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001"))
+
+    def test_a_tmux_worker_parked_on_its_merge_closes_its_session(self):
+        with mock.patch.object(tempo_fleet.Tmux, "probe", return_value={"alive": True, "status": "idle", "turn": None}), \
+                mock.patch.object(tempo_fleet.Tmux, "end") as end:
+            self.parked_on_merge(backend="tmux")
+            self.step()
+            end.assert_not_called()
+            self.step()
+            end.assert_called_once()
+
+    def test_a_parked_session_that_works_shows_a_dialog_or_was_resumed_stays_open(self):
+        d, _ = self.parked_on_merge(status="WAITING")
+        for status in ("working", "blocked"):
+            self.term(status=status)
+            self.step()
+            self.assertIn("t1", self.hc()["terms"], status)
+        self.term()
+        rec = tempo_fleet.load("K-1")
+        q = tempo_fleet.asked(tempo_fleet.task_state(rec))
+        for fields in ({"answered": q}, {"status": "RUNNING"}, {"stop": True}, {"run_id": "run2"}):
+            tempo_fleet._save({**rec, **fields})
+            self.assertFalse(tempo_fleet.close_parked(rec, q), fields)
+            self.assertIn("t1", self.hc()["terms"], fields)
+
+    def test_a_worker_with_a_question_or_at_its_ci_watch_keeps_its_session(self):
+        self.term()
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        self.record(terminal="t1", task="T-001", task_dir=str(d))
+        for _ in range(3):
+            self.step()
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "CI-WAIT")
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        for _ in range(3):
+            self.step()
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+        self.assertIn("t1", self.hc()["terms"])
+
     def test_a_headless_green_pr_waiting_on_its_merge_is_watched_until_it_merges(self):
         d = self.task("K-1")
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7",
