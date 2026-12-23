@@ -5154,6 +5154,55 @@ class StateMachine(Base):
         self.assertFalse(self.open_terms())
         self.assertEqual(self.herdr()["closed"], ["sp1"])
 
+    def test_a_close_whose_check_gets_no_answer_still_counts_as_the_fleets(self):
+        d = self.park_in_space()
+        probe, n = tempo_fleet.Hc.probe, []
+
+        def third_fails(b, rec):  # the step's look, the one before the close, the one after it
+            n.append(1)
+            if len(n) == 3:
+                raise tempo_fleet.Unreachable("server busy")
+            return probe(b, rec)
+        with mock.patch.object(tempo_fleet.Hc, "probe", third_fails):
+            self.step()
+        self.assertFalse(self.open_terms())
+        self.assertGreater(self.step(), 0)  # still supervised
+        self.assertTrue(tempo_fleet.load("K-1")["runs"][-1]["end"])
+        self.state("wait", d, "--clear")
+        self.state("set", d, "--stage", "DONE")
+        self.assertIsNone(self.step())
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
+        self.assertIn("claude --resume sid", self.fleet("status", "K-1"))
+
+    def test_a_closed_worker_that_parked_for_a_pause_by_hand_is_paused_and_resumed(self):
+        d = self.park_in_space()
+        self.step()
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
+            tempo_fleet.main(["pause", "K-1"])
+        self.state("wait", d, "--clear")
+        st = json.loads((d / "state.json").read_text())
+        st["paused"] = {"pause": tempo_fleet.load("K-1")["pause"]["at"]}  # what `tempo_state.py pause` leaves
+        (d / "state.json").write_text(json.dumps(st))
+        self.step()
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "PAUSED")
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
+            tempo_fleet.main(["resume", "K-1"])
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "RELAUNCH")
+
+    def test_a_step_never_takes_back_the_time_an_answer_wrote(self):
+        self.term()
+        self.record(terminal="t1", last_working=1, runs=[{"start": 1, "turns": 4}])
+        probe = tempo_fleet.Hc.probe
+
+        def answered_meanwhile(b, rec):
+            out = probe(b, rec)
+            tempo_fleet.update("K-1", last_working=12345.0)
+            return out
+        with mock.patch.object(tempo_fleet.Hc, "probe", answered_meanwhile), \
+                mock.patch.object(tempo_fleet, "task_state", return_value=None):
+            self.step()
+        self.assertEqual(tempo_fleet.load("K-1")["last_working"], 12345.0)
+
     def test_words_on_their_way_into_a_parked_session_are_never_lost_to_its_close(self):
         self.park_in_space()
         self.step(idle=False)

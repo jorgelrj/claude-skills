@@ -1633,6 +1633,7 @@ def finish(rec, st, claimed=False):
     if status == "DONE" and rec["backend"] in ("hc", "tmux"):
         try:
             backend_of(rec).end(rec)  # the conversation stays: claude --resume <session id>
+            rec = commit(rec, session_closed=True) or rec
         except (NotOurs, Unreachable) as e:
             log(rec["key"], f"left the session alone: {e}")
     if not claimed:
@@ -1807,6 +1808,8 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
             old = dict(cur)
             cur.update(fields)
             cur["sending"] = None
+            if not relaunch:
+                cur["session_closed"] = None  # it took the words, so it is open
             if rec.get("task"):  # a `/tempo:resume` is on its way: its `--clear` takes it off (on_clear). A new run
                 # has no queue of the old one
                 cur["wakes_due"] = 1 if relaunch else int(cur.get("wakes_due") or 0) + 1
@@ -1946,15 +1949,21 @@ def close_parked(rec, question):
                 return False
             if cur["backend"] == "tmux" and TMUX_DIALOG_RE.search("\n".join(b.read(cur, 0).splitlines()[-12:])):
                 return False  # tmux reads a dialog as idle
+            # marked first: a close whose check gets no answer still counts as ours. A live session is never read as
+            # closed for the mark alone
+            cur.update(session_closed=True, updated=now())
+            _save(cur)
             b.end(cur)
             if b.probe(cur).get("alive"):
+                cur["session_closed"] = None
+                _save(cur)
                 log(rec["key"], "could not close the parked session; trying again at the next poll")
                 return False
         except NotOurs as e:
             log(rec["key"], f"left the session alone: {e}")
+            cur["session_closed"] = None
+            _save(cur)
             return False
-        cur.update(session_closed=True, updated=now())
-        _save(cur)
     end_run(cur)
     log(rec["key"], "closed the session: its PR waits on a merge or a review")
     return True
@@ -2395,18 +2404,22 @@ def _session_step(rec):
     rec = forget_answered(rec, question)
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
-        if rec["status"] == "WAITING" and p["turn"] != runs[-1].get("turns", p["turn"]):
-            rec["last_working"] = now()  # someone used the parked session between two looks
+        # someone used the parked session between two looks. Only then: a wake may have written a newer time since
+        used = rec["status"] == "WAITING" and p["turn"] != runs[-1].get("turns", p["turn"])
         runs[-1]["turns"] = p["turn"]
-        rec = update(rec["key"], runs=runs, last_working=rec.get("last_working")) or rec
+        rec = update(rec["key"], runs=runs, **({"last_working": now()} if used else {})) or rec
     unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
     if st and st.get("status") in TASK_ENDED and not unseen:
         return finish(rec, st)
     if not p.get("alive") and rec.get("session_closed") and rec["status"] == "WAITING":
         # close_parked ended it, so its end is no stall. Keep looking: the task may go on or end outside the fleet
         # (a `/tempo:resume` by hand), and `finish` must still run then.
+        if runs and not runs[-1].get("end"):
+            rec = end_run(rec)
         if question and rec.get("answered") != question:
             stop_for_jorge(rec, st, ended=True)
+        elif not question and unwoken(rec, st):
+            park_or_wake(rec, st)
         return poll_seconds(rec)
     if not p.get("alive"):
         if no_folder(rec, st):  # this end is final: a backend that could not be asked raises Unreachable instead
