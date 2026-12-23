@@ -298,7 +298,7 @@ class Desktop(unittest.TestCase):
             self.assertIn('with title "TEMPO"', c["argv"][2])
             self.assertIn('sound name "Glass"', c["argv"][2])
         else:
-            self.assertEqual(c["argv"], ["notify-send", "TEMPO", "question"])
+            self.assertEqual(c["argv"], ["notify-send", "--", "TEMPO", "question"])
 
     @unittest.skipUnless(sys.platform == "darwin", "osascript is macOS only")
     def test_silent_has_no_sound_and_quotes_survive(self):
