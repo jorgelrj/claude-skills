@@ -5,6 +5,8 @@
     python3 plugins/tempo/tests/run_tests.py --changed       the prompt and doc tests if only prompt or doc files
                                                              changed since origin/develop, else every test
     python3 plugins/tempo/tests/run_tests.py test_state ...  these files only
+    python3 plugins/tempo/tests/run_tests.py --part 2/3      the second of three parts; each file is in exactly one
+                                                             part (CI runs the parts as jobs of their own)
 
 Each job is one test file, or one slice of a slow file, in its own process with its own HOME, TEMPO_CACHE,
 TEMPO_LOCK_DIR and temp folder. The tests are the ones `python -m unittest discover -s tests` loads. The exit code is
@@ -277,6 +279,30 @@ def from_home():
     return found
 
 
+def build_uv_scripts(root, shared):
+    """Build uv's environment of each script that names its own packages, before the jobs start. uv keeps its lock in
+    TMPDIR: the jobs share uv's cache but each has a temp folder of its own, so in an empty cache they broke each
+    other's build. A build that fails is said and changes nothing else: the tests that need it show what it does."""
+    if not shutil.which("uv"):
+        return
+    env = {**os.environ, **shared, "HOME": str(root), "USERPROFILE": str(root)}  # TMPDIR stays: runs side by side lock
+    for script in sorted(PLUGIN.rglob("*.py")):
+        try:
+            lines = script.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:  # an editor's dangling link, a folder named like a script
+            continue
+        if "# /// script" not in lines:
+            continue
+        try:
+            r = subprocess.run(["uv", "sync", "--quiet", "--script", str(script)], cwd=str(PLUGIN), env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=120)
+            why = (r.stderr.strip() or f"exit {r.returncode}") if r.returncode else None
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = str(e)
+        if why:
+            print(f"run_tests: uv did not build the environment of {script.name}, the tests go on: {why}", flush=True)
+
+
 def run_job(job, root, shared, timeout, running, stopping, fast):
     module, index, count = job
     d = root / f"{module[5:]}-{index}"
@@ -335,6 +361,7 @@ def main(argv=None):
     ap.add_argument("files", nargs="*", help="test files to run (test_state or test_state.py); default: all")
     ap.add_argument("--changed", nargs="?", const="origin/develop", metavar="BASE",
                     help="pick the files from what changed since BASE (default origin/develop)")
+    ap.add_argument("--part", metavar="K/N", help="run part K of N of the files; not with --changed")
     ap.add_argument("-j", "--jobs", type=int, default=max(2, min(8, os.cpu_count() or 2)), help="processes at once")
     ap.add_argument("--timeout", type=int, default=900, help="seconds one job may take")
     ap.add_argument("--list", action="store_true", help="say which files would run, and run nothing")
@@ -352,20 +379,35 @@ def main(argv=None):
         ap.error(f"no such test file: {', '.join(unknown)}")
     if names and a.changed:
         ap.error("give files or --changed, not both")
+    if a.part is not None:
+        m = re.fullmatch(r"(\d+)/(\d+)", a.part)
+        k, n = (int(x) for x in m.groups()) if m else (0, 0)
+        if not 1 <= k <= n:
+            ap.error(f"--part takes K/N with 1 <= K <= N, not {a.part!r}")
+        if a.changed:
+            ap.error("give --part or --changed, not both")
     if a.changed:
         chosen, why = pick(a.changed)
         print(f"run_tests: {why}", flush=True)
         fast = chosen is not None
         names = [s.split(".")[0] for s in chosen] if fast else every
     names = sorted(set(names)) or every
+    order = list(SLICES)
+
+    def rank(name):
+        return order.index(name) if name in order else len(order)
+
+    if a.part is not None:  # dealt out in SLICES order, so the slow files are spread; a file is never cut in two
+        names = sorted(sorted(names, key=lambda m: (rank(m), m))[k - 1::n])
+        if not names:
+            ap.error(f"part {a.part} holds no file")
     if a.list:
         print("\n".join(FAST if fast else names))
         return 0
 
     slices = {} if fast else SLICES
     jobs = [(m, i, slices.get(m, 1)) for m in names for i in range(slices.get(m, 1))]
-    order = list(SLICES)
-    jobs.sort(key=lambda j: order.index(j[0]) if j[0] in order else len(order))
+    jobs.sort(key=lambda j: rank(j[0]))
     stop_on_signals()
     running, stopping, done, futures, root, pool = set(), threading.Event(), [], [], None, None
     try:
@@ -373,6 +415,7 @@ def main(argv=None):
         shared = from_home()
         started = time.monotonic()
         print(f"run_tests: {len(names)} files in {len(jobs)} jobs, {a.jobs} at once", flush=True)
+        build_uv_scripts(root, shared)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs)
         for j in jobs:
             futures.append(pool.submit(run_job, j, root, shared, a.timeout, running, stopping, fast))

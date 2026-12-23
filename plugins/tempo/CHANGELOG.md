@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **Pull requests into `develop` run the whole test suite (#328).** A new workflow runs it on Linux and macOS with a pinned Python, after a check that its SQLite does not have the WAL-reset bug. The check is not required for merging.
+
 ## Campaign sessions that close while a PR waits on its merge, rulings before QA, and stricter review findings (0.53.1)
 
 - **A worker that only waits on its PR's merge closes its session and its Herdr space (#325).** Only a DONE worker's session was ended, so in a campaign with stacked delivery every finished node kept a space open until the end of the run. Once an hc or tmux worker is parked on a merge, an approval or a re-review and its session sat idle for two minutes, the fleet closes both. The worker stays WAITING, and `resume` starts a new session on the same task. `status <KEY>` prints `claude --resume <session id>` for a session it closed, in place of a terminal that is gone. A worker with a question, a dialog, a running CI watch or more than one open PR keeps its session, and a space where you opened another tab stays.

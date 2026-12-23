@@ -131,6 +131,135 @@ class Run(Runner):
         self.assertIn("FAILED (1 problems)", out)
 
 
+class Parts(Runner):
+    """`--part K/N` runs one of N parts of the chosen files; CI runs the parts as jobs of their own."""
+
+    NAMES = ("test_a", "test_b", "test_c", "test_ci")
+
+    def setUp(self):
+        super().setUp()
+        self.env["RAN"] = str(self.root / "ran.txt")
+
+    def suite(self, name, tests, body="pass", top=""):
+        """A test file of `tests` tests, each of which notes its id in $RAN."""
+        self.write(name, "import os, unittest\n\n\nclass T(unittest.TestCase):\n    pass\n\n\n"
+                         "def note(self):\n    with open(os.environ['RAN'], 'a') as f:\n"
+                         f"        f.write(self.id() + '\\n')\n    {body}\n\n\n{top}"
+                         f"for i in range({tests}):\n    setattr(T, f'test_{{i}}', note)\n")
+
+    def ran(self):
+        p = self.root / "ran.txt"
+        ids = p.read_text().split() if p.exists() else []
+        p.unlink(missing_ok=True)
+        return sorted(ids)
+
+    def test_the_parts_run_every_test_once(self):
+        for name in self.NAMES:
+            self.suite(name, 5 if name == "test_ci" else 2)  # SLICES cuts test_ci in 3
+        each = []
+        for k in (1, 2, 3):
+            code, out = self.run_on("--part", f"{k}/3")
+            self.assertEqual(code, 0, out)
+            each += self.ran()
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        whole = self.ran()
+        self.assertEqual(len(whole), 11)
+        self.assertEqual(sorted(each), whole)
+
+    def test_a_part_fails_on_a_failing_test_and_on_a_lost_one(self):
+        # test_ci comes first, as SLICES names it: part 1 of 2 is test_ci and test_b, part 2 is test_a
+        self.suite("test_a", 1, body="self.fail('in part two')")
+        self.suite("test_b", 1)
+        self.suite("test_ci", 5)
+        code, out = self.run_on("--part", "2/2")
+        self.assertEqual(code, 1, out)
+        self.assertIn("in part two", out)
+        code, out = self.run_on("--part", "1/2")
+        self.assertEqual(code, 0, out)
+        self.suite("test_ci", "5 - ('ci-1' in os.environ['TEMPO_CACHE'])")  # its slice 1 loads one test fewer
+        code, out = self.run_on("--part", "1/2")
+        self.assertEqual(code, 1, out)
+        self.assertIn("its slices ran", out)
+
+    def test_the_parts_of_the_real_suite_are_the_whole_suite(self):
+        def listed(*args):
+            r = subprocess.run([sys.executable, str(HERE / "run_tests.py"), *args, "--list"], capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout.split()
+
+        whole = sorted(listed())
+        for n in range(1, 5):
+            names = [x for k in range(1, n + 1) for x in listed("--part", f"{k}/{n}")]
+            self.assertEqual(sorted(names), whole, n)
+
+    def test_a_part_that_cannot_be_is_refused(self):
+        self.suite("test_a", 1)
+        for args in (("--part", "0/3"), ("--part", "4/3"), ("--part", "x"), ("test_a", "--part", "2/2"),
+                     ("--part", "1/1", "--changed")):
+            code, out = self.run_on(*args)
+            self.assertEqual(code, 2, (args, out))
+            self.assertEqual(self.ran(), [], args)
+
+
+class UvScripts(Runner):
+    """The environments of the scripts that name their own packages are built before the jobs, which share uv's cache
+    but not its lock: built by several jobs at once in an empty cache, they break each other."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.root / "ran.txt"
+        self.env["RAN"] = str(self.log)
+        (self.root / "scripts").mkdir()
+        self.script = self.root / "scripts" / "tool.py"
+        self.script.write_text("#!/usr/bin/env python3\n# /// script\n# dependencies = []\n# ///\n", encoding="utf-8")
+        (self.root / "scripts" / "mentions.py").write_text('BLOCK = "# /// script"\n', encoding="utf-8")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        for name in ("test_a", "test_b", "test_c"):
+            self.write(name, "import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                             "        with open(os.environ['RAN'], 'a') as f:\n            f.write('test\\n')\n")
+
+    def uv(self, sync):
+        """A stand-in for uv: `sync` is what `uv sync` does, any other command answers nothing."""
+        stub = self.bin / "uv"
+        stub.write_text('#!/bin/sh\n[ "$1" = sync ] || exit 0\necho "$*" >> "$RAN"\n' + sync + "\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+    def lines(self):
+        return self.log.read_text().splitlines()
+
+    def test_each_is_built_once_before_the_first_job(self):
+        self.uv("sleep 1\necho built >> \"$RAN\"")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), [f"sync --quiet --script {self.script}", "built", "test", "test", "test"])
+
+    def test_a_build_that_fails_is_said_and_every_test_still_runs(self):
+        self.uv("echo no network >&2\nexit 2")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines()[1:], ["test", "test", "test"])
+        self.assertIn("uv did not build the environment of tool.py, the tests go on: no network", out)
+
+    def test_a_path_that_cannot_be_read_is_passed_over(self):
+        (self.root / "scripts" / ".#tool.py").symlink_to("someone@host.123")  # an editor's lock on an unsaved file
+        (self.root / "scripts" / "folder.py").mkdir()
+        self.uv("exit 0")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), [f"sync --quiet --script {self.script}", "test", "test", "test"])
+
+    def test_without_uv_nothing_is_built_and_every_test_still_runs(self):
+        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                           if d and not shutil.which("uv", path=d))
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), ["test", "test", "test"])
+
+
 class Reads(Runner):
     """A full run fails when a prompt or doc file is read by something FAST does not name."""
 

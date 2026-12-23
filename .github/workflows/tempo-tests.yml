@@ -1,0 +1,41 @@
+name: TEMPO tests
+
+# The whole TEMPO suite, on every pull request into develop. Not required for merging.
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # One job of the whole suite takes too long on macOS: each runner runs it in three parts.
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # An exact Python from uv, so its SQLite is known: check_sqlite.py refuses one with the WAL-reset bug.
+      UV_PYTHON: "3.12.16"
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          # The uv version decides which build of that Python, and so which SQLite, is installed.
+          version: "0.13.13"
+      - name: Install the claude CLI for the panel tests
+        run: npm install -g @anthropic-ai/claude-code@2.1.357
+      - name: Check the Python's SQLite
+        run: uv run python plugins/tempo/tests/check_sqlite.py
+      - name: Run the suite
+        run: uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py --part ${{ matrix.part }}/3
