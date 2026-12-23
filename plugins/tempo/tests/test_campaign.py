@@ -35,6 +35,8 @@ REAL_RESOLVE = tc.resolve_config  # Base replaces it too
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_usage  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 PY = sys.executable
 
@@ -5514,12 +5516,8 @@ class Guard(Base):
         task = self.tmp / "other" / ".tempo" / "T-001"
         task.mkdir(parents=True)
         (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
         env = {**self.env, "TEMPO_OWNER": "4242"}
-        owner = subprocess.run([PY, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
-                               env=env).stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], env)
 
         def hook(cmd):
             return subprocess.run([PY, str(PLUGIN / "hooks" / "guard_spawn.py")], capture_output=True, text=True,

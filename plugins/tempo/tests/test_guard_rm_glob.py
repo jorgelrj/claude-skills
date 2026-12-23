@@ -14,6 +14,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
@@ -43,9 +45,7 @@ class GuardRmGlob(unittest.TestCase):
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
         (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        (self.tmp / "cache" / "sessions").mkdir(parents=True)
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
-        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 
     def test_cd_then_rm_rf_glob_is_denied_with_a_mktemp_hint_in_a_tempo_session(self):
         self.session()
