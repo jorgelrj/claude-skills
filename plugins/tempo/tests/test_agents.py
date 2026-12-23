@@ -87,6 +87,37 @@ class Overlap(unittest.TestCase):
         self.assertIn('integrate=RUNNING on <H>', self.step("3. "))
         self.assertIn("integrate=RUNNING", self.reviewer)
 
+    def test_the_stop_of_a_void_qa_does_not_wait_for_the_integrate(self):
+        self.assertIn("Stop a void QA", self.step("5. "))
+
+
+class QaStart(unittest.TestCase):
+    """QA never runs on, or holds up the fix of, a head the round is about to change (#324)."""
+
+    def setUp(self):
+        skill = ORCHESTRATOR.read_text(encoding="utf-8")
+        self.review = skill.split("### 3.10 REVIEW")[1].split("### 3.10.7 ")[0]
+        self.qa = skill.split("### 3.11 QA")[1].split("### 3.12 ")[0]
+
+    def rule(self, text, start):
+        return next(x for x in text.splitlines() if x.strip().startswith(start))
+
+    def test_set_aside_is_ruled_before_qa_starts(self):
+        self.assertIn("before QA starts", self.rule(self.review, "- Set aside."))
+        start = self.rule(self.qa, "- QA starts at once.")
+        self.assertIn("every Set aside line is ruled KEEP", start)
+        self.assertLess(start.index("rule on the §4 Set aside lines of the raw review files"),
+                        start.index("start QA and the docs checks once every line is KEEP"))
+        self.assertIn("IF a ruling is UNDO, THEN start no QA", start)
+        self.assertIn("does not hold QA", start)  # the hard stop opens no fix round, so QA must still run
+
+    def test_a_failed_round_stops_the_running_qa(self):
+        stop = self.rule(self.qa, "- Stop a void QA.")
+        self.assertIn("stop them at once, before you route the round", stop)
+        for words in ("TaskStop", "<run> stop <ID>", "never the integrate's own run",
+                      "agent <dir> done <agent id>", "--services-only", "git worktree remove"):
+            self.assertIn(words, stop)
+
 
 if __name__ == "__main__":
     unittest.main()

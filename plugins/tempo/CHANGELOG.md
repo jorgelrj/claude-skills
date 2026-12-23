@@ -7,6 +7,8 @@ The entries from 0.6.0 to 0.43.1 were moved here word for word from the README, 
 <!-- Every change adds its lines under Unreleased and leaves plugin.json alone. Promoting develop to main (scripts/promote.py) bumps the version and renames the heading. -->
 ## Unreleased
 
+- **QA no longer starts on code a Set aside ruling is about to change (#324).** With only LOW candidates, QA started together with the verifier, before the rulings. In a benchmark run two were `UNDO`, and the fixes waited about 2.5 minutes for a QA whose report no longer counted. The orchestrator now rules on the raw review files first and starts no QA on an `UNDO`. When the verifier fails a round while QA or the docs checks run, it must stop them at once; before, it was allowed to but could also wait.
+
 ## Tickets claimed at the start of a batch, stopped campaigns that resume, alerts held while you watch, reviewer verdicts in CI-WAIT, and fewer permission prompts (0.53.0)
 
 - **A campaign or fleet claims its tickets at the start (#282).** Only a started node's ticket was assigned and moved, so queued ones and sub-tasks looked free to pick. Where a tracker's `sync:` is set, `start` now claims every node's ticket and its open sub-tasks (GitHub: sub-issues) at once: assigned to you, moved to `sync.start`. One already under way or done is left, one assigned to someone else is left with a `WARN:`, and a plan node's is not claimed. A resume of a stopped campaign and a replan that adds nodes do the same. `skip`, `stop` and `replan` name what is still claimed, and the new `unclaim` (campaign and fleet) gives each ticket back its old status and drops the assignee.
