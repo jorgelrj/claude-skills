@@ -63,8 +63,14 @@ const CAMPAIGN = {
 
 const RUN = { command: 'tempo:panel', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
+// `dash` gives dash.json, naming the panel's own script as `script`; `fails` makes `list` end with that stderr.
+type Extra = { dash?: (script: string) => object; fails?: () => string; fetched?: string[] }
+// The version of the panel's own plugin.json.
+const VERSION = '9.9.9'
+
 // Stands for the engine: the scripts are there, no dashboard runs, and tempo_dash.py answers from canned JSON.
-function engine(on: On, runs: string[][], status: (string | undefined)[], scripts = true, list: () => unknown = () => LIST, sent: string[] = [], env: Record<string, string> = {}): MockClock {
+function engine(on: On, runs: string[][], status: (string | undefined)[], scripts = true, list: () => unknown = () => LIST, sent: string[] = [], env: Record<string, string> = {}, extra: Extra = {}): MockClock {
+  let script = ''
   const clock = mock.clock(on, { now: 1_000_000 })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__tempo__${e.name}` } }))
@@ -85,13 +91,25 @@ function engine(on: On, runs: string[][], status: (string | undefined)[], script
   on('session.root', () => ({ value: root }))
   on('env.get', (_, e) => ({ value: env[e.name] }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '1' } }))
-  on('fs.stat', (_, e) => (scripts || !String(e.path).endsWith('tempo_dash.py')
-    ? { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }
-    : { deny: 'ENOENT' }))
-  on('fs.read', () => ({ deny: 'ENOENT' }))
+  on('fs.stat', (_, e) => {
+    if (String(e.path).endsWith('tempo_dash.py')) script = String(e.path)
+    return scripts || !String(e.path).endsWith('tempo_dash.py')
+      ? { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false } }
+      : { deny: 'ENOENT' }
+  })
+  on('fs.read', (_, e) => {
+    if (String(e.path).endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ name: 'tempo', version: VERSION }) }
+    return extra.dash && String(e.path).endsWith('/dash.json') ? { value: JSON.stringify(extra.dash(script)) } : { deny: 'ENOENT' }
+  })
+  on('http.fetch', (_, e) => {
+    extra.fetched?.push(String(e.url))
+    return { value: { ok: true, status: 200, headers: {}, text: JSON.stringify(e.url.endsWith('/api/tasks') ? list() : NO_CAMPAIGN) } }
+  })
   campaigns = NO_CAMPAIGN
   on('process.run', (_, e) => {
     runs.push([...e.argv].slice(2))
+    const stderr = e.argv.includes('list') ? extra.fails?.() : undefined
+    if (stderr) return { value: { exitCode: 5, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
     const out = e.argv.includes('prs') ? PRS : e.argv.includes('campaigns') ? campaigns : list()
     return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -569,3 +587,55 @@ test('a list with no task at all keeps the all-projects empty text and no hidden
   expect(await ui.find({ type: 'Text', text: /other projects/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('no note for a stop of a task whose owners hold this session', async ($, on) => {
+  const sent: string[] = []
+  const running = { ...LIST.tasks[1]!, owners: [7, 1] }
+  const other = { ...LIST.tasks[1]!, tag: 'm00000000001', task: 'T-3', dir: '/r/.tempo/T-3', owners: [7] }
+  const waits = (t: typeof running) => ({ ...t, section: 'needs', reason: 'waiting on you: esc-2.md', state: { ...t.state, status: 'WAITING-ON-JORGE' } })
+  let body: unknown = { ...LIST, tasks: [running, other] }
+  const clock = engine(on, [], [], true, () => body, sent)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  body = { ...LIST, tasks: [waits(running), waits(other)] }
+  await clock.advance(20_000)
+  expect(sent).toEqual(['r/T-3 waits on you: waiting on you: esc-2.md'])
+})
+
+test("a list that fails shows the script's last error line", async ($, on) => {
+  const fails = () => 'Traceback (most recent call last):\n  File "x"\nNOT IMPORTED: /r: run tempo_state.py db import-files\n'
+  const clock = engine(on, [], [], true, () => LIST, [], {}, { fails })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await $.command.run(RUN)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Read failed/ }))?.text).toBe('Read failed: NOT IMPORTED: /r: run tempo_state.py db import-files')
+  await ui.unmount()
+})
+
+test("the dashboard's port is used when its script and version are this panel's own", async ($, on) => {
+  const runs: string[][] = []
+  const fetched: string[] = []
+  const clock = engine(on, runs, [], true, () => LIST, [], {}, { dash: script => ({ port: 4399, script, version: VERSION }), fetched })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect(fetched).toEqual(['http://127.0.0.1:4399/api/tasks', 'http://127.0.0.1:4399/api/campaigns'])
+  expect(runs).toEqual([])
+})
+
+for (const [name, record] of [
+  ['another script', () => ({ port: 4399, script: '/other/tempo/skills/orchestrator/scripts/tempo_dash.py', version: VERSION })],
+  ['no script, as an older server wrote it', () => ({ port: 4399 })],
+  ['another version', (script: string) => ({ port: 4399, script, version: '9.9.8' })],
+  ['no version', (script: string) => ({ port: 4399, script })],
+] as const) {
+  test(`the port of a server of ${name} is not used`, async ($, on) => {
+    const runs: string[][] = []
+    const fetched: string[] = []
+    const clock = engine(on, runs, [], true, () => LIST, [], {}, { dash: record, fetched })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await clock.settle()
+    expect(fetched).toEqual([])
+    expect(runs[0]).toEqual(['list', '--json', '--lite'])
+  })
+}

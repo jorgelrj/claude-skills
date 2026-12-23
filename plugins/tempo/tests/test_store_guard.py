@@ -237,7 +237,7 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_audit.py": 3,
     "skills/orchestrator/scripts/tempo_branches.py": 3,
     "skills/orchestrator/scripts/tempo_campaign.py": 1,
-    "skills/orchestrator/scripts/tempo_dash.py": 11,
+    "skills/orchestrator/scripts/tempo_dash.py": 3,
     "skills/orchestrator/scripts/tempo_fleet.py": 3,
     "skills/orchestrator/scripts/tempo_inv.py": 1,
     "skills/orchestrator/scripts/tempo_notify.py": 5,
@@ -247,10 +247,6 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_stale.py": 1,
     "skills/orchestrator/scripts/tempo_state.py": 33,
     "skills/orchestrator/scripts/tempo_usage.py": 1,
-    "hooks/guard_push.py": 1,
-    "hooks/guard_spawn.py": 1,
-    "hooks/guard_write.py": 1,
-    "hooks/reorient.py": 3,
 }
 
 

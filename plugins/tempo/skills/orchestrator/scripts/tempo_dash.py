@@ -20,7 +20,8 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
   campaigns [--json] [--hours N]           the /tempo:campaign campaigns, live or ended in the last N hours (24; 0: all):
            the lines of `tempo_campaign.py status`, or with --json the body of /api/campaigns. It reads only the campaign
            registry.
-  start    start the server detached from this shell, or find the one already running.
+  start    start the server detached from this shell, or find the one already running. A server of another plugin
+           version or script path is stopped first.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
            (<cache> is $TEMPO_CACHE or ~/.cache/tempo). Exit 1 when the port is taken by something else.
   stop     stop the recorded server
@@ -63,16 +64,22 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RECORD = tempo_procs.HOME_CACHE / "dash.json"
+SCRIPT = str(HERE / "tempo_dash.py")  # with VERSION, what tells this server from another install's
+try:
+    VERSION = str(json.loads((HERE.parents[2] / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"])
+except (OSError, ValueError, KeyError):
+    VERSION = ""
 SUFFIXES = (".md", ".txt", ".log", ".json", ".jsonl", ".diff")
 LIVE = ("RUNNING", "WAITING-ON-JORGE")
 # Where the templates state a verdict: the line under "## N Result" (findings, integration, qa),
 # or "- Result: X" (work report, spec rules check, repro).
 VERDICT = re.compile(r"^## \d+ Result\s*\n[-\s]*([A-Z]+(?: [A-Z]+)*)|^- Result:\s*([A-Z]+(?: [A-Z]+)*)", re.M)
 META, MODELS, SCANNED = {}, {}, [0.0]  # agent id -> metadata file, agent id -> model, time of the last scan
-OWNED = [0.0, set(), set()]  # time of the last look, folders of live sessions, folders any session registered
+OWNED = [0.0, {}, set()]  # time of the last process listing, that listing, the (pid, start) it was taken for
 CRITERION = re.compile(r"^- \[?((?:AC|DW)-[\w.-]+?)\]?:?\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b", re.M)
 QA_REPORT = re.compile(r"^qa(?:-joint)?-r(\d+)\.md$")
 CLOSED = ("MERGED", "CLOSED")
@@ -97,30 +104,14 @@ def text(p, root=None, tail=False, cap=512 * 1024):
 
 
 def load_state(d):
+    """The state of the task in `d`, or None when it has none. BadState when there is one that cannot be read."""
     for again in (True, False):
         try:
-            return json.loads(text(d / "state.json", d))
-        except ValueError:  # read mid-write: plugin versions before 0.22.0 did not write it atomically
-            if again:
-                time.sleep(0.05)
-        except OSError:
-            break
-    return None
-
-
-def events(d):
-    """The parsed lines of events.jsonl, or None when the task has none."""
-    try:
-        lines = text(d / "events.jsonl", d, tail=True, cap=8 << 20).splitlines()
-    except OSError:
-        return None
-    out = []
-    for line in lines:
-        try:
-            out.append(json.loads(line))
-        except ValueError:
-            continue  # a line still being written
-    return [e for e in out if isinstance(e, dict)]
+            return tempo_state.read(d)
+        except tempo_state.BadState as e:
+            if not (again and isinstance(e.__cause__, ValueError)):
+                raise
+            time.sleep(0.05)  # read mid-write: plugin versions before 0.22.0 did not write it atomically
 
 
 HIDDEN = ("procs.json", "procs.log", "procs")  # the ledger, the teardown log, the service logs: all hold command lines
@@ -154,20 +145,21 @@ def inside(d, rel):
 
 
 def owned():
-    """Task folders whose Claude Code session is alive, and those any session registered. A resumed task
-    has a new session, so the pid in .claim says nothing. One process listing every 10 s."""
-    if time.time() - OWNED[0] > 10:
-        table, live, known = tempo_procs.snapshot(), set(), set()
-        for f in (tempo_procs.SESSIONS.glob("*.json") if tempo_procs.SESSIONS.exists() else []):
-            try:
-                dirs = {str(x) for x in json.loads(f.read_text(encoding="utf-8"))}
-            except (OSError, ValueError, TypeError):
-                continue
-            known |= dirs
-            if f.stem.isdigit() and tempo_procs.is_claude(int(f.stem), table):
-                live |= dirs
-        OWNED[:] = [time.time(), live, known]
-    return OWNED[1], OWNED[2]
+    """({task folder: the pids of the live Claude sessions that registered it}, the folders any session registered).
+    A resumed task has a new session, so the pid in .claim says nothing. The sessions are read at each call; the
+    processes are listed once every 10 s, and again for a session that registered since."""
+    sessions = tempo_state.sessions()
+    seen = {(x["pid"], x["start"]) for x in sessions}
+    if time.time() - OWNED[0] > 10 or not seen <= OWNED[2]:
+        OWNED[:] = [time.time(), tempo_procs.snapshot(), seen]
+    table, live, known = OWNED[1], {}, set()
+    for session in sessions:
+        dirs, pid = set(session["dirs"]), session["pid"]
+        known |= dirs
+        if tempo_procs.is_claude(pid, table) and tempo_procs.alive(pid, session["start"], table):
+            for d in dirs:
+                live.setdefault(d, set()).add(pid)
+    return live, known
 
 
 def model(aid):
@@ -231,7 +223,7 @@ def procs(d):
     return [{"label": r.get("label"), "pid": r.get("pid"),
              "alive": not r.get("stopped") and tempo_procs.alive(r.get("pid")),
              "started": r.get("started_at"), "stopped": r.get("stopped"), "log": r.get("log")}
-            for r in tempo_procs.load_ledger(d)]
+            for r in tempo_state.procs(d)]
 
 
 def results(d):
@@ -413,23 +405,24 @@ def review_debt(st):
     return owed
 
 
-def task(d, st, mtime, lite=False, cache=None):
-    evs = events(d)
+def task(d, st, mtime, lite=False, cache=None, owned_=None):
+    evs = tempo_state.events(d)
     w = st.get("waiting")
     wf = (inside(d, w) or inside(d, Path(w).name)) if w else None  # a bare name, or a path that ends in it
     try:
         qa = [x for x in text(d / "qa/progress.md", d, tail=True, cap=65536).splitlines() if x.strip()]
     except OSError:
         qa = []
-    live_, known = owned()
-    alive = True if str(d) in live_ else False if str(d) in known or (d / ".claim").exists() else None
+    live_, known = owned() if owned_ is None else owned_
+    owners = sorted(live_.get(str(d), ()))
+    alive = True if owners else False if str(d) in known or (d / ".claim").exists() else None
     cache = live_cache() if cache is None else cache
     looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
     crit = criteria(d)
     debt = review_debt(st)
     section, reason, issues = judge(st, alive, crit, looks, debt)
     out = {"tag": tempo_procs.tag(d), "task": d.name, "dir": str(d), "checkout": d.parent.parent.name,
-           "mtime": mtime, "alive": alive, "state": st,
+           "mtime": mtime, "alive": alive, "owners": owners, "state": st,
            "agents": agents(st, evs, lite), "runs": runs(evs), "procs": [] if lite else procs(d),
            "waiting_text": "\n".join(text(wf).splitlines()[:30]) if wf else None,
            "qa_progress": qa[-1] if qa else None, "results": results(d), "files": [] if lite else files(d),
@@ -441,27 +434,30 @@ def task(d, st, mtime, lite=False, cache=None):
 
 
 def tasks(roots, hours, lite=False, unreadable=None, registered=True):
-    """The tasks to show. A folder whose state.json exists but cannot be read goes to `unreadable` (a list the caller
+    """The tasks to show. A folder whose state exists but cannot be read goes to `unreadable` (a list the caller
     passes) as {dir, why}, never into the list and never breaking it. registered=False leaves out the machine's
     registry: only the roots' tasks (and their children)."""
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
-    out, bad, cache = {}, {}, live_cache()
+    out, bad, cache, sessions = {}, {}, live_cache(), None
     while queue:
         c, forced = queue.pop(0)
         try:  # one broken folder never breaks the list
             d = Path(c).resolve()
             if str(d) in out or str(d) in bad:
                 continue
-            st = load_state(d)
-            if st is None or not isinstance(st, dict):
-                if (d / "state.json").exists():
-                    bad[str(d)] = "state.json cannot be read as JSON" if st is None else "state.json is not an object"
+            try:
+                st = load_state(d)
+            except tempo_state.BadState as e:
+                bad[str(d)] = e.why
                 continue
-            mtime = (d / "state.json").stat().st_mtime
+            if st is None:
+                continue
+            mtime = st.written
             if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
-                out[str(d)] = task(d, st, mtime, lite, cache)
+                sessions = sessions or owned()  # asked here, so a failed process listing is this task's error
+                out[str(d)] = task(d, st, mtime, lite, cache, sessions)
                 queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
@@ -694,21 +690,65 @@ def answers(port):
         return False
 
 
+# A Python, then this script; the group holds the text after its name. A path may hold blanks.
+SERVER = re.compile(r"""(?:^|[\s\\/"'])(?:python|pypy)[\w.]*["']?\s(?:.*?[\s\\/"'])?tempo_dash\.py["']?(?=\s|$)(.*)""",
+                    re.I | re.S)
+# That text is matched as printed, never split: the printed line has lost the borders of its words.
+SERVE = re.compile(r"""\s*["']?(?:-.*?\s["']?)?serve["']?(?=\s|$)""", re.S)
+PORT = re.compile(r"""(?:^|\s)["']?--p(?:o(?:rt?)?)?(?:=|["']?\s+)["']?(\d+)["']?(?=\s|$)""")
+
+
+def serving(rec):
+    """True when the recorded pid runs this script's `serve` on the recorded port, in this or an older version, in any
+    form of the command. A pid may have been reused, and a command that only names the file is no server."""
+    pid, port = int(rec["pid"]), int(rec["port"])
+    cmd = (tempo_procs.snapshot().get(pid) or {}).get("command", "") if tempo_os.WINDOWS else \
+        subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, encoding="utf-8",
+                       errors="replace").stdout
+    found = SERVER.search(cmd)
+    if not found or not SERVE.match(found.group(1)):
+        return False
+    ports = [int(p) for p in PORT.findall(found.group(1))]
+    return port in ports if ports else port == 4310
+
+
 def recorded():
-    """dash.json, when its pid still is a dashboard server (the pid may have been reused); else None."""
+    """dash.json, when its pid is a dashboard server (serving) and its port answers; else None. Only such a process is
+    ever signalled."""
     try:
         rec = json.loads(RECORD.read_text(encoding="utf-8"))
-        cmd = (tempo_procs.snapshot().get(int(rec["pid"])) or {}).get("command", "") if tempo_os.WINDOWS else \
-            subprocess.run(["ps", "-o", "command=", "-p", str(int(rec["pid"]))], capture_output=True,
-                           encoding="utf-8", errors="replace").stdout
-        return rec if "tempo_dash.py" in cmd and int(rec["port"]) else None
-    except (OSError, ValueError, KeyError, TypeError):
+        return rec if serving(rec) and answers(int(rec["port"])) else None
+    except (OSError, OverflowError, ValueError, KeyError, TypeError):
         return None
+
+
+def own(rec):
+    return rec.get("script") == SCRIPT and rec.get("version") == VERSION
+
+
+def replace_server(rec):
+    """Stop the recorded server of another plugin version or script path, and wait until its port is free."""
+    for force in (False, True):
+        if force and not serving(rec):  # it ended and another program holds the port, or the pid is another's now
+            break
+        tempo_os.kill(rec["pid"], force=force)
+        for _ in range(50):
+            if not answers(rec["port"]):
+                break
+            time.sleep(0.1)
+        if not answers(rec["port"]):
+            break
+    RECORD.unlink(missing_ok=True)
 
 
 def start(port, roots, hosts=()):
     rec = recorded()
-    if rec and answers(rec["port"]):
+    if not rec:
+        RECORD.unlink(missing_ok=True)  # it names no server
+    elif not own(rec):
+        replace_server(rec)  # one that stays on this port is reported as any other holder of it
+        rec = None
+    if rec:
         print(url(rec["port"]))
         return 0
     if answers(port):
@@ -726,7 +766,7 @@ def start(port, roots, hosts=()):
     end = time.monotonic() + 10
     while time.monotonic() < end:
         rec = recorded()  # written by the server that got the port: ours, or a start that ran at the same moment
-        if rec and answers(rec["port"]):
+        if rec and own(rec):
             print(url(rec["port"]))
             return 0
         if p.poll() is not None and not answers(port):
@@ -776,7 +816,8 @@ def main(argv=None):
             sys.exit(f"tempo_dash: cannot listen on 127.0.0.1:{a.port}: {e}")
         if a.port:  # port 0 is a test or a one-off look: it never replaces the recorded server
             RECORD.parent.mkdir(parents=True, exist_ok=True)
-            RECORD.write_text(json.dumps({"pid": os.getpid(), "port": a.port, "roots": srv.roots}), encoding="utf-8")
+            RECORD.write_text(json.dumps({"pid": os.getpid(), "port": a.port, "roots": srv.roots, "script": SCRIPT,
+                                          "version": VERSION}), encoding="utf-8")
         print(url(srv.server_address[1]), flush=True)
         try:
             srv.serve_forever()
@@ -789,7 +830,9 @@ def main(argv=None):
         RECORD.unlink(missing_ok=True)
         print("DASH: stopped")
     else:
-        print(url(rec["port"]) if rec and answers(rec["port"]) else "DASH: not running")
+        if a.cmd == "stop":
+            RECORD.unlink(missing_ok=True)  # it names no server: nothing is signalled
+        print(url(rec["port"]) if rec else "DASH: not running")
     return 0
 
 

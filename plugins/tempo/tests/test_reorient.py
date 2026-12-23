@@ -138,6 +138,15 @@ class Reorient(unittest.TestCase):
         failures = [tb.strip().splitlines()[-1] for _, tb in result.errors + result.failures]
         self.assertEqual(failures, [], "the registry test fails when the tree's path holds T-001")
 
+    def test_a_broken_state_is_skipped_beside_a_good_one(self):
+        self.task("T-002", "BUILD")
+        broken = self.repo / ".tempo" / "T-001"
+        broken.mkdir(parents=True)
+        (broken / "state.json").write_text("[1]")
+        text = self.context(self.run_hook())
+        self.assertIn("T-002", text)
+        self.assertNotIn("T-001", text)
+
     def test_bad_input_and_broken_state_print_nothing(self):
         d = self.repo / ".tempo" / "T-001"
         d.mkdir(parents=True)

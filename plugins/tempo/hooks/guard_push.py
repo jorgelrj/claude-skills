@@ -362,11 +362,12 @@ def tempo_bases():
     """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session."""
     sys.path.insert(0, SCRIPTS)
     import tempo_procs
+    import tempo_state
     owner = tempo_procs.find_owner()
-    f = tempo_procs.SESSIONS / f"{owner}.json"
-    if not owner or not f.exists():
+    mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), None) if owner else None
+    if mine is None:
         return None
-    states = [s for st, s in map(tempo_procs.task_status, json.loads(f.read_text(encoding="utf-8")))
+    states = [s for st, s in map(tempo_procs.task_status, mine)
               if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
     return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
 

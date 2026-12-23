@@ -102,13 +102,14 @@ async function cacheDir($: Shell): Promise<string> {
   return (await $.env.get('TEMPO_CACHE')) || `${await $.env.get('HOME')}/.cache/tempo`
 }
 
-// The task folders this Claude session runs (tempo_procs.py's sessions registry), so a stop it raises itself is not
+// The folders of the listed tasks whose `owners` holds this Claude session's pid, so a stop it raises itself is not
 // notified twice.
-async function owned($: Shell): Promise<Set<string>> {
+async function owned($: Shell, body: unknown): Promise<Set<string>> {
   try {
-    const env = await $.process.hookEnv()
-    const dirs = JSON.parse(await $.fs.read(`${await cacheDir($)}/sessions/${env.CLAUDE_PID}.json`))
-    return new Set((Array.isArray(dirs) ? dirs : []).map(d => String(d).replace(/\/+$/, '')))
+    const pid = Number((await $.process.hookEnv()).CLAUDE_PID)
+    const rows = (body as { tasks?: { dir?: unknown; owners?: unknown }[] }).tasks ?? []
+    const mine = rows.filter(t => Array.isArray(t.owners) && t.owners.includes(pid))
+    return new Set(mine.map(t => String(t.dir).replace(/\/+$/, '')))
   } catch {
     return new Set()
   }
@@ -143,11 +144,19 @@ async function sessionFolder($: Shell): Promise<string> {
   }
 }
 
-// The dashboard's /api/tasks (or /api/campaigns) when its server runs (one read for every session), else null.
+// The version in this plugin's manifest, read at each use: a checkout changes it in place.
+async function ownVersion($: Shell): Promise<string> {
+  return String(JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)).version)
+}
+
+// The dashboard's /api/tasks (or /api/campaigns) when a server of this panel's own tempo_dash.py and version runs (one
+// read for every session), else null: another install's or version's server may answer in another shape.
 async function fromDashboard($: Shell, path = '/api/tasks'): Promise<unknown | null> {
   try {
-    const port = Number(JSON.parse(await $.fs.read(`${await cacheDir($)}/dash.json`)).port)
-    if (!port) return null
+    const rec = JSON.parse(await $.fs.read(`${await cacheDir($)}/dash.json`))
+    const port = Number(rec.port)
+    if (!port || typeof rec.script !== 'string' || (await real($, rec.script)) !== (await real($, run.script))) return null
+    if (rec.version !== (await ownVersion($))) return null
     const r = await $.http.fetch(`http://127.0.0.1:${port}${path}`, { timeoutMs: 10_000 })
     return r.ok ? JSON.parse(r.text) : null
   } catch {
@@ -202,7 +211,7 @@ async function refresh($: Shell) {
     for (const t of tasks) if (t.repo) t.repo = await real($, t.repo)
     const here = await sessionFolder($)
     const now = Math.floor((await $.clock.now()) / 1000)
-    for (const n of notes(prev, tasks, await owned($))) {
+    for (const n of notes(prev, tasks, await owned($, body))) {
       void $.ui.notify(n.text, { title: TITLE, key: `tempo-${n.key}` }).catch(() => undefined)
     }
     prev = seenOf(tasks)

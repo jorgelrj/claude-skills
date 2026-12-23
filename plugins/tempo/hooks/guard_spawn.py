@@ -927,11 +927,10 @@ def main():
                 return 0
         sys.path.insert(0, SCRIPTS)
         import tempo_procs
+        import tempo_state
         owner = tempo_procs.find_owner()
-        f = tempo_procs.SESSIONS / f"{owner}.json"
-        if not owner or not f.exists():
-            return 0
-        open_tasks = [d for d in json.loads(f.read_text(encoding="utf-8"))
+        mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), []) if owner else []
+        open_tasks = [d for d in mine
                       if tempo_procs.task_status(d)[0] not in tempo_procs.ENDED | {"GONE"}]
         if not open_tasks:
             return 0
