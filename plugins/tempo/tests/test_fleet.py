@@ -5088,58 +5088,141 @@ class StateMachine(Base):
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", next_)
         (d / "pr.md").write_text("# PR\n")
         self.state("wait", d, "pr.md")
-        return d, self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": 1}], **fields)
+        return d, self.record(terminal="t1", task="T-001", task_dir=str(d),
+                              runs=[{"start": 1, "session_id": "sid"}], **fields)
 
-    def step(self):
-        return tempo_fleet.tick(tempo_fleet.load("K-1"))
+    def step(self, idle=True):
+        """One supervisor step; idle: the grace a parked session gets is over."""
+        with mock.patch.object(tempo_fleet, "PARK_GRACE", 0 if idle else 1000):
+            return tempo_fleet.tick(tempo_fleet.load("K-1"))
 
-    def test_a_worker_parked_on_its_merge_closes_its_session_and_space_and_resumes_in_a_new_one(self):
+    def open_terms(self):
+        return "t1" in self.hc()["terms"]
+
+    def park_in_space(self, next_="CI-WAIT: green, waiting on merge"):
         self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
         self.term()
+        return self.parked_on_merge(next_, space="sp1")[0]
+
+    def test_a_worker_parked_on_its_merge_closes_its_session_and_space_and_resumes_in_a_new_one(self):
         for next_ in ("CI-WAIT: green, waiting on merge", "CI-WAIT: changes requested by bo, waiting on their re-review"):
             with self.subTest(next_):
                 shutil.rmtree(self.repo / ".tempo", True)
-                self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
-                self.term()
-                self.parked_on_merge(next_, space="sp1")
-                self.step()
-                self.assertIn("t1", self.hc()["terms"])  # the turn that parked it may still be ending
-                self.assertEqual(self.step(), 0)
-                self.assertNotIn("t1", self.hc()["terms"])
-                self.assertEqual(self.herdr()["closed"], ["sp1"])
+                self.park_in_space(next_)
+                self.step(idle=False)
+                self.assertTrue(self.open_terms())  # just parked, or in use a moment ago
                 before = tempo_fleet.load("K-1")
-                self.assertIsNone(self.step())  # nothing left to supervise
+                self.step()
+                self.assertFalse(self.open_terms())
+                self.assertEqual(self.herdr()["closed"], ["sp1"])
+                self.assertGreater(self.step(), 0)  # still supervised
                 rec = tempo_fleet.load("K-1")
                 self.assertEqual((rec["status"], rec["reason"], rec["moves"]), ("WAITING", before["reason"], before["moves"]))
-                self.assertNotIn("the answer starts a new one", rec["reason"])
+                self.assertTrue(rec["runs"][-1]["end"])
                 self.assertIn("claude --resume sid", self.fleet("status", "K-1"))
         with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
             tempo_fleet.main(["resume", "K-1"])
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001"))
+        self.step()
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec.get("session_closed")), ("RUNNING", None))
+        self.assertEqual(self.hc()["terms"][rec["terminal"]]["state"], "live")
 
-    def test_a_tmux_worker_parked_on_its_merge_closes_its_session(self):
-        with mock.patch.object(tempo_fleet.Tmux, "probe", return_value={"alive": True, "status": "idle", "turn": None}), \
-                mock.patch.object(tempo_fleet.Tmux, "end") as end:
-            self.parked_on_merge(backend="tmux")
-            self.step()
-            end.assert_not_called()
-            self.step()
-            end.assert_called_once()
+    def test_a_closed_worker_whose_task_goes_on_or_ends_by_hand_is_followed(self):
+        d = self.park_in_space()
+        self.step()
+        self.state("wait", d, "--clear")  # `/tempo:resume` in a session of yours
+        self.assertGreater(self.step(), 0)
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")  # no stall
+        self.state("set", d, "--stage", "DONE")
+        self.assertIsNone(self.step())
+        self.assertEqual(tempo_fleet.load("K-1")["status"], "DONE")
+
+    def test_a_close_that_fails_is_tried_again_at_the_next_poll(self):
+        self.park_in_space()
+        with mock.patch.object(tempo_fleet.Hc, "end"):
+            for _ in range(2):
+                self.assertGreater(self.step(), 0)  # never 0: that would spin
+        self.assertIsNone(tempo_fleet.load("K-1").get("session_closed"))
+        self.assertNotIn("closed the session", tempo_fleet.log_path("K-1").read_text())
+        self.set_herdr(ls_down=True)  # the space could not be closed with it
+        self.step()
+        self.assertTrue(self.open_terms())
+        self.set_herdr(ls_down=False)
+        self.step()
+        self.assertFalse(self.open_terms())
+        self.assertEqual(self.herdr()["closed"], ["sp1"])
+
+    def test_words_on_their_way_into_a_parked_session_are_never_lost_to_its_close(self):
+        self.park_in_space()
+        self.step(idle=False)
+        rec = tempo_fleet.load("K-1")
+        q = tempo_fleet.asked(tempo_fleet.task_state(rec))
+        send, tried = tempo_fleet.Hc.send, []
+
+        def racing(b, r, text):
+            tried.append(tempo_fleet.close_parked(rec, q))
+            send(b, r, text)
+            tried.append(tempo_fleet.close_parked(rec, q))
+        with mock.patch.object(tempo_fleet.Hc, "send", racing):
+            tempo_fleet.wake(rec, "merge is held, wait")
+        self.assertEqual(tried, [False, False])
+        self.assertTrue(self.open_terms())
+        self.assertIsNone(tempo_fleet.load("K-1").get("sending"))
+        with mock.patch.object(tempo_fleet.Hc, "send", side_effect=RuntimeError("no")), self.assertRaises(RuntimeError):
+            tempo_fleet.wake(rec, "again")
+        self.assertIsNone(tempo_fleet.load("K-1").get("sending"))
+
+    def test_a_task_with_a_second_open_pr_keeps_its_session(self):
+        self.term()
+        d, _ = self.parked_on_merge()
+        self.state("pr", d, "add", "https://github.com/o/r2/pull/8", "--base", "main", "--checkout", self.repo)
+        self.step()
+        self.step()
+        self.assertTrue(self.open_terms())  # it may still watch that PR
+        self.state("pr", d, "merged", "https://github.com/o/r2/pull/8")
+        self.step()
+        self.assertFalse(self.open_terms())
+
+    def test_a_tmux_worker_parked_on_its_merge_closes_its_session_but_not_over_a_dialog(self):
+        live = {"alive": True, "status": "idle", "turn": None}
+        screens = ["Do you want to proceed?\n\u276f 1. Yes\n  2. No\n", "PR 7 is green and waits on a merge.\n> "]
+        self.parked_on_merge(backend="tmux")
+        for screen, ended in zip(screens, (0, 1)):
+            with mock.patch.object(tempo_fleet.Tmux, "read", return_value=screen), \
+                    mock.patch.object(tempo_fleet.Tmux, "probe", side_effect=[live, live, {"alive": False}]), \
+                    mock.patch.object(tempo_fleet.Tmux, "end") as end:
+                self.step()
+                self.assertEqual(end.call_count, ended, screen)
 
     def test_a_parked_session_that_works_shows_a_dialog_or_was_resumed_stays_open(self):
-        d, _ = self.parked_on_merge(status="WAITING")
+        self.parked_on_merge(status="WAITING")
         for status in ("working", "blocked"):
             self.term(status=status)
             self.step()
-            self.assertIn("t1", self.hc()["terms"], status)
+            self.assertTrue(self.open_terms(), status)
         self.term()
         rec = tempo_fleet.load("K-1")
         q = tempo_fleet.asked(tempo_fleet.task_state(rec))
         for fields in ({"answered": q}, {"status": "RUNNING"}, {"stop": True}, {"run_id": "run2"}):
             tempo_fleet._save({**rec, **fields})
             self.assertFalse(tempo_fleet.close_parked(rec, q), fields)
-            self.assertIn("t1", self.hc()["terms"], fields)
+            self.assertTrue(self.open_terms(), fields)
+
+    def test_a_turn_in_a_parked_session_starts_its_grace_again(self):
+        self.term()
+        self.parked_on_merge()
+        self.step(idle=False)
+        tempo_fleet.update("K-1", last_working=1)
+        self.set_hc("t1", turn=9)  # you asked it something, and it replied between two looks
+        self.step(idle=False)
+        self.assertGreater(tempo_fleet.load("K-1")["last_working"], time.time() - 60)
+
+    def test_status_of_an_ended_worker_whose_session_is_open_says_how_to_attach(self):
+        self.term()
+        self.record(status="ABORTED", terminal="t1", runs=[{"start": 1, "end": 2, "session_id": "sid"}])
+        self.assertIn("hc attach t1", self.fleet("status", "K-1"))
 
     def test_a_worker_with_a_question_or_at_its_ci_watch_keeps_its_session(self):
         self.term()
@@ -5154,7 +5237,7 @@ class StateMachine(Base):
         for _ in range(3):
             self.step()
         self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
-        self.assertIn("t1", self.hc()["terms"])
+        self.assertTrue(self.open_terms())
 
     def test_a_headless_green_pr_waiting_on_its_merge_is_watched_until_it_merges(self):
         d = self.task("K-1")

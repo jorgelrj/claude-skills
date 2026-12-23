@@ -202,6 +202,9 @@ LIMIT_LINE_MAX = 120
 RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?"
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
+PARK_GRACE = 120.0  # idle seconds before the session of a worker parked on its PR's merge is closed
+SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
+TMUX_DIALOG_RE = re.compile(r"(?im)^\W*\d+\. (?:yes|no)\b|esc to cancel|enter to confirm")
 DONE_GRACE = 60.0  # seconds an idle session that was resumed on a DONE task gets before it counts as DONE again
 # §7 Next action of a task that only waits on its PRs' CI (orchestrator 3.12.1 step 1, 1.1, and a workspace parent's
 # 6.8.1 line). A CI round keeps the stage CI-WAIT but writes `CI round <N>: ...` (3.12.1 step 2.7), so it never matches.
@@ -1403,7 +1406,7 @@ def launch(rec, message=None):
     run_id = uuid.uuid4().hex[:12]
     session = str(uuid.uuid4())
     # the old session is ended from here on: no read may stop the new one from starting and being saved
-    rec = commit(rec, run_id=run_id, session_id=session, status="STARTING") or rec
+    rec = commit(rec, run_id=run_id, session_id=session, status="STARTING", session_closed=None) or rec
     message = message or first_message(rec)
     try:
         got = b.launch(rec, worker_argv(rec, message, headless), worker_env(rec, headless))
@@ -1803,6 +1806,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                 return cur or rec
             old = dict(cur)
             cur.update(fields)
+            cur["sending"] = None
             if rec.get("task"):  # a `/tempo:resume` is on its way: its `--clear` takes it off (on_clear). A new run
                 # has no queue of the old one
                 cur["wakes_due"] = 1 if relaunch else int(cur.get("wakes_due") or 0) + 1
@@ -1823,6 +1827,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
         relaunch = first_message(rec) + (f" {words}" if words else "")
     if rec["backend"] in ("hc", "tmux") and rec.get("terminal"):
         b = backend_of(rec)
+        commit(rec, sending=now())  # close_parked keeps the session open until the words are in and recorded
         try:
             p = b.probe(rec)
             if not p.get("alive") and failed_no_folder(rec):
@@ -1851,6 +1856,9 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                 return out
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
+        except Exception:  # nothing was sent: the caller says so
+            commit(rec, sending=None)
+            raise
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
                   answered=answered, answer=answer_words, answer_at=now() if answer_words else None, answer_next=answer_next,
                   by_you=bool(by_you) or None,
@@ -1922,21 +1930,32 @@ def stop_for_jorge(rec, st, ended=False, again=False):
 def close_parked(rec, question):
     """End the idle hc or tmux session of a worker whose PR only waits on a merge or a review (#325), and close its
     space: nothing runs in it, and `resume KEY` starts a new session on the same task. Under the record's lock, on the
-    record and the session as they are now: one that was answered, resumed or stopped meanwhile, or that works or
-    shows a dialog, stays open. Whether it ended the session."""
+    record and the session as they are now: one that was answered, resumed or stopped meanwhile, that `wake` is
+    sending words to, or that works or shows a dialog, stays open. Whether it ended the session; the next poll tries
+    again when it did not."""
     with Locked(rec["key"]):
         cur = load(rec["key"])
         if (cur is None or cur.get("status") != "WAITING" or cur.get("stop") or cur.get("answered") == question
-                or cur.get("run_id") != rec.get("run_id")):
+                or cur.get("run_id") != rec.get("run_id") or now() - float(cur.get("sending") or 0) < SENDING_MAX):
             return False
+        if cur.get("space") and herdr_spaces() is None:
+            return False  # end() could not tell whether to close the space, and would leave it behind
         b = backend_of(cur)
         try:
             if b.probe(cur).get("status") not in ("idle", "done"):
                 return False
+            if cur["backend"] == "tmux" and TMUX_DIALOG_RE.search("\n".join(b.read(cur, 0).splitlines()[-12:])):
+                return False  # tmux reads a dialog as idle
             b.end(cur)
+            if b.probe(cur).get("alive"):
+                log(rec["key"], "could not close the parked session; trying again at the next poll")
+                return False
         except NotOurs as e:
             log(rec["key"], f"left the session alone: {e}")
             return False
+        cur.update(session_closed=True, updated=now())
+        _save(cur)
+    end_run(cur)
     log(rec["key"], "closed the session: its PR waits on a merge or a review")
     return True
 
@@ -2376,11 +2395,19 @@ def _session_step(rec):
     rec = forget_answered(rec, question)
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
+        if rec["status"] == "WAITING" and p["turn"] != runs[-1].get("turns", p["turn"]):
+            rec["last_working"] = now()  # someone used the parked session between two looks
         runs[-1]["turns"] = p["turn"]
-        rec = update(rec["key"], runs=runs) or rec
+        rec = update(rec["key"], runs=runs, last_working=rec.get("last_working")) or rec
     unseen = bool(st) and st.get("status") in TASK_ENDED and resumed_unseen(rec, st)
     if st and st.get("status") in TASK_ENDED and not unseen:
         return finish(rec, st)
+    if not p.get("alive") and rec.get("session_closed") and rec["status"] == "WAITING":
+        # close_parked ended it, so its end is no stall. Keep looking: the task may go on or end outside the fleet
+        # (a `/tempo:resume` by hand), and `finish` must still run then.
+        if question and rec.get("answered") != question:
+            stop_for_jorge(rec, st, ended=True)
+        return poll_seconds(rec)
     if not p.get("alive"):
         if no_folder(rec, st):  # this end is final: a backend that could not be asked raises Unreachable instead
             info = b.info(rec, strict=True)
@@ -2414,10 +2441,12 @@ def _session_step(rec):
         tell(rec, "STALLED", rec["reason"])
         return None
     if question and rec.get("answered") != question:
-        parked = rec["status"] == "WAITING"  # reported by an earlier step: the turn that parked it had time to end
+        if rec["status"] == "WAITING" and p.get("status") == "working":
+            rec = update(rec["key"], last_working=now()) or rec
         rec = stop_for_jorge(rec, st)  # under the lock: an answer that came in during this step is not reported over
-        if parked and pr_wait(st) and close_parked(rec, question):
-            return 0  # the next step reads the session as ended
+        # with several OPEN PRs one may wait on its merge while the session still watches another
+        if pr_wait(st) and len(pr_watches(Path("."), st, ".")) <= 1 and now() - quiet_since(rec) >= PARK_GRACE:
+            close_parked(rec, question)
         return poll_seconds(rec)
     if p.get("status") == "blocked":
         if rec.get("limit_wake") and rec["status"] == "BLOCKED":
@@ -3117,8 +3146,9 @@ def cmd_status(a):
             print(x)
         print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
         runs = rec.get("runs") or []
-        ended = rec["backend"] != "headless" and runs and runs[-1].get("end")  # no terminal is left to attach to
-        attach = f"claude --resume {rec.get('session_id')}  (its session ended)" if ended else backend_of(rec).attach(rec)
+        closed = rec.get("session_closed") and rec["backend"] != "headless"  # no terminal is left to attach to
+        sid = (runs[-1].get("session_id") if runs else None) or rec.get("session_id")
+        attach = f"claude --resume {sid}  (its session is closed)" if closed else backend_of(rec).attach(rec)
         print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {attach}")
         print(f"  request: {rec['request'][:300]}")
         if rec.get("after"):
