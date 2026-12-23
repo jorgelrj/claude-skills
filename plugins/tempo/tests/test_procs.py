@@ -41,6 +41,41 @@ class Owner(unittest.TestCase):
             self.assertEqual(tempo_procs.find_owner(table, 70), 0)
 
 
+class StartTable(unittest.TestCase):
+    def test_its_tokens_are_the_snapshots(self):
+        other = subprocess.Popen([sys.executable, "-c", "pass"])
+        other.wait()
+        table = tempo_procs.start_table([os.getpid(), other.pid])
+        self.assertEqual(list(table), [os.getpid()])
+        self.assertEqual(table[os.getpid()]["start"], tempo_procs.snapshot()[os.getpid()]["start"])
+
+
+@unittest.skipIf(os.name == "nt", "ps and TZ")
+class StartToken(unittest.TestCase):
+    ZONES = ({"TZ": "UTC", "LC_ALL": "C"}, {"TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"})
+
+    def tokens(self, env):
+        with mock.patch.dict(os.environ, env):
+            me = os.getpid()
+            return tempo_procs.start_table([me])[me]["start"], tempo_procs.snapshot()[me]["start"]
+
+    def test_one_process_has_one_token_in_every_environment(self):
+        found = {token for env in self.ZONES for token in self.tokens(env)}
+        self.assertEqual(len(found), 1, found)
+
+    @unittest.skipIf(os.path.exists("/proc/self/stat"), "the token was never text here")
+    def test_a_process_recorded_with_the_released_token_is_still_that_process(self):
+        me = os.getpid()
+        for env in self.ZONES:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                out = subprocess.run(["ps", "-o", "lstart=", "-p", str(me)], capture_output=True, encoding="utf-8",
+                                     errors="replace").stdout
+                recorded = " ".join(out.split())  # as the released snapshot() wrote it to procs.json
+                for table in (tempo_procs.snapshot(), tempo_procs.start_table([me])):
+                    self.assertTrue(tempo_procs.alive(me, recorded, table))
+                    self.assertFalse(tempo_procs.alive(me, "Mon Jan 1 00:00:00 2001", table))
+
+
 class Cfg(unittest.TestCase):
     def test_cfg_runs_the_config_script_with_uv_or_this_python(self):
         done = mock.Mock(stdout="{}")

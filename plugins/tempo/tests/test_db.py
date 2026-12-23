@@ -34,6 +34,15 @@ NEWER_TABLE = tempo_db.Migration(2, ("CREATE TABLE later (uid TEXT PRIMARY KEY, 
 BREAKING = tempo_db.Migration(2, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
 
 
+def setUpModule():
+    """A store that is opened records the running Python beside the machine file: never this machine's."""
+    folder = tempfile.mkdtemp(prefix="tempo-db-machine-")
+    patch = mock.patch.dict(os.environ, {"TEMPO_MACHINE_FILE": str(Path(folder) / "machine.json")})
+    patch.start()
+    unittest.addModuleCleanup(shutil.rmtree, folder, True)
+    unittest.addModuleCleanup(patch.stop)
+
+
 def plugin(*later):
     """Be a plugin that also has the migrations `later`."""
     every = [*tempo_db.MIGRATIONS, *later]
@@ -363,6 +372,32 @@ class Schema(Case):
                              set(self.columns("imported_files")))
         self.assertEqual(self.raw("SELECT version, min_plugin FROM schema_info"), [(1, 1)])
         self.assertTrue(self.raw("SELECT store_uid FROM schema_info")[0][0])
+
+    def test_every_table_has_the_shared_columns(self):
+        self.open().migrate()
+        for table in TABLES:
+            columns = self.columns(table)
+            self.assertLessEqual({"machine_id", "updated_at", "revision"}, set(columns), table)
+            if table != "schema_info":
+                self.assertEqual([columns[c][3] for c in ("machine_id", "updated_at", "revision")], [1, 1, 1], table)
+        self.assertEqual(self.raw("SELECT machine_id FROM schema_info"), [(tempo_db.machine_id(),)])
+
+    def test_a_place_a_name_and_an_id_are_unique_until_replaced(self):
+        store = self.seed()
+        for table, column in (("fleets", "name"), ("campaigns", "label")):
+            sql = f"INSERT INTO {table} (uid, {column}, replaced_at, machine_id, updated_at, revision) " \
+                  "VALUES (?, 'K', ?, ?, '2026-12-23T14:26:40.000000Z', 1)"
+            with store.write() as db:
+                for row in (("a", "t", "m"), ("b", None, "m"), ("c", "t", "m"), ("d", None, "n")):
+                    db.run(sql, row)
+            with self.assertRaisesRegex(tempo_db.StoreError, "UNIQUE"), store.write() as db:
+                db.run(sql, ("e", None, "m"))
+        again = "INSERT INTO tasks (uid, checkout_uid, folder, label, replaced_at, machine_id, updated_at, revision) " \
+                "VALUES (?, 'c', '.tempo/T-001', 'T-001', ?, 'm', '2026-12-23T14:26:40.000000Z', 1)"
+        with self.assertRaisesRegex(tempo_db.StoreError, "UNIQUE"), store.write() as db:
+            db.run(again, ("u", None))
+        with store.write() as db:
+            db.run(again, ("u", "2026-12-23T14:26:40.000000Z"))
 
     def test_every_time_column_is_utc_text(self):
         self.open().migrate()

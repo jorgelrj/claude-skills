@@ -122,6 +122,9 @@ NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/
 
 # ---------- process table ----------
 
+# A start token on macOS is `ps lstart` text. In a fixed zone and locale, one process has one token whoever asks.
+TOKEN_ENV = {"TZ": "UTC0", "LC_ALL": "C"}
+
 def _clk():
     try:
         return os.sysconf("SC_CLK_TCK")
@@ -216,13 +219,14 @@ def snapshot(with_cwd=False):
     # macOS / BSD
     fmt = "pid=,ppid=,pgid=,rss=,uid=,etime=,lstart=,command="
     base = subprocess.run(["ps", "-axww", "-o", fmt], capture_output=True, encoding="utf-8", errors="replace").stdout
-    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,command="], capture_output=True,
-                          encoding="utf-8", errors="replace").stdout
-    env_by = {}
+    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,lstart=,command="], capture_output=True,
+                          encoding="utf-8", errors="replace", env={**os.environ, **TOKEN_ENV}).stdout
+    env_by, start_by = {}, {}
     for line in envs.splitlines():
-        f = line.split(None, 1)
-        if len(f) == 2 and f[0].isdigit():
-            env_by[int(f[0])] = f[1]
+        f = line.split(None, 6)
+        if len(f) >= 6 and f[0].isdigit():
+            start_by[int(f[0])] = " ".join(f[1:6])
+            env_by[int(f[0])] = f[6] if len(f) > 6 else ""
     for line in base.splitlines():
         f = line.split()
         if len(f) < 12 or not f[0].isdigit():
@@ -230,8 +234,9 @@ def snapshot(with_cwd=False):
         pid = int(f[0])
         cmd = " ".join(f[11:])
         out[pid] = {"pid": pid, "ppid": int(f[1]), "pgid": int(f[2]), "rss_kb": int(f[3]), "uid": int(f[4]),
-                    "age_s": _etime(f[5]), "start": " ".join(f[6:11]), "command": cmd,
-                    "env": env_by.get(pid, "")}
+                    "age_s": _etime(f[5]), "start": start_by.get(pid, " ".join(f[6:11])), "command": cmd,
+                    # as releases up to 0.53.1 wrote it, in the caller's zone and locale: records hold it
+                    "start_local": " ".join(f[6:11]), "env": env_by.get(pid, "")}
     if with_cwd and out:
         cw = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-u", str(os.getuid())],
                             capture_output=True, encoding="utf-8", errors="replace").stdout
@@ -253,8 +258,32 @@ def marks(p):
 def alive(pid, start=None, table=None):
     if table is not None:
         p = table.get(int(pid))
-        return bool(p) and (start is None or p["start"] == start)
+        return bool(p) and (start is None or start in (p["start"], p.get("start_local")))
     return tempo_os.alive(pid)
+
+
+def start_table(pids):
+    """{pid: {"start": token}} of those of `pids` that run, with snapshot()'s token, for alive(). Lighter than it."""
+    if tempo_os.WINDOWS:
+        table = snapshot()
+        return {p: table[p] for p in pids if p in table}
+    out = {}
+    for pid in pids:
+        if Path("/proc/self/stat").exists():
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                out[pid] = {"start": stat[stat.rindex(")") + 2:].split()[19]}
+            except (OSError, ValueError, IndexError):
+                pass
+            continue
+        found = []
+        for env in ({**os.environ, **TOKEN_ENV}, None):
+            r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, encoding="utf-8",
+                               errors="replace", env=env)
+            found.append(" ".join(r.stdout.split()))
+        if all(found):
+            out[pid] = {"start": found[0], "start_local": found[1]}
+    return out
 
 
 def ancestors(pid, table):

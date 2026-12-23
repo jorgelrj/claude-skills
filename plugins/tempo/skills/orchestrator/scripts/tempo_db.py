@@ -3,8 +3,9 @@
 A private part of the access module: callers get the control state from its functions, not from here.
 """
 import contextlib
+import json
 import os
-import sqlite3
+import re
 import sys
 import threading
 import time
@@ -14,7 +15,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import tempo_os
+import tempo_procs
 import tempo_python
+
+sqlite3 = tempo_python.sqlite3  # imported when a store is opened, not when this module is
 
 SCHEMA = 1  # the newest schema this plugin knows
 _EPOCH = datetime(1970, 1, 1)
@@ -51,7 +55,7 @@ def _table(name, *parts):
 # changed row is updated in place, so that an older plugin can write beside newer columns. A key that two machines of one
 # shared database could both use for different facts is unique only together with machine_id.
 _SCHEMA_1 = (
-    # one row; its machine_id is empty until the store's maker is recorded
+    # one row; its machine_id is the store's maker's, which every row written into the store carries
     "CREATE TABLE schema_info (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, min_plugin INTEGER NOT NULL, "
     "store_uid TEXT NOT NULL, copied_from TEXT, moved_to TEXT, machine_id TEXT, "
     "updated_at TEXT NOT NULL, revision INTEGER NOT NULL)",
@@ -61,14 +65,17 @@ _SCHEMA_1 = (
            "UNIQUE (machine_id, path)"),
     _table("tasks", "uid TEXT PRIMARY KEY", "checkout_uid TEXT NOT NULL REFERENCES checkouts (uid)",
            "folder TEXT NOT NULL", "label TEXT NOT NULL", "flow TEXT", "stage TEXT", "status TEXT", "fleet_uid TEXT",
-           "parent_uid TEXT", "wait_seq INTEGER", "written_at TEXT", "UNIQUE (checkout_uid, folder)"),
+           "parent_uid TEXT", "wait_seq INTEGER", "written_at TEXT", "replaced_at TEXT",
+           "marked_at TEXT"),  # when the folder's Marker was first seen written
     _table("task_items", "task_uid TEXT NOT NULL REFERENCES tasks (uid) ON DELETE CASCADE", "kind TEXT NOT NULL",
            "item_key TEXT NOT NULL", "position INTEGER NOT NULL", "value TEXT NOT NULL",
            "PRIMARY KEY (task_uid, kind, item_key)"),
     _table("events", "task_uid TEXT NOT NULL REFERENCES tasks (uid) ON DELETE CASCADE", "position INTEGER NOT NULL",
            "value TEXT NOT NULL", "PRIMARY KEY (task_uid, position)"),
-    _table("fleets", "uid TEXT PRIMARY KEY", "checkout_uid TEXT", "name TEXT", "status TEXT"),
-    _table("campaigns", "uid TEXT PRIMARY KEY", "checkout_uid TEXT", "label TEXT", "status TEXT"),
+    _table("fleets", "uid TEXT PRIMARY KEY", "checkout_uid TEXT", "name TEXT NOT NULL", "status TEXT",
+           "replaced_at TEXT"),
+    _table("campaigns", "uid TEXT PRIMARY KEY", "checkout_uid TEXT", "label TEXT NOT NULL", "status TEXT",
+           "replaced_at TEXT"),
     _table("campaign_nodes", "campaign_uid TEXT NOT NULL REFERENCES campaigns (uid) ON DELETE CASCADE",
            "node_key TEXT NOT NULL", "position INTEGER NOT NULL", "status TEXT", "task_uid TEXT", "value TEXT NOT NULL",
            "PRIMARY KEY (campaign_uid, node_key)"),
@@ -79,17 +86,23 @@ _SCHEMA_1 = (
     _table("session_tasks", "session_uid TEXT NOT NULL REFERENCES sessions (uid) ON DELETE CASCADE",
            "task_uid TEXT NOT NULL", "PRIMARY KEY (session_uid, task_uid)"),
     _table("procs", "uid TEXT PRIMARY KEY", "task_uid TEXT", "label TEXT", "pid INTEGER NOT NULL", "start_token TEXT",
-           "value TEXT NOT NULL"),
+           "position INTEGER NOT NULL", "value TEXT NOT NULL"),
     _table("claims", "uid TEXT PRIMARY KEY", "record TEXT NOT NULL", "claim_key TEXT NOT NULL", "value TEXT",
            "UNIQUE (machine_id, record, claim_key)"),
     _table("waits", "uid TEXT PRIMARY KEY", "task_uid TEXT", "wait_seq INTEGER", "value TEXT",
            "UNIQUE (task_uid, wait_seq)"),
-    _table("held_events", "uid TEXT PRIMARY KEY", "scope TEXT", "value TEXT NOT NULL"),
-    _table("digests", "uid TEXT PRIMARY KEY", "scope TEXT", "value TEXT NOT NULL"),
-    _table("usage", "uid TEXT PRIMARY KEY", "task_uid TEXT", "value TEXT NOT NULL"),
-    _table("worker_usd", "uid TEXT PRIMARY KEY", "fleet_uid TEXT", "value TEXT NOT NULL"),
-    _table("fleet_ledger", "fleet_uid TEXT NOT NULL", "position INTEGER NOT NULL", "value TEXT NOT NULL",
-           "PRIMARY KEY (fleet_uid, position)"),
+    _table("held_events", "uid TEXT PRIMARY KEY", "position INTEGER NOT NULL", "value TEXT NOT NULL",
+           "UNIQUE (machine_id, position)"),
+    _table("digests", "uid TEXT PRIMARY KEY", "scope TEXT NOT NULL", "value TEXT NOT NULL",
+           "UNIQUE (machine_id, scope)"),
+    _table("usage", "uid TEXT PRIMARY KEY", "config_dir TEXT NOT NULL", "value TEXT NOT NULL",
+           "UNIQUE (machine_id, config_dir)"),
+    # by the name of the fleet record: a cost file can outlive its record, and a start clears it
+    _table("worker_usd", "uid TEXT PRIMARY KEY", "fleet_name TEXT NOT NULL", "value TEXT NOT NULL",
+           "UNIQUE (machine_id, fleet_name)"),
+    # fleet_uid is null for a row whose record is gone
+    _table("fleet_ledger", "uid TEXT PRIMARY KEY", "fleet_uid TEXT", "position INTEGER NOT NULL",
+           "value TEXT NOT NULL", "UNIQUE (machine_id, position)"),
     _table("watchers", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL", "pid INTEGER", "start_token TEXT",
            "level INTEGER NOT NULL", "value TEXT", "UNIQUE (machine_id, name)"),
     _table("leases", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL", "pid INTEGER NOT NULL", "start_token TEXT",
@@ -98,6 +111,10 @@ _SCHEMA_1 = (
            "UNIQUE (machine_id, import_group)"),
     _table("imported_files", "uid TEXT PRIMARY KEY", "path TEXT NOT NULL", "import_group TEXT NOT NULL", "hash TEXT",
            "state TEXT NOT NULL", "backup_path TEXT", "backup_hash TEXT", "UNIQUE (machine_id, path)"),
+    # a folder, a KEY or a campaign id used again gets a new row; the old one stays, marked replaced
+    "CREATE UNIQUE INDEX tasks_place ON tasks (checkout_uid, folder) WHERE replaced_at IS NULL",
+    "CREATE UNIQUE INDEX fleets_name ON fleets (machine_id, name) WHERE replaced_at IS NULL",
+    "CREATE UNIQUE INDEX campaigns_label ON campaigns (machine_id, label) WHERE replaced_at IS NULL",
     "CREATE INDEX tasks_label ON tasks (label)",
     "CREATE INDEX tasks_fleet ON tasks (fleet_uid)",
     "CREATE INDEX tasks_parent ON tasks (parent_uid)",
@@ -113,6 +130,96 @@ class StoreError(tempo_os.Unreadable):
 
 class NotImported(StoreError):
     """Old control files are not imported into the store yet."""
+
+
+# ---------- the place of the store and the machine's id ----------
+
+def _default_location():
+    return Path.home() / ".tempo" / "tempo.db"
+
+
+def _read_machine_file():
+    """The machine file as a dict, {} when there is none. One that cannot be read is never taken for none."""
+    path = tempo_procs.machine_file()
+    try:
+        data = json.loads(tempo_os.read_text(path) or "{}")
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except (tempo_os.Unreadable, ValueError) as e:
+        raise StoreError(f"{path}: {e}") from e
+    return data
+
+
+def _settings(location):
+    return {"backend": "sqlite", "location": str(location), "password_env": None}
+
+
+def _machine_store():
+    named = _read_machine_file().get("state_db")
+    if named is None:
+        return _settings(_default_location())
+    if not isinstance(named, dict) or not named.get("location"):
+        raise StoreError(f"{tempo_procs.machine_file()}: state_db names no location")
+    return {"backend": named.get("backend"), "location": named["location"],
+            "password_env": named.get("password_env")}
+
+
+def location(leases=False):
+    """The settings of the active store: the one under TEMPO_CACHE, else the one the machine file names, else
+    ~/.tempo/tempo.db. With `leases`, the place of the run leases: under TEMPO_LOCK_DIR, else a checkout's own cache,
+    else the machine's store, also under TEMPO_CACHE. A plugin checkout is refused the machine's store."""
+    cache = os.environ.get("TEMPO_CACHE")
+    if leases and os.environ.get("TEMPO_LOCK_DIR"):
+        return _settings(Path(os.environ["TEMPO_LOCK_DIR"]).expanduser() / "tempo.db")
+    refused = tempo_python.checkout(leases=leases)
+    if cache and (refused is not None or not leases):
+        return _settings(Path(cache).expanduser() / "tempo.db")
+    if refused is not None:
+        raise StoreError(f"{refused}: this TEMPO is a git checkout and does not use this machine's store: set "
+                         "TEMPO_CACHE=<scratch folder>, or TEMPO_CHECKOUT_STORE=1 to use it")
+    return _machine_store()
+
+
+def machine_id():
+    """This machine's uid, in `machine-id` beside the machine file. Made once."""
+    path = tempo_procs.machine_file().with_name("machine-id")
+    try:
+        found = tempo_os.read_text(path)
+        if found is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            part.write_text(uuid.uuid4().hex + "\n", encoding="utf-8")
+            try:
+                os.link(part, path)  # unlike a rename, it never replaces one that another process made meanwhile
+            except FileExistsError:
+                pass
+            finally:
+                part.unlink()
+            found = tempo_os.read_text(path)
+    except (OSError, tempo_os.Unreadable) as e:
+        raise StoreError(f"{path}: {e}") from e
+    if not (found or "").strip():
+        raise StoreError(f"{path}: holds no machine id")
+    return found.strip()
+
+
+def _remember_store(path):
+    """Name a newly made default store in the machine file, so that one that goes missing is told from a machine that
+    never had one. Every other key of the file stays."""
+    if os.path.realpath(path) != os.path.realpath(_default_location()):
+        return
+    data = _read_machine_file()
+    if data.get("state_db") is not None:
+        return
+    data["state_db"] = _settings(path)
+    target = tempo_procs.machine_file()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        part.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tempo_os.replace(part, target)
+    except OSError as e:
+        raise StoreError(f"{target}: {e}") from e
 
 
 class Backend:
@@ -262,7 +369,10 @@ class SqliteBackend(Backend):
             connection.execute("PRAGMA query_only=OFF")
 
     def _refuse_affected(self):
-        version = sqlite3.sqlite_version_info
+        try:
+            version = sqlite3.sqlite_version_info
+        except ImportError as e:
+            raise StoreError(f"{self._path}: not opened: {sys.executable} has no sqlite3 module") from e
         if tempo_python.affected(version):
             raise StoreError(f"{self._path}: not opened: SQLite {'.'.join(map(str, version))} of {sys.executable} "
                              "has the WAL-reset bug")
@@ -318,7 +428,9 @@ class SqliteBackend(Backend):
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA foreign_keys=ON")
             if found is None or found[0] < SCHEMA:
-                self._migrate(connection)
+                self._migrate(connection, missing)
+            if not missing:
+                tempo_python.note_running()
             return connection
         except BaseException as e:
             if connection is not None:
@@ -340,10 +452,11 @@ class SqliteBackend(Backend):
         if mode != "wal":
             raise StoreError(f"{self._path}: WAL mode cannot be turned on here")
 
-    def _migrate(self, connection):
+    def _migrate(self, connection, in_memory):
         connection.execute("BEGIN IMMEDIATE")  # the caller closes the connection on a failure, which rolls back
         version, min_plugin = self._numbers(connection)  # another process may have migrated by now
         missing = [m for m in MIGRATIONS if version < m.version <= SCHEMA]
+        made = not version and not in_memory
         if missing:
             for migration in missing:
                 for statement in migration.sql:
@@ -352,11 +465,15 @@ class SqliteBackend(Backend):
                     min_plugin = migration.version
             now = utc_text(time.time())
             if not version:
-                connection.execute("INSERT INTO schema_info (id, version, min_plugin, store_uid, updated_at, revision) "
-                                   "VALUES (1, 0, 0, ?, ?, 0)", (uuid.uuid4().hex, now))
+                # a store that is read before it is made lives in memory: it makes no machine id
+                connection.execute("INSERT INTO schema_info (id, version, min_plugin, store_uid, machine_id, "
+                                   "updated_at, revision) VALUES (1, 0, 0, ?, ?, ?, 0)",
+                                   (uuid.uuid4().hex, "" if in_memory else machine_id(), now))
             connection.execute("UPDATE schema_info SET version = ?, min_plugin = ?, updated_at = ?, "
                                "revision = revision + 1 WHERE id = 1", (missing[-1].version, min_plugin, now))
         connection.execute("COMMIT")
+        if made:
+            _remember_store(self._path)
 
     @contextlib.contextmanager
     def _transaction(self, writing):

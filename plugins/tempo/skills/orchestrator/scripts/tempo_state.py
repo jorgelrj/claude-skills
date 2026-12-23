@@ -223,7 +223,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
 Exit 0 ok, 1 error, 3 claim: the folder exists.
 """
 import argparse
+import contextlib
 import datetime as dt
+import difflib
 import json
 import os
 import re
@@ -232,12 +234,17 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_ticket  # noqa: E402
+from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
 
 
 def teardown(d, services_only):
@@ -1565,6 +1572,1286 @@ def live_session(folders):
         except (OSError, ValueError, TypeError):
             continue
     return False
+
+
+# ---------- the store: the access functions ----------
+#
+# Every other script gets control state from these functions and never sees a connection. They use the store for the
+# import groups in STORE_GROUPS; for any other group they raise, since its records are still in the old files. A path of
+# this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
+# checkout's uid and a relative folder.
+
+STORE_GROUPS = set()  # the import groups whose access functions use the store
+LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
+CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
+MARKER = ".task"
+_ITEMS = ("log", "work_orders", "agents", "children", "prs", "followups", "decisions", "gates", "synced",
+          "audit_accepts")  # one row of task_items per entry
+_COLUMNS = {"flow": str, "stage": str, "status": str, "wait_seq": int}  # the keys that are columns of the task's row
+_MISSING = object()
+
+
+class TaskState(dict):
+    """A task's state. `written`: when it was last written, epoch seconds, read in the same snapshot as the state, so a
+    write in between cannot pair an old status with a new time. An attribute, so it is in no JSON output."""
+    written = None
+
+
+class Kind(NamedTuple):
+    table: str
+    keys: tuple  # the columns that identify a row on one machine
+    exported: bool
+    group: "str | None"  # its import group; None when the key says it
+    missing: str  # what a change of a missing record does: "none" gives None, "make" makes the row
+
+
+KINDS = {
+    "fleet": Kind("fleets", ("name",), True, "fleet", "none"),
+    "campaign": Kind("campaigns", ("label",), True, "campaign", "none"),
+    "watcher": Kind("watchers", ("name",), True, None, "make"),
+    "usage": Kind("usage", ("config_dir",), True, "fleet", "make"),
+    "usd": Kind("worker_usd", ("fleet_name",), True, "fleet", "make"),
+    "ledger": Kind("fleet_ledger", ("position",), True, "fleet", "none"),
+    "wait": Kind("waits", ("task_uid",), True, "notify", "make"),
+    "held": Kind("held_events", ("position",), True, "notify", "none"),
+    "digest": Kind("digests", ("scope",), True, "notify", "make"),
+    "claims": Kind("claims", ("record", "claim_key"), True, "run", "make"),
+    "lease": Kind("leases", ("name",), False, None, "none"),
+}
+
+
+def _store(group):
+    if group not in STORE_GROUPS:
+        raise NotImplementedError(f"the access functions of the {group} group do not use the store yet")
+
+
+def _backend(leases=False):
+    return tempo_db.open_backend(tempo_db.location(leases))
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _loads(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as e:
+        raise StoreError(f"a stored value cannot be read: {e}") from e
+
+
+def _same(a, b):
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _stamp():
+    return tempo_db.utc_text(time.time())
+
+
+def _uid():
+    return uuid.uuid4().hex
+
+
+def _machine(db):
+    """The machine id the store recorded when it was made: every row and lease written into it carries that one,
+    whatever environment the writer has, so it is what "this machine's" means."""
+    return db.one("SELECT machine_id FROM schema_info WHERE id = 1")["machine_id"]
+
+
+def _insert(db, table, values):
+    row = {**values, "machine_id": _machine(db), "updated_at": _stamp(), "revision": 1}
+    db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+
+
+def _update(db, table, where, values, step=1):
+    """Change one row in place, so that columns a newer plugin added stay. `step` 0 fills a row made just before."""
+    values = {**values, "updated_at": _stamp()}
+    sets = ", ".join(f"{name} = ?" for name in values)
+    found = " AND ".join(f"{name} = ?" for name in where)
+    db.run(f"UPDATE {table} SET {sets}, revision = revision + {int(step)} WHERE {found}",
+           (*values.values(), *where.values()))
+
+
+def _delete(db, table, where):
+    found = " AND ".join(f"{name} = ?" for name in where)
+    return db.run(f"DELETE FROM {table} WHERE {found}", tuple(where.values()))
+
+
+# ---------- places: checkouts, repos and Markers ----------
+
+def _main_checkout(holder):
+    """The main checkout of the linked git worktree `holder`, else None. Read from git's files, so that it may be asked
+    inside a transaction."""
+    dot = holder / ".git"
+    if not dot.is_file():
+        return None
+    try:
+        named = re.match(r"gitdir:\s*(.+)", dot.read_text(encoding="utf-8"))
+        gitdir = (holder / named.group(1).strip()).resolve()
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return common.parent if common.name == ".git" and common.parent != holder else None
+
+
+def _place(path):
+    """(checkout folder, relative folder, task folder) of `path`: the checkout holds the nearest `.tempo` above it. In a
+    linked worktree, a folder with no Marker of its own stands for the main checkout's task of the same place."""
+    given = Path(path).expanduser().absolute()
+    for p in (given, given.resolve()):  # as named first: a `.tempo` that is a link belongs to the checkout that has it
+        at = max((i for i, part in enumerate(p.parts[:-1]) if part == ".tempo"), default=None)
+        rest = os.path.normpath(os.path.join(*p.parts[at:])) if at else ""
+        if rest.split(os.sep)[0] == ".tempo" and os.sep in rest:
+            holder, folder = Path(*p.parts[:at]).resolve(), Path(rest).as_posix()
+            break
+    else:
+        holder, folder = p.parent, p.name
+    p = holder / folder
+    main = _main_checkout(holder)
+    if main and not (p / MARKER).exists() and (main / folder / MARKER).exists():
+        holder, p = main, main / folder
+    return holder, folder, p
+
+
+def _read_marker(folder):
+    try:
+        text = tempo_os.read_text(folder / MARKER)
+    except tempo_os.Unreadable as e:
+        raise StoreError(str(e)) from e
+    return (text or "").strip() or None
+
+
+def _holds(row, marker):
+    """Whether the folder of the task `row`, with this Marker (None: it has none), is still that task's. With none it is
+    only while the Marker was never seen written, as a kill after the commit leaves it; after that, such a folder is one
+    that was made again."""
+    return marker == row["uid"] or (marker is None and not row["marked_at"])
+
+
+def _confirm(row):
+    """Record that the task's Marker is written. Bookkeeping, so it sets this column alone: a new `updated_at` or
+    `revision` would make an export taken before differ from the row."""
+    if not row["marked_at"]:
+        with _backend().write() as db:
+            db.run("UPDATE tasks SET marked_at = ? WHERE uid = ?", (_stamp(), row["uid"]))
+
+
+def _write_marker(folder, uid):
+    part = folder / f".{MARKER}.{os.getpid()}.tmp"
+    try:
+        part.write_text(uid + "\n", encoding="utf-8")
+        tempo_os.replace(part, folder / MARKER)
+    except OSError as e:
+        raise StoreError(f"{folder / MARKER}: {e}") from e
+
+
+def _repo_key_of(url):
+    """The repo key of a remote's URL, as host/path without scheme, user, password, port 22 or `.git`. None for a remote
+    that is a folder of this machine."""
+    url = url.strip()
+    if "://" in url:
+        try:
+            split = urllib.parse.urlsplit(url)
+            host, path, port = split.hostname, split.path, split.port
+        except ValueError:
+            return None
+        if split.scheme == "file":
+            return None
+    else:
+        scp = re.match(r"^(?:[^@/\\]+@)?([^/\\:]{2,}):(.*)$", url)  # two characters: C:\ is a drive
+        if not scp:
+            return None
+        host, path, port = scp.group(1), scp.group(2), None
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4].rstrip("/")
+    if not host or not path:
+        return None
+    return f"{host.lower()}{'' if port in (None, 22) else f':{port}'}/{path}"
+
+
+def _remote_key(holder):
+    """The repo key of the `origin` remote (else the first one) of the repo `holder` is in, or None. Runs git, so never
+    inside a transaction."""
+    def git(*args):
+        env = {k: v for k, v in os.environ.items() if k not in tempo_procs.GIT_PICKS_REPO}
+        try:
+            r = subprocess.run(["git", "-C", str(holder), *args], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=10, stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout if r.returncode == 0 else ""
+
+    for d in (holder, *holder.parents):
+        if (d / ".git").exists():
+            names = git("remote").split()
+            if not names:
+                return None
+            return _repo_key_of(git("remote", "get-url", "origin" if "origin" in names else names[0]))
+        if (d / ".tempo" / "workspace.yaml").is_file():
+            break
+    return None
+
+
+def _key_for(holder):
+    """The remote's key to give the checkout `holder`, None when it needs none or has none. Ask before a write."""
+    with _backend().read() as db:
+        row = db.one("SELECT r.repo_key FROM checkouts c JOIN repos r ON r.uid = c.repo_uid "
+                     "WHERE c.machine_id = ? AND c.path = ?", (_machine(db), str(holder)))
+    if row and not row["repo_key"].startswith("local:"):
+        return None
+    return _remote_key(holder)
+
+
+def _checkout(db, holder, key, moved_from=None):
+    """The uid of the checkout row of `holder`, made when there is none. `key` is its remote's, None for none.
+    `moved_from` is the repo of a checkout that is gone from where it was: one with no remote stays that repo."""
+    machine = _machine(db)
+    row = db.one("SELECT uid, repo_uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder)))
+    if row:
+        repo = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+        if key and repo["repo_key"].startswith("local:"):  # it gained a remote
+            other = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,))
+            if other:
+                _update(db, "checkouts", {"uid": row["uid"]}, {"repo_uid": other["uid"]})
+                if not db.one("SELECT uid FROM checkouts WHERE repo_uid = ?", (row["repo_uid"],)):
+                    _delete(db, "repos", {"uid": row["repo_uid"]})
+            else:
+                _update(db, "repos", {"uid": row["repo_uid"]}, {"repo_key": key})
+        return row["uid"]
+    found = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,)) if key else None
+    repo_uid = found["uid"] if found else None
+    main = _main_checkout(holder)
+    if not key and main:  # a worktree is of its main checkout's repo
+        repo_uid = db.one("SELECT repo_uid FROM checkouts WHERE uid = ?",
+                          (_checkout(db, main, None),))["repo_uid"]
+    if not key and not repo_uid:
+        repo_uid = moved_from
+    if not repo_uid:
+        repo_uid = _uid()
+        kind = "workspace" if (holder / ".tempo" / "workspace.yaml").is_file() else "local"
+        _insert(db, "repos", {"uid": repo_uid, "repo_key": key or f"{kind}:{_uid()}"})
+    db.run("INSERT INTO machines (uid, machine_id, updated_at, revision) VALUES (?, ?, ?, 1) ON CONFLICT (uid) "
+           "DO NOTHING", (machine, machine, _stamp()))
+    uid = _uid()
+    _insert(db, "checkouts", {"uid": uid, "repo_uid": repo_uid, "path": str(holder)})
+    return uid
+
+
+def _repo_key_at(db, repo_uid):
+    return db.one("SELECT repo_key FROM repos WHERE uid = ?", (repo_uid,))["repo_key"]
+
+
+def _move_checkout(row, holder):
+    """When the checkout folder of the task `row` is gone and `holder`, which holds that task now, has no checkout row,
+    the row takes this folder, and with it every task and reference of it. False when that does not hold, or `holder`
+    is a repo with another remote."""
+    if Path(row["path"]).is_dir():
+        return False
+    key = _remote_key(holder)
+    with _backend().write() as db:
+        machine = _machine(db)
+        repo = _repo_key_at(db, row["repo_uid"])
+        if row["checkout_machine"] != machine or (key != repo and not repo.startswith(("local:", "workspace:"))) \
+                or db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder))) \
+                or not db.one("SELECT uid FROM checkouts WHERE uid = ? AND path = ?",
+                              (row["checkout_uid"], row["path"])):
+            return False
+        _update(db, "checkouts", {"uid": row["checkout_uid"]}, {"path": str(holder)})
+        _checkout(db, holder, key)  # a repo with no remote may have gained one
+    return True
+
+
+def _follow_checkout(holder):
+    """Find a moved checkout from the Markers under `holder`, while it has no checkout row, before anything else is
+    looked up or made there: a new task would otherwise give it a second row, and a second repo."""
+    if not (holder / ".tempo").is_dir():
+        return
+    with _backend().read() as db:
+        if db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder))):
+            return
+    for pattern in ("*/" + MARKER, "archive/*/" + MARKER):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            try:
+                marker = _read_marker(found.parent)
+            except StoreError:
+                continue  # that task's own calls report it
+            with _backend().read() as db:
+                row = _row(db, marker) if marker else None
+            if row and row["folder"] == found.parent.relative_to(holder).as_posix() and _move_checkout(row, holder):
+                return
+
+
+# the columns that identify a row of each table that stores references
+_REF_ROWS = (("attrs", ("owner_uid", "name")), ("task_items", ("task_uid", "kind", "item_key")),
+             ("campaign_nodes", ("campaign_uid", "node_key")))
+
+
+def _claim_refs(db, uid, checkout_uid, folder):
+    """The references recorded while this place held no task name the task from now on, so that they follow it."""
+    old, new = _json({"$place": [checkout_uid, folder]}), _json({"$task": uid})
+    owners = set()
+    for table, keys in _REF_ROWS:
+        rows = db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", (f"%{old}%",))
+        for row in rows:
+            if old not in row["value"]:  # LIKE is wider than the text asked for
+                continue
+            where = {name: row[name] for name in keys}
+            owners.add(row[keys[0]])
+            if table == "attrs" and row["name"] == "parent":
+                _delete(db, table, where)
+                _update(db, "tasks", {"uid": row["owner_uid"]}, {"parent_uid": uid}, step=0)
+                continue
+            values = {"value": row["value"].replace(old, new)}
+            if table == "campaign_nodes":
+                values["task_uid"] = uid
+            _update(db, table, where, values)
+    for owner in owners - {uid}:  # their Change number; a fleet or campaign row for its own attributes
+        for table in ("tasks", "fleets", "campaigns"):
+            _update(db, table, {"uid": owner}, {})
+
+
+# ---------- finding a task ----------
+
+_ARCHIVE = ".tempo/archive/"
+
+
+class NotThisFolder(StoreError):
+    """The folder is not the task its Marker names: a copy of it, or a Marker the store does not know. A list leaves
+    such a folder out and goes on."""
+
+
+_TASK_ROW = ("SELECT t.uid, t.checkout_uid, t.folder, t.flow, t.stage, t.status, t.wait_seq, t.parent_uid, "
+             "t.written_at, t.replaced_at, t.marked_at, c.path, c.repo_uid, c.machine_id AS checkout_machine "
+             "FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid ")
+
+
+def _row(db, uid):
+    return db.one(_TASK_ROW + "WHERE t.uid = ?", (uid,))
+
+
+def _row_at(db, holder, folder):
+    return db.one(_TASK_ROW + "WHERE c.machine_id = ? AND c.path = ? AND t.folder = ? AND t.replaced_at IS NULL",
+                  (_machine(db), str(holder), folder))
+
+
+def _folder_of(row):
+    return Path(row["path"]) / row["folder"]
+
+
+def _locate(path):
+    """(task folder, task row) of `path`, the row None when it is no task. The row is that of its place, checked against
+    the Marker; else the Marker's, whose place is then recorded. A Marker the store does not know and a copy of a task's
+    folder are refused."""
+    holder, folder, p = _place(path)
+    _follow_checkout(holder)
+    if not p.is_dir():
+        return p, None
+    with _backend().read() as db:
+        here = _row_at(db, holder, folder)
+    marker = _read_marker(p)  # after the row: a Marker is recorded as written only once it is there
+    if marker is None:
+        if not here or here["marked_at"]:
+            return p, None  # no task, or a folder that was made again
+        _write_marker(p, here["uid"])  # a kill came between the commit and the Marker
+        _confirm(here)
+        return p, here
+    if here and here["uid"] == marker:
+        _confirm(here)
+        return p, here
+    with _backend().read() as db:
+        marked = _row(db, marker)
+    if not marked:
+        raise NotThisFolder(f"{p}: its Marker names task {marker}, which this store does not hold: run `db load <export>` "
+                         "with an export that holds it")
+    old = _folder_of(marked)
+    there = old.is_dir()
+    if there and os.path.samefile(old, p):
+        if not marked["replaced_at"]:
+            _confirm(marked)
+            return p, marked  # the same folder spelt differently
+    elif there and _read_marker(old) == marker:
+        raise NotThisFolder(f"{p}: this folder is a copy of the task in {old}: use the original folder")
+    elif folder == marked["folder"] and not marked["replaced_at"] and _move_checkout(marked, holder):
+        _confirm(marked)
+        with _backend().read() as db:
+            return p, _row(db, marker)
+    return p, _move(marker, holder, folder, p)
+
+
+def _move(uid, holder, folder, p):
+    """Record the task's new place: it was moved, and so also comes back from having been marked replaced."""
+    key = _key_for(holder)
+    with _backend().write() as db:
+        row = _row(db, uid)
+        gone = None
+        if not Path(row["path"]).is_dir():
+            old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+            if old["repo_key"].startswith(("local:", "workspace:")):
+                gone = row["repo_uid"]
+        checkout = _checkout(db, holder, key, gone)
+        _take_place(db, row, checkout, holder, folder, {"label": p.name, "replaced_at": None,
+                                                        "machine_id": _machine(db),
+                                                        "marked_at": row["marked_at"] or _stamp()})
+        if checkout != row["checkout_uid"]:  # the rest of the old checkout that is here now comes along
+            came = [uid]
+            for other in db.all(_TASK_ROW + "WHERE t.checkout_uid = ? AND t.uid <> ? AND t.replaced_at IS NULL",
+                                (row["checkout_uid"], uid)):
+                moved, old = holder / other["folder"], _folder_of(other)
+                if moved.is_dir() and _read_marker(moved) == other["uid"] \
+                        and not (old.is_dir() and _read_marker(old) == other["uid"]):  # else it is a copy
+                    _take_place(db, other, checkout, holder, other["folder"], {})
+                    came.append(other["uid"])
+            _carry_refs(db, came, row, checkout)
+        return _row(db, uid)
+
+
+def _take_place(db, row, checkout, holder, folder, more):
+    """Move the task `row` to `folder` of the checkout row `checkout`, whose folder is `holder`."""
+    here = _row_at(db, holder, folder)
+    if here and here["uid"] != row["uid"]:  # its Marker is no longer there
+        _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+    _update(db, "tasks", {"uid": row["uid"]}, {"checkout_uid": checkout, "folder": folder, **more})
+    _claim_refs(db, row["uid"], checkout, folder)
+
+
+def _carry_refs(db, uids, old, checkout):
+    """The references the moved tasks `uids` hold to a folder of their old checkout (`old`, a task row of it) that is no
+    task and is not there point at the same folder of the new one."""
+    start = '{"$place": [' + _json(old["checkout_uid"]) + ", "
+    place = re.compile(re.escape(start) + r'("(?:[^"\\]|\\.)*")\]\}')
+
+    def turn(found):
+        folder = json.loads(found.group(1))
+        if (Path(old["path"]) / folder).is_dir() or _row_at(db, old["path"], folder):
+            return found.group(0)
+        return _json({"$place": [checkout, folder]})
+
+    for table, keys in _REF_ROWS:
+        owner = keys[0]
+        if table == "campaign_nodes":
+            continue
+        for uid in uids:
+            for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE {owner} = ?", (uid,)):
+                value = place.sub(turn, row["value"])
+                if value != row["value"]:
+                    _update(db, table, {name: row[name] for name in keys}, {"value": value})
+
+
+# ---------- references between folders ----------
+
+def _ref(db, value, base=None):
+    """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
+    relative one may be read from; a relative one that names no task is kept as it is."""
+    if not isinstance(value, str) or not value:
+        return value
+    path = Path(value)
+    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path]:
+        holder, folder, p = _place(candidate)
+        row = _row_at(db, holder, folder)
+        if p.is_dir():
+            marker = _read_marker(p)
+            if not row or not _holds(row, marker):
+                row = _row(db, marker) if marker else None
+        if row:
+            return {"$task": row["uid"]}
+    if not path.is_absolute():
+        return value
+    holder, folder, _ = _place(path)
+    return {"$place": [_checkout(db, holder, None), folder]}
+
+
+def _deref(db, value):
+    """A stored folder as this machine's absolute path."""
+    if isinstance(value, dict) and set(value) == {"$task"}:
+        row = _row(db, value["$task"])
+        return str(_folder_of(row)) if row else None
+    if isinstance(value, dict) and set(value) == {"$place"}:
+        checkout, folder = value["$place"]
+        return str(Path(db.one("SELECT path FROM checkouts WHERE uid = ?", (checkout,))["path"]) / folder)
+    return value
+
+
+def _with(entry, name, turn):
+    """`entry` with its key `name` turned by `turn`, as it is when it has none."""
+    return {**entry, name: turn(entry[name])} if isinstance(entry, dict) and name in entry else entry
+
+
+# ---------- the rows of a task ----------
+
+def _attrs(db, owner):
+    return {r["name"]: _loads(r["value"])
+            for r in db.all("SELECT name, value FROM attrs WHERE owner_uid = ? ORDER BY name", (owner,))}
+
+
+def _set_attr(db, owner, name, value):
+    where = {"owner_uid": owner, "name": name}
+    old = db.one("SELECT value FROM attrs WHERE owner_uid = ? AND name = ?", (owner, name))
+    if value is _MISSING:
+        _delete(db, "attrs", where)
+    elif not old:
+        _insert(db, "attrs", {**where, "value": _json(value)})
+    elif not _same(_loads(old["value"]), value):
+        _update(db, "attrs", where, {"value": _json(value)})
+
+
+def _load(db, row):
+    """The state of a task row, as today's dict."""
+    found = _attrs(db, row["uid"])
+    for name in _COLUMNS:
+        if row[name] is not None:
+            found[name] = row[name]
+    if row["parent_uid"]:
+        found["parent"] = _deref(db, {"$task": row["parent_uid"]})
+    elif "parent" in found:
+        found["parent"] = _deref(db, found["parent"])
+    items = {}
+    for r in db.all("SELECT kind, item_key, value FROM task_items WHERE task_uid = ? ORDER BY position", (row["uid"],)):
+        items.setdefault(r["kind"], []).append((r["item_key"], _loads(r["value"])))
+    for name in _ITEMS:
+        shape = found.get(name)
+        if shape in ({"$items": "list"}, {"$items": "dict"}):
+            entries = items.get(name, [])
+            if name == "children":
+                entries = [(k, _with(v, "folder", lambda f: _deref(db, f))) for k, v in entries]
+            found[name] = dict(entries) if shape["$items"] == "dict" else [v for _, v in entries]
+    usual = list(new_state("", "", "", "", ""))
+    state = TaskState((k, found[k]) for k in [*usual, *sorted(set(found) - set(usual))] if k in found)
+    state.written = tempo_db.epoch_seconds(row["written_at"]) if row["written_at"] else None
+    return state
+
+
+def _write_items(db, uid, folder, kind, old, new):
+    """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
+    def stored(value):
+        if kind == "children":
+            value = _with(value, "folder", lambda f: _ref(db, f, folder))
+        return _json(value)
+
+    rows = db.all("SELECT item_key, position FROM task_items WHERE task_uid = ? AND kind = ? ORDER BY position",
+                  (uid, kind))
+
+    def where(key):
+        return {"task_uid": uid, "kind": kind, "item_key": key}
+
+    def add(key, position, value):
+        _insert(db, "task_items", {**where(key), "position": position, "value": stored(value)})
+
+    if isinstance(new, dict):
+        before = old if isinstance(old, dict) else {}
+        known = {r["item_key"] for r in rows}
+        for key in known - set(new):
+            _delete(db, "task_items", where(key))
+        last = max((r["position"] for r in rows), default=-1)
+        for key, value in new.items():
+            if key not in known:
+                last += 1
+                add(key, last, value)
+            elif not _same(before.get(key, _MISSING), value):
+                _update(db, "task_items", where(key), {"value": stored(value)})
+        return
+    before = old if isinstance(old, list) else []
+    after = new if isinstance(new, list) else []
+    texts = [[json.dumps(x, sort_keys=True) for x in entries] for entries in (before, after)]
+    pairs = [None] * len(after)  # the row each new entry takes, and whether its value stays
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+        for i, j in zip(range(i1, i2), range(j1, j2)):
+            pairs[j] = rows[i], tag == "equal"
+    taken = {p[0]["item_key"] for p in pairs if p}
+    for row in rows:
+        if row["item_key"] not in taken:
+            _delete(db, "task_items", where(row["item_key"]))
+    number = max((int(r["item_key"]) for r in rows if r["item_key"].isdigit()), default=-1)
+    position = -1
+    for value, pair in zip(after, pairs):
+        if not pair:
+            number, position = number + 1, position + 1
+            add(str(number), position, value)
+            continue
+        row, stays = pair
+        position = max(row["position"], position + 1)
+        changes = {} if stays else {"value": stored(value)}
+        if position != row["position"]:
+            changes["position"] = position
+        if changes:
+            _update(db, "task_items", where(row["item_key"]), changes)
+
+
+def _apply(db, uid, folder, old, new):
+    """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
+    differs)."""
+    columns, differs = {}, False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if name in _ITEMS:
+            shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
+                      for x in (a, b)]
+            _write_items(db, uid, folder, name, a, b)
+            _set_attr(db, uid, name, shapes[1])
+        elif name in _COLUMNS:
+            fits = type(b) is _COLUMNS[name]
+            columns[name] = b if fits else None
+            _set_attr(db, uid, name, _MISSING if fits else b)
+        elif name == "parent":
+            ref = b if b is _MISSING else _ref(db, b, folder)
+            task = isinstance(ref, dict) and "$task" in ref
+            columns["parent_uid"] = ref["$task"] if task else None
+            _set_attr(db, uid, name, _MISSING if task else ref)
+        else:
+            _set_attr(db, uid, name, b)
+            if name == "fleet":
+                fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                               (_machine(db), str(b))) if isinstance(b, str) else None
+                columns["fleet_uid"] = fleet["uid"] if fleet else None
+    return columns, differs
+
+
+def _plain(state):
+    """A state as JSON gives it back, so that a tuple equals a list."""
+    copy = TaskState(json.loads(_json(state)))
+    copy.written = getattr(state, "written", None)
+    return copy
+
+
+def _add_event(db, uid, event):
+    last = db.one("SELECT MAX(position) AS n FROM events WHERE task_uid = ?", (uid,))["n"]
+    at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    _insert(db, "events", {"task_uid": uid, "position": 0 if last is None else last + 1,
+                           "value": _json({"at": at, **event})})
+
+
+# ---------- task state ----------
+
+def read(dir):
+    """The state of the task in `dir`, or None when the folder is no task, or is claimed and has no state yet."""
+    _store("tasks")
+    _, row = _locate(dir)
+    if not row:
+        return None
+    with _backend().read() as db:
+        row = _row(db, row["uid"])
+        return None if row["status"] == CLAIMED else _load(db, row)
+
+
+def create(dir, state, event=None):
+    """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
+    and nothing written, when the folder holds a task already."""
+    _store("tasks")
+    p, row = _locate(dir)
+    if row and row["status"] != CLAIMED:
+        return None
+    holder, folder, p = _place(p)
+    key = _key_for(holder)
+    with _backend().read() as db:
+        old = _row_at(db, holder, folder)
+    # the row of a task that is gone from here: its folder deleted, or deleted and made again
+    deleted = old["uid"] if old and (not p.is_dir() or not _holds(old, _read_marker(p))) else None
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise StoreError(f"{p}: {e}") from e
+    new = _plain(state)
+    with _backend().write() as db:
+        here = _row_at(db, holder, folder)
+        if here and here["uid"] == deleted:
+            _update(db, "tasks", {"uid": deleted}, {"replaced_at": _stamp()})
+            here = None
+        if here and here["status"] != CLAIMED:
+            return None
+        made = not here
+        if here:
+            uid, old, checkout = here["uid"], _load(db, here), here["checkout_uid"]
+        else:
+            uid, old, checkout = _uid(), {}, _checkout(db, holder, key)
+            _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": folder, "label": p.name})
+        columns, _ = _apply(db, uid, p, old, new)
+        written = _stamp()
+        _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
+        _claim_refs(db, uid, checkout, folder)
+        if event is not None:
+            _add_event(db, uid, event)
+    _write_marker(p, uid)
+    _confirm({"uid": uid, "marked_at": None})
+    new.written = tempo_db.epoch_seconds(written)
+    return new
+
+
+def change(dir, fn, event=None):
+    """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
+    that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
+    is only claimed."""
+    _store("tasks")
+    p, row = _locate(dir)
+    if not row or row["status"] == CLAIMED:
+        return None
+    with _backend().write() as db:
+        row = _row(db, row["uid"])
+        old = _load(db, row)
+        new = _plain(old)
+        if fn(new) is False:
+            return old
+        new = _plain(new)
+        columns, differs = _apply(db, row["uid"], p, old, new)
+        if differs:
+            written = _stamp()
+            _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": written})
+            new.written = tempo_db.epoch_seconds(written)
+        if event is not None:
+            _add_event(db, row["uid"], event)
+    return new
+
+
+def events(dir):
+    _store("tasks")
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def add_event(dir, **fields):
+    _store("tasks")
+    _, row = _locate(dir)
+    if row:
+        with _backend().write() as db:
+            _add_event(db, row["uid"], fields)
+
+
+def touched(dir, procs=False):
+    """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
+    _store("tasks")
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        times = [_row(db, row["uid"])["written_at"]]
+        for table in ("events", "procs") if procs else ("events",):
+            times.append(db.one(f"SELECT MAX(updated_at) AS t FROM {table} WHERE task_uid = ?", (row["uid"],))["t"])
+    return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
+
+
+def _in_place(row):
+    """Whether the folder recorded for the task `row` is there and still its own."""
+    folder = _folder_of(row)
+    return folder.is_dir() and _holds(row, _read_marker(folder))
+
+
+def _rows_in_use(db):
+    return db.all(_TASK_ROW + "WHERE c.machine_id = ? AND t.replaced_at IS NULL ORDER BY c.path, t.folder",
+                  (_machine(db),))
+
+
+def _find_moved(holder, archive):
+    """Locate each Marker under the checkout `holder` whose row is elsewhere, so that a list shows that task where it
+    is. `archive`: look in .tempo/archive too."""
+    for pattern in ("*/" + MARKER, *(("archive/*/" + MARKER,) if archive else ())):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            folder = found.parent
+            marker = _read_marker(folder)
+            if not marker:
+                continue
+            with _backend().read() as db:
+                row = _row(db, marker)
+            if row and not row["replaced_at"] and row["path"] == str(holder) \
+                    and row["folder"] == folder.relative_to(holder).as_posix():
+                continue
+            try:
+                _locate(folder)
+            except NotThisFolder:
+                pass
+
+
+def tasks(checkout=None):
+    """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
+    the archived ones left out. A task found moved has its new place recorded first."""
+    _store("tasks")
+    only = None if checkout is None else str(Path(checkout).expanduser().resolve())
+    if only:
+        _follow_checkout(Path(only))
+    with _backend().read() as db:
+        rows = _rows_in_use(db)
+        known = only and db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), only))
+    if only:
+        here = [r for r in rows if r["path"] == only]
+        _find_moved(Path(only), not known or not all(map(_in_place, here)))
+    else:
+        for path in sorted({r["path"] for r in rows if not _in_place(r)}):
+            _find_moved(Path(path), True)
+    with _backend().read() as db:
+        return [(_folder_of(row), _load(db, row)) for row in _rows_in_use(db)
+                if row["status"] != CLAIMED and only in (None, row["path"]) and not row["folder"].startswith(_ARCHIVE)
+                and _in_place(row)]
+
+
+# ---------- processes ----------
+
+def _proc_rows(db, uid):
+    return db.all("SELECT uid, position, value FROM procs WHERE task_uid = ? ORDER BY position", (uid,))
+
+
+def procs(dir):
+    """The process rows of a task, as procs.json holds them and in its order."""
+    _store("tasks")
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"]) for r in _proc_rows(db, row["uid"])]
+
+
+def change_procs(dir, fn):
+    """fn(rows) edits the list of process rows and its dicts in place (returning False writes nothing). A row it was
+    given that is still in the list is updated, a new dict is inserted, one taken out is deleted. Returns the rows, or
+    None when the folder is no task."""
+    _store("tasks")
+    _, task = _locate(dir)
+    if not task:
+        return None
+    with _backend().write() as db:
+        stored = _proc_rows(db, task["uid"])
+        rows = [_loads(r["value"]) for r in stored]
+        given = {id(value): (r, value) for r, value in zip(stored, rows)}
+        if fn(rows) is False:
+            return [_loads(r["value"]) for r in stored]
+        position, kept, wrote = -1, set(), False
+        for value in rows:
+            old = None if id(value) in kept or id(value) not in given else given[id(value)][0]
+            position = max(old["position"], position + 1) if old else position + 1
+            pid = value.get("pid")
+            columns = {"label": value.get("label"), "pid": pid if isinstance(pid, int) else 0,
+                       "start_token": None if value.get("start") is None else str(value["start"]),
+                       "position": position, "value": _json(value)}
+            if not old:
+                _insert(db, "procs", {"uid": _uid(), "task_uid": task["uid"], **columns})
+                wrote = True
+                continue
+            kept.add(id(value))
+            if old["position"] != position or not _same(_loads(old["value"]), value):
+                _update(db, "procs", {"uid": old["uid"]}, columns)
+                wrote = True
+        for key, (r, _) in given.items():
+            if key not in kept:
+                _delete(db, "procs", {"uid": r["uid"]})
+                wrote = True
+        if wrote:  # the Change number; the state itself was not written
+            _update(db, "tasks", {"uid": task["uid"]}, {})
+    return rows
+
+
+def sessions():
+    """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
+    with tempo_procs.alive(pid, start, tempo_procs.start_table([pid]))."""
+    _store("tasks")
+    out = []
+    with _backend().read() as db:
+        for s in db.all("SELECT uid, pid, start_token, plugin_version, level FROM sessions "
+                        "WHERE machine_id = ? AND ended_at IS NULL ORDER BY pid", (_machine(db),)):
+            found = db.all(_TASK_ROW + "JOIN session_tasks s ON s.task_uid = t.uid WHERE s.session_uid = ? "
+                           "AND t.replaced_at IS NULL ORDER BY s.updated_at", (s["uid"],))
+            out.append({"pid": s["pid"], "start": s["start_token"], "version": s["plugin_version"],
+                        "level": s["level"], "dirs": [str(_folder_of(r)) for r in found]})
+    return out
+
+
+def _plugin_version():
+    try:
+        manifest = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"
+        return json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def register(dir, owner):
+    """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
+    new to the store, or the session's row was marked ended."""
+    _store("tasks")
+    if not owner or owner <= 0:
+        return
+    _, task = _locate(dir)
+    if not task:
+        return
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start")
+
+    def known(db):
+        found = db.all("SELECT uid, start_token, ended_at FROM sessions WHERE machine_id = ? AND pid = ?",
+                       (_machine(db), owner))
+        row = next((s for s in found if s["start_token"] == start), None)
+        linked = row and db.one("SELECT task_uid FROM session_tasks WHERE session_uid = ? AND task_uid = ?",
+                                (row["uid"], task["uid"]))
+        return row, linked
+
+    with _backend().read() as db:
+        row, linked = known(db)
+    if row and linked and not row["ended_at"]:
+        return
+    with _backend().write() as db:
+        row, linked = known(db)
+        uid = row["uid"] if row else _uid()
+        if not row:
+            _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
+                                     "plugin_version": _plugin_version(), "level": LEVEL})
+        elif row["ended_at"]:
+            _update(db, "sessions", {"uid": uid}, {"ended_at": None})
+        if not linked:
+            _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task["uid"]})
+
+
+# ---------- records ----------
+
+_OWN_ROWS = ("fleet", "campaign")  # their keys are used again: the old row stays, marked replaced
+_NUMBERED = ("ledger", "held")
+
+
+def _kind(kind):
+    spec = KINDS.get(kind)
+    if not spec or not spec.exported:
+        raise ValueError(f"no record kind {kind!r}")
+    return spec
+
+
+def _gate(kind, key):
+    spec = _kind(kind)
+    group = spec.group
+    if group is None:  # a watcher: the key says whose it is
+        group = key.split(":", 1)[0]
+        if group not in ("fleet", "campaign"):
+            raise ValueError(f"a watcher's key starts with fleet or campaign, not {key!r}")
+    _store(group)
+    return spec
+
+
+def _where(kind, key):
+    """The columns of the key `key`, None when it cannot name a row. A wait's is its folder's task."""
+    spec = KINDS[kind]
+    if kind == "wait":
+        _, task = _locate(key)
+        return {"task_uid": task["uid"]} if task else None
+    if spec.keys == ("position",):
+        return {"position": int(key)} if key.isdigit() else None
+    if len(spec.keys) == 1:
+        return {spec.keys[0]: key}
+    parts = key.split("/", 1)
+    return dict(zip(spec.keys, parts)) if len(parts) == 2 else None
+
+
+def _rows_of(db, kind, where=None):
+    """[(key, uid, record)] of this machine's rows of a kind, those that match `where`."""
+    spec = KINDS[kind]
+    wanted = {"machine_id": _machine(db), **(where or {})}
+    found = " AND ".join(f"t.{name} = ?" for name in wanted)
+    if kind in _OWN_ROWS:
+        rows = db.all(f"SELECT t.uid, t.{spec.keys[0]} FROM {spec.table} t WHERE {found} AND t.replaced_at IS NULL "
+                      f"ORDER BY t.{spec.keys[0]}", tuple(wanted.values()))
+        return [(r[spec.keys[0]], r["uid"], _load_own(db, kind, r["uid"])) for r in rows]
+    if kind == "wait":
+        out = {}
+        for r in db.all(f"SELECT t.uid, t.task_uid, t.value FROM waits t JOIN tasks k ON k.uid = t.task_uid "
+                        f"WHERE {found} AND k.replaced_at IS NULL ORDER BY t.updated_at", tuple(wanted.values())):
+            folder = _folder_of(_row(db, r["task_uid"]))
+            if folder.is_dir() and _holds(_row(db, r["task_uid"]), _read_marker(folder)):
+                out[str(folder)] = r["uid"], _with(_loads(r["value"]), "dir", lambda f: _deref(db, f))
+        return [(key, *out[key]) for key in sorted(out)]
+    order = ", ".join(f"t.{name}" for name in spec.keys)
+    rows = db.all(f"SELECT t.uid, t.value, {order} FROM {spec.table} t WHERE {found} ORDER BY {order}",
+                  tuple(wanted.values()))
+    return [("/".join(str(r[name]) for name in spec.keys), r["uid"],
+             None if r["value"] is None else _loads(r["value"])) for r in rows]
+
+
+def _load_own(db, kind, uid):
+    """A fleet or campaign record, which is one attribute per key."""
+    rec = _attrs(db, uid)
+    if kind == "fleet":
+        return _with(rec, "task_dir", lambda f: _deref(db, f))
+    if rec.get("nodes") == {"$nodes": True}:
+        rec["nodes"] = {r["node_key"]: _with(_loads(r["value"]), "task_dir", lambda f: _deref(db, f)) for r in
+                        db.all("SELECT node_key, value FROM campaign_nodes WHERE campaign_uid = ? ORDER BY position",
+                               (uid,))}
+    return rec
+
+
+def _save_own(db, kind, key, uid, old, new):
+    """Write the keys of a fleet or campaign record that differ; `uid` None makes its row."""
+    spec = KINDS[kind]
+    status = new.get("status" if kind == "fleet" else "state")
+    status = status if isinstance(status, str) else None
+    made = uid is None
+    if made:
+        uid = _uid()
+        _insert(db, spec.table, {"uid": uid, spec.keys[0]: key, "status": status})
+    differs = False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if kind == "fleet" and name == "task_dir" and b is not _MISSING:
+            b = _ref(db, b)
+        if kind == "campaign" and name == "nodes":
+            b = _write_nodes(db, uid, a if isinstance(a, dict) else {}, b)
+        _set_attr(db, uid, name, b)
+    if differs and not made:
+        _update(db, spec.table, {"uid": uid}, {"status": status})
+
+
+def _write_nodes(db, uid, old, new):
+    """Write the nodes that differ, one row each. Returns what stands for `nodes` in the attributes."""
+    after = new if isinstance(new, dict) else {}
+    rows = {r["node_key"]: r["position"]
+            for r in db.all("SELECT node_key, position FROM campaign_nodes WHERE campaign_uid = ?", (uid,))}
+    for key in set(rows) - set(after):
+        _delete(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key})
+    last = max(rows.values(), default=-1)
+    for key, node in after.items():
+        if key in rows and _same(old.get(key, _MISSING), node):
+            continue
+        stored = _with(node, "task_dir", lambda f: _ref(db, f))
+        ref = stored.get("task_dir") if isinstance(stored, dict) else None
+        status = node.get("status") if isinstance(node, dict) else None
+        columns = {"status": status if isinstance(status, str) else None,
+                   "task_uid": ref.get("$task") if isinstance(ref, dict) else None, "value": _json(stored)}
+        if key in rows:
+            _update(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key}, columns)
+        else:
+            last += 1
+            _insert(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key, "position": last, **columns})
+    return {"$nodes": True} if isinstance(new, dict) else new
+
+
+def _count_moves(kind, old, new):
+    """`moves` counts status changes and is never cleared, so a watcher tells a record that moved from one that did
+    not: a fleet record's `status`, a campaign's `state` and each of its nodes' `status`."""
+    def count(before, after, name):
+        changed = bool(before) and before.get(name) != after.get(name)
+        after["moves"] = max(int(before.get("moves") or 0), int(after.get("moves") or 0)) + changed
+
+    if kind == "fleet":
+        count(old, new, "status")
+        return
+    count(old, new, "state")
+    nodes = new.get("nodes")
+    for key, node in (nodes.items() if isinstance(nodes, dict) else ()):
+        count((old.get("nodes") or {}).get(key) or {}, node, "status")
+
+
+def _extra_columns(db, kind, rec):
+    """The columns beside the key and the value."""
+    if kind == "watcher":
+        pid, start = rec.get("pid"), rec.get("start")
+        return {"pid": pid if isinstance(pid, int) else None, "start_token": None if start is None else str(start),
+                "level": LEVEL}
+    if kind == "wait":
+        return {"wait_seq": rec.get("seq") if isinstance(rec.get("seq"), int) else None}
+    if kind == "ledger":
+        fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                       (_machine(db), str(rec.get("key"))))
+        return {"fleet_uid": fleet["uid"] if fleet else None}
+    return {}
+
+
+def _save_value(db, kind, where, uid, old, new):
+    """Write a record that is one value; `uid` None makes its row."""
+    if uid is not None and _same(old, new):
+        return
+    stored = _with(new, "dir", lambda f: _ref(db, f)) if kind == "wait" else new
+    columns = {"value": _json(stored), **_extra_columns(db, kind, new)}
+    if uid is None:
+        _insert(db, KINDS[kind].table, {"uid": _uid(), **where, **columns})
+    else:
+        _update(db, KINDS[kind].table, {"uid": uid}, columns)
+
+
+def records(kind, prefix=""):
+    """{key: record} of this machine's records of a kind whose key starts with `prefix`, the numbered ones in the order
+    of their list, the others by key."""
+    spec = _kind(kind)
+    if spec.group:
+        _store(spec.group)
+    else:
+        for side in ("fleet", "campaign"):
+            if side.startswith(prefix) or prefix.startswith(side):
+                _store(side)
+    with _backend().read() as db:
+        return {key: rec for key, _, rec in _rows_of(db, kind) if key.startswith(prefix)}
+
+
+def record(kind, key):
+    _gate(kind, key)
+    where = _where(kind, key)
+    if where is None:
+        return None
+    with _backend().read() as db:
+        return next((rec for _, _, rec in _rows_of(db, kind, where)), None)
+
+
+def _left_wait(db, folder):
+    """A copy of the newest wait record of a replaced task that had this folder: its receipt is still to be parked."""
+    holder, rel, _ = _place(folder)
+    found = db.one("SELECT w.value FROM waits w JOIN tasks t ON t.uid = w.task_uid JOIN checkouts c "
+                   "ON c.uid = t.checkout_uid WHERE w.machine_id = ? AND c.path = ? AND t.folder = ? "
+                   "AND t.replaced_at IS NOT NULL ORDER BY t.replaced_at DESC, w.updated_at DESC",
+                   (_machine(db), str(holder), rel))
+    return _with(_loads(found["value"]), "dir", lambda f: _deref(db, f)) if found else {}
+
+
+def change_record(kind, key, fn):
+    """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
+    campaign, ledger or held record gives None without a call of fn; any other one is made."""
+    spec = _gate(kind, key)
+    where = _where(kind, key)
+    if where is None:
+        if kind == "wait" or spec.missing == "none":
+            return None
+        raise ValueError(f"no key of a {kind} record: {key!r}")
+    with _backend().write() as db:
+        found = next(iter(_rows_of(db, kind, where)), None)
+        if not found and spec.missing == "none":
+            return None
+        if found:
+            _, uid, old = found
+        else:
+            uid, old = None, _left_wait(db, key) if kind == "wait" else {}
+        rec = json.loads(_json(old if old is not None else {}))
+        if fn(rec) is False:
+            return old
+        rec = json.loads(_json(rec))
+        if kind in _OWN_ROWS:
+            _count_moves(kind, old, rec)
+            _save_own(db, kind, key, uid, old, rec)
+        else:
+            _save_value(db, kind, where, uid, old, rec)
+    return rec
+
+
+def new_record(kind, key, rec):
+    """A new fleet or campaign record under `key`: one that is there is marked replaced and stays."""
+    spec = _gate(kind, key)
+    if kind not in _OWN_ROWS:
+        raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
+    new = json.loads(_json(rec))
+    _count_moves(kind, {}, new)
+    with _backend().write() as db:
+        for _, uid, _old in _rows_of(db, kind, _where(kind, key)):
+            _update(db, spec.table, {"uid": uid}, {"replaced_at": _stamp()})
+        _save_own(db, kind, key, None, {}, new)
+    return new
+
+
+def add_record(kind, rec):
+    """Add a row to the ledger or the held events. Returns its number, the highest of this machine plus one."""
+    spec = _kind(kind)
+    if kind not in _NUMBERED:
+        raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
+    _store(spec.group)
+    with _backend().write() as db:
+        last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
+        number = 1 if last is None else last + 1
+        _save_value(db, kind, {"position": number}, None, {}, json.loads(_json(rec)))
+    return str(number)
+
+
+def forget_record(kind, key):
+    """Delete a record's row; True when there was one. Fleet, campaign and ledger rows are never deleted."""
+    spec = _gate(kind, key)
+    if kind in _OWN_ROWS or kind == "ledger":
+        raise ValueError(f"a {kind} record is not deleted")
+    where = _where(kind, key)
+    if where is None:
+        return False
+    with _backend().write() as db:
+        return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
+
+
+# ---------- leases ----------
+
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+_LEASE_GROUPS = {"heavy": "run", "run": "run", "claims": "run", "ledger": "run", "hold": "notify",
+                 "fleet-slots": "fleet", "fleet-watch": "fleet", "campaign-watch": "campaign",
+                 "campaign-stop": "campaign"}
+
+
+def _lease_backend(name):
+    if not _LEASE.fullmatch(name):
+        raise ValueError(f"no lease name {name!r}")
+    head = name.split(":", 1)[0]
+    _store(_LEASE_GROUPS[head])
+    return _backend(leases=head in ("heavy", "run"))  # the run leases have a place of their own
+
+
+def _runs(pid, start, seen):
+    """Whether the holder still runs. `seen` keeps the listing, so that processes are listed every 2 s at most. One that
+    runs and cannot be listed counts as running."""
+    if not tempo_os.alive(pid):
+        return False
+    if start is None:
+        return True
+    at, table = seen.get(pid, (None, None))
+    if at is None or time.monotonic() - at >= 2:
+        table = tempo_procs.start_table([pid])
+        seen[pid] = time.monotonic(), table
+    return pid not in table or tempo_procs.alive(pid, start, table)
+
+
+def _holder(db, name):
+    return db.one("SELECT uid, pid, start_token, updated_at FROM leases WHERE machine_id = ? AND name = ?",
+                  (_machine(db), name))
+
+
+def _take(backend, name, start, seen):
+    """The uid of the lease row when `name` is now this process's, else None."""
+    with backend.read() as db:
+        judged = _holder(db, name)
+    if judged and _runs(judged["pid"], judged["start_token"], seen):
+        return None
+    uid = _uid()
+    with backend.write() as db:
+        row = _holder(db, name)
+        if (row and row["uid"]) != (judged and judged["uid"]):
+            return None  # it is not the holder that was judged
+        columns = {"uid": uid, "pid": os.getpid(), "start_token": start}
+        if row:
+            _update(db, "leases", {"uid": row["uid"]}, columns)
+        else:
+            _insert(db, "leases", {**columns, "name": name})
+    return uid
+
+
+@contextlib.contextmanager
+def lease(name, wait=None):
+    """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it."""
+    backend = _lease_backend(name)
+    start = tempo_procs.start_table([os.getpid()]).get(os.getpid(), {}).get("start")
+    end = None if wait is None else time.monotonic() + wait
+    seen = {}
+    while True:
+        uid = _take(backend, name, start, seen)
+        if uid or (end is not None and time.monotonic() >= end):
+            break
+        time.sleep(0.5 if end is None else min(0.5, max(end - time.monotonic(), 0)))
+    try:
+        yield uid is not None
+    finally:
+        if uid:
+            with backend.write() as db:
+                # nothing when another process has taken it over
+                _delete(db, "leases", {"machine_id": _machine(db), "uid": uid})
+
+
+def leased(name):
+    """{"name", "pid", "start", "at"} of the lease's live holder on this machine, else None."""
+    with _lease_backend(name).read() as db:
+        row = _holder(db, name)
+    if not row or not _runs(row["pid"], row["start_token"], {}):
+        return None
+    return {"name": name, "pid": row["pid"], "start": row["start_token"],
+            "at": tempo_db.epoch_seconds(row["updated_at"])}
 
 
 def main(argv=None):
