@@ -1412,6 +1412,29 @@ class Ready(StubBase):
         (self.tmp / "known").write_text("server\n")
         self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), f"BEHIND: {self.URL}\n")
 
+    def known_server(self, *checks):
+        self.put("rules.json", [required_rule("server")])
+        self.checks(*checks)
+        (self.tmp / "known").write_text("server\n")
+        return "person", "--known-red", self.tmp / "known"
+
+    def test_a_superseded_cancelled_entry_of_a_known_red_check_is_not_red(self):
+        blocked = f"BLOCKED: {self.URL}; required checks fail on the base too: server\n"
+        for buckets, line in ((("cancel", "pass"), f"{self.MERGE}; merged by a person\n"),
+                              (("cancel",), blocked), (("cancel", "fail"), blocked)):
+            with self.subTest(buckets=buckets):
+                self.assertEqual(self.ready(*self.known_server(*(("server", b) for b in buckets))), line)
+
+    def test_a_superseded_entry_does_not_count_for_another_red_check(self):
+        args = self.known_server(("server", "cancel"), ("server", "pass"), ("lint", "fail"))
+        self.base_runs("failure", "lint")
+        self.assertEqual(self.ready(*args), "RED: lint\n")
+
+    def test_a_superseded_entry_does_not_block_past_an_unreported_check(self):
+        args = self.known_server(("server", "cancel"), ("server", "pass"))
+        self.put("rules.json", [required_rule("server", "late")])
+        self.assertEqual(self.ready(*args, max_s="0.3"), "TIMEOUT: pending late\n")
+
     def test_a_comment_wins_over_a_base_failure(self):
         self.put("rules.json", [required_rule("server")])
         self.checks(("server", "fail"))

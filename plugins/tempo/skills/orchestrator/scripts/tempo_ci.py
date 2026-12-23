@@ -842,6 +842,7 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
         try:
             reported = pr_checks(cwd, pr)
             checks, ignored_red = skip_ignored(with_required(reported, require), rules["ignored_checks"])
+            unpassed = checks  # as reported, for --ready
             checks, base_red = known_red_pass(checks, known)
             head = pr_view(cwd, pr, auto_merge=ready)
             checks, not_required = excuse_on_base(cwd, head, checks, contexts, require, rules["ignored_checks"])
@@ -849,9 +850,11 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
                 required = [n for n in dict.fromkeys([*require, *base_contexts(cwd, head, contexts)])
                             if n not in rules["ignored_checks"]]
                 unreported = [n for n in required if n not in {c.get("name") for c in checks}]
-                checks, hits = red_on_base(cwd, head, checks, base_red, required)
+                # a superseded cancelled entry is not red, listed in --known-red or not (base_red only words the line)
+                known_hits = known_red_pass(excuse_cancelled(unpassed, ())[0], known)[1]
+                checks, hits = red_on_base(cwd, head, checks, known_hits, required)
                 base_red += hits
-                required_red = [n for n in dict.fromkeys(base_red) if n in required]
+                required_red = [n for n in dict.fromkeys(known_hits + hits) if n in required]
             v = verdict(head, checks)
             if hits and v and v[0] == "BEHIND":
                 v = None  # without --ready this reads RED, and only BLOCKED replaces a RED
