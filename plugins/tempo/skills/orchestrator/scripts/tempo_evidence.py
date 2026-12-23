@@ -74,6 +74,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_state  # noqa: E402
+
 if sys.platform == "win32":
     for _s in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
@@ -393,8 +396,8 @@ def task_branch(args):
     if args.task_branch:
         return args.task_branch
     try:
-        return json.loads((Path(args.task) / "state.json").read_text(encoding="utf-8")).get("task_branch") or ""
-    except (OSError, ValueError):
+        return (tempo_state.read(args.task) or {}).get("task_branch") or ""
+    except tempo_state.BadState:
         return ""
 
 

@@ -675,9 +675,8 @@ def stop(run):
 
 def status(task):
     """Each run the task's events.jsonl names: the RUNNING line, or the RUN and TREE lines of its summary."""
-    ev = Path(task) / "events.jsonl"
-    rows = ev.read_text(encoding="utf-8", errors="replace").splitlines() if ev.is_file() else []
-    runs = [Path(e["dir"]) for e in map(json.loads, rows) if e.get("ev") == "run" and e.get("dir")]
+    import tempo_state  # inside functions: it imports tempo_procs at the top
+    runs = [Path(e["dir"]) for e in tempo_state.events(task) if e.get("ev") == "run" and e.get("dir")]
     runs = [r for r in runs if (r / "opts.json").exists()]  # the OS may have cleaned old run folders
     for run in runs:
         if (run / "result.txt").exists():

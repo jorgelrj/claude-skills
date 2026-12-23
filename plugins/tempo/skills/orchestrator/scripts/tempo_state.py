@@ -225,7 +225,9 @@ Exit 0 ok, 1 error, 3 claim: the folder exists.
 import argparse
 import contextlib
 import datetime as dt
+import csv
 import difflib
+import errno
 import json
 import os
 import re
@@ -241,6 +243,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # run as a command: `import tempo_state` elsewhere means this module, not a second copy
+    sys.modules.setdefault("tempo_state", sys.modules[__name__])
 if __name__ == "__main__" and sys.argv[1:2] == ["db"]:  # the db group opens the store: on a fixed Python, first of all
     import tempo_python  # noqa: E402
     tempo_python.switch()
@@ -388,13 +392,15 @@ def top_folder(d, st):
     while st.get("parent"):
         par = Path(st["parent"])
         cands = [par] if par.is_absolute() else [par, cur.parent.parent / par]
-        cur = next((c for c in cands if (c / "state.json").is_file()), par).resolve()
+        cur = next((c for c in cands if is_task(c)), par).resolve()
         if cur in seen:
             return None
         seen.add(cur)
         try:
-            st = json.loads((cur / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            st = read(cur)
+        except BadState:
+            break
+        if st is None:
             break
     return cur
 
@@ -407,7 +413,9 @@ def own_record(d, st):
         key = st.get("fleet")
         if not key:
             return None
-        rec = json.loads((tempo_procs.HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8"))
+        rec = record("fleet", key)
+        if rec is None:
+            return None
         own = top_folder(d, st)
         if own is None:
             return None
@@ -457,8 +465,8 @@ def live_children(st, path="", seen=None):
             continue
         seen.add(folder)
         try:
-            cs = json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            cs = read(c["folder"])
+        except BadState:
             cs = None
         out.append((path + name, c["folder"], cs))
         if cs:
@@ -547,20 +555,19 @@ def clear_pause(d, st):
 
 
 def load(d):
-    p = Path(d) / "state.json"
-    if not p.is_file():
-        sys.exit(f"tempo_state: {p} not found. Run `init`, or `adopt` for a task started before v0.3.0.")
-    return migrate(json.loads(p.read_text(encoding="utf-8")))
+    st = read(d)
+    if st is None:
+        sys.exit(f"tempo_state: {Path(d) / 'state.json'} not found. Run `init`, or `adopt` for a task started before "
+                 f"v0.3.0.")
+    return migrate(st)
 
 
 def save(d, s):
     d = Path(d)
     if s.get("status") in ENDED:
         s.pop("paused", None)
-    for name, text in (("state.json", json.dumps(s, indent=2, ensure_ascii=False) + "\n"), ("state.md", render(s))):
-        tmp = d / f".{name}.{os.getpid()}.tmp"
-        tmp.write_text(text, encoding="utf-8")
-        tempo_os.replace(tmp, d / name)  # the dashboard reads both while a task runs: never a half-written file
+    for name, text in (("state.json", _state_text(s)), ("state.md", render(s))):
+        _replace_file(d / name, text)
 
 
 def shown_pr(s):
@@ -710,15 +717,9 @@ def tracker(d, s):
     rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state.json. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
-        f = Path(ch["folder"] or "") / "state.json"
-        if not ch["folder"]:
-            cs = None  # dropped before it was registered
-        elif f.is_file():
-            cs = json.loads(f.read_text(encoding="utf-8"))
-        elif (Path(ch["folder"]) / "state.md").is_file():
+        cs = read(ch["folder"]) if ch["folder"] else None  # no folder: dropped before it was registered
+        if cs is None and ch["folder"] and (Path(ch["folder"]) / "state.md").is_file():
             cs = adopt(ch["folder"])  # task from before 0.3.0: read its state.md, write nothing
-        else:
-            cs = None
         if cs:
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
@@ -773,26 +774,19 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
 
 def activity(d, path):
     """The newest mtime among the agent's output file, the task's events.jsonl and its runs; now while a run is live."""
-    times = [os.path.getmtime(path)]
-    ev = Path(d) / "events.jsonl"
-    if ev.is_file():
-        times.append(ev.stat().st_mtime)
-        for line in ev.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("ev") != "run" or not e.get("dir"):
-                continue
-            run = Path(e["dir"])
-            try:
-                opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue  # a run folder the OS cleaned up long ago
-            if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
-                return time.time()  # a test run may print nothing for many minutes
-            if opts.get("log") and os.path.exists(opts["log"]):
-                times.append(os.path.getmtime(opts["log"]))
+    times = [os.path.getmtime(path), touched(d)]
+    for e in events(d):
+        if e.get("ev") != "run" or not e.get("dir"):
+            continue
+        run = Path(e["dir"])
+        try:
+            opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # a run folder the OS cleaned up long ago
+        if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
+            return time.time()  # a test run may print nothing for many minutes
+        if opts.get("log") and os.path.exists(opts["log"]):
+            times.append(os.path.getmtime(opts["log"]))
     return max(times)
 
 
@@ -801,9 +795,10 @@ def watch(d, items, idle, poll):
     start, seen, left = time.time(), set(), list(items)
     while True:
         try:
-            flight = json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
-        except (OSError, ValueError):
-            flight = None  # unreadable for a moment: nobody is done
+            st = read(d)
+        except BadState:
+            st = None
+        flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
         waits = []
         for item in list(left):
             path, agent = item
@@ -1030,15 +1025,7 @@ def remember_agents(st, ids):
 def started_agents(d):
     """Every agent id an `agent start` event of the task names."""
     out = []
-    try:
-        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return out
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start" and e.get("id"):
             out.append(str(e["id"]))
     return out
@@ -1238,10 +1225,12 @@ def accept_sources(d, st, extra=()):
         cands += [par] if par.is_absolute() else [par, Path(d).resolve().parent.parent / par]
     for c in cands:
         try:
-            if c.resolve() in seen or not (c / "state.json").is_file():
+            if c.resolve() in seen or not is_task(c):
                 continue
-            other = json.loads((c / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            other = read(c)
+        except (OSError, BadState):
+            continue
+        if other is None:
             continue
         if c not in [Path(x) for x in extra] and other.get("flow") != "WORKSPACE":
             continue  # only a workspace parent's accepts count by the --parent link (a split parent ships itself)
@@ -1279,15 +1268,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     if not full_head:
         sys.exit(f"tempo_state: reviews: {head} is not a commit in {repo}")
     starts = {}  # output path suffix review/<name>.md -> agent ids that wrote it
-    try:
-        lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start":
             name = review_name(e)
             if name:
@@ -1468,7 +1449,7 @@ LOCAL_ID = re.compile(r"^T-(\d+)")
 def orphaned(folder):
     """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
     Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
-    if (folder / "state.json").exists() or (folder / "state.md").exists():
+    if is_task(folder) or (folder / "state.md").exists():
         return False
     try:
         owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
@@ -1525,14 +1506,14 @@ def claim_more(root, key, owner=0):
     Returns (id, created). Only a folder KEY that holds a state counts as a task to follow; one a live session is
     still starting (no state) stays an EXISTS."""
     first, created = claim(root, key, owner)
-    if created or not (Path(root) / key / "state.json").exists():
+    if created or not is_task(Path(root) / key):
         return first, created
     n = 2
     while True:
         tid, created = claim(root, f"{key}-{n}", owner)
         if created:
             return tid, True
-        if not (Path(root) / tid / "state.json").exists():
+        if not is_task(Path(root) / tid):
             return tid, False  # another session is starting this one right now
         n += 1
 
@@ -1563,17 +1544,18 @@ def drop_refusal(why, lock=None):
 def live_session(folders):
     """True when a live Claude session other than the caller's own lists one of the task folders `folders`
     (tempo_procs.register): the check `drop` repeats under the state lock, on the task and its child folders."""
-    if not folders or not tempo_procs.SESSIONS.exists():
+    found = sessions() if folders else []
+    if not found:
         return False
     table = tempo_procs.snapshot()
     me, here = tempo_procs.find_owner(table), {Path(x).resolve() for x in folders}
-    for f in tempo_procs.SESSIONS.glob("*.json"):
-        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+    for s in found:
+        if s["pid"] == me or not tempo_procs.is_claude(s["pid"], table):
             continue
         try:
-            if any(Path(x).resolve() in here for x in json.loads(f.read_text(encoding="utf-8"))):
+            if any(Path(x).resolve() in here for x in s["dirs"]):
                 return True
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError):
             continue
     return False
 
@@ -1581,7 +1563,8 @@ def live_session(folders):
 # ---------- the store: the access functions ----------
 #
 # Every other script gets control state from these functions and never sees a connection. They use the store for the
-# import groups in STORE_GROUPS; for any other group they raise, since its records are still in the old files. A path of
+# import groups in STORE_GROUPS, and the old files for any other group; what only its own script reads has no old side
+# and raises there. A path of
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
@@ -1599,6 +1582,21 @@ class TaskState(dict):
     """A task's state. `written`: when it was last written, epoch seconds, read in the same snapshot as the state, so a
     write in between cannot pair an old status with a new time. An attribute, so it is in no JSON output."""
     written = None
+
+
+class BadState(StoreError):
+    """A state.json that is there and cannot be read, so it is never taken for no task. Only the old files raise it.
+    `why`: what is wrong; `written`: the file's write time, None when it cannot be told. `__cause__` is an OSError when
+    the file could not be opened, a ValueError when it is no JSON, a TypeError when it is no object."""
+
+    def __init__(self, path, why, written):
+        super().__init__(f"{path}: {why}")
+        self.why, self.written = why, written
+
+
+class BadRecord(StoreError):
+    """A record that is there and cannot be read or is no object. Only the old files raise it; the original error is
+    `__cause__`."""
 
 
 class Kind(NamedTuple):
@@ -1631,6 +1629,11 @@ def _store(group):
 
 def _backend(leases=False):
     return tempo_db.open_backend(tempo_db.location(leases))
+
+
+def _old(group):
+    """Whether the group's records are still in its old files."""
+    return group not in STORE_GROUPS
 
 
 def _json(value):
@@ -2233,7 +2236,8 @@ def _add_event(db, uid, event):
 
 def read(dir):
     """The state of the task in `dir`, or None when the folder is no task, or is claimed and has no state yet."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_read(dir)
     _, row = _locate(dir)
     if not row:
         return None
@@ -2242,10 +2246,28 @@ def read(dir):
         return None if row["status"] == CLAIMED else _load(db, row)
 
 
+def is_task(dir):
+    """Whether `dir` has a state, also one that cannot be read."""
+    if _old("tasks"):
+        try:  # never `exists`: a folder that may not be entered is not a folder that is gone
+            os.stat(Path(dir) / "state.json")
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        return True
+    _, row = _locate(dir)
+    if not row:
+        return False
+    with _backend().read() as db:
+        return _row(db, row["uid"])["status"] != CLAIMED
+
+
 def create(dir, state, event=None):
     """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
     and nothing written, when the folder holds a task already."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_create(dir, state, event)
     p, row = _locate(dir)
     if row and row["status"] != CLAIMED:
         return None
@@ -2289,7 +2311,8 @@ def change(dir, fn, event=None):
     """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
     that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
     is only claimed."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_change(dir, fn, event)
     p, row = _locate(dir)
     if not row or row["status"] == CLAIMED:
         return None
@@ -2311,7 +2334,8 @@ def change(dir, fn, event=None):
 
 
 def events(dir):
-    _store("tasks")
+    if _old("tasks"):
+        return _file_events(dir)
     _, row = _locate(dir)
     if not row:
         return []
@@ -2320,8 +2344,10 @@ def events(dir):
                 for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
 
 
-def add_event(dir, **fields):
-    _store("tasks")
+def add_event(dir, /, **fields):
+    if _old("tasks"):
+        _file_add_event(dir, fields)
+        return
     _, row = _locate(dir)
     if row:
         with _backend().write() as db:
@@ -2330,7 +2356,8 @@ def add_event(dir, **fields):
 
 def touched(dir, procs=False):
     """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_touched(dir, procs)
     _, row = _locate(dir)
     if not row:
         return 0.0
@@ -2372,10 +2399,12 @@ def _find_moved(holder, archive):
                 pass
 
 
-def tasks(checkout=None):
+def tasks(checkout=None, unreadable=None):
     """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
-    the archived ones left out. A task found moved has its new place recorded first."""
-    _store("tasks")
+    the archived ones left out. A task found moved has its new place recorded first. `unreadable`: a list that gets
+    (folder, error) for each state of an old file that cannot be read; without it those are left out."""
+    if _old("tasks"):
+        return _file_tasks(checkout, unreadable)
     only = None if checkout is None else str(Path(checkout).expanduser().resolve())
     if only:
         _follow_checkout(Path(only))
@@ -2402,7 +2431,8 @@ def _proc_rows(db, uid):
 
 def procs(dir):
     """The process rows of a task, as procs.json holds them and in its order."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_procs(dir)
     _, row = _locate(dir)
     if not row:
         return []
@@ -2414,7 +2444,8 @@ def change_procs(dir, fn):
     """fn(rows) edits the list of process rows and its dicts in place (returning False writes nothing). A row it was
     given that is still in the list is updated, a new dict is inserted, one taken out is deleted. Returns the rows, or
     None when the folder is no task."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_change_procs(dir, fn)
     _, task = _locate(dir)
     if not task:
         return None
@@ -2452,7 +2483,8 @@ def change_procs(dir, fn):
 def sessions():
     """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
     with tempo_procs.alive(pid, start, tempo_procs.start_table([pid]))."""
-    _store("tasks")
+    if _old("tasks"):
+        return _file_sessions()
     out = []
     with _backend().read() as db:
         for s in db.all("SELECT uid, pid, start_token, plugin_version, level FROM sessions "
@@ -2475,7 +2507,9 @@ def _plugin_version():
 def register(dir, owner):
     """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
     new to the store, or the session's row was marked ended."""
-    _store("tasks")
+    if _old("tasks"):
+        _file_register(dir, owner)
+        return
     if not owner or owner <= 0:
         return
     _, task = _locate(dir)
@@ -2521,14 +2555,24 @@ def _kind(kind):
 
 
 def _gate(kind, key):
+    """(spec, group) of the record `key` of a kind."""
     spec = _kind(kind)
     group = spec.group
     if group is None:  # a watcher: the key says whose it is
         group = key.split(":", 1)[0]
         if group not in ("fleet", "campaign"):
             raise ValueError(f"a watcher's key starts with fleet or campaign, not {key!r}")
-    _store(group)
-    return spec
+    return spec, group
+
+
+def _files(kind, group):
+    """Whether the kind's records of `group` are read from the old files. Raises for a group that is not switched and
+    whose kind has no old side."""
+    if not _old(group):
+        return False
+    if kind not in _FILE_KINDS:
+        _store(group)
+    return True
 
 
 def _where(kind, key):
@@ -2672,22 +2716,28 @@ def _save_value(db, kind, where, uid, old, new):
         _update(db, KINDS[kind].table, {"uid": uid}, columns)
 
 
-def records(kind, prefix=""):
+def records(kind, prefix="", unreadable=None):
     """{key: record} of this machine's records of a kind whose key starts with `prefix`, the numbered ones in the order
-    of their list, the others by key."""
+    of their list, the others by key. A record that cannot be read raises; with a list as `unreadable` it is left out
+    and (key, error) goes there."""
     spec = _kind(kind)
-    if spec.group:
-        _store(spec.group)
-    else:
-        for side in ("fleet", "campaign"):
-            if side.startswith(prefix) or prefix.startswith(side):
-                _store(side)
-    with _backend().read() as db:
-        return {key: rec for key, _, rec in _rows_of(db, kind) if key.startswith(prefix)}
+    sides = [spec.group] if spec.group else \
+        [side for side in ("fleet", "campaign") if side.startswith(prefix) or prefix.startswith(side)]
+    old = [side for side in sides if _files(kind, side)]
+    found = {}
+    for side in old:
+        found.update(_file_records(kind, side, prefix, unreadable))
+    if len(old) < len(sides):
+        with _backend().read() as db:
+            found.update((key, rec) for key, _, rec in _rows_of(db, kind)
+                         if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
+    return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
 
 
 def record(kind, key):
-    _gate(kind, key)
+    _, group = _gate(kind, key)
+    if _files(kind, group):
+        return _file_record(kind, key)
     where = _where(kind, key)
     if where is None:
         return None
@@ -2708,7 +2758,9 @@ def _left_wait(db, folder):
 def change_record(kind, key, fn):
     """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
     campaign, ledger or held record gives None without a call of fn; any other one is made."""
-    spec = _gate(kind, key)
+    spec, group = _gate(kind, key)
+    if _files(kind, group):
+        return _file_change_record(kind, key, fn)
     where = _where(kind, key)
     if where is None:
         if kind == "wait" or spec.missing == "none":
@@ -2736,10 +2788,13 @@ def change_record(kind, key, fn):
 
 def new_record(kind, key, rec):
     """A new fleet or campaign record under `key`: one that is there is marked replaced and stays."""
-    spec = _gate(kind, key)
+    spec, group = _gate(kind, key)
     if kind not in _OWN_ROWS:
         raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
     new = json.loads(_json(rec))
+    if _files(kind, group):
+        _file_write_record(kind, key, new)
+        return new
     _count_moves(kind, {}, new)
     with _backend().write() as db:
         for _, uid, _old in _rows_of(db, kind, _where(kind, key)):
@@ -2753,7 +2808,8 @@ def add_record(kind, rec):
     spec = _kind(kind)
     if kind not in _NUMBERED:
         raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
-    _store(spec.group)
+    if _files(kind, spec.group):
+        return _file_add_record(rec)
     with _backend().write() as db:
         last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
         number = 1 if last is None else last + 1
@@ -2763,14 +2819,374 @@ def add_record(kind, rec):
 
 def forget_record(kind, key):
     """Delete a record's row; True when there was one. Fleet, campaign and ledger rows are never deleted."""
-    spec = _gate(kind, key)
+    spec, group = _gate(kind, key)
     if kind in _OWN_ROWS or kind == "ledger":
         raise ValueError(f"a {kind} record is not deleted")
+    if _files(kind, group):
+        return _file_forget_record(kind, key)
     where = _where(kind, key)
     if where is None:
         return False
     with _backend().write() as db:
         return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
+
+
+# ---------- the old files: tasks ----------
+#
+# What the functions above do for a group that is not switched. Names and formats are those the scripts have always
+# written. The paths under the cache come from tempo_procs at each call.
+
+_FILE_KINDS = ("fleet", "campaign", "watcher", "ledger")  # the kinds another script, or a test, reads
+
+
+def _state_text(state):
+    return json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+
+
+def _replace_file(path, text):
+    """Write through a temporary file: the dashboard reads while a task runs, never a half-written file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tempo_os.replace(tmp, path)
+
+
+def _open_within(path, folder):
+    """(descriptor, write time) of the regular file `path` inside `folder`, opened without blocking."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if not os.path.realpath(path).startswith(os.path.join(os.path.realpath(folder), "")):
+            raise OSError(errno.EACCES, "outside the task folder", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info.st_mtime
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def _file_read(dir):
+    folder = Path(dir)
+    path = folder / "state.json"
+    unread = "state.json cannot be read as JSON"
+    written = None
+    try:
+        fd, written = _open_within(path, folder)
+        with open(fd, encoding="utf-8") as f:  # the time and the text come from one open file
+            state = json.loads(f.read())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        raise BadState(path, unread, _mtime(path) if written is None else written) from e
+    except ValueError as e:
+        raise BadState(path, unread, written) from e
+    if not isinstance(state, dict):
+        raise BadState(path, "state.json is not an object", written) from TypeError(type(state).__name__)
+    state = TaskState(state)
+    state.written = written
+    return state
+
+
+def _file_write(folder, state, event):
+    path = folder / "state.json"
+    _replace_file(path, _state_text(state))
+    state.written = _mtime(path)
+    if event is not None:
+        _file_add_event(folder, event)
+    return state
+
+
+def _file_create(dir, state, event):
+    folder = Path(dir)
+    if is_task(folder):
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    return _file_write(folder, _plain(state), event)
+
+
+def _file_change(dir, fn, event):
+    folder = Path(dir)
+    if _file_read(folder) is None:  # raises before a lock file is made
+        return None
+    with open(folder / ".state.lock", "w", encoding="utf-8") as lock:
+        tempo_os.lock(lock)
+        old = _file_read(folder)
+        if old is None:
+            return None
+        new = _plain(old)
+        if fn(new) is False:
+            return old
+        return _file_write(folder, _plain(new), event)
+
+
+def _file_events(dir):
+    folder = Path(dir)
+    try:
+        fd, _ = _open_within(folder / "events.jsonl", folder)
+        with open(fd, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            out.append(event)
+    return out
+
+
+def _file_add_event(dir, fields):
+    """Append one line to <task>/events.jsonl. Never raises, never creates the folder."""
+    try:
+        if Path(dir).is_dir():
+            at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+            line = json.dumps({"at": at, **fields}, ensure_ascii=False) + "\n"
+            with open(Path(dir) / "events.jsonl", "a", encoding="utf-8") as f:
+                f.write(line)  # one write: lines from parallel commands never interleave
+    except Exception:
+        pass
+
+
+def _file_touched(dir, procs):
+    names = ("state.json", "events.jsonl", "procs.json") if procs else ("state.json", "events.jsonl")
+    return max((t for t in (_mtime(Path(dir) / name) for name in names) if t is not None), default=0.0)
+
+
+def _registered_folders():
+    out = []
+    for f in sorted(tempo_procs.REGISTRY.glob("*.json")) if tempo_procs.REGISTRY.exists() else []:
+        try:
+            folder = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not (folder.parent.name == "archive" and folder.parent.parent.name == ".tempo"):
+            out.append(folder)
+    return out
+
+
+def _file_tasks(checkout, unreadable):
+    if checkout is None:
+        folders = _registered_folders()
+    else:
+        folders = sorted((p.parent for p in (Path(checkout) / ".tempo").glob("*/state.json")), key=lambda p: p.name)
+    out = []
+    for folder in folders:
+        try:
+            state = _file_read(folder)
+        except BadState as e:
+            if unreadable is not None:
+                unreadable.append((folder, e))
+            continue
+        if state is not None:
+            out.append((folder, state))
+    return out
+
+
+def _file_procs(dir):
+    try:
+        return json.loads((Path(dir) / "procs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def _file_change_procs(dir, fn):
+    with tempo_procs.ledger_lock(dir):  # raises OSError for a folder that is not there
+        rows = _file_procs(dir)
+        if fn(rows) is False:
+            return _file_procs(dir)
+        tempo_procs._write(Path(dir) / "procs.json", json.dumps(rows, indent=1))
+    return rows
+
+
+def _file_sessions():
+    out = []
+    for f in sorted(tempo_procs.SESSIONS.glob("*.json")) if tempo_procs.SESSIONS.exists() else []:
+        if not f.stem.isdigit():
+            continue
+        try:
+            dirs = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(dirs, list) and all(isinstance(x, str) for x in dirs):
+            out.append({"pid": int(f.stem), "start": None, "version": None, "level": None, "dirs": dirs})
+    return out
+
+
+def _file_register(dir, owner):
+    """Map the tag back to the folder, and the owning session to its tasks. Cheap; called often."""
+    d = Path(dir).resolve()
+    try:
+        tempo_procs.REGISTRY.mkdir(parents=True, exist_ok=True)
+        tempo_procs._write(tempo_procs.REGISTRY / f"{tempo_procs.tag(d)}.json",
+                           json.dumps({"dir": str(d), "task": d.name}))
+        if owner:
+            tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
+            f = tempo_procs.SESSIONS / f"{owner}.json"
+            try:
+                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+            except ValueError:
+                cur = []  # an older, non-atomic writer left it half written
+            if str(d) not in cur:
+                tempo_procs._write(f, json.dumps(cur + [str(d)]))
+    except OSError:
+        pass
+
+
+# ---------- the old files: records ----------
+
+def _record_folder(side):
+    return tempo_procs.HOME_CACHE / ("campaigns" if side == "campaign" else "fleet")
+
+
+def _record_path(kind, key):
+    if kind == "fleet":
+        return _record_folder("fleet") / f"{key}.json"
+    if kind == "campaign":
+        return _record_folder("campaign") / key / "campaign.json"
+    side, _, middle = key.partition(":")  # a watcher
+    return _record_folder(side) / (f"watcher.{middle}.state" if middle else "watcher.state")
+
+
+def _record_value(path):
+    """The object the file holds, None when there is no file. Raises BadRecord when it cannot be read."""
+    try:
+        text = tempo_os.read_text(path)
+        if text is None:
+            return None
+        rec = json.loads(text)
+        if not isinstance(rec, dict):
+            raise TypeError(f"{type(rec).__name__}, not an object")
+    except tempo_os.Unreadable as e:
+        raise BadRecord(str(e)) from (e.__cause__ or e)
+    except (ValueError, TypeError) as e:
+        raise BadRecord(f"{path}: {e}") from e
+    return rec
+
+
+def _record_keys(kind, side):
+    """[(key, file)] of a kind's records on one side."""
+    folder = _record_folder(side)
+    if kind == "fleet":
+        return [(f.stem, f) for f in folder.glob("*.json")]
+    if kind == "campaign":
+        return [(f.parent.name, f) for f in folder.glob("*/campaign.json")]
+    out = [(side, folder / "watcher.state")] if (folder / "watcher.state").exists() else []
+    return out + [(f"{side}:{f.name[len('watcher.'):-len('.state')]}", f) for f in folder.glob("watcher.*.state")
+                  if f.name != "watcher.state"]
+
+
+def _ledger_rows():
+    """{number: row} of the fleet ledger, each row by the names of its header line."""
+    path = _record_folder("fleet") / "ledger.tsv"
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {str(n): row for n, row in enumerate(csv.DictReader(f, delimiter="\t"), 1)}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise BadRecord(f"{path}: {e}") from e
+
+
+def _file_records(kind, side, prefix, unreadable):
+    found = {}
+    if kind == "ledger":
+        try:
+            return {key: row for key, row in _ledger_rows().items() if key.startswith(prefix)}
+        except BadRecord as e:
+            if unreadable is None:
+                raise
+            unreadable.append(("", e))
+            return found
+    for key, path in sorted(_record_keys(kind, side)):
+        if not key.startswith(prefix):
+            continue
+        try:
+            rec = _record_value(path)
+        except BadRecord as e:
+            if unreadable is None:
+                raise
+            unreadable.append((key, e))
+            continue
+        if rec is not None:
+            found[key] = rec
+    return found
+
+
+def _file_record(kind, key):
+    return _ledger_rows().get(key) if kind == "ledger" else _record_value(_record_path(kind, key))
+
+
+def _file_write_record(kind, key, rec):
+    path = _record_path(kind, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(rec) if kind == "watcher" else json.dumps(rec, indent=1, sort_keys=True)
+    _replace_file(path, text)
+
+
+@contextlib.contextmanager
+def _record_lock(kind, key):
+    """The lock file the record's own script holds from a read to its write; a watcher memory and the ledger's rows
+    have their own."""
+    if kind == "watcher":
+        yield
+        return
+    path = {"fleet": _record_folder("fleet") / f"{key}.lock", "campaign": _record_folder("campaign") / key / "campaign.lock",
+            "ledger": _record_folder("fleet") / "ledger.lock"}[kind]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as f:
+        tempo_os.lock(f)
+        yield
+
+
+def _write_ledger(rows):
+    import tempo_fleet  # only here: it imports more than a state command needs
+    names = tempo_fleet.LEDGER_HEAD.rstrip("\n").split("\t")
+    lines = ["\t".join(str(row.get(n) or "").replace("\t", " ") for n in names) + "\n" for row in rows]
+    _replace_file(_record_folder("fleet") / "ledger.tsv", tempo_fleet.LEDGER_HEAD + "".join(lines))
+
+
+def _file_add_record(rec):
+    with _record_lock("ledger", ""):
+        rows = list(_ledger_rows().values())
+        _write_ledger(rows + [rec])
+    return str(len(rows) + 1)
+
+
+def _file_change_record(kind, key, fn):
+    if kind in _OWN_ROWS and _file_record(kind, key) is None:  # nothing to lock, and no folder is made
+        return None
+    with _record_lock(kind, key):
+        old = _file_record(kind, key)
+        if old is None and KINDS[kind].missing == "none":
+            return None
+        rec = json.loads(_json(old or {}))
+        if fn(rec) is False:
+            return old
+        if kind == "ledger":
+            rows = _ledger_rows()
+            rows[key] = rec
+            _write_ledger(rows.values())
+        else:
+            _file_write_record(kind, key, rec)
+    return rec
+
+
+def _file_forget_record(kind, key):
+    try:
+        _record_path(kind, key).unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 # ---------- leases ----------
@@ -3348,11 +3764,7 @@ def main(argv=None):
     # Released below before the teardown. Every early return ends the command right after its save and drops it too.
 
     def left_triage(d):  # events.jsonl keeps every stage the task was in, which state.json does not
-        try:
-            lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return False
-        return any(not str(json.loads(x).get("state", "TRIAGE/")).startswith("TRIAGE/") for x in lines if x.strip())
+        return any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
 
     def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
         return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
@@ -3373,7 +3785,7 @@ def main(argv=None):
         tempo_procs.event(d, **{"ev": a.cmd, **given}, state=f"{st['stage']}/{st['status']}")
 
     if a.cmd == "init":
-        if (d / "state.json").exists():
+        if is_task(d):
             sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
         d.mkdir(parents=True, exist_ok=True)
         st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,

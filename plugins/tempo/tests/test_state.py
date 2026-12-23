@@ -22,6 +22,9 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # notify_standin.py
 import tempo_os  # noqa: E402
 from test_campaign import hand_session  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 # A state.json as 0.21.0 left it: a finished M feature on autopilot, with the shape of a real one
 # (same keys, entries and counters); the title, links, paths and decision texts are stand-ins.
@@ -110,7 +113,7 @@ class Lock(Base):
 
     def test_the_lock_is_free_during_the_teardown(self):
         self.init()
-        (self.d / "procs.json").write_text(json.dumps([{"label": "slow", "stop": "sleep 3"}]))
+        tempo_state.change_procs(self.d, lambda rows: rows.append({"label": "slow", "stop": "sleep 3"}))
         p = subprocess.Popen(self.cmd("set", "--status", "ABORTED"), env=self.env, stdout=subprocess.DEVNULL)
         self.addCleanup(p.wait)
         events = self.d / "events.jsonl"
@@ -596,8 +599,7 @@ class Watch(Base):
         run = self.tmp / "tempo-run-live"
         run.mkdir()
         (run / "opts.json").write_text(json.dumps({"log": str(run / "out.log"), "pid": os.getpid()}))
-        with open(self.d / "events.jsonl", "a") as f:
-            f.write(json.dumps({"ev": "run", "dir": str(run)}) + "\n")
+        tempo_state.add_event(self.d, ev="run", dir=str(run))
         p = self.watch(out, 1)
         time.sleep(2.5)
         self.assertIsNone(p.poll())  # the worker (this test) is alive and the run has no result
@@ -611,7 +613,7 @@ class Ship(Base):
         self.state("log", "QA", "qa-r1.md", "PASS")
         self.state("set", "--stage", "SHIP")
         since = "2026-11-11 10:00"
-        (self.d / "state.json").write_text(json.dumps({**self.json(), "stage_since": since}))
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage_since": since})
         self.state("set", "--pr", "https://example.test/pull/1", "--stage", "DONE", "--next", "Jorge merges")
         st = self.json()
         self.assertEqual([e[2:] for e in st["log"]], [["QA", "qa-r1.md", "PASS"], ["SHIP", "pr.md", "PASS"]])
@@ -685,7 +687,7 @@ class OldState(Base):
 
     def test_a_0_21_0_state_accepts_every_old_command(self):
         self.d.mkdir(parents=True)
-        (self.d / "state.json").write_text(json.dumps(OLD_STATE, indent=2, ensure_ascii=False) + "\n")
+        state_seed.seed_task(self.d.parent, self.d.name, OLD_STATE)
         self.assertIn("# Task State: NOV-592", self.state("show"))
         shown = json.loads(self.state("show", "--json"))  # read as a one-entry list of PRs (#170): the old keys are all there, unchanged
         self.assertEqual({k: v for k, v in shown.items() if k not in ("prs", "followups")}, OLD_STATE)
@@ -1375,7 +1377,7 @@ class Claim(Base):
             with self.subTest(owner=owner, state=state):
                 f = self.left_claim(owner)
                 if state:
-                    (f / "state.json").write_text("{}")
+                    state_seed.seed_task(f.parent, f.name, {})
                 r = self.claim()
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertIn("EXISTS", r.stdout)
@@ -1488,7 +1490,7 @@ class TicketSync(Base):
 
     def test_a_task_back_from_done_or_a_later_stage_is_not_stopped(self):
         self.init()
-        (self.d / "state.json").write_text(json.dumps({**self.json(), "stage": "REVIEW"}))  # built before 1.9.1 existed
+        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage": "REVIEW"})  # built before 1.9.1 existed
         self.state("set", "--stage", "BUILD")
         self.state("set", "--stage", "DONE")
         self.state("set", "--status", "RUNNING", "--stage", "BUILD")  # 3.10.7 reopens: a start sync would move the ticket back
@@ -1627,7 +1629,7 @@ class SeveralPrs(Base):
 
     def test_a_state_from_before_several_prs_reads_as_a_one_entry_list(self):
         self.d.mkdir(parents=True)
-        (self.d / "state.json").write_text(json.dumps(OLD_STATE))
+        state_seed.seed_task(self.d.parent, self.d.name, OLD_STATE)
         out = self.state("pr", "list")
         self.assertIn("PR: https://example.test/pull/342  MAIN: yes  REPO: NIL  NUMBER: 342  BASE: develop", out)
         self.assertEqual(self.state("followup", "list").strip(), "FOLLOWUP: NIL")
@@ -1828,13 +1830,12 @@ Inputs: review files · Issued by: {by}
         (self.projects / "p" / "s" / "subagents" / "agent-ao1.meta.json").write_text("{}")
         events.append({"ev": "agent", "action": "start", "id": "ao1", "label": "reviewer-order-01",
                        "output": "/private/tmp/c/tasks/ao1.output"})
-        with open(self.d / "events.jsonl", "a", encoding="utf-8") as fh:
-            for e in events:
-                fh.write(json.dumps(e) + "\n")
+        for e in events:
+            tempo_state.add_event(self.d, **e)
         self.findings("findings-r1")
         st = self.json()
         st["work_orders"] = {"WO-01": {"status": "DONE"}}
-        (self.d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(self.d.parent, self.d.name, st)
         out = self.audit("--order-check")
         self.assertEqual(out.strip().splitlines()[-1], "REVIEWS: OK", out)
         # `--record` keeps their agent ids (the id's first word, as the metadata names it): the audit still passes
@@ -2014,7 +2015,7 @@ Inputs: review files · Issued by: {by}
         self.assertIn(f"A-1 in {(ws / 'decisions.md').as_posix()}", out)
         st = self.json()
         st["parent"] = str(ws)  # init --parent <workspace task folder>
-        (child / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(child.parent, child.name, st)
         self.assertIn("REVIEWS: ACCEPTED", self.audit())
         (self.repo / "app.py").write_text("x = 9\n")
         self.assertIn("REVIEWS: FAIL", self.audit("--accepts", ws, head=self.commit("new head"), code=1))
@@ -2030,7 +2031,7 @@ Inputs: review files · Issued by: {by}
         self.d = child
         st = self.json()
         st["parent"] = str(par)
-        (child / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(child.parent, child.name, st)
         self.assertIn("REVIEWS: FAIL", self.audit(code=1))
 
     # #198: a conflict the merge of the base resolved, classed from the file at the reviewed head.
@@ -2207,7 +2208,7 @@ Inputs: review files · Issued by: {by}
         merge = self.merged(self.COMMON + self.TASK + self.BASE)
         st = self.json()
         st["parent"] = str(self.tmp / "repo" / ".tempo" / "W-1")
-        (self.d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(self.d.parent, self.d.name, st)
         self.assertIn("is Jorge's to accept", self.refused(*self.ASK, merge))
         self.assertFalse(self.json().get("audit_accepts"))
 
@@ -2326,9 +2327,7 @@ class DropTest(Base):
         return subprocess.run(self.cmd("drop", *args), capture_output=True, text=True, env=env or self.env)
 
     def session_file(self, pid, *dirs):
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True, exist_ok=True)
-        (sessions / f"{pid}.json").write_text(json.dumps([str(Path(x).resolve()) for x in dirs]))
+        state_seed.seed_session(pid, [Path(x).resolve() for x in dirs], cache=self.tmp / "cache")
 
     def test_drop_waiting_task(self):
         self.waiting_task()

@@ -191,19 +191,34 @@ class Case(unittest.TestCase):
 class Gate(Case):
     def test_a_group_that_is_not_switched_has_no_store_side(self):
         self.switch(())
-        for call in (lambda: tempo_state.read(self.task), lambda: tempo_state.create(self.task, state()),
-                     lambda: tempo_state.sessions(), lambda: tempo_state.records("fleet"),
-                     lambda: tempo_state.record("watcher", "campaign"), lambda: tempo_state.leased("heavy:0"),
-                     lambda: tempo_state.lease("hold:x:1").__enter__()):
+        for call in (lambda: tempo_state.records("usage"), lambda: tempo_state.record("usd", "K-1"),
+                     lambda: tempo_state.records("wait"), lambda: tempo_state.add_record("held", {}),
+                     lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
+                     lambda: tempo_state.change_record("claims", "fleet:K-1.aa/7", lambda rec: None),
+                     lambda: tempo_state.leased("heavy:0"), lambda: tempo_state.lease("hold:x:1").__enter__()):
             with self.assertRaises(NotImplementedError):
                 call()
+        # the others answer from the old files
+        self.assertIsNone(tempo_state.read(self.task))
+        self.assertEqual(tempo_state.sessions(), [])
+        self.assertEqual(tempo_state.records("fleet"), {})
+        self.assertIsNone(tempo_state.record("watcher", "campaign"))
         self.assertFalse(self.task.exists())
+        self.assertIsNotNone(tempo_state.create(self.task, state()))
+        self.assertEqual([p.name for p in self.task.iterdir()], ["state.json"])
+        self.assertFalse(Path(tempo_db.location()["location"]).exists())
 
     def test_watchers_of_one_side_need_only_that_group(self):
         self.switch({"fleet"})
         self.assertEqual(tempo_state.records("watcher", "fleet"), {})
-        with self.assertRaises(NotImplementedError):
-            tempo_state.records("watcher")
+        self.assertEqual(tempo_state.records("watcher"), {})
+        tempo_state.change_record("watcher", "fleet:aa", lambda rec: rec.update(pid=1))
+        old = self.tmp / "cache" / "campaigns"
+        old.mkdir(parents=True)
+        (old / "watcher.c.state").write_text('{"pid": 2}', encoding="utf-8")
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"):
+            found = tempo_state.records("watcher")
+        self.assertEqual({key: rec["pid"] for key, rec in found.items()}, {"campaign:c": 2, "fleet:aa": 1})
 
     def test_the_errors_are_the_stores(self):
         self.assertIs(tempo_state.StoreError, tempo_db.StoreError)
@@ -471,6 +486,111 @@ class Read(Case):
         self.made(other / ".tempo" / "T-007")
         self.assertEqual(sorted(p for p, _ in tempo_state.tasks()), [other / ".tempo" / "T-007", self.task])
         self.assertEqual([p for p, _ in tempo_state.tasks(other)], [other / ".tempo" / "T-007"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_only_no_such_file_is_no_task(self):
+        self.switch(())
+        self.task.parent.mkdir(parents=True)
+        self.assertFalse(tempo_state.is_task(self.task))  # no folder
+        self.task.write_text("x", encoding="utf-8")
+        self.assertFalse(tempo_state.is_task(self.task))  # a file as the folder
+        self.task.unlink()
+        self.task.mkdir()
+        file = self.task / "state.json"
+        file.write_text("{}", encoding="utf-8")
+        for closed, mode in ((self.task, 0o700), (file, 0o600)):
+            with self.subTest(closed=closed.name):
+                closed.chmod(0)
+                try:
+                    self.assertTrue(tempo_state.is_task(self.task))
+                    self.assertIsNone(tempo_state.create(self.task, state()))
+                    with self.assertRaises(tempo_state.BadState):
+                        tempo_state.change(self.task, lambda st: self.fail("not read"))
+                finally:
+                    closed.chmod(mode)  # before the cleanup of the folder, also when a check fails
+                self.assertEqual([p.name for p in self.task.iterdir()], ["state.json"])
+                self.assertEqual(file.read_text(encoding="utf-8"), "{}")
+
+    def test_events_skip_what_is_no_object(self):
+        self.switch(())  # the old events.jsonl
+        self.assertEqual(tempo_state.events(self.task), [])
+        self.task.mkdir(parents=True)
+        self.assertEqual(tempo_state.events(self.task), [])  # no file
+        log = self.task / "events.jsonl"
+        log.write_bytes(b'{"ev": "a", "note": "\xff"}\n[1]\n"x"\nnull\n{broken\n\n{"ev": "b"}\n')
+        self.assertEqual(tempo_state.events(self.task), [{"ev": "a", "note": "\ufffd"}, {"ev": "b"}])
+        if os.name != "nt":  # symlinks
+            other = self.tmp / "other.jsonl"
+            other.write_text('{"ev": "c"}\n', encoding="utf-8")
+            log.unlink()
+            log.symlink_to(other)
+            self.assertEqual(tempo_state.events(self.task), [])  # a link out of the folder
+
+
+class OldRead(Case):
+    """read and its neighbours while `tasks` is not switched: the old state.json."""
+
+    def setUp(self):
+        super().setUp()
+        self.switch(())
+        self.task.mkdir(parents=True)
+        self.file = self.task / "state.json"
+
+    def bad(self, why, cause):
+        with self.assertRaises(tempo_state.BadState) as caught:
+            tempo_state.read(self.task)
+        self.assertEqual(caught.exception.why, why)
+        self.assertIsInstance(caught.exception.__cause__, cause)
+        self.assertTrue(tempo_state.is_task(self.task))
+        self.assertIsNone(tempo_state.create(self.task, state()))  # nothing overwrites it
+        unread = []
+        self.assertEqual(tempo_state.tasks(self.repo, unreadable=unread), [])
+        self.assertEqual([p for p, _ in unread], [self.task])
+        self.assertEqual(tempo_state.tasks(self.repo), [])
+        return caught.exception
+
+    def test_no_state_is_no_task(self):
+        self.assertIsNone(tempo_state.read(self.task))
+        self.assertIsNone(tempo_state.read(self.task / "none"))
+        (self.task / "note").write_text("x", encoding="utf-8")
+        self.assertIsNone(tempo_state.read(self.task / "note"))  # a path that is no folder
+        self.assertFalse(tempo_state.is_task(self.task))
+        self.assertIsNone(tempo_state.change(self.task, lambda st: self.fail("no task")))
+        self.assertEqual(tempo_state.touched(self.task), 0.0)
+
+    def test_no_json(self):
+        self.file.write_text("{", encoding="utf-8")
+        e = self.bad("state.json cannot be read as JSON", ValueError)
+        self.assertEqual(e.written, self.file.stat().st_mtime)
+
+    def test_no_object(self):
+        self.file.write_text("[1]", encoding="utf-8")
+        self.bad("state.json is not an object", TypeError)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_no_permission(self):
+        self.file.write_text("{}", encoding="utf-8")
+        self.file.chmod(0)
+        self.addCleanup(self.file.chmod, 0o600)
+        self.bad("state.json cannot be read as JSON", OSError)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFO")
+    def test_a_fifo_is_not_waited_on(self):
+        os.mkfifo(self.file)
+        self.bad("state.json cannot be read as JSON", OSError)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_a_link_out_of_the_folder(self):
+        other = self.tmp / "other.json"
+        other.write_text("{}", encoding="utf-8")
+        self.file.symlink_to(other)
+        self.bad("state.json cannot be read as JSON", OSError)
+
+    def test_an_old_state_is_given_as_it_is(self):
+        self.file.write_text('{"pr": "https://github.com/o/r/pull/1"}', encoding="utf-8")
+        found = tempo_state.read(self.task)
+        self.assertEqual(found, {"pr": "https://github.com/o/r/pull/1"})
+        self.assertEqual(found.written, self.file.stat().st_mtime)
 
 
 class Procs(Case):
@@ -997,6 +1117,35 @@ class Processes(Case):
 
 
 class Kinds(Case):
+    def test_an_unreadable_record_raises_or_is_named(self):
+        self.switch(())
+        cache = self.tmp / "cache"
+        patch = mock.patch.object(tempo_procs, "HOME_CACHE", cache)
+        patch.start()
+        self.addCleanup(patch.stop)
+        files = {"fleet": ("K-1", cache / "fleet" / "K-1.json"),
+                 "campaign": ("c", cache / "campaigns" / "c" / "campaign.json"),
+                 "watcher": ("fleet:aa", cache / "fleet" / "watcher.aa.state")}
+        root = hasattr(os, "getuid") and os.getuid() == 0
+        for kind, (key, path) in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for text, cause in (("{", ValueError), ("[1]", TypeError), (None, OSError)):
+                if text is None and (os.name == "nt" or root):
+                    continue
+                with self.subTest(kind=kind, text=text):
+                    path.write_text(text or "{}", encoding="utf-8")
+                    path.chmod(0o600 if text else 0)
+                    for call in (lambda: tempo_state.record(kind, key), lambda: tempo_state.records(kind)):
+                        with self.assertRaises(tempo_state.BadRecord) as caught:
+                            call()
+                        self.assertIsInstance(caught.exception.__cause__, cause)
+                    unread = []
+                    self.assertEqual(tempo_state.records(kind, unreadable=unread), {})
+                    self.assertEqual([k for k, _ in unread], [key])
+            path.chmod(0o600)
+            path.unlink()
+            self.assertIsNone(tempo_state.record(kind, key))
+
     def test_a_new_kind_needs_only_a_table_and_an_entry(self):
         table = tempo_db.Migration(2, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
                                                        "value TEXT NOT NULL", "UNIQUE (machine_id, name)"),), True)

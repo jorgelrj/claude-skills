@@ -3,14 +3,21 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import ast
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import tempo_db  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 # A string that reads as a statement, wherever it stands. In a file that imports tempo_db every string counts, so a
 # clause that is joined to a statement is read too.
@@ -53,6 +60,138 @@ def not_portable(source, name=""):
             if (every or STATEMENT.match(text)) and NOT_PORTABLE.search(text)]
 
 
+def imports_at_load(source, module):
+    """The lines that import `module` when the file is imported: outside every function."""
+    def walk(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+            [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+        if any(n == module or n.startswith(module + ".") for n in names):
+            yield node.lineno
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child)
+
+    return list(walk(ast.parse(source)))
+
+
+SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
+ENTRIES = sorted([*PLUGIN.glob("skills/*/scripts/*.py"), *PLUGIN.glob("hooks/*.py")])
+# a Python built without the module; TEMPO_TEST_SQLITE gives it back to the Python that a command switches to
+WITHOUT = """import os, sys
+if not os.environ.get("TEMPO_TEST_SQLITE"):
+    sys.modules["sqlite3"] = None
+"""
+IMPORT_ALL = """import importlib.util, sys
+import sitecustomize
+assert sys.modules.get("sqlite3", 1) is None
+failed = []
+for number, path in enumerate(sys.argv[1:]):
+    try:
+        spec = importlib.util.spec_from_file_location(f"entry{number}", path)
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    except Exception as e:
+        failed.append(f"{path}: {type(e).__name__}: {e}")
+print("\\n".join(failed))
+"""
+
+
+class WithoutSqlite(unittest.TestCase):
+    """A Python built without sqlite3 runs everything that opens no store as before."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-nosqlite-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        blocked = self.tmp / "blocked"
+        blocked.mkdir()
+        (blocked / "sitecustomize.py").write_text(WITHOUT, encoding="utf-8")
+        self.env = {**os.environ, "HOME": str(self.tmp / "home"), "USERPROFILE": str(self.tmp / "home"),
+                    "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_LOCK_DIR": str(self.tmp / "locks"),
+                    "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json"), "TEMPO_NOTIFY": "0",
+                    "TEMPO_OWNER": "4242", "PYTHONDONTWRITEBYTECODE": "1"}
+        for name in ("TEMPO_TEST_SQLITE", "TEMPO_PYTHON_SWITCH", "PYTHONPATH"):
+            self.env.pop(name, None)
+        self.without = {**self.env, "PYTHONPATH": str(blocked)}
+
+    def run_python(self, env, *args, stdin="", cwd=None):
+        return subprocess.run([sys.executable, *map(str, args)], input=stdin, capture_output=True, text=True,
+                              env=env, cwd=str(cwd or self.tmp), timeout=120)
+
+    def test_no_file_imports_sqlite3_at_load(self):
+        files = [p for folder in ("skills", "hooks") for p in sorted((PLUGIN / folder).rglob("*.py"))]
+        self.assertIn(SCRIPTS / "tempo_db.py", files)
+        self.assertEqual({p.name: lines for p in files
+                          if (lines := imports_at_load(p.read_text(encoding="utf-8"), "sqlite3"))}, {})
+        self.assertEqual(imports_at_load("class A:\n    import sqlite3\ndef f():\n    import sqlite3\n", "sqlite3"),
+                         [2])
+
+    def test_every_script_and_hook_is_imported(self):
+        got = self.run_python(self.without, "-c", IMPORT_ALL, *ENTRIES)
+        self.assertEqual((got.returncode, got.stdout.strip()), (0, ""), got.stderr)
+
+    def test_every_script_is_started(self):
+        for script in ENTRIES:
+            if script.parent.name == "hooks":
+                continue
+            with self.subTest(script.name):
+                got = self.run_python(self.without, script, "--help")
+                self.assertNotIn("sqlite3", got.stderr)
+                self.assertNotIn("Traceback", got.stderr)
+
+    def test_show_list_and_the_hooks_answer_as_with_it(self):
+        repo = self.tmp / "repo"
+        task = repo / ".tempo" / "T-001"
+        for args in (["init", "-q", "-b", "feat/x"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]):
+            subprocess.run(["git", *args], cwd=repo if repo.is_dir() else repo.mkdir() or repo, check=True)
+        made = self.run_python(self.env, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import tempo_state; "
+                               "tempo_state.create(sys.argv[2], tempo_state.new_state('T-001', 'FEATURE', 'A title', "
+                               "'develop', 'abc1234'))", SCRIPTS, task)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        register(self.tmp / "cache", [task], self.env)
+
+        def hook(name, tool, value, agent=None):
+            payload = {"tool_name": tool, "tool_input": value, "cwd": str(repo), "hook_event_name": "PreToolUse",
+                       "session_id": "s", **({"agent_type": agent} if agent else {})}
+            return (PLUGIN / "hooks" / name,), json.dumps(payload)
+
+        calls = {
+            "show": ((SCRIPTS / "tempo_state.py", "show", task), ""),
+            "list": ((SCRIPTS / "tempo_dash.py", "list"), ""),
+            "guard_write": hook("guard_write.py", "Write", {"file_path": str(repo / "src" / "a.py"), "content": "x"},
+                                "tempo:reviewer"),
+            "guard_push": hook("guard_push.py", "Bash", {"command": "git push origin develop"}),
+            "guard_spawn": hook("guard_spawn.py", "Bash", {"command": "nohup sleep 100 > out.log 2>&1 &"}),
+            "reorient": ((PLUGIN / "hooks" / "reorient.py",), json.dumps({"source": "compact", "cwd": str(repo)})),
+        }
+        for name, (args, stdin) in calls.items():
+            with self.subTest(name):
+                answers = []
+                for env in (self.env, self.without):
+                    got = self.run_python(env, *args, stdin=stdin, cwd=repo)
+                    answers.append((got.returncode, re.sub(r"\b\d+ ?[smhd]\b", "N", got.stdout), got.stderr))
+                self.assertTrue(answers[0][1].strip() or answers[0][2].strip(), "nothing to compare")
+                self.assertEqual(answers[1], answers[0])
+
+    @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
+    def test_db_status_switches_or_refuses_with_one_line(self):
+        status = (SCRIPTS / "tempo_state.py", "db", "status")
+        refused = self.run_python(self.without, *status)
+        self.assertEqual(refused.returncode, 5, refused.stderr)
+        [line] = (refused.stdout + refused.stderr).strip().splitlines()
+        self.assertIn("REFUSED: ", line)
+        self.assertIn("has no sqlite3 module", line)
+        other = self.tmp / "python3"
+        other.write_text(f'#!/bin/sh\nTEMPO_TEST_SQLITE=1 exec "{sys.executable}" "$@"\n', encoding="utf-8")
+        other.chmod(0o700)
+        (self.tmp / "machine").mkdir(exist_ok=True)
+        (self.tmp / "machine" / "python.json").write_text(json.dumps({"path": str(other), "sqlite": "x"}),
+                                                          encoding="utf-8")
+        switched = self.run_python(self.without, *status)
+        self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
+        self.assertIn("tempo.db", switched.stdout)
+
+
 class PortableSql(unittest.TestCase):
     def test_every_statement_outside_the_sqlite_backend_is_portable(self):
         scripts = [p for folder in ("skills", "hooks") for p in sorted((PLUGIN / folder).rglob("*.py"))]
@@ -86,6 +225,103 @@ class PortableSql(unittest.TestCase):
                      "import datetime\nx = datetime.datetime(2026, 1, 1)", "x = 'SELECT a FROM t WHERE b = ?'"):
             with self.subTest(fine):
                 self.assertEqual(not_portable(fine), [])
+
+
+# What names an old control file, or the folder of the registry and the session lists.
+OLD = re.compile(r"state\.json|events\.jsonl|procs\.json|SESSIONS|HOME_CACHE|REGISTRY|registry_dir")
+
+# file -> the number of times its code names one. Lower an entry when an access goes; the last slice empties the list.
+OLD_FILE_READS = {
+    "skills/config/scripts/tempo_config.py": 2,
+    "skills/distill/scripts/tempo_distill.py": 4,
+    "skills/orchestrator/scripts/tempo_audit.py": 3,
+    "skills/orchestrator/scripts/tempo_branches.py": 3,
+    "skills/orchestrator/scripts/tempo_campaign.py": 1,
+    "skills/orchestrator/scripts/tempo_dash.py": 11,
+    "skills/orchestrator/scripts/tempo_fleet.py": 3,
+    "skills/orchestrator/scripts/tempo_inv.py": 1,
+    "skills/orchestrator/scripts/tempo_notify.py": 5,
+    "skills/orchestrator/scripts/tempo_notify_install.py": 1,
+    "skills/orchestrator/scripts/tempo_procs.py": 10,
+    "skills/orchestrator/scripts/tempo_prompt.py": 1,
+    "skills/orchestrator/scripts/tempo_stale.py": 1,
+    "skills/orchestrator/scripts/tempo_state.py": 33,
+    "skills/orchestrator/scripts/tempo_usage.py": 1,
+    "hooks/guard_push.py": 1,
+    "hooks/guard_spawn.py": 1,
+    "hooks/guard_write.py": 1,
+    "hooks/reorient.py": 3,
+}
+
+
+def old_accesses(path):
+    """How often the code of a file names an old file: comments and docstrings are not counted."""
+    source = path.read_text(encoding="utf-8")
+    if path.suffix != ".py":
+        code = re.sub(r"/\*.*?\*/|<!--.*?-->|(?<![:\\])//[^\n]*", "", source, flags=re.S)
+        return len(OLD.findall(code))
+    tree = ast.parse(source)
+    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+            count += len(OLD.findall(node.value))
+        for name in (getattr(node, field, None) for field in ("id", "attr", "name")):
+            if isinstance(name, str) and OLD.fullmatch(name):
+                count += 1
+    return count
+
+
+def over_the_list(plugin):
+    """["<file>: <n> old-file accesses, the list has <m>"] of the scripts, hooks and panel of a plugin folder."""
+    found = []
+    for folder in ("skills", "hooks"):
+        for path in sorted((plugin / folder).rglob("*")):
+            if path.suffix not in (".py", ".ts", ".tsx", ".html") or ".test." in path.name:
+                continue
+            name, n = path.relative_to(plugin).as_posix(), old_accesses(path)
+            if n > OLD_FILE_READS.get(name, 0):
+                found.append(f"{name}: {n} old-file accesses, the list has {OLD_FILE_READS.get(name, 0)}")
+    return found
+
+
+class OldFileReads(unittest.TestCase):
+    def test_no_file_reads_more_old_files_than_listed(self):
+        self.assertEqual(over_the_list(PLUGIN), [])
+
+    def test_the_scan_finds_an_added_read(self):
+        copy = Path(tempfile.mkdtemp(prefix="tempo-guard-test-"))
+        self.addCleanup(shutil.rmtree, copy, True)
+        script = Path("skills") / "orchestrator" / "scripts" / "tempo_stale.py"
+        (copy / script).parent.mkdir(parents=True)
+        shutil.copy(PLUGIN / script, copy / script)
+        self.assertEqual(over_the_list(copy), [])
+        with open(copy / script, "a", encoding="utf-8") as f:
+            f.write('\nopen("state.json")\n')
+        (found,) = over_the_list(copy)
+        self.assertIn(script.as_posix(), found)
+
+    def test_an_added_read_in_the_access_module_is_found(self):
+        copy = Path(tempfile.mkdtemp(prefix="tempo-guard-test-"))
+        self.addCleanup(shutil.rmtree, copy, True)
+        script = Path("skills") / "orchestrator" / "scripts" / "tempo_state.py"
+        (copy / script).parent.mkdir(parents=True)
+        shutil.copy(PLUGIN / script, copy / script)
+        self.assertEqual(over_the_list(copy), [])
+        with open(copy / script, "a", encoding="utf-8") as f:
+            f.write('\nopen("state.json")\n')
+        (found,) = over_the_list(copy)
+        self.assertIn(script.as_posix(), found)
+
+    def test_comments_and_docstrings_are_not_counted(self):
+        copy = Path(tempfile.mkdtemp(prefix="tempo-guard-test-"))
+        self.addCleanup(shutil.rmtree, copy, True)
+        for name, text, n in (("a.py", '"""state.json"""\n# procs.json\ndef f():\n    "events.jsonl"\n', 0),
+                              ("b.py", "x = p.SESSIONS\ny = f'{d}/state.json'\n", 2),
+                              ("c.tsx", "// state.json\n/* SESSIONS */\nconst u = 'http://x/procs.json'\n", 1)):
+            with self.subTest(name):
+                (copy / name).write_text(text, encoding="utf-8")
+                self.assertEqual(old_accesses(copy / name), n)
 
 
 if __name__ == "__main__":

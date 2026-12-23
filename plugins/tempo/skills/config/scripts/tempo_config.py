@@ -198,6 +198,7 @@ import concurrent.futures
 import copy
 import datetime
 import difflib
+import errno
 import functools
 import hashlib
 import json
@@ -1262,7 +1263,14 @@ def ticket_news(cfg, cwd, key, task, start=False, ack=False):
             return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
         since = mem.get("read_at")
         if not since:
-            state = json.loads((Path(task) / "state.json").read_text(encoding="utf-8"))
+            sys.path.insert(0, str(STATE_SCRIPT.parent))
+            import tempo_state  # only here: nothing else in this script reads a task's state
+            try:
+                state = tempo_state.read(task)
+            except tempo_state.BadState as e:
+                raise e.__cause__
+            if state is None:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(Path(task) / "state.json"))
             since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
         before = mem.get("comments")
         mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}

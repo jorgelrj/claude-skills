@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
@@ -176,7 +178,7 @@ class Claim(Base):
         return self.run_script("tempo_state.py", "claim", self.root, "--id", "AV-1", *extra, code=0)
 
     def finish(self, tid):
-        (self.root / tid / "state.json").write_text("{}")
+        state_seed.seed_task(self.root, tid, {})
 
     def test_without_more_a_second_claim_is_still_exists(self):
         self.claim()

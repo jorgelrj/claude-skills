@@ -40,6 +40,9 @@ import sys
 import urllib.parse
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_state  # noqa: E402
+
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
@@ -219,15 +222,10 @@ def find_tempo_root(repo):
 
 
 def task_dirs(tempo):
-    found = []
-    for sj in tempo.glob("*/state.json"):
-        if sj.parent.name in SKIP_DIRS:
-            continue
-        try:
-            st = json.loads(sj.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            st = {}
-        found.append((sj.stat().st_mtime, sj.parent, st))
+    unread = []
+    found = [(st.written, d, st) for d, st in tempo_state.tasks(tempo.parent, unreadable=unread)]
+    found += [(e.written or 0.0, d, {}) for d, e in unread]
+    found = [x for x in found if x[1].name not in SKIP_DIRS]
     found.sort(key=lambda t: t[0], reverse=True)
     return found
 

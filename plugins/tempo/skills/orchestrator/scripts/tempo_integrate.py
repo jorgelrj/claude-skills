@@ -47,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tempo_os  # noqa: E402
+import tempo_state  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -425,7 +426,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     if any(not re.fullmatch(r"WO-\d+=\S+", x) for x in a.order):
         p.error("--order takes WO-NN=<branch>")
-    if not (Path(a.dir) / "state.json").is_file():
+    if not tempo_state.is_task(a.dir):
         p.error(f"{a.dir} is not a task folder")
     try:
         return Integrate(a).go()

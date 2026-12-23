@@ -26,6 +26,8 @@ sys.path.insert(0, str(HERE))
 import notify_standin  # noqa: E402
 import tempo_notify as N  # noqa: E402
 import tempo_procs  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 STATE = SCRIPTS / "tempo_state.py"
 NOTIFY = SCRIPTS / "tempo_notify.py"
@@ -370,7 +372,7 @@ class Ledger(Base):
         d = self.task()
         st = self.state(d)
         st["started"] = "2026-01-01 09:00"  # another task: another start (the minute may be the same in a test)
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         out = self.alert(d)
         self.assertEqual(len(self.po()), before + 1, out)
         led = self.ledger(d)
@@ -706,7 +708,7 @@ class Text(Base):
                             (r2, {"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md",
                                   "prs": [{"url": "https://github.com/o/r2/pull/8", "state": "OPEN", "main": True}]})):
             folder.mkdir()
-            (folder / "state.json").write_text(json.dumps(kid))
+            state_seed.seed_task(folder.parent, folder.name, kid)
         nxt = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
         st = self.st_for("pr.md", flow="WORKSPACE", status="WAITING-ON-JORGE", stage="CI-WAIT", prs=[], next=nxt,
                          children={"r1": {"folder": str(r1)}, "r2": {"folder": str(r2)}})
@@ -757,11 +759,9 @@ class Queue(Base):
 
 class Kinds(Base):
     def test_a_merge_wait_a_stacked_campaign_covers_sends_nothing(self):
-        camp = self.cache / "campaigns" / "c"
-        camp.mkdir(parents=True)
         rec = {"state": "RUNNING", "settings": {"delivery": "stack"}, "plan": {},
                "nodes": {"K": {"task_dir": str(self.repo / ".tempo" / "T-QA")}}}
-        (camp / "campaign.json").write_text(json.dumps(rec))
+        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
         d = self.task("T-QA", f="pr.md", text="# PR\n", fleet="K", wait=False)
         self.st(d, "set", "--stage", "SHIP")
         self.st(d, "set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
@@ -771,7 +771,7 @@ class Kinds(Base):
         self.tick(at(300))
         self.assertEqual(self.reqs(), [])
         rec["state"] = "STOPPED"
-        (camp / "campaign.json").write_text(json.dumps(rec))
+        state_seed.seed_record("campaign", "c", rec, cache=self.cache)
         self.tick(at(301))
         self.assertTrue(self.reqs())
 
@@ -850,6 +850,22 @@ class Tick(Base):
         self.assertEqual(r.returncode, 0)
         self.assertIn("unreadable", r.stdout)
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_folder_that_may_not_be_entered_keeps_its_record(self):
+        a = self.task("T-QA")
+        b = self.task("T-QB")
+        records = lambda: len(list((self.cache / "tasks").glob("*.json")))  # noqa: E731
+        a.chmod(0)
+        self.addCleanup(a.chmod, 0o700)
+        shutil.rmtree(b)
+        self.at(NOW0)
+        why = {e["dir"].name: e["why"] for e in N.scan(N.clock(), mark=True)}
+        self.assertEqual(why, {"T-QA": "unreadable", "T-QB": "gone"})
+        self.assertEqual(records(), 1)
+        a.chmod(0o700)
+        (found,) = N.scan(N.clock(), mark=True)
+        self.assertEqual(found["st"]["task"], "T-QA")
+
     def test_a_gone_task_is_reported_once_and_dropped(self):
         a = self.task("T-QA")
         b = self.task("T-QB")
@@ -917,10 +933,10 @@ class Tick(Base):
     def drop_since(self, d, events=False):
         st = self.state(d)
         st.pop("waiting_since"), st.pop("wait_kind")  # what an older plugin's `wait` leaves
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         if events:
-            keep = [l for l in (d / "events.jsonl").read_text().splitlines() if json.loads(l).get("ev") != "wait"]
-            (d / "events.jsonl").write_text("\n".join(keep) + "\n")
+            keep = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines()]
+            state_seed.set_events(d, [e for e in keep if e.get("ev") != "wait"])
 
     def wait_event_time(self, d):
         e = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines() if '"wait"' in l][-1]
@@ -951,7 +967,7 @@ class Tick(Base):
         for e in lines:
             if e.get("ev") == "wait":
                 e["at"] = old
-        (d / "events.jsonl").write_text("\n".join(json.dumps(e) for e in lines) + "\n")
+        state_seed.set_events(d, lines)
         self.tick("2026-12-19 07:05")  # five days: stale (3), so no alert and no ladder step, but the digest says so
         (dg,) = self.po()
         self.assertEqual(dg["form"]["title"], "TEMPO digest")
@@ -1195,18 +1211,22 @@ class Session(Base):
         repo = repo or self.repo
         rec = {"key": key, "repo": str(repo), "cwd": str(repo), "task_dir": str(d), "started_by": "S1",
                "repo_id": str(repo / ".git"), "status": "WAITING", **fields}
-        N.write_json(self.cache / "fleet" / f"{key}.json", rec)
+        state_seed.seed_record("fleet", key, rec, cache=self.cache)
 
     def watcher(self, rel="fleet/watcher.aa.bb.state", **fields):
         m = {"pid": os.getpid(), "beat": time.time(), "session": "S1", "repo_id": str(self.repo / ".git")}
         m.update(fields)
-        N.write_json(self.cache / rel, {k: v for k, v in m.items() if v is not None})
+        side, _, name = rel.partition("/")
+        side, middle = "campaign" if side == "campaigns" else side, name[len("watcher."):-len(".state")]
+        state_seed.seed_record("watcher", f"{side}:{middle}" if middle else side,
+                               {k: v for k, v in m.items() if v is not None}, cache=self.cache)
         return self.cache / rel
 
     def campaign(self, d, key="K-1", repo=None, cid="camp-1", state="RUNNING", **node):
-        N.write_json(self.cache / "campaigns" / cid / "campaign.json",
-                     {"id": cid, "state": state, "repo": str(repo or self.repo), "plan": {"nodes": [{"id": "A", "key": key}]},
-                      "nodes": {"A": {"task_dir": str(d) if d else None, **node}}})
+        state_seed.seed_record("campaign", cid, {"id": cid, "state": state, "repo": str(repo or self.repo),
+                                                 "plan": {"nodes": [{"id": "A", "key": key}]},
+                                                 "nodes": {"A": {"task_dir": str(d) if d else None, **node}}},
+                               cache=self.cache)
 
     def held(self, d):
         return N.held(Path(d), self.state(d), self.notify, N.clock())
@@ -1225,7 +1245,7 @@ class Session(Base):
     def backdate(self, d, minutes):
         st = self.state(d)
         st["waiting_since"] = self.now(minutes)
-        N.write_json(Path(d) / "state.json", st)
+        state_seed.seed_task(Path(d).parent, Path(d).name, st)
 
     # ---- held
     def test_watched_question_sends_nothing(self):
@@ -1290,7 +1310,7 @@ class Session(Base):
         for parent, key, folder in ((split, "S-1", slice_), (top, "a", child), (top, "b", split)):
             st = self.state(parent)
             st.setdefault("children", {})[key] = {"folder": str(folder)}
-            N.write_json(parent / "state.json", st)
+            state_seed.seed_task(parent.parent, parent.name, st)
         self.assertEqual([f for f, _ in N.question_waits(top)], [child.resolve(), slice_.resolve()])
         self.assertTrue(self.held(slice_))
 
@@ -1507,7 +1527,7 @@ class Session(Base):
         d = self.worker(since=self.now(2))
         rec = {"key": "K-1", "repo": str(self.repo), "cwd": str(self.repo), "task": "T-QA", "task_dir": str(d),
                "status": "WAITING", "backend": "headless", "request": "r", "flow": "feature", "created": time.time()}
-        N.write_json(self.cache / "fleet" / "K-1.json", rec)
+        state_seed.seed_record("fleet", "K-1", rec, cache=self.cache)
         self.tick(self.now())
         self.assertEqual(len(self.po(priority="2")), 1)
         tempo_fleet.wake(rec, "a, the short way")

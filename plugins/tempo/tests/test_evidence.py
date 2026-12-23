@@ -20,6 +20,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 SCRIPT = SCRIPTS / "tempo_evidence.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_evidence  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 # The stub plays gh: `pr comment --help` (without --attach when $STUB/noattach exists), `repo view`, `pr comment`
 # (saves the body, the attached files and its working directory to post.json, fails when an attached file does not
@@ -148,7 +150,7 @@ class Base(unittest.TestCase):
         self.repo.mkdir()
         self.task = self.repo / ".tempo" / "T-004"
         (self.task / "qa" / "design").mkdir(parents=True)
-        (self.task / "state.json").write_text(json.dumps({"task_branch": "feat/PD-9-login"}))
+        state_seed.seed_task(self.task.parent, self.task.name, {"task_branch": "feat/PD-9-login"})
         (self.task / "qa-r2.md").write_text(REPORT)
         (self.task / "spec.md").write_text(SPEC)
         (self.task / "task.md").write_text(TASK)

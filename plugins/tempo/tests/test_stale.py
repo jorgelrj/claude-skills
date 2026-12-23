@@ -21,6 +21,8 @@ SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 DOCS = HERE.parent / "skills" / "docs" / "scripts" / "tempo_docs.py"
 sys.path.insert(0, str(HERE))
 import stale_fixture  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 STALE = SCRIPTS / "tempo_stale.py"
 STATE = SCRIPTS / "tempo_state.py"
@@ -125,7 +127,7 @@ class Base(unittest.TestCase):
         return p.pid
 
     def session_file(self, pid, folders):
-        (self.fx["cache"] / "sessions" / f"{pid}.json").write_text(json.dumps([str(f) for f in folders]))
+        state_seed.seed_session(pid, folders, cache=self.fx["cache"])
 
     def drop_stale(self, *ids, extra=()):
         r = self.run_cli("drop", *[a for i in ids for a in ("--task", self.tdir(i))], *extra)
@@ -137,10 +139,11 @@ class Base(unittest.TestCase):
         d = self.tasks["T-ws-api"]
         st = self.state("T-ws-api")
         st["status"], st["pr"] = "FAILED", self.state("T-open")["pr"]
-        (d / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        state_seed.seed_task(d.parent, d.name, st)
         old = time.time() - 20 * 86400
         for f in [*d.rglob("*"), d]:
             os.utime(f, (old, old))
+        state_seed.set_written(d, old, events=True)
 
     def git_state_tree(self):
         h = hashlib.sha1()
@@ -204,7 +207,7 @@ class ScanTest(Base):
         self.session_file(self.fx["live_pid"], [self.tasks["T-live"], self.tasks["T-ws-api"]])
         ws = self.state("T-ws")  # the live child hides its idle evidence: give the parent a closed PR
         ws["pr"] = "https://github.com/fx/repo/pull/12"
-        (self.tasks["T-ws"] / "state.json").write_text(json.dumps(ws))
+        state_seed.seed_task(self.tasks["T-ws"].parent, self.tasks["T-ws"].name, ws)
         rows = self.rows(self.run_cli("scan", "--root", self.repo, "--days", 14).stdout)
         self.assertEqual(rows["T-ws"][0], "GUARDED")
         self.assertIn("guard: child api: session running", rows["T-ws"][1])
@@ -244,8 +247,8 @@ class ScanTest(Base):
         git(repo, "push", "-q", "origin", "feat/t-squash")
         s = self.state("T-old")
         s["task_branch"] = "feat/t-squash"
-        (self.tasks["T-old"] / "state.json").write_text(json.dumps(s))
-        os.utime(self.tasks["T-old"] / "state.json", (time.time() - 20 * 86400,) * 2)
+        state_seed.seed_task(self.tasks["T-old"].parent, self.tasks["T-old"].name, s)
+        state_seed.set_written(self.tasks["T-old"], time.time() - 20 * 86400)
         r = self.run_cli("scan", "--root", repo, "--days", 14)
         self.assertEqual(self.rows(r.stdout)["T-old"], ("STALE", "work in base feat/t-squash (landed); idle 20 days"))
         r, _ = self.run_driven({"git_version": [2, 37]}, "scan", "--root", repo, "--days", 14)
@@ -260,7 +263,7 @@ class ScanTest(Base):
     def finish_newer_task(self):
         s = self.state("7-2")
         s["status"], s["stage"] = "DONE", "DONE"  # the retry is done: it is no candidate, yet it is the newer task
-        (self.tasks["7-2"] / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(self.tasks["7-2"].parent, self.tasks["7-2"].name, s)
 
     def test_newer_task_that_is_not_a_candidate(self):
         self.finish_newer_task()
@@ -297,6 +300,7 @@ class ScanTest(Base):
         old = time.time() - days * 86400
         for f in [*d.rglob("*"), d]:
             os.utime(f, (old, old))
+        state_seed.set_written(d, old, events=True)
 
     def set_child(self, **changes):
         st = self.state("T-ws-api")
@@ -305,7 +309,7 @@ class ScanTest(Base):
                 st.pop(k, None)
             else:
                 st[k] = v
-        (self.tasks["T-ws-api"] / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        state_seed.seed_task(self.tasks["T-ws-api"].parent, self.tasks["T-ws-api"].name, st)
         self.age(self.tasks["T-ws-api"])
 
     def test_ended_child_guards_reach_the_parent(self):
@@ -351,7 +355,7 @@ class ScanTest(Base):
         self.set_child(status="RUNNING", pr=None)
         ws = self.state("T-ws")
         ws["children"]["api"]["dropped"] = True
-        (self.tasks["T-ws"] / "state.json").write_text(json.dumps(ws), encoding="utf-8")
+        state_seed.seed_task(self.tasks["T-ws"].parent, self.tasks["T-ws"].name, ws)
         self.assert_no_ws_row("child dropped from the plan")
 
     def test_running_child_evidence_still_counts(self):
@@ -569,10 +573,10 @@ class ArchiveTest(Base):
         rec = {"key": "K-1", "cwd": str(self.repo), "repo": str(self.repo), "created": now - 3600, "status": status,
                "reason": "a question", "task": "T-merged", "flow": "FEATURE", "backend": "headless", "supervisor_pid": None,
                "runs": [{"start": now - 9, "end": now - 5}], "fleet": {}}
-        (fleet / "K-1.json").write_text(json.dumps(rec))
+        state_seed.seed_record("fleet", "K-1", rec, cache=self.fx["cache"])
         s = self.state("T-merged")
         s["fleet"] = "K-1"
-        (self.tasks["T-merged"] / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(self.tasks["T-merged"].parent, self.tasks["T-merged"].name, s)
         return fleet
 
     def test_archive_keeps_a_folder_whose_fleet_record_cannot_be_read(self):
@@ -651,7 +655,7 @@ class ArchiveTest(Base):
         self.assertEqual(self.registry(), records)
         st = self.state("T-ws-api")
         st["pr"] = self.state("T-closed")["pr"]
-        (self.tasks["T-ws-api"] / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        state_seed.seed_task(self.tasks["T-ws-api"].parent, self.tasks["T-ws-api"].name, st)
         r = self.run_cli("archive", "--task", self.tdir("T-ws"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ARCHIVED repo/T-ws/T-ws-api -> ", r.stdout)

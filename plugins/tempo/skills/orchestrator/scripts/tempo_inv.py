@@ -28,6 +28,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_state  # noqa: E402
+
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
@@ -41,8 +44,8 @@ SECTION = re.compile(r"^##\s+(\d+)\s+(.+?)\s*$")
 
 def state(d):
     try:
-        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 
