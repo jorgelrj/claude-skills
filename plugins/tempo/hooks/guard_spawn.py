@@ -13,6 +13,8 @@ in it (something Jorge asked for outside the task). TEMPO's background watchers 
 tempo_ci.py watch and settle, the fleet watcher `tempo_fleet.py status --wait` or `--watch`, the campaign watcher
 `tempo_campaign.py status --wait` or `--watch`) pass only when one is the whole command.
 
+A task counts as open from its claim, before `init` writes state.json: only an ended or removed one does not.
+
 It also denies pkill, killall and a kill fed by pgrep. They stop processes by name anywhere on the machine,
 and several TEMPO tasks share it: on 2026-11-11 a builder ran `pkill -f flutter_tester`
 to cancel its own test run, and two seconds later the commands of three other tasks'
@@ -24,6 +26,18 @@ It also denies an rm whose path holds a shell variable that is not guarded with 
 prompt ("Dangerous rm operation on possibly-empty variable path"), which reaches Jorge, not
 the agent, and on 2026-11-30 a QA agent's run stopped on it again and again (issue #132).
 The hook runs first and its deny reason tells the agent how to rewrite it, so Jorge never sees it.
+An rm whose path starts with a variable that this same command assigns is denied too, ${NAME:?} or not: Claude Code
+follows the assignment and prompts all the same (#307, #257). The reason says to use the literal absolute path: create
+the folder in one call and remove it in a later one, or leave it.
+
+It also denies a zsh expansion flag (`${(f)VAR}`) outside single quotes, comments and quoted heredoc bodies. Claude Code
+cannot read one and stops with a permission prompt (#307). The reason gives a `while read -r` rewrite. A nested zsh
+expansion (`${${D}%/}`, `${$(cmd)%/}`) prompts too, also in the script of a `zsh -c`, and is denied the same way (#319).
+
+It also denies a `sh -c` script (bash, zsh, dash, ksh) that holds a zsh flag or a quote inside a quoted `${...}` when the
+command names rm anywhere, even as text in a heredoc: Claude Code then prompts "This shell -c script runs rm and could
+not be checked", though nothing is removed (#319: a verifier's probe stopped a worker). The reason says to run the script
+from a file, which does not prompt.
 
 It also denies running a shell variable that this same command set to several words:
 `C="uv run --quiet .../tempo_config.py"; $C check`. zsh does not split a variable into words, so the call fails
@@ -35,7 +49,7 @@ write the command out in full. `${=C}`, `eval` and a variable used as an argumen
 It also denies `cd X && rm -rf *` (a recursive rm or rmdir of an unquoted glob after an earlier cd or pushd). Claude Code
 cannot follow the cd, so it stops the rm with its "Dangerous rm operation" prompt even under bypassPermissions, and an
 unattended worker waits on Jorge (issue #235; a worker reset a scratch repo this way). The reason says to use a fresh
-`mktemp -d` folder removed by absolute path. TEMPO_ALLOW_RM=1 in the command lets one through.
+`mktemp -d` folder removed in a later call by its literal absolute path. TEMPO_ALLOW_RM=1 in the command lets one through.
 
 It also denies a command that waits on standard input nobody feeds: `cat > f` or `tee f` with no pipe, heredoc or `<`, and
 a bare `read`. The Bash tool's stdin never ends, so the command hangs until its timeout, moves to the background and
@@ -43,6 +57,7 @@ stays there after the task is done (issue #285: a builder lost 2 minutes and the
 
 Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
 """
+import collections
 import json
 import os
 import re
@@ -81,7 +96,8 @@ def detaches(command):
 # What Claude Code's own check looks at (read from its source, 2.1.332): rm and rmdir by basename, after shell
 # keywords, VAR=x assignments and wrapper commands with their options; find -exec rm; the script of sh/bash -c.
 # A path counts when it starts with an expansion and a / follows ($F/x, "${F}"/x, $1/x). ${F:?} stops the shell
-# when F is empty, so it never counts. Heredoc bodies, redirect targets and single-quoted words are not paths.
+# when F is empty, so it does not count there. A path that starts with a variable the command itself assigns counts
+# whatever follows it and however it is guarded. Heredoc bodies, redirect targets and single-quoted words are not paths.
 ASSIGN = re.compile(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=")
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "coproc"}
 WRAPPERS = {"sudo", "doas", "exec", "command", "env", "nice", "nohup", "busybox", "time", "timeout", "stdbuf",
@@ -90,6 +106,7 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 HEREDOC = re.compile(r"""(?<!<)<<-?(?!<)\s*(['"]?)([A-Za-z_][\w.-]*)\1""")
 LEAD = re.compile(r"""\$(?:\{([^}]*)\}|[A-Za-z_]\w*|[0-9@*#?$!-])/""")
 GUARDED = re.compile(r"""(?:[A-Za-z_]\w*(?:\[[^\]]*\])?|[0-9]+|[@*#?$!-]):\?""")
+VAR_LEAD = re.compile(r"\$(?:\{[=~^]*\$)*\{?[=~^]*([A-Za-z_]\w*)")  # zsh: $=D, ${~D}, ${^D}, ${${D}%/}
 
 
 def _blank_heredocs(text):
@@ -110,11 +127,15 @@ def _blank_heredocs(text):
     return "\n".join(out)
 
 
-def _commands(text, closed=None):
+def _commands(text, closed=None, cut=None, bash=False):
     """Split a shell text into simple commands, each a list of raw words (quotes kept). With a set as `closed`, adds
-    the index of each command that ended at a ) with no ( before it: a case pattern (`a)`, `$X)`)."""
+    the index of each command that ended at a ) with no ( before it: a case pattern (`a)`, `$X)`). With a set as
+    `cut`, adds the index of each command that ended at an unquoted $( or backtick. `bash` is the reading (_scan),
+    which says where strings and comments start and end."""
     cmds, words, word, i, n = [], [], "", 0, len(text)
     quote, depth = None, 0
+    ends = {}  # where each " closes: a $(...) inside it has quotes of its own
+    comments = _scan(text, bash, subs=[], ends=ends).comments
 
     def flush_word():
         nonlocal word
@@ -149,17 +170,21 @@ def _commands(text, closed=None):
             if text[i + 1] != "\n":
                 word += c + text[i + 1]
             i += 1
+        elif i in ends:
+            word += text[i:ends[i] + 1]
+            i = ends[i]
         elif c in "'\"":
             quote = c
             word += c
-        elif c == "#" and not word:
-            while i + 1 < n and text[i + 1] != "\n":
-                i += 1
+        elif i in comments:
+            i = comments[i] - 1
         elif c in " \t":
             flush_word()
         elif c in ";&|\n()`":
             before = len(cmds)
             flush_cmd()
+            if c == "`" and cut is not None and len(cmds) > before:
+                cut.add(before)
             if c == "(":
                 depth += 1
             elif c == ")" and depth:
@@ -171,7 +196,10 @@ def _commands(text, closed=None):
             word += "$'"
             i += 1
         elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            before = len(cmds)
             flush_cmd()
+            if cut is not None and len(cmds) > before:
+                cut.add(before)
             depth += 1
             i += 1
         else:
@@ -189,16 +217,53 @@ def _unquote(word):
     return None
 
 
-def _risky(word, expanded=False):
+def _risky(word, expanded=False, assigned=frozenset()):
     if word.startswith("'") and not expanded:
         return False
-    m = LEAD.match(word.replace('"', "").replace("'", "") if expanded else word.replace('"', ""))
-    return bool(m) and not (m.group(1) is not None and GUARDED.match(m.group(1)))
+    bare = word.replace('"', "").replace("'", "") if expanded else word.replace('"', "")
+    m = LEAD.match(bare)
+    if m and not (m.group(1) is not None and GUARDED.match(m.group(1))):
+        return True
+    v = VAR_LEAD.match(bare)
+    return bool(v) and v.group(1) in assigned
+
+
+def _expands(word):
+    """True when the shell expands something in the word: $NAME, ${...}, $(...), a backtick, outside single quotes."""
+    return "\0" in _shape(word) or bool(re.search(r"\$[=~^]", re.sub(r"'[^']*'", "", word)))
+
+
+def _lead(words):
+    """The index of the first word past the keywords and `function NAME` that open a simple command."""
+    i = 0
+    while i < len(words) and (words[i] in KEYWORDS or words[i] == "function"):
+        i += 2 if words[i] == "function" else 1
+    return i
+
+
+def _assigned(cmds, cut=frozenset()):
+    """The names the simple commands assign: NAME= and NAME+=, alone, before a command or after export, local, etc.,
+    and the NAME of a `for NAME in` whose list holds an expansion (`cut`: the commands a $( or a backtick split)."""
+    names = set()
+    for k, words in enumerate(cmds):
+        lead = loop = _lead(words)
+        if words[loop:loop + 1] == ["for"] and words[loop + 2:loop + 3] == ["in"]:
+            if k in cut or any(_expands(w) for w in words[loop + 3:]):
+                names.add(words[loop + 1])
+        declares = False
+        for w in words[lead:]:
+            if ASSIGN.match(w):
+                names.add(NAME.match(w).group())
+            elif w in DECLARE:
+                declares = True
+            elif not (declares or w in KEYWORDS):
+                break
+    return names
 
 
 def _head(words):
     """The index of the word a simple command runs: past keywords, VAR=x assignments and wrappers with their options."""
-    i, n = 0, len(words)
+    i, n = _lead(words), len(words)
     while i < n:
         w = words[i]
         if w in KEYWORDS or ASSIGN.match(w):
@@ -208,13 +273,13 @@ def _head(words):
             i += 1
             while i < n and (words[i].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
                 takes = re.fullmatch(r"-[A-Za-z]", words[i]) and i + 1 < n and not words[i + 1].startswith("-")
-                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir") else 1
+                i += 2 if takes and os.path.basename(words[i + 1].lstrip("\\")) not in ("rm", "rmdir", *SHELLS) else 1
             continue
         break
     return i
 
 
-def _check(words, depth, expanded=False):
+def _check(words, depth, expanded=False, assigned=frozenset()):
     i, n = _head(words), len(words)
     if i >= n:
         return None
@@ -231,12 +296,17 @@ def _check(words, depth, expanded=False):
                 continue
             if re.match(r"[0-9]*(?:[<>]|&>)", w):
                 continue
-            if _risky(w, expanded):
+            if _risky(w, expanded, assigned):
                 return " ".join(words[i:])
         return None
+    if name == "trap" and depth < 3:
+        script = next((x for x in rest if not x.startswith("-")), "")
+        if _unquote(script) is None:
+            return None
+        return unguarded_rm(_unquote(script), depth + 1, expanded or script.startswith('"'), assigned)
     if name == "eval" and depth < 3:
         script = " ".join(x if _unquote(x) is None else _unquote(x) for x in rest)
-        return unguarded_rm(script, depth + 1, expanded or any(x.startswith('"') for x in rest))
+        return unguarded_rm(script, depth + 1, expanded or any(x.startswith('"') for x in rest), assigned)
     if name == "find":
         for j, w in enumerate(rest):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -245,7 +315,7 @@ def _check(words, depth, expanded=False):
                     if x in ("\;", "';'", '";"', "+"):
                         break
                     sub.append(x)
-                hit = _check(sub, depth, expanded)
+                hit = _check(sub, depth, expanded, assigned)
                 if hit:
                     return hit
         return None
@@ -254,16 +324,30 @@ def _check(words, depth, expanded=False):
             if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
                 script = _unquote(rest[j + 1])
                 if script is not None:
-                    return unguarded_rm(script, depth + 1, expanded or rest[j + 1].startswith('"'))
+                    return unguarded_rm(script, depth + 1, expanded or rest[j + 1].startswith('"'), assigned)
     return None
 
 
-def unguarded_rm(command, depth=0, expanded=False):
-    """The first rm or rmdir (with its arguments) whose path starts with an unguarded variable, or None."""
-    for words in _commands(_blank_heredocs(command)):
-        hit = _check(words, depth, expanded)
-        if hit:
-            return hit
+def unguarded_rm(command, depth=0, expanded=False, assigned=frozenset()):
+    """The first rm or rmdir (with its arguments) whose path starts with an unguarded variable, or with one the command
+    assigns (`assigned`: those of the scripts around this one), or None."""
+    readings, text, parsed = _readings(command), _blank_heredocs(command), []
+    for bash in readings:
+        cut = set()
+        cmds = _commands(text, cut=cut, bash=bash)
+        assigned = assigned | _assigned(cmds, cut)
+        parsed.append(cmds)
+    for cmds in parsed:
+        for words in cmds:
+            hit = _check(words, depth, expanded, assigned)
+            if hit:
+                return hit
+    if depth < 3:  # _commands keeps a double-quoted word whole, and blanks a heredoc body
+        for bash in readings:
+            for script in _quoted_substitutions(command, bash):
+                hit = unguarded_rm(script, depth + 1, expanded, assigned)
+                if hit:
+                    return hit
     return None
 
 
@@ -283,7 +367,19 @@ def _recursive(args):
 
 
 def _cd_glob(command, depth, seen_cd):
-    for words in _commands(_blank_heredocs(command)):
+    seen_after = False
+    for bash in _readings(command):
+        seen = list(seen_cd)
+        hit = _cd_glob_reading(_commands(_blank_heredocs(command), bash=bash), depth, seen)
+        if hit:
+            return hit
+        seen_after = seen_after or seen[0]
+    seen_cd[0] = seen_after
+    return None
+
+
+def _cd_glob_reading(cmds, depth, seen_cd):
+    for words in cmds:
         i = _head(words)
         if i >= len(words):
             continue
@@ -315,6 +411,200 @@ def cd_rm_glob(command):
     """The first recursive rm or rmdir (with its arguments) of an unquoted glob that follows a cd or pushd in the same
     command, or None. Claude Code cannot follow the cd, so it stops `cd r && rm -rf *` with a prompt (#235)."""
     return _cd_glob(command, 0, [False])
+
+
+FLAG_HEREDOC = re.compile(r"""<<-?[ \t]*(\\?)(['"]?)([A-Za-z_][\w.-]*)\2""")
+
+
+QUOTED_BRACE = '"}'  # a ${...} inside double quotes
+QUOTES = ('"', "<<", QUOTED_BRACE)  # the contexts that are quoted text
+GLOB_FLAG = re.compile(r"#(?:q[^)\s]*|[A-Za-z][\w,.]*)\)")  # after a (: (#i), (#q.), not a comment
+
+
+# flag: the first `${(...)...}`, `${${...}...}` or `${$(...)...}` the shell would expand, or None. requote: a `"` sits
+# inside a quoted `${...}`. doubt: a `'` sits in a quoted `${...}` after a pattern
+# operator. open: a quote or a bracket never closes. comments: {where each starts: where it ends}.
+Scan = collections.namedtuple("Scan", "flag doubt open comments requote")
+ZSH_ONLY = ("${(", "${${", "${$(")
+# a bash pattern operator after the parameter of a `${`: #, %, /, ^ or ,
+PATTERN_OPERATOR = re.compile(r"\$\{!?(?:[A-Za-z_]\w*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?[#%/^,]")
+
+
+def _scan(text, bash=False, heredoc=False, subs=None, ends=None):
+    """Read a shell text to its end, as zsh or, with `bash`, as bash.
+
+    Q-1 Only a backslash escape, '...' and $'...' and a comment in unquoted text, and the body of a quoted-delimiter
+    heredoc are skipped. Everything inside double quotes, ${...}, $(...), backticks and other heredocs is scanned.
+    Q-2 A ' directly inside a ${...} in double quotes is plain text to zsh. bash opens a quote there when the operator
+    is a pattern one (#, %, /, ^, ,).
+    Q-3 Such a ' is the one doubt: the text is then read whole as zsh and as bash, and a hit in either counts.
+    Q-4 A reading that ends open is one its shell cannot run, and is dropped only when the other ends closed.
+
+    With heredoc, text is an unquoted-delimiter body, where quotes and # are plain text. With a list as subs, adds to it
+    the body of each $(...) and backtick that sits in double quotes or in such a heredoc. With a dict as ends, adds
+    where each " that opens a string closes."""
+    inside, pending = ["<<" if heredoc else ""], []  # what closes each context; the heredocs whose bodies come next
+    starts = {}  # where the body of a substitution opened in quoted text starts, by its place in `inside`
+    opened = {}  # where the " of a string starts, by its place in `inside`
+    pattern = {}  # whether a quoted ${ has a pattern operator, by its place in `inside`
+    flag, doubt, unended, comments, escaped, requote = None, False, False, {}, None, False
+    i, n = 0, len(text)
+
+    def close():
+        inside.pop()
+        if len(inside) in starts:
+            subs.append(text[starts.pop(len(inside)):i])
+
+    while i < n:
+        c, top = text[i], inside[-1]
+        if c == "\\":
+            i += 2
+            escaped = i if text[i - 1:i] != "\n" else None
+            continue
+        if flag is None and text.startswith(ZSH_ONLY, i):
+            flag = text[i:_end(text, i + 1, "{", "}")]
+        if text.startswith("$(", i):
+            if subs is not None and top in QUOTES:
+                starts[len(inside)] = i + 2
+            inside.append(")")
+            i += 2
+            continue
+        if c == "`":
+            if top == "`":
+                close()
+            else:
+                if subs is not None and top in QUOTES:
+                    starts[len(inside)] = i + 1
+                inside.append("`")
+        elif top in QUOTES:
+            if top != "<<" and text.startswith("${", i):
+                pattern[len(inside)] = bool(PATTERN_OPERATOR.match(text, i))
+                inside.append(QUOTED_BRACE)
+                i += 2
+                continue
+            if top == QUOTED_BRACE:  # a " opens a string of its own; a ' or # is plain text, except in a pattern
+                if c == '"':
+                    requote = True
+                    opened[len(inside)] = i
+                    inside.append('"')
+                elif c == "}":
+                    inside.pop()
+                elif c == "'" and pattern[len(inside) - 1]:
+                    doubt = True
+                    if bash:
+                        k = text.find("'", i + 1)
+                        unended = unended or k < 0
+                        i = i if k < 0 else k
+            elif c == top:
+                inside.pop()
+                if ends is not None and len(inside) in opened:
+                    ends[opened.pop(len(inside))] = i
+        elif c == '"':
+            opened[len(inside)] = i
+            inside.append('"')
+        elif c == "'" or text.startswith("$'", i):
+            k = i + (1 if c == "'" else 2)
+            while k < n and text[k] != "'":
+                k += 2 if c == "$" and text[k] == "\\" else 1
+            unended = unended or k >= n
+            i = k + 1
+            continue
+        elif text.startswith("${", i):
+            inside.append("}")  # inside it, a # and a parenthesis are part of the pattern
+            i += 2
+            continue
+        elif c == "}" and top == "}":
+            inside.pop()
+        elif c == "(" and top != "}":
+            inside.append(")")
+        elif c == ")" and top == ")":
+            close()
+        elif c == "#" and top != "}" and i != escaped and (i == 0 or text[i - 1] in " \t\n;&|()<>`") and not (
+                text[i - 1:i] == "(" and GLOB_FLAG.match(text, i)):
+            k = text.find("\n", i)
+            comments[i] = n if k < 0 else k
+            i = comments[i]
+            continue
+        elif text.startswith("<<<", i):
+            i += 3
+            continue
+        elif text.startswith("<<", i) and top != "}":
+            m = FLAG_HEREDOC.match(text, i)
+            if m:
+                pending.append(m)
+                i = m.end()
+                continue
+        elif c == "\n" and pending:
+            i += 1
+            for m in pending:
+                lines = text[i:].split("\n")
+                end = next((k for k, x in enumerate(lines) if x.strip() == m.group(3)), None)
+                if end is None:  # a << that is a shift has no terminator, and must not hide what follows
+                    continue
+                if not (m.group(1) or m.group(2)):
+                    body = _scan("\n".join(lines[:end]), bash, True, subs)
+                    flag, doubt, unended = flag or body.flag, doubt or body.doubt, unended or body.open
+                    requote = requote or body.requote
+                i += len("\n".join(lines[:end + 1])) + 1
+            pending = []
+            continue
+        i += 1
+    return Scan(flag, doubt, unended or len(inside) > 1, comments, requote)
+
+
+def _readings(text):
+    """The readings (_scan's `bash`) to take of a text: zsh alone, or, with a doubtful ', the one that ends closed when
+    only one does, else both."""
+    zsh = _scan(text)
+    if not zsh.doubt:
+        return [False]
+    bash = _scan(text, True)
+    if zsh.open != bash.open:
+        return [zsh.open]
+    return [False, True]
+
+
+def zsh_flag(command):
+    """The first zsh expansion flag or nested zsh expansion the command would expand, or None."""
+    return next((flag for flag in (_scan(command, bash).flag for bash in _readings(command)) if flag), None)
+
+
+def _shell_scripts(command, depth=0):
+    """(shell, script) for each script the command gives to sh, bash, zsh, dash or ksh with -c, quotes removed, those inside them included."""
+    for bash in _readings(command):
+        texts = [_blank_heredocs(command), *_quoted_substitutions(command, bash)]
+        for words in (w for text in texts for w in _commands(text, bash=bash)):
+            i = _head(words)
+            if i >= len(words) or os.path.basename(words[i].lstrip("\\")) not in SHELLS:
+                continue
+            for j, w in enumerate(words[i + 1:-1], i + 1):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w):
+                    script = _shape(words[j + 1], keep=True)
+                    yield os.path.basename(words[i].lstrip("\\")), script
+                    if depth < 3:
+                        yield from _shell_scripts(script, depth + 1)
+                    break
+
+
+def unchecked_script(command):
+    """What in a `sh -c` script Claude Code stops the command for, or None: a nested zsh expansion, always; a zsh flag, or
+    in a zsh script a quote inside a quoted `${...}`, only when the command names rm somewhere (#319, checked live on
+    2.1.356: the same quotes in a bash script never prompted)."""
+    names_rm = re.search(r"(?<![\w-])rm(?:dir)?\b", command)  # not `docker run --rm`
+    for shell, script in _shell_scripts(command):
+        flag = zsh_flag(script)
+        if flag and (names_rm or not flag.startswith("${(")):
+            return flag
+        if names_rm and shell == "zsh" and any(_scan(script, bash).requote for bash in _readings(script)):
+            return 'a quote inside "${...}"'
+    return None
+
+
+def _quoted_substitutions(command, bash=False):
+    """The bodies of the command substitutions that sit in double quotes or in an unquoted-delimiter heredoc."""
+    subs = []
+    _scan(command, bash, subs=subs)
+    return subs
 
 
 OPENS = {"for", "while", "until", "if", "case", "select"}
@@ -529,8 +819,17 @@ def var_command(command):
     (a first word without a slash, or a later word that starts with - or /); a value that names a TEMPO script
     always counts. `for NAME in`, `read NAME` and a bare `local`, `typeset` or `declare NAME` set the variable again,
     so the earlier value no longer counts."""
-    seen, in_case, closed = {}, False, set()
-    for k, words in enumerate(_commands(_blank_heredocs(command), closed)):
+    for bash in _readings(command):
+        closed = set()
+        hit = _var_reading(_commands(_blank_heredocs(command), closed, bash=bash), closed)
+        if hit:
+            return hit
+    return None
+
+
+def _var_reading(cmds, closed):
+    seen, in_case = {}, False
+    for k, words in enumerate(cmds):
         if words[0] in DECLARE:
             rest = [w for w in words[1:] if not w.startswith("-")]
             if not all(ASSIGN.match(w) for w in rest):
@@ -604,10 +903,18 @@ def main():
         except Exception:
             cdglob = None
         try:
+            flag = zsh_flag(command)
+        except Exception:
+            flag = None
+        try:
+            script = None if "TEMPO_ALLOW_RM=1" in command else unchecked_script(command)
+        except Exception:
+            script = None
+        try:
             waits = stdin_wait(command)
         except Exception:
             waits = None
-        if not kills and not rm and not cdglob and not var and not waits:
+        if not kills and not rm and not cdglob and not var and not waits and not flag and not script:
             if not (bg or detaches(command)):
                 return 0
             if re.search(r"tempo_procs\.py|tempo_run\.py|TEMPO_ALLOW_DETACH=1", command):
@@ -625,7 +932,7 @@ def main():
         if not owner or not f.exists():
             return 0
         open_tasks = [d for d in json.loads(f.read_text(encoding="utf-8"))
-                      if tempo_procs.task_status(d)[0] not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
+                      if tempo_procs.task_status(d)[0] not in tempo_procs.ENDED | {"GONE"}]
         if not open_tasks:
             return 0
     except Exception:
@@ -635,22 +942,29 @@ def main():
     if cdglob:
         _deny(f"TEMPO guard: `{cdglob}` removes a glob after a cd. Claude Code cannot follow the cd, so it stops "
               "`cd ... && rm -rf <glob>` with a \"Dangerous rm operation\" permission prompt even under bypassPermissions, "
-              "and the task waits until Jorge answers. Work in a fresh folder instead: D=$(mktemp -d), use \"$D\" by "
-              "absolute path, and remove it with rm -rf \"${D:?}\" or leave it. Only if Jorge asked for this exact rm, "
+              "and the task waits until Jorge answers. Work in a fresh folder instead: run `mktemp -d` in a call "
+              "of its own, use the path it prints, and remove it in a later call by that literal absolute path, or leave it. Only if Jorge asked for this exact rm, "
               "put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
         return 0
     if rm:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                f"TEMPO guard: `{rm}` deletes through a shell variable that could be empty, and Claude Code stops "
-                "that with a permission prompt that blocks the task until Jorge answers. Run it again with each "
-                "variable that starts an rm path written as \"${NAME:?}\" (rm -f \"${F:?}\"/*.pdf, \"${1:?}\"/x), "
-                "or with the literal path. Only if Jorge asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. "
-                "Do not ask the user."
-            ),
-        }}))
+        _deny(f"TEMPO guard: `{rm}` deletes through a shell variable, and Claude Code stops such an rm with a permission "
+              "prompt that blocks the task until Jorge answers. `${NAME:?}` does not help for a variable set in the same "
+              "command. Write the literal absolute path instead: create the folder in one Bash call (`mktemp -d` alone "
+              "prints the path), remove it in a later call by that literal absolute path, or leave it. Only if Jorge "
+              "asked for this exact rm, put TEMPO_ALLOW_RM=1 in the command. Do not ask the user.")
+        return 0
+    if flag:
+        _deny(f"TEMPO guard: `{flag[:80]}` uses a zsh expansion flag or a nested expansion. Claude Code cannot read one and stops the command "
+              "with a permission prompt that blocks the task until Jorge answers. Split lines with "
+              "`while IFS= read -r x; do ...; done` (fed by a pipe or a file), join or change case with `paste` or `tr`, "
+              "and pass lines as arguments with `| xargs <command>`. Replace a nested expansion with two steps "
+              "(`E=${D%/}`, then `$E`). Do not ask the user.")
+        return 0
+    if script:
+        _deny(f"TEMPO guard: the script of a shell -c holds {script[:80]}, which Claude Code cannot check, so it stops the "
+              "command with a permission prompt that blocks the task until Jorge answers, even when nothing is removed. "
+              "Write the script to a file (the Write tool, or a heredoc with a quoted delimiter) and run that file: "
+              "`zsh -f <file>`, `bash <file>` or `python3 <file>`. Do not ask the user.")
         return 0
     if var:
         _deny(_var_reason(var))

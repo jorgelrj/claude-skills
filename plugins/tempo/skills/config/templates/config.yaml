@@ -58,6 +58,14 @@ pr:
   title: "{type}({ticket}): {summary}"
   # language: en                # only when the PR differs from the top-level language
   # required_checks: [ci-gate, ai-review]   # CI-WAIT waits until these report (a late commit status is not yet pending)
+  # ignored_checks: ["flaky web (chrome)"]  # red on every base branch: never waited for, never red
+  # reviewers:                  # a reviewer that posts its verdict as a comment (bots included)
+  #   - login: my-review-bot
+  #     blocked: ["Changes requested", "Verdict: Blocked"]
+  #     suggestions: ["Approved with suggestions"]
+  #     approved: ["Verdict: Approved"]
+  # reviewer_wait_minutes: 30   # how long to wait for them, from the push or the last check's end
+  # open_findings: block        # block | list: what their comments do when the verdict is not blocked
   # qa_comment: true            # the QA report, screenshots and responses go to the PR as one comment
 
 # targets:                      # extra platform test runs, e.g. Flutter on Chrome
@@ -125,7 +133,7 @@ task:
   #     sync: {assign: true, start: In progress, pr: In review, project: my-org/4}
   #   - type: jira
   #     ticket_pattern: "\\b(ABC-\\d+)\\b"
-  #     sync: {assign: true, start: In Progress}
+  #     sync: {assign: true, start: In Progress, qa_comment: true}   # qa_comment: a QA summary on the card
   # autopilot: true             # accept TEMPO's own recommendations; stop only where orchestrator §4.5 says
   # explain: true               # stop once before the build with a plain-words what, how and why (orchestrator 3.6.1)
 
@@ -141,6 +149,7 @@ task:
 # fallback for its repos.
 # notify:
 #   enabled: true
+#   session_hold_minutes: 10      # a worker's question waits this long for a watching session, then alerts (0 = off)
 #   tick_minutes: 5
 #   quiet_hours: {start: "22:00", end: "07:00"}   # null: off
 #   stale_after_days: 3

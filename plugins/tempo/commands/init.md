@@ -52,6 +52,8 @@ Set up TEMPO config here: $ARGUMENTS
      - jobs for a platform no local command covers (web, android, ios, e2e, a device farm) → candidate `targets` with `run: ci`;
      - a test job that skips a slow tier locally (`--exclude-tags`, `-m "not slow"`, a separate widget or browser job) → candidate `commands.test_local`;
      - the required checks of the base branch (`gh api repos/{owner}/{repo}/branches/<base>/protection/required_status_checks`, when gh can read it) and checks posted as commit statuses at the end of a run → `pr.required_checks`;
+     - checks that failed on the last 5 commits of the base branch too (`gh api repos/{owner}/{repo}/commits/<sha>/check-runs`) → `pr.ignored_checks`, marked as a guess;
+     - a login that is not a person's and left a review or a summary comment on most of the last 10 merged PRs (`gh pr view <n> --json reviews,comments`) → `pr.reviewers`, with the exact words its comments use for blocked, approved with suggestions and approved, copied from what you read; leave out a text you did not see;
      - CI that runs the whole suite on a PR → recommend `limits.ci_rounds: 2` and `pr.draft: false`; none → `ci_rounds: 0`.
    - 5.11 Tracker. Ticket keys in the branch names, commit subjects and PR titles of 5.4 and 5.5 (`AV-123`, `#45`, `ENG-12`), links in the docs and the PR template (`atlassian.net/browse/`, `linear.app/`, `/issues/`), and whether `gh issue list --limit 1` answers → `task.tracker` (or `task.trackers` when two appear), `task.ticket_pattern` and `task.id` (`ticket` when a tracker appears, else `sequence`). Jira tickets are read with `tempo_config.py ticket <KEY>` (atlassian-multi's `atl.py`, no PATH needed), GitHub issues through `gh`; say which one this machine has.
    - 5.12 PRs. `gh pr list --state merged --limit 20 --json title,isDraft,body` (when `pr.tool` can be `gh`): the title shape → `pr.title`, its language (→ `pr.language` only when it differs from `language`, 5.5.1), the draft habit → `pr.draft`. `pr.body_template` only when the template sits somewhere other than `.github/pull_request_template.md`. `pr.tool: gh` when the remote is GitHub and `gh auth status` passes, else `none`. `pr.base` only when PRs target another branch than `git.base_branch`.
@@ -117,6 +119,10 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `pr.language` | pr | infer | 5.5.1, 5.12; unset follows `language`; asked when it differs (6.3) |
 | `pr.body_template` | pr | ask | 5.12, 6.3 |
 | `pr.required_checks` | ci | infer | 5.10 |
+| `pr.ignored_checks` | ci | infer | 5.10 |
+| `pr.reviewers` | ci | infer | 5.10 |
+| `pr.reviewer_wait_minutes` | ci | default | |
+| `pr.open_findings` | ci | default | |
 | `pr.qa_comment` | pr | default | |
 | `pr.evidence_branch` | pr | default | ignored since 0.39.1; never write it |
 | `worktree.copy` | worktree | infer | 5.7 |
@@ -187,6 +193,7 @@ How: `infer` comes from §5 alone; `ask` is inferred first and asked in §6 when
 | `campaign.limit_max_waits` | machine | default |  |
 | `campaign.limit_pause_running` | machine | default | at a usage window's LIMIT, pause running nodes and resume them at the reset |
 | `notify.enabled` | machine | default |  |
+| `notify.session_hold_minutes` | machine | default | minutes a worker's question waits for a watching session before it alerts (0 = off) |
 | `notify.tick_minutes` | machine | default |  |
 | `notify.quiet_hours` | machine | default |  |
 | `notify.stale_after_days` | machine | default |  |

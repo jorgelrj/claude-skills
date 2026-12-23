@@ -21,6 +21,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # notify_standin.py
 import tempo_os  # noqa: E402
+from test_campaign import hand_session  # noqa: E402
 
 # A state.json as 0.21.0 left it: a finished M feature on autopilot, with the shape of a real one
 # (same keys, entries and counters); the title, links, paths and decision texts are stand-ins.
@@ -1310,6 +1311,24 @@ class PauseRequests(Base):
         self.fleet_rec(status="PAUSED")
         self.assertNotIn("PAUSE:", self.pause("--clear"))
         self.assertNotIn("pause", self.record())
+
+
+class MachineCapFull(Base):
+    """#309: a hand-started session is counted against the machine-wide cap, never blocked by it."""
+
+    def test_claim_and_init_succeed_at_a_full_cap(self):
+        cap = self.tmp / "machine.json"
+        cap.write_text('{"max_sessions": 1}')
+        self.env["TEMPO_MACHINE_FILE"] = str(cap)
+        self.env.pop("TEMPO_FLEET", None)
+        hand_session(self, self.tmp / "cache" / "sessions", "T-HAND")
+        self.d.parent.mkdir(parents=True)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(self.d.parent), "--id",
+                            "AV-1"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.d = self.d.parent / "AV-1"
+        self.init()
+        self.assertTrue((self.d / "state.json").is_file())
 
 
 class Claim(Base):

@@ -466,14 +466,18 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
             continue
-    # A parent needs you when one of its children does: a workspace answers its children's stops.
-    for t in out.values():
-        if t["state"].get("status") == "DROPPED":
-            continue  # a dropped parent is done for good, whatever its children still need
-        for name, ch in (t["state"].get("children") or {}).items():
-            k = out.get(str(Path(ch["folder"]).resolve())) if isinstance(ch, dict) and ch.get("folder") else None
-            if k and k["section"] == "needs" and t["section"] != "needs":
-                t["section"], t["reason"] = "needs", f"child {name}: {k['reason']}"
+    # A parent needs you when one of its children does: a workspace answers its children's stops. Repeated until no
+    # task changes, so a wait below a split child reaches the root.
+    lifted = True
+    while lifted:
+        lifted = False
+        for t in out.values():
+            if t["state"].get("status") == "DROPPED":
+                continue  # a dropped parent is done for good, whatever its children still need
+            for name, ch in (t["state"].get("children") or {}).items():
+                k = out.get(str(Path(ch["folder"]).resolve())) if isinstance(ch, dict) and ch.get("folder") else None
+                if k and k["section"] == "needs" and t["section"] != "needs":
+                    t["section"], t["reason"], lifted = "needs", f"child {name}: {k['reason']}", True
     if unreadable is not None:
         unreadable += [{"dir": k, "why": v} for k, v in sorted(bad.items())]
     return [out[k] for k in sorted(out)]

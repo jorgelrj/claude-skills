@@ -7,7 +7,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 {{Only when the Spec is larger than limits.spec_slice_kb: a Terms: list and a Design: list copying the Spec lines this order uses, each citing its section.}}
 
 ## 2 Acceptance criteria
-- Done-when map: {{S lane: each Task Card DW-n and the criteria or later stage that do it, or `NOT BUILT` as the spec's; otherwise the DW-n this order's criteria carry, or NIL}}
+- Done-when map: {{S lane, and the first order of the bug flow: each Task Card DW-n and the criteria or later stage that do it, or `NOT BUILT` as the spec's; otherwise the DW-n this order's criteria carry, or NIL}}
 - Assumptions: {{S lane: the Task Card §5 assumptions this order's criteria rest on, and any COSTLY D-n question (architect HANDOFF 1.0.2; bug flow: the COSTLY D-n questions only); otherwise the Spec §1 lines it serves, cited, or NIL}}
 - [AC-n] WHEN {{trigger}}, the system shall {{response}}. Test: {{test name or command}}. {{Live: and Design: copied unchanged from the spec}}
 

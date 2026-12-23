@@ -132,6 +132,22 @@ Commands:
                                          links [{kind blocks|blocked_by|other, rel, key}], labels, priority,
                                          description}. Bad flags: TICKETS: FAILED <why>, exit 1; the tracker
                                          or its tool fails: TICKETS: FAILED <why>. Fix: <how>, exit 2
+  ci-rules [--out FILE]                  the repo's pr.ignored_checks, pr.reviewers, pr.reviewer_wait_minutes and
+                                         pr.open_findings as JSON, for `tempo_ci.py --rules FILE`. --out writes
+                                         FILE and prints CI-RULES: FILE  reviewers <n>  ignored <n>
+  ticket-news KEY --task DIR [--start | --ack]
+                                         what changed on the ticket since the task read it. --start saves its
+                                         description and the time in DIR/ticket.json, once (SNAPSHOT: or
+                                         SNAPSHOT: PRESENT). Then: TICKET-NEWS: NONE since <time>, or
+                                         TICKET-NEWS: <n> since <time>, a DESCRIPTION: changed block (a diff) and
+                                         each comment added or edited since, TEMPO's own left out. --ack marks what
+                                         the last call printed as handled. With no snapshot the task's start time
+                                         counts and the description is not compared. TICKET-NEWS: FAILED <why>,
+                                         exit 2, when the tracker cannot be read
+  ticket-comment KEY --body-file FILE --task DIR
+                                         post FILE on the ticket when its tracker has sync.qa_comment: true:
+                                         TICKET-COMMENT: POSTED <where>, ALREADY <where> (the same text, once per
+                                         task) or OFF (<why>); a failure is a WARN:. Exit 0 always
   sync    start|pr|merged --text REQUEST [--task DIR] [--check]
                                          assign the request's ticket and move it to the status that tracker's
                                          sync: sets for the event (Jira via atlassian-multi's atl.py, GitHub
@@ -142,6 +158,16 @@ Commands:
                                          task's state that the sync ran (a RECORDED: line): tempo_state.py
                                          refuses BUILD, SLICES and REPOS without a due start sync recorded.
                                          --check writes nothing anywhere: SYNC: DUE or SYNC: OFF
+  claim   --item LABEL=TEXT ... [--apart TEXT ...] --record FILE
+                                         claim the ticket each TEXT names, and its sub-tasks, before the work starts
+                                         (a campaign's or a fleet's queued items): assign it and move it to
+                                         sync.start, as the tracker's sync: allows. Only a card still to do and not
+                                         assigned to someone else; an --apart ticket is never taken as a
+                                         sub-task. FILE keeps what each card was. Prints
+                                         CLAIMED:/LEFT:/WARN: lines, or CLAIM: OFF; exits 0 whatever the tracker says
+  unclaim --record FILE [--item LABEL ...]
+                                         hand those cards back: the status they had, no assignee; a card that moved
+                                         on since is LEFT:. UNCLAIMED:/LEFT:/WARN: lines, exit 0
   keys    [PREFIX ...] [--format tsv|json]
                                          one line per config key in the schema: key, resolved value (JSON), the
                                          file that set it (default|workspace|config|local|unset), the source
@@ -167,7 +193,12 @@ Common option: --repo PATH (default: current directory).
 Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
 """
 import argparse
+import concurrent.futures
 import copy
+import datetime
+import difflib
+import functools
+import hashlib
 import json
 import os
 import posixpath
@@ -177,6 +208,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -622,7 +654,8 @@ def find_ticket(cfg, text):
 
 
 def _run(cmd, cwd):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=60, env={**os.environ, "PYTHONIOENCODING": "utf-8"})  # atl.py and gh: UTF-8 on Windows too
     if r.returncode:
         lines = (r.stderr or r.stdout).strip().splitlines()
         raise RuntimeError(lines[-1] if lines else f"exit {r.returncode}")
@@ -668,6 +701,8 @@ def read_ticket(cfg, cwd, key):
     Never a silent skip: when the body cannot be read, the text starts with `TICKET-READ: FAILED` and says why and how to fix it."""
     key = key.strip()
     found, tr = find_ticket(cfg, key)
+    if not found:  # a capture-group pattern drops the # it matched with: `215` is `#215`
+        found, tr = find_ticket(cfg, "#" + key.lstrip("#"))
     if (not found or tr["type"] == "none") and JIRA_KEY.fullmatch((found or key).upper()):
         found, tr = (found or key).upper(), {"type": "jira"}  # a Jira-shaped key with no (or `none`) tracker still reads
     if not found:
@@ -680,15 +715,20 @@ def read_ticket(cfg, cwd, key):
                        "atlassian-multi@jorgelrj-skills, then run `atl init` once in your terminal. Do not go on "
                        "from the title alone without flagging that the ticket body was not read.")
         try:
-            return 0, _run([sys.executable, str(atl), "jira", "get", key], cwd).rstrip("\n")
+            return 0, _run([sys.executable, str(atl), "jira", "get", key, "--comments", "1000"], cwd).rstrip("\n")
         except Exception as e:
             return 2, (f"TICKET-READ: FAILED {key}: {e}. Fix: `atl doctor` shows the accounts and what is wrong; "
                        "`atl init` sets them up. Do not go on from the title alone without flagging that the body was not read.")
     if tr["type"] == "github":
         try:
-            return 0, _run(["gh", "issue", "view", key.lstrip("#")], cwd).rstrip("\n")
+            body = _run(["gh", "issue", "view", key.lstrip("#")], cwd).rstrip("\n")
         except Exception as e:
             return 2, f"TICKET-READ: FAILED {key}: {e}. Fix: gh auth status. Do not go on from the title alone without flagging it."
+        try:  # with no terminal, `gh issue view` prints the body alone and `--comments` the comments alone
+            said = _run(["gh", "issue", "view", key.lstrip("#"), "--comments"], cwd).strip("\n")
+        except Exception as e:
+            return 0, f"{body}\n\nCOMMENTS: not read ({' '.join(str(e).split())})"
+        return 0, f"{body}\n\n## Comments\n{said}" if said else body
     return 1, f"TICKET-READ: FAILED no reader for tracker type {tr['type']}"
 
 
@@ -828,6 +868,426 @@ def record_sync(task, event, lines):
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
         return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
     return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+
+
+# ---------- claiming the tickets of a batch, and handing them back (#282) ----------
+
+class JiraCard:
+    """One Jira card, as claim and unclaim read and write it."""
+
+    def __init__(self, key, cwd, sync=None):
+        atl = atl_script()
+        if not atl:
+            raise RuntimeError(ATL_MISSING)
+        self.base, self.key, self.cwd = [sys.executable, str(atl), "jira"], key, cwd
+        self.to = (sync or {}).get("start")
+
+    def read(self):
+        """status, waits (it is still to do: True, False, or None when the status says neither), done, assigned (name
+        or None), subtasks."""
+        f = json.loads(_run(self.base + ["get", self.key, "--json", "--fields", "status,assignee,subtasks"], self.cwd)).get("fields") or {}
+        st = f.get("status") or {}
+        who = f.get("assignee") or {}
+        cat = JIRA_CATEGORY.get(((st.get("statusCategory") or {}).get("key") or "").lower())
+        return {"status": st.get("name"), "waits": None if cat is None else cat == "todo", "done": cat == "done",
+                "assigned": (who.get("displayName") or who.get("accountId") or "someone") if who else None,
+                "subtasks": [s["key"] for s in f.get("subtasks") or [] if s.get("key")]}
+
+    def mine(self):
+        got = json.loads(_run(self.base + ["search", f"key = {self.key} AND assignee = currentUser()", "-n", "1",
+                                           "-p", self.key.rsplit("-", 1)[0], "--fields", "status", "--json"], self.cwd))
+        return bool(got.get("issues") if isinstance(got, dict) else got)
+
+    def assign(self, me):
+        _run(self.base + ["assign", self.key, "me" if me else "none"], self.cwd)
+
+    def move(self, status):
+        _run(self.base + ["move", self.key, status], self.cwd)
+
+
+@functools.lru_cache(maxsize=None)
+def board(cwd, project):
+    """(issue url -> Status, the Status options left to right) of a Projects board, read once per run."""
+    owner, num = project.rsplit("/", 1)
+    items = json.loads(_run(["gh", "project", "item-list", num, "--owner", owner, "--format", "json", "--limit", "1000"], cwd))["items"]
+    fields = json.loads(_run(["gh", "project", "field-list", num, "--owner", owner, "--format", "json", "--limit", "100"], cwd))["fields"]
+    names = next(([o["name"].lower() for o in f["options"]] for f in fields if f.get("name") == "Status" and f.get("options")), [])
+    return {(i.get("content") or {}).get("url"): i.get("status") or None for i in items}, names, len(items) >= 1000
+
+
+class GithubCard:
+    """One GitHub issue and its item on the Projects board `project`, the same way."""
+
+    def __init__(self, key, cwd, sync=None):
+        self.key, self.cwd = key.lstrip("#"), cwd
+        self.to, self.project = (sync or {}).get("start"), (sync or {}).get("project")
+
+    def read(self):
+        d = json.loads(_run(["gh", "issue", "view", self.key, "--json", "state,assignees,url"], self.cwd))
+        done, status = (d.get("state") or "").upper() == "CLOSED", None
+        waits = not done
+        if waits and self.to and self.project:
+            cards, names, cut = board(self.cwd, self.project)
+            if cut and d.get("url") not in cards:
+                raise RuntimeError(f"it is not among the first {len(cards)} cards of {self.project}, so its status is not known")
+            status = cards.get(d.get("url"))
+            at, to = (status or "").lower(), self.to.lower()
+            if status:  # left of the start column? None when the board does not say
+                waits = names.index(at) < names.index(to) if at in names and to in names else None
+        return {"status": status, "waits": waits, "done": done,
+                "assigned": ", ".join(a.get("login") or "someone" for a in d.get("assignees") or []) or None,
+                "subtasks": self.subtasks()}
+
+    def subtasks(self):
+        try:
+            subs = json.loads(_run(["gh", "api", f"repos/{{owner}}/{{repo}}/issues/{self.key}/sub_issues?per_page=100"], self.cwd))
+            here = json.loads(_run(["gh", "repo", "view", "--json", "nameWithOwner"], self.cwd))["nameWithOwner"].lower() if subs else ""
+            return [str(s["number"]) for s in subs if (s.get("repository_url") or "").lower().endswith("/" + here)]
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            return []  # a host with no sub-issues
+
+    def mine(self):
+        me = _run(["gh", "api", "user", "-q", ".login"], self.cwd).strip().lower()
+        d = json.loads(_run(["gh", "issue", "view", self.key, "--json", "assignees"], self.cwd))
+        return bool(me) and me in [(a.get("login") or "").lower() for a in d.get("assignees") or []]
+
+    def assign(self, me):
+        _run(["gh", "issue", "edit", self.key, "--add-assignee" if me else "--remove-assignee", "@me"], self.cwd)
+
+    def move(self, status):
+        if not self.project:
+            raise RuntimeError("sync.project names no GitHub Projects board")
+        github_move(self.cwd, self.key, self.project, status)
+
+
+CARDS = {"jira": JiraCard, "github": GithubCard}
+
+
+class ClaimRecord:
+    """The claims file: card key -> what claiming it changed. One claim or unclaim at a time has it (a file lock held
+    until the process ends)."""
+
+    def __init__(self, path):
+        sys.path.insert(0, str(STATE_SCRIPT.parent))
+        import tempo_os
+        self.path, self.lock = Path(path), threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.held = open(self.path.with_name(self.path.name + ".lock"), "a+")
+        tempo_os.lock(self.held)
+        try:
+            self.cards = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self.cards = {}
+
+    def put(self, key, entry):
+        with self.lock:
+            if entry is None:
+                self.cards.pop(key, None)
+            else:
+                self.cards[key] = entry
+            tmp = self.path.with_name(f"{self.path.name}.tmp{os.getpid()}")
+            tmp.write_text(json.dumps(self.cards, indent=1, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+
+
+def in_parallel(fn, items):
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        return [line for lines in pool.map(fn, items) for line in lines]
+
+
+def why_not(e):
+    return " ".join(str(e).split()) or type(e).__name__
+
+
+def claim_tickets(cfg, cwd, items, record, apart=()):
+    """Claim each item's ticket and its sub-tasks: assign it to the signed-in account and move it to sync.start, as the
+    tracker's `sync:` allows. Only a card that is still to do and not someone else's. items: [(label, text)]. Never
+    raises for a tracker's answer: a card that cannot be claimed is a WARN line. apart: texts whose tickets are items
+    of their own that this call does not claim (a plan node, a skipped one): never taken as another's sub-task."""
+    rec, tops = ClaimRecord(record), []
+    seen, others = set(), {(find_ticket(cfg, t)[0] or "").lstrip("#") for t in apart}
+    for label, text in items:
+        key, tr = find_ticket(cfg, text)
+        sync = (tr or {}).get("sync") or {}
+        if key and tr["type"] in CARDS and (sync.get("start") or sync.get("assign")) and key.lstrip("#") not in seen:
+            seen.add(key.lstrip("#"))
+            tops.append((label, key.lstrip("#"), tr["type"], sync))
+            held = rec.cards.get(key.lstrip("#"))
+            if held and held.get("item") != label:  # claimed as a sub-task before: it is an item of its own now
+                rec.put(key.lstrip("#"), {**held, "item": label})
+    children, left = [], []
+
+    def one(card_of):
+        label, key, kind, sync = card_of
+        to, entry = sync.get("start"), None
+        out = []
+        try:
+            card = CARDS[kind](key, cwd, sync)
+            now = card.read()
+            if card_of in tops:
+                children.extend((label, k, kind, sync) for k in now["subtasks"])
+            if now["done"]:
+                left.append(key)
+                return []
+            mine = bool(now["assigned"]) and card.mine()
+            if now["assigned"] and not mine:
+                at = f" and is {now['status']}" if now["waits"] is False else ""
+                return [f"WARN: {key} not claimed: it is assigned to {now['assigned']}{at}"]
+            if now["waits"] is None:
+                return [f"WARN: {key} not claimed: its status {now['status'] or '?'} does not say whether it is still to do"]
+            if not now["waits"]:
+                left.append(key)
+                return []
+            before = rec.cards.get(key)
+            give, go = bool(sync.get("assign")) and not mine, bool(to) and (now["status"] or "").lower() != to.lower()
+            if not give and not go:
+                left.append(key)
+                return []
+            entry = {"item": label, "tracker": kind, "project": sync.get("project"), "from": now["status"],
+                     "to": to if go else None, "assigned": give or bool(mine and (before or {}).get("assigned"))}
+            rec.put(key, entry)  # before the first write: a claim cut short can still be handed back
+            did = []
+            if give:
+                try:
+                    card.assign(True)
+                    did.append("assigned to you")
+                except Exception as e:
+                    entry["assigned"] = False
+                    out.append(f"WARN: assigning {key} failed: {why_not(e)}")
+            if go:
+                try:
+                    card.move(to)
+                    if kind == "jira":  # `start` may name the transition: keep the status it led to
+                        try:
+                            entry["to"] = card.read()["status"] or to
+                        except Exception:
+                            pass
+                    did.insert(0, f"{now['status'] or 'no status'} -> {entry['to']}")
+                except Exception as e:
+                    entry["to"] = None
+                    out.append(f"WARN: moving {key} to {to} failed: {why_not(e)}")
+            rec.put(key, entry if did or entry["assigned"] else before)
+            if did:
+                out.insert(0, f"CLAIMED: {key} {', '.join(did)}")
+            return out
+        except Exception as e:
+            return out + [f"WARN: {key} not claimed: {why_not(e)}"]
+    lines = in_parallel(one, tops)
+    kids = {}
+    for c in children:
+        if c[1].lstrip("#") not in seen | others:
+            kids.setdefault(c[1], c)
+    lines += in_parallel(one, list(kids.values()))
+    if left:
+        lines.append(f"LEFT: {', '.join(sorted(left))} (already under way or done)")
+    return lines or ["CLAIM: OFF (no ticket whose tracker sets sync.start or sync.assign)"]
+
+
+def unclaim_tickets(cwd, record, labels=None):
+    """Hand back what claim_tickets changed: the status it had and no assignee, each only where the card still is as
+    the claim left it. labels: only these items' cards."""
+    rec = ClaimRecord(record)
+    todo = [(k, e) for k, e in rec.cards.items() if labels is None or e.get("item") in labels]
+
+    def one(pair):
+        key, e = pair
+        try:
+            card = CARDS[e["tracker"]](key, cwd, {"start": e.get("to"), "project": e.get("project")})
+            did, out = [], []
+            if e.get("to"):
+                now = card.read()["status"] or ""
+                if now.lower() == (e.get("from") or "").lower():
+                    pass  # the claim was cut short before the move
+                elif now.lower() != e["to"].lower():
+                    rec.put(key, None)
+                    return [f"LEFT: {key} is {now or 'without a status'} now, not {e['to']}"]
+                elif e.get("from"):
+                    card.move(e["from"])
+                    did.append(f"{e['to']} -> {e['from']}")
+                else:
+                    out.append(f"WARN: {key} stays {e['to']}: it had no status before; move it by hand")
+                rec.put(key, {**e, "to": None})  # a second try has only the assignee left
+            if e.get("assigned") and card.mine():
+                card.assign(False)
+                did.append("unassigned")
+            rec.put(key, None)
+            return ([f"UNCLAIMED: {key} {', '.join(did)}"] if did else []) + out
+        except Exception as x:
+            return [f"WARN: {key} not handed back: {why_not(x)}"]
+    return in_parallel(one, todo) or ["UNCLAIM: nothing claimed"]
+
+
+# ---------- what is new on a ticket, and the QA summary on it (#272) ----------
+
+CARD_MARK = "<!-- qa-card "
+OUR_COMMENT = ("<!-- qa-evidence ", "<!-- agent-reply -->", CARD_MARK)
+
+
+def ticket_parts(cfg, cwd, key):
+    """(key, tracker, description, comments [{id, author, when, body, url}]) read from the tracker. Raises RuntimeError with why."""
+    found, tr = find_ticket(cfg, key.strip())
+    if not found:
+        found, tr = find_ticket(cfg, "#" + key.strip().lstrip("#"))
+    if (not found or tr["type"] == "none") and JIRA_KEY.fullmatch(key.strip().upper()):
+        found, tr = key.strip().upper(), {"type": "jira"}
+    if not found:
+        raise RuntimeError(f"{key} matches no tracker's ticket_pattern (task.trackers)")
+    if tr["type"] == "github":
+        n = found.lstrip("#")
+        issue = json.loads(_run(["gh", "api", f"repos/{{owner}}/{{repo}}/issues/{n}"], cwd))
+        out, dec, i, raw = _run(["gh", "api", f"repos/{{owner}}/{{repo}}/issues/{n}/comments", "--paginate"], cwd).strip(), json.JSONDecoder(), 0, []
+        while i < len(out):  # one JSON array per page, back to back
+            page, i = dec.raw_decode(out, i)
+            raw += page
+            while i < len(out) and out[i].isspace():
+                i += 1
+        return found, tr, issue.get("body") or "", [
+            {"id": str(c.get("id")), "author": (c.get("user") or {}).get("login") or "?", "body": c.get("body") or "",
+             "when": utc_time(c.get("updated_at") or c.get("created_at")), "url": c.get("html_url") or ""} for c in raw]
+    if tr["type"] == "jira":
+        atl = atl_script()
+        if not atl:
+            raise RuntimeError("atlassian-multi is not installed (claude plugin install atlassian-multi@jorgelrj-skills)")
+        f = json.loads(_run([sys.executable, str(atl), "jira", "get", found, "--json", "--fields", "description,comment"], cwd)).get("fields") or {}
+        return found, tr, f.get("description") or "", [
+            {"id": str(c.get("id")), "author": (c.get("author") or {}).get("displayName") or "?", "body": c.get("body") or "",
+             "when": utc_time(c.get("updated") or c.get("created")), "url": ""} for c in (f.get("comment") or {}).get("comments") or []]
+    raise RuntimeError(f"no reader for tracker type {tr['type']}")
+
+
+def utc_time(t):
+    """An ISO time (Jira's `+0000` too) as YYYY-MM-DDTHH:MM:SSZ, so times compare as strings; '' when unreadable."""
+    t = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", re.sub(r"\.\d+", "", str(t or "").strip()).replace("Z", "+00:00"))
+    try:
+        d = datetime.datetime.fromisoformat(t)
+    except ValueError:
+        return ""
+    return (d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ticket_memory(task):
+    try:
+        return json.loads((Path(task) / "ticket.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def save_ticket_memory(task, mem):
+    p = Path(task) / "ticket.json"
+    tmp = p.with_name(f".ticket.json.{os.getpid()}")
+    tmp.write_text(json.dumps(mem, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def seen_map(comments):
+    return {c["id"]: c["when"] for c in comments}
+
+
+def posted_ids(task):
+    """The ids of the QA summaries every task of this `.tempo/` posted: another task's is no news either."""
+    out = set()
+    for p in Path(task).resolve().parent.glob("*/ticket.json"):
+        try:
+            out.update(json.loads(p.read_text(encoding="utf-8")).get("posted_ids") or [])
+        except (OSError, ValueError, AttributeError):
+            pass
+    return out
+
+
+def ticket_news(cfg, cwd, key, task, start=False, ack=False):
+    """(exit code, text): see the usage above."""
+    if not Path(task).is_dir():
+        return 1, f"TICKET-NEWS: FAILED no task folder {task}"
+    try:
+        mem = ticket_memory(task)
+        if start and mem.get("read_at"):
+            return 0, f"SNAPSHOT: PRESENT {mem['read_at']}"
+        if ack:
+            if not mem.get("seen"):
+                return 1, "TICKET-NEWS: FAILED nothing to ack: run ticket-news first"
+            mem.update(mem.pop("seen"))
+            save_ticket_memory(task, mem)
+            return 0, f"TICKET-NEWS: ACKED {mem['read_at']}"
+        at = utc_time(datetime.datetime.now(datetime.timezone.utc).isoformat())  # before the read: nothing falls between
+        found, _, text, comments = ticket_parts(cfg, cwd, key)
+        if start:
+            save_ticket_memory(task, {**mem, "key": found, "read_at": at, "description": text, "comments": seen_map(comments)})
+            return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
+        since = mem.get("read_at")
+        if not since:
+            state = json.loads((Path(task) / "state.json").read_text(encoding="utf-8"))
+            since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
+        before = mem.get("comments")
+        mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}
+        save_ticket_memory(task, mem)
+    except Exception as e:
+        return 2, f"TICKET-NEWS: FAILED {key}: {' '.join(str(e).split()) or type(e).__name__}"
+    # by id and edit time, so this machine's clock decides nothing; with no snapshot the start time has to
+    mine = posted_ids(task)
+    new = [c for c in comments if (c["when"] >= since if before is None else before.get(c["id"]) != c["when"])
+           and c["id"] not in mine and not any(m in c["body"] for m in OUR_COMMENT)]
+    old = mem.get("description")
+    changed = old is not None and old.strip() != text.strip()
+    tail = "" if old is not None else "\nDESCRIPTION: not compared (no snapshot from the task's start)"
+    if not new and not changed:
+        return 0, f"TICKET-NEWS: NONE since {since}{tail}"
+    out = [f"TICKET-NEWS: {len(new) + changed} since {since}{tail}"]
+    if changed:
+        out += ["DESCRIPTION: changed", *difflib.unified_diff(old.splitlines(), text.splitlines(), "at the task's start", "now", lineterm="", n=1)]
+    for c in new:
+        out += [f"--- {c['author']} @ {c['when']} {c['url']}".rstrip(), c["body"].strip()]
+    return 0, "\n".join(out)
+
+
+def ticket_comment(cfg, cwd, key, task, body_file):
+    """One TICKET-COMMENT or WARN line. Never raises: a tracker that refuses never stops a task."""
+    try:
+        found, tr = find_ticket(cfg, key.strip())
+        if not found:
+            found, tr = find_ticket(cfg, "#" + key.strip().lstrip("#"))
+        if not found or not (tr.get("sync") or {}).get("qa_comment"):
+            return f"TICKET-COMMENT: OFF ({found or key}: no tracker with sync.qa_comment: true)"
+        body = Path(body_file).resolve()
+        text = body.read_text(encoding="utf-8")
+        if not text.strip():
+            return f"WARN: nothing posted on {found}: {body_file} is empty"
+        mem, digest = ticket_memory(task), hashlib.sha256(text.encode()).hexdigest()
+        if digest in mem.get("posted", {}):
+            return f"TICKET-COMMENT: ALREADY {mem['posted'][digest]}"
+        mark = f"{CARD_MARK}{digest[:16]} -->"
+        # an earlier call can have posted it and still failed (a timeout, a 502): look before posting
+        plain = " ".join(text.split())
+        for c in ticket_parts(cfg, cwd, found)[3]:
+            if mark in c["body"] or " ".join(c["body"].split()) == plain:
+                mem.setdefault("posted", {})[digest] = c["url"] or f"{found} (comment {c['id']})"
+                mem.setdefault("posted_ids", []).append(c["id"])
+                save_ticket_memory(task, mem)
+                return f"TICKET-COMMENT: ALREADY {mem['posted'][digest]}"
+        if tr["type"] == "github":
+            with tempfile.TemporaryDirectory() as t:
+                marked = Path(t) / "body.md"
+                marked.write_text(f"{mark}\n{text}", encoding="utf-8")
+                where = _run(["gh", "issue", "comment", found.lstrip("#"), "--body-file", str(marked)], cwd).strip()
+            cid = re.search(r"issuecomment-(\d+)", where)
+        else:
+            atl = atl_script()
+            if not atl:
+                return f"WARN: nothing posted on {found}: atlassian-multi is not installed (claude plugin install atlassian-multi@jorgelrj-skills)"
+            said = _run([sys.executable, str(atl), "jira", "comment", found, f"@{body}"], cwd).strip()
+            cid, url = re.search(r"\(id (\d+)\)", said), re.search(r"https?://\S+", said)
+            where = url[0] if url else said
+        mem.setdefault("posted", {})[digest] = where
+        if cid:
+            mem.setdefault("posted_ids", []).append(cid[1])
+        save_ticket_memory(task, mem)
+        return f"TICKET-COMMENT: POSTED {where}"
+    except Exception as e:
+        return f"WARN: commenting on {key} failed: {' '.join(str(e).split()) or type(e).__name__}"
+
+
+def ci_rules(cfg):
+    pr = cfg.get("pr") or {}
+    return {k: pr.get(k) for k in ("ignored_checks", "reviewers", "reviewer_wait_minutes", "open_findings") if pr.get(k) is not None}
 
 
 # ---------- listing a source's tickets (tickets, for /tempo:campaign) ----------
@@ -2245,6 +2705,11 @@ def ci_gaps(cfg):
         out.append("limits.ci_rounds waits for the PR to merge, and a draft PR never merges; set pr.draft: false")
     if rounds and (cfg.get("pr") or {}).get("tool") == "none":
         out.append("limits.ci_rounds is set but pr.tool is none: there is no PR to wait on")
+    both = sorted(set((cfg.get("pr") or {}).get("required_checks") or []) & set((cfg.get("pr") or {}).get("ignored_checks") or []))
+    if both:
+        out.append(f"pr.ignored_checks and pr.required_checks both name {', '.join(both)}: a check CI-WAIT ignores is not waited for")
+    if (cfg.get("pr") or {}).get("reviewers") and not rounds:
+        out.append("pr.reviewers is set but limits.ci_rounds is 0: nothing waits for them or reads what they say on the PR")
     if "evidence_branch" in (cfg.get("pr") or {}):
         out.append("pr.evidence_branch is ignored since 0.39.1: QA screenshots are attached to the PR comment, never "
                    "committed; remove the key")
@@ -2645,6 +3110,11 @@ def main(argv=None):
     tk = add("ticket"); tk.add_argument("key", nargs="?", help="read this ticket's full body (the plugin's atl.py is found by itself; no PATH needed)")
     tk.add_argument("--text", help="find the ticket named first in this text")
     ts = add("ticket-state"); ts.add_argument("task_id", help="the task id: its ticket key, with or without the -<n> a second claim adds")
+    cr = add("ci-rules"); cr.add_argument("--out", help="write the JSON here, for tempo_ci.py --rules")
+    tn = add("ticket-news"); tn.add_argument("key"); tn.add_argument("--task", required=True)
+    tn.add_argument("--start", action="store_true", help="save the ticket as the task found it, once")
+    tn.add_argument("--ack", action="store_true", help="what the last call printed is handled")
+    tm = add("ticket-comment"); tm.add_argument("key"); tm.add_argument("--task", required=True); tm.add_argument("--body-file", required=True)
     tl = add("tickets")
     tl.add_argument("--jql", help="Jira: the tickets this JQL finds")
     tl.add_argument("--epic", help="Jira: the epic's children (parent = KEY), not the epic itself")
@@ -2662,6 +3132,9 @@ def main(argv=None):
     sy = add("sync"); sy.add_argument("event", choices=["start", "pr", "merged"]); sy.add_argument("--text", required=True)
     sy.add_argument("--task", help="the task folder: record in its state that this event's sync ran (tempo_state.py synced)")
     sy.add_argument("--check", action="store_true", help="write nothing: print SYNC: DUE when the event would sync, else SYNC: OFF")
+    cl = add("claim"); cl.add_argument("--item", action="append", required=True, metavar="LABEL=TEXT"); cl.add_argument("--record", required=True)
+    cl.add_argument("--apart", action="append", default=[], metavar="TEXT", help="a ticket that is an item of its own and not claimed now")
+    uc = add("unclaim"); uc.add_argument("--item", action="append", metavar="LABEL"); uc.add_argument("--record", required=True)
     ks = add("keys"); ks.add_argument("prefixes", nargs="*", help="only these keys or sections, e.g. limits pr.draft")
     ks.add_argument("--format", choices=["tsv", "json"], default="tsv")
     rc = add("record"); rc.add_argument("keys", nargs="+")
@@ -3038,6 +3511,23 @@ def main(argv=None):
             code, text = read_ticket(cfg, info.get("repo") or a.repo, a.key)
             print(text); return code
 
+        if a.cmd == "ci-rules":
+            rules = ci_rules(cfg)
+            text = json.dumps(rules, ensure_ascii=False, indent=1) + "\n"
+            if not a.out:
+                print(text, end=""); return 0
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(text, encoding="utf-8")
+            print(f"CI-RULES: {a.out}  reviewers {len(rules.get('reviewers') or [])}  ignored {len(rules.get('ignored_checks') or [])}")
+            return 0
+
+        if a.cmd == "ticket-news":
+            code, text = ticket_news(cfg, info.get("repo") or a.repo, a.key, a.task, a.start, a.ack)
+            print(text); return code
+
+        if a.cmd == "ticket-comment":
+            print(ticket_comment(cfg, info.get("repo") or a.repo, a.key, a.task, a.body_file)); return 0
+
         if a.cmd == "ticket-state":
             print(ticket_state(cfg, info.get("repo") or a.repo, a.task_id)); return 0
 
@@ -3052,6 +3542,13 @@ def main(argv=None):
             if a.task and not a.check:
                 out.append(record_sync(a.task, a.event, out))
             print("\n".join(out)); return 0
+
+        if a.cmd == "claim":
+            items = [tuple(i.split("=", 1)) if "=" in i else (i, i) for i in a.item]
+            print("\n".join(claim_tickets(cfg, info.get("repo") or a.repo, items, a.record, a.apart))); return 0
+
+        if a.cmd == "unclaim":
+            print("\n".join(unclaim_tickets(info.get("repo") or a.repo, a.record, a.item))); return 0
 
         if a.cmd == "repos":
             if not info.get("workspace"):

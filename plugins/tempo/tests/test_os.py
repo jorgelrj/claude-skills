@@ -160,6 +160,31 @@ class WindowsCommand(unittest.TestCase):
             self.assertEqual(tempo_os.command(["nope", "x"]), ["nope", "x"])  # not found: spawn names it
 
 
+class WindowsScriptLines(unittest.TestCase):
+    """#174: the scripts that run a config's shell lines use Git Bash, never the bare `bash` that is WSL's launcher."""
+
+    def test_a_cfg_path_from_git_bash_becomes_a_windows_path(self):
+        line = "uv run --quiet '/c/Users/a b/tempo_config.py' /cache/x"
+        with mock.patch.object(tempo_os, "WINDOWS", True):
+            self.assertEqual(tempo_os.split(line), ["uv", "run", "--quiet", "C:/Users/a b/tempo_config.py", "/cache/x"])
+        with mock.patch.object(tempo_os, "WINDOWS", False):
+            self.assertEqual(tempo_os.split(line)[3], "/c/Users/a b/tempo_config.py")
+
+    def test_teardown_lines_run_through_git_bash(self):
+        import tempo_branches
+        done = types.SimpleNamespace(returncode=0, stdout="(cd /w && docker compose down)\n", stderr="")
+        with mock.patch.object(tempo_os, "WINDOWS", True), mock.patch.object(tempo_os, "git_bash", return_value="C:\\Git\\bin\\bash.exe"), \
+                mock.patch.object(tempo_branches.subprocess, "run", return_value=done) as run:
+            self.assertIsNone(tempo_branches.run_teardown("/r", "uv run /c/p/tempo_config.py", "/w"))
+        self.assertEqual(run.call_args_list[0].args[0][:4], ["uv", "run", "C:/p/tempo_config.py", "teardown"])
+        self.assertEqual(run.call_args_list[1].args[0], ["C:\\Git\\bin\\bash.exe", "-c", "(cd /w && docker compose down)"])
+
+    def test_no_script_calls_a_bare_bash(self):
+        for p in sorted((SCRIPTS.parents[2] / "skills").rglob("*.py")):
+            if p.name != "tempo_os.py":
+                self.assertNotRegex(p.read_text(encoding="utf-8"), r"""\[\s*["']bash["']\s*,""", p.name)
+
+
 class WindowsMemory(unittest.TestCase):
     """#143: total and free memory from GlobalMemoryStatusEx, on a simulated kernel32."""
 

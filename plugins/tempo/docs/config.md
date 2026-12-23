@@ -40,9 +40,9 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `qa` | `live`, `surfaces` (what QA starts: API, web, emulator), `accounts` (secrets as `${env:NAME}`, real values in `config.local.yaml`), `seed`, and `limitations` (`[{name, why}]`: what QA on this machine cannot reach; a criterion that needs one is written `Live: NONE (external: <name>)`). |
 | `gates` | `full_bars`: when the whole suite runs (`on_demand` default, `integrate`, `verify`, `ci`). `full_paths`: changes wide enough for the whole suite (lockfiles, toolchain pins). `no_code_paths`: globs added to the doc-only set that runs no bars. |
 | `git` | `base_branch`, `branch` (default `{type}/{ticket}`, or the repo's own convention read from its remote branches), `branch_types`, local work-order and repro branch names under `tempo/`, `worktree_root`, `fold_fixes`, commit message and language. |
-| `pr` | `draft` (default true), `tool`, `title`, `language`, `qa_comment`, `required_checks`. |
+| `pr` | `draft` (default true), `tool`, `title`, `language`, `qa_comment`, `required_checks`, and what CI-WAIT reads beside the checks: `ignored_checks`, `reviewers`, `reviewer_wait_minutes` (default 30), `open_findings` ([CI-WAIT](review-and-qa.md#ci-wait)). |
 | `worktree` | `copy`, `link`, `setup`, `teardown`, `before_run` and `env`: what makes a fresh worktree usable (an SDK link, an `.env`, an install from the lockfile). `tempo_config.py setup` also turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it, and `check` warns on a sparse checkout. |
-| `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers at once, across every repo on the machine. `merge_wait_minutes` (default 10, 0 = off): a workspace child PR that is green and approved and only waits on a merge this long ends its watch `TIMEOUT: green`, and the workspace parent parks WAITING at `pr.md` until the merge (orchestrator 6.8.1); in a repo whose auto-merge takes longer, raise it or set 0, or you get a merge alert the bot then answers. |
+| `limits` | Builders and children at once, review, QA and CI rounds, the split thresholds, the per-order check, the narrow-fix size, and the heavy-run limits (`heavy_slots`, `heavy_max_load`, `heavy_min_free_mb`, `heavy_load_wait_minutes`). `max_parallel_tasks` (default 3): fleet workers of this repo at once ([machine-wide cap](#machine-wide-cap)). `merge_wait_minutes` (default 10, 0 = off): a workspace child PR that is green and approved and only waits on a merge this long ends its watch `TIMEOUT: green`, and the workspace parent parks WAITING at `pr.md` until the merge (orchestrator 6.8.1); in a repo whose auto-merge takes longer, raise it or set 0, or you get a merge alert the bot then answers. |
 | `task` | `id`, `trackers` with their `ticket_pattern` and opt-in `sync`, `standing_decisions` (answers you already gave, applied instead of asking), `autopilot`, `explain`. |
 | `docs` | Where the project's docs live, the docs home (default `.tempo/docs` at the git toplevel, local and out of git; `docs.home: docs`, or a tracked `.tempo/docs` that `.gitignore` re-includes, for a tracked one), the ADR folder, and whether tasks keep them current ([project-docs.md](project-docs.md)). |
 | `distill` | `suggest_after`, `abandoned_after_days`, `stale_after_days` (idle days before `/tempo:stale` counts a task as idle, 0 = off), `archive_days`. |
@@ -66,7 +66,17 @@ Read by `tempo_fleet.py` from the repo a worker starts in, when it starts. Most 
 | `fleet.on_limit` | unset | a shell command run at each limit; exit 0 resumes at once |
 | `fleet.max_usd` | unset | `--max-budget-usd` per headless run |
 | `fleet.stall_minutes`, `poll_seconds`, `notify` | 45, 30, `true` | when a quiet worker is STALLED (FAILED, `run ended with no task folder`, when it has none), how often the supervisor looks, and OS notifications |
-| `limits.max_parallel_tasks` | 3 | workers holding a slot at once, machine-wide |
+| `limits.max_parallel_tasks` | 3 | workers of this repo (linked worktrees included) holding a slot at once; other repos' workers do not count |
+
+### Machine-wide cap
+
+`max_sessions` caps the whole machine. It is off by default, and it is not a config key: it lives in one user-level file, `$TEMPO_MACHINE_FILE`, else `$XDG_CONFIG_HOME/tempo/machine.json`, else `~/.config/tempo/machine.json`.
+
+```json
+{"max_sessions": 6}
+```
+
+It counts the fleet workers of every repo that hold a slot, plus each live Claude Code session you started by hand that holds an open TEMPO task (one that has not ended and is not at CI-WAIT). A fleet worker counts once. At the cap, new fleet and campaign starts wait, also when the repo's own cap has room. A session you start by hand is counted and never blocked, and a session that waits on your answer or sits idle with an unfinished task keeps its place: the wait reason names its task id, so you can finish or close it. A missing file, a missing key, `null` or `0` means no cap; any other value that is not a whole number of 1 or more prints a `WARN:` and applies none. The file is read on each poll, so a change reaches running supervisors.
 
 ## Notify
 
@@ -75,6 +85,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | Key | Default | Sets |
 |---|---|---|
 | `notify.enabled` | `true` | `false`: no alert is sent at all |
+| `notify.session_hold_minutes` | 10 | minutes a fleet or campaign worker's question is held while a session watches it, before it alerts by itself; `tempo_notify.py relay` alerts at once. `0`: nothing is held |
 | `notify.tick_minutes` | 5 | how often the scheduled check for due reminders runs |
 | `notify.quiet_hours` | `null` | `{start: "22:00", end: "07:00"}`, local time, may cross midnight: Pushover and Slack hold sends inside it, the desktop banner is silent; the digest goes out after `end` |
 | `notify.stale_after_days` | 3 | a wait open longer than this gets no reminders; the digest lists it as stale |
@@ -142,7 +153,7 @@ How the campaign uses these four is in [campaign.md](campaign.md#stops-resumes-a
 
 `task.trackers` lists every tracker a project takes tickets from (GitHub issues and Jira in one repo, say), each with its own `ticket_pattern`. The ticket the request names first picks the tracker and becomes the task id. Jira goes through the atlassian-multi plugin's `atl.py`, found in the plugin cache; GitHub through `gh`.
 
-A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building, `pr:` when the PR opens, `merged:` when CI-WAIT sees the merge. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
+A tracker's `sync:` is opt-in: `assign: true` assigns the ticket to the signed-in account (yours), `start:` moves it when the task starts building (a campaign or a fleet moves it, and its open sub-tasks, when the batch starts), `pr:` when the PR opens, `merged:` when CI-WAIT sees the merge, and `qa_comment: true` posts a short QA summary on the ticket when the PR opens. A tracker that refuses prints a warning and the task goes on. With a due `sync:`, the state refuses to enter BUILD until the start sync is recorded.
 
 ## Upgrade order
 

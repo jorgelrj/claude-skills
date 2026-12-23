@@ -51,7 +51,6 @@ class GuardRmGlobAllowed(Base):
     def test_safe_shapes_pass_in_a_tempo_session(self):
         self.session()
         cases = [
-            'D=$(mktemp -d) && rm -rf "${D:?}"',
             "rm -rf /abs/path/scratch",
             "cd r && rm -f out.txt",
             "TEMPO_ALLOW_RM=1 " + ISSUE,
@@ -67,6 +66,11 @@ class GuardRmGlobAllowed(Base):
         for cmd in cases:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.hook(cmd, TEMPO_OWNER="4242"), "")
+
+    def test_a_mktemp_folder_removed_in_the_same_command_is_denied(self):
+        self.session()
+        out = self.hook('D=$(mktemp -d) && rm -rf "${D:?}"', TEMPO_OWNER="4242")
+        self.assertEqual(json.loads(out or "{}").get("hookSpecificOutput", {}).get("permissionDecision"), "deny", out)
 
     def test_the_issue_command_passes_with_no_task_registered(self):
         self.assertEqual(self.hook(ISSUE, TEMPO_OWNER="4242"), "")

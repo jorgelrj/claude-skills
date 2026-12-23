@@ -111,10 +111,12 @@ import fnmatch
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_os  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -412,7 +414,7 @@ def run_teardown(repo, cfg, path):
     if not cfg:
         return None
     try:
-        r = subprocess.run([*shlex.split(cfg), "teardown", "--repo", str(repo), "--worktree", path], cwd=repo,
+        r = subprocess.run([*tempo_os.split(cfg), "teardown", "--repo", str(repo), "--worktree", path], cwd=repo,
                            capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"teardown lines not read: {e}"
@@ -422,7 +424,7 @@ def run_teardown(repo, cfg, path):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            t = subprocess.run(["bash", "-c", line], cwd=repo, capture_output=True, text=True, timeout=600,
+            t = subprocess.run(tempo_os.shell(line), cwd=repo, capture_output=True, text=True, timeout=600,
                                stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"teardown failed: {e}"
@@ -954,7 +956,7 @@ def fold(wt, branch, base, checks, remote, report):
         git(wt, "checkout", "-q", "--force", "--detach", c)  # a check may rewrite a tracked file
         for cmd in checks:
             print(f"CHECK {c[:9]} {cmd}", flush=True)
-            if subprocess.run(["bash", "-c", cmd], cwd=wt, stdin=subprocess.DEVNULL).returncode:
+            if subprocess.run(tempo_os.shell(cmd), cwd=wt, stdin=subprocess.DEVNULL).returncode:
                 return back(f"{subject} fails {cmd}")
     if git(wt, "update-ref", "-m", "tempo fold", f"refs/heads/{branch}", commits[-1], start, check=False).returncode:
         return back("the branch moved during the fold")

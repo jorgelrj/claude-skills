@@ -9,7 +9,7 @@ it, except `stop`, which marks the task ABORTED through tempo_state.py.
 Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
 first that works):
   hc        a herdr terminal, labelled tempo-fleet=<KEY> and tempo-fleet-run=<run id> (`hc label`). When the Herdr
-            window answers, it is a space named <KEY> in that window (`herdr-app do space.new`); else a background
+            window answers, it is a space named `tempo: <KEY>` in that window (`herdr-app do space.new`); else a background
             terminal (`hc run --bg`), seen with `hc attach <terminal>`. The session stays live: its status comes
             from `hc get`, `hc wait` returns when a turn ends, its screen comes from `hc read`, and answers go in
             with `hc send`. Ending it closes its space too.
@@ -22,11 +22,11 @@ the process's command line). A session the fleet did not start is never touched.
 Scope (#269): `status`, `answer`, `resume` and the watcher cover only the workers this session started
 ($CLAUDE_CODE_SESSION_ID) or whose repo is the current folder's (worktrees and subfolders are the same repo; outside
 git, the workspace root, else the folder itself). Another project's worker is not listed and its task is not read;
-naming its KEY exits 1 with the repo to run from. The cap, the usage limit, --after, `stop`, `repair` and the alerts
-reach every worker. TEMPO_FLEET_SCOPE=all, for scripts that act for you (a campaign, distill), lifts the scope for one
+naming its KEY exits 1 with the repo to run from. The machine-wide cap, the usage limit, --after, `stop`, `repair`
+and the alerts reach every worker; `limits.max_parallel_tasks` counts only its own repo's. TEMPO_FLEET_SCOPE=all, for scripts that act for you (a campaign, distill), lifts the scope for one
 command; it is never passed on to a supervisor or a worker.
 
-Registry (user level, so the cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
+Registry (user level, so the machine-wide cap, the usage limit and --after work across repos): <cache>/fleet/ with <cache> =
 $TEMPO_CACHE or ~/.cache/tempo. <KEY>.json is one worker's record, logs/<KEY>.log the supervisor's log,
 logs/<KEY>.jsonl a headless worker's stream-json, ledger.tsv one row per finished worker.
 
@@ -100,10 +100,10 @@ Usage: tempo_fleet.py <command> ...
                        relaunch refuses words. A worker waiting on a question takes them as the answer;
                        without words it is never resumed bare (that would take a COSTLY stop's recommendations as your
                        go-ahead): the answer you already gave is sent again, else it refuses and shows the question.
-                       A workspace child's stop (in the child's folder) is such a question, and so is a --draft or
-                       HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer it. A green PR that waits on your
-                       merge or approval (pr.md at CI-WAIT) is no question: a bare resume picks it up (a headless
-                       worker the fleet watches there too).
+                       A stop of a workspace child or of a split task's slice (in its own folder) is such a
+                       question, and so is a --draft or HIGH-risk GATE-PR (pr.md outside CI-WAIT): only words answer
+                       it. A green PR that waits on your merge or approval (pr.md at CI-WAIT) is no question: a bare
+                       resume picks it up (a headless worker the fleet watches there too).
   pause KEY [--by OWNER]
                        ask a worker to park at its next safe point, keeping its slot: it writes the request into the
                        worker's record (`pause pending` in its line) and returns at once; nothing is typed, ended or
@@ -124,14 +124,20 @@ Usage: tempo_fleet.py <command> ...
                        ABORTED through tempo_state.py. A queued worker is just dropped. An ended worker is left as it
                        is, except that `stop KEY` closes the open session of one that is FAILED with "run ended with
                        no task folder"; it stays FAILED.
+  unclaim KEY          hand back the tickets `start` claimed for a worker that ended and is not DONE: `start` assigns the request's ticket
+                       and its open sub-tasks and moves them to sync.start at once, queued or not, where the
+                       tracker's sync: is set (never with --flow plan). Each gets back the status it had and loses
+                       the assignee, unless it moved on since. `stop` names the ones still claimed; a `resume` of
+                       an ended worker claims them again.
   repair               start a new supervisor for every ORPHANED worker; it picks up the live session, or reads
                        how the run ended.
   backend [--json]     print which backend auto would pick, and why.
 Exit 0 ok, 1 error.
 
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
-(a question for you, a workspace child's included, or a PR that waits on your merge, approval or word), BLOCKED (a dialog or permission prompt
-in the session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
+(a question for you, a workspace child's or a slice's included, or a PR that waits on your merge, approval or word),
+BLOCKED (a dialog or permission prompt in the
+session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
 asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
 after a resume), STARTING (launching; or words typed into a session with no task folder that is not yet seen
 working), LIMIT (waits for the usage limit to reset, then resumes by
@@ -139,7 +145,9 @@ itself), PAUSED (parked on a `pause`; it waits for `resume`), CI-WAIT (the task 
 watches; it holds no slot), DONE, FAILED, ABORTED. A worker with no task folder whose session ends, whose headless run
 ends, or which stays quiet for `fleet.stall_minutes` is FAILED, "run ended with no task folder".
 Only STARTING, RUNNING, RELAUNCH, BLOCKED and PAUSED workers hold one of `limits.max_parallel_tasks` slots (a PAUSED
-one whatever its supervisor's state). A worker that
+one whatever its supervisor's state). That cap
+counts the workers of its repo only, linked worktrees included; the optional machine-wide cap (`max_sessions`,
+tempo_procs.machine_cap) also counts every repo's workers and the TEMPO sessions you started by hand. A worker that
 comes back on its own (a headless worker's CI verdict, a usage limit's reset) waits for a slot and the account's
 limit as a queued worker does; one you answer or resume runs at once, even over the cap. An hc or tmux worker's own
 CI watcher wakes its session without the fleet, so its CI round runs even over the cap.
@@ -231,6 +239,19 @@ def rec_path(key):
 
 def log_path(key, ext="log"):
     return home() / "logs" / f"{key}.{ext}"
+
+
+def claims_path(rec):
+    """The tickets claimed for this worker (#282), one file per repo: another repo's issue 7 is another ticket. In a
+    folder: a *.json beside the records is a record."""
+    return home() / "claims" / f"{rec['key']}.{short_hash(str(rec['repo']))}.json"
+
+
+def claim_ticket(rec):
+    """Claim the worker's ticket and its open sub-tasks. A plan's is claimed when its build starts."""
+    if rec["flow"] != "plan" and not rec.get("plan_only"):
+        for x in tempo_procs.tickets(rec["repo"], "claim", claims_path(rec), f"{rec['key']}={rec['request']}"):
+            print(x)
 
 
 def load(key):
@@ -340,31 +361,8 @@ def log(key, msg):
 # ---------------------------------------------------------------- scope (#269)
 
 SCOPE = None  # main() takes TEMPO_FLEET_SCOPE out of the environment into here; "all": a script acts for Jorge
-_REPO_IDS = {}  # path -> repo id, for this process: the watcher polls
-GIT_PICKS_REPO = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
-
-
-def repo_id(path):
-    """What names the repo of `path`: the git common dir of the nearest parent with `.git` (the same for every
-    worktree and subfolder), else the nearest workspace root (.tempo/workspace.yaml), else the resolved path (also
-    when git fails)."""
-    path = str(path)
-    if path not in _REPO_IDS:
-        real = Path(path).expanduser().resolve()
-        got = real
-        for d in (real, *real.parents):
-            if (d / ".git").exists():
-                # no --path-format: git before 2.31 echoes the option and exits 0; a relative answer is from `d`
-                r = run(["git", "-C", str(d), "rev-parse", "--git-common-dir"], timeout=10,
-                        env={k: v for k, v in os.environ.items() if k not in GIT_PICKS_REPO})
-                if r.returncode == 0 and r.stdout.strip():
-                    got = (d / r.stdout.strip()).resolve()
-                break
-            if (d / ".tempo" / "workspace.yaml").is_file():
-                got = d
-                break
-        _REPO_IDS[path] = str(got)
-    return _REPO_IDS[path]
+repo_id = tempo_procs.repo_id
+same_repo = tempo_procs.same_repo
 
 
 def here():
@@ -372,17 +370,6 @@ def here():
         return os.getcwd()
     except OSError:  # the folder was removed under a running watcher
         return os.environ.get("PWD") or os.sep
-
-
-def same_repo(a, b):
-    """Two repo ids name one repo: equal, or the same folder on disk spelt differently (a case-insensitive disk keeps
-    the case a path was typed in). Only stats, so it opens nothing of another project."""
-    if a == b:
-        return True
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
 
 
 def session_id():
@@ -434,13 +421,18 @@ def tell(rec, status, text, title=None):
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
         return rec
+    parent_held = False
     if (rec.get("fleet") or {}).get("notify", True) and os.environ.get("TEMPO_FLEET_NOTIFY") != "0":
         st = task_state(rec) if status == "WAITING" else None
         tempo_notify._SETTINGS.clear()  # the supervisor lives for hours: a failed or old settings read must not stay
         if st and st.get("status") == "WAITING-ON-JORGE":
             tempo_notify.alert(task_dir(rec), st.get("wait_seq"), source="fleet")
+        elif status == "WAITING" and tempo_notify.all_held([(f, cs.get("wait_seq")) for f, cs in child_waits(st)]):
+            parent_held = True  # not marked as told: once a hold ends, the next report sends the banner
         else:
             tempo_notify.event(rec, status, text, title) if title else tempo_notify.event(rec, status, text)
+    if parent_held:
+        return rec
     return update(rec["key"], notified=mark) or rec
 
 
@@ -507,8 +499,8 @@ def task_state(rec):
 
 
 def waiting_line(rec, st):
-    """The `TEMPO WAITING:` line of the task's open stop, or of each workspace child that waits (child_waits), one
-    per line; None when nothing waits."""
+    """The `TEMPO WAITING:` line of the task's open stop, or of each child or slice that waits (child_waits),
+    one per line; None when nothing waits."""
     if st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting"):
         return f"TEMPO WAITING: {st['task']} {st['stage']} {(Path(rec['task_dir']) / st['waiting']).as_posix()}"
     lines = [f"TEMPO WAITING: {cs.get('task')} {cs.get('stage')} {(folder / cs['waiting']).as_posix()}"
@@ -519,8 +511,8 @@ def waiting_line(rec, st):
 def asked(st):
     """The question state.json waits on (stage, file and the wait's number), else None. The number (`wait_seq`,
     raised by each new `tempo_state.py wait`) tells a question asked again on the same file, after an answer,
-    from the one answered. A workspace parent that does not wait itself asks what its waiting children ask: a child's
-    stop stays in the child's folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches the parent."""
+    from the one answered. A parent that does not wait itself asks what its waiting children or slices ask: their
+    stop stays in their own folder (orchestrator 6.6.8), and only a CHILD-STOPPED reaches a workspace parent."""
     if not st:
         return None
     if st.get("status") == "WAITING-ON-JORGE":
@@ -542,38 +534,26 @@ def quiet_since(rec):
     return max(times)
 
 
-def child_states(st):
-    """(folder, state) of each child of a workspace parent that is not dropped and whose state.json reads. A workspace
-    parent has no PR of its own: its children carry them (orchestrator 6.8.1)."""
-    out = []
-    if not st or st.get("flow") != "WORKSPACE" or not isinstance(st.get("children"), dict):
-        return out
-    for c in st["children"].values():
-        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
-            continue
-        try:
-            out.append((Path(c["folder"]), json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
-            continue
-    return out
+child_states = tempo_notify.child_states  # one walk for the fleet and the notifier
+
+
+def own_prs(st):
+    """The PR urls state.json records for this task itself: its main PR, then its other PRs (empty ones too)."""
+    return [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
 
 
 def pr_of(st):
     """The task's main PR, else its first one; a workspace parent's is its first child's."""
     if not st:
         return None
-    own = st.get("pr") or next((p.get("url") for p in st.get("prs") or [] if isinstance(p, dict) and p.get("url")), None)
-    return own or next((p for p in (pr_of(cs) for _, cs in child_states(st)) if p), None)
+    return next((u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u), None)
 
 
 def prs_all(st):
-    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each workspace child's."""
+    """Every PR url of the task, deduped in order: its main PR, its other PRs, then each child's."""
     if not st:
         return []
-    urls = [st.get("pr")] + [p.get("url") for p in st.get("prs") or [] if isinstance(p, dict)]
-    for _, cs in child_states(st):
-        urls += prs_all(cs)
-    return list(dict.fromkeys(u for u in urls if u))
+    return list(dict.fromkeys(u for t in [st] + [cs for _, cs in child_states(st)] for u in own_prs(t) if u))
 
 
 GH_TIMEOUT = 10  # seconds per gh call in `status`: a slow or offline gh gives `?`, never a hung notifier
@@ -607,14 +587,14 @@ def standing_request(reviews):
     return "changes-requested" if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()) else ""
 
 
-def pr_look(url):
+def pr_look(url, ignored=()):
     """{"url", "state", "ci"} of one PR, read now with gh through tempo_ci (as the dashboard reads it). state: OPEN,
     MERGED, CLOSED, or `?` when gh is missing, fails or times out. ci: green, pending, red or none for an OPEN PR, `-`
     for a MERGED or CLOSED one (not read), `?` when it could not be read. An OPEN PR also gets `merge` (`conflicts` for
     mergeable CONFLICTING or merge state DIRTY, `behind` for BEHIND) and `review` (`changes-requested`, `approved`,
     `review-required`) from the same `pr view` answer, each only when there is a word. With reviewDecision empty,
     `review` is `changes-requested` when the latest decisive review of any author (the `reviews` field of the same
-    call) requests changes."""
+    call) requests changes. A check in `ignored` (pr.ignored_checks) counts as passed."""
     out = {"url": url, "state": "?", "ci": "?"}
     if not tempo_os.which("gh"):
         return out
@@ -632,20 +612,34 @@ def pr_look(url):
         review = REVIEW_WORDS.get(view.get("reviewDecision") or "", "") or standing_request(view.get("reviews"))
         out.update({k: v for k, v in (("merge", merge), ("review", review)) if v})
         try:
-            out["ci"] = ci_word(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT))
+            out["ci"] = ci_word(tempo_ci.skip_ignored(tempo_ci.pr_checks(None, url, timeout=GH_TIMEOUT), ignored)[0])
         except gone:
             pass
     return out
 
 
-def pr_status(st):
+def ignored_checks(st, task_dir):
+    """{PR url: names} from the rules.json CI-WAIT wrote beside each OPEN PR's files (pr.ignored_checks of its own repo)."""
+    tasks = ([(Path(task_dir), st)] if task_dir else []) + child_states(st)
+    out = {}
+    for folder, t in tasks:
+        for url, _, _, files in pr_watches(Path(folder), t, "."):
+            try:
+                out[url] = tempo_ci.read_rules(files / "rules.json")["ignored_checks"]
+            except (OSError, ValueError, AttributeError):
+                pass
+    return out
+
+
+def pr_status(st, task_dir=None):
     """pr_look of each of the task's PRs (prs_all), a few at a time; [] and no gh call when it has none."""
     urls = prs_all(st)
     if not urls:
         return []
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
-        return list(pool.map(pr_look, urls))
+        ignored = ignored_checks(st, task_dir)
+        return list(pool.map(lambda u: pr_look(u, ignored.get(u, ())), urls))
 
 
 def pr_lines(looks):
@@ -670,8 +664,8 @@ def gate_wait(st):
 
 
 def child_waits(st):
-    """(folder, state) of each workspace child that waits on Jorge with a question. A child's green PR waiting on its
-    merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
+    """(folder, state) of each workspace child or slice that waits on Jorge with a question. A child's green PR waiting
+    on its merge (pr_wait) is no question: the parent's CI-WAIT watches it (6.8.1)."""
     return [(folder, cs) for folder, cs in child_states(st)
             if cs.get("status") == "WAITING-ON-JORGE" and not pr_wait(cs)]
 
@@ -943,6 +937,11 @@ class Hc:
     def term_name(key):
         return term_name(key, lower=True, limit=32)  # hc run --name: 1-32 of a-z 0-9 - _
 
+    @staticmethod
+    def space_name(key):
+        """The worker's space in the Herdr window: marked, so it is not taken for one you opened for the ticket (#283)."""
+        return f"tempo: {key}"
+
     def launch(self, rec, argv, env):
         line = launch_argv(rec["key"], argv, env)
         labels = [f"tempo-fleet={rec['key']}", f"tempo-fleet-run={rec['run_id']}"]
@@ -976,7 +975,7 @@ class Hc:
         return got
 
     def open_space(self, rec, argv, labels):
-        """The worker as a space named <KEY> in the Herdr window, its terminal labelled as `hc run` would label it.
+        """The worker as a space named `tempo: <KEY>` in the Herdr window, its terminal labelled as `hc run` would label it.
         (got, None) when it opened; (None, why) when the window did not answer or the terminal could not be labelled.
         A space it made that way is closed, since a worker without its labels is one the fleet would never touch
         again. RuntimeError when such a space may run and cannot be found: a background terminal next to it would be
@@ -988,7 +987,8 @@ class Hc:
         if before is None:
             return None, "herdr-app ls did not answer"
         # argv only, never `task`: Claude shows a `task` as its first message and never runs it
-        spec = {"name": rec["key"], "folder": rec["cwd"], "argv": argv, "focus": False}
+        name = self.space_name(rec["key"])
+        spec = {"name": name, "folder": rec["cwd"], "argv": argv, "focus": False}
         r = run([app, "do", "space.new", json.dumps(spec)], timeout=60)
         space = terminal = None
         if r.returncode == 0:
@@ -1000,7 +1000,7 @@ class Hc:
         if terminal:
             lr = run(["hc", "label", terminal, *labels], timeout=30)
             if lr.returncode == 0:
-                return {"terminal": terminal, "name": rec["key"], "space": space}, None
+                return {"terminal": terminal, "name": name, "space": space}, None
             why = f"hc label {terminal} failed: {(lr.stderr or lr.stdout).strip()[:200]}"
         elif r.returncode != 0:
             why = f"herdr-app space.new: {(r.stderr or r.stdout).strip()[:200]}"
@@ -1009,12 +1009,12 @@ class Hc:
         if space:
             close_space(space)
             return None, why
-        # space.new may have made the space anyway (a timeout): close the spaces named KEY that are new since then
+        # space.new may have made the space anyway (a timeout): close the spaces of that name that are new since then
         after = herdr_spaces()
         if after is None:
             raise RuntimeError(f"{why}; could not list the Herdr spaces again to close one it may have made, so no "
-                               f"second copy starts: look for a space named {rec['key']} in the Herdr window")
-        new = [i for i, (n, _) in after.items() if i not in before and n == rec["key"]]
+                               f"second copy starts: look for a space named '{name}' in the Herdr window")
+        new = [i for i, (n, _) in after.items() if i not in before and n == name]
         for i in new:
             close_space(i)
         if not new and terminal:
@@ -1534,19 +1534,28 @@ def worker_alive(rec):
 
 
 def slot_wait(rec):
-    """Why the worker may not take a slot now (the account's usage limit, or the cap), else None. Call it under
+    """Why the worker may not take a slot now (the account's usage limit, its repo's cap or the machine-wide one),
+    else None. Call it under
     Locked("slots") and take the slot (status STARTING) in the same lock. An orphaned worker (its supervisor died)
     keeps its slot while it may still run: a PROBED one until its worker is known ended, a RELAUNCH one always."""
     lim = limit_until()
     if lim:
         return f"account usage limit until {hhmm(lim)}"
-    busy = [r["key"] for r in records() if r["key"] != rec["key"]
-            and (r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
-                 or (r.get("status") in SLOT
-                     and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))))]
+    taken = [r for r in records() if r["key"] != rec["key"]
+             and (r.get("status") == "PAUSED"  # parked by `pause`: its slot is kept for its `resume`
+                  or (r.get("status") in SLOT
+                      and (sup_alive(r) or (orphaned(r) and (r["status"] not in PROBED or worker_alive(r))))))]
+    rid = rec.get("repo_id") or (repo_id(rec["repo"]) if rec.get("repo") else None)
+    mine = [r["key"] for r in taken if tempo_procs.of_repo(r, rid)]
     cap = rec.get("cap") or 3
-    if len(busy) >= cap:
-        return f"slot: {len(busy)} of {cap} tasks running ({', '.join(busy)})"
+    if len(mine) >= cap:
+        return f"slot: {len(mine)} of {cap} tasks running ({', '.join(mine)}), repo limit"
+    most = tempo_procs.machine_cap()
+    if most:
+        keys = [r["key"] for r in taken]
+        names = keys + tempo_procs.hand_sessions(keys)
+        if len(names) >= most:
+            return f"slot: {len(names)} of {most} sessions running ({', '.join(names)}), machine-wide limit"
     return None
 
 
@@ -1663,6 +1672,16 @@ def handle_limit(rec, resets_at):
 NOTE_KEY = "retry:"  # the words the campaign's retry sends open with it; resume step 2.3 reads them as a note
 
 
+# The first words `/tempo:resume` reads as something else than an answer (its steps 2.0.1, 2.3 and 4.2.0)
+NOT_ANSWERS = re.compile(r"(?:drop|revive)\b|(?:retry|ci-verdict|answer):", re.I)
+
+
+def as_answer(text):
+    """The words of `answer` as `/tempo:resume` gets them: `answer: ` goes before a first word it would read as a retry
+    note, a CI verdict or a drop, so what you answer is always an answer (#247; resume step 2.4)."""
+    return f"answer: {text}" if NOT_ANSWERS.match(text) else text
+
+
 def who_paused(by):
     return "you" if by == "you" else f"campaign {str(by).split(':', 1)[-1]}"
 
@@ -1746,9 +1765,23 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
     # question this answer is for. Remember which one, so it is neither reported nor answered twice.
     # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
     st = task_state(rec)
+    # a session pick answers the one question the worker has open; read before the words are in, as its resume clears it
+    picked = tempo_notify.question_waits(rec.get("task_dir")) \
+        if (words or "").startswith(tempo_notify.SESSION_PICK.rstrip()) else []
+
+    def silence():
+        if len(picked) == 1:
+            tempo_notify.answered(*picked[0], cancel=False)
+
+    def hush():  # after the record is saved: the cancel is a network call, and the worker's resume reads the record
+        if len(picked) == 1:
+            tempo_notify.cancel_emergency(*picked[0])
     # #245: words that open with `retry:` are a note (the campaign's retry), never the answer to an open question
     note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
     answer_words = None if note else words
+    if note:  # a retry or a revived campaign: a question still open was not settled by an earlier pick
+        for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
+            tempo_notify.unsilence(folder)
     answered = asked(st) if (answer_words or pr_wait(st)) else None
     # the `next` text state.json holds as the answer goes in: the status row says `answer sent` while it still shows it
     # Only an answer to an open question sets it; a later decision for a worker with no question open leaves the hold
@@ -1810,9 +1843,12 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                 log(rec["key"], f"sent: {message[:200]}")
                 # with no task folder only a look that sees the session work says RUNNING
                 unseen = dict(status="STARTING", ended=None) if no_folder(rec, st) else dict(status="RUNNING")
-                return recorded(dict(**unseen, reason=None, limit_until=None, last_working=now(), notified=None,
-                                     answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
-                                     answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now(), **pausing))
+                silence()
+                out = recorded(dict(**unseen, reason=None, limit_until=None, last_working=now(), notified=None,
+                                    answered=answered, answer=answer_words, answer_at=now() if answer_words else None,
+                                    answer_next=answer_next, by_you=None, limit_wake=None, sent_at=now(), **pausing))
+                hush()
+                return out
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
     fields = dict(status="RELAUNCH", pending=relaunch, limit_until=None, notified=None, wake=True,
@@ -1821,7 +1857,11 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                   limit_wake=None, sent_at=None, **pausing)
     if rec.get("status") == "PAUSED":
         fields["reason"] = None  # a relaunch keeps its reason until the run starts: not `paused by ...`
-    return recorded(fields, only_from, relaunch=True)
+    out = recorded(fields, only_from, relaunch=True)
+    if out.get("pending") == relaunch:  # else another writer's record stands: nothing was recorded for relaunch
+        silence()
+        hush()
+    return out
 
 
 def wait_pr(st):
@@ -1838,7 +1878,7 @@ def wait_pr(st):
 
 def wait_text(rec, st):
     """What the worker waits on, for its reason and the notification: the `TEMPO WAITING:` line of a question (each
-    waiting child's, for a workspace parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
+    waiting child's or slice's, for a parent), a draft or HIGH-risk GATE-PR that waits on Jorge's word, or the PR that
     waits on his merge or approval (no question: a bare resume picks it up, and a headless worker's PR is watched)."""
     if pr_wait(st) and (st.get("next") or "").startswith("CI-WAIT: changes requested"):
         return (f"PR {wait_pr(st) or '(see pr.md)'} waits on a re-review: {st.get('next')}; the reviewer re-reviews or you "
@@ -1871,6 +1911,9 @@ def stop_for_jorge(rec, st, ended=False, again=False):
             return cur
         cur.update(status="WAITING", reason=reason, limit_until=None, updated=now())
         _save(cur)
+    if again:
+        for folder, _ in tempo_notify.question_waits(task_dir(cur)):
+            tempo_notify.unsilence(folder)
     tell(cur, "WAITING", line)
     return cur
 
@@ -1997,6 +2040,8 @@ def ci_step(rec, st):
     for url, number, checkout, files in watches:
         cmd = [sys.executable, str(CI_PY), "watch", "--pr", number, "--repo", checkout,
                "--ack", str(files / "reviews-read.txt"), "--known-red", str(files / "known-red.txt")]
+        if (files / "rules.json").exists():  # the worker wrote it from this PR's own repo (orchestrator 3.12.1 step 1)
+            cmd += ["--rules", str(files / "rules.json")]
         for name in rec.get("required_checks") or []:
             cmd += ["--require", name]
         if st.get("flow") == "WORKSPACE" and int(rec.get("merge_wait_minutes") or 0) > 0:
@@ -2175,6 +2220,8 @@ def _headless_step(rec):
     runs = rec.get("runs") or []
     if rec["status"] in ("WAITING", "STALLED") and (not runs or runs[-1].get("end")):
         return None  # this run was read already; an answer or a resume starts the next
+    if st:  # a state.json that cannot be read says nothing about the answered question
+        rec = forget_answered(rec, asked(st))
     if b.probe(rec, strict=no_folder(rec, st)).get("alive"):
         if rec["status"] != "RUNNING":
             update(rec["key"], status="RUNNING", reason=None)
@@ -2275,6 +2322,18 @@ def no_answer(rec, e):
     return poll_seconds(rec)
 
 
+def forget_answered(rec, question):
+    """The record, without `answered` once state.json no longer asks that question (`question`: asked now)."""
+    if not rec.get("answered") or rec["answered"] == question:
+        return rec
+    with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
+        cur = load(rec["key"])
+        if cur is not None and cur.get("answered") and cur["answered"] != question:
+            cur.update(answered=None, updated=now())
+            _save(cur)
+        return cur or rec
+
+
 def _session_step(rec):
     began = rec["status"]
     b = backend_of(rec)
@@ -2291,13 +2350,7 @@ def _session_step(rec):
         return None
     st = task_state(rec)
     question = asked(st)
-    if rec.get("answered") and rec["answered"] != question:
-        with Locked(rec["key"]):  # the answered question is gone: a new one counts again (unless an answer just came)
-            cur = load(rec["key"])
-            if cur is not None and cur.get("answered") and cur["answered"] != question:
-                cur.update(answered=None, updated=now())
-                _save(cur)
-            rec = cur or rec
+    rec = forget_answered(rec, question)
     runs = rec.get("runs") or []
     if p.get("turn") is not None and runs:
         runs[-1]["turns"] = p["turn"]
@@ -2592,6 +2645,9 @@ def cmd_start(a):
         tempo_usage.forget_worker_usd(key)  # a new worker starts at no cost: the old one's file is not its own
         _save(rec)
     log(key, f"start: {backend} ({why}); {request[:200]}")
+    if old and old.get("status") == "DONE":  # what the earlier worker finished is not this one's to hand back
+        tempo_procs.forget_claims(claims_path(old), [key])
+    claim_ticket(rec)
     try:
         spawn_supervisor(key)
     except RuntimeError as e:
@@ -2802,7 +2858,7 @@ def worker_lines(rec, st, status=None):
     out = [line_of(rec, st)]
     if (status or rec["status"]) == "WAITING" and waiting_line(rec, st):
         out.append(waiting_line(rec, st))
-    out += pr_lines(pr_status(st))
+    out += pr_lines(pr_status(st, rec.get("task_dir")))
     return out
 
 
@@ -2821,12 +2877,16 @@ def watch_step(seen, since, mine=None):
     with Locked("watch"):
         shared = session_file().get("seen") or {}
     others = set()
+    tempo_notify._SETTINGS.clear()  # the watcher lives for hours: each poll judges a hold by the settings of now
     for rec in recs:
         key = rec["key"]
         st = task_state(rec) if rec.get("cwd") else None
         status = shown_status(rec)
         sig = watch_sig(rec, st, status)
         live = live or status not in ENDED
+        if status not in ENDED and st:
+            for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
+                tempo_notify.ensure_hold(folder)
         if started_here(rec):
             if shared.get(key) != sig:
                 got = worker_lines(rec, st, status) if tells(status) else []
@@ -2890,7 +2950,8 @@ def watch(once=False, max_s=None):
                 w = watch_file()
                 if "since" not in w:
                     w.update(new_watch())
-                w.update(pid=me, beat=now())
+                w.update(pid=me, beat=now(), session=session_id(), repo_id=repo_id(here()))
+                w.pop("handed", None)  # this watcher runs: an earlier one's mark says nothing now
                 _save_watch(w)
             break
         except tempo_os.Unreadable as e:
@@ -2945,6 +3006,8 @@ def watch(once=False, max_s=None):
                 end = f"FLEET: the watcher ends after {max_s:g} s; start it again to keep watching"
             if end is not None:
                 w.update(pid=None, beat=None)  # from now on start, answer and resume say no watcher runs
+                if end == "":  # `--wait` printed a change: its session still reads it for one time limit
+                    w["handed"] = now()
             _save_watch(w)
         if end is not None:
             if end:
@@ -3003,20 +3066,20 @@ def cmd_status(a):
                 print(line_of(rec, st))
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
-                for x in pr_lines(pr_status(st)):
+                for x in pr_lines(pr_status(st, rec.get("task_dir"))):
                     print(x)
                 return 0
             if deadline and now() > deadline:
                 st = task_state(rec)
                 print(line_of(rec, st))
-                for x in pr_lines(pr_status(st)):
+                for x in pr_lines(pr_status(st, rec.get("task_dir"))):
                     print(x)
                 return 0
             time.sleep(min(15.0, poll_seconds(rec)))
     if a.key:
         rec = settle_dropped(load_allowed(a.key))
         st = task_state(rec)
-        looks = pr_status(st)
+        looks = pr_status(st, rec.get("task_dir"))
         if a.json:
             extra = {"worker_alive": worker_alive(rec)} if orphaned(rec) else {}
             print(json.dumps({**rec, **extra, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
@@ -3070,6 +3133,7 @@ def cmd_answer(a):
     text = " ".join(a.text).strip()
     if not text:
         sys.exit("tempo_fleet: no answer")
+    text = as_answer(text)
     if rec["status"] == "RUNNING":
         # a running worker takes a new decision as `resume` gives it (a headless one takes none)
         return cmd_resume(argparse.Namespace(key=a.key, words=[text], keep_pause=True))
@@ -3227,7 +3291,7 @@ def cmd_resume(a):
         st = task_state(rec)
         q = asked(st)
         if q and not words and not pr_wait(st):
-            # Never resume a task that waits on Jorge bare (itself, or a workspace child of it): resume step 5 would
+            # Never resume a task that waits on Jorge bare (itself, or a child or slice of it): resume step 5 would
             # take a COSTLY stop's recommendations as his go-ahead. Resend the answer he already gave, else ask him
             # again. A green PR that waits on his merge or approval (pr.md at CI-WAIT) is no question: the
             # orchestrator's own message says a bare /tempo:resume picks it up. A draft or HIGH-risk GATE-PR is one.
@@ -3246,6 +3310,8 @@ def cmd_resume(a):
         # an answer and a note (the campaign's retry) lift nothing
         note = bool(words) and words.lstrip().lower().startswith(NOTE_KEY)
         lift = None if keep_pause or note else pause_id
+        if rec["status"] in ENDED and rec["status"] != "DONE":  # it may have been handed back since it ended
+            claim_ticket(rec)
         try:
             rec = update(a.key, limit_retries_used=0, ended=None, resumed_from=ended,
                          resumed_at=now() if ended else None) or rec
@@ -3327,6 +3393,19 @@ def stop_one(key):
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
     print(f"STOP: {key} ABORTED{note}")
+    held = tempo_procs.claimed(claims_path(rec))
+    if held:
+        print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {key}")
+    return 0
+
+
+def cmd_unclaim(a):
+    rec = load_allowed(a.key)
+    if rec["status"] not in ENDED:
+        sys.exit(f"tempo_fleet: {a.key} is {rec['status']}; stop it first")
+    if rec["status"] == "DONE":
+        sys.exit(f"tempo_fleet: {a.key} is DONE; its tickets stay as they are")
+    print("\n".join(tempo_procs.tickets(rec["repo"], "unclaim", claims_path(rec))))
     return 0
 
 
@@ -3412,6 +3491,8 @@ def main(argv=None):
     sto = sp.add_parser("stop")
     sto.add_argument("key", nargs="?")
     sto.add_argument("--all", action="store_true")
+    un = sp.add_parser("unclaim")
+    un.add_argument("key")
     sp.add_parser("repair")
     bk = sp.add_parser("backend")
     bk.add_argument("--json", action="store_true")
@@ -3440,7 +3521,7 @@ def main(argv=None):
         return exec_launch(a.file)
     try:
         return {"start": cmd_start, "status": cmd_status, "answer": cmd_answer, "resume": cmd_resume,
-                "pause": cmd_pause, "stop": cmd_stop, "repair": cmd_repair, "backend": cmd_backend}[a.cmd](a)
+                "pause": cmd_pause, "stop": cmd_stop, "repair": cmd_repair, "unclaim": cmd_unclaim, "backend": cmd_backend}[a.cmd](a)
     except tempo_os.Unreadable as e:
         print(f"tempo_fleet: {e}", file=sys.stderr)
         return 1
