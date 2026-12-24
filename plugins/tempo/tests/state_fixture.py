@@ -22,7 +22,8 @@ With the exports of one of these set:
     state_fixture.py newer-schema <F> [--additive]          make the store a newer plugin's: both schema numbers go up;
                                                             --additive: a table is added and `version` alone goes up
     state_fixture.py lose-store <F>                         remove the store (a --home fixture: only there can it be lost)
-    state_fixture.py break-store <F>                        overwrite the store with bytes that are no database
+    state_fixture.py break-store <F> [--row]                overwrite the store with bytes that are no database;
+                                                            --row: one event's text is no UTF-8, the rest is sound
     state_fixture.py old-write <F>                          as TEMPO 0.53.1 after an import: claim and init T-009,
                                                             write a state.json into T-001, and list both in a live
                                                             session
@@ -308,8 +309,19 @@ def lose_store():
     return 0
 
 
-def break_store():
+def break_store(row):
     path = store_file()
+    if row:
+        con = sqlite3.connect(path, isolation_level=None)
+        try:
+            changed = con.execute("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE rowid = "
+                                  "(SELECT min(rowid) FROM events)").rowcount
+        finally:
+            con.close()
+        if not changed:
+            sys.exit(f"state_fixture: {path} holds no event")
+        print(f"BROKEN: {path}: one event")
+        return 0
     for suffix in ("-wal", "-shm"):  # they could bring the pages back
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     path.write_bytes(b"not a database\n" * 300)
@@ -340,6 +352,7 @@ def main(argv=None):
                                                 "break-store", "old-write", "only-affected")}
     for parser in verbs.values():
         parser.add_argument("root")
+    verbs["break-store"].add_argument("--row", action="store_true")
     verbs["make"].add_argument("--home", action="store_true")
     verbs["make"].add_argument("--empty", action="store_true")
     verbs["make"].add_argument("--old", action="store_true")
@@ -378,7 +391,7 @@ def main(argv=None):
     if a.verb == "lose-store":
         return lose_store()
     if a.verb == "break-store":
-        return break_store()
+        return break_store(a.row)
     return only_affected(root)
 
 

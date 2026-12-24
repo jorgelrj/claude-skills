@@ -3312,6 +3312,10 @@ def _newer(db, location):
 
 def db_status(a):
     found = _backend().status()
+    place = Path(found["location"])
+    # a file where a folder of the place should be is no "no store yet": no write could make one there
+    if not found["exists"] and any(os.path.lexists(p) and not os.path.isdir(p) for p in place.parents):
+        tempo_db._check_place(place)
     print(f"STORE: {tempo_db.shown(found['location'])}")
     if not found["exists"]:
         print("  there is no store yet: the first write makes it")
@@ -3340,9 +3344,34 @@ def db_import_files(a):
         print(line)
 
 
+def _names_the_flag(store, error):
+    """The refusal of a damaged store by `db export`: it names `--partial` where that can read the store."""
+    try:
+        readable = tempo_db.header(store)["exists"]
+    except StoreError:
+        return error
+    if not readable:
+        return error
+    return _Stop(f"REFUSED: {error}. `db export --partial <file>` saves what can still be read", 5)
+
+
+def _incomplete(left_out):
+    """The line that says what an export left out: how many rows, and up to 10 of them by table and key."""
+    unknown = [f"{e['table']} (an unknown number of rows)" for e in left_out if e["key"] is None]
+    known = [f"{e['table']} {e['key']}" for e in left_out if e["key"] is not None]
+    count = f"{len(known)} row{'' if len(known) == 1 else 's'}"
+    if unknown:
+        count = f"{count} and an unknown number more" if known else "an unknown number of rows"
+    named = unknown + known[:10] + ([f"and {len(known) - 10} more"] if len(known) > 10 else [])
+    return tempo_db.shown(f"INCOMPLETE: left out: {count}: {', '.join(named)}")
+
+
 def db_export(a):
     store = _backend()
-    found = store.status()
+    try:
+        found = tempo_db.header(store) if a.partial else store.status()
+    except tempo_db.Damaged as e:
+        raise _names_the_flag(store, e)
     if not found["exists"]:
         raise _Stop(f"REFUSED: there is no store at {found['location']}: nothing to export")
     out = Path(os.path.abspath(os.path.expanduser(a.file)))
@@ -3355,15 +3384,24 @@ def db_export(a):
     if met:
         raise _Stop(f"REFUSED: {out}: {met}: name another file")
     existed = os.path.lexists(out)
-    counts, lines = {}, []
-    with store.read() as db:  # one snapshot
-        version = _newer(db, found["location"])
-        machine = _machine(db)
-        for table, spec in tempo_db.TABLES.items():
-            rows = db.all(f"SELECT * FROM {table} ORDER BY {', '.join(spec.key)}")
-            counts[table] = len(rows)
-            lines += [_json({"table": table, "row": row}) for row in rows]
+    left_out = []
+    if a.partial:
+        tables, left_out = store.salvage()
+        version, machine = found["version"], found["machine_id"]
+    else:
+        try:
+            with store.read() as db:  # one snapshot
+                version = _newer(db, found["location"])
+                machine = _machine(db)
+                tables = {table: db.all(f"SELECT * FROM {table} ORDER BY {', '.join(spec.key)}")
+                          for table, spec in tempo_db.TABLES.items()}
+        except tempo_db.Damaged as e:
+            raise _names_the_flag(store, e)
+    counts = {table: len(tables[table]) for table in tempo_db.TABLES}
+    lines = [_json({"table": table, "row": row}) for table in tempo_db.TABLES for row in tables[table]]
     header = {"format": EXPORT_FORMAT, "schema": version, "machine_id": machine, "time": _stamp(), "rows": counts}
+    if a.partial:
+        header.update(partial=True, left_out=left_out)
     part = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -3374,7 +3412,8 @@ def db_export(a):
                 os.fsync(f.fileno())
             os.chmod(part, 0o600)
             tempo_db._at("export-written")
-            now = store.status()["location"]  # the store may have moved to the output's path meanwhile
+            # the store may have moved to the output's path meanwhile
+            now = (tempo_db.header(store) if a.partial else store.status())["location"]
             if os.path.realpath(out) in {os.path.realpath(now + suffix) for suffix in ("", "-wal", "-shm", ".making")}:
                 raise _Stop(f"REFUSED: {out} is the store itself")
             _put_export(part, out, existed)
@@ -3384,6 +3423,12 @@ def db_export(a):
     except OSError as e:
         raise _Stop(f"REFUSED: {out}: {e}") from e
     print(f"EXPORTED: {len(lines)} rows of {tempo_db.shown(found['location'])} to {out}")
+    if left_out:
+        raise _Stop(_incomplete(left_out))
+    why = a.partial and tempo_db.damage(store)
+    if why:
+        print(f"WARN: {tempo_db.shown(found['location'])}: the store is damaged ({why}): every row that could be "
+              "read is in the file")
 
 
 def _put_export(part, out, existed):
@@ -3395,7 +3440,7 @@ def _put_export(part, out, existed):
             if not stat.S_ISREG(os.stat(out).st_mode):  # a pipe would hold the read up for good
                 raise _Stop(refused)
             with open(out, "rb") as f:
-                header = json.loads(f.readline(65536))
+                header = json.loads(f.readline(1 << 26))  # `left_out` can be long
         except FileNotFoundError:
             existed = False  # it is gone by now
         except (OSError, ValueError, RecursionError) as e:
@@ -3434,7 +3479,8 @@ def _storable(value):
 
 
 def _read_export(file):
-    """{table: rows} of an export file, checked as a whole before anything is read from or written to the store."""
+    """({table: rows}, what a partial export left out) of an export file, checked as a whole before anything is
+    written to the store."""
     try:
         text = Path(file).expanduser().read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -3448,6 +3494,10 @@ def _read_export(file):
         if header["format"] != EXPORT_FORMAT or type(header["schema"]) is not int:
             raise foreign
         counts = {table: int(n) for table, n in header["rows"].items()}
+        left_out = header.get("left_out", [])
+        if not isinstance(left_out, list) or not all(isinstance(e["table"], str) and (
+                e["key"] is None or isinstance(e["key"], str)) for e in left_out):
+            raise foreign
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as e:
         raise foreign from e
     if header["schema"] > tempo_db.SCHEMA:
@@ -3475,7 +3525,7 @@ def _read_export(file):
     if wrong:
         total = sum(map(len, rows.values()))
         raise _load_refused(file, [f"it is cut short or changed: expected {expected} rows, found {total}", *wrong])
-    return rows
+    return rows, left_out
 
 
 # columns that record what a row's own machine has seen: a row gains them later with the same revision
@@ -3536,15 +3586,25 @@ def _replace_row(db, table, key, row):
 
 def db_load(a):
     store = _backend()
+    given_up = False  # the file at the default place leads nowhere, and is moved aside once the export is accepted
     try:
         found = store.status()
     except tempo_db.Lost:
+        tempo_db.refuse_missing_folder(tempo_db.location()["location"])
         found = None
+    except tempo_db.Damaged as e:
+        if not tempo_db.given_up(e):
+            raise
+        found, given_up = None, True
     if found and found["exists"]:
         location = found["location"]
         with store.read() as db:
             _newer(db, location)
-    rows = _read_export(a.file)
+    rows, left_out = _read_export(a.file)
+    if left_out:
+        print(_incomplete(left_out))
+    if given_up:
+        _move_aside()
     added = []
 
     def fill(db):
@@ -3560,6 +3620,16 @@ def db_load(a):
     print(f"LOADED: {added[-1]} rows of {a.file} into {tempo_db.shown(location)}")
 
 
+def _move_aside():
+    """Move the damaged store of the machine aside, and say under which name."""
+    try:
+        aside = tempo_db.set_aside(tempo_db.location()["location"])
+    except tempo_db.Refused as e:
+        raise _Stop(f"REFUSED: {e}") from e
+    if aside:
+        print(f"MOVED ASIDE: {tempo_db.shown(aside)}")
+
+
 def db_new(a):
     try:
         found = _backend().status()
@@ -3567,14 +3637,9 @@ def db_new(a):
             raise _Stop(f"REFUSED: there is a readable store at {found['location']}: `db new` makes one only where "
                         "none can be read")
     except tempo_db.Lost:
-        pass
+        tempo_db.refuse_missing_folder(tempo_db.location()["location"])
     except tempo_db.Damaged:  # one whose moved_to leads to no store is damaged where it lies, and still named
-        try:
-            aside = tempo_db.set_aside(tempo_db.location()["location"])
-        except tempo_db.Refused as e:
-            raise _Stop(f"REFUSED: {e}") from e
-        if aside:
-            print(f"MOVED ASIDE: {tempo_db.shown(aside)}")
+        _move_aside()
     print(f"NEW: {tempo_db.shown(tempo_db.make(tempo_db.location()))}, an empty store")
 
 
@@ -3626,11 +3691,15 @@ def db_use(a):
     table = tempo_procs.snapshot()
     python = sys.executable if tempo_os.WINDOWS else "python3"  # Windows may have no python3 on PATH
     again = [python, os.path.abspath(__file__), "db", "use", "--repo", str(repo)]
+    kept = []
     try:
         done, start = tempo_db.move(tempo_db.location(), target, wanted.get("password_env"),
-                                    lambda db: _live_holders(db, table), again)
+                                    lambda db: _live_holders(db, table), again, kept)
     except tempo_db.Refused as e:
         raise _Stop(f"REFUSED: {e}") from e
+    finally:  # also of a move that was refused after it
+        for name in kept:
+            print(f"KEPT ASIDE: {tempo_db.shown(name)}")
     if done == "moved":
         print(f"MOVED: the store is at {target}. It was at {tempo_db.shown(start)}, which now sends every open there")
     elif done == "made":
@@ -3756,7 +3825,8 @@ def main(argv=None):
     im = dbs.add_parser("import-files")
     im.add_argument("--dry-run", action="store_true", help="compare and list; change nothing")
     im.add_argument("--skip", action="append", default=[], metavar="<file>", help="keep this old file and import the rest")
-    dbs.add_parser("export").add_argument("file")
+    ex = dbs.add_parser("export"); ex.add_argument("file")
+    ex.add_argument("--partial", action="store_true", help="save what can still be read of a damaged store")
     dbs.add_parser("load").add_argument("file")
     dbs.add_parser("use").add_argument("--repo", required=True)
     a = p.parse_args(argv)

@@ -361,6 +361,196 @@ class Snapshot(Case):
         self.assertFalse((self.dir / "machine").exists())
 
 
+class Partial(Case):
+    """What can still be read of a damaged store, without a byte of it changed."""
+
+    AT = "2026-12-23T14:26:40.000000Z"
+
+    def filled(self, events=3):
+        self.seed()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+            con.execute("INSERT INTO tasks (uid, checkout_uid, folder, label, machine_id, updated_at, revision) "
+                        "VALUES ('u', 'c', '.tempo/T-002', 'T-002', 'm', ?, 1)", (self.AT,))
+            for task in ("t", "u"):
+                con.executemany("INSERT INTO events (task_uid, position, value, machine_id, updated_at, revision) "
+                                "VALUES (?, ?, ?, 'm', ?, 1)",
+                                [(task, n, '{"ev": "%s-%d-%s"}' % (task, n, "x" * 100), self.AT)
+                                 for n in range(events)])
+                con.execute("INSERT INTO attrs (owner_uid, name, value, machine_id, updated_at, revision) "
+                            "VALUES (?, 'next', '1', 'm', ?, 1)", (task, self.AT))
+        self.truncate()
+
+    def truncate(self):
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def spoiled(self, sql):
+        self.raw(sql)
+        self.truncate()
+
+    def files(self):
+        return {p.name: digest(p) for p in self.dir.iterdir() if not p.name.endswith(("-shm", ".making"))
+                and not (p.name.endswith("-wal") and not p.stat().st_size)}
+
+    def salvage(self):
+        before = self.files()
+        rows, left = self.open().salvage()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(set(rows), set(tempo_db.TABLES))
+        return rows, left
+
+    def keys(self, rows, table):
+        return [tuple(r[c] for c in tempo_db.TABLES[table].key) for r in rows[table]]
+
+    def every_event(self, count, tasks=("t", "u")):
+        return [(task, n) for task in tasks for n in range(count)]
+
+    def test_a_sound_store_gives_every_row_in_the_order_of_the_keys(self):
+        self.filled()
+        rows, left = self.salvage()
+        self.assertEqual(left, [])
+        self.assertEqual(self.keys(rows, "events"), self.every_event(3))
+        self.assertEqual(self.keys(rows, "tasks"), [("t",), ("u",)])
+        self.assertEqual(set(rows["events"][0]), set(tempo_db.columns("events")))
+        self.assertEqual((rows["events"][0]["position"], rows["tasks"][1]["status"]), (0, None))
+
+    def test_a_value_that_cannot_be_decoded_costs_its_row_only(self):
+        for name, value in (("no UTF-8", "CAST(x'ff' AS TEXT)"), ("a blob", "x'00ff'")):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                self.filled()
+                self.spoiled(f"UPDATE events SET value = {value} WHERE task_uid = 't' AND position = 1")
+                rows, left = self.salvage()
+                self.assertEqual(self.keys(rows, "events"), [k for k in self.every_event(3) if k != ("t", 1)])
+                [gone] = left
+                self.assertEqual((gone["table"], gone["key"]), ("events", "t/1"))
+                self.assertIn("value", gone["why"])
+
+    def test_the_rows_that_refer_to_a_row_left_out_go_with_it(self):
+        self.filled()
+        self.spoiled("UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE uid = 't'")
+        rows, left = self.salvage()
+        self.assertEqual(self.keys(rows, "tasks"), [("u",)])
+        self.assertEqual(self.keys(rows, "events"), self.every_event(3, ("u",)))
+        self.assertEqual(self.keys(rows, "attrs"), [("u", "next")])
+        self.assertEqual(sorted((g["table"], g["key"]) for g in left),
+                         [("attrs", "t/next"), ("events", "t/0"), ("events", "t/1"), ("events", "t/2"),
+                          ("tasks", "t")])
+
+    def test_an_owner_of_attrs_that_was_never_a_row_stays(self):
+        self.filled()
+        self.spoiled("UPDATE attrs SET owner_uid = 'nobody' WHERE owner_uid = 'u'")
+        self.spoiled("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE task_uid = 't' AND position = 1")
+        rows, _ = self.salvage()
+        self.assertIn(("nobody", "next"), self.keys(rows, "attrs"))
+
+    def test_an_index_that_does_not_fit_its_table_costs_no_row(self):
+        self.filled()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute("UPDATE sqlite_master SET sql = 'CREATE INDEX tasks_label ON tasks (folder)' "
+                        "WHERE name = 'tasks_label'")
+        self.truncate()
+        with self.assertRaises(tempo_db.StoreError):
+            self.open().status()
+        rows, left = self.salvage()
+        self.assertEqual((left, self.keys(rows, "tasks")), ([], [("t",), ("u",)]))
+
+    def test_a_table_that_is_gone(self):
+        self.filled()
+        self.spoiled("DROP TABLE events")
+        rows, left = self.salvage()
+        self.assertEqual(rows["events"], [])
+        self.assertEqual([(g["table"], g["key"]) for g in left], [("events", None)])
+        self.assertEqual(self.keys(rows, "tasks"), [("t",), ("u",)])
+
+    def test_what_a_later_schema_adds_is_no_loss_in_an_older_store(self):
+        self.filled()
+        with plugin(NEWER_TABLE):
+            rows, left = self.open().salvage()
+        self.assertEqual(left, [])
+        self.assertEqual([row["extra"] for row in rows["tasks"]], [None, None])
+
+    def test_a_key_that_is_empty_sorts_with_the_others(self):
+        self.filled()
+        self.spoiled("UPDATE attrs SET name = '' WHERE owner_uid = 'u'")
+        self.spoiled("INSERT INTO attrs (owner_uid, name, value, machine_id, updated_at, revision) "
+                     f"VALUES ('u', 'a', '1', 'm', '{self.AT}', 1)")
+        rows, _ = self.salvage()
+        self.assertEqual(self.keys(rows, "attrs"), [("t", "next"), ("u", ""), ("u", "a")])
+
+    def test_a_page_of_zeros_and_a_file_cut_short_are_not_taken_for_whole(self):
+        for name in ("zeros", "cut short"):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                self.filled(200)
+                data = self.path.read_bytes()
+                size = int.from_bytes(data[16:18], "big")
+                page = data.rindex(b"u-150-") // size
+                data = data[:page * size] + (bytes(size) + data[(page + 1) * size:] if name == "zeros" else b"")
+                self.path.write_bytes(data)
+                try:
+                    rows, left = self.salvage()
+                except tempo_db.StoreError:
+                    continue  # refused: nothing is taken for the whole
+                self.assertIn(("events", None), [(g["table"], g["key"]) for g in left])
+                self.assertLess(len(rows["events"]), 400)
+
+    def overwrite_pages_with(self, *markers):
+        """Overwrite each leaf page of a table that holds one of the markers. A page that was split keeps old bytes, so
+        only a leaf counts."""
+        data = bytearray(self.path.read_bytes())
+        size = int.from_bytes(data[16:18], "big")
+        leaves = [n for n in range(1, len(data) // size) if data[n * size] == 0x0d]
+        for page in {next(n for n in leaves if m.encode() in data[n * size:(n + 1) * size]) for m in markers}:
+            data[page * size:(page + 1) * size] = b"\xab" * size
+        self.path.write_bytes(bytes(data))
+
+    def test_the_rows_around_an_overwritten_page_are_all_read(self):
+        every = self.every_event(200)
+        for name, markers in (("in the middle", ["t-100-"]), ("at the start", ["t-0-"]), ("at the end", ["u-199-"]),
+                              ("two pages apart", ["t-50-", "u-50-"])):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                self.filled(200)
+                self.overwrite_pages_with(*markers)
+                rows, left = self.salvage()
+                kept = self.keys(rows, "events")
+                self.assertEqual([(g["table"], g["key"]) for g in left], [("events", None)])
+                self.assertLessEqual(set(kept), set(every))
+                for marker in markers:
+                    task, n, _ = marker.split("-")
+                    self.assertNotIn((task, int(n)), kept)
+                # a page of 4096 bytes holds fewer than 30 of these rows
+                self.assertGreater(len(kept), len(every) - 30 * len(markers))
+                self.assertEqual(len(rows["tasks"]), 2)
+
+    def test_a_store_that_moved_is_read_where_it_is(self):
+        self.filled()
+        moved = self.dir / "moved.db"
+        shutil.copy(self.path, moved)
+        self.raw("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE task_uid = 't' AND position = 1", moved)
+        self.spoiled(f"UPDATE schema_info SET moved_to = '{moved}'")
+        _, left = self.open().salvage()
+        self.assertEqual([g["key"] for g in left], ["t/1"])
+
+    def test_what_is_refused_as_before(self):
+        for name, sql, said in (("newer", "UPDATE schema_info SET version = 2", "update TEMPO"),
+                                ("its own row", "UPDATE schema_info SET store_uid = x'00'", "damaged")):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                self.filled()
+                self.spoiled(sql)
+                with self.assertRaisesRegex(tempo_db.StoreError, said):
+                    self.open().salvage()
+        self.path.write_bytes(b"not a database\n" * 300)
+        with self.assertRaises(tempo_db.StoreError):
+            self.open().salvage()
+        with self.assertRaisesRegex(tempo_db.StoreError, "no store"):
+            self.open(self.dir / "none.db").salvage()
+        self.assertFalse((self.dir / "none.db").exists())
+
+
 class BackendContract(Case):
     OPERATIONS = {"read", "write", "version", "min_plugin", "migrate", "status", "copy_to"}
 
@@ -369,10 +559,11 @@ class BackendContract(Case):
 
     def test_the_backend_has_only_these_operations(self):
         self.assertEqual(self.public(tempo_db.Backend), self.OPERATIONS)
-        self.assertEqual(self.public(tempo_db.SqliteBackend), self.OPERATIONS)
+        sqlite_only = {"salvage"}  # reading around damage is a thing of the file
+        self.assertEqual(self.public(tempo_db.SqliteBackend), self.OPERATIONS | sqlite_only)
         store = self.open()
         self.assertIsInstance(store, tempo_db.SqliteBackend)
-        self.assertEqual(self.public(store), self.OPERATIONS)
+        self.assertEqual(self.public(store), self.OPERATIONS | sqlite_only)
 
     def test_a_handle_has_only_one_all_and_run(self):
         store = self.seed()

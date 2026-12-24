@@ -1357,6 +1357,35 @@ class Location(Case):
         self.write_next("after")
         self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
 
+    def test_use_says_what_it_kept(self):
+        self.home_store()
+        part = Path(f"{self.second}.part")
+        part.parent.mkdir(parents=True)
+        part.write_text("notes", encoding="utf-8")
+        self.second.write_bytes(b"")
+        Path(f"{self.second}-journal").write_text("a journal", encoding="utf-8")
+        self.names(self.second)
+        said = self.use()
+        kept = {p.read_bytes(): p for p in self.second.parent.iterdir() if ".broken-" in p.name}
+        for data in (b"notes", b"a journal"):
+            self.assertIn(data, kept)
+            self.assertIn(f"KEPT ASIDE: {kept[data]}", said)
+        self.assertEqual(len(self.rows("tasks", self.second)), 1)
+
+    def test_use_from_a_store_never_made_keeps_the_journal_of_an_empty_target(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        target = self.tmp / "other" / "tempo.db"
+        target.parent.mkdir()
+        target.write_bytes(b"")
+        Path(f"{target}-journal").write_text("a journal", encoding="utf-8")
+        self.names(target)
+        said = self.use()
+        [kept] = target.parent.glob("tempo.db.broken-*-journal")
+        self.assertEqual(kept.read_text(encoding="utf-8"), "a journal")
+        self.assertIn(f"KEPT ASIDE: {kept}", said)
+        self.assertEqual(self.rows("tasks", target), [])
+
     def test_no_location_moves_nothing(self):
         self.home_store()
         self.names(self.second)
@@ -2077,6 +2106,114 @@ class Export(Case):
             self.assertIn(said, out)
 
 
+    # ---- a store that cannot be read whole ----
+
+    def spoil(self, *positions):
+        """One event's text is no UTF-8, for each position; the store in one file."""
+        path = tempo_db.location()["location"]
+        for position in positions:
+            raw(path, "UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = ?", (position,))
+        with contextlib.closing(sqlite3.connect(path)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return Path(path)
+
+    def unfit_index(self):
+        store = self.spoil()
+        with contextlib.closing(sqlite3.connect(store)) as con, con:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute("UPDATE sqlite_master SET sql = 'CREATE INDEX tasks_label ON tasks (folder)' "
+                        "WHERE name = 'tasks_label'")
+
+    def with_events(self, count):
+        self.made()
+        for n in range(count):
+            tempo_state.add_event(self.task, ev="set", next=str(n))
+
+    def header(self, path):
+        return json.loads(self.lines(path)[0])
+
+    def test_a_partial_export_saves_the_rest(self):
+        self.with_events(3)
+        store = self.spoil(1)
+        before, out = store.read_bytes(), self.tmp / "a.jsonl"
+        said = db(self, "export", out, code=5)
+        self.assertIn("db export --partial", said)
+        self.assertFalse(out.exists())
+        said = db(self, "export", "--partial", out, code=1)
+        [uid] = [row[0] for row in raw(store, "SELECT uid FROM tasks")]
+        self.assertIn(f"INCOMPLETE: left out: 1 row: events {uid}/1\n", said)
+        self.assertEqual(store.read_bytes(), before)
+        header = self.header(out)
+        self.assertEqual((header["partial"], header["rows"]["events"]), (True, 2))
+        self.assertEqual([(g["table"], g["key"]) for g in header["left_out"]], [("events", f"{uid}/1")])
+        self.assertEqual(header["machine_id"], raw(store, "SELECT machine_id FROM schema_info")[0][0])
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+
+    def test_a_partial_export_names_ten_rows_and_keeps_them_all(self):
+        self.with_events(1000)
+        self.spoil(*range(900))
+        out = self.tmp / "a.jsonl"
+        said = db(self, "export", "--partial", out, code=1)
+        [line] = [one for one in said.splitlines() if one.startswith("INCOMPLETE:")]
+        self.assertIn("900 rows", line)
+        self.assertIn("and 890 more", line)
+        self.assertEqual(line.count("events "), 10)
+        self.assertEqual(len(self.header(out)["left_out"]), 900)
+        self.assertGreater(len(self.lines(out)[0]), 65536)
+        db(self, "export", "--partial", out, code=1)  # an earlier export is replaced, however long its first line is
+
+    def test_a_partial_export_of_a_sound_store_and_of_none(self):
+        out = self.tmp / "a.jsonl"
+        self.assertIn("no store", db(self, "export", "--partial", out, code=1))
+        self.assertFalse(out.exists())
+        self.with_events(2)
+        said = db(self, "export", "--partial", out)
+        self.assertNotRegex(said, "INCOMPLETE:|WARN:")
+        self.assertEqual((self.header(out)["partial"], self.header(out)["left_out"]), (True, []))
+
+    def test_a_partial_export_is_refused_as_before(self):
+        self.with_events(1)
+        store = Path(tempo_db.location()["location"])
+        out = self.tmp / "a.jsonl"
+        raw(store, "UPDATE schema_info SET version = 2")
+        self.assertIn("update TEMPO", db(self, "export", "--partial", out, code=5))
+        for suffix in ("-wal", "-shm"):
+            Path(f"{store}{suffix}").unlink(missing_ok=True)
+        store.write_bytes(b"not a database\n" * 300)
+        for args in (("export", out), ("export", "--partial", out)):
+            self.assertNotIn("--partial", db(self, *args, code=5))
+        self.assertFalse(out.exists())
+
+    def test_a_damaged_index_costs_no_row(self):
+        self.with_events(3)
+        self.unfit_index()
+        out = self.tmp / "a.jsonl"
+        self.assertIn("db export --partial", db(self, "export", out, code=5))
+        said = db(self, "export", "--partial", out)
+        self.assertIn("WARN:", said)
+        self.assertIn("damaged", said)
+        self.assertNotIn("INCOMPLETE:", said)
+        self.assertEqual((self.header(out)["left_out"], self.header(out)["rows"]["events"]), ([], 3))
+
+    def test_a_load_names_what_was_left_out(self):
+        self.with_events(3)
+        self.spoil(1)
+        out = self.tmp / "a.jsonl"
+        db(self, "export", "--partial", out, code=1)
+        self.empty_cache()
+        said = db(self, "load", out)
+        self.assertRegex(said, r"(?s)INCOMPLETE: left out: 1 row: events \w+/1\n.*LOADED:")
+        self.assertEqual(len(tempo_state.events(self.task)), 2)
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+        lines = self.lines(out)
+        out.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+        self.assertIn("cut short", db(self, "load", out, code=1))
+        header = {**json.loads(lines[0]), "left_out": "nothing"}
+        out.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n", encoding="utf-8")
+        self.assertIn("not an export", db(self, "load", out, code=1))
+
+
 class Broken(Case):
     def home_store(self):
         os.environ.pop("TEMPO_CACHE", None)
@@ -2125,6 +2262,38 @@ class Broken(Case):
         return {suffix: (os.stat(f"{store}{suffix}").st_ino, Path(f"{store}{suffix}").read_bytes())
                 for suffix in ("", "-wal") if os.path.lexists(f"{store}{suffix}")} \
             | {"-shm": os.stat(f"{store}-shm").st_ino}
+
+    def test_a_folder_at_a_sidecar_name(self):
+        self.home_store()
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        sound = self.store.read_bytes()
+        kept = self.tmp / "kept"
+        kept.write_text("kept", encoding="utf-8")
+        for data in (sound, b"not a database\n" * 300):
+            for suffix in ("-wal", "-shm", "-journal"):
+                for what in ("a folder", "a link"):
+                    if what == "a link" and os.name == "nt":
+                        continue
+                    with self.subTest(suffix=suffix, what=what, damaged=data != sound):
+                        for name in ("-wal", "-shm", "-journal"):
+                            beside = Path(f"{self.store}{name}")
+                            if beside.is_dir() and not beside.is_symlink():
+                                shutil.rmtree(beside)
+                            else:
+                                beside.unlink(missing_ok=True)
+                        self.store.write_bytes(data)
+                        beside = Path(f"{self.store}{suffix}")
+                        if what == "a folder":
+                            beside.mkdir()
+                        else:
+                            beside.symlink_to(kept)
+                        for args in (("status",), ("export", self.tmp / "b.jsonl"), ("new",), ("load", self.out)):
+                            said = db(self, *args, code=5)
+                            self.assertIn(f"{beside} is a folder or a link, and SQLite needs that name", said)
+                        self.assertEqual(self.store.read_bytes(), data)
+                        self.assertTrue(os.path.lexists(beside))
+                        self.assertEqual(kept.read_text(encoding="utf-8"), "kept")
 
     def test_make_beside_a_store_made_meanwhile(self):
         self.made()
@@ -3269,6 +3438,9 @@ class WaysOn(Case):
                     code, said = self.command("status")
                     if code:
                         self.assertIn("`db new`", said)
+                    if "by hand" in said:  # its folder is not there: no store is made there without that
+                        self.assertEqual(self.command("new")[0], 5)
+                        place.parent.mkdir(parents=True)
                     if code or "no store yet" in said:
                         code, said = self.command("new")
                         self.assertEqual(code, 0, said)
@@ -3319,6 +3491,160 @@ class WaysOn(Case):
                             status = self.command("status")
                             self.assertEqual(status[0], 0, status)
                             self.assertIn(f"STORE: {wanted['at']}", status[1])
+
+    # ---- a disk that is away, and other places that need a way that works ----
+
+    def moved_to_a_disk(self):
+        """The store in use, moved with `db use` to a disk in a folder that may be written; the disk's folder."""
+        wanted = self.config_names()
+        disk = self.tmp / "other" / "disk"
+        wanted["at"] = disk / "tempo.db"
+        self.assertEqual(self.command("use", "--repo", self.repo)[0], 0)
+        self.assertEqual(self.command("export", self.export)[0], 0)
+        self.close(wanted["at"])
+        return disk
+
+    def no_export(self):
+        path = self.tmp / "no-export"
+        path.write_text("notes", encoding="utf-8")
+        return path
+
+    def test_a_missing_disk_gets_no_new_store(self):
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        disk, away = self.moved_to_a_disk(), self.tmp / "other" / "away"
+        no_export = self.no_export()
+        os.rename(disk, away)
+        for command in (("status",), ("new",), ("load", self.export), ("load", no_export)):
+            with self.subTest(command):
+                code, said = self.command(*command)
+                self.assertEqual(code, 5, said)
+                for text in (str(disk), "bring that back", "by hand", f"take state_db out of {self.machine}"):
+                    self.assertIn(text, said)
+                self.assertFalse(os.path.lexists(disk))
+        os.rename(away, disk)
+        self.assertEqual(self.command("status")[0], 0)
+        os.rename(disk, away)
+        disk.mkdir()  # by hand: the disk is gone for good
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(len(self.rows("tasks", disk / "tempo.db")), 1)
+        (disk / "tempo.db").unlink()
+        code, said = self.command("new")
+        self.assertEqual(code, 0, said)
+
+    def test_a_load_after_the_disk_is_given_up(self):
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        disk = self.moved_to_a_disk()
+        os.rename(disk, self.tmp / "other" / "away")
+        no_export = self.no_export()
+        left = self.store.read_bytes()
+        tempo_db._write_machine_file({})
+        code, said = self.command("load", no_export)
+        self.assertEqual(code, 1, said)
+        self.assertEqual(self.store.read_bytes(), left)
+        self.assertEqual(self.kept_aside(self.store), [])
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"(?s)MOVED ASIDE: .*LOADED:")
+        [aside] = self.kept_aside(self.store)
+        self.assertEqual(aside.read_bytes(), left)
+        self.assertEqual(len(self.rows("tasks", self.store)), 1)
+        self.assertFalse(os.path.lexists(disk))
+
+    def test_a_load_that_fails_after_the_move_names_the_file(self):
+        self.fresh(False)
+        self.store.write_bytes(self.bytes_of_a_store("moved nowhere"))
+        lines = self.export.read_text(encoding="utf-8").splitlines()
+        header = json.loads(lines[0])
+        twin = json.loads(next(line for line in lines[1:] if json.loads(line)["table"] == "repos"))
+        twin["row"]["uid"] = "another"
+        header["rows"]["repos"] += 1
+        clash = self.tmp / "clash.jsonl"
+        clash.write_text("\n".join([json.dumps(header), *lines[1:], json.dumps(twin)]) + "\n", encoding="utf-8")
+        code, said = self.command("load", clash)
+        self.assertEqual(code, 1, said)
+        [aside] = self.kept_aside(self.store)
+        self.assertIn(f"MOVED ASIDE: {aside}", said)
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+
+    def test_a_load_leaves_a_damaged_store_that_did_not_move(self):
+        for named, kind in ((False, "a damaged row"), (True, "moved nowhere")):
+            with self.subTest(kind, named=named):
+                self.fresh(named)
+                data = self.bytes_of_a_store(kind)
+                self.store.write_bytes(data)
+                code, said = self.command("load", self.export)
+                self.assertEqual(code, 5, said)
+                self.assertEqual(self.store.read_bytes(), data)
+                self.assertEqual(self.kept_aside(self.store), [])
+
+    def test_an_empty_mount_folder(self):
+        self.can_make("a folder that may not be written")
+        self.fresh(False)
+        mount = self.other / "mount"
+        mount.mkdir()
+        tempo_db._name_store(mount / "tempo.db")
+        os.chmod(mount, 0o500)
+        self.addCleanup(os.chmod, mount, 0o700)
+        for command in (("status",), ("load", self.export), ("new",)):
+            with self.subTest(command[0]):
+                code, said = self.command(*command)
+                self.assertEqual(code, 5, said)
+                self.assertIn("a disk that is not connected", said)
+                self.assertIn(f"give read and write access to {mount}", said)
+                self.assertEqual(list(mount.iterdir()), [])
+
+    def test_a_link_gone_while_read(self):
+        self.can_make("a link")
+        self.fresh(False)
+
+        def gone(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+
+        real = os.readlink
+        # a link that leads nowhere is read a second time, for the text of the refusal
+        for name, target, reads in (("to nowhere", self.other / "none" / "tempo.db", 1),
+                                    ("to a folder", self.tmp / "elsewhere", 0)):
+            with self.subTest(name):
+                link = self.other / name
+                link.symlink_to(target)
+                left = [real] * reads
+                with mock.patch.object(tempo_db.os, "readlink", lambda path: left.pop()(path) if left else gone(path)), \
+                        self.assertRaisesRegex(tempo_db.StoreError, "run the command again"):
+                    tempo_db._check_place(link / "tempo.db")
+
+    def test_a_file_for_the_home_folder(self):
+        self.fresh(False)
+        self.store.parent.rmdir()
+        self.store.parent.write_text("a file", encoding="utf-8")
+        code, said = self.command("status")
+        self.assertEqual(code, 5, said)
+        self.assertNotIn("no store yet", said)
+        self.assertIn(f"{self.store.parent} is no folder but a file", said)
+        self.assertIn(f"move {self.store.parent} away", said)
+        self.assertEqual(self.store.parent.read_text(encoding="utf-8"), "a file")
+        self.assertFalse(self.machine.exists())
+        self.assertEqual(tempo_state.tasks(), [])  # no store was ever made: lists and hooks say nothing
+        self.assertIsNone(tempo_state.read(self.repo / ".tempo" / "none"))
+
+    def test_a_machine_file_below_a_store(self):
+        for what in ("a store", "a text file"):
+            with self.subTest(what):
+                self.fresh(False)
+                below = self.other / "below.db"
+                below.write_bytes(self.good if what == "a store" else b"notes")
+                was = below.read_bytes()
+                tempo_db._name_store(below / "sub" / "tempo.db")
+                for command in (("status",), ("load", self.export), ("new",)):
+                    code, said = self.command(*command)
+                    self.assertEqual(code, 5, said)
+                    self.assertIn(f"{below} is no folder", said)
+                    self.assertIn(f"correct state_db in {self.machine}", said)
+                    self.assertNotRegex(said, r"(?i)\bmove\b")
+                self.assertEqual(below.read_bytes(), was)
 
     ODD = "a b\u00a0c\u3000d \U0001F469\u200d\U0001F4BB \u202ee's"
 
@@ -3448,6 +3774,10 @@ class WaysOn(Case):
         tempo_db._name_store(first / "tempo.db")
         named, code, said = self.follow(("status",), True)
         self.assertEqual(named, [second, first], said)
+        code, said = self.command("new")
+        self.assertEqual(code, 5, said)  # the folder of the named store is not there
+        self.assertIn("by hand", said)
+        first.mkdir()
         self.assertEqual(self.command("new")[0], 0)
 
     def test_a_target_below_the_store_in_use(self):

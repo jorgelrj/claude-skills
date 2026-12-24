@@ -3,6 +3,7 @@
 A private part of the access module: callers get the control state from its functions, not from here.
 """
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -214,10 +215,31 @@ def _check_place(path):
         error.told = f"{why}: {way}"  # for a place that is not the store's: `db load` and `db new` never act there
         return error
 
+    made_again = " (a store that has to be made again takes `db load <export>`, or `db new` for an empty one)"
+
     def no_access(at):
         return refused(f"TEMPO may not write {at}, or may not read or enter it",
-                       f"give read and write access to {at} and run the command again",
-                       " (a store that has to be made again takes `db load <export>`, or `db new` for an empty one)")
+                       f"give read and write access to {at} and run the command again", made_again)
+
+    def read_link(link):
+        try:
+            return os.readlink(link)
+        except OSError as e:  # it went away, or something else took its name
+            raise refused(f"{link} changed while it was read", "run the command again") from e
+
+    def in_the_way(at, link):
+        """The refusal for `at`, which is no folder. A database is never to be moved, and neither is what the way the
+        machine file names leads through: there the machine file is what is wrong."""
+        why = f"{link} is a link that leads to {at}, which" if link else at
+        if _is_named(path):
+            way = (f"correct state_db in {tempo_procs.machine_file()}, which names a place below it, or take state_db "
+                   "out of it for the default place, and run the command again")
+        elif _is_named(at) or os.path.lexists(f"{at}.making"):  # not opened: that would drop a lock held on it
+            way = "it is a database, so leave it where it is"
+        else:
+            way = f"move {link or at} away and run the command again"
+        kind = " but a file" if os.path.isfile(at) else ""
+        return refused(f"{why} is no folder{kind}, so no store can be in it", way)
 
     # links: those whose own way the walk is still on, the innermost last, each with how much of `left` is not of it
     at, left, links, followed = Path(path.anchor), list(reversed(path.parts[1:])), [], 0
@@ -226,10 +248,7 @@ def _check_place(path):
             if not os.access(at, os.X_OK):
                 raise no_access(at)
         elif os.path.lexists(at):
-            link = links[-1][0] if links else None
-            why = f"{link} is a link that leads to {at}, which" if link else at
-            error = refused(f"{why} is no folder, so no store can be in it",
-                            f"move {link or at} away and run the command again")
+            error = in_the_way(at, links[-1][0] if links else None)
             error.file = at  # a move asks whether it is one of the store it moves
             raise error
         here = at / left.pop()
@@ -242,9 +261,14 @@ def _check_place(path):
                 if os.access(at, os.W_OK):
                     return  # the rest of the way can be made
                 if not left:  # only the file is not there: with access, what a lost store is told applies
+                    if _is_named(path):
+                        raise refused(f"the store is not in {at}, and TEMPO may not write there",
+                                      "an empty folder like this is often what is left of a disk that is not "
+                                      f"connected: connect that disk first. Else give read and write access to {at}, "
+                                      "and run the command again", made_again)
                     raise no_access(at)
             if link:
-                why = f"{link} is a link to {os.readlink(link)}, where nothing can be found"
+                why = f"{link} is a link to {read_link(link)}, where nothing can be found"
                 way = "bring that back first, such as a disk that is not connected"
             else:
                 why = f"{here} is not there, and TEMPO may not write {at} to make it"
@@ -252,7 +276,7 @@ def _check_place(path):
             way, here_only = f"{way}, and run the command again", ""
             if link and os.access(link.parent, os.W_OK):
                 way += ". Only when it is gone for good, remove the link and run the command again"
-                here_only = ": where that says the store is gone, `db load <export>` or `db new` works"
+                here_only = ": where that says the store is gone, do as it says, and then `db load <export>` or `db new` works"
             elif _is_named(path):
                 way += (f". Only when it is gone for good, take state_db out of {tempo_procs.machine_file()}: then "
                         "`db load <export>` or `db new` works")
@@ -260,7 +284,7 @@ def _check_place(path):
         if linked:
             links.append((here, len(left)))
             followed += 1
-            to = Path(os.readlink(here))
+            to = Path(read_link(here))
             if to.is_absolute():
                 at, to = Path(to.anchor), to.relative_to(to.anchor)
             left += reversed(to.parts)
@@ -274,7 +298,35 @@ def _check_place(path):
             raise no_access(folder)
 
 
+def _folder_away(path):
+    """Whether `path` is the machine's named store and its folder is not there. The default place's ~/.tempo and the
+    place under TEMPO_CACHE are made again instead."""
+    cache = os.environ.get("TEMPO_CACHE")
+    if not _is_named(path) or _in_home_folder(path) \
+            or (cache and _same_place(path, Path(cache).expanduser() / "tempo.db")):
+        return False
+    try:
+        os.stat(path.parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def refuse_missing_folder(location):
+    """Refuse to make a store anew where the folder of the lost one is not there: its disk may come back."""
+    path = _path(location)
+    if _folder_away(path):
+        raise _lost(path)
+
+
 def _lost(path):
+    if _folder_away(path):
+        return Lost(f"{path}: the store is gone, and its folder {path.parent} is not there, as when a disk is not "
+                    "connected: bring that back and run the command again. Only when it is gone for good, make that "
+                    f"folder by hand, or take state_db out of {tempo_procs.machine_file()}: then `db load <export>` "
+                    "brings an export back, or `db new` makes an empty store")
     return Lost(f"{path}: the store is gone: where the disk or folder it lies on is not there now, bring that back "
                 "first. Else run `db load <export>` to bring an export back, or `db new` for an empty store")
 
@@ -741,6 +793,11 @@ def _rename_aside(path):
     return name
 
 
+def _files_of(name):
+    """The files that are there under `name` and its -wal, -shm and -journal."""
+    return [f"{name}{suffix}" for suffix in ("", *_BESIDE) if os.path.lexists(f"{name}{suffix}")]
+
+
 def _unfinished_copy(part, uid):
     """Whether the file at `part` is the copy a killed move of the store with `uid` left: a store stamped as its copy,
     that has not moved on."""
@@ -755,16 +812,17 @@ def _unfinished_copy(part, uid):
 
 def _clear_part(part, uid=None):
     """Make room at the name a store is copied or built under. What is there is removed only when it is surely TEMPO's
-    own, the unfinished copy of the store with `uid`: anything else may be a person's file, and is moved aside."""
+    own, the unfinished copy of the store with `uid`: anything else may be a person's file, and is moved aside. Gives
+    the new names of what was moved."""
     if not any(os.path.lexists(file) for file in (part, *_sidecars(part))):
-        return
+        return []
     if _not_a_file(part):
         raise StoreError(f"{part} is a folder or a link, and a store is built under that name. TEMPO leaves it alone: "
                          "run the command again")
     if uid and _unfinished_copy(part, uid):
         _remove(part)
-    else:
-        _rename_aside(part)
+        return []
+    return _files_of(_rename_aside(part))
 
 
 def set_aside(location, limit=30.0):
@@ -1075,6 +1133,7 @@ class SqliteBackend(Backend):
         if not stat.S_ISREG(found.st_mode):
             raise _damaged(self._path, "it is not a file")
         _check_place(self._path)
+        _refuse_beside(Path(os.path.realpath(self._path)))  # first: SQLite's own error says nothing about it
         with _judged(self._path), self._open_file() as con:
             con.execute("BEGIN")
             row = self._row(con)
@@ -1103,8 +1162,10 @@ class SqliteBackend(Backend):
             if not (found and found[0]):
                 self._path = start
                 who = "it says it" if old == start else f"it says it moved to {old}, and that file says it"
-                raise _damaged(start, f"{who} moved to {moved}, where no store can be read: put the store back there "
-                                      "first if you can")
+                error = _damaged(start, f"{who} moved to {moved}, where no store can be read: put the store back there "
+                                        "first if you can")
+                error.moved_from = start
+                raise error
             passed.append(old)
         if found and found[0] and not self._part:  # a finished store: a read goes on when it cannot be named
             with contextlib.suppress(StoreError):
@@ -1126,6 +1187,157 @@ class SqliteBackend(Backend):
         except (Lost, Damaged) as e:
             return e
         return found
+
+    def _where_it_is(self):
+        """What _peek() gives for the store in use, found without a write: a moved store is followed, and nothing is
+        named or corrected. None when there is no store."""
+        part, self._part = self._part, True
+        try:
+            found = self._current()
+        finally:
+            self._part = part
+        if isinstance(found, Exception):
+            raise found
+        if found is None or not found[0]:
+            return None
+        if found[0] > SCHEMA:
+            raise StoreError(f"{self._path}: the store is at schema {found[0]} and this TEMPO knows schema {SCHEMA}: "
+                             "update TEMPO")
+        return found
+
+    def salvage(self):
+        """The rows of each table of TABLES that can be read, in the order of the table's key, and what was left out,
+        each {"table", "key", "why"}; `key` is None for an unknown number of rows. The file is opened for reading
+        only."""
+        found = self._where_it_is()
+        if found is None:
+            raise StoreError(f"{self._path}: there is no store to read")
+        current = found[0] >= SCHEMA  # an older store lacks what a later migration adds: that is no loss
+        rows, left = {table: [] for table in TABLES}, []
+        with _judged(self._path), self._open_file() as con:
+            con.execute("BEGIN")
+            self._row(con)
+            present = set(self._tables(con))
+            for table in TABLES:
+                if table not in present:
+                    if current:
+                        left.append({"table": table, "key": None, "why": "the table is not there"})
+                    continue
+                named = [column[0] for column in con.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                if current and set(columns(table)) - set(named):
+                    left.append({"table": table, "key": None, "why": "a column of it is not there"})
+                    continue
+                self._salvage_table(con, table, [c for c in columns(table) if c in named], rows[table], left)
+        self._leave_out_referring(rows, left)
+        return rows, left
+
+    def _salvage_table(self, con, table, names, rows, left):
+        """Read one table in its own order, without an index, and go on behind a page that cannot be read."""
+        # a text comes as its bytes, so that one that is no UTF-8 costs its own row and no other
+        asked = ", ".join(f"typeof({c}), CASE typeof({c}) WHEN 'text' THEN CAST({c} AS BLOB) ELSE {c} END"
+                          for c in names)
+        query = f"SELECT rowid, {asked} FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"
+        at, unread = -2 ** 63, False
+        while at is not None:
+            try:
+                for found in con.execute(query, (at,)):
+                    if found[0] < at:  # a damaged page can give what was read already
+                        continue
+                    at = min(found[0] + 1, 2 ** 63 - 1)
+                    row, why = self._decoded(names, found[1:])
+                    row = {**dict.fromkeys(columns(table)), **row}
+                    if why:
+                        key = "/".join(str(row[c]) for c in TABLES[table].key)
+                        left.append({"table": table, "key": key, "why": why})
+                    else:
+                        rows.append(row)
+                break
+            except (sqlite3.Error, UnicodeDecodeError) as e:
+                if any(word in str(e) for word in ("locked", "busy")):
+                    raise
+                unread, at = True, self._behind(con, table, max(at, 0))
+        if unread:
+            left.append({"table": table, "key": None, "why": "a page of it cannot be read"})
+        rows.sort(key=lambda row: [(row[c] is not None, isinstance(row[c], str), 0 if row[c] is None else row[c])
+                                   for c in TABLES[table].key])
+
+    @staticmethod
+    def _decoded(names, found):
+        """One row from its (kind, value) pairs, and why it cannot be kept, or None."""
+        row, why = {}, None
+        for name, kind, value in zip(names, found[::2], found[1::2]):
+            if kind == "blob":
+                why = why or f"{name} holds a blob"
+                value = value.decode("utf-8", "replace")
+            elif kind == "text":
+                try:
+                    value = value.decode("utf-8")
+                except UnicodeDecodeError:
+                    why = why or f"{name} holds a text that is no UTF-8"
+                    value = value.decode("utf-8", "replace")
+            row[name] = value
+        return row, why
+
+    @staticmethod
+    def _behind(con, table, bad):
+        """The first rowid after `bad` from which SQLite reads on, None when there is none."""
+        def reads(at):
+            try:
+                con.execute(f"SELECT rowid FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1",
+                            (at,)).fetchone()
+            except (sqlite3.Error, UnicodeDecodeError):
+                return False
+            return True
+
+        at, step = bad, 1
+        for tries in itertools.count():
+            at += step
+            if at >= 2 ** 63:
+                return None
+            if reads(at):
+                break
+            if tries >= 10000:  # far more rows than a page holds: go on in wider steps
+                step *= 2
+        low = at - step
+        while at - low > 1:
+            middle = (low + at) // 2
+            if reads(middle):
+                at = middle
+            else:
+                low = middle
+        return at
+
+    @staticmethod
+    def _references():
+        """{table: [(column, the table it refers to, the column there)]} of this plugin's schema."""
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            for migration in MIGRATIONS:
+                if migration.version <= SCHEMA:
+                    for statement in migration.sql:
+                        con.execute(statement)
+            return {table: [(row[3], row[2], row[4]) for row in con.execute(f"PRAGMA foreign_key_list({table})")]
+                    for table in TABLES}
+
+    def _leave_out_referring(self, rows, left):
+        """Leave out each row that refers to one that is left out: by a foreign key, or as the owner of an attribute."""
+        def leave_out(table, keep, why):
+            for row in rows[table]:
+                if not keep(row):
+                    key = "/".join(str(row[c]) for c in TABLES[table].key)
+                    left.append({"table": table, "key": key, "why": why})
+            rows[table] = [row for row in rows[table] if keep(row)]
+
+        references = self._references()
+        for table in TABLES:  # a row's references come before it
+            for column, parent, target in references[table]:
+                there = {row[target] for row in rows[parent]}
+                leave_out(table, lambda row: row[column] in there, f"its {parent} row is not in the file")
+        owners = [table for table, spec in TABLES.items() if spec.key == ("uid",)]
+        there = {row["uid"] for table in owners for row in rows[table]}
+        lost = {entry["key"] for entry in left if entry["table"] in owners}
+        # with an unknown number of rows lost, an owner that is not there may be one of them
+        leave_out("attrs", lambda row: row["owner_uid"] in there
+                  or not (row["owner_uid"] in lost or None in lost), "its owner is not in the file")
 
     def _check(self):
         """Read everything a later command could meet: every page and index, the tables and columns of this schema by
@@ -1361,6 +1573,25 @@ def open_backend(settings, limit=30.0):
     return SqliteBackend(location, limit)
 
 
+def header(store):
+    """`location` and `exists` of the store in use and, of one that is there, its `version` and `machine_id`: read as
+    salvage() reads, also from a damaged store."""
+    if store._where_it_is() is None:
+        return {"location": str(store._path), "exists": False}
+    with _judged(store._path), store._open_file() as con:
+        row = store._row(con)
+    return {"location": str(store._path), "exists": True, "version": row["version"], "machine_id": row["machine_id"]}
+
+
+def damage(store):
+    """Why the full check refuses the store as damaged, None when it does not."""
+    try:
+        store._check()
+    except Damaged as e:
+        return e.why
+    return None
+
+
 def open_scratch(location, limit=30.0):
     """The backend of a store that is thrown away after one use, at `location` in a folder of its own: it takes no lock
     of a place, names no store, and records neither a Python nor a machine id."""
@@ -1531,11 +1762,20 @@ def _check_target(target, source, uid, again):
     raise Refused(f"{target}: the target already holds rows. {_OTHER_PLACE}")
 
 
-def move(settings, target, password_env=None, refuse=None, again=("tempo_state.py", "db", "use")):
+def given_up(error):
+    """Whether `error` is about the file at the default place that says it moved to where no store can be read, while
+    the machine file names no store: a load may then move that file aside itself."""
+    start = getattr(error, "moved_from", None)
+    return start is not None and _machines_default(start) and _read_machine_file().get("state_db") is None
+
+
+def move(settings, target, password_env=None, refuse=None, again=("tempo_state.py", "db", "use"), kept=None):
     """Move the store of `settings` to `target` and name it in the machine file. Gives what happened and the place it
     happened from: ("moved", the old place), ("made", where there was none) for a store never made, which is made at
     `target`, or ("found", `target`) when it is there already. `refuse(handle)` gives the reason why it may not move now,
-    asked under the write lock. `again` is the words of the command a person runs again. Raises Refused."""
+    asked under the write lock. `again` is the words of the command a person runs again. `kept` is a list that gets the
+    new name of each file of a person that is moved aside at the target. Raises Refused."""
+    kept = [] if kept is None else kept
     target = _path(target)
     if not _is_place(str(target)):
         raise Refused(f"{shown(target)}: a path with a control character names no place for the store: name another "
@@ -1576,7 +1816,7 @@ def move(settings, target, password_env=None, refuse=None, again=("tempo_state.p
                 if there is not None or not _same_place(source._path, path):
                     continue  # there is a store by now, or the place is another one
                 with _making_target(target, source._limit, path):
-                    _new_at(settings, target, again)
+                    _new_at(settings, target, again, kept)
                     _name_store(target, password_env)
                     _at("switched")
             return "made", path
@@ -1590,7 +1830,7 @@ def move(settings, target, password_env=None, refuse=None, again=("tempo_state.p
             with _making_target(target, source._limit, path):
                 _check_target(target, path, uid, again)
                 _at("target-checked")
-                _copy_over(source, target, uid, lambda: _check_target(target, path, uid, again))
+                _copy_over(source, target, uid, lambda: _check_target(target, path, uid, again), kept)
             _at("renamed")
             db.run("UPDATE schema_info SET moved_to = ?, updated_at = ?, revision = revision + 1 WHERE id = 1",
                    (str(target), utc_text(time.time())))
@@ -1623,7 +1863,7 @@ def _making_target(target, limit, source):
         lock.__exit__(None, None, None)
 
 
-def _new_at(settings, target, again):
+def _new_at(settings, target, again, kept):
     """An empty store at `target` for a move of a store that was never made. A store without rows that is there stays; a
     file without tables is made anew."""
     def check():
@@ -1635,15 +1875,20 @@ def _new_at(settings, target, again):
             if os.path.getsize(target) and SqliteBackend(target)._inspect()["tables"]:
                 _make_private(target)  # an adopted store is for its owner alone, as one that TEMPO makes
                 return
-            _remove_replaced(target, check)
+            _remove_replaced(target, check, kept)
         make({**settings, "location": str(target)})
     except (OSError, StoreError) as e:  # a refusal of the target, as for a store that is moved there
         raise Refused(f"{target}: no store was made there: {getattr(e, 'why', e)}. {_OTHER_PLACE}") from e
 
 
-def _remove_replaced(target, check, limit=30.0):
+def _remove_replaced(target, check, kept, limit=30.0):
     """Remove the file a move replaces: locked for writing and checked again, then the store file before the files
-    beside it, so that a kill in between leaves no store that lost them."""
+    beside it, so that a kill in between leaves no store that lost them. An empty file with a -journal is moved aside
+    instead: SQLite deletes that journal as soon as it opens the file."""
+    if os.path.lexists(f"{target}-journal") and os.path.isfile(target) and not os.path.getsize(target):
+        check()
+        kept += _files_of(_rename_aside(target))
+        return
     connection = _write_lock(target, limit)  # None for a file SQLite cannot make sense of: check() judges that
     try:
         check()
@@ -1660,11 +1905,11 @@ def _remove_replaced(target, check, limit=30.0):
             connection.close()
 
 
-def _copy_over(source, target, uid, check):
+def _copy_over(source, target, uid, check, kept):
     """Put a checked copy of `source`, whose write lock the caller holds, at `target`: built beside it, then renamed."""
     part, ours = Path(f"{target}.part"), False
     try:
-        _clear_part(part, uid)  # of a move that was killed, or a person's
+        kept += _clear_part(part, uid)  # of a move that was killed, or a person's
         ours = True
         _at("locked")
         source.copy_to(part)
@@ -1678,9 +1923,9 @@ def _copy_over(source, target, uid, check):
         _at("stamped")
         _complete(part)
         if os.path.lexists(target):
-            _remove_replaced(target, check)
+            _remove_replaced(target, check, kept)
         elif any(os.path.lexists(file) for file in _sidecars(target)):
-            _rename_aside(target)  # SQLite would take them for the copy's own
+            kept += _files_of(_rename_aside(target))  # SQLite would take them for the copy's own
         os.replace(part, target)
         _flush_folder(target.parent)
     except (OSError, StoreError) as e:
