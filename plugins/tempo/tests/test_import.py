@@ -375,6 +375,52 @@ class Waits(Case):
             self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
 
 
+    def unlisted(self):
+        """The two ways a process listing that fails shows: an empty table, and the error of the Windows branch."""
+        yield "an empty table", mock.patch.object(tempo_procs, "snapshot", lambda *a, **k: {})
+        yield "an error", mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table"))
+
+    def test_processes_that_cannot_be_listed_refuse_the_import(self):
+        self.old()
+        self.session(self.ended_pid(), [self.task])
+        before = self.files()
+        for name, patch in self.unlisted():
+            with self.subTest(name), patch:
+                with self.assertRaisesRegex(tempo_db.StoreError, "processes cannot be listed") as raised:
+                    self.run_import()
+                self.assertNotIsInstance(raised.exception, tempo_import.ImportWaits)
+                self.assertEqual(self.files(), before)
+                self.assertFalse(self.store.exists())
+                lines = self.run_import(dry_run=True)
+                self.assertTrue(any("processes cannot be listed" in x for x in lines), lines)
+                self.assertIn(f"DELETE: {self.task / 'state.json'}", lines)
+
+    def test_without_a_session_file_no_listing_is_needed(self):
+        self.old()
+        with mock.patch.object(tempo_procs, "snapshot", lambda *a, **k: {}):
+            self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_status_still_answers_when_processes_cannot_be_listed(self):
+        self.old()
+        self.run_import()
+        self.write(self.task / "state.json", state(next="newer"))
+        self.session(self.ended_pid(), [self.task])
+        with mock.patch.object(tempo_procs, "snapshot", lambda *a, **k: {}):
+            self.assertTrue(any(x.startswith("WARN: OLD FILES: ") for x in tempo_import.status_lines()))
+
+    def test_a_session_that_starts_before_the_transaction_stops_the_import(self):
+        self.old()
+        before = self.files(self.repo / ".tempo")
+        with self.claude() as pid:
+            with self.at("hashed", lambda: self.session(pid, [self.task])):
+                stop = self.stopped()
+            self.assertIsInstance(stop, tempo_import.ImportWaits)
+            self.assertEqual(stop.code, 4)
+            self.assertTrue(stop.lines[-1].startswith(f"IMPORT WAITS: session pid {pid} "), stop.lines)
+            self.assertEqual(self.files(self.repo / ".tempo"), before)
+            self.assertEqual((self.rows("tasks"), self.rows("imported_files"), self.backups()), ([], [], []))
+
+
 class Verify(Case):
     def patched(self, change):
         rebuild = tempo_import._rebuild
@@ -430,6 +476,39 @@ class Verify(Case):
         self.old(children={"a": {"folder": str(self.tmp / "link" / ".tempo" / "T-002")}})
         self.run_import()
         self.assertEqual(self.read()["children"]["a"]["folder"], str(child))
+
+
+    def test_the_printed_skip_gets_past_a_record_that_differs(self):
+        self.old(registered=False)
+        record = self.register(self.task)
+        self.write(record, {"dir": str(self.task), "task": "T-999"})
+        session = self.session(self.ended_pid(), [self.task])
+        [line] = self.stopped().lines
+        self.assertIn(f"{record}: task", line)
+        self.assertIn(f"db import-files --skip {record}", line)
+        lines = self.run_import(skip=[str(record)])
+        self.assertIn("IMPORTED: 1 task, 1 session", lines)
+        self.assertIn(f"SKIPPED: {record}: skipped by --skip", lines)
+        self.assertTrue(record.is_file())
+        self.assertFalse(session.exists())
+        self.assertIn(f"SKIPPED: {record}: skipped by --skip", tempo_import.status_lines())
+
+    def test_a_session_file_can_be_skipped(self):
+        self.old()
+        session = self.session(self.ended_pid(), [self.task])
+        self.assertIn("IMPORTED: 1 task", self.run_import(skip=[str(session)]))
+        self.assertTrue(session.is_file())
+        self.assertEqual(self.rows("sessions"), [])
+        self.assertIn(f"SKIPPED: {session}: skipped by --skip", tempo_import.status_lines())
+
+    def test_a_record_that_names_a_linked_task_folder_matches(self):
+        moved = self.tmp / "moved" / "T-001-big"
+        self.old(moved, registered=False)
+        self.task.parent.mkdir(parents=True)
+        os.symlink(moved, self.task)
+        self.write(self.cache / "tasks" / "a.json", {"dir": str(self.task), "task": "T-001"})
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertEqual([r["label"] for r in self.rows("tasks")], ["T-001"])
 
 
 class Crash(Case):
@@ -538,6 +617,34 @@ class Skips(Case):
         self.assertTrue(any(x.startswith(f"SKIPPED: {bad}: it is no object") for x in tempo_import.status_lines()))
         for path in (stray, other, odd, bad, waits):
             self.assertTrue(path.exists(), path)
+
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a folder this user cannot enter")
+    def test_a_session_that_names_a_folder_below_a_closed_one_stops_nothing_else(self):
+        self.old()
+        closed = self.old(self.checkout("other") / ".tempo" / "T-001", registered=False)
+        session = self.session(self.ended_pid(), [closed])
+        os.chmod(closed.parent, 0)
+        self.addCleanup(os.chmod, closed.parent, 0o700)
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {closed}: the folder may not be entered") for x in lines), lines)
+        self.assertTrue(session.is_file())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a folder this user cannot enter")
+    def test_a_session_that_alone_names_a_closed_folder_is_kept(self):
+        folder = self.old(registered=False)
+        session = self.session(self.ended_pid(), [folder])
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        for turn in (1, 2):
+            with self.subTest(turn=turn):
+                lines = self.run_import()
+                self.assertTrue(any(x.startswith(f"SKIPPED: {folder}: the folder may not be entered") for x in lines),
+                                lines)
+                self.assertTrue(session.is_file())
+        os.chmod(folder, 0o700)
+        self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
 
 
 class Deletes(Case):
@@ -666,6 +773,17 @@ class Isolation(Case):
         with self.claude() as pid:
             self.write(home / f"{pid}.json", [str(self.task)], time.time())
             self.assertIsInstance(self.stopped(), tempo_import.ImportWaits)
+
+    def test_a_session_of_the_machine_is_waited_for_through_a_linked_folder(self):
+        self.old(registered=False)
+        os.symlink(self.repo, self.tmp / "link")
+        linked = self.tmp / "link" / ".tempo" / "T-001"
+        self.write(self.cache / "tasks" / "a.json", {"dir": str(linked), "task": "T-001"})
+        home = Path(os.environ["HOME"]) / ".cache" / "tempo" / "sessions"
+        with self.claude() as pid:
+            self.write(home / f"{pid}.json", [str(self.task)], time.time())
+            self.assertIsInstance(self.stopped(), tempo_import.ImportWaits)
+        self.assertTrue((self.task / "state.json").is_file())
 
     def test_a_checkout_is_refused(self):
         self.old()
@@ -1172,6 +1290,23 @@ class Safe(Case):
                 self.assertEqual(sorted(p.name for p in self.task.iterdir()), [".task", name])
                 self.assertTrue(any(x.startswith(f"SKIPPED: {self.task / name}: ")
                                     for x in tempo_import.status_lines()))
+
+    def test_a_skipped_claim_or_state_md_that_is_all_there_is_holds_the_folder(self):
+        claim = {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 5}
+        for name, content in ((".claim", claim), ("state.md", tempo_state.render(state()))):
+            with self.subTest(name):
+                self.setUp()
+                self.write(self.task / ".claim", claim)
+                self.write(self.task / name, content)
+                self.register(self.task)
+                before = self.files(self.task)
+                lines = self.run_import(skip=[str(self.task / name)])
+                self.assertEqual(lines[-1], "IMPORTED: nothing")
+                self.assertIn(f"SKIPPED: {self.task / name}: skipped by --skip", lines)
+                self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
+                self.run_import()
+                self.assertEqual(len(self.rows("tasks")), 1)
+                self.assertFalse((self.task / name).exists())
 
     def test_a_line_that_is_no_event(self):
         self.old()

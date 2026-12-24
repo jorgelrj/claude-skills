@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -442,6 +443,10 @@ class _Task:
                 self.left[".claim"] = why
             else:
                 self.held[".claim"] = why
+        if not self.source:  # a skipped file that is all the folder would be made from: it waits as a whole
+            for name in (".claim", "state.md"):
+                if name in self.left:
+                    self.held[name] = self.left.pop(name)
         if not self.source and not self.held and ".claim" not in self.files:
             for name in self.files:
                 if name not in LOCKS:
@@ -481,6 +486,7 @@ class _World:
         self.bad = {}  # path -> (hash, why): a file of the cache that cannot be read
         self.kept = set()  # paths of the cache that stay, so that a later run finds a folder again
         self.machines = set()  # folders that are the machine's own tasks, under TEMPO_CACHE
+        self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
         self.claim_locks = []
 
@@ -545,6 +551,7 @@ def _scan(checkouts, skip):
     """Read what is on disk. `checkouts`: the folders the store knows. Under TEMPO_CACHE only the cache and the exact
     folders its records name are read."""
     world, cache, scoped = _World(), _cache(), _scoped()
+    world.skip = skip
     named = []  # (folder, whether a registry record or a session names it)
     for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks"):
         found = _File(path)
@@ -629,9 +636,10 @@ def _scan(checkouts, skip):
     for folder, (why, told) in sorted(world.gone.items()):
         if told:
             world.lines.append(f"SKIPPED: {_shown(folder)}: {why}; no task is made for it")
-        if why.startswith("the folder may not"):  # it is there: its record stays, so that a later run finds it
-            world.kept.update(str(r.path) for r in world.records
-                              if os.path.realpath(r.value["dir"]) == os.path.realpath(folder))
+        if why.startswith("the folder may not"):  # it is there: what names it stays, so that a later run finds it
+            real = os.path.realpath(folder)
+            world.kept.update(str(r.path) for r in world.records if os.path.realpath(r.value["dir"]) == real)
+            world.kept.update(str(s.path) for s in world.sessions if real in map(os.path.realpath, s.value))
     for path, (_, why) in sorted(world.bad.items()):
         world.lines.append(f"SKIPPED: {_shown(path)}: {why}")
     if not scoped:
@@ -705,19 +713,36 @@ def _fresh_data(task, known):
 
 # ---------- live older processes ----------
 
+UNLISTED = ("the processes cannot be listed, so it cannot be told whether an older session is running: nothing is "
+            "changed")
+
+
+def _processes():
+    """The process table. StoreError when there is none: a table without this process is no table, and macOS gives an
+    empty one when `ps` is refused."""
+    try:
+        table = tempo_procs.snapshot()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
+        raise StoreError(f"{UNLISTED} ({e})") from e
+    if os.getpid() not in table:
+        raise StoreError(UNLISTED)
+    return table
+
+
 def _waits(world):
     """One line per older process that runs: a session named by a sessions/<pid>.json of the cache, and under
-    TEMPO_CACHE one of this machine's cache that lists a folder of this import."""
+    TEMPO_CACHE one of this machine's cache that lists a folder of this import. StoreError when there is such a file and
+    the processes cannot be listed."""
     found = []
     for path in _listed(tempo_procs.SESSIONS):
         if path.stem.isdigit():
             found.append((path, None))
     if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
-        folders = {str(t.folder) for t in world.tasks}
+        folders = {os.path.realpath(t.folder) for t in world.tasks}
         found += [(path, folders) for path in _listed(_home_cache() / "sessions") if path.stem.isdigit()]
     if not found:
         return []
-    table, lines = tempo_procs.snapshot(), []
+    table, lines = _processes(), []
     for path, only in found:
         pid = int(path.stem)
         process = table.get(pid)
@@ -942,19 +967,27 @@ def _insert_group(db, world, keys, held_changed):
             result.lines += [f"SKIPPED: {path}: line {n} is no JSON object: it is not imported, the Backup holds it"
                              for n in task.bad_lines]
 
+    def skipped(listed):
+        """Whether --skip names this file of the cache: it stays, recorded with that reason."""
+        if os.path.realpath(listed.path) not in world.skip:
+            return False
+        result.skipped[str(listed.path)] = (listed.file.hash, "skipped by --skip")
+        result.lines.append(f"SKIPPED: {_shown(listed.path)}: skipped by --skip")
+        return True
+
     # a session file that names a folder that waits stays: it may be all that finds it again
     for listed in world.sessions:
-        if not _fresh(listed.file, known):
+        if not _fresh(listed.file, known) or skipped(listed):
             continue
         dirs = {os.path.realpath(x) for x in listed.value}
-        if dirs & held_folders or dirs & world.machines:
+        if str(listed.path) in world.kept or dirs & held_folders or dirs & world.machines:
             result.kept[str(listed.path)] = listed.file.hash
             continue
         uid = tempo_state._uid()
         at = tempo_db.utc_text(listed.file.mtime)
         tempo_state._insert(db, "sessions", {"uid": uid, "pid": int(listed.path.stem), "start_token": None,
                                              "plugin_version": None, "level": 0, "ended_at": at}, at)
-        tasks = {_task_at(db, x) for x in listed.value if Path(x).is_dir()} - {None}
+        tasks = {_task_at(db, x) for x in listed.value if os.path.isdir(x)} - {None}  # False for a closed one
         for task_uid in sorted(tasks):
             tempo_state._insert(db, "session_tasks", {"session_uid": uid, "task_uid": task_uid}, at)
         linked = {r["task_uid"] for r in db.all("SELECT task_uid FROM session_tasks WHERE session_uid = ?", (uid,))}
@@ -964,14 +997,16 @@ def _insert_group(db, world, keys, held_changed):
         result.files.append(listed.file)
 
     for listed in world.records:
-        if not _fresh(listed.file, known):
+        if not _fresh(listed.file, known) or skipped(listed):
             continue
         folder = os.path.realpath(listed.value["dir"])
         if str(listed.path) in world.kept or folder in held_folders or folder in world.machines:
             result.kept[str(listed.path)] = listed.file.hash
             continue
-        uid = _task_at(db, listed.value["dir"]) if Path(folder).is_dir() else None
-        if uid and listed.value.get("task") not in (None, Path(folder).name):
+        uid = _task_at(db, listed.value["dir"]) if os.path.isdir(folder) else None
+        # the label as the record spells the folder, or as the folder a link leads to is called
+        names = (None, Path(listed.value["dir"]).name, Path(folder).name)
+        if uid and listed.value.get("task") not in names:
             result.mismatches.append((listed.path, "task"))
         result.files.append(listed.file)
 
@@ -1427,9 +1462,12 @@ def _import_group(store, group, skip, lines, held):
             or any(known.get(path, {}).get("hash", "") != hash_ for path, (hash_, _) in world.bad.items())
         if not fresh:
             return None
+        _at("hashed")
+        waits = _waits(world)  # again, right before the transaction: a session may have started since the run began
+        if waits:
+            raise ImportWaits(waits)
         for holder in sorted({t.holder for t in world.tasks}):
             tempo_state._follow_checkout(holder)  # a moved checkout keeps its one row
-        _at("hashed")
         try:
             with store.write() as db:
                 result = _PLANS[group](db, world, keys, held)
@@ -1497,7 +1535,11 @@ def _resolved(skip):
 
 def _dry_run(groups, skip):
     world, results, left = _compare(groups, skip)
-    lines = list(world.lines) + _waits(world) + [f"DELETE: {_shown(path)}" for path in left]
+    try:
+        waits = _waits(world)
+    except StoreError as e:  # it compares all the same: a dry run changes nothing
+        waits = [f"REFUSED: {e}"]
+    lines = list(world.lines) + waits + [f"DELETE: {_shown(path)}" for path in left]
     mismatches = []
     for result in results:
         lines += [f"DELETE: {_shown(f.path)}" for f in result.files] + result.lines
@@ -1634,7 +1676,10 @@ def old_files_warning():
              or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
     if not found:
         return None
-    waits = [re.match(r"IMPORT WAITS: session pid (\d+)", x).group(1) for x in _waits(world)]
+    try:
+        waits = [re.match(r"IMPORT WAITS: session pid (\d+)", x).group(1) for x in _waits(world)]
+    except StoreError:  # which sessions run cannot be told: the line says to close them all
+        waits = []
     close = f"close the session with pid {', '.join(waits)}" if waits else "close the sessions of the older TEMPO"
     return (f"WARN: OLD FILES: {len(found)} old files were written after the import, the first {_shown(found[0])}: "
             f"{close}, then run {_command()}")
