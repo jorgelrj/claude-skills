@@ -239,6 +239,7 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_campaign.py": 1,
     "skills/orchestrator/scripts/tempo_dash.py": 3,
     "skills/orchestrator/scripts/tempo_fleet.py": 3,
+    "skills/orchestrator/scripts/tempo_import.py": 27,  # the one file that may read them: it moves them into the store
     "skills/orchestrator/scripts/tempo_inv.py": 1,
     "skills/orchestrator/scripts/tempo_notify.py": 5,
     "skills/orchestrator/scripts/tempo_notify_install.py": 1,
@@ -279,6 +280,51 @@ def over_the_list(plugin):
             if n > OLD_FILE_READS.get(name, 0):
                 found.append(f"{name}: {n} old-file accesses, the list has {OLD_FILE_READS.get(name, 0)}")
     return found
+
+
+DELETES = {"remove", "unlink", "rmdir", "rmtree", "rename", "replace", "move"}  # calls that take a file away
+
+
+def deletions(source):
+    """(function, the text of what is taken away) of each call in `source` that deletes or renames a file."""
+    found = []
+
+    def walk(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DELETES:
+            owner = ast.unparse(node.func.value)
+            if owner in ("os", "shutil", "tempo_os"):
+                found.append((function, ast.unparse(node.args[0])))
+            elif node.func.attr != "replace" or len(node.args) == 1:  # str.replace takes two
+                found.append((function, owner))
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(ast.parse(source), "")
+    return found
+
+
+class BackupsStay(unittest.TestCase):
+    """A finished Backup is never deleted, moved or changed."""
+
+    def test_only_the_part_file_of_a_backup_is_deleted_or_renamed(self):
+        found = deletions((SCRIPTS / "tempo_import.py").read_text(encoding="utf-8"))
+        old_files = {("_unlink_old", "path"),  # the recorded old files
+                     ("_delete_rows", "path"),  # a lock file this call made
+                     ("_finish", "folder"),  # an empty folder of the cache
+                     ("_scratch", "folder")}  # the temporary store
+        self.assertEqual({(f, what) for f, what in found if what != "part"}, old_files)
+        self.assertIn(("_write_backup", "part"), found)
+
+    def test_no_other_script_names_one(self):
+        named = [p.name for folder in ("skills", "hooks") for p in sorted((PLUGIN / folder).rglob("*.py"))
+                 if any("tempo.db.import" in text for _, text in strings(p.read_text(encoding="utf-8")))]
+        self.assertEqual(named, ["tempo_import.py"])
+
+    def test_the_scan_finds_each_form(self):
+        source = "def f():\n    os.remove(a)\n    b.unlink()\n    shutil.move(c, d)\n    e.rename(g)\n    s.replace('x', 'y')\n"
+        self.assertEqual(deletions(source), [("f", "a"), ("f", "b"), ("f", "c"), ("f", "e")])
 
 
 class OldFileReads(unittest.TestCase):

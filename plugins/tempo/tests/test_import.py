@@ -1,0 +1,1306 @@
+"""Tests for tempo_import.py: the one-time import of the old files, its Backup and its deletion.
+
+Run: python3 -m unittest discover -s <plugin>/tests -v
+Every test has a HOME, a cache, a lock folder, a machine file and a working folder of its own, writes its old files by
+hand there, and fails on any deletion outside its scratch folder.
+"""
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PLUGIN = Path(__file__).resolve().parents[1]
+SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import tempo_db  # noqa: E402
+import tempo_import  # noqa: E402
+import tempo_os  # noqa: E402
+import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
+
+UNSET = ("TEMPO_CHECKOUT_STORE", "TEMPO_CACHE", "XDG_CONFIG_HOME", "TEMPO_PYTHON_SWITCH", "GIT_DIR", "GIT_COMMON_DIR",
+         "GIT_WORK_TREE", "TEMPO_OWNER")
+WRITTEN = 1_790_000_000  # the write time of the old files, long before now
+
+
+class Kill(BaseException):
+    """Stands for a killed process: no handler of the import catches it."""
+
+
+def git(folder, *args):
+    subprocess.run(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                   check=True, capture_output=True)
+
+
+def state(label="T-001", **more):
+    s = tempo_state.new_state(label, "FEATURE", "A title", "develop", "abc1234")
+    s.update(started="2026-12-01 09:00", stage_since="2026-12-01 09:00")
+    s.update(more)
+    return s
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def arc(path):
+    return os.path.realpath(path).lstrip("/")
+
+
+class Case(unittest.TestCase):
+    scoped = False  # TEMPO_CACHE set
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-import-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        home = self.tmp / "home"
+        self.cache = self.tmp / "cache" if self.scoped else home / ".cache" / "tempo"
+        env = {"HOME": str(home), "USERPROFILE": str(home), "TEMPO_LOCK_DIR": str(self.tmp / "locks"),
+               "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json"), "TEMPO_NOTIFY": "0"}
+        env.update({"TEMPO_CACHE": str(self.cache)} if self.scoped else {"TEMPO_CHECKOUT_STORE": "1"})
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for name in UNSET:
+            if name not in env:
+                os.environ.pop(name, None)
+        self.patch(tempo_procs, "HOME_CACHE", self.cache)
+        self.patch(tempo_procs, "REGISTRY", self.cache / "tasks")
+        self.patch(tempo_procs, "SESSIONS", self.cache / "sessions")
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks"})
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.tmp)
+        unlink = tempo_import._unlink_old
+
+        def guarded(path, hash_):
+            self.assertIn(self.tmp, Path(path).resolve().parents, "a deletion outside the scratch folder")
+            return unlink(path, hash_)
+
+        self.patch(tempo_import, "_unlink_old", guarded)
+        self.store = (self.cache if self.scoped else home / ".tempo") / "tempo.db"
+        self.repo = self.checkout("repo")
+        self.task = self.repo / ".tempo" / "T-001"
+
+    def patch(self, target, name, value):
+        patch = mock.patch.object(target, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return patch
+
+    def scope(self):
+        """Set TEMPO_CACHE after the setup."""
+        self.cache = self.tmp / "cache"
+        os.environ["TEMPO_CACHE"] = str(self.cache)
+        os.environ.pop("TEMPO_CHECKOUT_STORE", None)
+        for name, path in (("HOME_CACHE", self.cache), ("REGISTRY", self.cache / "tasks"),
+                           ("SESSIONS", self.cache / "sessions")):
+            self.patch(tempo_procs, name, path)
+        self.store = self.cache / "tempo.db"
+
+    def checkout(self, name):
+        folder = self.tmp / name
+        folder.mkdir(parents=True)
+        git(folder, "init", "-q")
+        return folder
+
+    def write(self, path, content, at=WRITTEN):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+        os.utime(path, (at, at))
+        return path
+
+    def register(self, folder):
+        tag = hashlib.sha1(str(folder).encode()).hexdigest()[:12]
+        return self.write(self.cache / "tasks" / f"{tag}.json", {"dir": str(folder), "task": folder.name})
+
+    def old(self, folder=None, events=({"at": "2026-12-01T09:00:00+01:00", "ev": "init"},), procs=None,
+            registered=True, **more):
+        """A task as 0.53.1 leaves it: its state, the rendered state.md, events, the claim note and its lock file."""
+        folder = folder or self.task
+        s = state(folder.name, **more)
+        self.write(folder / "state.json", s)
+        self.write(folder / "state.md", tempo_state.render(s))
+        self.write(folder / "events.jsonl", "".join(json.dumps(e) + "\n" for e in events), WRITTEN + 100)
+        self.write(folder / ".claim", {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 0})
+        self.write(folder / ".state.lock", "")
+        if procs is not None:
+            self.write(folder / "procs.json", procs, WRITTEN + 200)
+        if registered:
+            self.register(folder)
+        return folder
+
+    def session(self, pid, folders, at=None):
+        return self.write(self.cache / "sessions" / f"{pid}.json", [str(f) for f in folders],
+                          time.time() if at is None else at)
+
+    @contextlib.contextmanager
+    def claude(self):
+        """A process that reads as a Claude session."""
+        fake = self.tmp / "bin" / "claude"
+        self.write(fake, "import time\ntime.sleep(60)\n")
+        process = subprocess.Popen([sys.executable, str(fake)])
+        try:
+            yield process.pid
+        finally:
+            process.kill()
+            process.wait()
+
+    def ended_pid(self):
+        process = subprocess.Popen([sys.executable, "-c", ""])
+        process.wait()
+        return process.pid
+
+    def rows(self, table):
+        if not self.store.exists():
+            return []
+        with contextlib.closing(sqlite3.connect(self.store.as_uri() + "?mode=ro", uri=True)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute(f"SELECT * FROM {table}")]
+
+    def files(self, *folders):
+        """{path: hash} of every file below the folders, the store's own left out."""
+        out = {}
+        for folder in folders or (self.repo / ".tempo", self.cache, self.tmp / "machine"):
+            for path in sorted(Path(folder).rglob("*")):
+                if path.is_file() and not path.name.startswith("tempo.db"):
+                    out[str(path)] = sha(path)
+        return out
+
+    def backups(self):
+        return sorted(self.store.parent.glob("tempo.db.import-*.tar.gz"))
+
+    def members(self):
+        """{name: hash} of every file in every Backup."""
+        out = {}
+        for backup in self.backups():
+            with tarfile.open(backup, "r:gz") as tar:
+                for member in tar:
+                    out[member.name] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+        return out
+
+    def run_import(self, **kw):
+        return tempo_import.run(**kw)
+
+    def at(self, point, action, times=1):
+        """Call `action` when the import reaches `point`, the first `times` times."""
+        left = [times]
+
+        def hit(now):
+            if now == point and left[0]:
+                left[0] -= 1
+                action()
+
+        return mock.patch.object(tempo_import, "_at", hit)
+
+    def stopped(self, **kw):
+        with self.assertRaises(tempo_import.Stopped) as raised:
+            tempo_import.run(**kw)
+        return raised.exception
+
+    def assert_gone(self, before, kept=()):
+        """Each file of `before` that is gone is in a Backup with the hash it had."""
+        members = self.members()
+        for path, hash_ in before.items():
+            if not os.path.exists(path):
+                self.assertEqual(members.get(arc(path)), hash_, path)
+        for path in kept:
+            self.assertTrue(os.path.exists(path), path)
+
+    def read(self, folder=None):
+        return tempo_state.read(folder or self.task)
+
+
+def rich(tmp):
+    """A state with every kind of field."""
+    s = state(stage="BUILD", status="WAITING-ON-JORGE", lane="M", next="wait for the answer", waiting="state.md",
+              wait_seq=2, task_branch="tempo/total", autopilot=True)
+    s["counters"].update(review=1, qa=2)
+    s["log"] = [["2026-12-01 09:00", "2026-12-01 09:30", "TRIAGE", "task.md", "PASS"]]
+    s["work_orders"] = {"WO-01": {"worktree": "/w/wt", "branch": "tempo/total-wo-01", "status": "DONE"}}
+    s["agents"] = {"a1": {"label": "builder", "output": "/w/out.log", "prompt": None, "started": "2026-12-01 10:00"}}
+    s["children"] = {"api": {"folder": str(tmp / "api" / ".tempo" / "T-002"), "stage": "BUILD", "status": "RUNNING",
+                             "pr": None}}
+    url = "https://example.test/acme/widgets/pull/4"
+    s["pr"] = url
+    s["prs"] = [{**tempo_state.pr_entry(url, base="develop"), "main": True}]
+    s["followups"] = [{"id": "F-1", "status": "OPEN", "text": "tidy the test", "after": [url]}]
+    s["decisions"] = [{"at": "2026-12-01 09:05", "kind": "ASK", "question": "q", "choice": "c", "why": "w"}]
+    s["a_later_key"] = {"kept": [1, 2.5, None, True]}
+    return s
+
+
+class Tasks(Case):
+    def test_every_field_is_kept(self):
+        source = rich(self.tmp)
+        events = [{"at": "2026-12-01T09:00:00+01:00", "ev": "init"}, {"at": "2026-12-01T09:30:00+01:00", "ev": "set"}]
+        rows = [{"label": "db", "pid": 0, "stop": "true"}, {"label": "web", "pid": 41, "start": "7"}]
+        self.old(procs=rows, events=events)
+        self.write(self.task / "state.json", source)
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task", lines)
+        got = self.read()
+        self.assertEqual(dict(got), {**source, "waiting": "task.md"})
+        self.assertEqual(tempo_state.events(self.task), events)
+        self.assertEqual(tempo_state.procs(self.task), rows)
+        self.assertEqual(sorted(p.name for p in self.task.iterdir()), [".task"])
+
+    def test_the_write_times_are_those_of_the_files(self):
+        self.old(procs=[{"label": "db", "pid": 0}])
+        self.patch(tempo_state, "STORE_GROUPS", set())
+        before = (tempo_state.read(self.task).written, tempo_state.touched(self.task),
+                  tempo_state.touched(self.task, procs=True))
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks"})
+        self.run_import()
+        after = (self.read().written, tempo_state.touched(self.task), tempo_state.touched(self.task, procs=True))
+        for a, b in zip(before, after):
+            self.assertAlmostEqual(a, b, places=4)
+        self.assertEqual((before[1], before[2]), (WRITTEN + 100, WRITTEN + 200))
+
+    def test_a_claimed_folder_is_a_claim_row(self):
+        self.write(self.task / ".claim", {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 5})
+        self.register(self.task)
+        self.assertIn("IMPORTED: 1 claimed folder", self.run_import())
+        [row] = self.rows("tasks")
+        self.assertEqual(row["status"], tempo_state.CLAIMED)
+        self.assertIsNone(self.read())
+        self.assertIsNotNone(tempo_state.create(self.task, state()))
+        self.assertEqual(self.read()["task"], "T-001")
+        self.assertEqual(len(self.rows("tasks")), 1)
+
+    def test_parents_children_and_the_archive_are_found(self):
+        api = self.checkout("api")
+        self.old(children={"api": {"folder": str(api / ".tempo" / "T-002"), "stage": "BUILD"}})
+        self.old(api / ".tempo" / "T-002", registered=False, parent=str(self.task))
+        self.old(api / ".tempo" / "T-003", registered=False)
+        self.old(self.repo / ".tempo" / "archive" / "T-000", registered=False)
+        self.assertIn("IMPORTED: 4 tasks", self.run_import())
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
+                         [".tempo/T-001", ".tempo/T-002", ".tempo/T-003", ".tempo/archive/T-000"])
+
+    def test_a_checkout_no_record_names_is_found_from_inside_it(self):
+        self.old(registered=False)
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_ended_sessions_are_ended_rows(self):
+        self.old()
+        self.session(self.ended_pid(), [self.task])
+        self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
+        [row] = self.rows("sessions")
+        self.assertIsNotNone(row["ended_at"])
+        self.assertEqual((row["level"], len(self.rows("session_tasks"))), (0, 1))
+        self.assertEqual(tempo_state.sessions(), [])
+
+    def test_nothing_to_import_makes_no_store(self):
+        self.assertEqual(self.run_import(), ["IMPORTED: nothing"])
+        self.assertFalse(self.store.exists())
+
+
+class Markers(Case):
+    def test_each_marker_is_recorded_as_written(self):
+        self.old()
+        self.old(self.repo / ".tempo" / "T-002")
+        self.run_import()
+        for row in self.rows("tasks"):
+            self.assertIsNotNone(row["marked_at"])
+            self.assertEqual((self.repo / row["folder"] / ".task").read_text().strip(), row["uid"])
+
+    def test_a_marker_a_kill_left_out_is_written_by_the_next_run(self):
+        self.old()
+        with self.at("committed", self.kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assertFalse((self.task / ".task").exists())
+        self.run_import()
+        self.assertTrue((self.task / ".task").is_file())
+
+    def kill(self):
+        raise Kill()
+
+
+class References(Case):
+    def test_a_parent_read_before_its_child_names_it(self):
+        child = self.repo / ".tempo" / "T-002"
+        self.old(children={"a": {"folder": str(child), "stage": "BUILD"}})
+        self.old(child, parent=str(self.task))
+        self.run_import()
+        by = {r["folder"]: r for r in self.rows("tasks")}
+        self.assertEqual(by[".tempo/T-002"]["parent_uid"], by[".tempo/T-001"]["uid"])
+        [item] = [r for r in self.rows("task_items") if r["kind"] == "children"]
+        self.assertEqual(json.loads(item["value"])["folder"], {"$task": by[".tempo/T-002"]["uid"]})
+        self.assertAlmostEqual(tempo_db.epoch_seconds(item["updated_at"]), WRITTEN, places=4)
+
+
+class Waits(Case):
+    def test_a_live_session_stops_the_import(self):
+        self.old()
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            before = self.files()
+            stop = self.stopped()
+            self.assertIsInstance(stop, tempo_import.ImportWaits)
+            self.assertEqual(stop.code, 4)
+            [line] = stop.lines
+            self.assertTrue(line.startswith(f"IMPORT WAITS: session pid {pid} "), line)
+            self.assertIn(str(self.task), line)
+            self.assertIn("close it", line)
+            self.assertEqual(self.files(), before)
+            self.assertFalse(self.store.exists())
+        self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
+
+    def test_a_session_file_older_than_the_process_is_no_session(self):
+        self.old()
+        with self.claude() as pid:
+            self.session(pid, [self.task], at=time.time() - 3600)
+            self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
+
+    def test_a_process_that_is_no_claude_is_no_session(self):
+        self.old()
+        self.session(os.getpid(), [self.task])
+        with mock.patch.object(tempo_procs, "is_claude", lambda *a: False):
+            self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
+
+
+class Verify(Case):
+    def patched(self, change):
+        rebuild = tempo_import._rebuild
+
+        def differs(db, uid):
+            built = rebuild(db, uid)
+            change(built)
+            return built
+
+        return mock.patch.object(tempo_import, "_rebuild", differs)
+
+    def test_a_mismatch_rolls_back_and_deletes_nothing(self):
+        self.old(next="go")
+        before = self.files()
+        with self.patched(lambda b: b["state"].update(next="other")):
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        [line] = stop.lines
+        self.assertIn(f"{self.task / 'state.json'}: next", line)
+        self.assertIn(f"db import-files --skip {self.task / 'state.json'}", line)
+        self.assertEqual(self.files(), before)
+        self.assertEqual((self.rows("tasks"), self.backups()), ([], []))
+
+    def test_other_offsets_are_equal(self):
+        self.old()
+
+        def shift(built):
+            built["events"][0]["at"] = "2026-12-01T08:00:00+00:00"
+
+        with self.patched(shift):
+            self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_skip_gets_past_a_mismatch(self):
+        self.old()
+        second = self.old(self.repo / ".tempo" / "T-002", next="go")
+
+        def change(built):
+            if built["state"]["task"] == "T-002":
+                built["state"]["next"] = "other"
+
+        with self.patched(change):
+            self.stopped()
+            lines = self.run_import(skip=[str(second / "state.json")])
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {second / 'state.json'}: skipped by --skip") for x in lines), lines)
+        self.assertTrue((second / "state.json").is_file())
+        self.assertTrue((second / "events.jsonl").is_file())
+        self.assertFalse((self.task / "state.json").exists())
+
+    def test_a_linked_path_is_the_same_folder(self):
+        os.symlink(self.repo, self.tmp / "link")
+        child = self.old(self.repo / ".tempo" / "T-002")
+        self.old(children={"a": {"folder": str(self.tmp / "link" / ".tempo" / "T-002")}})
+        self.run_import()
+        self.assertEqual(self.read()["children"]["a"]["folder"], str(child))
+
+
+class Crash(Case):
+    """A kill at each point: the next run ends with every record once, and no file is gone that no Backup holds."""
+
+    def crash(self, point):
+        self.old(procs=[{"label": "db", "pid": 0}])
+        self.old(self.repo / ".tempo" / "T-002")
+        self.session(self.ended_pid(), [self.task])
+        before = self.files(self.repo / ".tempo", self.cache)
+
+        def kill():
+            raise Kill()
+
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assert_gone(before)
+        self.run_import()
+        self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")), [".tempo/T-001", ".tempo/T-002"])
+        self.assertEqual((len(self.rows("sessions")), len(self.rows("events")), len(self.rows("procs"))), (1, 2, 1))
+        self.assertEqual(sorted(self.files(self.repo / ".tempo", self.cache)),
+                         [str(self.task / ".task"), str(self.repo / ".tempo" / "T-002" / ".task")])
+        self.assert_gone(before)
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+        self.assertEqual({r["state"] for r in self.rows("imported_files")}, {"deleted"})
+
+    def test_after_the_list(self):
+        self.crash("listed")
+
+    def test_after_the_hashes(self):
+        self.crash("hashed")
+
+    def test_inside_the_transaction(self):
+        self.crash("inserted")
+
+    def test_while_the_backup_is_written(self):
+        self.crash("backup-writing")
+
+    def test_after_the_backup(self):
+        self.crash("backed-up")
+
+    def test_after_the_commit(self):
+        self.crash("committed")
+
+    def test_after_a_part_of_the_markers(self):
+        self.crash("marker")
+
+    def test_after_the_flush(self):
+        self.crash("flushed")
+
+    def test_between_two_deletes_of_one_folder(self):
+        self.crash("deleted-one")
+
+
+class Skips(Case):
+    def test_a_file_that_cannot_be_parsed_keeps_its_folder(self):
+        second = self.old(self.repo / ".tempo" / "T-002")
+        self.old()
+        whole = (second / "state.json").read_text()
+        self.write(second / "state.json", whole[:len(whole) // 2])
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {second / 'state.json'}: it is no JSON") for x in lines), lines)
+        self.assertEqual(sorted(p.name for p in second.iterdir()),
+                         [".claim", ".state.lock", "events.jsonl", "state.json", "state.md"])
+        self.assertTrue(any(x.startswith(f"SKIPPED: {second / 'state.json'}: it is no JSON")
+                            for x in tempo_import.status_lines()))
+        self.write(second / "state.json", whole)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertFalse((second / "state.json").exists())
+        self.assertFalse(any(x.startswith("SKIPPED") for x in tempo_import.status_lines()))
+
+    def test_a_file_changed_after_the_commit_is_kept(self):
+        self.old()
+
+        def append():
+            with open(self.task / "events.jsonl", "a") as f:
+                f.write('{"ev": "late"}\n')
+
+        with self.at("committed", append):
+            lines = self.run_import()
+        self.assertIn(f"SKIPPED: {self.task / 'events.jsonl'}: it changed after it was read", lines)
+        self.assertIn("late", (self.task / "events.jsonl").read_text())
+        self.assertFalse((self.task / "state.json").exists())
+
+    def test_a_line_written_while_the_folder_is_deleted_is_kept(self):
+        self.old()
+
+        def append():
+            with open(self.task / "events.jsonl", "a") as f:
+                f.write('{"ev": "late"}\n')
+
+        with self.at("deleted-one", append):
+            self.run_import()
+        self.assertIn("late", (self.task / "events.jsonl").read_text())
+
+    def test_an_unknown_file_and_a_record_that_names_nothing_stay(self):
+        self.old()
+        stray = self.write(self.task / "notes.bin", "x")
+        other = self.write(self.cache / "tasks" / "zz.txt", "x")
+        odd = self.write(self.cache / "sessions" / "read.me", "x")
+        bad = self.write(self.cache / "tasks" / "bad.json", [1])
+        waits = self.write(self.cache / "notify" / "waits" / "w.json", {"dir": str(self.task)})
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"SKIPPED: {bad}: it is no object") for x in lines), lines)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {bad}: it is no object") for x in tempo_import.status_lines()))
+        for path in (stray, other, odd, bad, waits):
+            self.assertTrue(path.exists(), path)
+
+
+class Deletes(Case):
+    def test_exactly_the_old_files_of_tasks_go(self):
+        self.old(procs=[])
+        self.write(self.task / ".procs.lock", "")
+        self.write(self.repo / ".tempo" / ".claim.lock", "")
+        self.session(self.ended_pid(), [self.task])
+        for name in ("task.md", "spec.md", "ticket.json", "decisions.md"):
+            self.write(self.task / name, "kept")
+        for path in ("notify/runner.json", "logs/a.log", "reports/r.md", "usage.json", "fleet/K.json",
+                     "locks/heavy-0.lock"):
+            self.write(self.cache / path, "{}")
+        before = self.files()
+        planned = {line.split(" ", 1)[1] for line in self.run_import(dry_run=True) if line.startswith("DELETE: ")}
+        self.run_import()
+        after = self.files()
+        self.assertEqual({p for p in before if p not in after}, planned)
+        self.assertEqual({Path(p).relative_to(self.repo).as_posix() for p in planned if str(self.repo) in p},
+                         {".tempo/.claim.lock", *(f".tempo/T-001/{n}" for n in (
+                             "state.json", "state.md", "events.jsonl", "procs.json", ".claim", ".state.lock",
+                             ".procs.lock"))})
+        self.assertEqual(sum(1 for p in planned if str(self.cache) in p), 2)
+        self.assertEqual({p: h for p, h in before.items() if p in after}, {p: h for p, h in after.items() if p in before})
+        self.assertEqual([p for p in after if p not in before and Path(p).parent != self.tmp / "machine"],
+                         [str(self.task / ".task")])
+
+
+class DryRun(Case):
+    def listing(self):
+        return {str(p): sha(p) if p.is_file() else None for p in self.tmp.rglob("*") if p.name != "claude"}
+
+    def test_reports_a_mismatch_and_changes_nothing(self):
+        self.old(next="go")
+        before = self.listing()
+        rebuild = tempo_import._rebuild
+
+        def differs(db, uid):
+            built = rebuild(db, uid)
+            built["state"]["next"] = "other"
+            return built
+
+        with mock.patch.object(tempo_import, "_rebuild", differs):
+            stop = self.stopped(dry_run=True)
+        self.assertEqual(stop.code, 5)
+        self.assertTrue(any(f"{self.task / 'state.json'}: next" in x for x in stop.lines), stop.lines)
+        self.assertTrue(any(x == f"DELETE: {self.task / 'state.json'}" for x in stop.lines), stop.lines)
+        self.assertEqual(self.listing(), before)
+
+    def test_names_live_sessions_and_goes_on(self):
+        self.old()
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            before = self.listing()
+            lines = self.run_import(dry_run=True)
+            self.assertTrue(any(x.startswith(f"IMPORT WAITS: session pid {pid} ") for x in lines), lines)
+            self.assertIn(f"DELETE: {self.task / 'state.json'}", lines)
+            self.assertEqual(self.listing(), before)
+
+    def test_an_older_store_is_only_read(self):
+        self.old()
+        self.run_import()
+        self.old(self.repo / ".tempo" / "T-002")
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("UPDATE tasks SET label = 'T-001'")
+            con.commit()
+            before = (sha(self.store), sha(f"{self.store}-wal"))
+            later = tempo_db.Migration(2, ("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT ''",), False)
+            with mock.patch.multiple(tempo_db, MIGRATIONS=[*tempo_db.MIGRATIONS, later], SCHEMA=2):
+                self.assertTrue(any(x.startswith("DELETE: ") for x in self.run_import(dry_run=True)))
+            self.assertEqual((sha(self.store), sha(f"{self.store}-wal")), before)
+
+    def test_runs_from_a_checkout(self):
+        self.old()
+        os.environ.pop("TEMPO_CHECKOUT_STORE")
+        before = self.listing()
+        with mock.patch.object(tempo_state.tempo_db.tempo_python, "checkout", lambda leases=False: self.tmp):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(tempo_state.main(["db", "import-files", "--dry-run"]), 0)
+        self.assertIn("DELETE: ", out.getvalue())
+        self.assertEqual(self.listing(), before)
+
+
+class Command(Case):
+    """`db import-files` as the command line gives it, with the exit codes."""
+
+    scoped = True
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tempo_state.main(["db", *args])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_the_exit_codes_and_the_status(self):
+        self.old()
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            code, out = self.main("import-files")
+            self.assertEqual((code, out.startswith("IMPORT WAITS: ")), (4, True), out)
+        code, out = self.main("import-files")
+        self.assertEqual(code, 0, out)
+        self.assertIn("IMPORTED: 1 task", out)
+        code, out = self.main("status")
+        self.assertEqual(code, 0, out)
+        self.assertIn("IMPORTED GROUPS: tasks at ", out)
+        [backup] = self.backups()
+        self.assertIn(f"BACKUP: {backup}: group tasks", out)
+
+
+class Isolation(Case):
+    scoped = True
+
+    def test_only_the_cache_and_the_folders_it_names_are_read(self):
+        self.old()
+        other = self.old(self.repo / ".tempo" / "T-002", registered=False)
+        before = self.files(other)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertEqual(self.files(other), before)
+
+    def test_a_live_session_of_the_machine_that_lists_a_folder_is_waited_for(self):
+        self.old()
+        home = Path(os.environ["HOME"]) / ".cache" / "tempo" / "sessions"
+        with self.claude() as pid:
+            self.write(home / f"{pid}.json", [str(self.task)], time.time())
+            self.assertIsInstance(self.stopped(), tempo_import.ImportWaits)
+
+    def test_a_checkout_is_refused(self):
+        self.old()
+        os.environ.pop("TEMPO_CACHE")
+        before = self.files()
+        with mock.patch.object(tempo_db.tempo_python, "checkout", lambda leases=False: self.tmp):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(tempo_state.main(["db", "import-files"]), 5)
+        self.assertIn(str(self.tmp), err.getvalue())
+        self.assertIn("git checkout", err.getvalue())
+        self.assertEqual(self.files(), before)
+
+    def test_a_group_not_switched_is_refused(self):
+        self.old()
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        self.patch(tempo_state, "STORE_GROUPS", set())
+        before = self.files()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(tempo_state.main(["db", "import-files"]), 5)
+        self.assertIn("the group tasks does not use the store yet", err.getvalue())
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.rows("tasks"), [])
+
+
+class Race(Case):
+    def test_two_first_runs(self):
+        self.old()
+        self.old(self.repo / ".tempo" / "T-002")
+        meet = threading.Barrier(2)
+        seen = threading.local()
+
+        def hit(point):
+            if point == "hashed" and not getattr(seen, "met", False):
+                seen.met = True
+                meet.wait(30)
+
+        out = []
+
+        def first():
+            try:
+                out.append(self.run_import())
+            except BaseException as e:  # shown by the assertion below
+                out.append(e)
+
+        with mock.patch.object(tempo_import, "_at", hit):
+            threads = [threading.Thread(target=first) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
+        self.assertEqual([type(x) for x in out], [list, list], out)
+        self.assertEqual(len(self.rows("tasks")), 2)
+        self.assertEqual(len(self.rows("events")), 2)
+        self.assertEqual(self.files(self.repo / ".tempo").keys(),
+                         {str(self.task / ".task"), str(self.repo / ".tempo" / "T-002" / ".task")})
+
+    def test_the_import_waits_longer_than_an_ordinary_write(self):
+        self.old()
+        limits, real = [], tempo_db.open_backend
+
+        def opened(settings, limit=30.0):
+            limits.append(limit)
+            return real(settings, limit)
+
+        with mock.patch.object(tempo_db, "open_backend", opened):
+            self.run_import()
+        self.assertEqual(limits[0], 300)
+
+
+class OldPluginLater(Case):
+    def test_new_tasks_are_added_and_known_ones_stay_as_the_store_has_them(self):
+        self.old(next="from the start")
+        self.run_import()
+        self.assertIsNone(tempo_import.old_files_warning())
+        later = self.old(self.repo / ".tempo" / "T-009")
+        self.write(self.task / "state.json", state(next="written by the older plugin"))
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            warning = tempo_import.old_files_warning()
+            self.assertTrue(warning.startswith("WARN: OLD FILES: "), warning)
+            self.assertIn(f"close the session with pid {pid}", warning)
+            self.assertIn("db import-files", warning)
+            self.assertEqual(self.read()["next"], "from the start")
+        lines = self.run_import()
+        self.assertIn(f"CONFLICT: {self.task}", lines)
+        self.assertTrue(any(x.startswith("IMPORTED: 1 task") for x in lines), lines)
+        self.assertEqual(self.read()["next"], "from the start")
+        self.assertTrue((self.task / "state.json").is_file())
+        self.assertEqual(self.read(later)["task"], "T-009")
+        self.assertFalse((later / "state.json").exists())
+        self.assertIsNone(tempo_import.old_files_warning())
+
+
+RENDERED = """# Task State: T-007
+Flow: BUG · Lane: M · Mode: FULL · Autopilot: ON · Critical · Owner: orchestrator
+Rendered by tempo_state.py from state.json. Do not edit.
+
+## 1 Task
+- The total is wrong
+- Started: 2026-12-01 09:00
+- Base branch: develop at abc1234
+- Task branch: tempo/total
+- Parent: NIL
+- Draft PR: yes (no CI-WAIT; GATE-PR waits on Jorge)
+- Pull request: https://example.test/acme/widgets/pull/4
+- Pull request (also): https://example.test/acme/api/pull/9 | repo acme/api | base develop | OPEN | depends on https://example.test/acme/widgets/pull/4
+- Follow-up F-1 [OPEN] after https://example.test/acme/widgets/pull/4 merges: tidy the test
+- Follow-up F-2 [DROPPED]: rename it (dropped: not needed)
+- Ticket sync: start at 2026-12-01 09:05
+
+## 2 Stage
+- Current: BUILD
+- Status: WAITING-ON-JORGE
+
+## 3 Stage log
+- 2026-12-01 09:00 → 09:30 (30 min) | TRIAGE | task.md | PASS
+- 2026-12-01 09:40 | SPEC | spec.md | PASS
+- 2026-12-01 09:45 | SPEC | GATE GATE-SPEC | Jorge: go on
+
+## 4 Loop counters
+- Review rounds: 1 of 3. Extensions: 1
+- QA rounds: 1 of 3
+- Document re-issues: 1
+- CI rounds: 1 of 2
+
+## 5 Work orders
+- WO-01 | /w/wt | tempo/total-wo-01 | DONE
+
+## 6 Waiting on Jorge
+- state.md
+
+## 7 Next action
+- wait for the answer
+
+## 8 Agents in flight
+- a1 | builder | /w/out.log | NIL | started 2026-12-01 10:00
+
+## 9 Child tasks
+- api | /w/api/.tempo/T-002 | BUILD | RUNNING | NIL
+- web | /w/web/.tempo/T-003 | DROPPED | TBD | NIL
+"""
+
+BEFORE_0_3 = """TASK STATE T-008
+FLOW: FEATURE
+1.1 Show the saved total.
+1.2 Started: 2026-01-02 10:00.
+1.3 Base branch: main at abc1234.
+LANE: S
+Current: BUILD
+Status: RUNNING
+4.1 2026-01-02 11:00 | TRIAGE | task.md | PASS
+Review rounds: 1 of 3
+Extensions: 2
+QA rounds: 0 of 3
+6.1 WO-01 | /w/wt | tempo/x | DONE
+7.1 NIL
+8.1 build the rest
+"""
+
+
+class FromStateMd(Case):
+    def test_the_layout_0_53_1_renders(self):
+        folder = self.repo / ".tempo" / "T-007"
+        self.write(folder / "state.md", RENDERED)
+        self.register(folder)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        got = self.read(folder)
+        self.assertEqual((got["task"], got["flow"], got["lane"], got["stage"], got["status"], got["next"]),
+                         ("T-007", "BUG", "M", "BUILD", "WAITING-ON-JORGE", "wait for the answer"))
+        self.assertEqual(got["waiting"], "task.md")
+        self.assertEqual(got["log"], [["2026-12-01 09:00", "2026-12-01 09:30", "TRIAGE", "task.md", "PASS"],
+                                      ["2026-12-01 09:40", "SPEC", "spec.md", "PASS"]])
+        self.assertEqual(got["gates"][0]["gate"], "GATE-SPEC")
+        self.assertEqual((got["counters"]["review"], got["counters"]["qa"], got["counters"]["reissue"],
+                          got["counters"]["ci_limit"]), (1, 1, 1, 2))
+        self.assertEqual(got["work_orders"]["WO-01"]["status"], "DONE")
+        self.assertEqual(got["agents"]["a1"]["output"], "/w/out.log")
+        self.assertEqual([got["children"][k].get("dropped", False) for k in ("api", "web")], [False, True])
+        self.assertEqual([p["url"][-1] for p in got["prs"]], ["4", "9"])
+        self.assertEqual([(f["id"], f["status"]) for f in got["followups"]], [("F-1", "OPEN"), ("F-2", "DROPPED")])
+        again = tempo_state.render(dict(got))
+        self.assertEqual(again.replace("- task.md", "- state.md"), RENDERED)
+        self.assertFalse((folder / "state.md").exists())
+
+    def test_the_layout_before_0_3_0(self):
+        self.write(self.task / "state.md", BEFORE_0_3)
+        self.register(self.task)
+        self.run_import()
+        got = self.read()
+        self.assertEqual((got["task"], got["stage"], got["status"], got["next"], got["lane"]),
+                         ("T-008", "BUILD", "RUNNING", "build the rest", "S"))
+        self.assertEqual(got["log"], [["2026-01-02 11:00", "TRIAGE", "task.md", "PASS"]])
+        self.assertEqual(got["work_orders"]["WO-01"]["branch"], "tempo/x")
+
+    def test_a_state_md_tempo_did_not_write_is_left_alone(self):
+        path = self.write(self.task / "state.md", "# Notes\n")
+        self.register(self.task)
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"SKIPPED: {path}: it is no state.md") for x in lines), lines)
+        self.assertEqual(path.read_text(), "# Notes\n")
+        self.assertEqual(self.rows("tasks"), [])
+
+
+class Backup(Case):
+    def setUp(self):
+        super().setUp()
+        self.old(procs=[{"label": "db", "pid": 0}])
+        self.session(self.ended_pid(), [self.task])
+        self.before = self.files(self.repo / ".tempo", self.cache)
+
+    def test_under_tempo_cache(self):
+        self.scope()
+        self.old(self.repo / ".tempo" / "T-002")  # T-001 is this machine's own task, and so is skipped
+        self.run_import()
+        [backup] = self.backups()
+        self.assertEqual(backup.parent, self.cache)
+        self.assertTrue(any(f"BACKUP: {backup}: " in x for x in tempo_import.status_lines()))
+
+    def test_holds_every_deleted_file(self):
+        self.assertEqual({str(p) for p in tempo_import.old_files("tasks")}, set(self.before))
+        self.assertTrue(tempo_import.pending("tasks"))
+        self.run_import()
+        self.assertEqual((tempo_import.old_files("tasks"), tempo_import.pending("tasks")), ([], False))
+        self.assertEqual(self.members(), {arc(p): h for p, h in self.before.items()})
+        [backup] = self.backups()
+        self.assertRegex(backup.name, r"\Atempo\.db\.import-tasks-\d{8}-[0-9a-f]{12}\.tar\.gz\Z")
+
+    def test_mode_and_flush_before_the_first_delete(self):
+        calls = []
+        flush, unlink = tempo_os.flush, tempo_import._unlink_old
+
+        def flushed(fd):
+            calls.append(("flush", os.fstat(fd).st_ino))
+            flush(fd)
+
+        def deleted(path, hash_):
+            calls.append(("delete", path))
+            return unlink(path, hash_)
+
+        with mock.patch.object(tempo_os, "flush", flushed), mock.patch.object(tempo_import, "_unlink_old", deleted):
+            self.run_import()
+        [backup] = self.backups()
+        if os.name != "nt":
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        first = next(i for i, c in enumerate(calls) if c[0] == "delete")
+        before = {c[1] for c in calls[:first]}
+        for path in (backup, self.task / ".task", self.store):
+            self.assertIn(path.stat().st_ino, before, path)
+
+    def fails(self, patch):
+        with patch:
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        self.assertTrue(stop.lines[-1].startswith("BACKUP FAILED: "), stop.lines)
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), self.before)
+        self.assertEqual((self.rows("tasks"), self.rows("imported_files"), self.backups()), ([], [], []))
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+
+    def test_a_failed_write_changes_nothing(self):
+        self.fails(mock.patch.object(tarfile.TarFile, "addfile", side_effect=OSError(28, "No space left on device")))
+
+    def test_a_failed_flush_changes_nothing(self):
+        self.fails(mock.patch.object(tempo_os, "flush", side_effect=OSError(5, "I/O error")))
+
+    def test_a_damaged_copy_changes_nothing(self):
+        def damage():
+            [part] = self.store.parent.glob("*.part")
+            part.write_bytes(part.read_bytes()[:40])
+
+        holds = tempo_import._holds_exactly
+
+        def damaged(path, files):
+            if str(path).endswith(".part"):
+                damage()
+            return holds(path, files)
+
+        self.fails(mock.patch.object(tempo_import, "_holds_exactly", damaged))
+
+    def killed(self, point):
+        def kill():
+            raise Kill()
+
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assert_gone(self.before)
+        self.run_import()
+        self.assert_gone(self.before)
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+        self.assertFalse((self.task / "state.json").exists())
+
+    def test_killed_while_it_writes_the_backup(self):
+        self.killed("backup-writing")
+
+    def test_killed_after_the_backup_and_before_the_commit(self):
+        self.killed("backed-up")
+
+    def test_killed_between_commit_and_deletion(self):
+        self.killed("committed")
+
+    def test_killed_during_the_deletion(self):
+        self.killed("deleted-one")
+
+    def interrupted(self):
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+
+    def test_a_lost_backup_is_made_again_before_deleting(self):
+        for damage in (os.remove, lambda p: Path(p).write_bytes(b"not a tar")):
+            with self.subTest(damage=damage):
+                self.setUp()
+                self.interrupted()
+                [backup] = self.backups()
+                damage(backup)
+                self.run_import()
+                self.assertFalse((self.task / "state.json").exists())
+                sound = [b for b in self.backups() if b.stat().st_size > 20]
+                self.assertEqual(len(sound), 1)
+                with tarfile.open(sound[0]) as tar:
+                    self.assertEqual(sorted(tar.getnames()), sorted(map(arc, self.before)))
+
+    def test_no_backup_again_means_no_deletion(self):
+        self.interrupted()
+        [backup] = self.backups()
+        backup.unlink()
+        with mock.patch.object(tarfile.TarFile, "addfile", side_effect=OSError(28, "No space left on device")):
+            lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"WARN: BACKUP: {backup}: ") for x in lines), lines)
+        self.assertEqual({p: h for p, h in self.files(self.repo / ".tempo", self.cache).items()
+                          if not p.endswith(".task")}, self.before)
+        self.run_import()
+        self.assertFalse((self.task / "state.json").exists())
+        self.assert_gone(self.before)
+
+    def test_a_second_run_makes_none(self):
+        self.run_import()
+        made = self.backups()
+        self.assertEqual(self.run_import(), ["IMPORTED: nothing"])
+        self.assertEqual(self.backups(), made)
+
+    def test_status_names_them(self):
+        self.run_import()
+        [backup] = self.backups()
+        stray = backup.with_name("tempo.db.import-tasks-20260101-000000000000.tar.gz")
+        shutil.copy(backup, stray)
+        lines = [x for x in tempo_import.status_lines() if x.startswith("BACKUP: ")]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn(f"BACKUP: {backup}: group tasks, ", lines[0])
+        self.assertIn(f"{backup.stat().st_size} bytes, {len(self.before)} files", lines[0])
+        self.assertIn("recorded by no import", lines[1])
+        backup.unlink()
+        self.assertTrue(any(str(backup) in x and x.endswith(", gone") for x in tempo_import.status_lines()))
+
+    def test_extracted_files_change_no_row(self):
+        self.run_import()
+        rows = self.rows("tasks")
+        [backup] = self.backups()
+        with tarfile.open(backup) as tar:
+            self.assertTrue(all(("/" + n).startswith(str(self.tmp)) for n in tar.getnames()))
+            tar.extractall("/")
+        for path, hash_ in self.before.items():
+            self.assertEqual(sha(path), hash_)
+        self.assertTrue(tempo_import.old_files_warning().startswith("WARN: OLD FILES: "))
+        self.assertEqual(self.rows("tasks"), rows)
+        self.assertIn(f"CONFLICT: {self.task}", self.run_import())
+        self.assertEqual(self.rows("tasks"), rows)
+        self.assertTrue(backup.is_file())
+
+
+class AllGroups(Case):
+    """A second group of the test's own stands for a later one."""
+
+    def second(self, plan):
+        self.patch(tempo_import, "GROUPS", ("tasks", "extra"))
+        patch = mock.patch.dict(tempo_import._PLANS, {"extra": plan})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_mismatch_in_a_later_group_changes_nothing(self):
+        self.old()
+
+        def plan(db, world, keys, held):
+            result = tempo_import._Result()
+            result.mismatches.append((self.tmp / "extra.json", "status"))
+            return result
+
+        self.second(plan)
+        before = self.files()
+        stop = self.stopped()
+        self.assertIn(f"{self.tmp / 'extra.json'}: status", "\n".join(stop.lines))
+        self.assertEqual(self.files(), before)
+        self.assertEqual((self.rows("tasks"), self.backups()), ([], []))
+        self.assertFalse((self.task / ".task").exists())
+
+    def test_a_file_changed_after_the_comparison(self):
+        self.old()
+        compared = []
+        compare = tempo_import._compare
+
+        def counted(groups, skip):
+            compared.append(groups)
+            return compare(groups, skip)
+
+        self.patch(tempo_import, "_compare", counted)
+        with self.at("compared", lambda: self.write(self.task / "state.json", state(next="newer"))):
+            self.run_import()
+        self.assertEqual(len(compared), 2)
+        self.assertEqual(self.read()["next"], "newer")
+
+    def test_a_file_changed_before_a_later_groups_transaction_is_kept(self):
+        self.old()
+        self.second(lambda db, world, keys, held: tempo_import._Result())
+        calls = []
+
+        def change():
+            calls.append(1)
+            if len(calls) == 2:
+                self.write(self.task / "state.json", state(next="newer"))
+
+        with self.at("before-group", change, times=2):
+            self.run_import()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("newer", (self.task / "state.json").read_text())
+
+    def test_a_second_first_run_starts_over(self):
+        self.old()
+        plan = tempo_import._PLANS["tasks"]
+        inside = []
+
+        def overtaken(db, world, keys, held):
+            if not inside:
+                inside.append(1)
+                thread = threading.Thread(target=self.run_import)
+                thread.start()
+                thread.join(60)
+                result = plan(db, world, keys, held)
+                result.mismatches.append((self.task / "state.json", "next"))
+                return result
+            return plan(db, world, keys, held)
+
+        patch = mock.patch.dict(tempo_import._PLANS, {"tasks": overtaken})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.assertEqual(self.run_import(), ["IMPORTED: nothing"])
+        self.assertEqual(len(self.rows("tasks")), 1)
+
+    def test_a_group_without_code_is_named(self):
+        self.old()
+        record = self.write(self.cache / "fleet" / "K.json", {"key": "K", "task_dir": str(self.task)})
+        line = "NOT COMPARED: fleet: 1 old files, this version does not import them yet"
+        self.assertIn(line, self.run_import(dry_run=True))
+        self.assertIn(line, self.run_import())
+        self.assertTrue(record.is_file())
+
+
+class Safe(Case):
+    def test_a_folder_is_one_unit(self):
+        for name in ("state.json", "events.jsonl", "procs.json"):
+            with self.subTest(name):
+                self.setUp()
+                self.old(procs=[])
+                good = (self.task / name).read_bytes()
+                (self.task / name).write_bytes(b'[{"label"' if name == "procs.json" else b"\xff{")
+                before = self.files(self.task)
+                lines = self.run_import()
+                if name == "events.jsonl":  # a broken line, not a broken file
+                    self.assertIn("IMPORTED: 1 task", lines)
+                    continue
+                self.assertEqual(self.files(self.task), before)
+                self.assertEqual(self.rows("tasks"), [])
+                self.assertEqual(sum(1 for x in lines if x.startswith(f"SKIPPED: {self.task}")), len(before) - 1)
+                (self.task / name).write_bytes(good)
+                self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a file this user cannot read")
+    def test_an_event_file_that_cannot_be_read_keeps_the_folder(self):
+        self.old()
+        os.chmod(self.task / "events.jsonl", 0)
+        self.addCleanup(lambda: (self.task / "events.jsonl").exists() and os.chmod(self.task / "events.jsonl", 0o600))
+        self.run_import()
+        self.assertEqual(self.rows("tasks"), [])
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def test_skip_of_events_or_procs(self):
+        for name in ("events.jsonl", "procs.json"):
+            with self.subTest(name):
+                self.setUp()
+                self.old(procs=[])
+                (self.task / name).write_bytes(b"\xff" if name == "procs.json" else b'{"n": 1e999}\n')
+                self.assertEqual(self.run_import()[-1], "IMPORTED: nothing")
+                lines = self.run_import(skip=[str(self.task / name)])
+                self.assertIn("IMPORTED: 1 task", lines)
+                self.assertEqual(sorted(p.name for p in self.task.iterdir()), [".task", name])
+                self.assertTrue(any(x.startswith(f"SKIPPED: {self.task / name}: ")
+                                    for x in tempo_import.status_lines()))
+
+    def test_a_line_that_is_no_event(self):
+        self.old()
+        self.write(self.task / "events.jsonl", '{"ev": "a"}\nnot json\n[1]\n\n{"ev": "b"}\n')
+        whole = sha(self.task / "events.jsonl")
+        lines = self.run_import()
+        for number in (2, 3):
+            self.assertTrue(any(f"line {number} is no JSON object" in x for x in lines), lines)
+        self.assertEqual([e["ev"] for e in tempo_state.events(self.task)], ["a", "b"])
+        self.assertEqual(self.members()[arc(self.task / "events.jsonl")], whole)
+
+    def test_a_worktrees_own_task(self):
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "start")
+        self.old()
+        self.run_import()
+        tree = self.tmp / "tree"
+        git(self.repo, "worktree", "add", "-q", str(tree))
+        own = self.old(tree / ".tempo" / "T-001", registered=False, next="the worktree's")
+        self.assertIsNone(tempo_state.read(own))
+        self.assertIsNone(tempo_state.change(own, lambda s: s.update(next="x")))
+        self.assertEqual(self.read()["next"], None)
+        self.register(own)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertEqual((tempo_state.read(own)["next"], self.read()["next"]), ("the worktree's", None))
+
+    def test_no_marker_no_deletion(self):
+        self.old()
+        with mock.patch.object(tempo_state, "_write_marker", side_effect=tempo_db.StoreError("disk full")):
+            lines = self.run_import()
+        self.assertEqual(sum(1 for x in lines if x.startswith(f"WARN: {self.task}: its Marker")), 1, lines)
+        self.assertTrue((self.task / "state.json").is_file())
+        self.run_import()
+        self.assertEqual([p.name for p in self.task.iterdir()], [".task"])
+        self.assertEqual(len(self.rows("tasks")), 1)
+
+    def test_a_folder_that_is_gone(self):
+        gone = self.repo / ".tempo" / "T-002"
+        away = self.tmp / "disk" / "repo" / ".tempo" / "T-003"
+        records = [self.register(gone), self.register(away)]
+        self.old()
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"SKIPPED: {gone}: the task folder is gone") for x in lines), lines)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {away}: its checkout or disk is not there") for x in lines), lines)
+        self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-001"])
+        for record in records:
+            self.assertFalse(record.exists())
+            self.assertIn(arc(record), self.members())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a folder this user cannot enter")
+    def test_a_folder_that_may_not_be_entered(self):
+        folder = self.old()
+        record = next((self.cache / "tasks").glob("*.json"))
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        lines = self.run_import()
+        os.chmod(folder, 0o700)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {folder}: the folder may not be entered") for x in lines), lines)
+        self.assertEqual(self.rows("tasks"), [])
+        self.assertTrue(record.is_file())
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_values_the_store_cannot_hold(self):
+        cases = {"surrogate": '{"next": "\\ud800"}', "integer": '{"wait_seq": 18446744073709551616}',
+                 "infinite": '{"next": NaN}', "nul": '{"parent": "a\\u0000b"}', "deep": "[" * 100000}
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.old()
+                self.write(self.task / "state.json", text)
+                before = self.files(self.task)
+                lines = self.run_import()
+                self.assertTrue(any(x.startswith(f"SKIPPED: {self.task / 'state.json'}: ") for x in lines), lines)
+                self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
+
+    def test_files_changed_before_the_commit(self):
+        self.old()
+        with self.at("backed-up", lambda: self.write(self.task / "state.json", state(next="newer"))):
+            self.run_import()
+        self.assertEqual(self.read()["next"], "newer")
+        self.assertEqual(len(self.rows("tasks")), 1)
+
+    def test_a_file_that_keeps_changing_is_skipped(self):
+        self.old()
+        self.old(self.repo / ".tempo" / "T-002")
+        count = []
+
+        def change():
+            count.append(1)
+            self.write(self.task / "state.json", state(next=f"n{len(count)}"))
+
+        with self.at("backed-up", change, times=99):
+            lines = self.run_import()
+        self.assertEqual(len(count), 5)
+        self.assertTrue(any(x.startswith(f"SKIPPED: {self.task / 'state.json'}: it changed") for x in lines), lines)
+        self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-002"])
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def test_a_folder_that_gets_a_new_file_while_it_is_held_ends_the_run(self):
+        self.old()
+        self.write(self.task / "state.json", "{")
+        self.old(self.repo / ".tempo" / "T-002")
+        with self.at("backed-up", lambda: self.write(self.task / "procs.json", []), times=99):
+            self.assertIn("IMPORTED: 1 task", self.run_import())
+
+    def test_a_linked_tempo_folder_stays_in_its_checkout(self):
+        kept = self.tmp / "elsewhere"
+        kept.mkdir()
+        os.symlink(kept, self.repo / ".tempo")
+        self.old(registered=False)
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 1 task", self.run_import())
+        self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-001"])
+        self.assertEqual(self.read()["task"], "T-001")
+
+    def test_a_store_that_cannot_take_the_rows_changes_nothing(self):
+        self.old()
+        before = self.files()
+        with mock.patch.object(tempo_state, "_claim_refs", side_effect=tempo_db.StoreError("database is full")):
+            with self.assertRaises(tempo_db.StoreError):
+                self.run_import()
+        self.assertEqual(self.files(), before)
+
+    def test_the_machines_task_under_a_cache(self):
+        self.scope()
+        self.old()
+        home = Path(os.environ["HOME"]) / ".cache" / "tempo" / "tasks"
+        self.write(home / "a.json", {"dir": str(self.task), "task": "T-001"})
+        record = next((self.cache / "tasks").glob("*.json"))
+        before = self.files(self.task)
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"SKIPPED: {self.task}: ") and "without TEMPO_CACHE" in x for x in lines), lines)
+        self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
+        self.assertTrue(record.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1637 @@
+#!/usr/bin/env python3
+"""Move control state from the old files into the store, once per import group. A private part of tempo_state.py.
+
+One run: list the files, wait for older processes, compare every group that is not imported yet in a copy of the store,
+then per group one transaction that inserts, compares, saves a Backup of the files and records each of them, and last
+the deletion of exactly the files recorded that way, once their Backup is checked again. A kill at any point leaves what
+the next run finishes.
+
+This is the only code that deletes what a person's tasks were kept in. A file is deleted only by `_unlink_old`, only
+when `imported_files` names it with the hash it still has, and only with a Backup that holds it.
+"""
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+import tempo_db
+import tempo_os
+import tempo_procs
+import tempo_state
+from tempo_db import StoreError
+
+GROUPS = ("tasks",)  # the groups this version imports, in the order of the import
+# the files under the cache of the groups that are not in GROUPS yet: only to name them, never to read or delete them
+LATER = {
+    "fleet": ("usage.json", "usage.lock", "fleet/*.json", "fleet/*.lock", "fleet/ledger.tsv", "fleet/usd/*",
+              "fleet/watcher*.state"),
+    "campaign": ("campaigns/*/campaign.json", "campaigns/*/*.lock", "campaigns/watch*.lock",
+                 "campaigns/watcher*.state"),
+    "notify": ("notify/waits/*", "notify/digest.json", "notify/held.json", "notify/digest.lock"),
+    "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
+}
+LIMIT = 300.0  # seconds an import waits for the store: a second first run waits for the whole of the first
+DATA = ("state.json", "state.md", "events.jsonl", "procs.json", ".claim")  # what makes a folder one with old files
+LOCKS = (".state.lock", ".procs.lock")
+CLAIM_LOCK = ".claim.lock"
+BACKUP_PREFIX = "tempo.db.import-"
+SKIPPABLE = ("events.jsonl", "procs.json", "state.md", ".claim")  # a task can be imported without one of these
+_TIMED = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)")
+
+
+class Stopped(StoreError):
+    """The import ends without doing all of its work. `lines`: what to print; `code`: the exit code."""
+    code = 5
+
+    def __init__(self, lines):
+        super().__init__("\n".join(lines))
+        self.lines = list(lines)
+
+
+class ImportWaits(Stopped):
+    """An older process is running: nothing was changed."""
+    code = 4
+
+
+class _Changed(Exception):
+    """A file of `folder` changed, came or went after it was read. None: the folder of no task."""
+
+    def __init__(self, folder):
+        super().__init__(folder)
+        self.folder = folder
+
+
+class _Unfit(Exception):
+    """The store cannot take what a task folder holds."""
+
+    def __init__(self, folder, why):
+        super().__init__(why)
+        self.folder, self.why = folder, why
+
+
+def _at(point):
+    """A step of an import is done. The tests of a kill, a change or a fault act here."""
+
+
+def _shown(text):
+    return tempo_db.shown(str(text))
+
+
+def _command(*more):
+    """`db import-files` as a person can paste it, with the arguments `more`."""
+    python = sys.executable if tempo_os.WINDOWS else "python3"
+    words = [python, str(Path(tempo_state.__file__).resolve()), "db", "import-files", *more]
+    return " | ".join(line if not tempo_os.WINDOWS else f"{shell}: {line}"
+                      for shell, line in tempo_os.command_lines(words))
+
+
+# ---------- what is on disk ----------
+
+def _cache():
+    return Path(tempo_procs.HOME_CACHE)
+
+
+def _home_cache():
+    return Path.home() / ".cache" / "tempo"
+
+
+def _scoped():
+    return bool(os.environ.get("TEMPO_CACHE"))
+
+
+def holds_old(dir):
+    """Whether the folder holds old task files. A folder that may not be entered counts as one that does."""
+    for name in DATA:
+        try:
+            os.lstat(Path(dir) / name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+class _File:
+    """One old file as it was read once: its bytes, hash and write time, or why it cannot be read."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = self.hash = self.error = None
+        self.mtime = 0.0
+        try:
+            fd, self.mtime = tempo_state._open_within(self.path, self.path.parent)
+            with open(fd, "rb") as f:
+                self.data = f.read()
+            self.hash = hashlib.sha256(self.data).hexdigest()
+        except OSError as e:
+            self.error = f"it cannot be read: {e.strerror or e}"
+
+
+def _hash(path):
+    """The hash of a file as it is now, None when it is gone or cannot be read."""
+    return _File(path).hash
+
+
+def _unstorable(value):
+    """Why the store cannot hold `value`, None when it can."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return "it holds half of a surrogate pair"
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return "it holds a number that is no finite one"
+    elif isinstance(value, int):
+        if not -2 ** 63 <= value < 2 ** 63:
+            return "it holds an integer of more than 64 bits"
+    elif isinstance(value, dict):
+        return next(filter(None, (_unstorable(x) for pair in value.items() for x in pair)), None)
+    elif isinstance(value, list):
+        return next(filter(None, map(_unstorable, value)), None)
+    return None
+
+
+def _parsed(text):
+    """(value, None) of a JSON text the store can hold, else (None, why)."""
+    try:
+        value = json.loads(text)
+        why = _unstorable(value)
+    except RecursionError:
+        return None, "it is nested too deeply"
+    except ValueError as e:
+        return None, f"it is no JSON: {e}"
+    return (None, why) if why else (value, None)
+
+
+def _json_file(found, shape, what):
+    """(value, None) of a file that holds JSON of the type `shape`, else (None, why)."""
+    if found.error:
+        return None, found.error
+    try:
+        text = found.data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "it is no UTF-8"
+    value, why = _parsed(text)
+    if not why and not isinstance(value, shape):
+        why = f"it is no {what}"
+    return (None, why) if why else (value, None)
+
+
+def _local(seconds):
+    return dt.datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
+
+
+def _events(found):
+    """(events, numbers of the lines that are none, why the whole file cannot be taken)."""
+    if found.error:
+        return [], [], found.error
+    events, bad = [], []
+    for number, line in enumerate(found.data.split(b"\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            bad.append(number)
+            continue
+        if not isinstance(value, dict):
+            bad.append(number)
+            continue
+        why = _unstorable(value)
+        if why:
+            return [], [], f"line {number}: {why}"
+        events.append(value)
+    return events, bad, None
+
+
+def _procs(found):
+    rows, why = _json_file(found, list, "list")
+    if why:
+        return [], why
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("label"), (str, type(None))):
+            return [], "it holds a row that is no process"
+    return rows, None
+
+
+def _from_render(text, name, mtime):
+    """The state of a state.md in the layout `render` writes."""
+    lines = text.split("\n")
+    title = re.match(r"# Task State: (.*)$", lines[0])
+    sections, current = {}, None
+    for line in lines[1:]:
+        heading = re.match(r"## (\d+) ", line)
+        if heading:
+            current = sections.setdefault(int(heading.group(1)), [])
+        elif current is None:
+            sections.setdefault(0, []).append(line)
+        elif line.startswith("- "):
+            current.append(line[2:])
+        elif current and line:
+            current[-1] += "\n" + line
+
+    def items(n):
+        return [x for x in sections.get(n, []) if x != "NIL"]
+
+    def value(n, pattern, default=None):
+        for item in items(n):
+            m = re.match(pattern, item, re.S)
+            if m:
+                return m.group(1).strip()
+        return default
+
+    def none(x):
+        return None if x in (None, "NIL", "TBD") else x
+
+    head = (sections.get(0) or [""])[0].split(" · ")
+    flags = {part.split(": ", 1)[0]: (part.split(": ", 1) + [""])[1] for part in head}
+    s = tempo_state.new_state(title.group(1).strip() if title else name, flags.get("Flow", "FEATURE"),
+                              (items(1) or ["Task"])[0], "NIL", "NIL", mode=flags.get("Mode", "FULL"))
+    s["lane"] = none(flags.get("Lane"))
+    s["autopilot"] = "Autopilot" in flags
+    for flag, key in (("Critical", "critical"), ("Pattern", "pattern"), ("Explain", "explain")):
+        if flag in flags:
+            s[key] = True
+    s["started"] = value(1, r"Started: (.*)", _local(mtime))
+    base = re.match(r"(.*) at (\S+)$", value(1, r"Base branch: (.*)", ""))
+    if base:
+        s["base_branch"], s["base_commit"] = base.group(1), base.group(2)
+    s["task_branch"] = none(value(1, r"Task branch: (.*)"))
+    s["parent"] = none(value(1, r"Parent: (.*)"))
+    for key, pattern in (("pr_base", r"PR base: (.*)"), ("from", r"From: (.*)"), ("pr", r"Pull request: (.*)")):
+        if value(1, pattern):
+            s[key] = value(1, pattern)
+    if value(1, r"(Draft PR: yes)"):
+        s["draft"] = True
+    s["prs"] = [{**tempo_state.pr_entry(s["pr"], base=s["base_branch"]), "main": True}] if s["pr"] else []
+    for item in items(1):
+        m = re.match(r"Pull request \(also\): (.*?) \| repo (.*?) \| base (.*?) \| (\S+)(?: \| depends on (.*))?$", item)
+        if m:
+            entry = tempo_state.pr_entry(m.group(1), base=none(m.group(3)), state=m.group(4),
+                                         depends_on=m.group(5).split(", ") if m.group(5) else ())
+            s["prs"].append(entry)
+        m = re.match(r"Follow-up (\S+) \[(\S+)\](?: after (.*?) merges?)?: (.*?)(?: \(dropped: (.*)\))?$", item, re.S)
+        if m:
+            entry = {"id": m.group(1), "status": m.group(2), "text": m.group(4),
+                     "after": m.group(3).split(", ") if m.group(3) else []}
+            if m.group(5):
+                entry["why"] = m.group(5)
+            s["followups"].append(entry)
+    if value(1, r"Ticket sync: (.*)"):
+        s["synced"] = {k: {"at": at} for k, at in (part.split(" at ", 1) for part in
+                                                  value(1, r"Ticket sync: (.*)").split(", ") if " at " in part)}
+    s["stage"] = value(2, r"Current: (\S+)", "TRIAGE")
+    s["status"] = value(2, r"Status: (\S+)", "RUNNING")
+    if value(2, r"Dropped: (.*)"):
+        s["dropped"] = {"why": value(2, r"Dropped: (.*)")}
+    paused = re.match(r"(.*), asked by (.*)$", value(2, r"Paused: at (.*)", ""))
+    if paused:
+        by = "you" if paused.group(2) == "the user" else "campaign:" + paused.group(2).split(" ", 1)[-1]
+        s["paused"] = {"at": paused.group(1), "by": by}
+    s["stage_since"] = None
+    gates = []
+    for item in items(3):
+        gate = re.match(r"(.*?) \| (.*?) \| GATE (.*?) \| Jorge: (.*)$", item, re.S)
+        running = re.match(r"\S+ running since (.*)$", item)
+        timed = re.match(r"(.{16}) → \d\d:\d\d \((\d+) min\) \| (.*?) \| (.*?) \| (.*)$", item)
+        if gate:
+            gates.append(dict(zip(("at", "stage", "gate", "answer"), gate.groups())))
+        elif timed:
+            start = timed.group(1)
+            try:
+                end = (dt.datetime.strptime(start, "%Y-%m-%d %H:%M")
+                       + dt.timedelta(minutes=int(timed.group(2)))).strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                end = start
+            s["log"].append([start, end, *timed.groups()[2:]])
+        elif running:
+            s["stage_since"] = running.group(1)
+        elif len(item.split(" | ")) == 4:  # an entry with the end time alone
+            s["log"].append(item.split(" | "))
+    if gates:
+        s["gates"] = gates
+    counters = s["counters"]
+    for item in items(4):
+        review = re.match(r"Review rounds: (\d+) of (\d+).*?\. Extensions: (\d+)(\. Round counted)?", item)
+        qa = re.match(r"QA rounds: (\d+) of (\d+)", item)
+        reissue = re.match(r"Document re-issues: (\d+)", item)
+        ci = re.match(r"CI rounds: (\d+) of (\d+)", item)
+        if review:
+            counters.update(review=int(review.group(1)), review_limit=int(review.group(2)),
+                            review_extensions=int(review.group(3)))
+            if review.group(4):
+                counters["review_held"] = True
+        elif qa:
+            counters.update(qa=int(qa.group(1)), qa_limit=int(qa.group(2)))
+        elif reissue:
+            counters["reissue"] = int(reissue.group(1))
+        elif ci:
+            counters.update(ci=int(ci.group(1)), ci_limit=int(ci.group(2)))
+    for item in items(5):
+        parts = item.split(" | ")
+        if len(parts) >= 4:
+            s["work_orders"][parts[0]] = {"worktree": none(parts[1]), "branch": none(parts[2]), "status": parts[3]}
+    s["waiting"] = (items(6) or [None])[0]
+    s["next"] = (items(7) or [None])[0]
+    for item in items(8):
+        parts = item.split(" | ")
+        if len(parts) == 5:
+            s["agents"][parts[0]] = {"label": parts[1], "output": parts[2], "prompt": none(parts[3]),
+                                     "started": parts[4].replace("started ", "", 1)}
+    for item in items(9):
+        parts = item.split(" | ")
+        if len(parts) >= 5:
+            child = {"folder": parts[1], "stage": None if parts[2] == "DROPPED" else none(parts[2]),
+                     "status": none(parts[3]), "pr": none(parts[4])}
+            if parts[2] == "DROPPED":
+                child["dropped"] = True
+            s["children"][parts[0]] = child
+    return s
+
+
+def _from_state_md(found, name):
+    """(state, why) of a state.md, in either layout TEMPO has written."""
+    if found.error:
+        return None, found.error
+    try:
+        text = found.data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return None, "it is no UTF-8"
+    try:
+        if text.startswith("# Task State:"):
+            state = _from_render(text, name, found.mtime)
+        elif re.search(r"^TASK STATE\b", text, re.M):
+            state = tempo_state.adopted(text, name, _local(found.mtime))
+        else:
+            return None, "it is no state.md that TEMPO wrote, so the folder holds no task"
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        return None, f"it cannot be read: {e}"
+    why = _unstorable(state)
+    return (None, why) if why else (state, None)
+
+
+class _Task:
+    """The old files of one task folder, read and parsed."""
+
+    def __init__(self, folder, skip):
+        self.folder = Path(folder)
+        self.holder, self.rel, _ = tempo_state._place(self.folder)
+        self.files = {}
+        for name in (*DATA, *LOCKS):
+            try:
+                os.lstat(self.folder / name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass
+            self.files[name] = _File(self.folder / name)
+        self.state = self.claim = self.source = None
+        self.events, self.procs, self.bad_lines = [], [], []
+        self.held = {}  # file name -> why the whole folder waits
+        self.left = {}  # file name -> why that file alone stays
+        for name, found in self.files.items():
+            if os.path.realpath(found.path) in skip:
+                (self.left if name in SKIPPABLE else self.held)[name] = "skipped by --skip"
+        self._parse()
+
+    def _take(self, name):
+        return name in self.files and name not in self.left and name not in self.held
+
+    def _parse(self):
+        for name in LOCKS:
+            if self._take(name) and self.files[name].error:
+                self.held[name] = self.files[name].error
+        if self._take("state.json"):
+            self.source = "state.json"
+            self.state, why = _json_file(self.files["state.json"], dict, "object")
+            if not why:
+                why = self._paths()
+            if why:
+                self.held["state.json"] = why
+        elif "state.json" not in self.files and self._take("state.md"):
+            self.source = "state.md"
+            self.state, why = _from_state_md(self.files["state.md"], self.folder.name)
+            why = why or self._paths()
+            if why:
+                self.held["state.md"] = why
+        if self._take("events.jsonl"):
+            self.events, self.bad_lines, why = _events(self.files["events.jsonl"])
+            if why:
+                self.held["events.jsonl"] = why
+        if self._take("procs.json"):
+            self.procs, why = _procs(self.files["procs.json"])
+            if why:
+                self.held["procs.json"] = why
+        if self._take(".claim"):
+            claim, why = _json_file(self.files[".claim"], dict, "object")
+            if not why:
+                self.claim = claim
+            elif self.source:
+                self.left[".claim"] = why
+            else:
+                self.held[".claim"] = why
+        if not self.source and not self.held and ".claim" not in self.files:
+            for name in self.files:
+                if name not in LOCKS:
+                    self.held[name] = "the folder holds no state"
+
+    def _paths(self):
+        """Why a folder field of the state cannot be a path."""
+        if not isinstance(self.state, dict):
+            return None
+        children = self.state.get("children")
+        named = [self.state.get("parent")]
+        if isinstance(children, dict):
+            named += [c.get("folder") for c in children.values() if isinstance(c, dict)]
+        if any(isinstance(x, str) and "\0" in x for x in named):
+            return "it names a folder with a NUL character"
+        return None
+
+    def mtime(self, name):
+        return self.files[name].mtime
+
+
+class _Listed:
+    """A registry record or a session file."""
+
+    def __init__(self, path, value, found):
+        self.path, self.value, self.file = Path(path), value, found
+
+
+class _World:
+    """What is on disk: the task folders that hold old files, the registry records and the session files."""
+
+    def __init__(self):
+        self.tasks = []
+        self.records = []  # registry records
+        self.sessions = []
+        self.lines = []  # what is named whether or not anything is imported
+        self.bad = {}  # path -> (hash, why): a file of the cache that cannot be read
+        self.kept = set()  # paths of the cache that stay, so that a later run finds a folder again
+        self.machines = set()  # folders that are the machine's own tasks, under TEMPO_CACHE
+        self.gone = {}  # folder -> why it is not there
+        self.claim_locks = []
+
+
+def _listed(folder):
+    try:
+        return sorted(p for p in folder.glob("*.json") if not p.name.startswith("."))
+    except OSError:
+        return []
+
+
+def _state_of(folder):
+    """The parent and children folders a state.json names, for finding more tasks; nothing when it cannot be read."""
+    found = _File(folder / "state.json")
+    state, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
+    if why:
+        return []
+    children = state.get("children")
+    named = [state.get("parent")]
+    if isinstance(children, dict):
+        named += [c.get("folder") for c in children.values() if isinstance(c, dict)]
+    return [x for x in named if isinstance(x, str) and x and "\0" not in x]
+
+
+def _other_records(cache):
+    """The task folders that fleet, campaign and wait records name. Those files belong to later groups and stay."""
+    out = []
+    for path in [*_listed(cache / "fleet"), *cache.glob("campaigns/*/campaign.json"), *_listed(cache / "notify" / "waits")]:
+        found = _File(path)
+        value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
+        if why:
+            continue
+        nodes = value.get("nodes")
+        named = [value.get("task_dir"), value.get("dir")]
+        if isinstance(nodes, dict):
+            named += [n.get("task_dir") for n in nodes.values() if isinstance(n, dict)]
+        out += [x for x in named if isinstance(x, str) and x and "\0" not in x]
+    return out
+
+
+def _cwd_checkout():
+    with contextlib.suppress(OSError):
+        here = Path.cwd().resolve()
+        return next((p for p in (here, *here.parents) if (p / ".tempo").is_dir()), None)
+    return None
+
+
+def _why_gone(folder):
+    """Why the folder cannot be read, None when it can."""
+    try:
+        os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        if tempo_state._place(folder)[0].is_dir():
+            return "the task folder is gone"
+        return "its checkout or disk is not there"
+    except OSError as e:
+        return f"the folder may not be entered: {e.strerror or e}"
+    return None
+
+
+def _scan(checkouts, skip):
+    """Read what is on disk. `checkouts`: the folders the store knows. Under TEMPO_CACHE only the cache and the exact
+    folders its records name are read."""
+    world, cache, scoped = _World(), _cache(), _scoped()
+    named = []  # (folder, whether a registry record or a session names it)
+    for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks"):
+        found = _File(path)
+        value, why = _json_file(found, dict, "object")
+        if not why and not isinstance(value.get("dir"), str):
+            why = "it names no folder"
+        if why:
+            world.bad[str(path)] = (found.hash, why)
+            continue
+        world.records.append(_Listed(path, value, found))
+        named.append((value["dir"], True))
+    for path in _listed(tempo_procs.SESSIONS):
+        if not path.stem.isdigit():
+            continue
+        found = _File(path)
+        value, why = _json_file(found, list, "list")
+        if not why and not all(isinstance(x, str) and "\0" not in x for x in value):
+            why = "it is no list of folders"
+        if why:
+            world.bad[str(path)] = (found.hash, why)
+            continue
+        world.sessions.append(_Listed(path, value, found))
+        named += [(x, True) for x in value]
+    named += [(x, False) for x in _other_records(cache)]
+    if not scoped:
+        cwd = _cwd_checkout()
+        named += [(str(c), None) for c in ([cwd] if cwd else []) + [Path(c) for c in checkouts]]
+
+    mine = set()
+    if scoped and os.path.realpath(cache) != os.path.realpath(_home_cache()):
+        for path in _listed(_home_cache() / "tasks"):
+            found = _File(path)
+            value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
+            if not why and isinstance(value.get("dir"), str):
+                mine.add(os.path.realpath(value["dir"]))
+
+    seen, scanned, queue = set(), set(), []
+
+    def beside(holder):
+        if scoped or holder in scanned:
+            return
+        scanned.add(holder)
+        for pattern in (".tempo/*", ".tempo/archive/*"):
+            with contextlib.suppress(OSError):
+                queue.extend((str(p), False) for p in sorted(holder.glob(pattern)) if p.is_dir() and holds_old(p))
+
+    queue += named
+    while queue:
+        text, told = queue.pop(0)
+        if told is None:  # a checkout
+            beside(Path(text))
+            continue
+        folder = Path(text).expanduser()
+        if not folder.is_absolute() or "\0" in text:
+            continue
+        folder = Path(os.path.abspath(folder))  # as it is spelt: a `.tempo` that is a link stays in its checkout
+        real = os.path.realpath(folder)
+        if real in seen:
+            if told and folder in world.gone:
+                world.gone[folder] = (world.gone[folder][0], True)
+            continue
+        seen.add(real)
+        why = _why_gone(folder)
+        if why:
+            world.gone[folder] = (why, told)
+            continue
+        holder = tempo_state._place(folder)[0]
+        beside(holder)
+        if not holds_old(folder):
+            continue
+        if not scoped:
+            for other in _state_of(folder):
+                other = Path(other)
+                queue.append((str(other if other.is_absolute() else holder / other), False))
+        if real in mine:
+            world.machines.add(real)
+            world.lines.append(f"SKIPPED: {_shown(folder)}: it is a task of this machine's own registry; `db import-files` "
+                               "without TEMPO_CACHE imports it")
+            continue
+        world.tasks.append(_Task(folder, skip))
+    world.tasks.sort(key=lambda t: str(t.folder))
+    for folder, (why, told) in sorted(world.gone.items()):
+        if told:
+            world.lines.append(f"SKIPPED: {_shown(folder)}: {why}; no task is made for it")
+        if why.startswith("the folder may not"):  # it is there: its record stays, so that a later run finds it
+            world.kept.update(str(r.path) for r in world.records
+                              if os.path.realpath(r.value["dir"]) == os.path.realpath(folder))
+    for path, (_, why) in sorted(world.bad.items()):
+        world.lines.append(f"SKIPPED: {_shown(path)}: {why}")
+    if not scoped:
+        for holder in sorted({t.holder for t in world.tasks}):
+            path = holder / ".tempo" / CLAIM_LOCK
+            if path.is_file():
+                world.claim_locks.append(_File(path))
+    return world
+
+
+def _signature(world):
+    files = [f for t in world.tasks for f in t.files.values()]
+    files += [r.file for r in world.records + world.sessions]
+    return {str(f.path): f.hash for f in files}
+
+
+def _later():
+    """{group: number of old files} of the groups this version has no import for."""
+    cache, seen, out = _cache(), set(), {}
+    for group in ("run", "fleet", "campaign", "notify"):
+        if group in GROUPS:
+            continue
+        found = set()
+        for pattern in LATER.get(group, ()):
+            with contextlib.suppress(OSError):
+                found.update(p for p in cache.glob(pattern) if p.is_file() or p.is_symlink())
+        out[group] = len(found - seen)
+        seen |= found
+    return {group: out[group] for group in LATER if out.get(group)}
+
+
+def _not_compared():
+    return [f"NOT COMPARED: {group}: {n} old files, this version does not import them yet"
+            for group, n in _later().items()]
+
+
+# ---------- what the store knows ----------
+
+def _known(db, group):
+    """{path: row} of the files of a group that the store records."""
+    return {r["path"]: r for r in db.all("SELECT uid, path, hash, state, backup_path, backup_hash FROM imported_files "
+                                          "WHERE machine_id = ? AND import_group = ?",
+                                          (tempo_state._machine(db), group))}
+
+
+def _imported(db):
+    """{group: (uid of its row, when)}."""
+    return {r["import_group"]: (r["uid"], r["imported_at"])
+            for r in db.all("SELECT uid, import_group, imported_at FROM imports WHERE machine_id = ?",
+                            (tempo_state._machine(db),))}
+
+
+def _checkouts(db):
+    return [r["path"] for r in db.all("SELECT path FROM checkouts WHERE machine_id = ? ORDER BY path",
+                                      (tempo_state._machine(db),))]
+
+
+def _fresh(found, known):
+    """Whether this file is one still to be taken: not one that waits for its deletion, and not one that is gone."""
+    row = known.get(str(found.path))
+    if not row or row["hash"] != found.hash or found.hash is None:
+        return True
+    if row["state"] == "imported":
+        return False
+    return row["state"] != "deleted" or os.path.exists(found.path)
+
+
+def _fresh_data(task, known):
+    return [name for name, f in task.files.items() if name in DATA and _fresh(f, known)]
+
+
+# ---------- live older processes ----------
+
+def _waits(world):
+    """One line per older process that runs: a session named by a sessions/<pid>.json of the cache, and under
+    TEMPO_CACHE one of this machine's cache that lists a folder of this import."""
+    found = []
+    for path in _listed(tempo_procs.SESSIONS):
+        if path.stem.isdigit():
+            found.append((path, None))
+    if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
+        folders = {str(t.folder) for t in world.tasks}
+        found += [(path, folders) for path in _listed(_home_cache() / "sessions") if path.stem.isdigit()]
+    if not found:
+        return []
+    table, lines = tempo_procs.snapshot(), []
+    for path, only in found:
+        pid = int(path.stem)
+        process = table.get(pid)
+        if not process or not tempo_procs.is_claude(pid, table):
+            continue
+        try:
+            dirs = json.loads(path.read_text(encoding="utf-8"))
+            written = os.stat(path).st_mtime
+        except (OSError, ValueError):
+            dirs, written = [], time.time()
+        if written < time.time() - process["age_s"] - 2:  # the pid was used again since
+            continue
+        dirs = [x for x in dirs if isinstance(x, str)] if isinstance(dirs, list) else []
+        if only is not None:
+            dirs = [x for x in dirs if "\0" not in x and os.path.realpath(x) in only]
+            if not dirs:
+                continue
+        lines.append(f"IMPORT WAITS: session pid {pid} ({', '.join(map(_shown, dirs)) or 'no task folder'}): close it")
+    return lines
+
+
+# ---------- insert and compare ----------
+
+def _equal_time(a, b):
+    """Whether `b` is the instant `a` is, at the precision `a` is written with."""
+    if not (_TIMED.fullmatch(a) and _TIMED.fullmatch(b)):
+        return False
+    try:
+        x, y = (dt.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (a, b))
+    except ValueError:
+        return False
+    if "." not in a:
+        y = y.replace(microsecond=0)
+    return x == y
+
+
+def _same_folder(a, b, base):
+    if not (a and b) or "\0" in a or "\0" in b:
+        return False
+    return os.path.realpath(os.path.join(base, a)) == os.path.realpath(os.path.join(base, b))
+
+
+def _differs(source, built, base, at=()):
+    """The first field in which `built` is not `source`, None when there is none. `base`: the checkout folder, from
+    which a relative folder is read."""
+    name = ".".join(map(str, at)) or "value"
+    if isinstance(source, dict) and isinstance(built, dict):
+        for key in [*source, *(k for k in built if k not in source)]:
+            if key not in source or key not in built:
+                return ".".join(map(str, (*at, key)))
+            found = _differs(source[key], built[key], base, (*at, key))
+            if found:
+                return found
+        return None
+    if isinstance(source, list) and isinstance(built, list):
+        if len(source) != len(built):
+            return name
+        return next(filter(None, (_differs(a, b, base, (*at, i)) for i, (a, b) in enumerate(zip(source, built)))), None)
+    if type(source) is type(built) and source == built:
+        return None
+    if isinstance(source, str) and isinstance(built, str):
+        folder = at == ("parent",) or (len(at) == 3 and at[0] == "children" and at[2] == "folder")
+        if _equal_time(source, built) or (folder and _same_folder(source, built, base)):
+            return None
+    return name
+
+
+def _wanted(task):
+    """The state the rows shall give back: the source as it is, but a wait on state.md, which goes, is one on
+    task.md."""
+    state = dict(task.state)
+    if state.get("waiting") == "state.md":
+        state["waiting"] = "task.md"
+    return state
+
+
+def _rebuild(db, uid):
+    """The records of a task's rows: what is compared with the source."""
+    row = tempo_state._row(db, uid)
+    return {"state": dict(tempo_state._load(db, row)),
+            "events": [tempo_state._loads(r["value"]) for r in
+                       db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (uid,))],
+            "procs": [tempo_state._loads(r["value"]) for r in tempo_state._proc_rows(db, uid)],
+            "claim": tempo_state._attrs(db, uid).get("claim")}
+
+
+class _Result:
+    def __init__(self):
+        self.lines, self.mismatches, self.files, self.skipped, self.kept = [], [], [], {}, {}
+        self.tasks = self.claims = self.sessions = 0
+        self.made = []  # (task, uid)
+
+    def counts(self):
+        out = []
+        for n, one, many in ((self.tasks, "task", "tasks"), (self.claims, "claimed folder", "claimed folders"),
+                             (self.sessions, "session", "sessions")):
+            if n:
+                out.append(f"{n} {one if n == 1 else many}")
+        return ", ".join(out)
+
+
+def _classify(db, task):
+    """("new", uid or None), ("claimed", row) or ("conflict", None): what the store holds for this folder."""
+    marker = tempo_state._read_marker(task.folder)
+    here = tempo_state._row_at(db, task.holder, task.rel)
+    if marker:
+        row = tempo_state._row(db, marker)
+        if row:
+            open_it = row["status"] == tempo_state.CLAIMED and task.state is not None \
+                and here and here["uid"] == marker
+            return ("claimed", row) if open_it else ("conflict", None)
+        if here:
+            return "conflict", None
+        return "new", marker if re.fullmatch(r"[0-9a-f]{32}", marker) else None
+    if not here:
+        return "new", None
+    if here["status"] == tempo_state.CLAIMED and task.state is not None:
+        return "claimed", here
+    if here["marked_at"]:  # the folder was made again
+        tempo_state._update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": tempo_state._stamp()})
+        return "new", None
+    return "conflict", None
+
+
+def _insert_task(db, task, key):
+    """Make or open the rows of one folder. Returns (uid, whether it is a claim alone), None for a conflict."""
+    kind, found = _classify(db, task)
+    if kind == "conflict":
+        return None
+    at = tempo_db.utc_text(task.mtime(task.source or ".claim"))
+    old = {}
+    if kind == "claimed":
+        uid, checkout = found["uid"], found["checkout_uid"]
+        old = tempo_state._load(db, found)
+    else:
+        uid = found or tempo_state._uid()
+        checkout = tempo_state._checkout(db, task.holder, key)
+        tempo_state._insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": task.rel,
+                                          "label": task.folder.name}, at)
+    if task.state is not None:
+        columns, _ = tempo_state._apply(db, uid, task.folder, old, _wanted(task), at)
+        tempo_state._update(db, "tasks", {"uid": uid}, {**columns, "written_at": at}, step=0, at=at)
+    else:
+        tempo_state._set_attr(db, uid, "claim", task.claim, at)
+        tempo_state._update(db, "tasks", {"uid": uid}, {"status": tempo_state.CLAIMED}, step=0, at=at)
+    if task.events:
+        when = tempo_db.utc_text(task.mtime("events.jsonl"))
+        last = db.one("SELECT MAX(position) AS n FROM events WHERE task_uid = ?", (uid,))["n"]
+        for position, event in enumerate(task.events, 0 if last is None else last + 1):
+            tempo_state._insert(db, "events", {"task_uid": uid, "position": position,
+                                               "value": tempo_state._json(event)}, when)
+    for position, row in enumerate(task.procs):
+        pid = row.get("pid")
+        tempo_state._insert(db, "procs", {
+            "uid": tempo_state._uid(), "task_uid": uid, "label": row.get("label"),
+            "pid": pid if type(pid) is int else 0,
+            "start_token": None if row.get("start") is None else str(row["start"]),
+            "position": position, "value": tempo_state._json(row)}, tempo_db.utc_text(task.mtime("procs.json")))
+    tempo_state._claim_refs(db, uid, checkout, task.rel)
+    return uid, task.state is None
+
+
+def _task_at(db, folder):
+    holder, rel, p = tempo_state._place(folder)
+    row = tempo_state._row_at(db, holder, rel)
+    return row["uid"] if row else None
+
+
+def _insert_group(db, world, keys, held_changed):
+    """Insert what the store does not know yet, rebuild it and compare. Writes rows into `db` and nothing anywhere
+    else."""
+    result, known = _Result(), _known(db, "tasks")
+    held_folders = set()
+
+    def hold(task, why):
+        held_folders.add(os.path.realpath(task.folder))
+        for name, found in task.files.items():
+            if name in DATA and _fresh(found, known):
+                said = why.get(name) or f"it stays with {', '.join(why)}"
+                result.skipped[str(found.path)] = (found.hash, said)
+                result.lines.append(f"SKIPPED: {_shown(found.path)}: {said}")
+
+    result.skipped.update(world.bad)  # already named by the listing
+
+    for task in world.tasks:
+        fresh = _fresh_data(task, known)
+        if not fresh:
+            continue
+        if task.folder in held_changed:
+            hold(task, {fresh[0]: held_changed[task.folder]})
+            continue
+        if task.held:
+            hold(task, task.held)
+            continue
+        try:
+            made = _insert_task(db, task, keys.get(str(task.holder)))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as e:
+            raise _Unfit(task.folder, f"the store cannot take it: {e}") from e
+        except StoreError as e:
+            if str(task.folder) not in str(e):
+                raise
+            raise _Unfit(task.folder, str(e)) from e
+        if made is None:
+            result.lines.append(f"CONFLICT: {_shown(task.folder)}")
+            for name in fresh:
+                found = task.files[name]
+                result.skipped[str(found.path)] = (found.hash, "the store holds this task already")
+            continue
+        uid, claim = made
+        result.made.append((task, uid))
+        result.claims += claim
+        result.tasks += not claim
+        for name, found in task.files.items():
+            if name in task.left:
+                if _fresh(found, known):
+                    result.skipped[str(found.path)] = (found.hash, task.left[name])
+                    result.lines.append(f"SKIPPED: {_shown(found.path)}: {task.left[name]}")
+            elif _fresh(found, known):
+                result.files.append(found)
+        if task.bad_lines:
+            path = _shown(task.files["events.jsonl"].path)
+            result.lines += [f"SKIPPED: {path}: line {n} is no JSON object: it is not imported, the Backup holds it"
+                             for n in task.bad_lines]
+
+    # a session file that names a folder that waits stays: it may be all that finds it again
+    for listed in world.sessions:
+        if not _fresh(listed.file, known):
+            continue
+        dirs = {os.path.realpath(x) for x in listed.value}
+        if dirs & held_folders or dirs & world.machines:
+            result.kept[str(listed.path)] = listed.file.hash
+            continue
+        uid = tempo_state._uid()
+        at = tempo_db.utc_text(listed.file.mtime)
+        tempo_state._insert(db, "sessions", {"uid": uid, "pid": int(listed.path.stem), "start_token": None,
+                                             "plugin_version": None, "level": 0, "ended_at": at}, at)
+        tasks = {_task_at(db, x) for x in listed.value if Path(x).is_dir()} - {None}
+        for task_uid in sorted(tasks):
+            tempo_state._insert(db, "session_tasks", {"session_uid": uid, "task_uid": task_uid}, at)
+        linked = {r["task_uid"] for r in db.all("SELECT task_uid FROM session_tasks WHERE session_uid = ?", (uid,))}
+        if linked != tasks:
+            result.mismatches.append((listed.path, "dirs"))
+        result.sessions += 1
+        result.files.append(listed.file)
+
+    for listed in world.records:
+        if not _fresh(listed.file, known):
+            continue
+        folder = os.path.realpath(listed.value["dir"])
+        if str(listed.path) in world.kept or folder in held_folders or folder in world.machines:
+            result.kept[str(listed.path)] = listed.file.hash
+            continue
+        uid = _task_at(db, listed.value["dir"]) if Path(folder).is_dir() else None
+        if uid and listed.value.get("task") not in (None, Path(folder).name):
+            result.mismatches.append((listed.path, "task"))
+        result.files.append(listed.file)
+
+    if result.files:
+        holders = {str(t.holder) for t, _ in result.made}
+        result.files += [f for f in world.claim_locks if str(f.path.parent.parent) in holders and _fresh(f, known)]
+
+    # a parent or child that was claimed after its owner was written changed the owner's rows: the files' times again
+    for task, uid in result.made:
+        at = tempo_db.utc_text(task.mtime(task.source or ".claim"))
+        for table, column in (("tasks", "uid"), ("attrs", "owner_uid"), ("task_items", "task_uid")):
+            db.run(f"UPDATE {table} SET updated_at = ? WHERE {column} = ?", (at, uid))
+    for task, uid in result.made:
+        built = _rebuild(db, uid)
+        base = str(task.holder)
+        if task.state is not None:
+            field = _differs(_wanted(task), built["state"], base)
+            if field:
+                result.mismatches.append((task.files[task.source].path, field))
+        else:
+            field = _differs(task.claim, built["claim"], base)
+            if field:
+                result.mismatches.append((task.files[".claim"].path, field))
+        for name, source, rows in (("events.jsonl", task.events, built["events"]), ("procs.json", task.procs,
+                                                                                    built["procs"])):
+            field = _differs(source, rows[len(rows) - len(source):] if name == "events.jsonl" else rows, base)
+            if field and name in task.files and name not in task.left:
+                result.mismatches.append((task.files[name].path, field))
+    return result
+
+
+def _mismatch_lines(mismatches):
+    return [f"REFUSED: {_shown(path)}: {field} does not read back from the store as it is in the file, so nothing is "
+            f"imported or deleted. To keep that file and import the rest: {_command('--skip', str(path))}"
+            for path, field in mismatches]
+
+
+def _keys(world):
+    """{checkout folder: its remote's repo key}. Runs git, so before any transaction."""
+    return {str(h): tempo_state._remote_key(h) for h in sorted({t.holder for t in world.tasks})}
+
+
+@contextlib.contextmanager
+def _scratch():
+    """A store to try the import in: a copy of the active one when there is one. It is removed at the end."""
+    folder = Path(tempfile.mkdtemp(prefix="tempo-import-"))
+    try:
+        target = folder / "tempo.db"
+        tempo_db.snapshot(target)
+        yield tempo_db.open_scratch(str(target), LIMIT)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _compare(groups, skip):
+    """Try the import of `groups` in a copy of the store, one after the other. Returns (world, what each gave)."""
+    with _scratch() as store:
+        with store.read() as db:
+            checkouts = _checkouts(db)
+        world = _scan(checkouts, skip)
+        keys, results = _keys(world), []
+        held = {}
+        for group in groups:
+            while True:
+                try:
+                    with store.write() as db:
+                        results.append(_PLANS[group](db, world, keys, held))
+                    break
+                except _Unfit as e:
+                    held[e.folder] = e.why
+    return world, results
+
+
+_PLANS = {"tasks": _insert_group}  # a later group joins here and in GROUPS
+
+
+# ---------- the Backup ----------
+
+def _arc(path):
+    """The name of a file in a Backup: its real path without the leading separator."""
+    real = os.path.realpath(path)
+    drive, rest = os.path.splitdrive(real)
+    return (drive.rstrip(":") + "/" if drive else "") + rest.replace(os.sep, "/").lstrip("/")
+
+
+def _digest(files):
+    text = "".join(sorted(f"{_arc(f.path)}\0{f.hash}\n" for f in files))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+
+
+def _holds_exactly(path, files):
+    """Why the Backup at `path` does not hold exactly `files` with their hashes, None when it does."""
+    wanted = {_arc(f.path): f.hash for f in files}
+    try:
+        found = {}
+        with tarfile.open(path, "r:gz") as tar:
+            for member in tar:
+                if not member.isfile() or member.name in found:
+                    return "it holds something that is no single file"
+                found[member.name] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+    except Exception as e:  # any damage of a gzip or a tar
+        return f"it cannot be read: {e}"
+    return None if found == wanted else "it does not hold the files with the hashes that were read"
+
+
+def _flush_folder(folder):
+    if tempo_os.WINDOWS:  # it cannot flush a folder
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        tempo_os.flush(fd)
+    finally:
+        os.close(fd)
+
+
+def _file_hash(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class _BackupFailed(Exception):
+    def __init__(self, path, why):
+        super().__init__(f"{path}: {why}")
+        self.path, self.why = path, why
+
+
+def _write_backup(folder, group, files):
+    """A finished Backup of `files` in `folder`: {"path", "hash", "time", "size", "files"}. A complete one with the same
+    digest is used again, and an unfinished one is removed. Every file is as it was read: _Changed else."""
+    folder = Path(folder)
+    digest = _digest(files)
+    stem = f"{BACKUP_PREFIX}{group}-{dt.datetime.now(dt.timezone.utc):%Y%m%d}-{digest}"
+    final = folder / f"{stem}.tar.gz"
+    try:
+        for part in sorted(folder.glob(f"{BACKUP_PREFIX}{group}-*.part")):
+            if not tempo_db._not_a_file(part):
+                os.remove(part)
+        for found in sorted(folder.glob(f"{BACKUP_PREFIX}{group}-*-{digest}*.tar.gz")):
+            if not tempo_db._not_a_file(found) and not _holds_exactly(found, files):
+                final = found
+                break
+        else:
+            number = 1
+            while os.path.lexists(final):  # a damaged one stays where it is
+                number += 1
+                final = folder / f"{stem}-{number}.tar.gz"
+            part = final.with_name(final.name + ".part")
+            try:
+                _fill_backup(part, files)
+                why = _holds_exactly(part, files)
+                if why:
+                    raise _BackupFailed(final, why)
+                _at("backup-written")
+                try:
+                    os.link(part, final)  # unlike a rename, it never replaces a file that is there
+                    os.remove(part)
+                except OSError:  # a file system without hard links
+                    if os.path.lexists(final):
+                        raise
+                    os.rename(part, final)
+                _flush_folder(folder)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.remove(part)
+                raise
+        info = os.stat(final)
+        return {"path": str(final), "hash": _file_hash(final), "time": tempo_db.utc_text(info.st_mtime),
+                "size": info.st_size, "files": len(files)}
+    except OSError as e:
+        raise _BackupFailed(final, e.strerror or e) from e
+    except tarfile.TarError as e:
+        raise _BackupFailed(final, e) from e
+
+
+def _fill_backup(part, files):
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(fd, "wb") as out:
+        os.chmod(part, 0o600)
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            for found in files:
+                now = _File(found.path)
+                if now.hash != found.hash:
+                    raise _Changed(found.path.parent)
+                member = tarfile.TarInfo(_arc(found.path))
+                member.size, member.mtime, member.mode = len(now.data), int(now.mtime), 0o600
+                tar.addfile(member, io.BytesIO(now.data))
+                _at("backup-writing")
+        out.flush()
+        tempo_os.flush(out.fileno())
+
+
+# ---------- recording ----------
+
+def _record_file(db, known, group, path, hash_, state, backup=None, why=None):
+    """Upsert one row of imported_files. A skipped one keeps why as an attribute of its row."""
+    values = {"import_group": group, "hash": hash_, "state": state,
+              "backup_path": backup and backup["path"], "backup_hash": backup and backup["hash"]}
+    row = known.get(path)
+    if row:
+        uid = row["uid"]
+        if any(row.get(k) != v for k, v in values.items() if k != "import_group"):
+            tempo_state._update(db, "imported_files", {"uid": uid}, values)
+    else:
+        uid = tempo_state._uid()
+        tempo_state._insert(db, "imported_files", {"uid": uid, "path": path, **values})
+    tempo_state._set_attr(db, uid, "why", tempo_state._MISSING if why is None else why)
+
+
+def _mark_group(db, group):
+    found = _imported(db).get(group)
+    if found:
+        return found[0]
+    uid = tempo_state._uid()
+    tempo_state._insert(db, "imports", {"uid": uid, "import_group": group, "imported_at": tempo_state._stamp()})
+    return uid
+
+
+def _record_backup(db, group, backup):
+    """One record per Backup, under its group's row: imported_files has one row per path, so a second import of a path
+    would write over the first Backup's."""
+    tempo_state._set_attr(db, _mark_group(db, group), "backup:" + os.path.basename(backup["path"]), backup)
+
+
+# ---------- the deletion ----------
+
+def _unlink_old(path, hash_):
+    """Delete one old file that still has the hash it was imported with. The only place that does."""
+    if _hash(path) != hash_:
+        return False
+    os.remove(path)
+    return True
+
+
+def _marker_on_disk(folder, rows_uid):
+    """Write the Marker when it is not there, read it back and flush it. Raises StoreError or OSError."""
+    marker = tempo_state._read_marker(folder)
+    if marker is None:
+        tempo_state._write_marker(folder, rows_uid)
+        marker = tempo_state._read_marker(folder)
+    if marker != rows_uid:
+        raise StoreError(f"{folder / tempo_state.MARKER}: it names another task")
+    with open(folder / tempo_state.MARKER, "rb+") as f:
+        tempo_os.flush(f.fileno())
+    _flush_folder(folder)
+
+
+def _flush_store(path):
+    """The store and its -wal on the disk. Only while this process has no connection to it: closing a file descriptor
+    drops SQLite's locks."""
+    for file in (Path(path), Path(f"{path}-wal")):
+        with contextlib.suppress(FileNotFoundError):
+            with open(file, "rb+") as f:
+                tempo_os.flush(f.fileno())
+    _flush_folder(Path(path).parent)
+
+
+def _check_backups(store, group, rows, lines):
+    """The rows whose Backup is sound. For a Backup that is gone or damaged, one is first made of the files still there;
+    when that fails they are kept, with a WARN line."""
+    good, lost = [], {}
+    for row in rows:
+        lost.setdefault((row["backup_path"], row["backup_hash"]), []).append(row)
+    for (path, hash_), held in lost.items():
+        try:
+            sound = bool(path) and not tempo_db._not_a_file(path) and _file_hash(path) == hash_
+        except OSError:
+            sound = False
+        if sound:
+            good += held
+            continue
+        files, still = [], []
+        for row in held:
+            found = _File(row["path"])
+            if found.hash == row["hash"]:
+                files.append(found)
+                still.append(row)
+            elif not os.path.lexists(row["path"]):
+                good.append(row)  # already deleted: nothing left to guard
+        if not files:
+            continue
+        try:
+            with store.write() as db:
+                backup = _write_backup(Path(db._path).parent, group, files)
+                known = _known(db, group)
+                for row in still:
+                    _record_file(db, known, group, row["path"], row["hash"], "imported", backup)
+                _record_backup(db, group, backup)
+        except (_BackupFailed, _Changed, StoreError) as e:
+            lines.append(f"WARN: BACKUP: {_shown(path)}: it is gone or damaged and no new one can be made: {_shown(e)}. "
+                         f"The {len(files)} files are kept")
+            continue
+        good += still
+    return good
+
+
+def _mark(store, group, done):
+    """Record the files of `done` [(path, state, hash, why)] that the deletion dealt with."""
+    if not done:
+        return
+    with store.write() as db:
+        known = _known(db, group)
+        for path, state, hash_, why in done:
+            row = known[path]
+            backup = {"path": row["backup_path"], "hash": row["backup_hash"]}
+            _record_file(db, known, group, path, hash_, state, backup, why)
+
+
+def _delete_rows(folder, rows, lines):
+    """Delete the recorded files of one folder under its locks, as 0.53.1 takes them. Returns what became of them."""
+    done = []
+    locked = {".state.lock", ".procs.lock"} & {os.path.basename(r["path"]) for r in rows}
+    held, made = [], []
+    try:
+        for name in (".state.lock", ".procs.lock"):
+            if name in locked or any(os.path.basename(r["path"]) in DATA for r in rows):
+                path = folder / name
+                if not os.path.lexists(path):
+                    made.append(path)
+                f = open(path, "a+", encoding="utf-8")
+                held.append(f)
+                tempo_os.lock(f)
+        ordered = sorted(rows, key=lambda r: os.path.basename(r["path"]) in LOCKS)
+        data = [r for r in ordered if os.path.basename(r["path"]) not in LOCKS]
+        for row in data:
+            done.append(_delete_one(row, lines))
+    finally:
+        for f in held:
+            f.close()
+    for row in rows:
+        if os.path.basename(row["path"]) in LOCKS:
+            done.append(_delete_one(row, lines))
+    for path in made:
+        if str(path) not in {r["path"] for r in rows}:
+            with contextlib.suppress(OSError):
+                if not os.path.getsize(path):
+                    os.remove(path)
+    return done
+
+
+def _delete_one(row, lines):
+    path = row["path"]
+    if not os.path.lexists(path):
+        return path, "deleted", row["hash"], None
+    if _unlink_old(path, row["hash"]):
+        _at("deleted-one")
+        return path, "deleted", row["hash"], None
+    why = "it changed after it was read"
+    lines.append(f"SKIPPED: {_shown(path)}: {why}")
+    return path, "skipped", _hash(path), why
+
+
+def _finish(store, group, lines):
+    """Delete the files that are recorded as imported and verified: after their Markers are on disk, the store is
+    flushed and their Backup is checked."""
+    with store.read() as db:  # a new connection: what was committed
+        rows = [r for r in _known(db, group).values() if r["state"] == "imported"]
+        location = str(db._path)
+    if not rows:
+        return
+    folders = {}
+    for row in rows:
+        folders.setdefault(os.path.dirname(row["path"]), []).append(row)
+    ready = {}
+    for name, held in sorted(folders.items()):
+        folder = Path(name)
+        task = [r for r in held if os.path.basename(r["path"]) in (*DATA, *LOCKS)]
+        if not task:
+            ready[name] = held
+            continue
+        if not folder.is_dir():
+            if tempo_state._place(folder)[0].is_dir():  # deleted with its files; a disk that is away waits
+                _mark(store, group, [(r["path"], "deleted", r["hash"], None) for r in held])
+            continue
+        holder, rel, _ = tempo_state._place(folder)
+        with store.read() as db:
+            row = tempo_state._row_at(db, holder, rel)
+        if not row:
+            lines.append(f"WARN: {_shown(folder)}: the store holds no task for it, so its files are kept")
+            continue
+        try:
+            _marker_on_disk(folder, row["uid"])
+            _confirm(store, row)
+        except (StoreError, OSError) as e:
+            lines.append(f"WARN: {_shown(folder)}: its Marker is not written, so its files are kept: {_shown(e)}")
+            continue
+        ready[name] = held
+        _at("marker")
+    if not ready:
+        return
+    good = _check_backups(store, group, [r for held in ready.values() for r in held], lines)
+    with store.read() as db:
+        current = _known(db, group)
+    try:
+        _flush_store(location)
+    except OSError as e:
+        lines.append(f"WARN: {_shown(location)}: the store cannot be flushed to the disk, so the old files are kept: "
+                     f"{e.strerror or e}")
+        return
+    _at("flushed")
+    wanted = {r["path"] for r in good}
+    for name, held in ready.items():
+        held = [current[r["path"]] for r in held if r["path"] in wanted]
+        if not held:
+            continue
+        try:
+            done = _delete_rows(Path(name), held, lines)
+        except OSError as e:
+            lines.append(f"WARN: {_shown(name)}: its files are not all deleted: {e.strerror or e}")
+            continue
+        _mark(store, group, done)
+    for folder in (_cache() / "tasks", _cache() / "sessions"):
+        with contextlib.suppress(OSError):
+            os.rmdir(folder)  # only an empty one
+
+
+def _confirm(store, row):
+    if not row["marked_at"]:
+        with store.write() as db:
+            db.run("UPDATE tasks SET marked_at = ? WHERE uid = ?", (tempo_state._stamp(), row["uid"]))
+
+
+# ---------- one group ----------
+
+def _unchanged(made, files):
+    """_Changed when a file that was taken is not as it was read, or the folder of a task that was made got a new
+    one."""
+    for found in files:
+        if _hash(found.path) != found.hash:
+            raise _Changed(found.path.parent)
+    for task, _ in made:
+        for name in DATA:
+            if name not in task.files and os.path.lexists(task.folder / name):
+                raise _Changed(task.folder)
+
+
+def _import_group(store, group, skip, lines, held):
+    """One transaction: insert, compare, Backup, record. Returns the counts, None when there was nothing to take."""
+    changes = {}
+    while True:
+        with store.read() as db:
+            known, checkouts = _known(db, group), _checkouts(db)
+        world = _scan(checkouts, skip)
+        _at("listed")
+        keys = _keys(world)
+        fresh = any(_fresh_data(t, known) for t in world.tasks) \
+            or any(_fresh(x.file, known) for x in world.records + world.sessions) \
+            or any(known.get(path, {}).get("hash", "") != hash_ for path, (hash_, _) in world.bad.items())
+        if not fresh:
+            return None
+        for holder in sorted({t.holder for t in world.tasks}):
+            tempo_state._follow_checkout(holder)  # a moved checkout keeps its one row
+        _at("hashed")
+        try:
+            with store.write() as db:
+                result = _PLANS[group](db, world, keys, held)
+                _at("inserted")
+                if result.mismatches:
+                    raise Stopped(_mismatch_lines(result.mismatches))
+                known = _known(db, group)
+                backup = _write_backup(Path(db._path).parent, group, result.files) if result.files else None
+                for found in result.files:
+                    _record_file(db, known, group, str(found.path), found.hash, "imported", backup)
+                for path, (hash_, why) in result.skipped.items():
+                    _record_file(db, known, group, path, hash_, "skipped", why=why)
+                for path, hash_ in result.kept.items():
+                    _record_file(db, known, group, path, hash_, "kept")
+                if backup:
+                    _record_backup(db, group, backup)
+                elif result.made:
+                    _mark_group(db, group)
+                _at("backed-up")
+                _unchanged(result.made, result.files)
+        except _Changed as e:
+            changes[e.folder] = changes.get(e.folder, 0) + 1
+            if changes[e.folder] > 3:
+                if e.folder not in {t.folder for t in world.tasks}:  # no task waits for it: nothing to hold back
+                    raise Stopped([f"REFUSED: {_shown(e.folder)}: a file in it changes each time it is read, so nothing "
+                                   "is imported or deleted: run the command again"]) from e
+                held[e.folder] = "it changed while it was read"
+            continue
+        except _Unfit as e:
+            held[e.folder] = e.why
+            continue
+        except _BackupFailed as e:
+            raise Stopped([f"BACKUP FAILED: {_shown(e.path)}: {_shown(e.why)}"]) from e
+        _at("committed")
+        return result
+
+
+# ---------- the run ----------
+
+def _store(**limit):
+    return tempo_db.open_backend(tempo_db.location(), **limit)
+
+
+def pending(group):
+    """Whether the group was never imported into the active store."""
+    with _store().read() as db:
+        return group not in _imported(db)
+
+
+def old_files(group):
+    """The files of a group that an import now would take into its Backup and delete."""
+    if group not in GROUPS:
+        return []
+    with _scratch() as store:
+        with store.read() as db:
+            checkouts = _checkouts(db)
+        world = _scan(checkouts, set())
+        with store.write() as db:
+            return [f.path for f in _PLANS[group](db, world, _keys(world), {}).files]
+
+
+def _resolved(skip):
+    return {os.path.realpath(os.path.expanduser(x)) for x in skip}
+
+
+def _dry_run(groups, skip):
+    world, results = _compare(groups, skip)
+    lines = list(world.lines) + _waits(world)
+    mismatches = []
+    for result in results:
+        lines += [f"DELETE: {_shown(f.path)}" for f in result.files] + result.lines
+        mismatches += result.mismatches
+    lines += _mismatch_lines(mismatches) + _not_compared()
+    if mismatches:
+        raise Stopped(lines)
+    return lines
+
+
+def run(groups=None, skip=(), dry_run=False):
+    """Import the groups' old files into the active store and give the lines to print. With `dry_run` nothing is
+    changed: it compares and lists. Raises Stopped, ImportWaits for a live older process, or StoreError."""
+    skip = _resolved(skip)
+    groups = [g for g in GROUPS if groups is None or g in groups]
+    if dry_run:
+        return _dry_run(groups, skip)
+    store = _store(limit=LIMIT)
+    for attempt in range(4):
+        with store.read() as db:
+            imported, checkouts = _imported(db), _checkouts(db)
+        world = _scan(checkouts, skip)
+        waits = _waits(world)
+        if waits:
+            raise ImportWaits(waits)
+        open_groups = [g for g in GROUPS if g not in imported]
+        if not open_groups or not (world.tasks or world.records or world.sessions):
+            break
+        try:
+            seen, results = _compare(open_groups, skip)
+        except (StoreError, OSError):
+            with store.read() as db:
+                if _imported(db).keys() != imported.keys() and attempt < 3:
+                    continue
+            raise
+        mismatches = [m for r in results for m in r.mismatches]
+        with store.read() as db:
+            moved = _imported(db).keys() != imported.keys()
+        gone = any(not os.path.lexists(path) for path in _signature(seen))
+        if moved and (mismatches or gone):
+            continue
+        if mismatches:
+            raise Stopped(list(seen.lines) + _mismatch_lines(mismatches) + _not_compared())
+        _at("compared")
+        if _signature(_scan(checkouts, skip)) != _signature(seen) and attempt < 3:
+            continue
+        break
+    lines, done, held = [], [], {}
+    named = list(world.lines)  # said before anything goes: a record of a folder that is gone goes with the import
+    for group in groups:
+        try:
+            _finish(store, group, lines)  # what an earlier run left
+            _at("before-group")
+            result = _import_group(store, group, skip, lines, held)
+            if result:
+                lines += result.lines
+                if result.counts():
+                    done.append(result.counts())
+                _finish(store, group, lines)
+        except Stopped as e:
+            e.lines[:0] = lines
+            raise
+    with store.read() as db:
+        checkouts = _checkouts(db)
+    named += [x for x in _scan(checkouts, skip).lines if x not in named]
+    lines = named + [x for x in lines if x not in named]
+    lines.append(f"IMPORTED: {', '.join(done) if done else 'nothing'}")
+    return lines + _not_compared()
+
+
+# ---------- what db status says ----------
+
+def status_lines(folder=None):
+    """The import groups, Backups, skipped files and the warning about old files, for `db status`. `folder`: that of a
+    store that is not there yet, of which only the Backups can be told."""
+    if folder is not None:
+        return [_backup_line(b) for b in _unrecorded(Path(folder), set())]
+    with _store().read() as db:
+        imported = _imported(db)
+        skipped = [(path, tempo_state._attrs(db, row["uid"]).get("why"))
+                   for group in GROUPS for path, row in sorted(_known(db, group).items()) if row["state"] == "skipped"]
+    lines = [f"IMPORTED GROUPS: {', '.join(f'{g} at {imported[g][1]}' for g in sorted(imported)) or 'NIL'}"]
+    lines += map(_backup_line, backups())
+    lines += [f"SKIPPED: {_shown(path)}: {why}" for path, why in skipped if os.path.lexists(path)]
+    warning = old_files_warning()
+    return lines + ([warning] if warning else [])
+
+
+def _backup_line(b):
+    note = "" if b["state"] == "ok" else f", {'gone' if b['state'] == 'gone' else 'recorded by no import'}"
+    return (f"BACKUP: {_shown(b['path'])}: group {b['group']}, {b['time']}, {b['size']} bytes, "
+            f"{b['files']} files{note}")
+
+
+def backups():
+    """[{"path", "group", "time", "size", "files", "state"}]: every Backup an import recorded, `gone` when it is not
+    there, and every finished one in the store's folder that none recorded."""
+    with _store().read() as db:
+        folder = Path(db._path).parent
+        records = [(group, value) for group, (uid, _) in sorted(_imported(db).items())
+                   for name, value in tempo_state._attrs(db, uid).items() if name.startswith("backup:")]
+    out = [{**{k: record[k] for k in ("path", "time", "size", "files")}, "group": group,
+            "state": "ok" if os.path.isfile(record["path"]) else "gone"} for group, record in records]
+    return out + _unrecorded(folder, {os.path.realpath(b["path"]) for b in out})
+
+
+def _unrecorded(folder, known):
+    """The finished Backups in `folder` whose real paths are not in `known`."""
+    out = []
+    for path in sorted(folder.glob(f"{BACKUP_PREFIX}*.tar.gz")):
+        if os.path.realpath(path) in known or tempo_db._not_a_file(path):
+            continue
+        try:
+            with tarfile.open(path, "r:gz") as tar:
+                count = len(tar.getmembers())
+        except Exception:
+            count = 0
+        info = os.stat(path)
+        out.append({"path": str(path), "group": path.name[len(BACKUP_PREFIX):].split("-")[0],
+                    "time": tempo_db.utc_text(info.st_mtime), "size": info.st_size, "files": count,
+                    "state": "unrecorded"})
+    return out
+
+
+def old_files_warning():
+    """The `WARN: OLD FILES:` line for task files an older TEMPO wrote for a group that is imported, else None."""
+    with _store().read() as db:
+        if "tasks" not in _imported(db):
+            return None
+        known, checkouts = _known(db, "tasks"), _checkouts(db)
+    world = _scan(checkouts, set())
+    found = [t.files[n].path for t in world.tasks for n in _fresh_data(t, known)
+             if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
+             or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
+    if not found:
+        return None
+    waits = [re.match(r"IMPORT WAITS: session pid (\d+)", x).group(1) for x in _waits(world)]
+    close = f"close the session with pid {', '.join(waits)}" if waits else "close the sessions of the older TEMPO"
+    return (f"WARN: OLD FILES: {len(found)} old files were written after the import, the first {_shown(found[0])}: "
+            f"{close}, then run {_command()}")

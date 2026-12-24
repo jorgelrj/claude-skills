@@ -254,6 +254,9 @@ import tempo_procs  # noqa: E402
 import tempo_ticket  # noqa: E402
 from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
 
+if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
+    sys.modules.setdefault("tempo_state", sys.modules[__name__])
+
 
 def teardown(d, services_only):
     """Stop what the task started (orchestrator section 10). Never fails the state change."""
@@ -729,14 +732,20 @@ def tracker(d, s):
 
 
 def adopt(d):
-    text = (Path(d) / "state.md").read_text(encoding="utf-8")
+    return adopted((Path(d) / "state.md").read_text(encoding="utf-8"), Path(d).name, now())
+
+
+def adopted(text, name, at):
+    """The state of a state.md written before 0.3.0, of the task folder `name`. `at` stands for a time it does not
+    give."""
     def grab(pat, default=None):
         m = re.search(pat, text, re.M)
         return m.group(1).strip() if m else default
-    s = new_state(task=grab(r"^TASK STATE\s+(\S+)", Path(d).name), flow=grab(r"^FLOW:\s*(\S+)", "FEATURE"),
+    s = new_state(task=grab(r"^TASK STATE\s+(\S+)", name), flow=grab(r"^FLOW:\s*(\S+)", "FEATURE"),
                   title=grab(r"^1\.1\s+(.*?)\.?$", "Task"), base_branch=grab(r"Base branch:\s*(\S+) at", "NIL"),
                   base_commit=grab(r"Base branch:\s*\S+ at\s*([0-9a-f]+)", "NIL"))
-    s["started"] = grab(r"Started:\s*(.*?)\.?$", now())
+    s["started"] = grab(r"Started:\s*(.*?)\.?$", at)
+    s["stage_since"] = at
     s["lane"] = grab(r"LANE:\s*(\S+)")
     s["stage"] = grab(r"Current:\s*([A-Z-]+)", "TRIAGE")
     s["status"] = grab(r"Status:\s*([A-Z-]+)", "RUNNING")
@@ -1719,7 +1728,9 @@ def _place(path):
     p = holder / folder
     main = _main_checkout(holder)
     if main and not (p / MARKER).exists() and (main / folder / MARKER).exists():
-        holder, p = main, main / folder
+        import tempo_import  # inside: it imports this module at the top
+        if not tempo_import.holds_old(p):  # a folder with old files of its own is a task of its own
+            holder, p = main, main / folder
     return holder, folder, p
 
 
@@ -3308,6 +3319,25 @@ def db_status(a):
           f"{tempo_db.SCHEMA}")
     print(f"JOURNAL: {found['journal_mode'] or '-'}, WAL size {found['wal_size']} bytes")
     print(f"PYTHON: {found['interpreter']}, SQLite {found['sqlite']}")
+    import tempo_import
+    for line in tempo_import.status_lines(None if found["exists"] else os.path.dirname(found["location"])):
+        print(line)
+
+
+def db_import_files(a):
+    import tempo_import
+    if not a.dry_run:
+        tempo_db.location()  # a plugin checkout is refused before anything is read
+        others = [g for g in tempo_import.GROUPS if g not in STORE_GROUPS]
+        if others and not os.environ.get("TEMPO_CACHE"):
+            raise _Stop(f"REFUSED: the group {others[0]} does not use the store yet, so its old files are not imported "
+                        "or deleted: set TEMPO_CACHE=<scratch folder> to try the import", 5)
+    try:
+        lines = tempo_import.run(skip=a.skip, dry_run=a.dry_run)
+    except OSError as e:
+        raise _Stop(f"REFUSED: {e}", 5) from e
+    for line in lines:
+        print(line)
 
 
 def db_export(a):
@@ -3609,15 +3639,20 @@ def db_use(a):
         print(f"NOTHING TO MOVE: the store is already at {target}")
 
 
-DB_COMMANDS = {"status": db_status, "export": db_export, "load": db_load, "use": db_use, "new": db_new}
+DB_COMMANDS = {"status": db_status, "export": db_export, "load": db_load, "use": db_use, "new": db_new,
+               "import-files": db_import_files}
 
 
 def db_command(a):
     def refused(text):  # it may quote the store: a place it moved to, a row of an export
         print("\n".join(map(tempo_db.shown, str(text).split("\n"))), file=sys.stderr)
 
+    import tempo_import
     try:
         DB_COMMANDS[a.action](a)
+    except tempo_import.Stopped as e:  # its lines say it all
+        refused(e)
+        return e.code
     except _Stop as e:
         refused(e)
         return e.code
@@ -3715,9 +3750,12 @@ def main(argv=None):
     rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
-    dbs = sp.add_parser("db", help="the store: status, export, load, use and new")
+    dbs = sp.add_parser("db", help="the store: status, import-files, export, load, use and new")
     dbs = dbs.add_subparsers(dest="action", required=True)
     dbs.add_parser("status"); dbs.add_parser("new")
+    im = dbs.add_parser("import-files")
+    im.add_argument("--dry-run", action="store_true", help="compare and list; change nothing")
+    im.add_argument("--skip", action="append", default=[], metavar="<file>", help="keep this old file and import the rest")
     dbs.add_parser("export").add_argument("file")
     dbs.add_parser("load").add_argument("file")
     dbs.add_parser("use").add_argument("--repo", required=True)
