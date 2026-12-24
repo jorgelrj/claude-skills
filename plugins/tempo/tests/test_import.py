@@ -444,6 +444,44 @@ class Verify(Case):
         self.assertEqual(self.files(), before)
         self.assertEqual((self.rows("tasks"), self.backups()), ([], []))
 
+    def test_events_process_rows_and_claims_are_compared(self):
+        claimed = self.repo / ".tempo" / "T-002"
+        self.old(procs=[{"label": "db", "pid": 0}])
+        self.write(claimed / ".claim", {"claimed": "2026-12-01 09:00", "pid": 1, "owner": 5})
+        self.register(claimed)
+        before = self.files()
+        changes = {
+            "events.jsonl": lambda b: b["events"] and b["events"][0].update(ev="other"),
+            "procs.json": lambda b: b["procs"] and b["procs"].pop(),
+            ".claim": lambda b: b["claim"] and b["claim"].update(owner=6),
+        }
+        for name, change in changes.items():
+            with self.subTest(name), self.patched(change):
+                stop = self.stopped()
+                folder = claimed if name == ".claim" else self.task
+                self.assertIn(f"REFUSED: {folder / name}: ", "\n".join(stop.lines))
+                self.assertEqual(self.files(), before)
+                self.assertEqual((self.rows("tasks"), self.backups()), ([], []))
+
+    def test_a_mismatch_in_the_groups_own_transaction_rolls_it_back(self):
+        self.old(next="go")
+        before = self.files(self.repo / ".tempo", self.cache)
+        rebuild, calls = tempo_import._rebuild, []
+
+        def differs(db, uid):
+            built = rebuild(db, uid)
+            calls.append(uid)
+            if len(calls) > 1:  # the first comparison, in the copy of the store, finds nothing
+                built["state"]["next"] = "other"
+            return built
+
+        with mock.patch.object(tempo_import, "_rebuild", differs):
+            stop = self.stopped()
+        self.assertEqual((stop.code, len(calls)), (5, 2))
+        self.assertIn(f"{self.task / 'state.json'}: next", "\n".join(stop.lines))
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), before)
+        self.assertEqual((self.rows("tasks"), self.rows("imported_files"), self.backups()), ([], [], []))
+
     def test_other_offsets_are_equal(self):
         self.old()
 
@@ -1163,6 +1201,67 @@ class Backup(Case):
         self.assertEqual(self.rows("tasks"), rows)
         self.assertTrue(backup.is_file())
 
+
+    def killed_after_the_commit(self):
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+
+    def test_a_checkout_that_is_away_after_the_commit_is_finished_when_it_is_back(self):
+        self.old()
+        self.killed_after_the_commit()
+        away = self.tmp / "unplugged"
+        os.rename(self.repo, away)
+        self.run_import()
+        self.assertEqual({r["state"] for r in self.rows("imported_files")
+                          if r["path"].startswith(str(self.repo))}, {"imported"})
+        os.rename(away, self.repo)
+        self.run_import()
+        self.assertEqual([p.name for p in self.task.iterdir()], [".task"])
+        self.assertEqual({r["state"] for r in self.rows("imported_files")}, {"deleted"})
+
+    def test_a_store_that_cannot_be_flushed_keeps_every_file(self):
+        self.old()
+        before = self.files(self.repo / ".tempo", self.cache)
+        flush = tempo_os.flush
+
+        def failing(fd):
+            if self.store.exists() and os.fstat(fd).st_ino == self.store.stat().st_ino:
+                raise OSError(5, "I/O error")
+            flush(fd)
+
+        with mock.patch.object(tempo_os, "flush", failing):
+            lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"WARN: {self.store}: the store cannot be flushed") for x in lines), lines)
+        self.assertEqual({p: h for p, h in self.files(self.repo / ".tempo", self.cache).items()
+                          if not p.endswith(".task")}, before)
+        self.run_import()
+        self.assertFalse((self.task / "state.json").exists())
+
+    def test_the_files_are_deleted_only_under_the_folders_locks(self):
+        holder = ("import os, sys, time; sys.path.insert(0, sys.argv[1]); import tempo_os; "
+                  "f = open(sys.argv[2], 'a+'); tempo_os.lock(f); print('held', flush=True); time.sleep(3); "
+                  "print(os.path.exists(sys.argv[3]), flush=True)")
+        for lock in (".state.lock", ".procs.lock"):
+            with self.subTest(lock):
+                self.setUp()
+                self.old(procs=[])
+                self.write(self.task / ".procs.lock", "")
+                started = []
+
+                def hold():
+                    process = subprocess.Popen([sys.executable, "-c", holder, str(SCRIPTS), str(self.task / lock),
+                                                str(self.task / "state.json")], stdout=subprocess.PIPE, text=True)
+                    self.assertEqual(process.stdout.readline().strip(), "held")
+                    started.append(process)
+
+                with self.at("flushed", hold):
+                    self.run_import()
+                out, _ = started[0].communicate(timeout=30)
+                self.assertEqual(out.strip(), "True", "deleted while the lock was held")
+                self.assertFalse((self.task / "state.json").exists())
 
 class AllGroups(Case):
     """A second group of the test's own stands for a later one."""
