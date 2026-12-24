@@ -684,6 +684,27 @@ class Skips(Case):
         os.chmod(folder, 0o700)
         self.assertIn("IMPORTED: 1 task, 1 session", self.run_import())
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a folder this user cannot enter")
+    def test_a_parent_or_child_below_a_closed_folder_is_kept_as_written(self):
+        for n, closed_at in enumerate(("the checkout", "its .tempo", "the task folder")):
+            with self.subTest(closed_at):
+                other = self.checkout(f"other-{n}")
+                far = self.old(other / ".tempo" / "T-007", registered=False)
+                self.write(far / ".task", "f" * 32 + "\n")  # the Marker of a task: it is not to be taken over
+                task = self.old(self.repo / ".tempo" / f"T-1{n}", parent=str(far),
+                                children={"a": {"folder": str(far), "stage": "BUILD"}})
+                closed = {"the checkout": other, "its .tempo": other / ".tempo", "the task folder": far}[closed_at]
+                os.chmod(closed, 0)
+                self.addCleanup(lambda path=closed: path.exists() and os.chmod(path, 0o700))
+                lines = self.run_import()
+                self.assertIn("IMPORTED: 1 task", lines, lines)
+                read = self.read(task)
+                self.assertEqual((read["parent"], read["children"]["a"]["folder"]), (str(far), str(far)))
+                self.assertIsNone(next(r for r in self.rows("tasks") if r["label"] == task.name)["parent_uid"])
+                os.chmod(closed, 0o700)
+                self.assertFalse(any(r["label"] == "T-007" for r in self.rows("tasks")))
+                shutil.rmtree(other)
+
 
 class Deletes(Case):
     def test_exactly_the_old_files_of_tasks_go(self):

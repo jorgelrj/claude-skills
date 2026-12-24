@@ -1702,9 +1702,9 @@ def _main_checkout(holder):
     """The main checkout of the linked git worktree `holder`, else None. Read from git's files, so that it may be asked
     inside a transaction."""
     dot = holder / ".git"
-    if not dot.is_file():
-        return None
     try:
+        if not dot.is_file():
+            return None
         named = re.match(r"gitdir:\s*(.+)", dot.read_text(encoding="utf-8"))
         gitdir = (holder / named.group(1).strip()).resolve()
         common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
@@ -1850,7 +1850,10 @@ def _checkout(db, holder, key, moved_from=None):
         repo_uid = moved_from
     if not repo_uid:
         repo_uid = _uid()
-        kind = "workspace" if (holder / ".tempo" / "workspace.yaml").is_file() else "local"
+        try:
+            kind = "workspace" if (holder / ".tempo" / "workspace.yaml").is_file() else "local"
+        except OSError:  # a folder that may not be entered
+            kind = "local"
         _insert(db, "repos", {"uid": repo_uid, "repo_key": key or f"{kind}:{_uid()}"})
     db.run("INSERT INTO machines (uid, machine_id, updated_at, revision) VALUES (?, ?, ?, 1) ON CONFLICT (uid) "
            "DO NOTHING", (machine, machine, _stamp()))
@@ -2061,6 +2064,20 @@ def _carry_refs(db, uids, old, checkout):
 
 # ---------- references between folders ----------
 
+def _can_be_asked(p):
+    """Whether `p` is a folder whose Marker can be asked for: it is there, and nothing on the way to it, itself included,
+    is closed to this user."""
+    try:
+        if not p.is_dir():
+            return False
+        os.lstat(p / MARKER)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _ref(db, value, base=None):
     """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
     relative one may be read from; a relative one that names no task is kept as it is."""
@@ -2070,7 +2087,7 @@ def _ref(db, value, base=None):
     for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path]:
         holder, folder, p = _place(candidate)
         row = _row_at(db, holder, folder)
-        if p.is_dir():
+        if _can_be_asked(p):  # one that cannot is kept as one that is not there
             marker = _read_marker(p)
             if not row or not _holds(row, marker):
                 row = _row(db, marker) if marker else None
