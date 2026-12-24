@@ -300,6 +300,12 @@ def _failed(path, error):
         why = "SQLite cannot read it"
     if why:
         return _damaged(path, why)
+    journal = f"{path}-journal"
+    if os.path.lexists(journal) and said.startswith(("attempt to write a readonly", "disk I/O", "unable to open")):
+        # a store keeps none: a first write that was killed left it, or another database. Never opened for writing to be
+        # rid of it: SQLite would play it into the store
+        return StoreError(f"{path}: {shown(said)}: {journal} is in the way, a file that a killed command or another "
+                          "database left. Unless a store is in it, move it to another folder and run the command again")
     return StoreError(f"{path}: {shown(said)}")
 
 
@@ -715,7 +721,8 @@ def _refuse_beside(path):
     met = next(filter(_not_a_file, _sidecars(path)), None)
     if met:
         raise StoreError(f"{met} is a folder or a link, and SQLite needs that name for a file of its own. TEMPO leaves "
-                         "it alone: look at what is in it, give it another name and run the command again")
+                         "it alone: look at what is in it and, unless a store is in it, give it another name and run the "
+                         "command again")
 
 
 def _rename_aside(path):

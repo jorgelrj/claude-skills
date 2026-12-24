@@ -3806,6 +3806,36 @@ class WaysOn(Case):
                 kept = [p for p in left.parent.glob("*.broken-*-journal")]
                 self.assertEqual([p.read_bytes() for p in kept], [data])
 
+    def test_a_journal_that_keeps_a_store_from_opening_is_named_with_the_way_on(self):
+        for how in ("a store with rows", "a first write that was killed"):
+            with self.subTest(how):
+                self.fresh(True)
+                self.store.write_bytes(self.good if "rows" in how else b"")
+                left = Path(f"{self.store}-journal")
+                if "rows" in how:
+                    self.hot_journal(left)
+                else:
+                    code = ("import os, sqlite3, sys\n"
+                            "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                            "c.execute('PRAGMA cache_size=1')\n"
+                            "c.execute('BEGIN')\n"
+                            "c.execute('CREATE TABLE t (x)')\n"
+                            "c.executemany('INSERT INTO t VALUES (?)', [('x' * 3000,)] * 200)\n"
+                            "os._exit(9)\n")
+                    subprocess.run([sys.executable, "-c", code, str(self.store)], check=False)
+                before = self.store.read_bytes(), left.read_bytes()
+                for words in (["status"], ["new"], ["export", self.export]):
+                    code, said = self.command(*words)
+                    self.assertEqual(code, 5, said)
+                    self.assertIn(f"{left} is in the way", said)
+                    self.assertIn("move it to another folder", said)
+                    self.assertNotIn("Traceback", said)
+                self.assertEqual((self.store.read_bytes(), left.read_bytes()), before)
+                os.rename(left, self.tmp / "elsewhere" / "kept")
+                if "rows" in how:
+                    self.assertEqual(self.command("status")[0], 0)
+                    self.assertEqual(len(self.rows("tasks", self.store)), 1)
+
     def test_a_folder_or_link_beside_a_store_that_is_made_is_not_touched(self):
         self.can_make("a link")
         for damaged in (False, True):
@@ -3827,6 +3857,7 @@ class WaysOn(Case):
                         self.assertEqual(code, 5, said)
                         if not damaged or end == "-shm":  # else SQLite says first that it cannot open the file
                             self.assertIn(f"{beside} is a folder or a link", said)
+                            self.assertIn("unless a store is in it", said)
                         self.assertNotIn("Traceback", said)
                         self.assertEqual((beside / "tempo.db").read_bytes(), self.good)
                         self.assertEqual(os.path.lexists(self.store), damaged)
