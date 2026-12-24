@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """A scratch store for the live checks of tempo_state.py: nothing outside its folder is read or written.
 
+    state_fixture.py make <F> --old [--home] [--live-session]
+                                                   the same repo with three tasks written by TEMPO 0.53.1's own
+                                                   scripts (commit 8913df2) and no store: T-001 in BUILD, T-002, and
+                                                   T-003 with a state.md only. --live-session: a process that reads as
+                                                   a Claude session, listed by a sessions file; it ends by itself
     state_fixture.py make <F> [--home] [--empty]   a git repo <F>/repo with two tasks, and the `export` lines to set.
                                                    --home: <F> is HOME and the store is its ~/.tempo (no TEMPO_CACHE).
                                                    --empty: no task and no store.
@@ -18,6 +23,9 @@ With the exports of one of these set:
                                                             --additive: a table is added and `version` alone goes up
     state_fixture.py lose-store <F>                         remove the store (a --home fixture: only there can it be lost)
     state_fixture.py break-store <F>                        overwrite the store with bytes that are no database
+    state_fixture.py old-write <F>                          as TEMPO 0.53.1 after an import: claim and init T-009,
+                                                            write a state.json into T-001, and list both in a live
+                                                            session
     state_fixture.py only-affected <F>                      remove the Python record and print the exports under which
                                                             no fixed Python is found; exit 1 when one still is
 
@@ -31,6 +39,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -39,6 +48,8 @@ sys.path.insert(0, str(SCRIPTS))
 import tempo_python  # noqa: E402
 
 SETUPS = ("make", "clones")
+OLD_PLUGIN = "8913df2"  # the release of TEMPO 0.53.1
+SESSION_SECONDS = 600
 
 
 def environment(root, home_store):
@@ -121,6 +132,97 @@ def old_files(tasks):
         state_seed.seed_session(owner, [folder.resolve() for folder, _ in tasks])
 
 
+def cache_folder():
+    return Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
+
+
+def old_scripts(root):
+    """The orchestrator scripts of 0.53.1, taken from this repo's history into <root>/old."""
+    target = root / "old"
+    scripts = target / "plugins" / "tempo" / "skills" / "orchestrator" / "scripts"
+    if not scripts.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+        archive = target / "plugin.tar"
+        git(Path(__file__).resolve().parents[3], "archive", "-o", str(archive), OLD_PLUGIN, "plugins/tempo")
+        with tarfile.open(archive) as tar:
+            tar.extractall(target)
+        archive.unlink()
+    return scripts
+
+
+def old(root, *args):
+    """One command of 0.53.1's tempo_state.py."""
+    subprocess.run([sys.executable, str(old_scripts(root) / "tempo_state.py"), *map(str, args)], check=True,
+                   capture_output=True, cwd=str(root / "repo"))
+
+
+def old_init(root, folder, title):
+    old(root, "init", folder, "--task", folder.name, "--title", title, "--flow", "FEATURE", "--base-branch", "develop",
+        "--base-commit", "0000000")
+
+
+def drop_sessions():
+    """0.53.1 lists the Claude session that runs it: the fixture keeps only the sessions it makes itself."""
+    for path in (cache_folder() / "sessions").glob("*.json"):
+        path.unlink()
+
+
+def session_file(pid, folders):
+    folder = cache_folder() / "sessions"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{pid}.json").write_text(json.dumps([str(f.resolve()) for f in folders]), encoding="utf-8")
+
+
+def live_session(root, folders):
+    """A process whose command line reads as Claude Code's, and its sessions file."""
+    import tempo_os
+    fake = root / "fake" / "claude"
+    fake.parent.mkdir(exist_ok=True)
+    fake.write_text(f"import time\ntime.sleep({SESSION_SECONDS})\n", encoding="utf-8")
+    process = tempo_os.spawn([sys.executable, str(fake)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    session_file(process.pid, folders)
+    print(f"# SESSION: pid {process.pid} is listed as a Claude session; end it with `kill {process.pid}`")
+
+
+def old_make(a, root):
+    """Three tasks and what lies around them, written by 0.53.1, and no store."""
+    tempo = root / "repo" / ".tempo"
+    one, two, three = (tempo / f"T-00{n}" for n in (1, 2, 3))
+    for folder, title in ((one, "Show the saved total"), (two, "Keep the chosen sort order"),
+                          (three, "Say which file failed")):
+        old(root, "claim", tempo)
+        old_init(root, folder, title)
+    old(root, "set", one, "--stage", "BUILD", "--lane", "M", "--next", "build the total")
+    old(root, "wo", one, "WO-01", "--status", "BUILDING", "--branch", "tempo/total-wo-01")
+    old(root, "set", three, "--stage", "PLAN", "--next", "plan the message")
+    (three / "state.json").unlink()  # a task from whose folder only state.md is left
+    (one / "procs.json").write_text(json.dumps([{"label": "db", "pid": 0, "stop": "true"}]), encoding="utf-8")
+    for name in ("task.md", "spec.md"):
+        (one / name).write_text(f"# {name}\n", encoding="utf-8")
+    cache = cache_folder()
+    for path, text in (("notify/runner.json", "{}\n"), ("logs/fleet.log", "a log line\n"),
+                       ("reports/T-001.md", "# Report\n")):
+        (cache / path).parent.mkdir(parents=True, exist_ok=True)
+        (cache / path).write_text(text, encoding="utf-8")
+    drop_sessions()
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    session_file(ended.pid, [one])
+    if a.live_session:
+        live_session(root, [one, two])
+
+
+def old_write(root):
+    tempo = root / "repo" / ".tempo"
+    old(root, "claim", tempo, "--id", "T-009")
+    old_init(root, tempo / "T-009", "Sort by date too")
+    old_init(root, tempo / "T-001", "Written by the older plugin")
+    drop_sessions()
+    live_session(root, [tempo / "T-001", tempo / "T-009"])
+    return 0
+
+
 def setup(a, root):
     if a.verb == "clones":
         for name, url in (("a", "git@example.test:acme/widgets.git"), ("b", "https://example.test/acme/widgets")):
@@ -129,7 +231,10 @@ def setup(a, root):
                 make_task(root / name / ".tempo" / "T-001", f"A task of clone {name}")
     else:
         root.mkdir(parents=True, exist_ok=True)
-        if not a.empty:
+        if a.old:
+            repo(root / "repo")
+            old_make(a, root)
+        elif not a.empty:
             repo(root / "repo")
             old_files([(folder, make_task(folder, title)) for folder, title in (
                 (root / "repo" / ".tempo" / "T-001", "Show the saved total"),
@@ -232,11 +337,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="state_fixture.py", description="A scratch store for live checks")
     sp = p.add_subparsers(dest="verb", required=True)
     verbs = {name: sp.add_parser(name) for name in (*SETUPS, "access", "hold", "newer-schema", "lose-store",
-                                                "break-store", "only-affected")}
+                                                "break-store", "old-write", "only-affected")}
     for parser in verbs.values():
         parser.add_argument("root")
     verbs["make"].add_argument("--home", action="store_true")
     verbs["make"].add_argument("--empty", action="store_true")
+    verbs["make"].add_argument("--old", action="store_true")
+    verbs["make"].add_argument("--live-session", action="store_true")
     verbs["clones"].add_argument("--tasks", action="store_true")
     verbs["access"].add_argument("action", choices=["read", "next"])
     verbs["access"].add_argument("folder")
@@ -260,6 +367,8 @@ def main(argv=None):
         setup(a, root)
         show(variables)
         return 0
+    if a.verb == "old-write":
+        return old_write(root)
     if a.verb == "access":
         return access(a)
     if a.verb == "hold":
