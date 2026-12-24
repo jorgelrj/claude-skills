@@ -1495,10 +1495,12 @@ def move(settings, target, password_env=None, refuse=None, again=("tempo_state.p
             why = "the store in use lies in it"
         else:
             why = machine_file_met(target) or (SQLITE_NAMES if any(map(kept_by_sqlite, (target, *made))) else None)
-        part = Path(f"{target}.part")  # the copy is built here; TEMPO makes no folder or link, and one may lead to a store
-        met = next((file for file in (part, *_sidecars(part)) if os.path.islink(file) or os.path.isdir(file)), None)
+        # the names a move clears: TEMPO and SQLite make no folder or link there, and one may lead to the store in use
+        part = Path(f"{target}.part")
+        met = next((file for file in (part, *_sidecars(part), *_sidecars(target))
+                    if os.path.islink(file) or os.path.isdir(file)), None)
         if met and not why:
-            why = f"{met} is a folder or a link, and the store would be built under that name"
+            why = f"{met} is a folder or a link, and the move needs that name"
         if why:
             raise Refused(f"{target}: the store was not moved there: {why}: name another place in state.db.location, "
                           "and run the same command again")

@@ -3733,11 +3733,11 @@ class WaysOn(Case):
                 self.assertFalse(os.path.lexists(part))
                 self.assertEqual(len(self.rows("tasks", at)), 1)
 
-    def test_a_folder_or_link_at_the_part_name_is_not_touched(self):
+    def test_a_folder_or_link_at_a_name_the_move_uses_is_not_touched(self):
         self.can_make("a link")
         wanted = self.config_names()
         for how in ("a folder", "a link to a folder", "a link to a file"):
-            for end in (".part", ".part-wal", ".part-shm"):
+            for end in (".part", ".part-wal", ".part-shm", "-wal", "-shm"):
                 with self.subTest(how, end=end):
                     self.fresh(True)
                     part = self.other / f"x.db{end}"
