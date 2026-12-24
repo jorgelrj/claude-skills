@@ -972,6 +972,11 @@ class Backup(Case):
     def test_killed_during_the_deletion(self):
         self.killed("deleted-one")
 
+    def test_a_dry_run_lists_what_an_unfinished_import_still_deletes(self):
+        self.interrupted()
+        lines = self.run_import(dry_run=True)
+        self.assertEqual({x[len("DELETE: "):] for x in lines if x.startswith("DELETE: ")}, set(self.before))
+
     def interrupted(self):
         def kill():
             raise Kill()

@@ -1027,10 +1027,13 @@ def _scratch():
 
 
 def _compare(groups, skip):
-    """Try the import of `groups` in a copy of the store, one after the other. Returns (world, what each gave)."""
+    """Try the import of `groups` in a copy of the store, one after the other. Returns (world, what each gave, the
+    files an earlier import recorded and has not deleted yet)."""
     with _scratch() as store:
         with store.read() as db:
             checkouts = _checkouts(db)
+            left = [path for group in GROUPS for path, row in sorted(_known(db, group).items())
+                    if row["state"] == "imported" and _hash(path) == row["hash"]]
         world = _scan(checkouts, skip)
         keys, results = _keys(world), []
         held = {}
@@ -1042,7 +1045,7 @@ def _compare(groups, skip):
                     break
                 except _Unfit as e:
                     held[e.folder] = e.why
-    return world, results
+    return world, results, left
 
 
 _PLANS = {"tasks": _insert_group}  # a later group joins here and in GROUPS
@@ -1493,8 +1496,8 @@ def _resolved(skip):
 
 
 def _dry_run(groups, skip):
-    world, results = _compare(groups, skip)
-    lines = list(world.lines) + _waits(world)
+    world, results, left = _compare(groups, skip)
+    lines = list(world.lines) + _waits(world) + [f"DELETE: {_shown(path)}" for path in left]
     mismatches = []
     for result in results:
         lines += [f"DELETE: {_shown(f.path)}" for f in result.files] + result.lines
@@ -1524,7 +1527,7 @@ def run(groups=None, skip=(), dry_run=False):
         if not open_groups or not (world.tasks or world.records or world.sessions):
             break
         try:
-            seen, results = _compare(open_groups, skip)
+            seen, results, _ = _compare(open_groups, skip)
         except (StoreError, OSError):
             with store.read() as db:
                 if _imported(db).keys() != imported.keys() and attempt < 3:
