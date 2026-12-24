@@ -1,12 +1,16 @@
 """Tests for tempo_notify_channels.py against the local stand-in (tests/notify_standin.py).
 Nothing here reaches Pushover or Slack: every test points TEMPO_PUSHOVER_API and TEMPO_SLACK_API at the stand-in.
 """
+import base64
 import json
 import os
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import urllib.request
 from unittest import mock
@@ -15,6 +19,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "skills" / "orchestrator" / "scripts"))
 import tempo_notify_channels as ch  # noqa: E402
+sys.path.insert(0, str(HERE))
+import notify_standin  # noqa: E402
 
 STANDIN = HERE / "notify_standin.py"
 
@@ -338,6 +344,295 @@ class Desktop(unittest.TestCase):
         p.write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
         r = ch.send("desktop", {}, {"title": "T", "text": "x", "silent": False})
         self.assertFalse(r["ok"])
+
+
+def seen_as(mod, **over):
+    """A copy of `mod` with some names replaced, to put in place of a module's own import of it."""
+    m = types.ModuleType(mod.__name__)
+    m.__dict__.update(vars(mod))
+    m.__dict__.update(over)
+    return m
+
+
+FAKE_POWERSHELL = """#!/bin/sh
+printf x >> {d}/calls
+printf '%s\\0' "$0" "$@" > {d}/argv
+printf %s "$TEMPO_TOAST_TITLE" > {d}/title
+printf %s "$TEMPO_TOAST_TEXT" > {d}/text
+printf %s "$TEMPO_TOAST_SILENT" > {d}/silent
+export -p > {d}/env
+"""
+
+
+@unittest.skipIf(os.name == "nt", "the fake powershell.exe is a /bin/sh script")
+class WindowsDesktop(unittest.TestCase):
+    """The scripts see sys.platform win32; the only PATH entry holds a fake powershell.exe."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.exe = self.bin / "powershell.exe"
+        self.fake()
+        env = mock.patch.dict(os.environ, {"PATH": str(self.bin)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.platform("win32")
+
+    def platform(self, name):
+        p = mock.patch.object(ch, "sys", seen_as(sys, platform=name))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake(self, then=""):
+        self.exe.write_text(FAKE_POWERSHELL.format(d=shlex.quote(str(self.tmp))) + then, encoding="utf-8")
+        self.exe.chmod(0o755)
+
+    def got(self, name):
+        return (self.tmp / name).read_bytes().decode("utf-8")
+
+    def calls(self):
+        return len(self.got("calls")) if (self.tmp / "calls").exists() else 0
+
+    def argv(self):
+        return self.got("argv").split("\0")[:-1]
+
+    def script(self):
+        return base64.b64decode(self.argv()[-1], validate=True).decode("utf-16-le")
+
+    @staticmethod
+    def send(**kw):
+        m = {"title": "TEMPO", "text": "question", "silent": False}
+        m.update(kw)
+        return ch.send("desktop", {}, m)
+
+    def assert_result(self, r, ok, reason):
+        self.assertEqual((r["ok"], r["final"], r["reason"], r["receipt"]), (ok, True, reason, None))
+
+    def test_windows_toast_takes_the_message_through_the_environment(self):
+        title = """Pergunta ✓ café 🙂 "a" 'b' $(Get-Date) <c> & d"""
+        text = """Question: "pick" 'one' $() < & > 🙂 é\t`n\nsecond line\r\n"""
+        with mock.patch.object(ch.subprocess, "run", wraps=subprocess.run) as spy:
+            r = self.send(title=title, text=text)
+        self.assert_result(r, True, "")
+        self.assertEqual((self.calls(), spy.call_count), (1, 1))
+        argv = self.argv()
+        self.assertEqual(argv[:4], [str(self.exe), "-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        self.assertEqual(len(argv), 5)
+        self.assertEqual(spy.call_args.args[0], argv)
+        self.assertEqual((self.got("title"), self.got("text")), (title, text))
+        for part in ("Pergunta", "Question", "second line", "Get-Date"):
+            self.assertNotIn(part, " ".join(argv))
+            self.assertNotIn(part, self.script())
+        self.assertNotIn("TEMPO_TOAST_TEXT", os.environ)
+
+    def test_windows_toast_cuts_to_240_and_takes_an_empty_or_missing_message(self):
+        self.assert_result(self.send(title="t" * 500, text="x" * 500), True, "")
+        self.assertEqual((self.got("title"), self.got("text")), ("t" * 240, "x" * 240))
+        self.assert_result(ch.send("desktop", {}, {}), True, "")
+        self.assertEqual((self.got("title"), self.got("text"), self.got("silent")), ("", "", "0"))
+
+    def test_windows_script_escapes_the_message_into_the_toast_xml(self):
+        self.send()
+        script = self.script()
+        for var, name in (("$title", "TEMPO_TOAST_TITLE"), ("$text", "TEMPO_TOAST_TEXT")):
+            self.assertIn(f"{var} = [System.Security.SecurityElement]::Escape($env:{name})", script)
+            self.assertEqual(script.count(f"$env:{name}"), 1)
+        (load,) = [x for x in script.splitlines() if "LoadXml" in x]
+        self.assertEqual(load.strip(), """$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>' + $title"""
+                                       """ + '</text><text>' + $text + '</text></binding></visual>' + $audio + '</toast>')""")
+        self.assertIn("[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+                      r"'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show(", script)
+        for word in ("Registry", "HKCU", "HKLM", "New-Item", "Set-ItemProperty", "Install-", "Invoke-Expression"):
+            self.assertNotIn(word, script)
+
+    def test_windows_silent_toast_has_no_sound(self):
+        self.assert_result(self.send(silent=True), True, "")
+        self.assertEqual(self.got("silent"), "1")
+        script = self.script()
+        self.assertIn("""if ($env:TEMPO_TOAST_SILENT -eq '1') { $audio = '<audio silent="true"/>' }""", script)
+        self.assertIn("$audio = ''", script)
+        self.assertIn("""</visual>' + $audio + '</toast>'""", script)
+        with mock.patch.dict(os.environ, {"TEMPO_TOAST_SILENT": "1"}):
+            self.send(silent=False)
+        self.assertEqual(self.got("silent"), "0")
+
+    def test_windows_toast_drops_characters_xml_refuses(self):
+        bad = "".join(map(chr, [0, 1, 8, 11, 12, 14, 27, 31, 0xD800, 0xDCE9, 0xDFFF, 0xFFFE, 0xFFFF]))
+        kept = "a\tb\nc\rd é 🙂 \ud7ff\ue000\ufffd\U0010ffff"
+        self.assert_result(self.send(title=bad + kept + bad, text="x" + bad + "y"), True, "")
+        self.assertEqual((self.got("title"), self.got("text")), (kept, "xy"))
+
+    def test_windows_toast_error_is_the_reason(self):
+        self.fake("echo '  boom é  ' >&2\nexit 1\n")
+        self.assert_result(self.send(), False, "boom é")
+        script = self.script()
+        self.assertIn("[Console]::Error.WriteLine($_.Exception.Message)", script)
+        self.assertRegex(script, r"exit 1\s*\}\s*$")
+        self.fake("exit 7\n")
+        self.assert_result(self.send(), False, "notifier exit 7")
+        self.fake(f"echo {'e' * 500} >&2\nexit 1\n")
+        self.assert_result(self.send(), False, "e" * 200)
+        self.fake("printf 'bad \\351 byte' >&2\nexit 1\n")
+        self.assert_result(self.send(), False, "bad \ufffd byte")
+
+    def test_windows_toast_that_cannot_start_is_not_ok(self):
+        self.exe.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        r = self.send()
+        self.assertEqual((r["ok"], r["final"]), (False, True))
+        self.assertIn("powershell.exe", r["reason"])
+
+    def test_windows_toast_timeout_is_the_reason(self):
+        self.fake("exec /bin/sleep 30\n")
+        with mock.patch.object(ch, "DESKTOP_TIMEOUT", 1):
+            r = self.send()
+        self.assert_result(r, False, "powershell.exe timed out after 1 seconds")
+
+    def test_windows_without_powershell_is_skipped(self):
+        self.exe.unlink()
+        stub = self.bin / "notify-send"
+        stub.write_text(f"#!/bin/sh\nprintf x >> {shlex.quote(str(self.tmp / 'calls'))}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        self.assert_result(self.send(), False, "skipped: no powershell.exe on PATH")
+        self.assertEqual(self.calls(), 0)
+
+    def test_windows_toast_opens_no_console_window(self):
+        done = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with mock.patch.object(ch, "subprocess", seen_as(subprocess, run=done, CREATE_NO_WINDOW=0x08000000)):
+            self.assert_result(self.send(), True, "")
+        self.assertEqual(done.call_args.kwargs["creationflags"], 0x08000000)
+        self.assertEqual(done.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(done.call_args.kwargs["timeout"], 10)
+
+    def test_windows_toast_leaves_psmodulepath_out(self):
+        with mock.patch.dict(os.environ, {"PSModulePath": "seven", "PSMODULEPATH": "SEVEN", "TEMPO_KEPT": "kept"}):
+            with mock.patch.object(ch.subprocess, "run", wraps=subprocess.run) as spy:
+                self.assert_result(self.send(), True, "")
+            parent = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        env = spy.call_args.kwargs["env"]
+        want = {**parent, "TEMPO_TOAST_TITLE": "TEMPO", "TEMPO_TOAST_TEXT": "question", "TEMPO_TOAST_SILENT": "0"}
+        self.assertEqual(sorted(env), sorted(want))  # names only: a failure must not print the environment
+        self.assertTrue(env == want, "a value of the parent's environment changed")
+        got = self.got("env")
+        self.assertNotIn("psmodulepath", got.lower())
+        for name in ("TEMPO_TOAST_TITLE", "TEMPO_KEPT"):
+            self.assertIn(name, got)
+
+    def test_windows_script_calls_no_cmdlet(self):
+        self.send()
+        script = self.script()
+        self.assertNotRegex(script, r"\b[A-Z][a-z]+-[A-Z]\w+")  # a cmdlet is named Verb-Noun
+        for made in ("[System.Text.UTF8Encoding]::new($false)", "[Windows.Data.Xml.Dom.XmlDocument]::new()",
+                     "[Windows.UI.Notifications.ToastNotification]::new($xml)"):
+            self.assertIn(made, script)
+
+    def test_windows_script_silences_progress_first(self):
+        self.send()
+        self.assertEqual(self.script().splitlines()[0], "$ProgressPreference = 'SilentlyContinue'")
+
+    def stand_in(self, folder):
+        """Make `folder` the current directory, as on Windows, until the test ends."""
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder)
+        p = mock.patch.object(ch.tempo_os, "WINDOWS", True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def plant(self, folder, name="powershell.exe"):
+        folder.mkdir(parents=True, exist_ok=True)
+        p = folder / name
+        p.write_text(f"#!/bin/sh\nprintf x >> {shlex.quote(str(self.tmp / 'planted'))}\n", encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    def assert_started_the_fake(self):
+        self.assert_result(self.send(), True, "")
+        self.assertEqual((self.calls(), self.argv()[0]), (1, str(self.exe)))
+        self.assertFalse((self.tmp / "planted").exists())
+
+    def test_windows_toast_skips_a_powershell_in_the_current_directory(self):
+        # a checkout that is the current directory and holds a powershell.exe, itself and a subfolder of it on PATH
+        here = self.tmp / "checkout"
+        for folder in (here, here / "tools"):
+            self.plant(folder)
+        self.stand_in(here)
+        os.environ["PATH"] = os.pathsep.join(["", ".", "tools", str(here), str(here / "tools"), str(self.bin)])
+        os.environ["SystemRoot"] = str(self.tmp / "Windows")
+        self.assert_started_the_fake()
+
+    def test_windows_toast_starts_from_a_parent_folder_inside_the_windows_folder(self):
+        self.stand_in(self.tmp)
+        os.environ["SystemRoot"] = str(self.tmp)
+        self.assert_started_the_fake()
+
+    def test_windows_toast_skips_a_folder_below_the_current_directory(self):
+        self.stand_in(self.tmp)
+        for root in (str(self.tmp / "Windows"), "", None):
+            with self.subTest(root=root), mock.patch.dict(os.environ):
+                os.environ.pop("SystemRoot", None)
+                if root is not None:
+                    os.environ["SystemRoot"] = root
+                self.assert_result(self.send(), False, "skipped: no powershell.exe on PATH")
+        self.assertEqual(self.calls(), 0)
+
+    def test_windows_toast_passes_over_a_script_of_that_name(self):
+        here, scripts = self.tmp / "checkout", self.tmp / "scripts"
+        self.plant(here)
+        for name in ("powershell.cmd", "powershell.bat"):
+            self.plant(scripts, name)
+        self.stand_in(here)
+        os.environ["PATH"] = os.pathsep.join([str(scripts), f'"{self.bin}"'])
+        with mock.patch.object(shutil, "which", lambda *a, **k: ".\\powershell.exe"):
+            self.assert_started_the_fake()
+
+    def test_windows_toast_never_uses_a_relative_path_entry(self):
+        here = self.tmp / "home"
+        here.mkdir()
+        self.stand_in(here)
+        os.environ["PATH"] = os.path.join(os.pardir, "bin")
+        self.assert_result(self.send(), False, "skipped: no powershell.exe on PATH")
+        self.assertEqual(self.calls(), 0)
+
+    def test_the_stubs_cover_powershell(self):
+        stubs, log = self.tmp / "stubs", self.tmp / "stubs.jsonl"
+        notify_standin.write_stubs(str(stubs), str(log))
+        os.environ["PATH"] = f"{stubs}{os.pathsep}{self.bin}"  # setUp's patch of the environment restores it
+        self.assert_result(self.send(), True, "")
+        (call,) = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(call["argv"][:4], ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        self.assertEqual(self.calls(), 0)  # the powershell.exe further down PATH is not started
+
+    def test_linux_never_starts_powershell(self):
+        self.platform("linux")
+        self.assert_result(self.send(), False, "skipped: no desktop notifier")
+        stub = self.bin / "notify-send"
+        stub.write_text("#!/bin/sh\n", encoding="utf-8")
+        stub.chmod(0o755)
+        self.assert_result(self.send(), True, "")
+        self.assertEqual(self.calls(), 0)
+
+
+@unittest.skipIf(os.name == "nt", "the stubs are /bin/sh scripts")
+class BannerStubs(unittest.TestCase):
+    def test_banner_stubs_are_shell_scripts_and_record_argv_unchanged(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        log, bindir = tmp / "a log's $HOME.jsonl", tmp / "bin"
+        notify_standin.write_stubs(str(bindir), str(log))
+        args = ["-e", "", "café 🙂 —", 'say "hi"', "back\\slash \\n \\", "tab\there", "cr\rlf\r\n", "two\nlines\n",
+                "$(echo no) `no` $HOME * %s", "-n"]
+        for name in ("osascript", "notify-send", "powershell.exe"):
+            p = bindir / name
+            self.assertEqual(p.read_bytes().split(b"\n")[:2], [b"#!/bin/sh", notify_standin.MARKER.encode()])
+            log.unlink(missing_ok=True)
+            # no PATH at all: anything but a shell builtin would not be found
+            r = subprocess.run([str(p), *args], env={"PATH": ""}, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            raw = log.read_bytes().decode("utf-8")
+            self.assertEqual(raw, json.dumps({"argv": [name, *args]}, ensure_ascii=False) + "\n")
+            with mock.patch.dict(os.environ, {"PATH": str(bindir)}):
+                self.assertIsNone(notify_standin.real_tool(name))
 
 
 class Active(unittest.TestCase):
