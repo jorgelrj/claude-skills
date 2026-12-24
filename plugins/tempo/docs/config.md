@@ -89,7 +89,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | `notify.tick_minutes` | 5 | how often the scheduled check for due reminders runs |
 | `notify.quiet_hours` | `null` | `{start: "22:00", end: "07:00"}`, local time, may cross midnight: Pushover and Slack hold sends inside it, the desktop banner is silent; the digest goes out after `end` |
 | `notify.stale_after_days` | 3 | a wait open longer than this gets no reminders; the digest lists it as stale |
-| `notify.desktop.enabled` | `true` | the OS banner |
+| `notify.desktop.enabled` | `true` | the OS banner; on native Windows a toast through `powershell.exe`, shown under the name "Windows PowerShell" |
 | `notify.pushover.enabled` | `true` | on once `user_key` and `app_token` are set |
 | `notify.pushover.user_key` | `null` | secret: the user key from the Pushover dashboard |
 | `notify.pushover.app_token` | `null` | secret: the token of the application you created |

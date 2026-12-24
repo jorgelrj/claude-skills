@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TEMPO notification channel adapters: Pushover, Slack (webhook and bot) and the desktop banner.
+"""TEMPO notification channel adapters: Pushover, Slack (webhook and bot) and the desktop banner (a toast on Windows).
 Standard library only. Nothing here raises to the caller: every send returns a Result.
 
 Result = {"ok": bool, "final": bool, "reason": str, "receipt": str | None}
@@ -23,8 +23,10 @@ A secret is used stripped of surrounding whitespace; one holding a space or cont
 Base URLs are read at each call: TEMPO_PUSHOVER_API (default https://api.pushover.net) and
 TEMPO_SLACK_API (default https://slack.com/api). The webhook URL is its own setting.
 """
+import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -33,8 +35,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import tempo_os
+
 CHANNELS = ("pushover", "slack", "desktop")
 TIMEOUT = 10
+DESKTOP_TIMEOUT = 10
 
 HINTS = {
     "not_in_channel": "invite the bot: /invite @<app>",
@@ -317,6 +322,85 @@ def _applescript(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# The toast of native Windows, run by Windows PowerShell 5.1. The message is never part of the script: it arrives in
+# TEMPO_TOAST_* environment variables. The application id is Windows PowerShell's own, registered already, so nothing
+# is installed and the toast shows under that name. It calls no cmdlet, so no module has to load, and it silences
+# progress first, so that no progress record lands on stderr ahead of the error.
+_TOAST_SCRIPT = r"""$ProgressPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+$ErrorActionPreference = 'Stop'
+try {
+    $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    $null = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+    $title = [System.Security.SecurityElement]::Escape($env:TEMPO_TOAST_TITLE)
+    $text = [System.Security.SecurityElement]::Escape($env:TEMPO_TOAST_TEXT)
+    $audio = ''
+    if ($env:TEMPO_TOAST_SILENT -eq '1') { $audio = '<audio silent="true"/>' }
+    $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>' + $title + '</text><text>' + $text + '</text></binding></visual>' + $audio + '</toast>')
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"""
+
+# Everything XML 1.0 refuses; a NUL would also stop the process from starting.
+_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _notifier_result(r):
+    if r.returncode == 0:
+        return _result(True, True)
+    return _result(False, True, (r.stderr or "").strip()[:200] or f"notifier exit {r.returncode}")
+
+
+def _inside(path, folder):
+    there, here = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
+    return there == here or there.startswith(os.path.join(here, ""))
+
+
+def _find_powershell():
+    """The first file named powershell.exe in an absolute PATH entry, else None. An entry that is the current
+    directory or lies in it is passed over, since a checkout could plant the file there; one under the Windows folder
+    is not, because Task Scheduler and an administrator terminal start above PowerShell's own folder."""
+    windows = os.environ.get("SystemRoot") or ""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip('"')
+        if not os.path.isabs(entry):
+            continue
+        if tempo_os.inside_cwd(entry) and not (os.path.isabs(windows) and _inside(entry, windows)):
+            continue
+        exe = os.path.join(entry, "powershell.exe")
+        if os.path.isfile(exe):
+            return exe
+    return None
+
+
+def _send_toast(title, text, silent):
+    exe = _find_powershell()
+    if not exe:
+        return _result(False, True, "skipped: no powershell.exe on PATH")
+    encoded = base64.b64encode(_TOAST_SCRIPT.encode("utf-16-le")).decode("ascii")
+    # A PowerShell 7 parent leaves a PSModulePath that Windows PowerShell cannot load its own modules from.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env.update(TEMPO_TOAST_TITLE=_NOT_XML.sub("", title), TEMPO_TOAST_TEXT=_NOT_XML.sub("", text),
+               TEMPO_TOAST_SILENT="1" if silent else "0")
+    # Not run(): its timeout reason is the whole command, and the cut to 200 characters would drop "timed out".
+    try:
+        r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=DESKTOP_TIMEOUT,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return _result(False, True, f"powershell.exe timed out after {DESKTOP_TIMEOUT} seconds")
+    except OSError as e:
+        return _result(False, True, str(e)[:200])
+    return _notifier_result(r)
+
+
 def _send_desktop(settings, msg):
     title = str(msg.get("title") or "")[:240]
     text = str(msg.get("text") or "")[:240]
@@ -325,14 +409,13 @@ def _send_desktop(settings, msg):
         if not msg.get("silent"):
             script += ' sound name "Glass"'
         cmd = ["osascript", "-e", script]
+    elif sys.platform == "win32":
+        return _send_toast(title, text, msg.get("silent"))
     elif shutil.which("notify-send"):
         cmd = ["notify-send", "--", title, text]
     else:
         return _result(False, True, "skipped: no desktop notifier")
-    r = run(cmd, timeout=10)
-    if r.returncode == 0:
-        return _result(True, True)
-    return _result(False, True, (r.stderr or "").strip()[:200] or f"notifier exit {r.returncode}")
+    return _notifier_result(run(cmd, timeout=DESKTOP_TIMEOUT))
 
 
 def send(channel, settings, msg):
