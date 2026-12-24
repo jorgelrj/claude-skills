@@ -2674,7 +2674,8 @@ class NoTaskFolderStates(Base):
         self.assertFalse(rec["runs"][-1].get("end"))
 
     def test_a_state_file_that_cannot_be_read_ends_no_worker(self):
-        (self.repo / ".tempo" / "T-001" / "state.json").mkdir(parents=True)
+        unread = self.repo / ".tempo" / "T-001" / "state.json"
+        unread.mkdir(parents=True)
         for backend in ("hc", "tmux", "headless"):
             with self.subTest(backend):
                 if backend == "hc":
@@ -2683,6 +2684,7 @@ class NoTaskFolderStates(Base):
                     self.tmux_worker(live=False, quiet=False)
                 else:
                     self.headless(alive=False)
+                os.utime(unread)  # written after this record, however long the one before took
                 got, rec = self.look()
                 self.assertIsNotNone(got)
                 self.assertEqual((rec["status"], self.rows()), ("RUNNING", []))
