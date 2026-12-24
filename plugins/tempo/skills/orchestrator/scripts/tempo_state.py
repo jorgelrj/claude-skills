@@ -1667,14 +1667,15 @@ def _machine(db):
     return db.one("SELECT machine_id FROM schema_info WHERE id = 1")["machine_id"]
 
 
-def _insert(db, table, values):
-    row = {**values, "machine_id": _machine(db), "updated_at": _stamp(), "revision": 1}
+def _insert(db, table, values, at=None):
+    """`at` is the row's `updated_at`, for a row that holds what was written earlier; only the import passes one."""
+    row = {**values, "machine_id": _machine(db), "updated_at": at or _stamp(), "revision": 1}
     db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
 
 
-def _update(db, table, where, values, step=1):
+def _update(db, table, where, values, step=1, at=None):
     """Change one row in place, so that columns a newer plugin added stay. `step` 0 fills a row made just before."""
-    values = {**values, "updated_at": _stamp()}
+    values = {**values, "updated_at": at or _stamp()}
     sets = ", ".join(f"{name} = ?" for name in values)
     found = " AND ".join(f"{name} = ?" for name in where)
     db.run(f"UPDATE {table} SET {sets}, revision = revision + {int(step)} WHERE {found}",
@@ -2093,15 +2094,15 @@ def _attrs(db, owner):
             for r in db.all("SELECT name, value FROM attrs WHERE owner_uid = ? ORDER BY name", (owner,))}
 
 
-def _set_attr(db, owner, name, value):
+def _set_attr(db, owner, name, value, at=None):
     where = {"owner_uid": owner, "name": name}
     old = db.one("SELECT value FROM attrs WHERE owner_uid = ? AND name = ?", (owner, name))
     if value is _MISSING:
         _delete(db, "attrs", where)
     elif not old:
-        _insert(db, "attrs", {**where, "value": _json(value)})
+        _insert(db, "attrs", {**where, "value": _json(value)}, at)
     elif not _same(_loads(old["value"]), value):
-        _update(db, "attrs", where, {"value": _json(value)})
+        _update(db, "attrs", where, {"value": _json(value)}, at=at)
 
 
 def _load(db, row):
@@ -2130,7 +2131,7 @@ def _load(db, row):
     return state
 
 
-def _write_items(db, uid, folder, kind, old, new):
+def _write_items(db, uid, folder, kind, old, new, at=None):
     """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
     def stored(value):
         if kind == "children":
@@ -2144,7 +2145,7 @@ def _write_items(db, uid, folder, kind, old, new):
         return {"task_uid": uid, "kind": kind, "item_key": key}
 
     def add(key, position, value):
-        _insert(db, "task_items", {**where(key), "position": position, "value": stored(value)})
+        _insert(db, "task_items", {**where(key), "position": position, "value": stored(value)}, at)
 
     if isinstance(new, dict):
         before = old if isinstance(old, dict) else {}
@@ -2186,7 +2187,7 @@ def _write_items(db, uid, folder, kind, old, new):
             _update(db, "task_items", where(row["item_key"]), changes)
 
 
-def _apply(db, uid, folder, old, new):
+def _apply(db, uid, folder, old, new, at=None):
     """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
     differs)."""
     columns, differs = {}, False
@@ -2198,19 +2199,19 @@ def _apply(db, uid, folder, old, new):
         if name in _ITEMS:
             shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
                       for x in (a, b)]
-            _write_items(db, uid, folder, name, a, b)
-            _set_attr(db, uid, name, shapes[1])
+            _write_items(db, uid, folder, name, a, b, at)
+            _set_attr(db, uid, name, shapes[1], at)
         elif name in _COLUMNS:
             fits = type(b) is _COLUMNS[name]
             columns[name] = b if fits else None
-            _set_attr(db, uid, name, _MISSING if fits else b)
+            _set_attr(db, uid, name, _MISSING if fits else b, at)
         elif name == "parent":
             ref = b if b is _MISSING else _ref(db, b, folder)
             task = isinstance(ref, dict) and "$task" in ref
             columns["parent_uid"] = ref["$task"] if task else None
-            _set_attr(db, uid, name, _MISSING if task else ref)
+            _set_attr(db, uid, name, _MISSING if task else ref, at)
         else:
-            _set_attr(db, uid, name, b)
+            _set_attr(db, uid, name, b, at)
             if name == "fleet":
                 fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
                                (_machine(db), str(b))) if isinstance(b, str) else None

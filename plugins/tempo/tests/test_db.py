@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s <plugin>/tests -v
 """
+import contextlib
 import hashlib
 import os
 import re
@@ -318,6 +319,46 @@ class Connection(Case):
         blocked.write_text("x", encoding="utf-8")
         with self.assertRaises(tempo_db.StoreError):
             self.open(blocked / "tempo.db").migrate()
+
+
+class Snapshot(Case):
+    """The copy of the active store that a look which changes nothing works on."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"TEMPO_CACHE": str(self.dir),
+                                             "TEMPO_MACHINE_FILE": str(self.dir / "machine" / "machine.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.copy = self.dir / "copy.db"
+
+    def test_a_row_still_in_the_wal_file_is_in_the_copy(self):
+        store = self.seed()
+        with store.read() as db:  # keeps the writer's close from folding the -wal file into the store
+            db.one("SELECT 1 AS x FROM schema_info")
+            with contextlib.closing(sqlite3.connect(str(self.path))) as con:
+                con.execute("UPDATE tasks SET status = 'DONE'")
+                con.commit()
+                self.assertGreater(os.path.getsize(f"{self.path}-wal"), 0)
+                self.assertTrue(tempo_db.snapshot(self.copy))
+        self.assertEqual(self.raw("SELECT status FROM tasks", self.copy), [("DONE",)])
+
+    def test_no_store_gives_false_and_makes_nothing(self):
+        self.assertFalse(tempo_db.snapshot(self.copy))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_a_damaged_store_is_refused(self):
+        self.path.write_bytes(b"not a database\n" * 300)
+        with self.assertRaises(tempo_db.StoreError):
+            tempo_db.snapshot(self.copy)
+        self.assertFalse(self.copy.exists())
+
+    def test_a_scratch_store_records_nothing_about_this_machine(self):
+        with mock.patch.object(tempo_db, "machine_id", side_effect=AssertionError("made a machine id")), \
+                mock.patch.object(tempo_python, "note_running", side_effect=AssertionError("recorded a Python")):
+            with tempo_db.open_scratch(str(self.copy)).write() as db:
+                self.assertTrue(db.one("SELECT machine_id FROM schema_info WHERE id = 1")["machine_id"])
+        self.assertFalse((self.dir / "machine").exists())
 
 
 class BackendContract(Case):

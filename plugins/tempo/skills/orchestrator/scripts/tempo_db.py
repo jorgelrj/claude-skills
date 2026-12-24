@@ -883,6 +883,7 @@ class SqliteBackend(Backend):
         self._path = _path(location)
         self._limit = limit
         self._part = False  # a file that is being built: its maker settles it once it is in place
+        self._scratch = False  # a store thrown away after one use: nothing about this machine is recorded for it
         self._identity = None  # (device, inode) of the file the last open looked at
         self._refuse_affected()
 
@@ -1206,7 +1207,7 @@ class SqliteBackend(Backend):
                 else:
                     if first and named:
                         _at("first-named")
-            if not missing:
+            if not missing and not self._scratch:
                 tempo_python.note_running()
             return connection
         except BaseException as e:
@@ -1261,7 +1262,8 @@ class SqliteBackend(Backend):
                 # a store that is read before it is made lives in memory: it makes no machine id
                 connection.execute("INSERT INTO schema_info (id, version, min_plugin, store_uid, machine_id, "
                                    "updated_at, revision) VALUES (1, 0, 0, ?, ?, ?, 0)",
-                                   (uuid.uuid4().hex, "" if in_memory else machine_id(), now))
+                                   (uuid.uuid4().hex, "" if in_memory else
+                                    uuid.uuid4().hex if self._scratch else machine_id(), now))
             connection.execute("UPDATE schema_info SET version = ?, min_plugin = ?, updated_at = ?, "
                                "revision = revision + 1 WHERE id = 1", (missing[-1].version, min_plugin, now))
         connection.execute("COMMIT")
@@ -1357,6 +1359,39 @@ def open_backend(settings, limit=30.0):
     if not location:
         raise StoreError("no location is given for the store")
     return SqliteBackend(location, limit)
+
+
+def open_scratch(location, limit=30.0):
+    """The backend of a store that is thrown away after one use, at `location` in a folder of its own: it takes no lock
+    of a place, names no store, and records neither a Python nor a machine id."""
+    backend = SqliteBackend(location, limit)
+    backend._part = backend._scratch = True
+    return backend
+
+
+def snapshot(target):
+    """Copy the active store to `target`, rows still in its -wal file included, for a look that changes nothing: the
+    source is opened for reading only, and it is never migrated, written or corrected, and neither is the machine file.
+    It also copies from a plugin checkout. False when no store was ever made. StoreError for one that is lost, damaged,
+    needs a newer plugin or cannot be opened on this SQLite."""
+    cache = os.environ.get("TEMPO_CACHE")
+    settings = _settings(Path(cache).expanduser() / "tempo.db") if cache else _machine_store()
+    store = open_backend(settings)
+    store._part = True  # follow a moved store, and correct nothing
+    found = store._current()
+    if isinstance(found, Exception):
+        raise found
+    if found is None or not found[0]:
+        return False
+    target = Path(target)
+    try:
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError as e:
+        raise StoreError(f"{target}: {e}") from e
+    with _judged(store._path), store._open_file() as source, \
+            contextlib.closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as copy:
+        source.backup(copy)
+    return True
 
 
 # ---------- making and moving the store ----------
