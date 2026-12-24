@@ -1582,7 +1582,7 @@ class Location(Case):
     def test_use_killed_while_it_replaces_the_target(self):
         self.home_store()
         code = KILL_AT + "tempo_db.move(tempo_db.location(), sys.argv[3])\n"
-        for point in ("replace-store", "replace-wal", "replace-shm"):
+        for point in ("replace-store", "replace-wal", "replace-shm", "replace-journal"):
             with self.subTest(point):
                 shutil.rmtree(self.second.parent, True)
                 shutil.rmtree(self.first.parent, True)
@@ -3737,7 +3737,7 @@ class WaysOn(Case):
         self.can_make("a link")
         wanted = self.config_names()
         for how in ("a folder", "a link to a folder", "a link to a file"):
-            for end in (".part", ".part-wal", ".part-shm", "-wal", "-shm"):
+            for end in (".part", ".part-wal", ".part-shm", ".part-journal", "-wal", "-shm", "-journal"):
                 with self.subTest(how, end=end):
                     self.fresh(True)
                     part = self.other / f"x.db{end}"
@@ -3755,6 +3755,81 @@ class WaysOn(Case):
                     store.write_bytes(self.good)
                     tempo_db._name_store(store)
                     self.not_moved(wanted, self.other / "x.db", store, f"{part} is a folder or a link")
+
+    def hot_journal(self, at):
+        """The rollback journal a killed writer leaves for a small database, at `at`. SQLite plays it into any file of
+        that name it opens for writing."""
+        db = self.tmp / "elsewhere" / "crashed.db"
+        code = ("import os, sqlite3, sys\n"
+                "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                "c.execute('PRAGMA cache_size=1')\n"
+                "c.execute('CREATE TABLE t (x)')\n"
+                "c.execute('BEGIN')\n"
+                "c.executemany('INSERT INTO t VALUES (?)', [('x' * 3000,)] * 200)\n"
+                "os._exit(9)\n")
+        subprocess.run([sys.executable, "-c", code, str(db)], check=False)
+        data = Path(f"{db}-journal").read_bytes()
+        self.assertTrue(data.startswith(bytes.fromhex("d9d505f920a163d7")))
+        db.unlink()
+        os.rename(f"{db}-journal", at)
+        return data
+
+    def test_a_journal_left_at_a_name_is_never_played_into_the_store(self):
+        wanted = self.config_names()
+        for how in ("a move", "a move, at the part name", "db new", "db load", "a first write"):
+            with self.subTest(how):
+                self.fresh(True)
+                self.store.write_bytes(self.good)
+                at = self.other / "x.db"
+                if how.startswith("a move"):
+                    left = Path(f"{at}.part-journal" if "part" in how else f"{at}-journal")
+                    data = self.hot_journal(left)
+                    wanted["at"] = at
+                    code, said = self.command("use", "--repo", self.repo)
+                    self.assertEqual(code, 0, said)
+                    self.assertEqual(len(self.rows("tasks", at)), 1)
+                else:
+                    self.assertEqual(self.command("export", self.export)[0], 0)
+                    self.fresh(how != "a first write")
+                    self.store.parent.mkdir(exist_ok=True)
+                    at, left = self.store, Path(f"{self.store}-journal")
+                    data = self.hot_journal(left)
+                    if how == "a first write":
+                        with tempo_db.open_backend(tempo_db.location()).write():
+                            pass
+                    else:
+                        code, said = self.command(*(["new"] if how == "db new" else ["load", self.export]))
+                        self.assertEqual(code, 0, said)
+                self.assertEqual(self.command("status")[0], 0)
+                with tempo_db.open_backend(tempo_db.location()).write():  # it can still be written
+                    pass
+                kept = [p for p in left.parent.glob("*.broken-*-journal")]
+                self.assertEqual([p.read_bytes() for p in kept], [data])
+
+    def test_a_folder_or_link_beside_a_store_that_is_made_is_not_touched(self):
+        self.can_make("a link")
+        for damaged in (False, True):
+            for end in ("-wal", "-shm", "-journal"):
+                for how in ("a folder", "a link"):
+                    with self.subTest(how, end=end, damaged=damaged):
+                        self.fresh(True)
+                        beside = Path(f"{self.store}{end}")
+                        real = self.other / "real"
+                        real.mkdir()
+                        (real / "tempo.db").write_bytes(self.good)
+                        if how == "a folder":
+                            os.rename(real, beside)
+                        else:
+                            beside.symlink_to(real)
+                        if damaged:
+                            self.store.write_bytes(b"no database at all, but long enough to be judged" * 100)
+                        code, said = self.command("new")
+                        self.assertEqual(code, 5, said)
+                        if not damaged or end == "-shm":  # else SQLite says first that it cannot open the file
+                            self.assertIn(f"{beside} is a folder or a link", said)
+                        self.assertNotIn("Traceback", said)
+                        self.assertEqual((beside / "tempo.db").read_bytes(), self.good)
+                        self.assertEqual(os.path.lexists(self.store), damaged)
 
     def test_a_move_removes_its_own_unfinished_copy(self):
         wanted = self.config_names()

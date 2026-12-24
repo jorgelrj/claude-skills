@@ -614,8 +614,18 @@ def _unname():
     _write_machine_file(data)
 
 
+_BESIDE = ("-wal", "-shm", "-journal")
+
+
 def _sidecars(path):
-    return [Path(f"{path}{suffix}") for suffix in ("-wal", "-shm")]
+    """The files SQLite takes for its own beside a database. It plays a -journal it finds there into the database, also
+    when that is left from another one."""
+    return [Path(f"{path}{suffix}") for suffix in _BESIDE]
+
+
+def _not_a_file(path):
+    """Whether a folder or a link is at `path`: SQLite and TEMPO make none, and one may lead to a store."""
+    return os.path.islink(path) or os.path.isdir(path)
 
 
 # What SQLite and TEMPO name beside a store: after its name, nothing, the sidecars of the store, of its copy and of a
@@ -642,8 +652,7 @@ SQLITE_NAMES = "SQLite keeps names that end like that for itself"
 def kept_by_sqlite(place):
     """Whether `place`, or what it is a link to, has a name SQLite takes for its own file beside a database, whether or
     not that database is there: it may be an old place of a store, which is opened again."""
-    return any(_folded(os.path.basename(p)).endswith(("-wal", "-shm", "-journal"))
-               for p in (place, os.path.realpath(place)))
+    return any(_folded(os.path.basename(p)).endswith(_BESIDE) for p in (place, os.path.realpath(place)))
 
 
 def _belongs(place, store):
@@ -659,7 +668,7 @@ def _belongs(place, store):
         name, kept = _folded(place.name), _folded(own.name)
         if name.startswith(kept) and _KEPT.fullmatch(name[len(kept):]) and _same(place.parent, own.parent):
             return True
-        if any(same_file(place, f"{own}{end}") for end in ("", "-wal", "-shm", "-journal", ".making", ".part")):
+        if any(same_file(place, f"{own}{end}") for end in ("", *_BESIDE, ".making", ".part")):
             return True
     return False
 
@@ -695,17 +704,26 @@ def _free_name(path, word):
     """A new name for a file that is kept beside the store: <path>.<word>-<UTC time>."""
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     name, n = f"{path}.{word}-{stamp}", 1
-    while any(os.path.lexists(f"{name}{suffix}") for suffix in ("", "-wal", "-shm")):
+    while any(os.path.lexists(f"{name}{suffix}") for suffix in ("", *_BESIDE)):
         n += 1
         name = f"{path}.{word}-{stamp}-{n}"
     return name
 
 
+def _refuse_beside(path):
+    """Refuse a place with a folder or a link at a name SQLite uses beside it: another store may be in it."""
+    met = next(filter(_not_a_file, _sidecars(path)), None)
+    if met:
+        raise StoreError(f"{met} is a folder or a link, and SQLite needs that name for a file of its own. TEMPO leaves "
+                         "it alone: look at what is in it, give it another name and run the command again")
+
+
 def _rename_aside(path):
-    """Rename what is at `path`, with its -wal and -shm, and give the new name. Nothing is deleted."""
+    """Rename what is at `path`, with its -wal, -shm and -journal, and give the new name. Nothing is deleted."""
+    _refuse_beside(path)
     name = _free_name(path, "broken")
     try:
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", *_BESIDE):
             if os.path.lexists(f"{path}{suffix}"):
                 os.rename(f"{path}{suffix}", f"{name}{suffix}")
     except OSError as e:
@@ -730,6 +748,9 @@ def _clear_part(part, uid=None):
     own, the unfinished copy of the store with `uid`: anything else may be a person's file, and is moved aside."""
     if not any(os.path.lexists(file) for file in (part, *_sidecars(part))):
         return
+    if _not_a_file(part):
+        raise StoreError(f"{part} is a folder or a link, and a store is built under that name. TEMPO leaves it alone: "
+                         "run the command again")
     if uid and _unfinished_copy(part, uid):
         _remove(part)
     else:
@@ -908,7 +929,7 @@ class SqliteBackend(Backend):
             done = True
         finally:
             if not done:  # only what this call made
-                for suffix in ("", "-wal", "-shm"):
+                for suffix in ("", *_BESIDE):
                     with contextlib.suppress(OSError):
                         os.remove(f"{target}{suffix}")
 
@@ -1333,7 +1354,7 @@ def open_backend(settings, limit=30.0):
 def make(settings, fill=None):
     """Make an empty store where there is none, and give its path. `fill(handle)` writes into it before it is in place:
     when it raises, nothing is made. A file that is at the place by the time it is put there is left alone, with its -wal
-    and -shm. A -wal or -shm with no file beside it is moved aside first."""
+    and -shm. A -wal, -shm or -journal with no file beside it is moved aside first."""
     backend = open_backend(settings)
     backend._current()
     path = backend._path
@@ -1454,7 +1475,7 @@ def _check_target(target, source, uid, again):
     while at and source and at not in seen:
         if _same_place(at, source):
             kept = _free_name(target, "moved")
-            renames = [(f"{target}{s}", kept + s) for s in ("", "-wal", "-shm") if os.path.lexists(f"{target}{s}")]
+            renames = [(f"{target}{s}", kept + s) for s in ("", *_BESIDE) if os.path.lexists(f"{target}{s}")]
             raise Refused(f"{target}: the target already holds rows: it is where this store was before it moved on to "
                           f"{source}, as it was then. It is not touched.\n{_way_back(renames, again)}")
         seen.add(at)
@@ -1497,8 +1518,7 @@ def move(settings, target, password_env=None, refuse=None, again=("tempo_state.p
             why = machine_file_met(target) or (SQLITE_NAMES if any(map(kept_by_sqlite, (target, *made))) else None)
         # the names a move clears: TEMPO and SQLite make no folder or link there, and one may lead to the store in use
         part = Path(f"{target}.part")
-        met = next((file for file in (part, *_sidecars(part), *_sidecars(target))
-                    if os.path.islink(file) or os.path.isdir(file)), None)
+        met = next(filter(_not_a_file, (part, *_sidecars(part), *_sidecars(target))), None)
         if met and not why:
             why = f"{met} is a folder or a link, and the move needs that name"
         if why:
@@ -1577,15 +1597,16 @@ def _new_at(settings, target, again):
 
 
 def _remove_replaced(target, check, limit=30.0):
-    """Remove the file a move replaces: locked for writing and checked again, then the store file before its -wal and
-    -shm, so that a kill in between leaves no store that lost them."""
+    """Remove the file a move replaces: locked for writing and checked again, then the store file before the files
+    beside it, so that a kill in between leaves no store that lost them."""
     connection = _write_lock(target, limit)  # None for a file SQLite cannot make sense of: check() judges that
     try:
         check()
         if tempo_os.WINDOWS and connection is not None:  # an open file cannot be removed there
             connection.close()
             connection = None
-        for file, point in zip((target, *_sidecars(target)), ("replace-store", "replace-wal", "replace-shm")):
+        for file, point in zip((target, *_sidecars(target)), ("replace-store", "replace-wal", "replace-shm",
+                                                                 "replace-journal")):
             with contextlib.suppress(FileNotFoundError):
                 os.remove(file)
             _at(point)
