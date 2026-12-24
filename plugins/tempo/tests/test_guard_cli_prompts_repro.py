@@ -14,6 +14,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import spread  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
@@ -38,6 +40,7 @@ class GuardCliPrompts(unittest.TestCase):
     def claim(self):
         """Claim a task as the orchestrator does: this registers it to the session, before `init` writes state.json."""
         self.run_py(SCRIPTS / "tempo_state.py", "claim", self.repo / ".tempo")
+        spread(self.tmp / "cache", self.env)
         return self.repo / ".tempo" / "T-001"
 
     def reason(self, command):

@@ -20,6 +20,8 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 
 def proc(pid, ppid, command, env=""):
@@ -39,6 +41,41 @@ class Owner(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("TEMPO_OWNER", None)
             self.assertEqual(tempo_procs.find_owner(table, 70), 0)
+
+
+class StartTable(unittest.TestCase):
+    def test_its_tokens_are_the_snapshots(self):
+        other = subprocess.Popen([sys.executable, "-c", "pass"])
+        other.wait()
+        table = tempo_procs.start_table([os.getpid(), other.pid])
+        self.assertEqual(list(table), [os.getpid()])
+        self.assertEqual(table[os.getpid()]["start"], tempo_procs.snapshot()[os.getpid()]["start"])
+
+
+@unittest.skipIf(os.name == "nt", "ps and TZ")
+class StartToken(unittest.TestCase):
+    ZONES = ({"TZ": "UTC", "LC_ALL": "C"}, {"TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"})
+
+    def tokens(self, env):
+        with mock.patch.dict(os.environ, env):
+            me = os.getpid()
+            return tempo_procs.start_table([me])[me]["start"], tempo_procs.snapshot()[me]["start"]
+
+    def test_one_process_has_one_token_in_every_environment(self):
+        found = {token for env in self.ZONES for token in self.tokens(env)}
+        self.assertEqual(len(found), 1, found)
+
+    @unittest.skipIf(os.path.exists("/proc/self/stat"), "the token was never text here")
+    def test_a_process_recorded_with_the_released_token_is_still_that_process(self):
+        me = os.getpid()
+        for env in self.ZONES:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                out = subprocess.run(["ps", "-o", "lstart=", "-p", str(me)], capture_output=True, encoding="utf-8",
+                                     errors="replace").stdout
+                recorded = " ".join(out.split())  # as the released snapshot() wrote it to procs.json
+                for table in (tempo_procs.snapshot(), tempo_procs.start_table([me])):
+                    self.assertTrue(tempo_procs.alive(me, recorded, table))
+                    self.assertFalse(tempo_procs.alive(me, "Mon Jan 1 00:00:00 2001", table))
 
 
 class Cfg(unittest.TestCase):
@@ -127,10 +164,10 @@ class Children(unittest.TestCase):
         kids = {}
         for name, status in (("a", "RUNNING"), ("b", "WAITING-ON-JORGE"), ("c", "DONE")):
             (tmp / name).mkdir()
-            (tmp / name / "state.json").write_text(json.dumps({"status": status}))
+            state_seed.seed_task(tmp, name, {"status": status})
             kids[name] = {"folder": str(tmp / name)}
         (tmp / "p").mkdir()
-        (tmp / "p" / "state.json").write_text(json.dumps({"status": "WAITING-ON-JORGE", "children": kids}))
+        state_seed.seed_task(tmp, "p", {"status": "WAITING-ON-JORGE", "children": kids})
         self.assertEqual(tempo_procs.children_of(tmp / "p"), [str(tmp / n) for n in "abc"])
         self.assertEqual(tempo_procs.children_of(tmp / "p", skip_running=True), [str(tmp / n) for n in "bc"])
 
@@ -142,8 +179,7 @@ class SessionEnd(unittest.TestCase):
         d = tmp / "repo" / ".tempo" / "T-001"
         d.mkdir(parents=True)
         tempo_procs.save_ledger(d, [{"label": "mine", "owner": 4242, "stop": "true"}, {"label": "theirs", "owner": 77, "stop": "true"}])
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
+        state_seed.seed_session(4242, [d], cache=tmp)
         table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", "TEMPO_OWNER=77")}
         with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
                 mock.patch.object(tempo_procs, "snapshot", return_value=table), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
@@ -224,8 +260,7 @@ class StopOrder(unittest.TestCase):
         for r in (rows := tempo_procs.load_ledger(d)):
             r.pop("stopped")
         tempo_procs.save_ledger(d, rows)
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
+        state_seed.seed_session(4242, [d], cache=tmp)
         with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
                 mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
                 mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
@@ -269,7 +304,7 @@ class WindowsTeardown(unittest.TestCase):
             {"label": "gone", "pid": 650, "start": ticks(300), "started_at": now - 300},
             {"label": "reused", "pid": 660, "start": ticks(600), "started_at": now - 600},
             {"label": "old", "pid": 670, "start": ticks(900), "started_at": now - 900, "stopped": now - 800}])
-        (self.d / "events.jsonl").write_text(json.dumps({"ev": "run", "dir": RUN}) + "\n" + json.dumps({"ev": "stage"}) + "\n")
+        state_seed.set_events(self.d, [{"ev": "run", "dir": RUN}, {"ev": "stage"}])
         explorer, claude = "C:\\WINDOWS\\Explorer.EXE", "\"C:\\Users\\j\\.local\\bin\\claude.exe\" --resume"
         wtw = WT.replace("/", "\\") + "\\PD-1090-int"
         self.table = {p["pid"]: p for p in (
@@ -359,8 +394,7 @@ class WindowsTeardown(unittest.TestCase):
 
     def test_session_end_takes_the_orphans_of_its_own_entries(self):
         tmp = self.d.parent.parent.parent
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(self.d)]))
+        state_seed.seed_session(4242, [self.d], cache=tmp)
         rows = tempo_procs.load_ledger(self.d)
         for r in rows:
             r["owner"] = 4242 if r["label"] == "server" else 77
@@ -381,8 +415,8 @@ class WindowsTeardown(unittest.TestCase):
         git("commit", "-q", "--allow-empty", "-m", "x")
         for n in ("PD-1090-int", "PD-1090-wo-02", "PD-10900-int", "PD-1090-int-old"):
             git("worktree", "add", "-q", "--detach", str(repo / ".tempo" / "worktrees" / n))
-        (self.d / "state.json").write_text(json.dumps({"status": "RUNNING", "work_orders": {
-            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}}))
+        state_seed.seed_task(self.d.parent, self.d.name, {"status": "RUNNING", "work_orders": {
+            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}})
         wts, runs = tempo_procs.task_paths(self.d)
         root = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip())
         self.assertEqual(sorted(wts), sorted([f"{WT}/PD-1090-wo-01", str(root / ".tempo" / "worktrees" / "PD-1090-int"),
@@ -507,6 +541,18 @@ class Sweep(unittest.TestCase):
             tempo_procs.sweep(a)
         return {int(l.split("pid ")[1].split()[0]) for l in out.getvalue().splitlines() if l.startswith("SUSPECT: ") and "pid " in l}
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_task_that_may_not_be_read_is_unknown(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = state_seed.seed_task(tmp / "above", "T-001", {"status": "RUNNING"})
+        d.parent.chmod(0)
+        self.addCleanup(d.parent.chmod, 0o700)
+        self.assertEqual(tempo_procs.task_status(d), ("UNKNOWN", {}))
+        d.parent.chmod(0o700)
+        shutil.rmtree(d)
+        self.assertEqual(tempo_procs.task_status(d), ("GONE", {}))
+
     def test_claude_itself_is_never_suspect_but_a_dot_claude_path_can_be(self):
         old = 3 * 3600
         table = {p["pid"]: dict(p, age_s=old) for p in (
@@ -522,7 +568,7 @@ class Sweep(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-aborted"
         d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        state_seed.seed_task(d.parent, d.name, {"status": "DROPPED", "dropped": {"why": "x"}})
         t = tempo_procs.tag(d)
         table = {p["pid"]: p for p in (proc(1, 0, "/sbin/launchd"), proc(10, 1, "sleep 600", env=f"TEMPO_TAG={t}"))}
         out = io.StringIO()

@@ -22,6 +22,11 @@ PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_run  # noqa: E402  (in this process: its pure functions, and wait() on a run folder made by hand)
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 # The command strings of pod1um's .tempo/config.yaml, as `tempo_config.py resolve` prints them.
 POD = {"commands": {"test": "cd flutter-client && melos run test",
@@ -519,8 +524,7 @@ class Summary(Base):
         young = self.tmp / "tempo-run-young"
         young.mkdir()
         (young / "opts.json").write_text(json.dumps({"label": "young", "log": "x", "started": 0, "task": str(d)}))
-        with open(Path(d) / "events.jsonl", "a") as f:
-            f.write(json.dumps({"ev": "run", "dir": str(young)}) + "\n")
+        tempo_state.add_event(d, ev="run", dir=str(young))
         out = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "status").stdout
         self.assertIn("RUNNING: young  ID: ", out)
         self.assertIn("STATE: starting", out)
@@ -829,12 +833,8 @@ class Guard(Base):
         self.assertEqual(self.hook('pkill -f "flutter_tester"'), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
-        # The session the hook sees: the Claude Code process the suite runs under, else the 4242 given below.
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         for cmd in ('cd x && sed -n 1p f; pkill -f "flutter_tester" -n; pkill -f "tempo-run-abc"', "killall node",
                     "pkill -f tempo_run.py", 'kill -9 $(pgrep -f "flutter_tester")', "kill `pgrep node`",
                     "pgrep -f dart | xargs kill -9", "sudo pkill node", "true && killall Simulator",
@@ -865,11 +865,8 @@ class Guard(Base):
         self.assertEqual(self.hook(qa), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         deny = (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", "rm -rf ${D}/build",
                 "cd /w && rm $1/x", "true && sudo rm -r $OUT/", "(rm -f $A/x)", "ls | xargs rm -f $B/", "rm -f \"${F:?}\"/a $G/b",
                 "rm -rf \"$TMPDIR\"/x", "x=1\nrm -f $x/y", "rm -f ${F:-/tmp/x}/y",
@@ -941,10 +938,8 @@ class Guard(Base):
     def session(self):
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        (self.tmp / "cache" / "sessions").mkdir(parents=True)
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner", TEMPO_OWNER="4242").stdout.strip()
-        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 
     def test_a_zsh_expansion_flag_is_denied_only_in_a_tempo_session(self):
         # Claude Code cannot read `${(f)VAR}` and stops with a permission prompt, under bypassPermissions too (#307).

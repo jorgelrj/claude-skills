@@ -171,6 +171,7 @@ import tempo_ci  # noqa: E402
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -442,46 +443,31 @@ def tell(rec, status, text, title=None):
 def task_dir(rec):
     """The worker's task folder: the newest top-level task under <cwd>/.tempo whose state.json carries
     fleet: KEY (tempo_state.py init records $TEMPO_FLEET), written since this record was made."""
-    if rec.get("task_dir") and (Path(rec["task_dir"]) / "state.json").exists():
+    if rec.get("task_dir") and tempo_state.is_task(rec["task_dir"]):
         return Path(rec["task_dir"])
     best = None
-    for sj in (Path(rec["cwd"]) / ".tempo").glob("*/state.json"):
-        try:
-            st = json.loads(sj.read_text(encoding="utf-8"))
-            if st.get("fleet") != rec["key"] or st.get("parent") or sj.stat().st_mtime < rec["created"] - 1:
-                continue
-        except (OSError, ValueError):
+    for folder, st in tempo_state.tasks(rec["cwd"]):
+        if st.get("fleet") != rec["key"] or st.get("parent") or st.written < rec["created"] - 1:
             continue
-        if best is None or sj.stat().st_mtime > best.stat().st_mtime:
-            best = sj
+        if best is None or st.written > best[1].written:
+            best = folder, st
     if best is None:
         return None
+    best = best[0]
     try:
-        update(rec["key"], task_dir=str(best.parent), task=best.parent.name)
+        update(rec["key"], task_dir=str(best), task=best.name)
     except tempo_os.Unreadable:
         pass  # only a cache of the folder found: the next look finds it again
-    rec.update(task_dir=str(best.parent), task=best.parent.name)
-    return best.parent
-
-
-class TaskState(dict):
-    """A state.json as read. `written`: that file's write time, taken from the same open file as the text, so a write
-    in between cannot pair an old status with a new time. An attribute, not a key: `status --json` prints the keys."""
-    written = None
+    rec.update(task_dir=str(best), task=best.name)
+    return best
 
 
 def _read_state(d):
-    """state.json of the task folder `d` (a Path), or None when it cannot be read. Takes no lock."""
+    """The state of the task folder `d` (a Path), with its write time, or None when it cannot be read. Takes no lock."""
     try:
-        with open(Path(d) / "state.json", encoding="utf-8") as f:
-            written = os.fstat(f.fileno()).st_mtime
-            st = json.loads(f.read())
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
-    if isinstance(st, dict):
-        st = TaskState(st)
-        st.written = written
-    return st
 
 
 def unread_state(rec):
@@ -489,20 +475,11 @@ def unread_state(rec):
     one older than the record is another task's."""
     if rec.get("task"):
         return None
-    for sj in (Path(rec["cwd"]) / ".tempo").glob("*/state.json"):
-        try:
-            sj.read_text(encoding="utf-8")
-        except (FileNotFoundError, ValueError):
-            continue
-        except OSError:
-            try:
-                if sj.stat().st_mtime < rec["created"] - 1:
-                    continue
-            except FileNotFoundError:
-                continue
-            except OSError:
-                pass
-            return sj
+    unread = []
+    tempo_state.tasks(rec["cwd"], unreadable=unread)
+    for folder, e in unread:
+        if isinstance(e.__cause__, OSError) and (e.written is None or e.written >= rec["created"] - 1):
+            return folder / "state.json"
     return None
 
 
@@ -541,11 +518,8 @@ def quiet_since(rec):
     """The newest write to the task's state or history, else the launch."""
     times = [rec.get("launched") or rec["created"], rec.get("last_working") or 0]
     d = rec.get("task_dir")
-    for name in (("state.json", "events.jsonl") if d else ()):
-        try:
-            times.append(os.path.getmtime(Path(d) / name))
-        except OSError:
-            pass
+    if d:
+        times.append(tempo_state.touched(d))
     return max(times)
 
 
@@ -1618,13 +1592,7 @@ def words_unseen(rec):
     since, d = rec.get("answer_at"), rec.get("task_dir")
     if not rec.get("answer") or not since or not d:
         return False
-    for name in ("state.json", "events.jsonl"):
-        try:
-            if os.path.getmtime(Path(d) / name) > since:
-                return False
-        except OSError:
-            pass
-    return True
+    return not tempo_state.touched(d) > since
 
 
 def finish(rec, st, claimed=False):
@@ -2690,15 +2658,15 @@ def cmd_start(a):
     cwd = Path(a.cwd).expanduser().resolve() if a.cwd else repo
     if not tempo_os.which("claude"):
         sys.exit("tempo_fleet: claude is not on PATH")
-    sj = cwd / ".tempo" / key / "state.json"
-    if sj.exists():
-        try:
-            st = json.loads(sj.read_text(encoding="utf-8"))
-            if st.get("status") not in TASK_ENDED:
-                sys.exit(f"tempo_fleet: task {key} in {cwd} is {st.get('status')} at {st.get('stage')}: "
-                         f"resume it with /tempo:resume {key} instead")
-        except ValueError:
-            pass
+    try:
+        st = tempo_state.read(cwd / ".tempo" / key)
+    except tempo_state.BadState as e:
+        if isinstance(e.__cause__, OSError):  # not known to be ended: nothing starts
+            raise
+        st = None
+    if st is not None and st.get("status") not in TASK_ENDED:
+        sys.exit(f"tempo_fleet: task {key} in {cwd} is {st.get('status')} at {st.get('stage')}: "
+                 f"resume it with /tempo:resume {key} instead")
     after = [k for k in (a.after or "").replace(" ", ",").split(",") if k]
     if a.stack_on and a.stack_on not in after:
         after.append(a.stack_on)

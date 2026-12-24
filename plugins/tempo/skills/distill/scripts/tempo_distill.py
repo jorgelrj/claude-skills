@@ -70,6 +70,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orchestrator" / "scripts"))
+import tempo_state  # noqa: E402
+
 MAX_RULE = 200
 MAX_RULES = 40
 HEADER = ("# TEMPO rules\n"
@@ -155,8 +158,8 @@ def tempo(repo):
 
 def load(d):
     try:
-        return json.loads((d / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 
@@ -267,8 +270,10 @@ def sessions(repo, abandon_days=0):
     root = tempo(repo)
     if not root.is_dir():
         return []
-    dirs = sorted(e for e in root.iterdir() if e.is_dir() and (e / "state.json").exists())
-    states = {d.name: load(d) for d in dirs}
+    unread = []
+    found = tempo_state.tasks(root.parent, unreadable=unread)
+    states = {d.name: s for d, s in found} | {d.name: None for d, _ in unread}
+    dirs = sorted(d for d, _ in found + unread)
     wts = linked_worktrees(repo)
     verdict = {d.name: own_verdict(repo, d, states[d.name], wts, abandon_days) for d in dirs}
     parent_of = {}
@@ -359,12 +364,13 @@ def cmd_list(repo, abandon_days, as_json):
 def fleet_block(d, s):
     """Settle the fleet worker record that names folder d through `tempo_fleet.py status <K> --json`;
     `fleet worker <K> <STATUS>` when one is still not ended. Never writes a fleet record itself."""
-    fleet = registry_dir().parent / "fleet"
     keys = [s["fleet"]] if isinstance(s.get("fleet"), str) and s["fleet"] else []
     d = Path(d).resolve()
-    for f in sorted(fleet.glob("*.json")) if fleet.is_dir() else []:
+    unread = []
+    found = tempo_state.records("fleet", unreadable=unread)
+    there = {*found, *(k for k, _ in unread)}
+    for rec in found.values():
         try:
-            rec = json.loads(f.read_text(encoding="utf-8"))
             if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec["key"] not in keys:
                 keys.append(rec["key"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -372,12 +378,11 @@ def fleet_block(d, s):
 
     def status(k):
         try:
-            rec = json.loads((fleet / f"{k}.json").read_text(encoding="utf-8"))
-            return rec.get("status") if isinstance(rec, dict) else None
-        except (OSError, ValueError):
+            return (tempo_state.record("fleet", k) or {}).get("status")
+        except tempo_state.BadRecord:
             return None
     for k in keys:
-        if not isinstance(k, str) or not (fleet / f"{k}.json").is_file() or status(k) in FLEET_ENDED:
+        if not isinstance(k, str) or k not in there or status(k) in FLEET_ENDED:
             continue
         try:
             subprocess.run([sys.executable, str(FLEET), "status", k, "--json"], capture_output=True, text=True,

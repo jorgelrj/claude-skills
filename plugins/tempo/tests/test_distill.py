@@ -21,6 +21,8 @@ import tempo_distill as td  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
 import tempo_procs  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 GH = """#!/usr/bin/env python3
 import json, os, sys, pathlib
@@ -66,7 +68,7 @@ class Base(unittest.TestCase):
              "children": {k: {"folder": str(v)} for k, v in (children or {}).items()}}
         if parent:
             s["parent"] = str(parent if isinstance(parent, Path) else self.root / parent)
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         for f in files:
             (d / f).write_text("x\n")
         if pr and pr_state:
@@ -91,6 +93,7 @@ class Base(unittest.TestCase):
         t = time.time() - days * td.DAY - 60
         for f in [d, *d.rglob("*")]:
             os.utime(f, (t, t))
+        state_seed.set_written(d, t, events=True)
 
 
 class Eligibility(Base):
@@ -151,7 +154,7 @@ class Eligibility(Base):
         self.write_prs()
         s = json.loads((d / "state.json").read_text())
         s["prs"] = [{"url": "https://x/pull/1", "main": True}, {"url": "https://x/pull/2"}]
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         ok, why = self.verdicts()["T-001"]
         self.assertFalse(ok)
         self.assertIn("PR still OPEN: https://x/pull/2", why)
@@ -159,14 +162,14 @@ class Eligibility(Base):
         self.write_prs()
         self.assertTrue(self.verdicts()["T-001"][0])
         s["followups"] = [{"id": "F-1", "text": "move the pin", "status": "OPEN"}]
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         self.assertIn("follow-up still open: F-1", self.verdicts()["T-001"][1])
 
     def test_a_task_whose_only_pr_was_added_with_pr_add_is_not_never_shipped(self):
         d = self.task("T-001")
         s = json.loads((d / "state.json").read_text())
         s["prs"] = [{"url": "https://x/pull/5", "main": False}]
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         self.prs["https://x/pull/5"] = "OPEN"; self.write_prs()
         ok, why = self.verdicts()["T-001"]
         self.assertEqual((ok, why), (False, "PR still OPEN: https://x/pull/5"))
@@ -194,7 +197,7 @@ class Eligibility(Base):
         s = json.loads((self.root / "W-1" / "state.json").read_text())
         s["children"]["db"] = {"folder": str(self.tmp / "db" / ".tempo" / "AV-1"), "dropped": True}
         s["children"]["ui"] = {"folder": None, "dropped": True}  # a dependent dropped before it was registered
-        (self.root / "W-1" / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(self.root, "W-1", s)
         self.assertEqual(self.verdicts()["W-1"], (True, "done, every child shipped"))
 
     def test_list_prints_sources_for_eligible_sessions(self):
@@ -360,16 +363,19 @@ class Apply(Base):
         d = self.task("T-x", status="DROPPED")
         s = json.loads((d / "state.json").read_text())
         s.update(fleet="K-1", dropped={"why": "done elsewhere"})
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         self.age(d, 20)
         tempo_procs.register(d)
         fleet = self.cache / "fleet"
         fleet.mkdir(parents=True)
+        cache = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)  # fleet_block reads the records there
+        cache.start()
+        self.addCleanup(cache.stop)
         now = time.time()
         rec = {"key": "K-1", "cwd": str(self.repo), "repo": str(self.repo), "created": now - 30 * td.DAY, "status": status,
                "reason": "a question", "task": "T-x", "request": "r", "flow": "FEATURE", "backend": "headless",
                "supervisor_pid": None, "runs": [{"start": now - 9, "end": now - 5}], "fleet": {}}
-        (fleet / "K-1.json").write_text(json.dumps(rec))
+        state_seed.seed_record("fleet", "K-1", rec)
         return d, fleet
 
     def apply_cli(self):
@@ -441,7 +447,7 @@ class Abandoned(Base):
         d = self.task("T-001", stage="BUILD", status="DROPPED")
         st = json.loads((d / "state.json").read_text())
         st["dropped"] = {"why": "done elsewhere"}
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         self.age(d, 20)
         v, why = [(v, w) for i, _, v, w in td.sessions(self.repo, 1) if i == "T-001"][0]
         self.assertEqual(v, "ABANDONED")
@@ -524,7 +530,7 @@ class ArchivePrune(Base):
         new = self.archive("T-002", 5)
         legacy = self.root / "archive" / "T-000"  # archived before the stamp existed
         legacy.mkdir()
-        (legacy / "state.json").write_text("{}")
+        state_seed.seed_task(legacy.parent, legacy.name, {})
         self.age(legacy, 200)
         code, out = self.run_cli("archive", "--days", "90")
         self.assertEqual(code, 0)

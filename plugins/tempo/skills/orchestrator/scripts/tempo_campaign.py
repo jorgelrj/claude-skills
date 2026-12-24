@@ -246,7 +246,6 @@ Env (tests): TEMPO_CAMPAIGN_FLEET (the fleet script), TEMPO_CAMPAIGN_MACHINE (a 
 TEMPO_CAMPAIGN_POLL (supervisor poll seconds), TEMPO_CAMPAIGN_HANDSHAKE (seconds start waits for the supervisor).
 """
 import argparse
-import csv
 import datetime as dt
 import functools
 import hashlib
@@ -265,6 +264,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -585,18 +585,19 @@ def merge_settings(given):
 
 def ledger_hours():
     """{lane: median hours} from the fleet ledger's DONE rows, for each lane with at least 3."""
-    p = tempo_procs.HOME_CACHE / "fleet" / "ledger.tsv"
     by = {}
     try:
-        with open(p, encoding="utf-8") as f:
-            for row in csv.DictReader(f, delimiter="\t"):
-                try:
-                    if row.get("status") == "DONE" and row.get("lane") in LANES:
-                        by.setdefault(row["lane"], []).append(float(row["minutes"]))
-                except (TypeError, ValueError):
-                    continue
-    except OSError:
+        rows = tempo_state.records("ledger").values()
+    except tempo_state.BadRecord as e:
+        if not isinstance(e.__cause__, OSError):
+            raise
         return {}
+    for row in rows:
+        try:
+            if row.get("status") == "DONE" and row.get("lane") in LANES:
+                by.setdefault(row["lane"], []).append(float(row["minutes"]))
+        except (TypeError, ValueError):
+            continue
     return {lane: statistics.median(v) / 60 for lane, v in by.items() if len(v) >= 3}
 
 
@@ -3480,8 +3481,8 @@ def is_changelog(path):
 
 def read_state(d):
     try:
-        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 

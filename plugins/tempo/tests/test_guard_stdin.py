@@ -16,6 +16,8 @@ PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(PLUGIN / "hooks"))
 import guard_spawn  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 # The shape of the command from the issue: a stray `cat >` ahead of the real work.
 ISSUE = """cd /repo/.tempo/T-001/qa && P=/plugin/tempo_procs.py; T=/repo/.tempo/T-001
@@ -130,9 +132,7 @@ class Hook(unittest.TestCase):
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
         (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        (self.tmp / "cache" / "sessions").mkdir(parents=True)
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner").stdout.strip()
-        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], self.env)
         out = json.loads(self.hook(ISSUE))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("standard input", out["permissionDecisionReason"])

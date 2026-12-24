@@ -68,6 +68,8 @@ DOCS = Path(__file__).resolve().parents[1] / "skills" / "docs" / "scripts" / "te
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 IDLE_DAYS = 20
 PATTERN = r"(?:#|/issues/)(\\d+)"  # as written inside the YAML double quotes
@@ -254,6 +256,7 @@ def build(root):
         for f in folders[tid].rglob("*"):
             if f.is_file():
                 os.utime(f, (old, old))
+        state_seed.set_written(folders[tid], old, events=True)
 
     # registry, written by path: this process may import tempo_procs under another TEMPO_CACHE
     def register(d):
@@ -276,8 +279,7 @@ def build(root):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _live[p.pid] = p
     (root / "live.pid").write_text(str(p.pid), encoding="utf-8")
-    (cache / "sessions").mkdir(parents=True, exist_ok=True)
-    (cache / "sessions" / f"{p.pid}.json").write_text(json.dumps([str(live)]), encoding="utf-8")
+    state_seed.seed_session(p.pid, [live], cache=cache)
     for _ in range(100):  # until ps lists it as a claude process
         if tempo_procs.is_claude(p.pid, tempo_procs.snapshot()):
             break

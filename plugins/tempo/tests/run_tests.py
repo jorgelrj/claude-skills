@@ -12,17 +12,20 @@ Each job is one test file, or one slice of a slow file, in its own process with 
 TEMPO_LOCK_DIR and temp folder. The tests are the ones `python -m unittest discover -s tests` loads. The exit code is
 not 0 when a test fails, a job crashes or times out, the jobs did not between them load every test, tests are skipped
 because a Python package is missing, or a test reads a prompt or doc file and FAST does not name it. A run that is
-stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130.
+stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130. On a Python whose SQLite has the WAL-reset bug the store
+cannot be tested: it starts no job, prints the command that runs the tests and exits 2.
 """
 import argparse
 import collections
 import concurrent.futures
+import importlib.util
 import json
 import os
 import re
 import shutil
 import signal
 import site
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,12 +36,13 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
+UV_COMMAND = "uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py"  # docs/install.md
 
 # Slow files run as this many slices; every other file is one job. Slowest first: the order they are started in. A
 # file missing here still runs.
-SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "test_config": 3, "test_campaign": 4,
-          "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2, "test_integrate": 2,
-          "test_fleet_scope": 2, "test_ci": 3}
+SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "test_config": 3, "test_store": 6,
+          "test_campaign": 4, "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2,
+          "test_integrate": 2, "test_fleet_scope": 2, "test_ci": 3}
 
 # A skip with one of these words means a package is missing, not that this machine cannot do what the test checks.
 MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
@@ -49,6 +53,7 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
     "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
+    "test_run_tests.Affected",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",
@@ -72,6 +77,15 @@ FAST = (
     "test_fleet_windows_repro.FleetOnWindows.test_no_printed_or_documented_command_needs_python3_on_path",
     "test_guard_stdin.AgentRule", "test_run.Quiet", "test_ticket.LedgerTrigger", "test_ticket.SubTaskCardsRule",
 )
+
+
+def affected(version):
+    """Whether this SQLite may not open the store, by the rule the store itself uses."""
+    path = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_python.py"
+    spec = importlib.util.spec_from_file_location("tempo_python", path)
+    rule = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rule)
+    return rule.affected(version)
 
 
 def listed(test_id, selectors):
@@ -366,6 +380,10 @@ def main(argv=None):
     ap.add_argument("--timeout", type=int, default=900, help="seconds one job may take")
     ap.add_argument("--list", action="store_true", help="say which files would run, and run nothing")
     a = ap.parse_args(argv)
+    if affected(sqlite3.sqlite_version_info):
+        print(f"run_tests: this Python's SQLite {sqlite3.sqlite_version_info[0]}.{sqlite3.sqlite_version_info[1]}."
+              f"{sqlite3.sqlite_version_info[2]} has the WAL-reset bug. Run:\n{UV_COMMAND}", file=sys.stderr)
+        return 2
 
     every = sorted(p.stem for p in TESTS.glob("test*.py"))
     nested = [p for p in TESTS.rglob("test*.py") if p.parent != TESTS]

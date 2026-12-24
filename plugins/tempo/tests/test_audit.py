@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 QA = """# QA Report: T-001 / R1
@@ -128,7 +130,7 @@ class Audit(unittest.TestCase):
         (self.d / "esc-1.md").unlink()
         s = json.loads((self.d / "state.json").read_text())
         s["decisions"] = [{"kind": "GATE-SPEC"}]
-        (self.d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(self.d.parent, self.d.name, s)
         self.assertIn("decisions to judge", self.audit()["AUDIT"])
 
     def test_a_split_or_child_task_goes_to_the_verifier(self):

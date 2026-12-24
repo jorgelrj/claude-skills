@@ -36,6 +36,9 @@ sys.path.insert(1, str(PLUGIN / "tests"))  # notify_standin, when run as `tests.
 import tempo_fleet  # noqa: E402
 import tempo_procs  # noqa: E402
 from test_campaign import hand_session, no_environment, worker_args  # noqa: E402
+from session_owner import register  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 PY = sys.executable
 
@@ -485,9 +488,8 @@ class CleanupKeepsTheRealRegistry(unittest.TestCase):
                                start_new_session=True)
         self.addCleanup(sup.wait)
         self.addCleanup(lambda: sup.poll() is None and sup.kill())
-        (outer / "cache" / "fleet").mkdir(parents=True)
-        (outer / "cache" / "fleet" / "REAL-1.json").write_text(json.dumps(
-            {"key": "REAL-1", "status": "RUNNING", "supervisor_pid": sup.pid}))
+        state_seed.seed_record("fleet", "REAL-1", {"key": "REAL-1", "status": "RUNNING", "supervisor_pid": sup.pid},
+                               cache=outer / "cache")
         with mock.patch.dict(os.environ, {"TEMPO_CACHE": str(outer / "cache")}), \
                 mock.patch.object(tempo_procs, "HOME_CACHE", outer / "cache"):
             self.assertTrue(tempo_fleet.sup_alive(tempo_fleet.load("REAL-1")))
@@ -632,7 +634,7 @@ class Notify(Base):
             kids[name] = {"folder": str(c)}
         st = json.loads((d / "state.json").read_text())
         st.update(flow="WORKSPACE", children=kids)
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         tempo_fleet.wake(rec, tempo_notify.SESSION_PICK + "a", by_you=True)
         for k in kids.values():
             self.assertIsNone(self.answered(Path(k["folder"])))
@@ -662,7 +664,7 @@ class Notify(Base):
         self.state("wait", c, "esc-1.md")
         st = json.loads((d / "state.json").read_text())
         st.update(flow="WORKSPACE", children={"a": {"folder": str(c)}})
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         tempo_fleet.tell(rec, "WAITING", "the child's question")
         self.assertEqual((self.pushes(), self.notes()), ([], ""))
         (tempo_fleet.home() / "watcher.aa.bb.state").unlink()
@@ -2026,7 +2028,7 @@ class Headless(Base):
         d = self.task("K-1")
         self.state("set", d, "--pr", "https://github.com/o/r/pull/7")
         self.state("set", d, "--stage", "DONE")
-        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        state_seed.set_written(d, time.time() - 60)
         rec = self.record(backend="headless", status="RUNNING", task="T-001", task_dir=str(d), pid=None,
                           runs=[{"start": time.time() - 5}], resumed_from="DONE", resumed_at=time.time() - 10)
         self.assertIsNone(tempo_fleet.tick(rec))
@@ -2279,7 +2281,7 @@ class Queue(Base):
         d = self.task(key, tid=f"T-{key}")
         st = json.loads((d / "state.json").read_text())
         st.update(status="DROPPED", dropped={"why": "done elsewhere"})
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         rec = self.record(key=key, backend="headless", status="WAITING", reason="a question", task=d.name, task_dir=str(d),
                           **{"supervisor_pid": None, "runs": [{"start": time.time() - 9, "end": time.time() - 5}], **fields})
         return d, rec
@@ -2317,7 +2319,7 @@ class Queue(Base):
 
     def test_parked_worker_left_alone_when_the_task_was_resumed_or_a_supervisor_lives(self):
         d, rec = self.parked("R-1", resumed_from="DROPPED", resumed_at=time.time() + 60)
-        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        state_seed.set_written(d, time.time() - 60)
         self.parked("L-1", supervisor_pid=os.getpid())
         with mock.patch.object(tempo_fleet, "sup_alive", side_effect=lambda r: r["key"] == "L-1"), \
                 mock.patch.object(tempo_fleet, "finish") as fin:
@@ -2374,7 +2376,7 @@ class Queue(Base):
         st = json.loads((d_w / "state.json").read_text())
         st.pop("dropped")
         st["status"] = "WAITING-ON-JORGE"
-        (d_w / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d_w.parent, d_w.name, st)
         try:
             r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), "status"], capture_output=True, text=True,
                                env={**self.env, "TEMPO_FLEET_NOTIFY": "0"}, timeout=20)
@@ -2416,7 +2418,7 @@ class Queue(Base):
         tempo_fleet.wake(tempo_fleet.load("A-1"), "go", by_you=True)  # headless: records RELAUNCH with the words
         kept_a = {k: tempo_fleet.load("A-1").get(k) for k in ("status", "reason", "pending")}
         d, old_r = self.parked("R-2")
-        os.utime(d / "state.json", (time.time() - 60,) * 2)
+        state_seed.set_written(d, time.time() - 60)
         tempo_fleet.update("R-2", resumed_from="DROPPED", resumed_at=time.time() + 60)
         kept_r = {k: tempo_fleet.load("R-2").get(k) for k in ("status", "reason", "pending")}
         old_t = self.parked("T-2")[1]
@@ -2492,7 +2494,7 @@ class NoTaskFolderStates(Base):
     def test_an_idle_worker_fails_from_every_watched_status_and_keeps_its_session(self):
         for status in ("RUNNING", "STARTING", "STALLED", "WAITING", "BLOCKED"):
             with self.subTest(status):
-                (tempo_fleet.home() / "ledger.tsv").unlink(missing_ok=True)
+                state_seed.drop_record("ledger")
                 self.worker(began=status)
                 got, rec = self.look()
                 self.assertIsNone(got)
@@ -2505,7 +2507,7 @@ class NoTaskFolderStates(Base):
         for name, kw, tail in (("idle", {}, ": quiet for 45 min: tmux attach -t K-1"),
                                ("ended", {"live": False, "quiet": False}, ": the session ended: tmux attach -t K-1")):
             with self.subTest(name):
-                (tempo_fleet.home() / "ledger.tsv").unlink(missing_ok=True)
+                state_seed.drop_record("ledger")
                 self.tmux_worker(**kw)
                 got, rec = self.look()
                 self.assertIsNone(got)
@@ -2591,7 +2593,7 @@ class NoTaskFolderStates(Base):
     def test_a_session_that_is_gone_with_no_screen_ends_failed(self):
         for backend in ("hc", "tmux"):
             with self.subTest(backend):
-                (tempo_fleet.home() / "ledger.tsv").unlink(missing_ok=True)
+                state_seed.drop_record("ledger")
                 if backend == "hc":
                     self.worker(quiet=False)
                     (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
@@ -2604,7 +2606,7 @@ class NoTaskFolderStates(Base):
     def test_a_screen_that_stays_unreadable_past_the_stall_time_is_stalled(self):
         for backend in ("hc", "tmux"):
             with self.subTest(backend):
-                (tempo_fleet.home() / "ledger.tsv").unlink(missing_ok=True)
+                state_seed.drop_record("ledger")
                 self.on(backend)
                 with self.answering(self.SCREEN[backend]):
                     got, rec = self.look()
@@ -2672,7 +2674,8 @@ class NoTaskFolderStates(Base):
         self.assertFalse(rec["runs"][-1].get("end"))
 
     def test_a_state_file_that_cannot_be_read_ends_no_worker(self):
-        (self.repo / ".tempo" / "T-001" / "state.json").mkdir(parents=True)
+        unread = self.repo / ".tempo" / "T-001" / "state.json"
+        unread.mkdir(parents=True)
         for backend in ("hc", "tmux", "headless"):
             with self.subTest(backend):
                 if backend == "hc":
@@ -2681,6 +2684,7 @@ class NoTaskFolderStates(Base):
                     self.tmux_worker(live=False, quiet=False)
                 else:
                     self.headless(alive=False)
+                os.utime(unread)  # written after this record, however long the one before took
                 got, rec = self.look()
                 self.assertIsNotNone(got)
                 self.assertEqual((rec["status"], self.rows()), ("RUNNING", []))
@@ -2698,7 +2702,7 @@ class NoTaskFolderStates(Base):
     LIMIT_SCREEN = "Claude usage limit reached.\n"
 
     def fresh(self, backend, began="RUNNING", quiet=False, screen="> ", ended=False, working=False, status="idle"):
-        (tempo_fleet.home() / "ledger.tsv").unlink(missing_ok=True)
+        state_seed.drop_record("ledger")
         if backend == "hc":
             self.worker(began=began, quiet=quiet, screen=screen, state="exited" if ended else "live",
                         status="working" if working else status)
@@ -2879,6 +2883,7 @@ class NoTaskFolderStates(Base):
                     (d / "state.json").write_text("{")
                 for f in d.iterdir():
                     os.utime(f, (time.time() - 7200,) * 2)
+                state_seed.set_written(d, time.time() - 7200, events=True)
                 self.assertEqual(self.look()[1]["status"], "STALLED")
                 self.assertEqual(self.rows(), [])
 
@@ -3167,8 +3172,7 @@ class SessionEdges(Base):
         d = self.task("K-1")
         self.state("set", d, "--pr", "https://github.com/o/r/pull/7")
         self.state("set", d, "--stage", "DONE")
-        for name in ("state.json", "events.jsonl"):
-            os.utime(d / name, (time.time() - 120,) * 2)
+        state_seed.set_written(d, time.time() - 120, events=True)
         return d
 
     def test_a_bare_resume_of_a_done_task_in_a_live_session_is_done_again(self):
@@ -3219,9 +3223,7 @@ class SessionEdges(Base):
         self.notifier_on()
         d = self.task("K-1")
         old = time.time() - 4 * 3600
-        for name in ("state.json", "events.jsonl"):
-            if (d / name).exists():
-                os.utime(d / name, (old, old))
+        state_seed.set_written(d, old, events=True)
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": old}], last_working=old,
                           launched=old)
@@ -3243,9 +3245,7 @@ class SessionEdges(Base):
 
     def _backend_down_for_hours(self, d):
         old = time.time() - 4 * 3600
-        for name in ("state.json", "events.jsonl"):
-            if (d / name).exists():
-                os.utime(d / name, (old, old))
+        state_seed.set_written(d, old, events=True)
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
         return old
 
@@ -3723,7 +3723,7 @@ class Pause(Base):
                    "--base-commit", "abc", "--parent", d)
         self.state("child", d, "api", "--folder", api)
         parent = json.loads((d / "state.json").read_text())  # only a workspace parent asks its child's question
-        (d / "state.json").write_text(json.dumps({**parent, "flow": "WORKSPACE"}))
+        state_seed.seed_task(d.parent, d.name, {**parent, "flow": "WORKSPACE"})
         (api / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", api, "esc-1.md")
         self.fleet("pause", "K-1", "--by", "campaign:c1")
@@ -4171,12 +4171,12 @@ class PrStatus(Base):
         for name, n in (("lib", 5), ("app", 6)):
             c = self.tmp / name / ".tempo" / "W-1"
             c.mkdir(parents=True)
-            (c / "state.json").write_text(json.dumps({"task": "W-1", "flow": "FEATURE", "stage": "DONE",
-                                                      "pr": f"https://github.com/o/{name}/pull/{n}", "prs": []}))
+            state_seed.seed_task(c.parent, c.name, {"task": "W-1", "flow": "FEATURE", "stage": "DONE",
+                                                      "pr": f"https://github.com/o/{name}/pull/{n}", "prs": []})
             kids[name] = {"folder": str(c)}
         p.mkdir(parents=True)
-        (p / "state.json").write_text(json.dumps({"task": "W-1", "flow": "WORKSPACE", "stage": "DONE", "fleet": "WS",
-                                                  "prs": [], "children": kids}))
+        state_seed.seed_task(p.parent, p.name, {"task": "W-1", "flow": "WORKSPACE", "stage": "DONE", "fleet": "WS",
+                                                  "prs": [], "children": kids})
         self.gh(prs={"https://github.com/o/lib/pull/5": {"state": "MERGED"},
                      "https://github.com/o/app/pull/6": {"state": "OPEN", "checks": ["pending"]}})
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
@@ -4307,12 +4307,8 @@ class Wiring(Base):
     def test_the_spawn_guard_lets_the_fleet_notifier_run_in_the_background(self):
         task = self.tmp / "other" / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
-        owner = subprocess.run([PY, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
-                               env={**self.env, "TEMPO_OWNER": "4242"}).stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 
         def hook(cmd):
             r = subprocess.run([PY, str(PLUGIN / "hooks" / "guard_spawn.py")], capture_output=True, text=True,
@@ -4887,16 +4883,12 @@ class StateMachine(Base):
         """A task that ended `old` 120 s ago, resumed 60 s ago: the new session has not written its state yet."""
         d = self.task("K-1")
         self.write_status(d, old)
-        os.utime(d / "state.json", (time.time() - 120,) * 2)
+        state_seed.set_written(d, time.time() - 120)
         self.record(task="T-001", task_dir=str(d), resumed_from=old, resumed_at=time.time() - 60, **fields)
         return d
 
     def write_status(self, d, status):
-        st = json.loads((d / "state.json").read_text())
-        st["status"] = status
-        tmp = d / ".state.json.tmp"
-        tmp.write_text(json.dumps(st))
-        os.replace(tmp, d / "state.json")  # as tempo_state.py `save` does
+        state_seed.set_status(d, status)
 
     @contextlib.contextmanager
     def written_during_the_look(self, d, status):
@@ -4984,7 +4976,7 @@ class StateMachine(Base):
         self.state("set", p, "--stage", "DONE")
         st = json.loads((p / "state.json").read_text())
         st["children"] = {}  # even with no child PR on record, a DONE workspace shipped
-        (p / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(p.parent, p.name, st)
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
         self.assertEqual(tempo_fleet.dep_state("WS")[:2], (True, False))
 
@@ -5014,7 +5006,7 @@ class StateMachine(Base):
                          (r2, {"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": str(r2 / "pr.md"),
                                "prs": [{"url": "https://github.com/o/r2/pull/8", "state": "OPEN", "main": True}]})):
             d.mkdir()
-            (d / "state.json").write_text(json.dumps(state))
+            state_seed.seed_task(d.parent, d.name, state)
         nxt = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
         st = {"flow": "WORKSPACE", "status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md", "prs": [],
               "next": nxt, "children": {"r1": {"folder": str(r1)}, "r2": {"folder": str(r2)}}}
@@ -5058,8 +5050,7 @@ class StateMachine(Base):
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["limits_hit"]), ("LIMIT", 1))
         self.term(screen="")
-        os.utime(d / "state.json", (time.time() - 7200,) * 2)
-        os.utime(d / "events.jsonl", (time.time() - 7200,) * 2)
+        state_seed.set_written(d, time.time() - 7200, events=True)
         tempo_fleet.tick(self.record(terminal="t1", launched=time.time() - 7200, fleet=fleet, task="T-001",
                                      task_dir=str(d)))  # as the first look cached it: the worker has a task folder
         self.assertEqual(tempo_fleet.load("K-1")["status"], "STALLED")
@@ -5255,7 +5246,7 @@ class StateMachine(Base):
         self.state("wait", d, "--clear")
         st = json.loads((d / "state.json").read_text())
         st["paused"] = {"pause": tempo_fleet.load("K-1")["pause"]["at"]}  # what `tempo_state.py pause` leaves
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         self.step()
         paused = tempo_fleet.load("K-1")
         self.assertEqual(paused["status"], "PAUSED")
@@ -5265,7 +5256,7 @@ class StateMachine(Base):
         # or resumed by hand once more: followed to its end, never a stall
         tempo_fleet._save({**paused, "pause": None})
         st.pop("paused")
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         self.assertGreater(self.step(), 0)
         self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
         self.state("set", d, "--stage", "DONE")
@@ -5535,7 +5526,7 @@ class StateMachine(Base):
         state = (parent / "state.json").read_text()
         (parent / "state.json").write_text("{")  # a state that cannot be read says nothing about the question
         self.assertEqual(step()["answered"], q)
-        (parent / "state.json").write_text(state)
+        state_seed.seed_task(parent.parent, parent.name, json.loads(state))
         self.state("wait", piece, "--clear")
         self.assertIsNone(step()["answered"])
         out = self.fleet("status", "K-1")
@@ -5732,7 +5723,7 @@ class MachineCap(Base):
         other = self.hand("T-OTHER", fleet="B-OLD")
         listed = [str(worker.folder), str(other.folder)]
         other.end()
-        (self.sessions / f"{worker.pid}.json").write_text(json.dumps(listed))
+        state_seed.seed_session(worker.pid, listed, cache=self.sessions.parent)
         self.cap_machine(2)
         self.assertIsNone(self.why())
 
@@ -5754,7 +5745,7 @@ class MachineCap(Base):
         child = self.hand("T-CHILD", parent=str(hand.folder))
         listed = json.loads((self.sessions / f"{child.pid}.json").read_text())
         child.end()
-        (self.sessions / f"{hand.pid}.json").write_text(json.dumps([str(hand.folder), *listed]))
+        state_seed.seed_session(hand.pid, [hand.folder, *listed], cache=self.sessions.parent)
         self.assertEqual(tempo_procs.hand_sessions(), ["T-TOP"])
 
     def test_an_ended_session_does_not_count(self):

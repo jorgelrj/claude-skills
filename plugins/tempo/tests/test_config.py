@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
+STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
 
 
 def _runner():
@@ -74,6 +75,171 @@ task:
     - "The full Chrome suite runs for a critical change only."
 """
 WEB = "web\tcd app && flutter test --platform chrome test/foo_test.dart\tadvisory\n"
+
+
+@unittest.skipIf(SKIP, SKIP)
+class StateDb(unittest.TestCase):
+    """The state.db block: where it may sit, what check refuses without printing it, and `state-db`."""
+
+    DEFAULT = {"backend": "sqlite", "location": None, "password_env": None}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-config-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ws = self.tmp / "ws"
+        self.repo = self.ws / "app"
+        (self.repo / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.shared = self.repo / ".tempo" / "config.yaml"
+        self.local = self.repo / ".tempo" / "config.local.yaml"
+        self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"),
+                    "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json")}
+        self.env.pop("TEMPO_TEST_STATE_VAR", None)
+
+    def cfg(self, *args, code=0, repo=None):
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo or self.repo),
+                            *map(str, args)], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertNotIn("hunter2", r.stdout + r.stderr)
+        return r.stdout
+
+    def block(self, path, db):
+        path.write_text(("version: 1\n" if path == self.shared else "") + f"state:\n  db: {db}\n")
+
+    def state_db(self, repo=None):
+        return json.loads(self.cfg("state-db", repo=repo))
+
+    def workspace(self, defaults="{}", entry="{}"):
+        f = self.ws / ".tempo" / "workspace.yaml"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(f"version: 1\nworkspace: {{name: w}}\ndefaults:\n  state:\n    db: {defaults}\n"
+                     f"repos:\n  app:\n    path: app\n    state:\n      db: {entry}\n")
+        return f
+
+    def test_state_db_prints_the_defaults_with_no_file_and_opens_no_store(self):
+        self.assertEqual(self.state_db(), self.DEFAULT)
+        self.assertEqual(list(self.tmp.rglob("tempo.db*")), [])
+        self.assertIn("state.db.location\tnull\tdefault", self.cfg("keys", "state"))
+
+    def test_each_file_takes_the_block_and_the_later_one_wins(self):
+        self.workspace("{location: /srv/tempo/ws.db}", "{password_env: TEMPO_DB_PASSWORD}")
+        self.assertEqual(self.state_db(), {**self.DEFAULT, "location": "/srv/tempo/ws.db",
+                                           "password_env": "TEMPO_DB_PASSWORD"})
+        self.block(self.shared, "{backend: sqlite, location: ~/team/tempo.db}")
+        self.assertEqual(self.state_db()["location"], "~/team/tempo.db")
+        self.block(self.local, "{location: /data/mine.db, password_env: _P2}")
+        self.assertEqual(self.state_db(), {**self.DEFAULT, "location": "/data/mine.db", "password_env": "_P2"})
+        self.block(self.local, "{location: null, password_env: null}")
+        self.assertEqual(self.state_db(), self.DEFAULT)
+        self.assertIn("PASS: ", self.cfg("check"))
+
+    def test_a_location_from_the_environment_or_the_repo_root_is_absolute(self):
+        self.env["TEMPO_TEST_STATE_VAR"] = str(self.tmp / "data")
+        for given in ("${env:TEMPO_TEST_STATE_VAR}/tempo.db", "${repo}/tempo.db"):
+            self.block(self.local, f'{{location: "{given}"}}')
+            self.assertIn("PASS: ", self.cfg("check"))
+            self.assertTrue(Path(self.state_db()["location"]).is_absolute(), given)
+        self.env["TEMPO_TEST_STATE_VAR"] = "postgres://u:hunter2@h/db"
+        self.block(self.local, '{location: "${env:TEMPO_TEST_STATE_VAR}"}')
+        self.assertIn("state.db.location", self.cfg("check", code=1))
+        del self.env["TEMPO_TEST_STATE_VAR"]
+        self.assertIn("TEMPO_TEST_STATE_VAR", self.cfg("check", code=1))
+
+    def test_check_names_the_file_and_key_and_never_prints_the_value(self):
+        cases = [("{backend: postgres}", "state.db.backend"),
+                 ("{backend: null}", "state.db.backend"),
+                 ("{location: tempo.db}", "state.db.location"),
+                 ("{location: ./hunter2/tempo.db}", "state.db.location"),
+                 ('{location: ""}', "state.db.location"),
+                 ('{location: "~tempo.db"}', "state.db.location"),
+                 ('{location: "~tempo/tempo.db"}', "state.db.location"),
+                 ('{location: "postgres://u:hunter2@h/db"}', "state.db.location"),
+                 ('{location: "/srv/u:hunter2@h/tempo.db"}', "state.db.location"),
+                 ('{location: "~/u:hunter2@h"}', "state.db.location"),
+                 ("{location: [hunter2]}", "state.db.location"),
+                 ('{password_env: "hunter2 x"}', "state.db.password_env"),
+                 ('{password_env: ""}', "state.db.password_env"),
+                 ("{password_env: 2hunter2}", "state.db.password_env"),
+                 ("{password: hunter2}", "state.db: unknown key(s): password"),
+                 ('"postgres://u:hunter2@h/db"', "state.db: not of type 'object'")]
+        for path in (self.shared, self.local):
+            for db, key in cases:
+                with self.subTest(file=path.name, db=db):
+                    self.block(path, db)
+                    out = self.cfg("check", code=1)
+                    self.assertIn(f"{path}: {key}", out)
+                    self.assertIn(f"{path}: {key}", self.cfg("check", path, code=1))
+                    for cmd in ("state-db", "resolve", "keys"):
+                        self.cfg(cmd, code=1)
+                    path.unlink()
+
+    def machine_names(self, location):
+        f = self.tmp / "machine" / "machine.json"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(json.dumps({"state_db": {"backend": "sqlite", "location": str(location), "password_env": None}}))
+
+    def warnings(self, *args):
+        """The WARN lines of the command that name the db use command, from either stream."""
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), *args],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return [line for line in (r.stdout + r.stderr).splitlines() if line.startswith("WARN:") and "db use" in line]
+
+    def test_a_different_location_warns(self):
+        self.env["HOME"], self.env["USERPROFILE"] = str(self.tmp / "home"), str(self.tmp / "home")
+        for name, args in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"])):
+            if RUN[0] == "uv" and not self.env.get(name):
+                self.env[name] = subprocess.run(["uv", *args], capture_output=True, text=True).stdout.strip()
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        for cmd in ("resolve", "check"):
+            with self.subTest(cmd):
+                [line] = self.warnings(cmd)
+                self.assertIn(f"{self.tmp}/other/tempo.db", line)
+                self.assertIn(str(self.tmp / "home" / ".tempo" / "tempo.db"), line)
+                self.assertIn(f"tempo_state.py db use --repo {self.repo}", line)
+                self.assertIn("the control state is still in the files, and only the db commands use the database", line)
+        self.assertEqual(self.warnings("state-db"), [])
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: ~/.tempo/tempo.db}")
+        self.assertEqual(len(self.warnings("resolve")), 1)
+        self.machine_names("~/.tempo/tempo.db")
+        self.assertEqual(self.warnings("resolve"), [])
+        self.assertEqual(list(self.tmp.rglob("tempo.db*")), [])
+
+    def test_the_move_command_on_windows(self):
+        """The platform flag is replaced in a process that then runs `resolve`: the command is checked as text."""
+        wrapper = self.tmp / "as_windows.py"
+        wrapper.write_text(
+            '# /// script\n# dependencies = ["pyyaml>=6", "jsonschema>=4.18"]\n# ///\n'
+            "import sys\n"
+            f"sys.path[:0] = [{str(STATE_DIR)!r}, {str(CONFIG / 'scripts')!r}]\n"
+            "import tempo_os\nimport tempo_config\ntempo_os.WINDOWS = True\n"
+            "sys.exit(tempo_config.main(sys.argv[1:]))\n", encoding="utf-8")
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        r = subprocess.run([*RUN, str(wrapper), "--repo", str(self.repo), "resolve"], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [line] = [line for line in r.stderr.splitlines() if line.startswith("WARN:") and "db use" in line]
+        script = STATE_DIR / "tempo_state.py"
+        self.assertIn(f"PowerShell: python '{script}' db use --repo '{self.repo}'", line)
+        self.assertIn(f'cmd.exe: python "{script}" db use --repo "{self.repo}"', line)
+        self.assertNotIn("python3", line)
+
+    def test_no_location_gives_no_warning(self):
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: null}")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+
+    def test_check_names_the_workspace_block(self):
+        bad = '{location: "postgres://u:hunter2@h/db"}'
+        f = self.workspace(defaults=bad)
+        self.assertIn(f"{f}: defaults.state.db.location", self.cfg("check", code=1))
+        f = self.workspace(entry=bad)
+        self.assertIn(f"{f}: repos.app.state.db.location", self.cfg("check", code=1))
 
 
 @unittest.skipIf(SKIP, SKIP)
@@ -1280,6 +1446,8 @@ class Config(unittest.TestCase):
             self.assertIn(how, {"infer", "ask", "default"}, key)
         self.assertIn("limits.heavy_slots", keys)
         self.assertNotIn("version", keys)
+        for key in ("state.db.backend", "state.db.location", "state.db.password_env"):
+            self.assertEqual(rows.get(key, [None])[0], "machine", key)
 
     def test_keys_name_the_file_and_record_keeps_a_rerun_unchanged(self):
         local = self.repo / ".tempo" / "config.local.yaml"

@@ -10,6 +10,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_integrate as ti  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 CFG = '''import json, os, sys
 c = json.load(open(os.path.join(os.path.dirname(__file__), "cfg.json")))
@@ -33,7 +35,7 @@ class Integrate(unittest.TestCase):
         self.repo, self.wt = self.tmp / "repo", self.tmp / "T-1-int"
         self.d = self.repo / ".tempo" / "T-1"
         self.d.mkdir(parents=True)
-        (self.d / "state.json").write_text("{}")
+        state_seed.seed_task(self.d.parent, self.d.name, {})
         (self.tmp / "cfg.py").write_text(CFG)
         self.config(bars="BARS: NARROW  WHY: routine change")
         self.git("init", "-q", "-b", "main")

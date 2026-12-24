@@ -223,21 +223,36 @@ Usage: tempo_state.py <command> <task-dir> [args]
 Exit 0 ok, 1 error, 3 claim: the folder exists.
 """
 import argparse
+import contextlib
 import datetime as dt
+import csv
+import difflib
+import errno
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # run as a command: `import tempo_state` elsewhere means this module, not a second copy
+    sys.modules.setdefault("tempo_state", sys.modules[__name__])
+if __name__ == "__main__" and sys.argv[1:2] == ["db"]:  # the db group opens the store: on a fixed Python, first of all
+    import tempo_python  # noqa: E402
+    tempo_python.switch()
+import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_ticket  # noqa: E402
+from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
 
 
 def teardown(d, services_only):
@@ -377,13 +392,15 @@ def top_folder(d, st):
     while st.get("parent"):
         par = Path(st["parent"])
         cands = [par] if par.is_absolute() else [par, cur.parent.parent / par]
-        cur = next((c for c in cands if (c / "state.json").is_file()), par).resolve()
+        cur = next((c for c in cands if is_task(c)), par).resolve()
         if cur in seen:
             return None
         seen.add(cur)
         try:
-            st = json.loads((cur / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            st = read(cur)
+        except BadState:
+            break
+        if st is None:
             break
     return cur
 
@@ -396,7 +413,9 @@ def own_record(d, st):
         key = st.get("fleet")
         if not key:
             return None
-        rec = json.loads((tempo_procs.HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8"))
+        rec = record("fleet", key)
+        if rec is None:
+            return None
         own = top_folder(d, st)
         if own is None:
             return None
@@ -446,8 +465,8 @@ def live_children(st, path="", seen=None):
             continue
         seen.add(folder)
         try:
-            cs = json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            cs = read(c["folder"])
+        except BadState:
             cs = None
         out.append((path + name, c["folder"], cs))
         if cs:
@@ -536,20 +555,19 @@ def clear_pause(d, st):
 
 
 def load(d):
-    p = Path(d) / "state.json"
-    if not p.is_file():
-        sys.exit(f"tempo_state: {p} not found. Run `init`, or `adopt` for a task started before v0.3.0.")
-    return migrate(json.loads(p.read_text(encoding="utf-8")))
+    st = read(d)
+    if st is None:
+        sys.exit(f"tempo_state: {Path(d) / 'state.json'} not found. Run `init`, or `adopt` for a task started before "
+                 f"v0.3.0.")
+    return migrate(st)
 
 
 def save(d, s):
     d = Path(d)
     if s.get("status") in ENDED:
         s.pop("paused", None)
-    for name, text in (("state.json", json.dumps(s, indent=2, ensure_ascii=False) + "\n"), ("state.md", render(s))):
-        tmp = d / f".{name}.{os.getpid()}.tmp"
-        tmp.write_text(text, encoding="utf-8")
-        tempo_os.replace(tmp, d / name)  # the dashboard reads both while a task runs: never a half-written file
+    for name, text in (("state.json", _state_text(s)), ("state.md", render(s))):
+        _replace_file(d / name, text)
 
 
 def shown_pr(s):
@@ -699,15 +717,9 @@ def tracker(d, s):
     rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state.json. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
-        f = Path(ch["folder"] or "") / "state.json"
-        if not ch["folder"]:
-            cs = None  # dropped before it was registered
-        elif f.is_file():
-            cs = json.loads(f.read_text(encoding="utf-8"))
-        elif (Path(ch["folder"]) / "state.md").is_file():
+        cs = read(ch["folder"]) if ch["folder"] else None  # no folder: dropped before it was registered
+        if cs is None and ch["folder"] and (Path(ch["folder"]) / "state.md").is_file():
             cs = adopt(ch["folder"])  # task from before 0.3.0: read its state.md, write nothing
-        else:
-            cs = None
         if cs:
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
@@ -762,26 +774,19 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
 
 def activity(d, path):
     """The newest mtime among the agent's output file, the task's events.jsonl and its runs; now while a run is live."""
-    times = [os.path.getmtime(path)]
-    ev = Path(d) / "events.jsonl"
-    if ev.is_file():
-        times.append(ev.stat().st_mtime)
-        for line in ev.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("ev") != "run" or not e.get("dir"):
-                continue
-            run = Path(e["dir"])
-            try:
-                opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue  # a run folder the OS cleaned up long ago
-            if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
-                return time.time()  # a test run may print nothing for many minutes
-            if opts.get("log") and os.path.exists(opts["log"]):
-                times.append(os.path.getmtime(opts["log"]))
+    times = [os.path.getmtime(path), touched(d)]
+    for e in events(d):
+        if e.get("ev") != "run" or not e.get("dir"):
+            continue
+        run = Path(e["dir"])
+        try:
+            opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # a run folder the OS cleaned up long ago
+        if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
+            return time.time()  # a test run may print nothing for many minutes
+        if opts.get("log") and os.path.exists(opts["log"]):
+            times.append(os.path.getmtime(opts["log"]))
     return max(times)
 
 
@@ -790,9 +795,10 @@ def watch(d, items, idle, poll):
     start, seen, left = time.time(), set(), list(items)
     while True:
         try:
-            flight = json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
-        except (OSError, ValueError):
-            flight = None  # unreadable for a moment: nobody is done
+            st = read(d)
+        except BadState:
+            st = None
+        flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
         waits = []
         for item in list(left):
             path, agent = item
@@ -1019,15 +1025,7 @@ def remember_agents(st, ids):
 def started_agents(d):
     """Every agent id an `agent start` event of the task names."""
     out = []
-    try:
-        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return out
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start" and e.get("id"):
             out.append(str(e["id"]))
     return out
@@ -1227,10 +1225,12 @@ def accept_sources(d, st, extra=()):
         cands += [par] if par.is_absolute() else [par, Path(d).resolve().parent.parent / par]
     for c in cands:
         try:
-            if c.resolve() in seen or not (c / "state.json").is_file():
+            if c.resolve() in seen or not is_task(c):
                 continue
-            other = json.loads((c / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            other = read(c)
+        except (OSError, BadState):
+            continue
+        if other is None:
             continue
         if c not in [Path(x) for x in extra] and other.get("flow") != "WORKSPACE":
             continue  # only a workspace parent's accepts count by the --parent link (a split parent ships itself)
@@ -1268,15 +1268,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     if not full_head:
         sys.exit(f"tempo_state: reviews: {head} is not a commit in {repo}")
     starts = {}  # output path suffix review/<name>.md -> agent ids that wrote it
-    try:
-        lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start":
             name = review_name(e)
             if name:
@@ -1457,7 +1449,7 @@ LOCAL_ID = re.compile(r"^T-(\d+)")
 def orphaned(folder):
     """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
     Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
-    if (folder / "state.json").exists() or (folder / "state.md").exists():
+    if is_task(folder) or (folder / "state.md").exists():
         return False
     try:
         owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
@@ -1514,14 +1506,14 @@ def claim_more(root, key, owner=0):
     Returns (id, created). Only a folder KEY that holds a state counts as a task to follow; one a live session is
     still starting (no state) stays an EXISTS."""
     first, created = claim(root, key, owner)
-    if created or not (Path(root) / key / "state.json").exists():
+    if created or not is_task(Path(root) / key):
         return first, created
     n = 2
     while True:
         tid, created = claim(root, f"{key}-{n}", owner)
         if created:
             return tid, True
-        if not (Path(root) / tid / "state.json").exists():
+        if not is_task(Path(root) / tid):
             return tid, False  # another session is starting this one right now
         n += 1
 
@@ -1552,19 +1544,2086 @@ def drop_refusal(why, lock=None):
 def live_session(folders):
     """True when a live Claude session other than the caller's own lists one of the task folders `folders`
     (tempo_procs.register): the check `drop` repeats under the state lock, on the task and its child folders."""
-    if not folders or not tempo_procs.SESSIONS.exists():
+    found = sessions() if folders else []
+    if not found:
         return False
     table = tempo_procs.snapshot()
     me, here = tempo_procs.find_owner(table), {Path(x).resolve() for x in folders}
-    for f in tempo_procs.SESSIONS.glob("*.json"):
-        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+    for s in found:
+        if s["pid"] == me or not tempo_procs.is_claude(s["pid"], table):
             continue
         try:
-            if any(Path(x).resolve() in here for x in json.loads(f.read_text(encoding="utf-8"))):
+            if any(Path(x).resolve() in here for x in s["dirs"]):
                 return True
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError):
             continue
     return False
+
+
+# ---------- the store: the access functions ----------
+#
+# Every other script gets control state from these functions and never sees a connection. They use the store for the
+# import groups in STORE_GROUPS, and the old files for any other group; what only its own script reads has no old side
+# and raises there. A path of
+# this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
+# checkout's uid and a relative folder.
+
+STORE_GROUPS = set()  # the import groups whose access functions use the store
+LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
+CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
+MARKER = ".task"
+_ITEMS = ("log", "work_orders", "agents", "children", "prs", "followups", "decisions", "gates", "synced",
+          "audit_accepts")  # one row of task_items per entry
+_COLUMNS = {"flow": str, "stage": str, "status": str, "wait_seq": int}  # the keys that are columns of the task's row
+_MISSING = object()
+
+
+class TaskState(dict):
+    """A task's state. `written`: when it was last written, epoch seconds, read in the same snapshot as the state, so a
+    write in between cannot pair an old status with a new time. An attribute, so it is in no JSON output."""
+    written = None
+
+
+class BadState(StoreError):
+    """A state.json that is there and cannot be read, so it is never taken for no task. Only the old files raise it.
+    `why`: what is wrong; `written`: the file's write time, None when it cannot be told. `__cause__` is an OSError when
+    the file could not be opened, a ValueError when it is no JSON, a TypeError when it is no object."""
+
+    def __init__(self, path, why, written):
+        super().__init__(f"{path}: {why}")
+        self.why, self.written = why, written
+
+
+class BadRecord(StoreError):
+    """A record that is there and cannot be read or is no object. Only the old files raise it; the original error is
+    `__cause__`."""
+
+
+class Kind(NamedTuple):
+    table: str
+    keys: tuple  # the columns that identify a row on one machine
+    exported: bool
+    group: "str | None"  # its import group; None when the key says it
+    missing: str  # what a change of a missing record does: "none" gives None, "make" makes the row
+
+
+KINDS = {
+    "fleet": Kind("fleets", ("name",), True, "fleet", "none"),
+    "campaign": Kind("campaigns", ("label",), True, "campaign", "none"),
+    "watcher": Kind("watchers", ("name",), True, None, "make"),
+    "usage": Kind("usage", ("config_dir",), True, "fleet", "make"),
+    "usd": Kind("worker_usd", ("fleet_name",), True, "fleet", "make"),
+    "ledger": Kind("fleet_ledger", ("position",), True, "fleet", "none"),
+    "wait": Kind("waits", ("task_uid",), True, "notify", "make"),
+    "held": Kind("held_events", ("position",), True, "notify", "none"),
+    "digest": Kind("digests", ("scope",), True, "notify", "make"),
+    "claims": Kind("claims", ("record", "claim_key"), True, "run", "make"),
+    "lease": Kind("leases", ("name",), False, None, "none"),
+}
+
+
+def _store(group):
+    if group not in STORE_GROUPS:
+        raise NotImplementedError(f"the access functions of the {group} group do not use the store yet")
+
+
+def _backend(leases=False):
+    return tempo_db.open_backend(tempo_db.location(leases))
+
+
+def _old(group):
+    """Whether the group's records are still in its old files."""
+    return group not in STORE_GROUPS
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _loads(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as e:
+        raise StoreError(f"a stored value cannot be read: {e}") from e
+
+
+def _same(a, b):
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _stamp():
+    return tempo_db.utc_text(time.time())
+
+
+def _uid():
+    return uuid.uuid4().hex
+
+
+def _machine(db):
+    """The machine id the store recorded when it was made: every row and lease written into it carries that one,
+    whatever environment the writer has, so it is what "this machine's" means."""
+    return db.one("SELECT machine_id FROM schema_info WHERE id = 1")["machine_id"]
+
+
+def _insert(db, table, values):
+    row = {**values, "machine_id": _machine(db), "updated_at": _stamp(), "revision": 1}
+    db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+
+
+def _update(db, table, where, values, step=1):
+    """Change one row in place, so that columns a newer plugin added stay. `step` 0 fills a row made just before."""
+    values = {**values, "updated_at": _stamp()}
+    sets = ", ".join(f"{name} = ?" for name in values)
+    found = " AND ".join(f"{name} = ?" for name in where)
+    db.run(f"UPDATE {table} SET {sets}, revision = revision + {int(step)} WHERE {found}",
+           (*values.values(), *where.values()))
+
+
+def _delete(db, table, where):
+    found = " AND ".join(f"{name} = ?" for name in where)
+    return db.run(f"DELETE FROM {table} WHERE {found}", tuple(where.values()))
+
+
+# ---------- places: checkouts, repos and Markers ----------
+
+def _main_checkout(holder):
+    """The main checkout of the linked git worktree `holder`, else None. Read from git's files, so that it may be asked
+    inside a transaction."""
+    dot = holder / ".git"
+    if not dot.is_file():
+        return None
+    try:
+        named = re.match(r"gitdir:\s*(.+)", dot.read_text(encoding="utf-8"))
+        gitdir = (holder / named.group(1).strip()).resolve()
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return common.parent if common.name == ".git" and common.parent != holder else None
+
+
+def _place(path):
+    """(checkout folder, relative folder, task folder) of `path`: the checkout holds the nearest `.tempo` above it. In a
+    linked worktree, a folder with no Marker of its own stands for the main checkout's task of the same place."""
+    given = Path(path).expanduser().absolute()
+    for p in (given, given.resolve()):  # as named first: a `.tempo` that is a link belongs to the checkout that has it
+        at = max((i for i, part in enumerate(p.parts[:-1]) if part == ".tempo"), default=None)
+        rest = os.path.normpath(os.path.join(*p.parts[at:])) if at else ""
+        if rest.split(os.sep)[0] == ".tempo" and os.sep in rest:
+            holder, folder = Path(*p.parts[:at]).resolve(), Path(rest).as_posix()
+            break
+    else:
+        holder, folder = p.parent, p.name
+    p = holder / folder
+    main = _main_checkout(holder)
+    if main and not (p / MARKER).exists() and (main / folder / MARKER).exists():
+        holder, p = main, main / folder
+    return holder, folder, p
+
+
+def _read_marker(folder):
+    try:
+        text = tempo_os.read_text(folder / MARKER)
+    except tempo_os.Unreadable as e:
+        raise StoreError(str(e)) from e
+    return (text or "").strip() or None
+
+
+def _holds(row, marker):
+    """Whether the folder of the task `row`, with this Marker (None: it has none), is still that task's. With none it is
+    only while the Marker was never seen written, as a kill after the commit leaves it; after that, such a folder is one
+    that was made again."""
+    return marker == row["uid"] or (marker is None and not row["marked_at"])
+
+
+def _confirm(row):
+    """Record that the task's Marker is written. Bookkeeping, so it sets this column alone: a new `updated_at` or
+    `revision` would make an export taken before differ from the row."""
+    if not row["marked_at"]:
+        with _backend().write() as db:
+            db.run("UPDATE tasks SET marked_at = ? WHERE uid = ?", (_stamp(), row["uid"]))
+
+
+def _write_marker(folder, uid):
+    part = folder / f".{MARKER}.{os.getpid()}.tmp"
+    try:
+        part.write_text(uid + "\n", encoding="utf-8")
+        tempo_os.replace(part, folder / MARKER)
+    except OSError as e:
+        raise StoreError(f"{folder / MARKER}: {e}") from e
+
+
+def _repo_key_of(url):
+    """The repo key of a remote's URL, as host/path without scheme, user, password, port 22 or `.git`. None for a remote
+    that is a folder of this machine."""
+    url = url.strip()
+    if "://" in url:
+        try:
+            split = urllib.parse.urlsplit(url)
+            host, path, port = split.hostname, split.path, split.port
+        except ValueError:
+            return None
+        if split.scheme == "file":
+            return None
+    else:
+        scp = re.match(r"^(?:[^@/\\]+@)?([^/\\:]{2,}):(.*)$", url)  # two characters: C:\ is a drive
+        if not scp:
+            return None
+        host, path, port = scp.group(1), scp.group(2), None
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4].rstrip("/")
+    if not host or not path:
+        return None
+    return f"{host.lower()}{'' if port in (None, 22) else f':{port}'}/{path}"
+
+
+def _remote_key(holder):
+    """The repo key of the `origin` remote (else the first one) of the repo `holder` is in, or None. Runs git, so never
+    inside a transaction."""
+    def git(*args):
+        env = {k: v for k, v in os.environ.items() if k not in tempo_procs.GIT_PICKS_REPO}
+        try:
+            r = subprocess.run(["git", "-C", str(holder), *args], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=10, stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout if r.returncode == 0 else ""
+
+    for d in (holder, *holder.parents):
+        if (d / ".git").exists():
+            names = git("remote").split()
+            if not names:
+                return None
+            return _repo_key_of(git("remote", "get-url", "origin" if "origin" in names else names[0]))
+        if (d / ".tempo" / "workspace.yaml").is_file():
+            break
+    return None
+
+
+def _key_for(holder):
+    """The remote's key to give the checkout `holder`, None when it needs none or has none. Ask before a write."""
+    with _backend().read() as db:
+        row = db.one("SELECT r.repo_key FROM checkouts c JOIN repos r ON r.uid = c.repo_uid "
+                     "WHERE c.machine_id = ? AND c.path = ?", (_machine(db), str(holder)))
+    if row and not row["repo_key"].startswith("local:"):
+        return None
+    return _remote_key(holder)
+
+
+def _checkout(db, holder, key, moved_from=None):
+    """The uid of the checkout row of `holder`, made when there is none. `key` is its remote's, None for none.
+    `moved_from` is the repo of a checkout that is gone from where it was: one with no remote stays that repo."""
+    machine = _machine(db)
+    row = db.one("SELECT uid, repo_uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder)))
+    if row:
+        repo = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+        if key and repo["repo_key"].startswith("local:"):  # it gained a remote
+            other = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,))
+            if other:
+                _update(db, "checkouts", {"uid": row["uid"]}, {"repo_uid": other["uid"]})
+                if not db.one("SELECT uid FROM checkouts WHERE repo_uid = ?", (row["repo_uid"],)):
+                    _delete(db, "repos", {"uid": row["repo_uid"]})
+            else:
+                _update(db, "repos", {"uid": row["repo_uid"]}, {"repo_key": key})
+        return row["uid"]
+    found = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,)) if key else None
+    repo_uid = found["uid"] if found else None
+    main = _main_checkout(holder)
+    if not key and main:  # a worktree is of its main checkout's repo
+        repo_uid = db.one("SELECT repo_uid FROM checkouts WHERE uid = ?",
+                          (_checkout(db, main, None),))["repo_uid"]
+    if not key and not repo_uid:
+        repo_uid = moved_from
+    if not repo_uid:
+        repo_uid = _uid()
+        kind = "workspace" if (holder / ".tempo" / "workspace.yaml").is_file() else "local"
+        _insert(db, "repos", {"uid": repo_uid, "repo_key": key or f"{kind}:{_uid()}"})
+    db.run("INSERT INTO machines (uid, machine_id, updated_at, revision) VALUES (?, ?, ?, 1) ON CONFLICT (uid) "
+           "DO NOTHING", (machine, machine, _stamp()))
+    uid = _uid()
+    _insert(db, "checkouts", {"uid": uid, "repo_uid": repo_uid, "path": str(holder)})
+    return uid
+
+
+def _repo_key_at(db, repo_uid):
+    return db.one("SELECT repo_key FROM repos WHERE uid = ?", (repo_uid,))["repo_key"]
+
+
+def _move_checkout(row, holder):
+    """When the checkout folder of the task `row` is gone and `holder`, which holds that task now, has no checkout row,
+    the row takes this folder, and with it every task and reference of it. False when that does not hold, or `holder`
+    is a repo with another remote."""
+    if Path(row["path"]).is_dir():
+        return False
+    key = _remote_key(holder)
+    with _backend().write() as db:
+        machine = _machine(db)
+        repo = _repo_key_at(db, row["repo_uid"])
+        if row["checkout_machine"] != machine or (key != repo and not repo.startswith(("local:", "workspace:"))) \
+                or db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder))) \
+                or not db.one("SELECT uid FROM checkouts WHERE uid = ? AND path = ?",
+                              (row["checkout_uid"], row["path"])):
+            return False
+        _update(db, "checkouts", {"uid": row["checkout_uid"]}, {"path": str(holder)})
+        _checkout(db, holder, key)  # a repo with no remote may have gained one
+    return True
+
+
+def _follow_checkout(holder):
+    """Find a moved checkout from the Markers under `holder`, while it has no checkout row, before anything else is
+    looked up or made there: a new task would otherwise give it a second row, and a second repo."""
+    if not (holder / ".tempo").is_dir():
+        return
+    with _backend().read() as db:
+        if db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder))):
+            return
+    for pattern in ("*/" + MARKER, "archive/*/" + MARKER):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            try:
+                marker = _read_marker(found.parent)
+            except StoreError:
+                continue  # that task's own calls report it
+            with _backend().read() as db:
+                row = _row(db, marker) if marker else None
+            if row and row["folder"] == found.parent.relative_to(holder).as_posix() and _move_checkout(row, holder):
+                return
+
+
+# the columns that identify a row of each table that stores references
+_REF_ROWS = (("attrs", ("owner_uid", "name")), ("task_items", ("task_uid", "kind", "item_key")),
+             ("campaign_nodes", ("campaign_uid", "node_key")))
+
+
+def _claim_refs(db, uid, checkout_uid, folder):
+    """The references recorded while this place held no task name the task from now on, so that they follow it."""
+    old, new = _json({"$place": [checkout_uid, folder]}), _json({"$task": uid})
+    owners = set()
+    for table, keys in _REF_ROWS:
+        rows = db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", (f"%{old}%",))
+        for row in rows:
+            if old not in row["value"]:  # LIKE is wider than the text asked for
+                continue
+            where = {name: row[name] for name in keys}
+            owners.add(row[keys[0]])
+            if table == "attrs" and row["name"] == "parent":
+                _delete(db, table, where)
+                _update(db, "tasks", {"uid": row["owner_uid"]}, {"parent_uid": uid}, step=0)
+                continue
+            values = {"value": row["value"].replace(old, new)}
+            if table == "campaign_nodes":
+                values["task_uid"] = uid
+            _update(db, table, where, values)
+    for owner in owners - {uid}:  # their Change number; a fleet or campaign row for its own attributes
+        for table in ("tasks", "fleets", "campaigns"):
+            _update(db, table, {"uid": owner}, {})
+
+
+# ---------- finding a task ----------
+
+_ARCHIVE = ".tempo/archive/"
+
+
+class NotThisFolder(StoreError):
+    """The folder is not the task its Marker names: a copy of it, or a Marker the store does not know. A list leaves
+    such a folder out and goes on."""
+
+
+_TASK_ROW = ("SELECT t.uid, t.checkout_uid, t.folder, t.flow, t.stage, t.status, t.wait_seq, t.parent_uid, "
+             "t.written_at, t.replaced_at, t.marked_at, c.path, c.repo_uid, c.machine_id AS checkout_machine "
+             "FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid ")
+
+
+def _row(db, uid):
+    return db.one(_TASK_ROW + "WHERE t.uid = ?", (uid,))
+
+
+def _row_at(db, holder, folder):
+    return db.one(_TASK_ROW + "WHERE c.machine_id = ? AND c.path = ? AND t.folder = ? AND t.replaced_at IS NULL",
+                  (_machine(db), str(holder), folder))
+
+
+def _folder_of(row):
+    return Path(row["path"]) / row["folder"]
+
+
+def _locate(path):
+    """(task folder, task row) of `path`, the row None when it is no task. The row is that of its place, checked against
+    the Marker; else the Marker's, whose place is then recorded. A Marker the store does not know and a copy of a task's
+    folder are refused."""
+    holder, folder, p = _place(path)
+    _follow_checkout(holder)
+    if not p.is_dir():
+        return p, None
+    with _backend().read() as db:
+        here = _row_at(db, holder, folder)
+    marker = _read_marker(p)  # after the row: a Marker is recorded as written only once it is there
+    if marker is None:
+        if not here or here["marked_at"]:
+            return p, None  # no task, or a folder that was made again
+        _write_marker(p, here["uid"])  # a kill came between the commit and the Marker
+        _confirm(here)
+        return p, here
+    if here and here["uid"] == marker:
+        _confirm(here)
+        return p, here
+    with _backend().read() as db:
+        marked = _row(db, marker)
+    if not marked:
+        raise NotThisFolder(f"{p}: its Marker names task {marker}, which this store does not hold: run `db load <export>` "
+                         "with an export that holds it")
+    old = _folder_of(marked)
+    there = old.is_dir()
+    if there and os.path.samefile(old, p):
+        if not marked["replaced_at"]:
+            _confirm(marked)
+            return p, marked  # the same folder spelt differently
+    elif there and _read_marker(old) == marker:
+        raise NotThisFolder(f"{p}: this folder is a copy of the task in {old}: use the original folder")
+    elif folder == marked["folder"] and not marked["replaced_at"] and _move_checkout(marked, holder):
+        _confirm(marked)
+        with _backend().read() as db:
+            return p, _row(db, marker)
+    return p, _move(marker, holder, folder, p)
+
+
+def _move(uid, holder, folder, p):
+    """Record the task's new place: it was moved, and so also comes back from having been marked replaced."""
+    key = _key_for(holder)
+    with _backend().write() as db:
+        row = _row(db, uid)
+        gone = None
+        if not Path(row["path"]).is_dir():
+            old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+            if old["repo_key"].startswith(("local:", "workspace:")):
+                gone = row["repo_uid"]
+        checkout = _checkout(db, holder, key, gone)
+        _take_place(db, row, checkout, holder, folder, {"label": p.name, "replaced_at": None,
+                                                        "machine_id": _machine(db),
+                                                        "marked_at": row["marked_at"] or _stamp()})
+        if checkout != row["checkout_uid"]:  # the rest of the old checkout that is here now comes along
+            came = [uid]
+            for other in db.all(_TASK_ROW + "WHERE t.checkout_uid = ? AND t.uid <> ? AND t.replaced_at IS NULL",
+                                (row["checkout_uid"], uid)):
+                moved, old = holder / other["folder"], _folder_of(other)
+                if moved.is_dir() and _read_marker(moved) == other["uid"] \
+                        and not (old.is_dir() and _read_marker(old) == other["uid"]):  # else it is a copy
+                    _take_place(db, other, checkout, holder, other["folder"], {})
+                    came.append(other["uid"])
+            _carry_refs(db, came, row, checkout)
+        return _row(db, uid)
+
+
+def _take_place(db, row, checkout, holder, folder, more):
+    """Move the task `row` to `folder` of the checkout row `checkout`, whose folder is `holder`."""
+    here = _row_at(db, holder, folder)
+    if here and here["uid"] != row["uid"]:  # its Marker is no longer there
+        _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+    _update(db, "tasks", {"uid": row["uid"]}, {"checkout_uid": checkout, "folder": folder, **more})
+    _claim_refs(db, row["uid"], checkout, folder)
+
+
+def _carry_refs(db, uids, old, checkout):
+    """The references the moved tasks `uids` hold to a folder of their old checkout (`old`, a task row of it) that is no
+    task and is not there point at the same folder of the new one."""
+    start = '{"$place": [' + _json(old["checkout_uid"]) + ", "
+    place = re.compile(re.escape(start) + r'("(?:[^"\\]|\\.)*")\]\}')
+
+    def turn(found):
+        folder = json.loads(found.group(1))
+        if (Path(old["path"]) / folder).is_dir() or _row_at(db, old["path"], folder):
+            return found.group(0)
+        return _json({"$place": [checkout, folder]})
+
+    for table, keys in _REF_ROWS:
+        owner = keys[0]
+        if table == "campaign_nodes":
+            continue
+        for uid in uids:
+            for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE {owner} = ?", (uid,)):
+                value = place.sub(turn, row["value"])
+                if value != row["value"]:
+                    _update(db, table, {name: row[name] for name in keys}, {"value": value})
+
+
+# ---------- references between folders ----------
+
+def _ref(db, value, base=None):
+    """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
+    relative one may be read from; a relative one that names no task is kept as it is."""
+    if not isinstance(value, str) or not value:
+        return value
+    path = Path(value)
+    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path]:
+        holder, folder, p = _place(candidate)
+        row = _row_at(db, holder, folder)
+        if p.is_dir():
+            marker = _read_marker(p)
+            if not row or not _holds(row, marker):
+                row = _row(db, marker) if marker else None
+        if row:
+            return {"$task": row["uid"]}
+    if not path.is_absolute():
+        return value
+    holder, folder, _ = _place(path)
+    return {"$place": [_checkout(db, holder, None), folder]}
+
+
+def _deref(db, value):
+    """A stored folder as this machine's absolute path."""
+    if isinstance(value, dict) and set(value) == {"$task"}:
+        row = _row(db, value["$task"])
+        return str(_folder_of(row)) if row else None
+    if isinstance(value, dict) and set(value) == {"$place"}:
+        checkout, folder = value["$place"]
+        return str(Path(db.one("SELECT path FROM checkouts WHERE uid = ?", (checkout,))["path"]) / folder)
+    return value
+
+
+def _with(entry, name, turn):
+    """`entry` with its key `name` turned by `turn`, as it is when it has none."""
+    return {**entry, name: turn(entry[name])} if isinstance(entry, dict) and name in entry else entry
+
+
+# ---------- the rows of a task ----------
+
+def _attrs(db, owner):
+    return {r["name"]: _loads(r["value"])
+            for r in db.all("SELECT name, value FROM attrs WHERE owner_uid = ? ORDER BY name", (owner,))}
+
+
+def _set_attr(db, owner, name, value):
+    where = {"owner_uid": owner, "name": name}
+    old = db.one("SELECT value FROM attrs WHERE owner_uid = ? AND name = ?", (owner, name))
+    if value is _MISSING:
+        _delete(db, "attrs", where)
+    elif not old:
+        _insert(db, "attrs", {**where, "value": _json(value)})
+    elif not _same(_loads(old["value"]), value):
+        _update(db, "attrs", where, {"value": _json(value)})
+
+
+def _load(db, row):
+    """The state of a task row, as today's dict."""
+    found = _attrs(db, row["uid"])
+    for name in _COLUMNS:
+        if row[name] is not None:
+            found[name] = row[name]
+    if row["parent_uid"]:
+        found["parent"] = _deref(db, {"$task": row["parent_uid"]})
+    elif "parent" in found:
+        found["parent"] = _deref(db, found["parent"])
+    items = {}
+    for r in db.all("SELECT kind, item_key, value FROM task_items WHERE task_uid = ? ORDER BY position", (row["uid"],)):
+        items.setdefault(r["kind"], []).append((r["item_key"], _loads(r["value"])))
+    for name in _ITEMS:
+        shape = found.get(name)
+        if shape in ({"$items": "list"}, {"$items": "dict"}):
+            entries = items.get(name, [])
+            if name == "children":
+                entries = [(k, _with(v, "folder", lambda f: _deref(db, f))) for k, v in entries]
+            found[name] = dict(entries) if shape["$items"] == "dict" else [v for _, v in entries]
+    usual = list(new_state("", "", "", "", ""))
+    state = TaskState((k, found[k]) for k in [*usual, *sorted(set(found) - set(usual))] if k in found)
+    state.written = tempo_db.epoch_seconds(row["written_at"]) if row["written_at"] else None
+    return state
+
+
+def _write_items(db, uid, folder, kind, old, new):
+    """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
+    def stored(value):
+        if kind == "children":
+            value = _with(value, "folder", lambda f: _ref(db, f, folder))
+        return _json(value)
+
+    rows = db.all("SELECT item_key, position FROM task_items WHERE task_uid = ? AND kind = ? ORDER BY position",
+                  (uid, kind))
+
+    def where(key):
+        return {"task_uid": uid, "kind": kind, "item_key": key}
+
+    def add(key, position, value):
+        _insert(db, "task_items", {**where(key), "position": position, "value": stored(value)})
+
+    if isinstance(new, dict):
+        before = old if isinstance(old, dict) else {}
+        known = {r["item_key"] for r in rows}
+        for key in known - set(new):
+            _delete(db, "task_items", where(key))
+        last = max((r["position"] for r in rows), default=-1)
+        for key, value in new.items():
+            if key not in known:
+                last += 1
+                add(key, last, value)
+            elif not _same(before.get(key, _MISSING), value):
+                _update(db, "task_items", where(key), {"value": stored(value)})
+        return
+    before = old if isinstance(old, list) else []
+    after = new if isinstance(new, list) else []
+    texts = [[json.dumps(x, sort_keys=True) for x in entries] for entries in (before, after)]
+    pairs = [None] * len(after)  # the row each new entry takes, and whether its value stays
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+        for i, j in zip(range(i1, i2), range(j1, j2)):
+            pairs[j] = rows[i], tag == "equal"
+    taken = {p[0]["item_key"] for p in pairs if p}
+    for row in rows:
+        if row["item_key"] not in taken:
+            _delete(db, "task_items", where(row["item_key"]))
+    number = max((int(r["item_key"]) for r in rows if r["item_key"].isdigit()), default=-1)
+    position = -1
+    for value, pair in zip(after, pairs):
+        if not pair:
+            number, position = number + 1, position + 1
+            add(str(number), position, value)
+            continue
+        row, stays = pair
+        position = max(row["position"], position + 1)
+        changes = {} if stays else {"value": stored(value)}
+        if position != row["position"]:
+            changes["position"] = position
+        if changes:
+            _update(db, "task_items", where(row["item_key"]), changes)
+
+
+def _apply(db, uid, folder, old, new):
+    """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
+    differs)."""
+    columns, differs = {}, False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if name in _ITEMS:
+            shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
+                      for x in (a, b)]
+            _write_items(db, uid, folder, name, a, b)
+            _set_attr(db, uid, name, shapes[1])
+        elif name in _COLUMNS:
+            fits = type(b) is _COLUMNS[name]
+            columns[name] = b if fits else None
+            _set_attr(db, uid, name, _MISSING if fits else b)
+        elif name == "parent":
+            ref = b if b is _MISSING else _ref(db, b, folder)
+            task = isinstance(ref, dict) and "$task" in ref
+            columns["parent_uid"] = ref["$task"] if task else None
+            _set_attr(db, uid, name, _MISSING if task else ref)
+        else:
+            _set_attr(db, uid, name, b)
+            if name == "fleet":
+                fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                               (_machine(db), str(b))) if isinstance(b, str) else None
+                columns["fleet_uid"] = fleet["uid"] if fleet else None
+    return columns, differs
+
+
+def _plain(state):
+    """A state as JSON gives it back, so that a tuple equals a list."""
+    copy = TaskState(json.loads(_json(state)))
+    copy.written = getattr(state, "written", None)
+    return copy
+
+
+def _add_event(db, uid, event):
+    last = db.one("SELECT MAX(position) AS n FROM events WHERE task_uid = ?", (uid,))["n"]
+    at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    _insert(db, "events", {"task_uid": uid, "position": 0 if last is None else last + 1,
+                           "value": _json({"at": at, **event})})
+
+
+# ---------- task state ----------
+
+def read(dir):
+    """The state of the task in `dir`, or None when the folder is no task, or is claimed and has no state yet."""
+    if _old("tasks"):
+        return _file_read(dir)
+    _, row = _locate(dir)
+    if not row:
+        return None
+    with _backend().read() as db:
+        row = _row(db, row["uid"])
+        return None if row["status"] == CLAIMED else _load(db, row)
+
+
+def is_task(dir):
+    """Whether `dir` has a state, also one that cannot be read."""
+    if _old("tasks"):
+        try:  # never `exists`: a folder that may not be entered is not a folder that is gone
+            os.stat(Path(dir) / "state.json")
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        return True
+    _, row = _locate(dir)
+    if not row:
+        return False
+    with _backend().read() as db:
+        return _row(db, row["uid"])["status"] != CLAIMED
+
+
+def create(dir, state, event=None):
+    """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
+    and nothing written, when the folder holds a task already."""
+    if _old("tasks"):
+        return _file_create(dir, state, event)
+    p, row = _locate(dir)
+    if row and row["status"] != CLAIMED:
+        return None
+    holder, folder, p = _place(p)
+    key = _key_for(holder)
+    with _backend().read() as db:
+        old = _row_at(db, holder, folder)
+    # the row of a task that is gone from here: its folder deleted, or deleted and made again
+    deleted = old["uid"] if old and (not p.is_dir() or not _holds(old, _read_marker(p))) else None
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise StoreError(f"{p}: {e}") from e
+    new = _plain(state)
+    with _backend().write() as db:
+        here = _row_at(db, holder, folder)
+        if here and here["uid"] == deleted:
+            _update(db, "tasks", {"uid": deleted}, {"replaced_at": _stamp()})
+            here = None
+        if here and here["status"] != CLAIMED:
+            return None
+        made = not here
+        if here:
+            uid, old, checkout = here["uid"], _load(db, here), here["checkout_uid"]
+        else:
+            uid, old, checkout = _uid(), {}, _checkout(db, holder, key)
+            _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": folder, "label": p.name})
+        columns, _ = _apply(db, uid, p, old, new)
+        written = _stamp()
+        _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
+        _claim_refs(db, uid, checkout, folder)
+        if event is not None:
+            _add_event(db, uid, event)
+    _write_marker(p, uid)
+    _confirm({"uid": uid, "marked_at": None})
+    new.written = tempo_db.epoch_seconds(written)
+    return new
+
+
+def change(dir, fn, event=None):
+    """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
+    that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
+    is only claimed."""
+    if _old("tasks"):
+        return _file_change(dir, fn, event)
+    p, row = _locate(dir)
+    if not row or row["status"] == CLAIMED:
+        return None
+    with _backend().write() as db:
+        row = _row(db, row["uid"])
+        old = _load(db, row)
+        new = _plain(old)
+        if fn(new) is False:
+            return old
+        new = _plain(new)
+        columns, differs = _apply(db, row["uid"], p, old, new)
+        if differs:
+            written = _stamp()
+            _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": written})
+            new.written = tempo_db.epoch_seconds(written)
+        if event is not None:
+            _add_event(db, row["uid"], event)
+    return new
+
+
+def events(dir):
+    if _old("tasks"):
+        return _file_events(dir)
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def add_event(dir, /, **fields):
+    if _old("tasks"):
+        _file_add_event(dir, fields)
+        return
+    _, row = _locate(dir)
+    if row:
+        with _backend().write() as db:
+            _add_event(db, row["uid"], fields)
+
+
+def touched(dir, procs=False):
+    """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
+    if _old("tasks"):
+        return _file_touched(dir, procs)
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        times = [_row(db, row["uid"])["written_at"]]
+        for table in ("events", "procs") if procs else ("events",):
+            times.append(db.one(f"SELECT MAX(updated_at) AS t FROM {table} WHERE task_uid = ?", (row["uid"],))["t"])
+    return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
+
+
+def _in_place(row):
+    """Whether the folder recorded for the task `row` is there and still its own."""
+    folder = _folder_of(row)
+    return folder.is_dir() and _holds(row, _read_marker(folder))
+
+
+def _rows_in_use(db):
+    return db.all(_TASK_ROW + "WHERE c.machine_id = ? AND t.replaced_at IS NULL ORDER BY c.path, t.folder",
+                  (_machine(db),))
+
+
+def _find_moved(holder, archive):
+    """Locate each Marker under the checkout `holder` whose row is elsewhere, so that a list shows that task where it
+    is. `archive`: look in .tempo/archive too."""
+    for pattern in ("*/" + MARKER, *(("archive/*/" + MARKER,) if archive else ())):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            folder = found.parent
+            marker = _read_marker(folder)
+            if not marker:
+                continue
+            with _backend().read() as db:
+                row = _row(db, marker)
+            if row and not row["replaced_at"] and row["path"] == str(holder) \
+                    and row["folder"] == folder.relative_to(holder).as_posix():
+                continue
+            try:
+                _locate(folder)
+            except NotThisFolder:
+                pass
+
+
+def tasks(checkout=None, unreadable=None):
+    """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
+    the archived ones left out. A task found moved has its new place recorded first. `unreadable`: a list that gets
+    (folder, error) for each state of an old file that cannot be read; without it those are left out."""
+    if _old("tasks"):
+        return _file_tasks(checkout, unreadable)
+    only = None if checkout is None else str(Path(checkout).expanduser().resolve())
+    if only:
+        _follow_checkout(Path(only))
+    with _backend().read() as db:
+        rows = _rows_in_use(db)
+        known = only and db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), only))
+    if only:
+        here = [r for r in rows if r["path"] == only]
+        _find_moved(Path(only), not known or not all(map(_in_place, here)))
+    else:
+        for path in sorted({r["path"] for r in rows if not _in_place(r)}):
+            _find_moved(Path(path), True)
+    with _backend().read() as db:
+        return [(_folder_of(row), _load(db, row)) for row in _rows_in_use(db)
+                if row["status"] != CLAIMED and only in (None, row["path"]) and not row["folder"].startswith(_ARCHIVE)
+                and _in_place(row)]
+
+
+# ---------- processes ----------
+
+def _proc_rows(db, uid):
+    return db.all("SELECT uid, position, value FROM procs WHERE task_uid = ? ORDER BY position", (uid,))
+
+
+def procs(dir):
+    """The process rows of a task, as procs.json holds them and in its order."""
+    if _old("tasks"):
+        return _file_procs(dir)
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"]) for r in _proc_rows(db, row["uid"])]
+
+
+def change_procs(dir, fn):
+    """fn(rows) edits the list of process rows and its dicts in place (returning False writes nothing). A row it was
+    given that is still in the list is updated, a new dict is inserted, one taken out is deleted. Returns the rows, or
+    None when the folder is no task."""
+    if _old("tasks"):
+        return _file_change_procs(dir, fn)
+    _, task = _locate(dir)
+    if not task:
+        return None
+    with _backend().write() as db:
+        stored = _proc_rows(db, task["uid"])
+        rows = [_loads(r["value"]) for r in stored]
+        given = {id(value): (r, value) for r, value in zip(stored, rows)}
+        if fn(rows) is False:
+            return [_loads(r["value"]) for r in stored]
+        position, kept, wrote = -1, set(), False
+        for value in rows:
+            old = None if id(value) in kept or id(value) not in given else given[id(value)][0]
+            position = max(old["position"], position + 1) if old else position + 1
+            pid = value.get("pid")
+            columns = {"label": value.get("label"), "pid": pid if isinstance(pid, int) else 0,
+                       "start_token": None if value.get("start") is None else str(value["start"]),
+                       "position": position, "value": _json(value)}
+            if not old:
+                _insert(db, "procs", {"uid": _uid(), "task_uid": task["uid"], **columns})
+                wrote = True
+                continue
+            kept.add(id(value))
+            if old["position"] != position or not _same(_loads(old["value"]), value):
+                _update(db, "procs", {"uid": old["uid"]}, columns)
+                wrote = True
+        for key, (r, _) in given.items():
+            if key not in kept:
+                _delete(db, "procs", {"uid": r["uid"]})
+                wrote = True
+        if wrote:  # the Change number; the state itself was not written
+            _update(db, "tasks", {"uid": task["uid"]}, {})
+    return rows
+
+
+def sessions():
+    """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
+    with tempo_procs.alive(pid, start, tempo_procs.start_table([pid]))."""
+    if _old("tasks"):
+        return _file_sessions()
+    out = []
+    with _backend().read() as db:
+        for s in db.all("SELECT uid, pid, start_token, plugin_version, level FROM sessions "
+                        "WHERE machine_id = ? AND ended_at IS NULL ORDER BY pid", (_machine(db),)):
+            found = db.all(_TASK_ROW + "JOIN session_tasks s ON s.task_uid = t.uid WHERE s.session_uid = ? "
+                           "AND t.replaced_at IS NULL ORDER BY s.updated_at", (s["uid"],))
+            out.append({"pid": s["pid"], "start": s["start_token"], "version": s["plugin_version"],
+                        "level": s["level"], "dirs": [str(_folder_of(r)) for r in found]})
+    return out
+
+
+def _plugin_version():
+    try:
+        manifest = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"
+        return json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def register(dir, owner):
+    """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
+    new to the store, or the session's row was marked ended."""
+    if _old("tasks"):
+        _file_register(dir, owner)
+        return
+    if not owner or owner <= 0:
+        return
+    _, task = _locate(dir)
+    if not task:
+        return
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start")
+
+    def known(db):
+        found = db.all("SELECT uid, start_token, ended_at FROM sessions WHERE machine_id = ? AND pid = ?",
+                       (_machine(db), owner))
+        row = next((s for s in found if s["start_token"] == start), None)
+        linked = row and db.one("SELECT task_uid FROM session_tasks WHERE session_uid = ? AND task_uid = ?",
+                                (row["uid"], task["uid"]))
+        return row, linked
+
+    with _backend().read() as db:
+        row, linked = known(db)
+    if row and linked and not row["ended_at"]:
+        return
+    with _backend().write() as db:
+        row, linked = known(db)
+        uid = row["uid"] if row else _uid()
+        if not row:
+            _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
+                                     "plugin_version": _plugin_version(), "level": LEVEL})
+        elif row["ended_at"]:
+            _update(db, "sessions", {"uid": uid}, {"ended_at": None})
+        if not linked:
+            _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task["uid"]})
+
+
+# ---------- records ----------
+
+_OWN_ROWS = ("fleet", "campaign")  # their keys are used again: the old row stays, marked replaced
+_NUMBERED = ("ledger", "held")
+
+
+def _kind(kind):
+    spec = KINDS.get(kind)
+    if not spec or not spec.exported:
+        raise ValueError(f"no record kind {kind!r}")
+    return spec
+
+
+def _gate(kind, key):
+    """(spec, group) of the record `key` of a kind."""
+    spec = _kind(kind)
+    group = spec.group
+    if group is None:  # a watcher: the key says whose it is
+        group = key.split(":", 1)[0]
+        if group not in ("fleet", "campaign"):
+            raise ValueError(f"a watcher's key starts with fleet or campaign, not {key!r}")
+    return spec, group
+
+
+def _files(kind, group):
+    """Whether the kind's records of `group` are read from the old files. Raises for a group that is not switched and
+    whose kind has no old side."""
+    if not _old(group):
+        return False
+    if kind not in _FILE_KINDS:
+        _store(group)
+    return True
+
+
+def _where(kind, key):
+    """The columns of the key `key`, None when it cannot name a row. A wait's is its folder's task."""
+    spec = KINDS[kind]
+    if kind == "wait":
+        _, task = _locate(key)
+        return {"task_uid": task["uid"]} if task else None
+    if spec.keys == ("position",):
+        return {"position": int(key)} if key.isdigit() else None
+    if len(spec.keys) == 1:
+        return {spec.keys[0]: key}
+    parts = key.split("/", 1)
+    return dict(zip(spec.keys, parts)) if len(parts) == 2 else None
+
+
+def _rows_of(db, kind, where=None):
+    """[(key, uid, record)] of this machine's rows of a kind, those that match `where`."""
+    spec = KINDS[kind]
+    wanted = {"machine_id": _machine(db), **(where or {})}
+    found = " AND ".join(f"t.{name} = ?" for name in wanted)
+    if kind in _OWN_ROWS:
+        rows = db.all(f"SELECT t.uid, t.{spec.keys[0]} FROM {spec.table} t WHERE {found} AND t.replaced_at IS NULL "
+                      f"ORDER BY t.{spec.keys[0]}", tuple(wanted.values()))
+        return [(r[spec.keys[0]], r["uid"], _load_own(db, kind, r["uid"])) for r in rows]
+    if kind == "wait":
+        out = {}
+        for r in db.all(f"SELECT t.uid, t.task_uid, t.value FROM waits t JOIN tasks k ON k.uid = t.task_uid "
+                        f"WHERE {found} AND k.replaced_at IS NULL ORDER BY t.updated_at", tuple(wanted.values())):
+            folder = _folder_of(_row(db, r["task_uid"]))
+            if folder.is_dir() and _holds(_row(db, r["task_uid"]), _read_marker(folder)):
+                out[str(folder)] = r["uid"], _with(_loads(r["value"]), "dir", lambda f: _deref(db, f))
+        return [(key, *out[key]) for key in sorted(out)]
+    order = ", ".join(f"t.{name}" for name in spec.keys)
+    rows = db.all(f"SELECT t.uid, t.value, {order} FROM {spec.table} t WHERE {found} ORDER BY {order}",
+                  tuple(wanted.values()))
+    return [("/".join(str(r[name]) for name in spec.keys), r["uid"],
+             None if r["value"] is None else _loads(r["value"])) for r in rows]
+
+
+def _load_own(db, kind, uid):
+    """A fleet or campaign record, which is one attribute per key."""
+    rec = _attrs(db, uid)
+    if kind == "fleet":
+        return _with(rec, "task_dir", lambda f: _deref(db, f))
+    if rec.get("nodes") == {"$nodes": True}:
+        rec["nodes"] = {r["node_key"]: _with(_loads(r["value"]), "task_dir", lambda f: _deref(db, f)) for r in
+                        db.all("SELECT node_key, value FROM campaign_nodes WHERE campaign_uid = ? ORDER BY position",
+                               (uid,))}
+    return rec
+
+
+def _save_own(db, kind, key, uid, old, new):
+    """Write the keys of a fleet or campaign record that differ; `uid` None makes its row."""
+    spec = KINDS[kind]
+    status = new.get("status" if kind == "fleet" else "state")
+    status = status if isinstance(status, str) else None
+    made = uid is None
+    if made:
+        uid = _uid()
+        _insert(db, spec.table, {"uid": uid, spec.keys[0]: key, "status": status})
+    differs = False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if kind == "fleet" and name == "task_dir" and b is not _MISSING:
+            b = _ref(db, b)
+        if kind == "campaign" and name == "nodes":
+            b = _write_nodes(db, uid, a if isinstance(a, dict) else {}, b)
+        _set_attr(db, uid, name, b)
+    if differs and not made:
+        _update(db, spec.table, {"uid": uid}, {"status": status})
+
+
+def _write_nodes(db, uid, old, new):
+    """Write the nodes that differ, one row each. Returns what stands for `nodes` in the attributes."""
+    after = new if isinstance(new, dict) else {}
+    rows = {r["node_key"]: r["position"]
+            for r in db.all("SELECT node_key, position FROM campaign_nodes WHERE campaign_uid = ?", (uid,))}
+    for key in set(rows) - set(after):
+        _delete(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key})
+    last = max(rows.values(), default=-1)
+    for key, node in after.items():
+        if key in rows and _same(old.get(key, _MISSING), node):
+            continue
+        stored = _with(node, "task_dir", lambda f: _ref(db, f))
+        ref = stored.get("task_dir") if isinstance(stored, dict) else None
+        status = node.get("status") if isinstance(node, dict) else None
+        columns = {"status": status if isinstance(status, str) else None,
+                   "task_uid": ref.get("$task") if isinstance(ref, dict) else None, "value": _json(stored)}
+        if key in rows:
+            _update(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key}, columns)
+        else:
+            last += 1
+            _insert(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key, "position": last, **columns})
+    return {"$nodes": True} if isinstance(new, dict) else new
+
+
+def _count_moves(kind, old, new):
+    """`moves` counts status changes and is never cleared, so a watcher tells a record that moved from one that did
+    not: a fleet record's `status`, a campaign's `state` and each of its nodes' `status`."""
+    def count(before, after, name):
+        changed = bool(before) and before.get(name) != after.get(name)
+        after["moves"] = max(int(before.get("moves") or 0), int(after.get("moves") or 0)) + changed
+
+    if kind == "fleet":
+        count(old, new, "status")
+        return
+    count(old, new, "state")
+    nodes = new.get("nodes")
+    for key, node in (nodes.items() if isinstance(nodes, dict) else ()):
+        count((old.get("nodes") or {}).get(key) or {}, node, "status")
+
+
+def _extra_columns(db, kind, rec):
+    """The columns beside the key and the value."""
+    if kind == "watcher":
+        pid, start = rec.get("pid"), rec.get("start")
+        return {"pid": pid if isinstance(pid, int) else None, "start_token": None if start is None else str(start),
+                "level": LEVEL}
+    if kind == "wait":
+        return {"wait_seq": rec.get("seq") if isinstance(rec.get("seq"), int) else None}
+    if kind == "ledger":
+        fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                       (_machine(db), str(rec.get("key"))))
+        return {"fleet_uid": fleet["uid"] if fleet else None}
+    return {}
+
+
+def _save_value(db, kind, where, uid, old, new):
+    """Write a record that is one value; `uid` None makes its row."""
+    if uid is not None and _same(old, new):
+        return
+    stored = _with(new, "dir", lambda f: _ref(db, f)) if kind == "wait" else new
+    columns = {"value": _json(stored), **_extra_columns(db, kind, new)}
+    if uid is None:
+        _insert(db, KINDS[kind].table, {"uid": _uid(), **where, **columns})
+    else:
+        _update(db, KINDS[kind].table, {"uid": uid}, columns)
+
+
+def records(kind, prefix="", unreadable=None):
+    """{key: record} of this machine's records of a kind whose key starts with `prefix`, the numbered ones in the order
+    of their list, the others by key. A record that cannot be read raises; with a list as `unreadable` it is left out
+    and (key, error) goes there."""
+    spec = _kind(kind)
+    sides = [spec.group] if spec.group else \
+        [side for side in ("fleet", "campaign") if side.startswith(prefix) or prefix.startswith(side)]
+    old = [side for side in sides if _files(kind, side)]
+    found = {}
+    for side in old:
+        found.update(_file_records(kind, side, prefix, unreadable))
+    if len(old) < len(sides):
+        with _backend().read() as db:
+            found.update((key, rec) for key, _, rec in _rows_of(db, kind)
+                         if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
+    return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
+
+
+def record(kind, key):
+    _, group = _gate(kind, key)
+    if _files(kind, group):
+        return _file_record(kind, key)
+    where = _where(kind, key)
+    if where is None:
+        return None
+    with _backend().read() as db:
+        return next((rec for _, _, rec in _rows_of(db, kind, where)), None)
+
+
+def _left_wait(db, folder):
+    """A copy of the newest wait record of a replaced task that had this folder: its receipt is still to be parked."""
+    holder, rel, _ = _place(folder)
+    found = db.one("SELECT w.value FROM waits w JOIN tasks t ON t.uid = w.task_uid JOIN checkouts c "
+                   "ON c.uid = t.checkout_uid WHERE w.machine_id = ? AND c.path = ? AND t.folder = ? "
+                   "AND t.replaced_at IS NOT NULL ORDER BY t.replaced_at DESC, w.updated_at DESC",
+                   (_machine(db), str(holder), rel))
+    return _with(_loads(found["value"]), "dir", lambda f: _deref(db, f)) if found else {}
+
+
+def change_record(kind, key, fn):
+    """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
+    campaign, ledger or held record gives None without a call of fn; any other one is made."""
+    spec, group = _gate(kind, key)
+    if _files(kind, group):
+        return _file_change_record(kind, key, fn)
+    where = _where(kind, key)
+    if where is None:
+        if kind == "wait" or spec.missing == "none":
+            return None
+        raise ValueError(f"no key of a {kind} record: {key!r}")
+    with _backend().write() as db:
+        found = next(iter(_rows_of(db, kind, where)), None)
+        if not found and spec.missing == "none":
+            return None
+        if found:
+            _, uid, old = found
+        else:
+            uid, old = None, _left_wait(db, key) if kind == "wait" else {}
+        rec = json.loads(_json(old if old is not None else {}))
+        if fn(rec) is False:
+            return old
+        rec = json.loads(_json(rec))
+        if kind in _OWN_ROWS:
+            _count_moves(kind, old, rec)
+            _save_own(db, kind, key, uid, old, rec)
+        else:
+            _save_value(db, kind, where, uid, old, rec)
+    return rec
+
+
+def new_record(kind, key, rec):
+    """A new fleet or campaign record under `key`: one that is there is marked replaced and stays."""
+    spec, group = _gate(kind, key)
+    if kind not in _OWN_ROWS:
+        raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
+    new = json.loads(_json(rec))
+    if _files(kind, group):
+        _file_write_record(kind, key, new)
+        return new
+    _count_moves(kind, {}, new)
+    with _backend().write() as db:
+        for _, uid, _old in _rows_of(db, kind, _where(kind, key)):
+            _update(db, spec.table, {"uid": uid}, {"replaced_at": _stamp()})
+        _save_own(db, kind, key, None, {}, new)
+    return new
+
+
+def add_record(kind, rec):
+    """Add a row to the ledger or the held events. Returns its number, the highest of this machine plus one."""
+    spec = _kind(kind)
+    if kind not in _NUMBERED:
+        raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
+    if _files(kind, spec.group):
+        return _file_add_record(rec)
+    with _backend().write() as db:
+        last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
+        number = 1 if last is None else last + 1
+        _save_value(db, kind, {"position": number}, None, {}, json.loads(_json(rec)))
+    return str(number)
+
+
+def forget_record(kind, key):
+    """Delete a record's row; True when there was one. Fleet, campaign and ledger rows are never deleted."""
+    spec, group = _gate(kind, key)
+    if kind in _OWN_ROWS or kind == "ledger":
+        raise ValueError(f"a {kind} record is not deleted")
+    if _files(kind, group):
+        return _file_forget_record(kind, key)
+    where = _where(kind, key)
+    if where is None:
+        return False
+    with _backend().write() as db:
+        return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
+
+
+# ---------- the old files: tasks ----------
+#
+# What the functions above do for a group that is not switched. Names and formats are those the scripts have always
+# written. The paths under the cache come from tempo_procs at each call.
+
+_FILE_KINDS = ("fleet", "campaign", "watcher", "ledger")  # the kinds another script, or a test, reads
+
+
+def _state_text(state):
+    return json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+
+
+def _replace_file(path, text):
+    """Write through a temporary file: the dashboard reads while a task runs, never a half-written file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tempo_os.replace(tmp, path)
+
+
+def _open_within(path, folder):
+    """(descriptor, write time) of the regular file `path` inside `folder`, opened without blocking."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if not os.path.realpath(path).startswith(os.path.join(os.path.realpath(folder), "")):
+            raise OSError(errno.EACCES, "outside the task folder", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info.st_mtime
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def _file_read(dir):
+    folder = Path(dir)
+    path = folder / "state.json"
+    unread = "state.json cannot be read as JSON"
+    written = None
+    try:
+        fd, written = _open_within(path, folder)
+        with open(fd, encoding="utf-8") as f:  # the time and the text come from one open file
+            state = json.loads(f.read())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        raise BadState(path, unread, _mtime(path) if written is None else written) from e
+    except ValueError as e:
+        raise BadState(path, unread, written) from e
+    if not isinstance(state, dict):
+        raise BadState(path, "state.json is not an object", written) from TypeError(type(state).__name__)
+    state = TaskState(state)
+    state.written = written
+    return state
+
+
+def _file_write(folder, state, event):
+    path = folder / "state.json"
+    _replace_file(path, _state_text(state))
+    state.written = _mtime(path)
+    if event is not None:
+        _file_add_event(folder, event)
+    return state
+
+
+def _file_create(dir, state, event):
+    folder = Path(dir)
+    if is_task(folder):
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    return _file_write(folder, _plain(state), event)
+
+
+def _file_change(dir, fn, event):
+    folder = Path(dir)
+    if _file_read(folder) is None:  # raises before a lock file is made
+        return None
+    with open(folder / ".state.lock", "w", encoding="utf-8") as lock:
+        tempo_os.lock(lock)
+        old = _file_read(folder)
+        if old is None:
+            return None
+        new = _plain(old)
+        if fn(new) is False:
+            return old
+        return _file_write(folder, _plain(new), event)
+
+
+def _file_events(dir):
+    folder = Path(dir)
+    try:
+        fd, _ = _open_within(folder / "events.jsonl", folder)
+        with open(fd, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            out.append(event)
+    return out
+
+
+def _file_add_event(dir, fields):
+    """Append one line to <task>/events.jsonl. Never raises, never creates the folder."""
+    try:
+        if Path(dir).is_dir():
+            at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+            line = json.dumps({"at": at, **fields}, ensure_ascii=False) + "\n"
+            with open(Path(dir) / "events.jsonl", "a", encoding="utf-8") as f:
+                f.write(line)  # one write: lines from parallel commands never interleave
+    except Exception:
+        pass
+
+
+def _file_touched(dir, procs):
+    names = ("state.json", "events.jsonl", "procs.json") if procs else ("state.json", "events.jsonl")
+    return max((t for t in (_mtime(Path(dir) / name) for name in names) if t is not None), default=0.0)
+
+
+def _registered_folders():
+    out = []
+    for f in sorted(tempo_procs.REGISTRY.glob("*.json")) if tempo_procs.REGISTRY.exists() else []:
+        try:
+            folder = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not (folder.parent.name == "archive" and folder.parent.parent.name == ".tempo"):
+            out.append(folder)
+    return out
+
+
+def _file_tasks(checkout, unreadable):
+    if checkout is None:
+        folders = _registered_folders()
+    else:
+        folders = sorted((p.parent for p in (Path(checkout) / ".tempo").glob("*/state.json")), key=lambda p: p.name)
+    out = []
+    for folder in folders:
+        try:
+            state = _file_read(folder)
+        except BadState as e:
+            if unreadable is not None:
+                unreadable.append((folder, e))
+            continue
+        if state is not None:
+            out.append((folder, state))
+    return out
+
+
+def _file_procs(dir):
+    try:
+        return json.loads((Path(dir) / "procs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def _file_change_procs(dir, fn):
+    with tempo_procs.ledger_lock(dir):  # raises OSError for a folder that is not there
+        rows = _file_procs(dir)
+        if fn(rows) is False:
+            return _file_procs(dir)
+        tempo_procs._write(Path(dir) / "procs.json", json.dumps(rows, indent=1))
+    return rows
+
+
+def _file_sessions():
+    out = []
+    for f in sorted(tempo_procs.SESSIONS.glob("*.json")) if tempo_procs.SESSIONS.exists() else []:
+        if not f.stem.isdigit():
+            continue
+        try:
+            dirs = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(dirs, list) and all(isinstance(x, str) for x in dirs):
+            out.append({"pid": int(f.stem), "start": None, "version": None, "level": None, "dirs": dirs})
+    return out
+
+
+def _file_register(dir, owner):
+    """Map the tag back to the folder, and the owning session to its tasks. Cheap; called often."""
+    d = Path(dir).resolve()
+    try:
+        tempo_procs.REGISTRY.mkdir(parents=True, exist_ok=True)
+        tempo_procs._write(tempo_procs.REGISTRY / f"{tempo_procs.tag(d)}.json",
+                           json.dumps({"dir": str(d), "task": d.name}))
+        if owner:
+            tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
+            f = tempo_procs.SESSIONS / f"{owner}.json"
+            try:
+                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+            except ValueError:
+                cur = []  # an older, non-atomic writer left it half written
+            if str(d) not in cur:
+                tempo_procs._write(f, json.dumps(cur + [str(d)]))
+    except OSError:
+        pass
+
+
+# ---------- the old files: records ----------
+
+def _record_folder(side):
+    return tempo_procs.HOME_CACHE / ("campaigns" if side == "campaign" else "fleet")
+
+
+def _record_path(kind, key):
+    if kind == "fleet":
+        return _record_folder("fleet") / f"{key}.json"
+    if kind == "campaign":
+        return _record_folder("campaign") / key / "campaign.json"
+    side, _, middle = key.partition(":")  # a watcher
+    return _record_folder(side) / (f"watcher.{middle}.state" if middle else "watcher.state")
+
+
+def _record_value(path):
+    """The object the file holds, None when there is no file. Raises BadRecord when it cannot be read."""
+    try:
+        text = tempo_os.read_text(path)
+        if text is None:
+            return None
+        rec = json.loads(text)
+        if not isinstance(rec, dict):
+            raise TypeError(f"{type(rec).__name__}, not an object")
+    except tempo_os.Unreadable as e:
+        raise BadRecord(str(e)) from (e.__cause__ or e)
+    except (ValueError, TypeError) as e:
+        raise BadRecord(f"{path}: {e}") from e
+    return rec
+
+
+def _record_keys(kind, side):
+    """[(key, file)] of a kind's records on one side."""
+    folder = _record_folder(side)
+    if kind == "fleet":
+        return [(f.stem, f) for f in folder.glob("*.json")]
+    if kind == "campaign":
+        return [(f.parent.name, f) for f in folder.glob("*/campaign.json")]
+    out = [(side, folder / "watcher.state")] if (folder / "watcher.state").exists() else []
+    return out + [(f"{side}:{f.name[len('watcher.'):-len('.state')]}", f) for f in folder.glob("watcher.*.state")
+                  if f.name != "watcher.state"]
+
+
+def _ledger_rows():
+    """{number: row} of the fleet ledger, each row by the names of its header line."""
+    path = _record_folder("fleet") / "ledger.tsv"
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {str(n): row for n, row in enumerate(csv.DictReader(f, delimiter="\t"), 1)}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise BadRecord(f"{path}: {e}") from e
+
+
+def _file_records(kind, side, prefix, unreadable):
+    found = {}
+    if kind == "ledger":
+        try:
+            return {key: row for key, row in _ledger_rows().items() if key.startswith(prefix)}
+        except BadRecord as e:
+            if unreadable is None:
+                raise
+            unreadable.append(("", e))
+            return found
+    for key, path in sorted(_record_keys(kind, side)):
+        if not key.startswith(prefix):
+            continue
+        try:
+            rec = _record_value(path)
+        except BadRecord as e:
+            if unreadable is None:
+                raise
+            unreadable.append((key, e))
+            continue
+        if rec is not None:
+            found[key] = rec
+    return found
+
+
+def _file_record(kind, key):
+    return _ledger_rows().get(key) if kind == "ledger" else _record_value(_record_path(kind, key))
+
+
+def _file_write_record(kind, key, rec):
+    path = _record_path(kind, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(rec) if kind == "watcher" else json.dumps(rec, indent=1, sort_keys=True)
+    _replace_file(path, text)
+
+
+@contextlib.contextmanager
+def _record_lock(kind, key):
+    """The lock file the record's own script holds from a read to its write; a watcher memory and the ledger's rows
+    have their own."""
+    if kind == "watcher":
+        yield
+        return
+    path = {"fleet": _record_folder("fleet") / f"{key}.lock", "campaign": _record_folder("campaign") / key / "campaign.lock",
+            "ledger": _record_folder("fleet") / "ledger.lock"}[kind]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as f:
+        tempo_os.lock(f)
+        yield
+
+
+def _write_ledger(rows):
+    import tempo_fleet  # only here: it imports more than a state command needs
+    names = tempo_fleet.LEDGER_HEAD.rstrip("\n").split("\t")
+    lines = ["\t".join(str(row.get(n) or "").replace("\t", " ") for n in names) + "\n" for row in rows]
+    _replace_file(_record_folder("fleet") / "ledger.tsv", tempo_fleet.LEDGER_HEAD + "".join(lines))
+
+
+def _file_add_record(rec):
+    with _record_lock("ledger", ""):
+        rows = list(_ledger_rows().values())
+        _write_ledger(rows + [rec])
+    return str(len(rows) + 1)
+
+
+def _file_change_record(kind, key, fn):
+    if kind in _OWN_ROWS and _file_record(kind, key) is None:  # nothing to lock, and no folder is made
+        return None
+    with _record_lock(kind, key):
+        old = _file_record(kind, key)
+        if old is None and KINDS[kind].missing == "none":
+            return None
+        rec = json.loads(_json(old or {}))
+        if fn(rec) is False:
+            return old
+        if kind == "ledger":
+            rows = _ledger_rows()
+            rows[key] = rec
+            _write_ledger(rows.values())
+        else:
+            _file_write_record(kind, key, rec)
+    return rec
+
+
+def _file_forget_record(kind, key):
+    try:
+        _record_path(kind, key).unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+# ---------- leases ----------
+
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+_LEASE_GROUPS = {"heavy": "run", "run": "run", "claims": "run", "ledger": "run", "hold": "notify",
+                 "fleet-slots": "fleet", "fleet-watch": "fleet", "campaign-watch": "campaign",
+                 "campaign-stop": "campaign"}
+
+
+def _lease_backend(name):
+    if not _LEASE.fullmatch(name):
+        raise ValueError(f"no lease name {name!r}")
+    head = name.split(":", 1)[0]
+    _store(_LEASE_GROUPS[head])
+    return _backend(leases=head in ("heavy", "run"))  # the run leases have a place of their own
+
+
+def _runs(pid, start, seen):
+    """Whether the holder still runs. `seen` keeps the listing, so that processes are listed every 2 s at most. One that
+    runs and cannot be listed counts as running."""
+    if not tempo_os.alive(pid):
+        return False
+    if start is None:
+        return True
+    at, table = seen.get(pid, (None, None))
+    if at is None or time.monotonic() - at >= 2:
+        table = tempo_procs.start_table([pid])
+        seen[pid] = time.monotonic(), table
+    return pid not in table or tempo_procs.alive(pid, start, table)
+
+
+def _holder(db, name):
+    return db.one("SELECT uid, pid, start_token, updated_at FROM leases WHERE machine_id = ? AND name = ?",
+                  (_machine(db), name))
+
+
+def _take(backend, name, start, seen):
+    """The uid of the lease row when `name` is now this process's, else None."""
+    with backend.read() as db:
+        judged = _holder(db, name)
+    if judged and _runs(judged["pid"], judged["start_token"], seen):
+        return None
+    uid = _uid()
+    with backend.write() as db:
+        row = _holder(db, name)
+        if (row and row["uid"]) != (judged and judged["uid"]):
+            return None  # it is not the holder that was judged
+        columns = {"uid": uid, "pid": os.getpid(), "start_token": start}
+        if row:
+            _update(db, "leases", {"uid": row["uid"]}, columns)
+        else:
+            _insert(db, "leases", {**columns, "name": name})
+    return uid
+
+
+@contextlib.contextmanager
+def lease(name, wait=None):
+    """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it."""
+    backend = _lease_backend(name)
+    start = tempo_procs.start_table([os.getpid()]).get(os.getpid(), {}).get("start")
+    end = None if wait is None else time.monotonic() + wait
+    seen = {}
+    while True:
+        uid = _take(backend, name, start, seen)
+        if uid or (end is not None and time.monotonic() >= end):
+            break
+        time.sleep(0.5 if end is None else min(0.5, max(end - time.monotonic(), 0)))
+    try:
+        yield uid is not None
+    finally:
+        if uid:
+            with backend.write() as db:
+                # nothing when another process has taken it over
+                _delete(db, "leases", {"machine_id": _machine(db), "uid": uid})
+
+
+def leased(name):
+    """{"name", "pid", "start", "at"} of the lease's live holder on this machine, else None."""
+    with _lease_backend(name).read() as db:
+        row = _holder(db, name)
+    if not row or not _runs(row["pid"], row["start_token"], {}):
+        return None
+    return {"name": name, "pid": row["pid"], "start": row["start_token"],
+            "at": tempo_db.epoch_seconds(row["updated_at"])}
+
+
+# ---------- the db group: the store as a whole ----------
+#
+# These commands use the store, whatever STORE_GROUPS says.
+
+EXPORT_FORMAT = "tempo-export"
+
+
+class _Stop(Exception):
+    """A db command that ends without doing its work: what to say, and the exit code."""
+
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def _newer(db, location):
+    """Refuse a store with tables or columns this plugin does not know: it would leave them out."""
+    version = db.one("SELECT version FROM schema_info WHERE id = 1")["version"]
+    if version > tempo_db.SCHEMA:
+        raise _Stop(f"REFUSED: {location}: the store is at schema {version} and this TEMPO knows schema "
+                    f"{tempo_db.SCHEMA}: update TEMPO", 5)
+    return version
+
+
+def db_status(a):
+    found = _backend().status()
+    print(f"STORE: {tempo_db.shown(found['location'])}")
+    if not found["exists"]:
+        print("  there is no store yet: the first write makes it")
+    print(f"SCHEMA: version {found['version']}, min_plugin {found['min_plugin']}; this TEMPO knows schema "
+          f"{tempo_db.SCHEMA}")
+    print(f"JOURNAL: {found['journal_mode'] or '-'}, WAL size {found['wal_size']} bytes")
+    print(f"PYTHON: {found['interpreter']}, SQLite {found['sqlite']}")
+
+
+def db_export(a):
+    store = _backend()
+    found = store.status()
+    if not found["exists"]:
+        raise _Stop(f"REFUSED: there is no store at {found['location']}: nothing to export")
+    out = Path(os.path.abspath(os.path.expanduser(a.file)))
+    own = {os.path.realpath(found["location"] + suffix) for suffix in ("", "-wal", "-shm", ".making")}
+    if os.path.realpath(out) in own:
+        raise _Stop(f"REFUSED: {out} is the store itself")
+    if tempo_db.kept_by_sqlite(out):
+        raise _Stop(f"REFUSED: {out}: {tempo_db.SQLITE_NAMES}: name another file")
+    met = tempo_db.machine_file_met(out)
+    if met:
+        raise _Stop(f"REFUSED: {out}: {met}: name another file")
+    existed = os.path.lexists(out)
+    counts, lines = {}, []
+    with store.read() as db:  # one snapshot
+        version = _newer(db, found["location"])
+        machine = _machine(db)
+        for table, spec in tempo_db.TABLES.items():
+            rows = db.all(f"SELECT * FROM {table} ORDER BY {', '.join(spec.key)}")
+            counts[table] = len(rows)
+            lines += [_json({"table": table, "row": row}) for row in rows]
+    header = {"format": EXPORT_FORMAT, "schema": version, "machine_id": machine, "time": _stamp(), "rows": counts}
+    part = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with open(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write("".join(line + "\n" for line in (_json(header), *lines)))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(part, 0o600)
+            tempo_db._at("export-written")
+            now = store.status()["location"]  # the store may have moved to the output's path meanwhile
+            if os.path.realpath(out) in {os.path.realpath(now + suffix) for suffix in ("", "-wal", "-shm", ".making")}:
+                raise _Stop(f"REFUSED: {out} is the store itself")
+            _put_export(part, out, existed)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+    except OSError as e:
+        raise _Stop(f"REFUSED: {out}: {e}") from e
+    print(f"EXPORTED: {len(lines)} rows of {tempo_db.shown(found['location'])} to {out}")
+
+
+def _put_export(part, out, existed):
+    """Put the written export in place. Of the files that are there, only an earlier export is replaced; one that was
+    not there at the start is never replaced."""
+    if existed:
+        refused = f"REFUSED: {out} is no earlier export, so it is not replaced: name another file"
+        try:
+            if not stat.S_ISREG(os.stat(out).st_mode):  # a pipe would hold the read up for good
+                raise _Stop(refused)
+            with open(out, "rb") as f:
+                header = json.loads(f.readline(65536))
+        except FileNotFoundError:
+            existed = False  # it is gone by now
+        except (OSError, ValueError, RecursionError) as e:
+            raise _Stop(refused) from e
+        else:
+            if not isinstance(header, dict) or header.get("format") != EXPORT_FORMAT:
+                raise _Stop(refused)
+    if not existed:
+        try:
+            os.link(part, out)  # unlike a rename, it never replaces a file that came there meanwhile
+            return
+        except FileExistsError:
+            pass
+        except OSError:  # a file system without hard links
+            if not os.path.lexists(out):
+                tempo_os.replace(part, out)
+                return
+        raise _Stop(f"REFUSED: {out}: a file came there meanwhile")
+    tempo_os.replace(part, out)
+
+
+def _load_refused(file, reasons):
+    shown = [f"- {r}" for r in reasons[:10]]
+    if len(reasons) > 10:
+        shown.append(f"and {len(reasons) - 10} more")
+    return _Stop("\n".join([f"REFUSED: {file} is not loaded, nothing changed:", *shown]))
+
+
+def _storable(value):
+    """Whether a value of an export is one a column can hold."""
+    if type(value) is int:
+        return -2 ** 63 <= value < 2 ** 63
+    if type(value) is str:
+        return not any("\ud800" <= c <= "\udfff" for c in value)
+    return value is None or type(value) is float
+
+
+def _read_export(file):
+    """{table: rows} of an export file, checked as a whole before anything is read from or written to the store."""
+    try:
+        text = Path(file).expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise _load_refused(file, [f"it cannot be read: {e}"]) from e
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    foreign = _load_refused(file, ["it is not an export of `db export`"])
+    try:
+        header = json.loads(lines[0])
+        if header["format"] != EXPORT_FORMAT or type(header["schema"]) is not int:
+            raise foreign
+        counts = {table: int(n) for table, n in header["rows"].items()}
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as e:
+        raise foreign from e
+    if header["schema"] > tempo_db.SCHEMA:
+        raise _load_refused(file, [f"it has a newer schema ({header['schema']}) than this TEMPO knows "
+                                   f"({tempo_db.SCHEMA}): update TEMPO"])
+    if set(counts) - set(tempo_db.TABLES):
+        raise foreign
+    expected = sum(counts.values())
+    rows, known = {table: [] for table in tempo_db.TABLES}, {t: set(tempo_db.columns(t)) for t in tempo_db.TABLES}
+    for number, line in enumerate(lines[1:], 2):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError) as e:
+            if number == len(lines):
+                raise _load_refused(file, [f"it is cut short: expected {expected} rows, and line {number} is not "
+                                           "complete"]) from e
+            raise foreign from e
+        table, row = (entry.get("table"), entry.get("row")) if isinstance(entry, dict) else (None, None)
+        if (not isinstance(table, str) or table not in known or not isinstance(row, dict) or set(row) != known[table]
+                or not all(map(_storable, row.values()))):
+            raise foreign
+        rows[table].append(row)
+    wrong = [f"expected {counts.get(t, 0)} rows of {t}, found {len(found)}" for t, found in rows.items()
+             if counts.get(t, 0) != len(found)]
+    if wrong:
+        total = sum(map(len, rows.values()))
+        raise _load_refused(file, [f"it is cut short or changed: expected {expected} rows, found {total}", *wrong])
+    return rows
+
+
+# columns that record what a row's own machine has seen: a row gains them later with the same revision
+_BOOKKEEPING = {"tasks": ("marked_at",)}
+
+
+def _same_row(table, stored, row):
+    return all(stored[name] == value for name, value in row.items() if name not in _BOOKKEEPING.get(table, ()))
+
+
+def _load_rows(db, file, rows):
+    """Add the rows the store misses. Raises with the reasons, so that the transaction writes nothing."""
+    empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
+    tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
+    reasons, added = [], 0
+    for table, spec in tempo_db.TABLES.items():
+        for row in rows[table]:
+            key = {name: row[name] for name in spec.key}
+            of = tasks.get(row.get("uid") if table == "tasks" else row.get("task_uid", row.get("owner_uid")))
+            said = f"{table} {'/'.join(map(str, key.values()))}{f' of {of}' if of else ''}"
+            stored = db.one(f"SELECT * FROM {table} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+                            tuple(key.values()))
+            if stored and table == "machines":
+                if empty:  # the file's row takes the place of the one the new store made for itself
+                    _replace_row(db, table, key, row)
+                continue
+            if stored:
+                if not _same_row(table, stored, row):
+                    reasons.append(f"{said}: differs from the stored row with the same key")
+                continue
+            taken = None
+            for cols, partial in spec.unique:
+                if (partial and row[partial] is not None) or any(row[c] is None for c in cols):
+                    continue
+                where = [f"{c} = ?" for c in cols] + ([f"{partial} IS NULL"] if partial else [])
+                if db.one(f"SELECT 1 AS x FROM {table} WHERE {' AND '.join(where)}", tuple(row[c] for c in cols)):
+                    taken = cols
+            if taken:
+                same = "folder" if table == "tasks" else ", ".join(taken)
+                reasons.append(f"{said}: the store holds another row with the same {same}")
+                continue
+            try:
+                db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                       tuple(row.values()))
+                added += 1
+            except StoreError as e:
+                reasons.append(f"{said}: {e}")
+    if reasons:
+        raise _load_refused(file, reasons)
+    return added
+
+
+def _replace_row(db, table, key, row):
+    sets = [name for name in row if name not in key]
+    db.run(f"UPDATE {table} SET {', '.join(f'{n} = ?' for n in sets)} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+           (*(row[n] for n in sets), *key.values()))
+
+
+def db_load(a):
+    store = _backend()
+    try:
+        found = store.status()
+    except tempo_db.Lost:
+        found = None
+    if found and found["exists"]:
+        location = found["location"]
+        with store.read() as db:
+            _newer(db, location)
+    rows = _read_export(a.file)
+    added = []
+
+    def fill(db):
+        added.append(_load_rows(db, a.file, rows))
+
+    if found and found["exists"]:
+        with store.write() as db:
+            _newer(db, location)
+            fill(db)
+        location = store.status()["location"]  # the write went where the store is by then
+    else:
+        location = tempo_db.make(tempo_db.location(), fill)
+    print(f"LOADED: {added[-1]} rows of {a.file} into {tempo_db.shown(location)}")
+
+
+def db_new(a):
+    try:
+        found = _backend().status()
+        if found["exists"]:
+            raise _Stop(f"REFUSED: there is a readable store at {found['location']}: `db new` makes one only where "
+                        "none can be read")
+    except tempo_db.Lost:
+        pass
+    except tempo_db.Damaged:  # one whose moved_to leads to no store is damaged where it lies, and still named
+        try:
+            aside = tempo_db.set_aside(tempo_db.location()["location"])
+        except tempo_db.Refused as e:
+            raise _Stop(f"REFUSED: {e}") from e
+        if aside:
+            print(f"MOVED ASIDE: {tempo_db.shown(aside)}")
+    print(f"NEW: {tempo_db.shown(tempo_db.make(tempo_db.location()))}, an empty store")
+
+
+def _live_holders(db, table):
+    """Why the store may not move now: another session, a supervisor or a lease of this machine that is running."""
+    def runs(pid, start=None):
+        if pid in table:
+            return tempo_procs.alive(pid, start, table)
+        return tempo_os.alive(pid)  # it started after the table was read
+
+    machine, me = _machine(db), tempo_procs.find_owner(table)
+    for s in db.all("SELECT pid, start_token FROM sessions WHERE machine_id = ? AND ended_at IS NULL", (machine,)):
+        if s["pid"] != me and runs(s["pid"], s["start_token"]):
+            return f"another live TEMPO session works with the store (pid {s['pid']}): close it first"
+    for kind in ("fleet", "campaign"):
+        for key, uid, _ in _rows_of(db, kind):
+            pid = _attrs(db, uid).get("supervisor_pid")
+            command = table.get(pid, {}).get("command")
+            if type(pid) is int and runs(pid) and (tempo_os.WINDOWS or command is None or "_supervise" in command):
+                return (f"a live supervisor of the {kind} {tempo_db.shown(key)} (pid {pid}) works with the store: "
+                        "stop it first")
+    for held in db.all("SELECT name, pid, start_token FROM leases WHERE machine_id = ?", (machine,)):
+        if held["pid"] != os.getpid() and runs(held["pid"], held["start_token"]):
+            return f"a live lease, {tempo_db.shown(held['name'])}, is held by pid {held['pid']}: wait for it to end"
+    return None
+
+
+def db_use(a):
+    repo = Path(a.repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise _Stop(f"REFUSED: {repo} is not a folder")
+    store = _backend().status()  # the store itself first: one that cannot be read is refused whatever the repo says
+    here = store["location"]
+    try:
+        wanted = json.loads(tempo_procs.cfg(repo, "state-db"))
+    except subprocess.CalledProcessError as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read:\n{(e.stdout + e.stderr).strip()}") from e
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read: {e}") from e
+    if wanted["location"] is None:
+        print(f"NOTHING TO MOVE: the config of {repo} names no state.db.location. The store is at {tempo_db.shown(here)}")
+        return
+    target = os.path.abspath(os.path.expanduser(wanted["location"]))
+    if "\0" not in target and os.path.realpath(target) == os.path.realpath(here):  # move() refuses such a one
+        print(f"NOTHING TO MOVE: the store is already at {tempo_db.shown(here)}")
+        return
+    if os.environ.get("TEMPO_CACHE"):
+        raise _Stop("REFUSED: TEMPO_CACHE is set, so the store in use is that cache's and not the machine's: unset it")
+    table = tempo_procs.snapshot()
+    python = sys.executable if tempo_os.WINDOWS else "python3"  # Windows may have no python3 on PATH
+    again = [python, os.path.abspath(__file__), "db", "use", "--repo", str(repo)]
+    try:
+        done, start = tempo_db.move(tempo_db.location(), target, wanted.get("password_env"),
+                                    lambda db: _live_holders(db, table), again)
+    except tempo_db.Refused as e:
+        raise _Stop(f"REFUSED: {e}") from e
+    if done == "moved":
+        print(f"MOVED: the store is at {target}. It was at {tempo_db.shown(start)}, which now sends every open there")
+    elif done == "made":
+        print(f"NEW: {target}, an empty store: there was none at {tempo_db.shown(start)}")
+    else:
+        print(f"NOTHING TO MOVE: the store is already at {target}")
+
+
+DB_COMMANDS = {"status": db_status, "export": db_export, "load": db_load, "use": db_use, "new": db_new}
+
+
+def db_command(a):
+    def refused(text):  # it may quote the store: a place it moved to, a row of an export
+        print("\n".join(map(tempo_db.shown, str(text).split("\n"))), file=sys.stderr)
+
+    try:
+        DB_COMMANDS[a.action](a)
+    except _Stop as e:
+        refused(e)
+        return e.code
+    except StoreError as e:
+        refused(f"REFUSED: {e}")
+        return 5
+    return 0
 
 
 def main(argv=None):
@@ -1655,7 +3714,15 @@ def main(argv=None):
     rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
+    dbs = sp.add_parser("db", help="the store: status, export, load, use and new")
+    dbs = dbs.add_subparsers(dest="action", required=True)
+    dbs.add_parser("status"); dbs.add_parser("new")
+    dbs.add_parser("export").add_argument("file")
+    dbs.add_parser("load").add_argument("file")
+    dbs.add_parser("use").add_argument("--repo", required=True)
     a = p.parse_args(argv)
+    if a.cmd == "db":
+        return db_command(a)
     d = Path(a.dir)
     if a.cmd == "claim":
         owner = tempo_procs.find_owner()
@@ -1697,11 +3764,7 @@ def main(argv=None):
     # Released below before the teardown. Every early return ends the command right after its save and drops it too.
 
     def left_triage(d):  # events.jsonl keeps every stage the task was in, which state.json does not
-        try:
-            lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return False
-        return any(not str(json.loads(x).get("state", "TRIAGE/")).startswith("TRIAGE/") for x in lines if x.strip())
+        return any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
 
     def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
         return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
@@ -1722,7 +3785,7 @@ def main(argv=None):
         tempo_procs.event(d, **{"ev": a.cmd, **given}, state=f"{st['stage']}/{st['status']}")
 
     if a.cmd == "init":
-        if (d / "state.json").exists():
+        if is_task(d):
             sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
         d.mkdir(parents=True, exist_ok=True)
         st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,

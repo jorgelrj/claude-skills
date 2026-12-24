@@ -48,6 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tempo_notify_channels as channels  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 
 FMT = "%Y-%m-%d %H:%M"
 STALE_CLAIM = 120      # seconds: a claim older than this belongs to a process that died
@@ -151,9 +152,8 @@ def _int(v, default=0):
 
 def read_state(d):
     try:
-        v = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-        return v if isinstance(v, dict) else None
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 
@@ -175,8 +175,10 @@ def child_states(st):
                 continue
             seen.add(key)
             try:
-                cs = json.loads((folder / "state.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                cs = tempo_state.read(folder)
+            except tempo_state.BadState:
+                continue
+            if cs is None:
                 continue
             out.append((folder, cs))
             walk(cs)
@@ -468,12 +470,6 @@ def hold_limit(notify):
     return max(0, _int(notify.get("session_hold_minutes"), FALLBACK["session_hold_minutes"]))
 
 
-def _record(path):
-    """A registry record; None when there is none. Raises when it cannot be read."""
-    text = tempo_os.read_text(path)
-    return None if text is None else json.loads(text)
-
-
 def _same_dir(a, b):
     if not a or not b:
         return False
@@ -504,12 +500,7 @@ def _record_holds(rec, d):
 
 def _campaigns():
     """Every campaign record that is not over. Raises when one cannot be read."""
-    out = []
-    for f in (Path(tempo_procs.HOME_CACHE) / "campaigns").glob("*/campaign.json"):
-        rec = _record(f)
-        if rec and rec.get("state") not in CAMPAIGN_FINAL:
-            out.append(rec)
-    return out
+    return [rec for rec in tempo_state.records("campaign").values() if rec and rec.get("state") not in CAMPAIGN_FINAL]
 
 
 def _nodes_of(campaigns, d, st, rec):
@@ -527,10 +518,10 @@ def _nodes_of(campaigns, d, st, rec):
     return out
 
 
-def _alive(memory, limit):
-    """A watcher memory of a session whose watcher runs, or ended after printing a change less than one time limit ago."""
-    m = read_json(memory, {})
-    if not m.get("session"):
+def _alive(m, limit):
+    """The watcher memory `m` when it is that of a session whose watcher runs, or ended after printing a change less than
+    one time limit ago."""
+    if not m or not m.get("session"):
         return None
     if m.get("handed"):
         return m if time.time() - float(m["handed"]) < limit * 60 else None
@@ -542,19 +533,22 @@ def _alive(memory, limit):
 def watched(d, st, limit, campaigns):
     """A session's watcher covers the worker in `d`: a campaign node only by a campaign watcher of its campaign (or of
     every campaign), any other worker by a fleet watcher of the session that started it or of its repo."""
-    cache = Path(tempo_procs.HOME_CACHE)
-    rec = _record(cache / "fleet" / f"{st['fleet']}.json")
+    rec = tempo_state.record("fleet", st["fleet"])
     if rec and not _record_holds(rec, d):
         rec = None
     ids = _nodes_of(campaigns, d, st, rec)
     if ids:
-        names = ["watcher.state", *(f"watcher.{i}.state" for i in ids)]
-        return any(_alive(cache / "campaigns" / n, limit) for n in names)
+        def memory(key):
+            try:
+                return tempo_state.record("watcher", key)
+            except tempo_state.BadRecord:  # one that cannot be read counts as none
+                return None
+        return any(_alive(memory(k), limit) for k in ["campaign", *(f"campaign:{i}" for i in ids)])
     if not rec:
         return False
     theirs = rec.get("repo_id") or (_common_dir(rec["repo"]) if rec.get("repo") else None)
-    for f in (cache / "fleet").glob("watcher.*.state"):
-        m = _alive(f, limit)
+    for memory in tempo_state.records("watcher", "fleet:", unreadable=[]).values():
+        m = _alive(memory, limit)
         if m and (m["session"] == rec.get("started_by")
                   or (theirs and m.get("repo_id") and (m["repo_id"] == theirs or _same_dir(m["repo_id"], theirs)))):
             return True
@@ -779,7 +773,7 @@ def scan(now, mark=False):
             continue
         seen.add(key)
         st = read_state(d)
-        why = "" if st else ("gone" if not (d / "state.json").exists() else "unreadable")
+        why = "" if st else ("gone" if not tempo_state.is_task(d) else "unreadable")
         if mark and why == "gone":
             try:
                 f.unlink()  # reported once: the next tick does not read it again
@@ -802,18 +796,7 @@ def scan(now, mark=False):
 def event_start(d, st):
     """When the wait the state shows began, from the task's events.jsonl: the `at` of the first `wait` event that names the
     waited file after the last `wait` event that cleared or named another file. A bad line is skipped. None when there is none."""
-    try:
-        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
-        return None
-    waits = []
-    for l in lines:
-        try:
-            e = json.loads(l)
-        except ValueError:
-            continue
-        if isinstance(e, dict) and e.get("ev") == "wait":
-            waits.append(e)
+    waits = [e for e in tempo_state.events(d) if e.get("ev") == "wait"]
     f = st.get("waiting")
     last = max((i for i, e in enumerate(waits) if e.get("clear") or e.get("file") != f), default=-1)
     for e in waits[last + 1:]:
@@ -928,9 +911,11 @@ def workspace_prs(st):
         if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
             continue
         try:
-            kids.append(json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            kid = tempo_state.read(c["folder"])
+        except tempo_state.BadState:
             continue
+        if kid is not None:
+            kids.append(kid)
     parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
               and Path(c.get("waiting") or "").name == "pr.md"]
     for pool in (parked, [c for c in kids if c.get("status") != "DONE"]):
@@ -1174,9 +1159,8 @@ def stacked_merge_wait(d, st):
     if not (st and st.get("fleet") and st.get("stage") == "CI-WAIT" and Path(st.get("waiting") or "").name == "pr.md"
             and not str(st.get("next") or "").startswith("CI-WAIT: changes requested")):
         return False
-    for f in (Path(tempo_procs.HOME_CACHE) / "campaigns").glob("*/campaign.json"):
+    for rec in tempo_state.records("campaign", unreadable=[]).values():
         try:
-            rec = json.loads(f.read_text(encoding="utf-8"))
             # a day past its end too: the session is still building the stacked PR
             if rec["state"] == "STOPPED" or (rec.get("ended") and time.time() - float(rec["ended"]) > 86400):
                 continue
@@ -1265,7 +1249,7 @@ def cmd_relay(path, say=print):
     if _off():
         return 0
     p = Path(path).resolve()
-    d = next((x for x in (p, *p.parents) if (x / "state.json").is_file()), None)
+    d = next((x for x in (p, *p.parents) if tempo_state.is_task(x)), None)
     st = read_state(d) if d else None
     if not st:
         say(f"relay: no task folder at or above {path}")
@@ -1586,7 +1570,7 @@ def find_tasks(arg, now):
     """The task folders `arg` names: a folder wins; else every registered task whose id or folder name is `arg`. Several of them
     (ids restart per repo): the ones that wait, or the first when none does."""
     p = Path(arg)
-    if p.is_dir() and (p / "state.json").exists():
+    if p.is_dir() and tempo_state.is_task(p):
         return [p.resolve()]
     hits = [e for e in scan(now) if e["st"] and (e["st"].get("task") == arg or e["dir"].name == arg)]
     if len(hits) > 1:

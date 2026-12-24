@@ -17,6 +17,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 SCRIPT = SCRIPTS / "tempo_report.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_report  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 
 def git(cwd, *args):
@@ -38,10 +40,10 @@ class ReportBase(unittest.TestCase):
         git(self.repo, "commit", "-q", "-m", "ACME-77 add invoice export for Globex")
         task = self.repo / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({
+        state_seed.seed_task(task.parent, task.name, {
             "flow": "FEATURE", "lane": "M", "stage": "BUILD", "status": "RUNNING",
             "task_branch": "feature/ACME-77", "pr": "https://github.com/acmecorp/acme-billing/pull/9",
-            "next": "ask about Globex"}))
+            "next": "ask about Globex"})
         (task / "state.md").write_text("Request: build the Globex invoice export\n")
         (task / "secret-domain-notes.md").write_text("x")
         (self.repo / ".tempo" / "config.yaml").write_text('task:\n  ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"\n')
@@ -69,7 +71,7 @@ class ContextTests(ReportBase):
 
     def test_default_hides_ticket_named_task_folder(self):
         (self.repo / ".tempo" / "ACME-77").mkdir()
-        (self.repo / ".tempo" / "ACME-77" / "state.json").write_text('{"stage": "SPEC"}')
+        state_seed.seed_task(self.repo / ".tempo", "ACME-77", {"stage": "SPEC"})
         out = self.context("--task", "ACME-77")
         self.assertNotIn("ACME-77", out)
         self.assertIn("<task>", out)
@@ -87,9 +89,9 @@ class WorkspaceContextTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         ws = tmp / "clientco-workspace"
         (ws / ".tempo" / "T-001").mkdir(parents=True)
-        (ws / ".tempo" / "T-001" / "state.json").write_text('{"stage": "PLAN", "status": "RUNNING"}')
+        state_seed.seed_task(ws / ".tempo", "T-001", {"stage": "PLAN", "status": "RUNNING"})
         (ws / ".tempo" / "PD-4167").mkdir()
-        (ws / ".tempo" / "PD-4167" / "state.json").write_text('{"stage": "SPEC"}')
+        state_seed.seed_task(ws / ".tempo", "PD-4167", {"stage": "SPEC"})
         for extra in ([], ["--task", "T-001"]):
             p = subprocess.run([sys.executable, str(SCRIPT), "context", "--repo", str(ws), *extra],
                                capture_output=True, text=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp)})
@@ -207,7 +209,7 @@ esac
     def test_snapshot_line_has_no_task_folder_name(self):
         self.fake_gh("PUBLIC")
         (self.repo / ".tempo" / "AV-5696").mkdir()
-        (self.repo / ".tempo" / "AV-5696" / "state.json").write_text("{}")
+        state_seed.seed_task(self.repo / ".tempo", "AV-5696", {})
         p = self.file("QA skipped GATE-SPEC", "--review", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         review = p.stdout.split("REVIEW:", 1)[1]
@@ -221,7 +223,7 @@ esac
         self.fake_gh("PUBLIC")
         (self.bin / "gh").write_text('#!/bin/sh\ncase "$1 $2" in "repo view") echo PUBLIC;; *) exit 1;; esac\n')
         (self.repo / ".tempo" / "AV-5696").mkdir()
-        (self.repo / ".tempo" / "AV-5696" / "state.json").write_text("{}")
+        state_seed.seed_task(self.repo / ".tempo", "AV-5696", {})
         p = self.file("QA skipped GATE-SPEC", "--no-review", "--snapshot", str(self.repo / ".tempo" / "AV-5696"))
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         fb = p.stdout.split("FALLBACK:", 1)[1]

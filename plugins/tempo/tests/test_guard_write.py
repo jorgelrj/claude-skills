@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
 HOOK = PLUGIN / "hooks" / "guard_write.py"
@@ -90,11 +92,7 @@ class Hook(unittest.TestCase):
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
         (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
-        owner = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
-                               env=self.env).stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], self.env)
         out = json.loads(self.hook("tempo:reviewer", src))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn(".tempo/<task-id>/review/*", out["permissionDecisionReason"])
@@ -110,11 +108,7 @@ class Hook(unittest.TestCase):
         task = self.tmp / "repo" / ".tempo" / "T-001"
         task.mkdir(parents=True)
         (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
-        owner = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
-                               env=self.env).stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], self.env)
         self.assertTrue(self.hook("tempo:reviewer", src))  # running: denied
         (task / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # dropped: not live

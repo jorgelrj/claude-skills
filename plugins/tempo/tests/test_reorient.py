@@ -18,6 +18,8 @@ HOOK = PLUGIN / "hooks" / "reorient.py"
 UPDATE = PLUGIN / "hooks" / "check_update.py"
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import tempo_procs  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 
 class Reorient(unittest.TestCase):
@@ -113,9 +115,7 @@ class Reorient(unittest.TestCase):
             self.skipTest("no Claude Code process above the test run")
         mine = self.task("T-009", "QA", root=self.tmp / "other")
         self.task("T-001", "BUILD")
-        sessions = self.cache / "sessions"
-        sessions.mkdir(parents=True)
-        (sessions / f"{owner}.json").write_text(json.dumps([str(mine)]))
+        register(self.cache, [mine], dict(os.environ))
         text = self.context(self.run_hook())
         self.assertIn("T-009", text)
         self.assertFalse([l for l in text.splitlines() if l.startswith("- T-001 (")])
@@ -137,6 +137,15 @@ class Reorient(unittest.TestCase):
         self.assertEqual(result.skipped, [])
         failures = [tb.strip().splitlines()[-1] for _, tb in result.errors + result.failures]
         self.assertEqual(failures, [], "the registry test fails when the tree's path holds T-001")
+
+    def test_a_broken_state_is_skipped_beside_a_good_one(self):
+        self.task("T-002", "BUILD")
+        broken = self.repo / ".tempo" / "T-001"
+        broken.mkdir(parents=True)
+        (broken / "state.json").write_text("[1]")
+        text = self.context(self.run_hook())
+        self.assertIn("T-002", text)
+        self.assertNotIn("T-001", text)
 
     def test_bad_input_and_broken_state_print_nothing(self):
         d = self.repo / ".tempo" / "T-001"

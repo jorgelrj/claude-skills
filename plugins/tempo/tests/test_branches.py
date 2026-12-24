@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 GH = """#!/usr/bin/env python3
@@ -45,7 +47,7 @@ class SweepSlices(unittest.TestCase):
                          ("T-001-s1", {"stage": "DONE", "task_branch": "feat/PD-1-s1", "base_branch": "main",
                                        "parent": str(repo / ".tempo" / "T-001")})):
             (repo / ".tempo" / name).mkdir(parents=True)
-            (repo / ".tempo" / name / "state.json").write_text(json.dumps(st))
+            state_seed.seed_task(repo / ".tempo", name, st)
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(repo)],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -202,7 +204,7 @@ class Finish(unittest.TestCase):
                          ("T-001-s2", {"stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}),
                          ("T-001-2", {"stage": "BUILD", "task_branch": "feat/PD-2", "base_branch": "main"})):
             (tempo / name).mkdir(parents=True)
-            (tempo / name / "state.json").write_text(json.dumps(st))
+            state_seed.seed_task(tempo, name, st)
         wt = tempo / "worktrees"
         # another task (T-001-2) shares T-001's prefix: its worktree is never touched
         self.wt = {"wo": wt / "T-001-s1-wo-01", "int": wt / "T-001-int", "other": wt / "T-001-2-wo-01"}
@@ -303,8 +305,7 @@ class Finish(unittest.TestCase):
         head = self.git(self.repo, "rev-parse", "feat/PD-1-s2")
         for flow, tid in (("QA", "QA-PD-1"), ("INV", "INV-PD-1")):
             (tempo / tid).mkdir()
-            (tempo / tid / "state.json").write_text(json.dumps(
-                {"flow": flow, "stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}))
+            state_seed.seed_task(tempo, tid, {"flow": flow, "stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"})
         qa_wt = tempo / "worktrees" / "QA-PD-1"
         self.git(self.repo, "worktree", "add", "-q", "--detach", str(qa_wt), head)
         for tid in ("QA-PD-1", "INV-PD-1"):
@@ -382,8 +383,7 @@ class Finish(unittest.TestCase):
         side = self.tmp / "side"
         self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
         (side / ".tempo" / "T-001").mkdir(parents=True)
-        (side / ".tempo" / "T-001" / "state.json").write_text(json.dumps(
-            {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"}))
+        state_seed.seed_task(side / ".tempo", "T-001", {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"})
         theirs = side / ".tempo" / "worktrees" / "T-001-wo-01"
         self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
         o = self.finish()
@@ -396,8 +396,7 @@ class Finish(unittest.TestCase):
         side = self.tmp / "side"
         self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
         (side / ".tempo" / "T-001").mkdir(parents=True)
-        (side / ".tempo" / "T-001" / "state.json").write_text(json.dumps(
-            {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"}))
+        state_seed.seed_task(side / ".tempo", "T-001", {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"})
         theirs = shared / "T-001-wo-01"
         self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
         self.commit("o.txt", "other work", cwd=theirs)
@@ -558,8 +557,7 @@ class FinishSubmodules(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "main")
         self.git(self.repo, "branch", "feat/PD-9")  # its content is in origin/main
         (self.repo / ".tempo" / "T-009").mkdir(parents=True)
-        (self.repo / ".tempo" / "T-009" / "state.json").write_text(json.dumps(
-            {"stage": "DONE", "task_branch": "feat/PD-9", "base_branch": "main"}))
+        state_seed.seed_task(self.repo / ".tempo", "T-009", {"stage": "DONE", "task_branch": "feat/PD-9", "base_branch": "main"})
         self.wt = self.repo / ".tempo" / "worktrees" / "T-009-int"
         self.git(self.repo, "worktree", "add", "-q", str(self.wt), "feat/PD-9")
         self.cfg = f"{sys.executable} {SCRIPTS.parent.parent / 'config' / 'scripts' / 'tempo_config.py'}"

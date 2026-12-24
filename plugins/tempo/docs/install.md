@@ -59,6 +59,8 @@ uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py
 
 Or, with PyYAML and jsonschema importable by `python3`: `python3 plugins/tempo/tests/run_tests.py`.
 
+Either way the Python needs a SQLite without the WAL-reset bug: 3.51.3 or later, 3.50.7 or a later 3.50, or 3.44.6 or a later 3.44. On any other the run starts no test, prints the `uv run` command above and exits with code 2.
+
 It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure and why tests were skipped, and exits with a code other than 0 when a test fails, a job crashes or passes `--timeout` (900 seconds), or tests are skipped for want of PyYAML or jsonschema (uv is not installed and they cannot be imported, or uv could not fetch them). Ctrl-C, SIGTERM and SIGHUP stop every job, and the run exits 130. On Linux and macOS a job that ends also ends the processes it left behind, known by a `TEMPO_TEST_JOB_…` variable in their environment; a process that only names the job's folder or works in it is left alone. A process started with a new environment that lacks the variable survives, as does one of macOS's own programs, whose environment `ps` hides. On Windows only the job's process tree is ended, on a timeout or a stop. `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`. `--part K/N` runs part K of N of the files, and each file is in exactly one part. With uv installed, the run first builds the environment of each script that names its own packages, because jobs that built it together in an empty cache broke each other's; when that fails it says so and the tests go on.
 
 ### After a change to prompts or docs only
@@ -77,7 +79,7 @@ The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test, a 
 python3 -m unittest discover -s plugins/tempo/tests -v
 ```
 
-This takes about 20 minutes. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
+This takes about 20 minutes. It needs a Python with a fixed SQLite too (above): on any other the store tests fail. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
 
 ### On GitHub
 

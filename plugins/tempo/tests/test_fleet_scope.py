@@ -24,6 +24,8 @@ import test_campaign  # noqa: E402
 import test_fleet  # noqa: E402
 import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 PY, SCRIPTS = test_fleet.PY, test_fleet.SCRIPTS
 FLEET = SCRIPTS / "tempo_fleet.py"
@@ -330,8 +332,9 @@ class FleetScope(test_fleet.Base):
         seen = self.worker(self.repo, "SEEN", status="DONE", created=since + 1)
         self.worker(self.repo, "UNSEEN", status="FAILED", created=since + 2)
         # the one machine-wide memory an older fleet left
-        (fleet / "watcher.state").write_text(json.dumps(
-            {"since": since, "seen": {"SEEN": test_fleet.tempo_fleet.watch_sig(seen, None, "DONE")}}))
+        state_seed.seed_record("watcher", "fleet",
+                               {"since": since, "seen": {"SEEN": test_fleet.tempo_fleet.watch_sig(seen, None, "DONE")}},
+                               cache=self.tmp / "cache")
         out = self.watch_once(self.repo, sid="Z")
         self.assertIn("UNSEEN  FAILED", out)
         self.assertNotIn("BEFORE", out)
@@ -531,10 +534,11 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         d = Path(shutil.move(d, self.other / ".tempo" / "T-001"))
         s = json.loads((d / "state.json").read_text())
         s.update(status="DROPPED", dropped={"why": "done elsewhere"})
-        (d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(d.parent, d.name, s)
         old = time.time() - 20 * 86400
         for f in (d, *d.rglob("*")):
             os.utime(f, (old, old))
+        state_seed.set_written(d, old, events=True)
         self.worker(self.other, "K-1", status="WAITING", backend="headless", task="T-001",
                     created=time.time() - 30 * 86400, runs=[{"start": old - 9, "end": old}], fleet={})
         r = self.run_from(self.repo, DISTILL, "apply", "--repo", self.other, "--abandoned", "T-001",

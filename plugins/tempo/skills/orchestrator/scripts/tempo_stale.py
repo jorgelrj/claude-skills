@@ -77,6 +77,7 @@ import tempo_ci  # noqa: E402
 import tempo_dash  # noqa: E402
 import tempo_distill  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_ticket  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task holds
@@ -112,9 +113,8 @@ def refusal(r):
 
 def load(d):
     try:
-        s = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-        return s if isinstance(s, dict) else None
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 
@@ -168,18 +168,28 @@ def last_write(d):
 def live_folders():
     """Folders listed by a live Claude session other than the caller's own (the set tempo_dash.owned() reads)."""
     out = set()
-    if not tempo_procs.SESSIONS.exists():
+    found = tempo_state.sessions()
+    if not found:
         return out
     table = tempo_procs.snapshot()
     me = tempo_procs.find_owner(table)
-    for f in tempo_procs.SESSIONS.glob("*.json"):
-        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+    for s in found:
+        if s["pid"] == me or not tempo_procs.is_claude(s["pid"], table):
             continue
         try:
-            out |= {str(Path(x).resolve()) for x in json.loads(f.read_text(encoding="utf-8"))}
-        except (OSError, ValueError, TypeError):
+            out |= {str(Path(x).resolve()) for x in s["dirs"]}
+        except (OSError, ValueError):
             continue
     return out
+
+
+def task_ids(repo, seen):
+    """The ids of the checkout's tasks, also of those whose state cannot be read: what keeps their worktrees theirs.
+    `seen`: the checkouts this command has read already."""
+    if repo not in seen:
+        bad = []
+        seen[repo] = {p.name for p, _ in tempo_state.tasks(repo, unreadable=bad) + bad}
+    return seen[repo]
 
 
 def ticket_line(repo, tid):
@@ -205,6 +215,7 @@ class Scan:
 
     def __init__(self, roots, days, offline, only=None, registered=True):
         self.days, self.offline, self.warns, self.tix = days, offline, [], {}
+        self.ids = {}  # checkout -> task_ids
         self.pruned = tempo_procs.prune_registry() if registered else []
         self.bad = []
         self.tasks = {t["dir"]: t for t in tempo_dash.tasks(roots, 0, lite=True, unreadable=self.bad, registered=registered)}
@@ -354,7 +365,7 @@ class Scan:
         repo = checkout(d)
         if not tempo_branches.ok(repo, "rev-parse", "--git-dir"):
             return []
-        ids = {p.parent.name for p in (repo / ".tempo").glob("*/state.json")} | {d.name}
+        ids = task_ids(repo, self.ids) | {d.name}
         out = []
         for w in tempo_branches.worktrees(repo):
             if tempo_branches.owner(Path(w["path"]).name, ids) == d.name and tempo_branches.worktree_status(w["path"]).stdout.strip():
@@ -532,12 +543,12 @@ def staged_docs(d, st, offline):
     return f"staged docs not applied (PR #{n} {'merged' if e.get('state') == 'MERGED' else 'open'})"
 
 
-def folder_problem(d, st, offline, own=True):
+def folder_problem(d, st, offline, own=True, seen=None):
     """Why folder d cannot be archived yet (steps of /tempo:stale archive), or None."""
     if own and st.get("status") != "DROPPED":
         return f"status {st.get('status')}"
     repo = checkout(d)
-    ids = {p.parent.name for p in (repo / ".tempo").glob("*/state.json")} | {d.name}
+    ids = task_ids(repo, {} if seen is None else seen) | {d.name}
     for w in tempo_distill.linked_worktrees(repo):
         if tempo_branches.owner(w.name, ids) == d.name:
             return f"worktree still there {w}"
@@ -589,7 +600,7 @@ def child_pr_block(kids, offline):
     return None
 
 
-def archive_one(d, offline):
+def archive_one(d, offline, seen=None):
     """(ok, printed) for one named folder: its checks, then the move of its children and itself."""
     d = Path(d).resolve()
     st = load(d)
@@ -597,7 +608,8 @@ def archive_one(d, offline):
     if st is None:
         print(f"NOT-ARCHIVED {pre}: no readable state.json")
         return False
-    why = folder_problem(d, st, offline)
+    seen = {} if seen is None else seen
+    why = folder_problem(d, st, offline, seen=seen)
     kids = []
     if why is None:
         for kd in child_folders(st):
@@ -609,7 +621,7 @@ def archive_one(d, offline):
     if why is None:
         why = staged_docs(d, st, offline)
     for kd, ks in kids if why is None else []:
-        w = folder_problem(kd, ks, offline, own=False) or staged_docs(kd, ks, offline)
+        w = folder_problem(kd, ks, offline, own=False, seen=seen) or staged_docs(kd, ks, offline)
         if w:
             why = f"child {kd.name} {w}"
             break
@@ -633,7 +645,8 @@ def archive_one(d, offline):
 
 
 def cmd_archive(a):
-    ok = [archive_one(d, a.offline) for d in dict.fromkeys(Path(x).resolve() for x in a.task)]
+    seen = {}
+    ok = [archive_one(d, a.offline, seen) for d in dict.fromkeys(Path(x).resolve() for x in a.task)]
     return 0 if all(ok) else 1
 
 

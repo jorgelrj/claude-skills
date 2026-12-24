@@ -7,11 +7,16 @@ The bug is fixed in 3.51.3 and later, and in the 3.50.7 and 3.44.6 backports.
 import platform
 import sqlite3
 import sys
+from pathlib import Path
+
+# the workflow runs this file alone, so it finds the rule from its own path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
+import tempo_python  # noqa: E402
 
 
 def accepts(version):
     """Whether a (major, minor, patch) SQLite has the fix."""
-    return version >= (3, 51, 3) or (3, 50, 7) <= version < (3, 51, 0) or (3, 44, 6) <= version < (3, 45, 0)
+    return not tempo_python.affected(version)
 
 
 def main():

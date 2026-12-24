@@ -18,7 +18,9 @@ Prints `CHECK <n>: PASS | <what>` or `CHECK <n>: UNCLEAR | <why>` per check, the
 It never prints FAIL: only the verifier fails an audit, so a slip in a document's format cannot stop a run.
 """
 import argparse
+import errno
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,6 +32,7 @@ import check_doc  # noqa: E402
 
 sys.path.insert(0, str(HERE))
 import tempo_os  # noqa: E402
+import tempo_state  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -197,9 +200,13 @@ def check_reviews(d, repo, a):
 
 def state(d):
     try:
-        return json.loads(read(d / "state.json"))
-    except (OSError, ValueError) as e:
-        raise Unclear(f"state.json: {e}")
+        found = tempo_state.read(d)
+    except tempo_state.BadState as e:
+        raise Unclear(f"state.json: {e.__cause__}")
+    if found is None:
+        missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(d / "state.json"))
+        raise Unclear(f"state.json: {missing}")
+    return found
 
 
 def to_judge(d):

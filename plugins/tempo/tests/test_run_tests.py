@@ -55,6 +55,9 @@ class Runner(unittest.TestCase):
         (self.root / "tests").mkdir()
         (self.root / "tmp").mkdir()
         shutil.copy(HERE / "run_tests.py", self.root / "tests")
+        rule = Path("skills") / "orchestrator" / "scripts" / "tempo_python.py"
+        (self.root / rule).parent.mkdir(parents=True)
+        shutil.copy(HERE.parent / rule, self.root / rule)
         self.env = {**os.environ, "TMPDIR": str(self.root / "tmp"), "TEMP": str(self.root / "tmp"),
                     "TMP": str(self.root / "tmp"), "PIDFILE": str(self.root / "pids")}
 
@@ -129,6 +132,33 @@ class Run(Runner):
         self.assertIn("arrow ? here", out)
         self.assertIn("Ran 1 tests", out)
         self.assertIn("FAILED (1 problems)", out)
+
+
+class Affected(Runner):
+    """On a Python whose SQLite has the WAL-reset bug no job starts, and the line says how to run the tests."""
+
+    def on(self, version, *args):
+        code = ("import runpy, sqlite3, sys; sqlite3.sqlite_version_info = %r; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')" % (version,))
+        self.write("test_a", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n")
+        command = self.command(*args)
+        r = subprocess.run([command[0], "-c", code, *command[1:]], env=self.env, capture_output=True, text=True,
+                           timeout=120)
+        return r.returncode, r.stdout, r.stderr
+
+    def test_it_exits_2_and_prints_the_documented_command(self):
+        command = "uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py"
+        self.assertIn(f"\n{command}\n", (HERE.parent / "docs" / "install.md").read_text(encoding="utf-8"))
+        for args in ((), ("test_a",), ("--part", "1/1"), ("--changed",)):
+            code, out, err = self.on((3, 51, 0), *args)
+            self.assertEqual(code, 2, out + err)
+            self.assertIn(command, err)
+            self.assertIn("3.51.0", err)
+            self.assertNotIn("jobs", out)
+
+    def test_it_runs_on_a_fixed_one(self):
+        code, out, err = self.on((3, 50, 7), "test_a")
+        self.assertEqual(code, 0, out + err)
 
 
 class Parts(Runner):

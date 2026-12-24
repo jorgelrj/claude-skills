@@ -35,6 +35,10 @@ REAL_RESOLVE = tc.resolve_config  # Base replaces it too
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_usage  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 PY = sys.executable
 
@@ -138,9 +142,8 @@ def hand_session(case, sessions, tid, exe="claude", status="RUNNING", stage="BUI
     st = {"task": tid, "status": status, "stage": stage, "parent": parent}
     if fleet:
         st["fleet"] = fleet
-    (d / "state.json").write_text(json.dumps(st))
-    sessions.mkdir(parents=True, exist_ok=True)
-    (sessions / f"{p.pid}.json").write_text(json.dumps([str(d)]))
+    state_seed.seed_task(d.parent, d.name, st)
+    state_seed.seed_session(p.pid, [d], cache=sessions.parent)
     p.folder, p.end = d, end
     return p
 
@@ -807,8 +810,7 @@ class SlotLimits(Base):
         self.tick()
         self.ask("A")
         self.tick()
-        (self.tmp / "cache" / "fleet").mkdir(parents=True, exist_ok=True)
-        (self.tmp / "cache" / "fleet" / "A.json").write_text(json.dumps({"key": "A", "status": "WAITING"}))
+        state_seed.seed_record("fleet", "A", {"key": "A", "status": "WAITING"}, cache=self.tmp / "cache")
         hand_session(self, self.sessions, "T-RESUMED", args=worker_args("A"))  # its task carries no fleet key
         self.cap_machine(1)
         with no_environment():
@@ -4958,7 +4960,7 @@ class Watcher(Base):
         d.mkdir(parents=True, exist_ok=True)
         st = {"status": "WAITING-ON-JORGE", "stage": "GATE-PR", "waiting": "pr.md", "wait_seq": 1, "task": "A",
               "fleet": "A", "waiting_since": "2026-12-18 10:00"}
-        (d / "state.json").write_text(json.dumps(st))
+        state_seed.seed_task(d.parent, d.name, st)
         if before:
             before(d, st)
         self.run_main("answer", "camp-1", "A", *by, "--", "a")
@@ -4994,9 +4996,8 @@ class Watcher(Base):
         self.tick()
         d = self.repo / ".tempo" / "A"
         d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps(
-            {"status": "WAITING-ON-JORGE", "stage": "BUILD", "waiting": "esc-1.md", "wait_seq": 1, "task": "A",
-             "fleet": "A", "waiting_since": "2026-12-18 10:00"}))
+        state_seed.seed_task(d.parent, d.name, {"status": "WAITING-ON-JORGE", "stage": "BUILD", "waiting": "esc-1.md", "wait_seq": 1, "task": "A",
+             "fleet": "A", "waiting_since": "2026-12-18 10:00"})
         r = self.rec()
         r["nodes"]["A"]["task_dir"] = str(d)
         tc._save(r)
@@ -5182,7 +5183,8 @@ class Watcher(Base):
             r["nodes"][f"A{cid[-1]}"].update(status="STALLED", reason="quiet", started_at=self.clock)
             tc._save(r)
         other = self.tmp / "cache" / "campaigns" / "watcher.state"
-        other.write_text(json.dumps({"pid": os.getpid(), "beat": self.clock, "since": 0, "seen": {}}))
+        state_seed.seed_record("watcher", "campaign", {"pid": os.getpid(), "beat": self.clock, "since": 0, "seen": {}},
+                               cache=self.tmp / "cache")
         self.assertEqual(tc.watch_step({}, 0, only="camp-2")[0], ["NODE: camp-2/A2 STALLED A2 quiet"])
         cmd = [PY, str(SCRIPTS / "tempo_campaign.py"), "status", "camp-1", "--wait"]
         out = subprocess.run(cmd, capture_output=True, text=True, env=self.env, timeout=60).stdout
@@ -5368,8 +5370,8 @@ class Stacked(Base):
         d = self.repo / ".tempo" / key
         d.mkdir(parents=True, exist_ok=True)
         self.fleet_set(key, task_dir=str(d))
-        (d / "state.json").write_text(json.dumps({"task_branch": f"feat/{key}", "base_branch": "main", "pr": url,
-                                                  "prs": []}))
+        state_seed.seed_task(d.parent, d.name, {"task_branch": f"feat/{key}", "base_branch": "main", "pr": url,
+                                                  "prs": []})
         self.wait_as(key, "merge")
         pr = {"url": url, "state": "OPEN", "ci": "green", **({"merge": merge} if merge else {})}
         self.fleet_set(key, pr_status=[pr])
@@ -5439,7 +5441,7 @@ class Stacked(Base):
         def end(d, pr):  # as the real one: the task now names the stacked PR, not the node's
             ended.append((Path(d).name, pr))
             f = Path(d) / "state.json"
-            f.write_text(json.dumps({**json.loads(f.read_text()), "pr": pr or "x"}))
+            state_seed.seed_task(Path(d).parent, Path(d).name, {**json.loads(f.read_text()), "pr": pr or "x"})
         args = ("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
         with mock.patch.object(tc, "end_task", end):
             with mock.patch.object(tc, "stop_own", lambda *a, **k: (None, "fleet could not be read")):
@@ -5464,13 +5466,13 @@ class Stacked(Base):
     def test_a_node_stacked_on_another_one_is_part_of_the_same_stack(self):
         self.two_parked(self.LOG_A, self.LOG_B)
         d = self.repo / ".tempo" / "B" / "state.json"
-        d.write_text(json.dumps({**json.loads(d.read_text()), "base_branch": "feat/A"}))
+        state_seed.seed_task(d.parent.parent, "B", {**json.loads(d.read_text()), "base_branch": "feat/A"})
         self.assertIn("STACKED: 2 nodes feat/campaign-camp-1 base main", self.run_main("stack", "camp-1"))
 
     def test_a_node_built_on_one_that_is_not_delivered_is_left_out(self):
         self.two_parked(self.LOG_A, self.LOG_B)
         d = self.repo / ".tempo" / "B" / "state.json"
-        d.write_text(json.dumps({**json.loads(d.read_text()), "base_branch": "feat/A"}))
+        state_seed.seed_task(d.parent.parent, "B", {**json.loads(d.read_text()), "base_branch": "feat/A"})
         tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
         out = self.run_main("stack", "camp-1")
         self.assertIn("B: https://github.com/o/r/pull/2 is left out: it is built on A", out)
@@ -5513,13 +5515,9 @@ class Guard(Base):
     def test_the_spawn_guard_lets_the_campaign_watcher_run_in_the_background(self):
         task = self.tmp / "other" / ".tempo" / "T-001"
         task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        sessions = self.tmp / "cache" / "sessions"
-        sessions.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         env = {**self.env, "TEMPO_OWNER": "4242"}
-        owner = subprocess.run([PY, str(SCRIPTS / "tempo_procs.py"), "owner"], capture_output=True, text=True,
-                               env=env).stdout.strip()
-        (sessions / f"{owner}.json").write_text(json.dumps([str(task)]))
+        register(self.tmp / "cache", [task], env)
 
         def hook(cmd):
             return subprocess.run([PY, str(PLUGIN / "hooks" / "guard_spawn.py")], capture_output=True, text=True,

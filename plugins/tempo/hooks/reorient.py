@@ -10,7 +10,7 @@ Which tasks: the open ones this session registered (tempo_procs.py's session reg
 ones under the .tempo/ folders of the working directory and the folders above it. An ended task (DONE, FAILED,
 ABORTED) gets no note. No open task: prints nothing.
 
-It reads only state.json files and the session registry, and writes nothing. Any error prints nothing, so the session
+It reads only task states and the session registry, through tempo_state.py, and writes nothing. Any error prints nothing, so the session
 goes on. hooks.json runs it with the matcher `compact`, beside the matcher-less check_update.py entry, which also
 fires on compact: that one prints a top-level systemMessage, this one hookSpecificOutput.additionalContext, so the two
 never set the same key.
@@ -38,24 +38,28 @@ FLOW_SECTIONS = {"QA": ["12"], "INV": ["13"]}
 MAX_TASKS = 5
 
 
+def access():
+    sys.path.insert(0, str(SCRIPTS))
+    import tempo_state
+    return tempo_state
+
+
 def load(d):
+    tempo_state = access()
     try:
-        s = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-        return s if isinstance(s, dict) else None
-    except (OSError, ValueError):
+        return tempo_state.read(d)
+    except tempo_state.BadState:
         return None
 
 
 def session_tasks():
     """The task folders this session registered (tempo_procs.py), or [] when it registered none."""
     try:
-        sys.path.insert(0, str(SCRIPTS))
+        tempo_state = access()
         import tempo_procs
         owner = tempo_procs.find_owner()
-        f = tempo_procs.SESSIONS / f"{owner}.json"
-        if not owner or not f.is_file():
-            return []
-        return [Path(d) for d in json.loads(f.read_text(encoding="utf-8")) if isinstance(d, str)]
+        mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), []) if owner else []
+        return [Path(d) for d in mine]
     except Exception:
         return []
 
@@ -66,7 +70,7 @@ def checkout_tasks(cwd):
     for p in [cwd, *cwd.parents]:
         root = p / ".tempo"
         if root.is_dir():
-            out += sorted(c for c in root.iterdir() if (c / "state.json").is_file())
+            out += sorted(c for c in root.iterdir() if access().is_task(c))
     return out
 
 
