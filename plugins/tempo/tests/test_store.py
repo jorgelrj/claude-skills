@@ -1906,6 +1906,21 @@ class Export(Case):
         db(self, "load", first)
         self.assertEqual([e["ev"] for e in tempo_state.events(self.task)], ["set"])
 
+    @unittest.skipIf(os.name == "nt", "SIGKILL")
+    def test_a_task_confirmed_after_the_export_loads(self):
+        code = ("tempo_state._confirm = lambda *a: os.kill(os.getpid(), signal.SIGKILL)\n"
+                "tempo_state.create(sys.argv[2], tempo_state.new_state('T', 'FEATURE', 'A', 'develop', 'abc'))\n")
+        self.assertEqual(self.child(code, self.task).returncode, -signal.SIGKILL)
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        [row] = self.rows("tasks")
+        self.assertIsNone(row["marked_at"])
+        self.assertIsNotNone(tempo_state.read(self.task))
+        [confirmed] = self.rows("tasks")
+        self.assertIsNotNone(confirmed["marked_at"])
+        self.assertEqual({**confirmed, "marked_at": None}, row)  # nothing but the mark
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+
     def test_a_marker_confirmed_since_the_export_is_no_conflict(self):
         stored = {"uid": "u", "revision": 1, "marked_at": "2026-01-02T03:04:05.000000Z"}
         self.assertTrue(tempo_state._same_row("tasks", stored, {**stored, "marked_at": None}))
