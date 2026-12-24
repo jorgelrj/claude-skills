@@ -300,12 +300,15 @@ def _failed(path, error):
         why = "SQLite cannot read it"
     if why:
         return _damaged(path, why)
-    journal = f"{path}-journal"
+    journal = f"{os.path.realpath(path)}-journal"  # SQLite looks beside the file a link leads to
     if os.path.lexists(journal) and said.startswith(("attempt to write a readonly", "disk I/O", "unable to open")):
-        # a store keeps none: a first write that was killed left it, or another database. Never opened for writing to be
-        # rid of it: SQLite would play it into the store
+        # TEMPO's stores keep none: a first write that was killed left it, or another database. Or it is this store's own,
+        # when another program was killed in a change of it: then only that journal undoes the half of the change. Never
+        # opened for writing here to be rid of it: SQLite would play one of another database into the store
         return StoreError(f"{path}: {shown(said)}: {journal} is in the way, a file that a killed command or another "
-                          "database left. Unless a store is in it, move it to another folder and run the command again")
+                          "database left. If another program was changing this store, open the store with that program "
+                          "once and run the command again. Else, unless a store is in it, move it to another folder and "
+                          "run the command again. Do not delete it but keep it: it may be needed to repair the store")
     return StoreError(f"{path}: {shown(said)}")
 
 

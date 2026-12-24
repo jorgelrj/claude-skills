@@ -3828,13 +3828,27 @@ class WaysOn(Case):
                     code, said = self.command(*words)
                     self.assertEqual(code, 5, said)
                     self.assertIn(f"{left} is in the way", said)
+                    self.assertIn("If another program was changing this store, open the store with that program once", said)
                     self.assertIn("move it to another folder", said)
+                    self.assertIn("keep it: it may be needed to repair the store", said)
                     self.assertNotIn("Traceback", said)
                 self.assertEqual((self.store.read_bytes(), left.read_bytes()), before)
                 os.rename(left, self.tmp / "elsewhere" / "kept")
                 if "rows" in how:
                     self.assertEqual(self.command("status")[0], 0)
                     self.assertEqual(len(self.rows("tasks", self.store)), 1)
+
+    def test_the_journal_beside_the_real_file_of_a_linked_store_is_named(self):
+        self.can_make("a link")
+        self.fresh(True)
+        real = self.other / "real.db"
+        real.write_bytes(self.good)
+        self.store.symlink_to(real)
+        left = Path(f"{os.path.realpath(real)}-journal")
+        self.hot_journal(left)
+        code, said = self.command("status")
+        self.assertEqual(code, 5, said)
+        self.assertIn(f"{left} is in the way", said)
 
     def test_a_folder_or_link_beside_a_store_that_is_made_is_not_touched(self):
         self.can_make("a link")
