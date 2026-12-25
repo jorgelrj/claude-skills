@@ -1236,22 +1236,27 @@ class SqliteBackend(Backend):
         # a text comes as its bytes, so that one that is no UTF-8 costs its own row and no other
         asked = ", ".join(f"typeof({c}), CASE typeof({c}) WHEN 'text' THEN CAST({c} AS BLOB) ELSE {c} END"
                           for c in names)
-        query = f"SELECT rowid, {asked} FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"
+        # one row for each statement: a statement that goes on reads ahead, and what fails there would take the row
+        # before it along
+        query = f"SELECT rowid, {asked} FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1"
         at, unread = -2 ** 63, False
         while at is not None:
             try:
-                for found in con.execute(query, (at,)):
-                    if found[0] < at:  # a damaged page can give what was read already
-                        continue
-                    at = min(found[0] + 1, 2 ** 63 - 1)
-                    row, why = self._decoded(names, found[1:])
-                    row = {**dict.fromkeys(columns(table)), **row}
-                    if why:
-                        key = "/".join(str(row[c]) for c in TABLES[table].key)
-                        left.append({"table": table, "key": key, "why": why})
-                    else:
-                        rows.append(row)
-                break
+                found = con.execute(query, (at,)).fetchone()
+                if found is None:
+                    break
+                if found[0] < at:  # a damaged page can give what was read already
+                    raise sqlite3.DatabaseError("a row out of its order")
+                row, why = self._decoded(names, found[1:])
+                row = {**dict.fromkeys(columns(table)), **row}
+                if why:
+                    key = "/".join(str(row[c]) for c in TABLES[table].key)
+                    left.append({"table": table, "key": key, "why": why})
+                else:
+                    rows.append(row)
+                if found[0] == 2 ** 63 - 1:
+                    break
+                at = found[0] + 1
             except (sqlite3.Error, UnicodeDecodeError) as e:
                 if any(word in str(e) for word in ("locked", "busy")):
                     raise
@@ -1283,11 +1288,11 @@ class SqliteBackend(Backend):
         """The first rowid after `bad` from which SQLite reads on, None when there is none."""
         def reads(at):
             try:
-                con.execute(f"SELECT rowid FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1",
-                            (at,)).fetchone()
+                found = con.execute(f"SELECT rowid FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1",
+                                    (at,)).fetchone()
             except (sqlite3.Error, UnicodeDecodeError):
                 return False
-            return True
+            return found is None or found[0] >= at
 
         at, step = bad, 1
         for tries in itertools.count():

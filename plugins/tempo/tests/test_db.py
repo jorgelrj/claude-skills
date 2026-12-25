@@ -496,34 +496,87 @@ class Partial(Case):
                 self.assertIn(("events", None), [(g["table"], g["key"]) for g in left])
                 self.assertLess(len(rows["events"]), 400)
 
-    def overwrite_pages_with(self, *markers):
-        """Overwrite each leaf page of a table that holds one of the markers. A page that was split keeps old bytes, so
-        only a leaf counts."""
+    def leaves(self, table):
+        """[(page, [rowid, ...])] of the leaf pages of a table's tree, in the order of the tree. Each page is its
+        offset in the file."""
+        data = self.path.read_bytes()
+        size = int.from_bytes(data[16:18], "big")
+
+        def varint(at):
+            value = 0
+            while True:
+                value, at = (value << 7) | (data[at] & 0x7f), at + 1
+                if data[at - 1] < 0x80:
+                    return value, at
+
+        def walk(number):
+            page = (number - 1) * size
+            count = int.from_bytes(data[page + 3:page + 5], "big")
+            inner = data[page] == 0x05
+            cells = [page + int.from_bytes(data[at:at + 2], "big")
+                     for at in range(page + (12 if inner else 8), page + (12 if inner else 8) + 2 * count, 2)]
+            if not inner:
+                return [(page, [varint(varint(cell)[1])[0] for cell in cells])]
+            children = [int.from_bytes(data[cell:cell + 4], "big") for cell in cells]
+            children.append(int.from_bytes(data[page + 8:page + 12], "big"))
+            return [leaf for child in children for leaf in walk(child)]
+
+        [(root,)] = self.raw(f"SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = '{table}'")
+        return walk(root)
+
+    def keys_of_rowids(self, table):
+        names = ", ".join(tempo_db.TABLES[table].key)
+        return {row[0]: row[1:] for row in self.raw(f"SELECT rowid, {names} FROM {table}")}
+
+    def destroy(self, *pages):
         data = bytearray(self.path.read_bytes())
         size = int.from_bytes(data[16:18], "big")
-        leaves = [n for n in range(1, len(data) // size) if data[n * size] == 0x0d]
-        for page in {next(n for n in leaves if m.encode() in data[n * size:(n + 1) * size]) for m in markers}:
-            data[page * size:(page + 1) * size] = b"\xab" * size
+        for page in pages:
+            data[page:page + size] = b"\xab" * size
         self.path.write_bytes(bytes(data))
 
-    def test_the_rows_around_an_overwritten_page_are_all_read(self):
+    def test_a_destroyed_page_costs_the_rows_it_held_and_no_other(self):
         every = self.every_event(200)
-        for name, markers in (("in the middle", ["t-100-"]), ("at the start", ["t-0-"]), ("at the end", ["u-199-"]),
-                              ("two pages apart", ["t-50-", "u-50-"])):
+        for name, at in (("the first", [0]), ("in the middle", [3]), ("the last", [-1]), ("two apart", [2, -3])):
             with self.subTest(name):
                 self.path.unlink(missing_ok=True)
                 self.filled(200)
-                self.overwrite_pages_with(*markers)
+                leaves = self.leaves("events")
+                self.assertGreater(len(leaves), 8)
+                held = {self.keys_of_rowids("events")[rowid] for i in at for rowid in leaves[i][1]}
+                self.assertTrue(held)
+                self.destroy(*[leaves[i][0] for i in at])
                 rows, left = self.salvage()
-                kept = self.keys(rows, "events")
                 self.assertEqual([(g["table"], g["key"]) for g in left], [("events", None)])
-                self.assertLessEqual(set(kept), set(every))
-                for marker in markers:
-                    task, n, _ = marker.split("-")
-                    self.assertNotIn((task, int(n)), kept)
-                # a page of 4096 bytes holds fewer than 30 of these rows
-                self.assertGreater(len(kept), len(every) - 30 * len(markers))
+                self.assertEqual(self.keys(rows, "events"), [k for k in every if k not in held])
                 self.assertEqual(len(rows["tasks"]), 2)
+
+    def test_a_destroyed_page_of_events_and_one_of_tasks(self):
+        self.filled(1)
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+            for n in range(300):
+                uid = f"v{n:03}"
+                con.execute("INSERT INTO tasks (uid, checkout_uid, folder, label, machine_id, updated_at, revision) "
+                            "VALUES (?, 'c', ?, ?, 'm', ?, 1)", (uid, f".tempo/{uid}", "x" * 100, self.AT))
+                con.execute("INSERT INTO events (task_uid, position, value, machine_id, updated_at, revision) "
+                            "VALUES (?, 0, ?, 'm', ?, 1)", (uid, "y" * 100, self.AT))
+                con.execute("INSERT INTO attrs (owner_uid, name, value, machine_id, updated_at, revision) "
+                            "VALUES (?, 'next', '1', 'm', ?, 1)", (uid, self.AT))
+        self.truncate()
+        sound, _ = self.salvage()
+        tasks, events = self.leaves("tasks"), self.leaves("events")
+        self.assertGreater(min(len(tasks), len(events)), 4)
+        gone_tasks = {self.keys_of_rowids("tasks")[rowid][0] for rowid in tasks[2][1]}
+        gone_events = {self.keys_of_rowids("events")[rowid] for rowid in events[-2][1]}
+        self.assertFalse(gone_tasks & {task for task, _ in gone_events})
+        self.destroy(tasks[2][0], events[-2][0])
+        rows, left = self.salvage()
+        missing = {table: set(self.keys(sound, table)) - set(self.keys(rows, table)) for table in tempo_db.TABLES}
+        events_of_gone = {(uid, 0) for uid in gone_tasks}
+        self.assertEqual(missing.pop("tasks"), {(uid,) for uid in gone_tasks})
+        self.assertEqual(missing.pop("events"), gone_events | events_of_gone)
+        self.assertEqual(missing.pop("attrs"), {(uid, "next") for uid in gone_tasks})
+        self.assertEqual({table: keys for table, keys in missing.items() if keys}, {})
 
     def test_a_store_that_moved_is_read_where_it_is(self):
         self.filled()
