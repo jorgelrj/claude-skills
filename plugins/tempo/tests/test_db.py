@@ -636,6 +636,53 @@ class Partial(Case):
         self.assertEqual(len(rows["tasks"]), 2)
         self.assertEqual([(g["table"], g["key"]) for g in left], [("tasks", None)])
 
+    def test_a_table_that_lacks_a_column_is_left_out_whole(self):
+        self.filled()
+        self.spoiled("ALTER TABLE events DROP COLUMN value")
+        rows, left = self.salvage()
+        self.assertEqual(rows["events"], [])
+        self.assertEqual([(g["table"], g["key"], g["why"]) for g in left],
+                         [("events", None, "a column of it is not there")])
+        self.assertEqual(self.keys(rows, "tasks"), [("t",), ("u",)])
+
+    def test_a_busy_store_is_not_taken_for_a_damaged_one(self):
+        self.filled()
+        real = tempo_db.SqliteBackend._open_file
+
+        class Busy:
+            def __init__(self, con, at):
+                self.con, self.at = con, at
+
+            def execute(self, sql, *args):
+                if self.at in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return self.con.execute(sql, *args)
+
+        for at in ("NOT INDEXED WHERE rowid", "integrity_check"):
+            with self.subTest(at):
+                @contextlib.contextmanager
+                def opened(backend):
+                    with real(backend) as con:
+                        yield Busy(con, at)
+
+                with mock.patch.object(tempo_db.SqliteBackend, "_open_file", opened), \
+                        self.assertRaisesRegex(tempo_db.StoreError, "locked") as raised:
+                    self.open().salvage()
+                self.assertNotIsInstance(raised.exception, tempo_db.Damaged)
+
+    def test_an_empty_target_with_a_journal_is_checked_before_it_is_moved(self):
+        target, journal = self.dir / "other.db", self.dir / "other.db-journal"
+        target.write_bytes(b"")
+        journal.write_text("a journal", encoding="utf-8")
+
+        def check():
+            raise tempo_db.Refused("there is a store here by now")
+
+        kept = []
+        with self.assertRaisesRegex(tempo_db.Refused, "by now"):
+            tempo_db._remove_replaced(target, check, kept)
+        self.assertEqual((target.read_bytes(), journal.read_text(encoding="utf-8"), kept), (b"", "a journal", []))
+
     def test_a_store_that_moved_is_read_where_it_is(self):
         self.filled()
         moved = self.dir / "moved.db"

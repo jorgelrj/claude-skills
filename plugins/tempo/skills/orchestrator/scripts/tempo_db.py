@@ -196,6 +196,11 @@ _ROW = {"version": ("integer",), "min_plugin": ("integer",), "store_uid": ("text
 _PROBLEMS = 100000
 
 
+def _busy(error):
+    """Whether SQLite failed because another process holds the file: that says nothing of damage."""
+    return any(word in str(error) for word in ("locked", "busy"))
+
+
 def _damaged(path, why):
     error = Damaged(f"{path}: the store is damaged or is no database ({why}): run `db new` to move it aside and start "
                     "an empty one, then `db load <export>` to bring an export back")
@@ -1252,7 +1257,7 @@ class SqliteBackend(Backend):
                 return
             found = con.execute("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master").fetchall()
         except (sqlite3.Error, UnicodeDecodeError) as e:
-            if any(word in str(e) for word in ("locked", "busy")):
+            if _busy(e):
                 raise
             return doubt([])
         indexes = {name: (table, sql) for kind, name, table, _, sql in found if kind == "index"}
@@ -1288,7 +1293,7 @@ class SqliteBackend(Backend):
             held = {row[0] for row in held}
             return held <= {row[0] for row in con.execute(f"SELECT rowid FROM {_quoted(table)} NOT INDEXED")}
         except (sqlite3.Error, UnicodeDecodeError) as e:
-            if any(word in str(e) for word in ("locked", "busy")):
+            if _busy(e):
                 raise
             return False
 
@@ -1319,7 +1324,7 @@ class SqliteBackend(Backend):
                     break
                 at = found[0] + 1
             except (sqlite3.Error, UnicodeDecodeError) as e:
-                if any(word in str(e) for word in ("locked", "busy")):
+                if _busy(e):
                     raise
                 unread, at = True, self._behind(con, table, max(at, 0))
         if unread:
@@ -1351,7 +1356,9 @@ class SqliteBackend(Backend):
             try:
                 found = con.execute(f"SELECT rowid FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1",
                                     (at,)).fetchone()
-            except (sqlite3.Error, UnicodeDecodeError):
+            except (sqlite3.Error, UnicodeDecodeError) as e:
+                if _busy(e):
+                    raise
                 return False
             return found is None or found[0] >= at
 
