@@ -578,6 +578,64 @@ class Partial(Case):
         self.assertEqual(missing.pop("attrs"), {(uid, "next") for uid in gone_tasks})
         self.assertEqual({table: keys for table, keys in missing.items() if keys}, {})
 
+    def hide_cells(self, page, count):
+        """Lower the number of cells a leaf says it holds: SQLite reads it as sound, with fewer rows."""
+        data = bytearray(self.path.read_bytes())
+        data[page + 3:page + 5] = (int.from_bytes(data[page + 3:page + 5], "big") - count).to_bytes(2, "big")
+        self.path.write_bytes(bytes(data))
+
+    def test_rows_that_a_page_no_longer_counts_are_an_unknown_loss(self):
+        for table in ("events", "held_events"):  # nothing refers to either
+            with self.subTest(table):
+                self.path.unlink(missing_ok=True)
+                self.filled(200)
+                with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+                    con.executemany("INSERT INTO held_events (uid, position, value, machine_id, updated_at, revision) "
+                                    "VALUES (?, ?, ?, 'm', ?, 1)",
+                                    [(f"h{n:03}", n, "x" * 100, self.AT) for n in range(300)])
+                self.truncate()
+                sound, _ = self.salvage()
+                leaves = self.leaves(table)
+                self.assertGreater(len(leaves), 4)
+                self.hide_cells(leaves[2][0], 5)
+                rows, left = self.salvage()
+                self.assertEqual(len(rows[table]), len(sound[table]) - 5)
+                self.assertEqual([(g["table"], g["key"]) for g in left], [(table, None)])
+
+    def index_lacks_an_entry(self):
+        """tasks_label without the entry of one task, the table whole."""
+        def declare(where):
+            with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+                con.execute("PRAGMA writable_schema=ON")
+                con.execute("UPDATE sqlite_master SET sql = ? WHERE name = 'tasks_label'",
+                            (f"CREATE INDEX tasks_label ON tasks (label){where}",))
+
+        declare(" WHERE 0")
+        self.spoiled("INSERT INTO tasks (uid, checkout_uid, folder, label, machine_id, updated_at, revision) "
+                     f"VALUES ('w', 'c', '.tempo/T-009', 'T-009', 'm', '{self.AT}', 1)")
+        declare("")
+        self.truncate()
+
+    def test_an_index_that_lost_an_entry_costs_no_row(self):
+        self.filled()
+        self.index_lacks_an_entry()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con:
+            said = "\n".join(row[0] for row in con.execute("PRAGMA integrity_check"))
+        self.assertIn("wrong # of entries in index tasks_label", said)
+        rows, left = self.salvage()
+        self.assertEqual((left, self.keys(rows, "tasks")), ([], [("t",), ("u",), ("w",)]))
+
+    def test_a_problem_that_is_not_one_of_an_index_is_an_unknown_loss(self):
+        self.filled()
+        with contextlib.closing(sqlite3.connect(str(self.path))) as con, con:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute("UPDATE sqlite_master SET sql = replace(sql, 'status TEXT', 'status TEXT NOT NULL') "
+                        "WHERE name = 'tasks'")
+        self.truncate()
+        rows, left = self.salvage()
+        self.assertEqual(len(rows["tasks"]), 2)
+        self.assertEqual([(g["table"], g["key"]) for g in left], [("tasks", None)])
+
     def test_a_store_that_moved_is_read_where_it_is(self):
         self.filled()
         moved = self.dir / "moved.db"

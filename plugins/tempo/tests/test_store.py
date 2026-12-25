@@ -2195,6 +2195,22 @@ class Export(Case):
         self.assertNotIn("INCOMPLETE:", said)
         self.assertEqual((self.header(out)["left_out"], self.header(out)["rows"]["events"]), ([], 3))
 
+    def test_rows_a_page_no_longer_counts_are_no_whole_export(self):
+        self.with_events(3)
+        store = self.spoil()
+        data = bytearray(store.read_bytes())
+        [(root,)] = raw(store, "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'events'")
+        count = (root - 1) * int.from_bytes(data[16:18], "big") + 3
+        data[count:count + 2] = (2).to_bytes(2, "big")
+        store.write_bytes(bytes(data))
+        out = self.tmp / "a.jsonl"
+        said = db(self, "export", "--partial", out, code=1)
+        self.assertIn("INCOMPLETE: left out: an unknown number of rows: events (an unknown number of rows)", said)
+        self.assertNotIn("WARN:", said)
+        header = self.header(out)
+        self.assertEqual(header["rows"]["events"], 2)
+        self.assertEqual([(g["table"], g["key"]) for g in header["left_out"]], [("events", None)])
+
     def test_a_load_names_what_was_left_out(self):
         self.with_events(3)
         self.spoil(1)

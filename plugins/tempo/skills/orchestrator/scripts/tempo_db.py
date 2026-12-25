@@ -192,6 +192,10 @@ _ROW = {"version": ("integer",), "min_plugin": ("integer",), "store_uid": ("text
         "moved_to": ("text", "null"), "machine_id": ("text",), "updated_at": None, "revision": None}
 
 
+# the most problems the full check is asked for; with this many there may be more
+_PROBLEMS = 100000
+
+
 def _damaged(path, why):
     error = Damaged(f"{path}: the store is damaged or is no database ({why}): run `db new` to move it aside and start "
                     "an empty one, then `db load <export>` to bring an export back")
@@ -1228,8 +1232,65 @@ class SqliteBackend(Backend):
                     left.append({"table": table, "key": None, "why": "a column of it is not there"})
                     continue
                 self._salvage_table(con, table, [c for c in columns(table) if c in named], rows[table], left)
+            self._unknown_losses(con, left)
         self._leave_out_referring(rows, left)
         return rows, left
+
+    def _unknown_losses(self, con, left):
+        """SQLite can read a damaged page as sound, with fewer rows. So `left` gets an unknown number of rows, unless
+        each problem of the full check is surely one of an index. It names the tables the check tells of."""
+        def doubt(tables):
+            known = {entry["table"] for entry in left if entry["key"] is None}
+            if not (tables or known):
+                tables = ["the store"]
+            left.extend({"table": table, "key": None, "why": "the full check found damage that may have cost rows"}
+                        for table in dict.fromkeys(tables) if table not in known)
+
+        try:
+            said = [str(row[0]) for row in con.execute(f"PRAGMA integrity_check({_PROBLEMS})")]
+            if said == ["ok"]:
+                return
+            found = con.execute("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master").fetchall()
+        except (sqlite3.Error, UnicodeDecodeError) as e:
+            if any(word in str(e) for word in ("locked", "busy")):
+                raise
+            return doubt([])
+        indexes = {name: (table, sql) for kind, name, table, _, sql in found if kind == "index"}
+        roots = {root: table for _, _, table, root, _ in found if root}
+        lines = [line for text in said for line in text.split("\n") if line and not line.startswith("*** ")]
+        sure, told, whole = len(said) < _PROBLEMS, [], {}
+        for line in lines:
+            index = re.fullmatch(r"(?:row \d+ missing from|wrong # of entries in|non-unique entry in) index (.+)", line)
+            if index and index[1] in indexes:
+                table, sql = indexes[index[1]]
+                if index[1] not in whole:
+                    whole[index[1]] = self._gives_all_of(con, table, index[1], sql)
+                if not whole[index[1]]:
+                    sure = False
+                    told.append(table)
+                continue
+            sure = False
+            root = re.search(r"\b[Tt]ree (?:page )?(\d+) ", line)
+            column = re.fullmatch(r"(?:NULL value in|CHECK constraint failed in) (\w+)(?:\.\w+)?", line)
+            if root and int(root[1]) in roots:
+                told.append(roots[int(root[1])])
+            elif column:
+                told.append(column[1])
+        if not sure:
+            doubt(told)
+
+    @staticmethod
+    def _gives_all_of(con, table, index, sql):
+        """Whether the table itself gives every row that the index holds; False when that cannot be told."""
+        _, partial, where = (sql or "").partition(" WHERE ")
+        try:
+            held = con.execute(f"SELECT rowid FROM {_quoted(table)} INDEXED BY {_quoted(index)}{partial}{where}")
+            held = {row[0] for row in held}
+            return held <= {row[0] for row in con.execute(f"SELECT rowid FROM {_quoted(table)} NOT INDEXED")}
+        except (sqlite3.Error, UnicodeDecodeError) as e:
+            if any(word in str(e) for word in ("locked", "busy")):
+                raise
+            return False
 
     def _salvage_table(self, con, table, names, rows, left):
         """Read one table in its own order, without an index, and go on behind a page that cannot be read."""
