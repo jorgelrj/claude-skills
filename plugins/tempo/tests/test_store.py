@@ -2211,6 +2211,63 @@ class Export(Case):
         self.assertEqual(header["rows"]["events"], 2)
         self.assertEqual([(g["table"], g["key"]) for g in header["left_out"]], [("events", None)])
 
+    def linked(self):
+        """A task with a child, a fleet and a campaign, and a row of each kind that names a task."""
+        self.made()
+        tempo_state.new_record("fleet", "f1", {"status": "RUNNING"})
+        child = self.made(self.repo / ".tempo" / "T-001-s1", parent=str(self.task))
+        tempo_state.change(child, lambda st: st.update(fleet="f1", next="one"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(child), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(self.task)}}})
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        tempo_state.change_procs(self.task, lambda rows: rows.append({"label": "web", "pid": 1}))
+        tempo_state.register(self.task, os.getpid())
+        return child
+
+    def saved_and_loaded(self, sql):
+        """Spoil the store with `sql`, save what can be read, and load it into an empty store."""
+        path = tempo_db.location()["location"]
+        raw(path, sql)
+        out = self.tmp / "a.jsonl"
+        db(self, "export", "--partial", out, code=1)
+        self.empty_cache()
+        self.assertIn("LOADED:", db(self, "load", out))
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+
+    def set_next(self, folder):
+        """What `set --next` changes, through the access function of the store."""
+        tempo_state.change(folder, lambda st: st.update(next="two"), event={"ev": "set"})
+        self.assertEqual(tempo_state.read(folder)["next"], "two")
+
+    def test_a_row_that_names_a_lost_task_or_fleet_is_kept_and_works(self):
+        child = self.linked()
+        [fleet] = self.rows("fleets")
+        self.saved_and_loaded("UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001'")
+        raw(tempo_db.location()["location"], "DELETE FROM fleets")  # as when its row is lost
+        [row] = self.rows("tasks")
+        self.assertTrue(row["parent_uid"])
+        self.assertEqual(row["fleet_uid"], fleet["uid"])
+        for table in ("waits", "procs", "session_tasks", "campaign_nodes"):
+            with self.subTest(table):
+                [kept] = self.rows(table)
+                self.assertNotIn(kept["task_uid"], (None, row["uid"]))
+        found = tempo_state.read(child)
+        self.assertIsNone(found["parent"])
+        self.assertEqual(found["fleet"], "f1")
+        self.set_next(child)
+        self.assertEqual(tempo_state.records("wait"), {})
+        self.assertIsNone(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"])
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[]])
+
+    def test_a_task_whose_child_was_lost_works(self):
+        child = self.linked()
+        self.saved_and_loaded("UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001-s1'")
+        self.assertIsNone(tempo_state.read(self.task)["children"]["s1"]["folder"])
+        self.set_next(self.task)
+        self.assertIn("| s1 |", tempo_state.tracker(self.task, tempo_state.read(self.task)) or
+                      (self.task / "tracker.md").read_text(encoding="utf-8"))
+
     def test_a_load_names_what_was_left_out(self):
         self.with_events(3)
         self.spoil(1)
