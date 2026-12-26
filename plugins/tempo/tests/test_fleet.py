@@ -1410,6 +1410,116 @@ class UnreadableRecords(Base):
         self.assertTrue(live)
 
 
+class OneSupervisor(Base):
+    """One supervisor per worker: claimed in one transaction, and every write of a supervisor needs the record to name
+    it still."""
+
+    def supervise(self):
+        out = open(self.tmp / f"sup-{time.monotonic_ns()}.txt", "w")
+        self.addCleanup(out.close)
+        p = subprocess.Popen([PY, str(SCRIPTS / "tempo_fleet.py"), "_supervise", "K-1"], env=self.env, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+
+        def end():
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(10)
+
+        self.addCleanup(end)
+        return p
+
+    def queued(self):
+        self.record(status="QUEUED", supervisor_pid=None, session_id=None, run_id=None, terminal=None)
+        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": False}))
+
+    def test_two_supervisors_on_one_record_start_one_session(self):
+        for round_ in range(4):
+            with self.subTest(round_):
+                self.queued()
+                both = [self.supervise(), self.supervise()]
+                self.eventually(lambda: any(p.poll() is not None for p in both), timeout=60)
+                rec = self.until("K-1", {"RUNNING"})
+                time.sleep(1)
+                alive = [p for p in both if p.poll() is None]
+                self.assertEqual([p.pid for p in alive], [rec["supervisor_pid"]])
+                self.assertEqual(len(self.hc()["terms"]), 1)
+                self.assertEqual(len(rec["runs"]), 1)
+                for p in alive:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(10)
+
+    def test_a_second_queue_step_during_the_first_launch_launches_nothing(self):
+        self.queued()
+        stale = tempo_fleet.load("K-1")
+        launched = []
+
+        class Once(FakeBackend):
+            def launch(self, rec, argv, env):
+                launched.append(rec["run_id"])
+                if len(launched) == 1:
+                    tempo_fleet.queue_step(dict(stale))
+                return {"terminal": "t1", "name": "n"}
+
+        with mock.patch.dict(tempo_fleet.IMPLS, {"hc": Once}):
+            tempo_fleet.queue_step(tempo_fleet.load("K-1"))
+        self.assertEqual(len(launched), 1)
+
+    def test_a_queue_step_never_brings_back_an_ended_worker(self):
+        self.queued()
+        stale = tempo_fleet.load("K-1")
+        tempo_fleet.update("K-1", status="ABORTED")
+        FakeBackend.reset()
+        with mock.patch.dict(tempo_fleet.IMPLS, {"hc": FakeBackend}):
+            tempo_fleet.queue_step(stale)
+            tempo_fleet.launch(stale)
+        self.assertEqual((FakeBackend.launched, tempo_fleet.load("K-1")["status"]), ([], "ABORTED"))
+
+    def owned(self, pid):
+        return mock.patch.object(tempo_fleet, "OWNER", {"key": "K-1", "pid": pid, "start": "s"})
+
+    def test_a_supervisor_the_record_no_longer_names_writes_launches_and_types_nothing(self):
+        FakeBackend.reset()
+        rec = self.record(terminal="t1", supervisor_pid=111, supervisor_start="s")
+        with mock.patch.dict(tempo_fleet.IMPLS, {"hc": FakeBackend}), self.owned(222):
+            for act in (lambda: tempo_fleet.update("K-1", reason="mine"), lambda: tempo_fleet.launch(dict(rec)),
+                        lambda: tempo_fleet.wake(dict(rec), "go")):
+                with self.assertRaises(tempo_fleet.Deposed):
+                    act()
+        self.assertEqual((FakeBackend.launched, FakeBackend.sent, FakeBackend.ended), ([], [], []))
+        self.assertIsNone(tempo_fleet.load("K-1")["reason"])
+        with self.owned(111):
+            self.assertEqual(tempo_fleet.update("K-1", reason="mine")["reason"], "mine")
+
+    def test_a_live_supervisor_keeps_its_claim_and_a_dead_one_loses_it(self):
+        self.record(status="QUEUED", supervisor_pid=4141)
+        with mock.patch.object(tempo_fleet, "sup_judged", lambda rec: True):
+            self.assertIsNone(tempo_fleet.claim("K-1"))
+        with mock.patch.object(tempo_fleet, "sup_judged", lambda rec: None):
+            self.assertIsNone(tempo_fleet.claim("K-1"))  # one that cannot be judged counts as alive
+        with mock.patch.object(tempo_fleet, "sup_judged", lambda rec: False):
+            self.assertEqual(tempo_fleet.claim("K-1")["pid"], os.getpid())
+
+    def test_a_ps_that_times_out_is_no_dead_supervisor(self):
+        rec = self.record(supervisor_pid=os.getpid())
+        with mock.patch.object(tempo_fleet, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 127, "", "x")):
+            self.assertIsNone(tempo_fleet.sup_judged(rec))
+            self.assertTrue(tempo_fleet.sup_alive(rec))
+            self.assertFalse(tempo_fleet.orphaned(rec))
+
+    def test_a_pid_with_another_start_token_is_not_the_supervisor(self):
+        rec = self.record(supervisor_pid=os.getpid(), supervisor_start="another")
+        self.assertIs(tempo_fleet.sup_judged(rec), False)
+
+    def test_a_spawn_clears_no_claim(self):
+        self.record(status="RUNNING", supervisor_pid=4141)
+        proc = mock.Mock(pid=4242)
+        proc.poll.return_value = 0
+        with mock.patch.object(tempo_fleet.tempo_os, "spawn", return_value=proc), \
+                mock.patch.object(tempo_fleet, "sup_alive", lambda rec: True):
+            tempo_fleet.spawn_supervisor("K-1")  # the spawned one yields to the live one: no failure
+        self.assertEqual(tempo_fleet.load("K-1")["supervisor_pid"], 4141)
+
+
 class Hc(Base):
     def test_a_question_is_noticed_notified_and_the_answer_typed_into_the_session(self):
         self.notifier_on()

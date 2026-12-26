@@ -296,16 +296,75 @@ def _save(rec):
     rec["moves"] = saved.get("moves") or 0
 
 
+class Deposed(BaseException):
+    """The record no longer names this process as its supervisor: it writes, launches and types nothing more, and
+    ends. No `except Exception` holds it back."""
+
+
+OWNER = None  # {"key", "pid", "start"} of the worker this process supervises: supervise() sets it
+
+
+def _names(rec, owner):
+    return (rec.get("supervisor_pid"), rec.get("supervisor_start")) == (owner["pid"], owner["start"])
+
+
 def _change(key, fn):
     """One transaction on a record: fn(rec) edits it, returning False writes nothing. The record as it is after that,
-    None when there is none. fn calls nothing slow."""
+    None when there is none. fn calls nothing slow. ONE SUPERVISOR PER WORKER: every write of a supervisor comes
+    through here and is judged here, in the transaction: Deposed when the record names another."""
+    owner = OWNER if OWNER and OWNER["key"] == key else None
+    deposed = []
+
     def edit(rec):
+        if owner and not _names(rec, owner):
+            deposed.append(True)
+            return False
         if fn(rec) is False:
             return False
         rec["updated"] = now()
         _clean(rec)
 
-    return tempo_state.change_record("fleet", key, edit)
+    out = tempo_state.change_record("fleet", key, edit)
+    if deposed:
+        raise Deposed(key)
+    return out
+
+
+def check_owner(key):
+    """Deposed when this process supervises `key` and the record names another: asked before what no write precedes."""
+    if OWNER and OWNER["key"] == key:
+        _change(key, lambda rec: False)
+
+
+def start_token(pid):
+    try:
+        found = tempo_procs.start_table([pid]).get(pid, {}).get("start")
+    except (OSError, RuntimeError):
+        return None
+    return None if found is None else str(found)
+
+
+def claim(key):
+    """Make this process the supervisor of the worker: {"key", "pid", "start"}. None when there is no record, or it
+    names a supervisor that lives or cannot be judged. Judged before the transaction, compared again in it."""
+    rec = load(key)
+    if rec is None:
+        return None
+    me = os.getpid()
+    if rec.get("supervisor_pid") not in (None, me) and sup_judged(rec) is not False:
+        return None
+    judged = (rec.get("supervisor_pid"), rec.get("supervisor_start"))
+    mine = {"key": key, "pid": me, "start": start_token(me)}
+    taken = []
+
+    def take(cur):
+        if (cur.get("supervisor_pid"), cur.get("supervisor_start")) != judged:
+            return False
+        cur.update(supervisor_pid=me, supervisor_start=mine["start"], supervisor_ready=True)
+        taken.append(True)
+
+    _change(key, take)
+    return mine if taken else None
 
 
 SUPERVISING = False  # this process is a supervisor: supervise() sets it
@@ -1464,38 +1523,52 @@ def _record_launch(cur, got, session, message):
 
 def launch(rec, message=None):
     """Start a worker session (a new run) for the record. Returns the new record. The record says so before the backend
-    is called: when that write is refused (StoreError) nothing is launched."""
+    is called: when that write is refused (StoreError) nothing is launched. Nothing is launched either when the record
+    is no longer as `rec` was read (its status or its mark), has ended or carries a stop."""
     b = backend_of(rec)
     headless = rec["backend"] == "headless"
+    key = rec["key"]
+    read = (rec.get("status"), rec.get("launching"))
+
+    def as_read(cur):
+        return (cur.get("status"), cur.get("launching")) == read and cur.get("status") not in ENDED and not cur.get("stop")
+
+    check_owner(key)
+    cur = load(key)
+    if cur is None or not as_read(cur):
+        return cur or rec
+    run_id = uuid.uuid4().hex[:12]
+    session = str(uuid.uuid4())
+    # everything that reads or can fail is made before the mark: after it a session may run
+    text = message or first_message(rec)
+    new = {**rec, "run_id": run_id, "session_id": session}
+    argv, env = worker_argv(new, text, headless), worker_env(new, headless)
     if rec.get("backend") in ("hc", "tmux") and rec.get("terminal"):
         try:
             b.end(rec)  # a finished session of the same name would block the new one
         except NotOurs:
             pass
-    run_id = uuid.uuid4().hex[:12]
-    session = str(uuid.uuid4())
     before = (rec.get("launching") or {}).get("back") or rec.get("status")
     mark = {"at": now(), "step": "run", "back": before, "supervisor": os.getpid()}
-    log_file = log_path(rec["key"], "jsonl")
+    log_file = log_path(key, "jsonl")
     fields = dict(run_id=run_id, session_id=session, status="STARTING", session_closed=None, launching=mark,
                   pending=message, terminal=None, pid=None, space=None)
     if headless:
         fields["log_offset"] = log_file.stat().st_size if log_file.exists() else 0
-    stopped = []
+    started = []
 
     def start(cur):
-        if cur.get("stop"):
-            stopped.append(True)
+        if not as_read(cur):
             return False
         cur.update(fields)
+        started.append(True)
 
-    cur = _change(rec["key"], start)
-    if cur is None or stopped:
+    cur = _change(key, start)
+    if not started:
         return cur or rec
-    rec = cur
-    message = message or first_message(rec)
+    rec, message = cur, text
     try:
-        got = b.launch(rec, worker_argv(rec, message, headless), worker_env(rec, headless))
+        got = b.launch(rec, argv, env)
     except (RuntimeError, OSError) as e:
         return launch_failed(rec, b, e, message)
 
@@ -1645,14 +1718,26 @@ def limit_until():
     return max(ts) if ts else None
 
 
-def sup_alive(rec):
+def sup_judged(rec):
+    """Whether the record's supervisor runs: True, False, or None when that cannot be told (a `ps` that times out)."""
     pid = rec.get("supervisor_pid")
     if not pid or not tempo_os.alive(pid):
         return False
+    if rec.get("supervisor_start"):
+        found = start_token(pid)
+        if found is not None and found != rec["supervisor_start"]:
+            return False  # another process got that pid
     if tempo_os.WINDOWS:
         return True
     r = run(["ps", "-o", "command=", "-p", str(pid)], timeout=10)
+    if r.returncode == 127 or (r.returncode == 0 and not r.stdout.strip()):
+        return None
     return r.returncode == 0 and "_supervise" in r.stdout and rec["key"] in r.stdout
+
+
+def sup_alive(rec):
+    """One that cannot be judged counts as alive: no second one starts beside it."""
+    return sup_judged(rec) is not False
 
 
 def orphaned(rec):
@@ -1731,7 +1816,17 @@ def queue_step(rec):
         if why:
             return _queued(rec, why)
         mark = {"at": now(), "step": "slot", "back": rec.get("status"), "supervisor": os.getpid()}
-        rec = update(rec["key"], status="STARTING", reason=None, launching=mark) or rec
+        read, taken = (rec.get("status"), rec.get("launching")), []
+
+        def take(cur):
+            if (cur.get("status"), cur.get("launching")) != read or cur.get("stop"):
+                return False
+            cur.update(status="STARTING", reason=None, launching=mark)
+            taken.append(True)
+
+        rec = _change(rec["key"], take) or rec
+    if not taken:  # something else came first: the next tick reads it
+        return 0
     launch(rec, rec.get("pending"))
     return poll_seconds(rec)
 
@@ -2417,7 +2512,8 @@ def tick(rec):
                         update(rec["key"], reason=why)
                     return poll_seconds(rec)
                 mark = {"at": now(), "step": "slot", "back": "LIMIT", "supervisor": os.getpid()}
-                cur = update_if(rec["key"], {"LIMIT"}, status="STARTING", launching=mark)
+                cur = None if rec.get("launching") else update_if(rec["key"], {"LIMIT"}, status="STARTING",
+                                                                  launching=mark)
         else:
             cur = update_if(rec["key"], {"LIMIT"})
         if cur is None:  # a stop, or your words, came in since this step loaded the record: the next tick has it
@@ -2787,28 +2883,45 @@ def sleep_until(key, seconds):
 
 
 def supervise(key):
-    global SUPERVISING
-    SUPERVISING = True
+    global SUPERVISING, OWNER
 
     def term(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, term)
+    SUPERVISING = True
+    try:
+        while True:
+            try:
+                owner = claim(key)
+                if owner is None:
+                    rec = load(key)
+                    if rec is None:
+                        return 1
+                    log(key, f"supervisor {os.getpid()}: another one (pid {rec.get('supervisor_pid')}) runs; this one ends")
+                    return 0
+                break
+            except tempo_os.Unreadable as e:
+                log(key, f"{e}; trying again")
+                time.sleep(poll_seconds())
+        OWNER = owner
+        log(key, f"supervisor {os.getpid()} up")
+        return _supervise(key, owner)
+    except Deposed:
+        log(key, f"supervisor {os.getpid()}: the record names another; this one ends")
+        return 0
+    finally:
+        SUPERVISING, OWNER = False, None
+
+
+def _supervise(key, owner):
     rec = None
-    while True:
-        try:
-            rec = update(key, supervisor_pid=os.getpid(), supervisor_ready=True)
-            break
-        except tempo_os.Unreadable as e:
-            log(key, f"{e}; trying again")
-            time.sleep(poll_seconds())
-    if rec is None:
-        return 1
-    log(key, f"supervisor {os.getpid()} up")
     while True:
         try:
             rec = load(key)
             if rec is None or rec.get("stop"):
                 return 0
+            if not _names(rec, owner):
+                raise Deposed(key)
             began = now()
             try:
                 wait = tick(rec)
@@ -2820,8 +2933,6 @@ def supervise(key):
                 again, done = [], []
 
                 def leave(cur):
-                    if cur.get("supervisor_pid") != os.getpid():
-                        return False
                     # an answer came in while this step ran (a RELAUNCH, or words typed in): carry it out
                     if cur.get("status") == "RELAUNCH" or (cur.get("sent_at") or 0) >= began:
                         again.append(True)
@@ -2844,7 +2955,7 @@ def supervise(key):
 
 def spawn_supervisor(key):
     try:
-        update(key, supervisor_pid=None, supervisor_ready=False, stop=None)
+        update(key, supervisor_ready=False, stop=None)  # the claim is the new supervisor's own to take
     except tempo_os.Unreadable as e:  # a worker needs its supervisor, which retries its own first write
         log(key, f"{e}; spawning the supervisor all the same")
     log_path(key).parent.mkdir(parents=True, exist_ok=True)
@@ -2861,13 +2972,13 @@ def spawn_supervisor(key):
             rec, unread = load(key) or {}, None
         except tempo_os.Unreadable as e:
             rec, unread = {}, e
-        ready = rec.get("supervisor_ready")
-        if ready and rec.get("supervisor_pid") == proc.pid:
-            return proc.pid
-        # it came up and ended on purpose before this look (nothing was left to watch): that is no failure
-        if ready and rec.get("supervisor_pid") is None and proc.poll() == 0:
+        if rec.get("supervisor_ready") and rec.get("supervisor_pid") == proc.pid:
             return proc.pid
         if proc.poll() is not None:
+            # it came up and ended on purpose before this look (nothing was left to watch), or it yielded to the one
+            # that runs: neither is a failure
+            if proc.poll() == 0 and (rec.get("supervisor_ready") or (rec.get("supervisor_pid") and sup_alive(rec))):
+                return proc.pid
             break
         time.sleep(0.05)
     if unread is not None and proc.poll() is None:
@@ -3778,7 +3889,7 @@ def stop_one(key):
         print(f"STOP: {key} already {rec['status']}{note}")
         return 0
     rec = update(key, stop=True) or rec
-    if sup_alive(rec):
+    if sup_judged(rec):  # never a pid that cannot be told to be it
         tempo_os.kill(rec["supervisor_pid"], group=True)
         for _ in range(50):
             if not tempo_os.alive(rec["supervisor_pid"]):
@@ -3818,7 +3929,7 @@ def stop_one(key):
             note += f"; tempo_state set failed: {(r.stderr or r.stdout).strip()[:200]}"
     rec = end_run(rec)
     rec = update(key, status="ABORTED", reason="stopped by you" + note, ended=now(), stop=None, launching=None,
-                 sending=None) or rec
+                 sending=None, supervisor_pid=None, supervisor_start=None) or rec
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
     print(f"STOP: {key} ABORTED{note}")
