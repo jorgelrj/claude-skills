@@ -226,7 +226,6 @@ Exit 0 ok, 1 error, 3 claim: the folder exists.
 import argparse
 import contextlib
 import datetime as dt
-import csv
 import difflib
 import errno
 import io
@@ -408,10 +407,10 @@ def top_folder(d, st):
     return cur
 
 
-def own_record(d, st):
+def own_record(d, st, strict=False):
     """(key, record) of this task's fleet record, else None. The key is the state's `fleet` (`init` writes it); the
     record counts only when it is this task's (a child's: its top task's), so an old task or a test run never reads
-    another worker's record. Any error reads as none."""
+    another worker's record. Any error reads as none; `strict`: a store that cannot be read raises."""
     try:
         key = st.get("fleet")
         if not key:
@@ -427,13 +426,17 @@ def own_record(d, st):
         else:
             mine = own.parent == (Path(rec["cwd"]) / ".tempo").resolve()
         return (key, rec) if mine else None
+    except StoreError:
+        if strict:
+            raise
+        return None
     except Exception:
         return None
 
 
-def pause_request(d, st):
+def pause_request(d, st, strict=False):
     """(key, pause, record) when this task's fleet record asks it to pause, else None."""
-    got = own_record(d, st)
+    got = own_record(d, st, strict)
     return (got[0], got[1]["pause"], got[1]) if got and got[1].get("pause") else None
 
 
@@ -517,20 +520,24 @@ def pause_task(d, st):
     if why:
         print(f"tempo_state: pause refused: {why}", file=sys.stderr)
         return 1
-    import tempo_fleet
-    req, parked = pause_request(d, st), None
-    if req:  # read again under the record's lock: a `resume` that withdraws it takes the same lock
-        with tempo_fleet.Locked(req[0]):
-            parked = pause_request(d, st)
-            if parked:
-                # forget the last wake: after an answer the task parks for the same id again, and the supervisor
-                # would take this park as already woken
-                rec = tempo_fleet.load(req[0])
-                rec["woke_pause"] = None
-                tempo_fleet._save(rec)
-                mark = {"pause": parked[1].get("at"), "at": now(), "by": parked[1].get("by")}
-                st = _changed(d, lambda s: s.__setitem__("paused", mark),
-                              {"ev": "pause", "state": f"{st['stage']}/{st['status']}"}, number=st.number)
+    # the request and the top folder are resolved before the transaction: reading them may run git
+    req, parked = pause_request(d, st, strict=True), {}
+    if req:
+        def forget_wake(rec):  # read again in the write: a `resume` may have withdrawn the pause
+            if not rec.get("pause"):
+                return False
+            # forget the last wake: after an answer the task parks for the same id again, and the supervisor
+            # would take this park as already woken
+            rec.update(woke_pause=None, updated=time.time())
+            parked.update(rec["pause"])
+
+        def mark(s):
+            change_record("fleet", req[0], forget_wake)
+            if not parked:
+                return False
+            s["paused"] = {"pause": parked.get("at"), "at": now(), "by": parked.get("by")}
+
+        st = _changed(d, mark, {"ev": "pause", "state": f"{st['stage']}/{st['status']}"}, number=st.number)
     if not parked:
         print(f"NOT PAUSED: the pause was withdrawn; go on. Next action: {st['next']}")
         return 0
@@ -543,7 +550,7 @@ def pause_task(d, st):
 def clear_pause(d, st):
     mark = st.get("paused")
     # every resume runs this, parked or not, so the fleet's message is taken off; a child's never touches the record
-    own, kept = None if st.get("parent") else own_record(d, st), False
+    own, kept = None if st.get("parent") else own_record(d, st, strict=True), False
     if own:
         import tempo_fleet
         kept = tempo_fleet.on_clear(own[0], mark.get("pause") if mark else None)
@@ -1722,7 +1729,7 @@ def live_session(folders):
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
-STORE_GROUPS = {"tasks"}  # the import groups whose access functions use the store
+STORE_GROUPS = {"tasks", "fleet"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
@@ -3078,6 +3085,7 @@ def _files(kind, group):
     """Whether the kind's records of `group` are read from the old files. Raises for a group that is not switched and
     whose kind has no old side."""
     if not _old(group):
+        require_import(group)  # while its old files wait, no row is read
         return False
     if kind not in _FILE_KINDS:
         _store(group)
@@ -3516,8 +3524,7 @@ def add_record(kind, rec):
     spec = _kind(kind)
     if kind not in _NUMBERED:
         raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
-    if _files(kind, spec.group):
-        return _file_add_record(rec)
+    _files(kind, spec.group)  # no old side: a group that is not switched raises
     with _backend().write() as db:
         last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
         number = 1 if last is None else last + 1
@@ -3544,7 +3551,7 @@ def forget_record(kind, key):
 # Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
 # call.
 
-_FILE_KINDS = ("fleet", "campaign", "watcher", "ledger")  # the kinds another script, or a test, reads
+_FILE_KINDS = ("campaign", "watcher")  # the kinds another script, or a test, reads
 
 
 def _state_text(state):
@@ -3607,8 +3614,6 @@ def _record_value(path):
 def _record_keys(kind, side):
     """[(key, file)] of a kind's records on one side."""
     folder = _record_folder(side)
-    if kind == "fleet":
-        return [(f.stem, f) for f in folder.glob("*.json")]
     if kind == "campaign":
         return [(f.parent.name, f) for f in folder.glob("*/campaign.json")]
     out = [(side, folder / "watcher.state")] if (folder / "watcher.state").exists() else []
@@ -3616,28 +3621,8 @@ def _record_keys(kind, side):
                   if f.name != "watcher.state"]
 
 
-def _ledger_rows():
-    """{number: row} of the fleet ledger, each row by the names of its header line."""
-    path = _record_folder("fleet") / "ledger.tsv"
-    try:
-        with open(path, encoding="utf-8") as f:
-            return {str(n): row for n, row in enumerate(csv.DictReader(f, delimiter="\t"), 1)}
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        raise BadRecord(f"{path}: {e}") from e
-
-
 def _file_records(kind, side, prefix, unreadable):
     found = {}
-    if kind == "ledger":
-        try:
-            return {key: row for key, row in _ledger_rows().items() if key.startswith(prefix)}
-        except BadRecord as e:
-            if unreadable is None:
-                raise
-            unreadable.append(("", e))
-            return found
     for key, path in sorted(_record_keys(kind, side)):
         if not key.startswith(prefix):
             continue
@@ -3654,7 +3639,7 @@ def _file_records(kind, side, prefix, unreadable):
 
 
 def _file_record(kind, key):
-    return _ledger_rows().get(key) if kind == "ledger" else _record_value(_record_path(kind, key))
+    return _record_value(_record_path(kind, key))
 
 
 def _file_write_record(kind, key, rec):
@@ -3666,31 +3651,15 @@ def _file_write_record(kind, key, rec):
 
 @contextlib.contextmanager
 def _record_lock(kind, key):
-    """The lock file the record's own script holds from a read to its write; a watcher memory and the ledger's rows
-    have their own."""
+    """The lock file the record's own script holds from a read to its write; a watcher memory has none."""
     if kind == "watcher":
         yield
         return
-    path = {"fleet": _record_folder("fleet") / f"{key}.lock", "campaign": _record_folder("campaign") / key / "campaign.lock",
-            "ledger": _record_folder("fleet") / "ledger.lock"}[kind]
+    path = _record_folder("campaign") / key / "campaign.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+", encoding="utf-8") as f:
         tempo_os.lock(f)
         yield
-
-
-def _write_ledger(rows):
-    import tempo_fleet  # only here: it imports more than a state command needs
-    names = tempo_fleet.LEDGER_HEAD.rstrip("\n").split("\t")
-    lines = ["\t".join(str(row.get(n) or "").replace("\t", " ") for n in names) + "\n" for row in rows]
-    _replace_file(_record_folder("fleet") / "ledger.tsv", tempo_fleet.LEDGER_HEAD + "".join(lines))
-
-
-def _file_add_record(rec):
-    with _record_lock("ledger", ""):
-        rows = list(_ledger_rows().values())
-        _write_ledger(rows + [rec])
-    return str(len(rows) + 1)
 
 
 def _file_change_record(kind, key, fn):
@@ -3703,12 +3672,7 @@ def _file_change_record(kind, key, fn):
         rec = json.loads(_json(old or {}))
         if fn(rec) is False:
             return old
-        if kind == "ledger":
-            rows = _ledger_rows()
-            rows[key] = rec
-            _write_ledger(rows.values())
-        else:
-            _file_write_record(kind, key, rec)
+        _file_write_record(kind, key, rec)
     return rec
 
 
@@ -3736,6 +3700,14 @@ def _lease_backend(name):
     return _backend(leases=head in ("heavy", "run"))  # the run leases have a place of their own
 
 
+def _start_table(pid):
+    """tempo_procs.start_table of one pid, {} when the processes cannot be listed: a lease is taken all the same."""
+    try:
+        return tempo_procs.start_table([pid])
+    except (OSError, RuntimeError):
+        return {}
+
+
 def _runs(pid, start, seen):
     """Whether the holder still runs. `seen` keeps the listing, so that processes are listed every 2 s at most. One that
     runs and cannot be listed counts as running."""
@@ -3745,7 +3717,7 @@ def _runs(pid, start, seen):
         return True
     at, table = seen.get(pid, (None, None))
     if at is None or time.monotonic() - at >= 2:
-        table = tempo_procs.start_table([pid])
+        table = _start_table(pid)
         seen[pid] = time.monotonic(), table
     return pid not in table or tempo_procs.alive(pid, start, table)
 
@@ -3778,7 +3750,7 @@ def _take(backend, name, start, seen):
 def lease(name, wait=None):
     """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it."""
     backend = _lease_backend(name)
-    start = tempo_procs.start_table([os.getpid()]).get(os.getpid(), {}).get("start")
+    start = _start_table(os.getpid()).get(os.getpid(), {}).get("start")
     end = None if wait is None else time.monotonic() + wait
     seen = {}
     while True:

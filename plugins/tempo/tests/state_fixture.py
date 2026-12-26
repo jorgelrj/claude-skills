@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """A scratch store for the live checks of tempo_state.py: nothing outside its folder is read or written.
 
-    state_fixture.py make <F> --old [--home] [--live-session]
+    state_fixture.py make <F> --old [--home] [--live-session] [--live-supervisor]
                                                    the same repo with three tasks written by TEMPO 0.53.1's own
                                                    scripts (commit 8913df2) and no store: T-001 in BUILD, T-002, and
                                                    T-003 with a state.md only. --live-session: a process that reads as
-                                                   a Claude session, listed by a sessions file; it ends by itself
+                                                   a Claude session, listed by a sessions file; it ends by itself. Two fleet records
+                                                   as 0.53.1 wrote them, AV-1 (DONE) and AV-2 (WAITING), and a usage
+                                                   reading. --live-supervisor: a process that reads as AV-2's
+                                                   `_supervise`, named in its record; it ends by itself
     state_fixture.py make <F> [--home] [--empty]   a git repo <F>/repo with two tasks, and the `export` lines to set.
                                                    --home: <F> is HOME and the store is its ~/.tempo (no TEMPO_CACHE).
                                                    --empty: no task and no store.
@@ -180,6 +183,42 @@ def live_session(root, folders):
     print(f"# SESSION: pid {process.pid} is listed as a Claude session; end it with `kill {process.pid}`")
 
 
+def fleet_record(root, key, status, **more):
+    """A fleet record in the format of 0.53.1, of a headless worker with no live process."""
+    at = time.time() - 3600
+    repo_folder = str(root / "repo")
+    rec = {"key": key, "repo": repo_folder, "cwd": repo_folder, "request": f"a request of {key}", "flow": "feature",
+           "lane": "S", "plan_only": False, "after": [], "stack_on": None, "backend": "headless",
+           "backend_why": "fixture", "fleet": {"notify": False, "poll_seconds": 1}, "cap": 3, "required_checks": [],
+           "status": status, "reason": None, "created": at, "updated": at, "moves": 2, "session_id": f"sid-{key}",
+           "run_id": f"run-{key}", "runs": [{"start": at, "end": at + 600, "turns": 3, "usd": 0.5,
+                                             "backend": "headless", "terminal": None}], **more}
+    path = cache_folder() / "fleet" / f"{key}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
+
+
+def live_supervisor(root, key):
+    """A process whose command line reads as a fleet supervisor of 0.53.1."""
+    import tempo_os
+    fake = root / "fake" / "tempo_fleet.py"
+    fake.parent.mkdir(exist_ok=True)
+    fake.write_text(f"import time\ntime.sleep({SESSION_SECONDS})\n", encoding="utf-8")
+    process = tempo_os.spawn([sys.executable, str(fake), "_supervise", key], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"# SUPERVISOR: pid {process.pid} is the supervisor of {key}; end it with `kill {process.pid}`")
+    return process.pid
+
+
+def old_fleet(a, root):
+    pid = live_supervisor(root, "AV-2") if a.live_supervisor else None
+    fleet_record(root, "AV-1", "DONE", ended=time.time() - 3000)
+    fleet_record(root, "AV-2", "WAITING", reason="a question", supervisor_pid=pid)
+    reading = {"used_pct": 12.0, "resets_at": time.time() + 3600, "at": time.time() - 60, "source": "statusline"}
+    usage = {"version": 1, "dirs": {os.path.realpath(root / "home" / ".claude"): {"five_hour": reading}}}
+    (cache_folder() / "usage.json").write_text(json.dumps(usage), encoding="utf-8")
+
+
 def old_make(a, root):
     """Three tasks and what lies around them, written by 0.53.1, and no store."""
     tempo = root / "repo" / ".tempo"
@@ -201,6 +240,7 @@ def old_make(a, root):
         (cache / path).parent.mkdir(parents=True, exist_ok=True)
         (cache / path).write_text(text, encoding="utf-8")
     drop_sessions()
+    old_fleet(a, root)
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait()
     session_file(ended.pid, [one])
@@ -356,6 +396,7 @@ def main(argv=None):
     verbs["make"].add_argument("--empty", action="store_true")
     verbs["make"].add_argument("--old", action="store_true")
     verbs["make"].add_argument("--live-session", action="store_true")
+    verbs["make"].add_argument("--live-supervisor", action="store_true")
     verbs["clones"].add_argument("--tasks", action="store_true")
     verbs["access"].add_argument("action", choices=["read", "next"])
     verbs["access"].add_argument("folder")

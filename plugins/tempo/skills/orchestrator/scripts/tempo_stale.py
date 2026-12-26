@@ -561,7 +561,7 @@ def fleet_block(d, st):
     import tempo_os
     try:
         keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
-        for rec in tempo_fleet.records():
+        for rec in tempo_fleet.records(unreadable=[]):  # one of `keys` that cannot be read raises below
             try:
                 if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
                     keys.append(rec["key"])
@@ -639,6 +639,7 @@ def archive_one(d, offline, seen=None):
 
 
 def cmd_archive(a):
+    tempo_state.require_import("tasks", "fleet")  # before anything is listed, archived or moved
     seen = {}
     named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
     for d in named:

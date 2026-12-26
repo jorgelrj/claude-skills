@@ -489,14 +489,11 @@ class Check(Base):
         self.assertIn("## Open questions", (self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.md").read_text())
 
     def test_estimates_come_from_the_fleet_ledger_with_three_done_rows(self):
-        led = self.tmp / "cache" / "fleet" / "ledger.tsv"
-        led.parent.mkdir(parents=True)
-        rows = ["ended\tkey\ttask\trepo\tflow\tlane\tbackend\tstatus\tminutes\tturns\tusd\tlimits\tdenied\tpr"]
-        for m in (30, 60, 90):
-            rows.append(f"x\tK\tT\t/r\tfeature\tM\thc\tDONE\t{m}\t1\t\t0\t0\t")
-        rows.append("x\tK\tT\t/r\tfeature\tL\thc\tDONE\t600\t1\t\t0\t0\t")  # one L row: not enough
-        rows.append("x\tK\tT\t/r\tfeature\tM\thc\tFAILED\t900\t1\t\t0\t0\t")
-        led.write_text("\n".join(rows) + "\n")
+        rows = [("M", "DONE", 30), ("M", "DONE", 60), ("M", "DONE", 90), ("L", "DONE", 600),  # one L row: not enough
+                ("M", "FAILED", 900)]
+        for lane, status, minutes in rows:
+            state_seed.seed_record("ledger", None, {"key": "K", "lane": lane, "status": status,
+                                                    "minutes": str(minutes)})
         a = tc.analyze(self.plan([node("A"), node("B", lane="L"), node("C", estimate_hours=0.5)]),
                        tc.merge_settings({}))
         self.assertEqual(a["est"], {"A": 1.0, "B": 4.0, "C": 0.5})
@@ -3215,8 +3212,7 @@ class UsageReadings(Base):
                            capture_output=True, text=True, env={**self.env, "TEMPO_FLEET": "AV-1"}, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout.strip(), r"^TEMPO AV-1  5h 42% @\d\d:\d\d · 7d 59.5% @\w+ \d\d:\d\d$")
-        data = json.loads((self.tmp / "cache" / "usage.json").read_text())
-        mine = data["dirs"][os.path.realpath(self.tmp / "claude-home")]
+        mine = tc.tempo_state.record("usage", os.path.realpath(self.tmp / "claude-home"))
         self.assertEqual(mine["five_hour"]["used_pct"], 42.0)
         self.assertEqual(mine["seven_day"]["source"], "statusline")
         # no rate_limits yet (before the session's first reply), or junk: the line still prints, nothing is lost
@@ -4540,7 +4536,6 @@ class Body(Base):
         n = self.rec()["nodes"]["A"]
         self.assertEqual((n["usd_prior"], n["retries"]), (1.5, 1))  # the sum is taken before the file goes
         self.assertIsNone(tc.tempo_usage.worker_usd("A"))
-        self.assertFalse(tc.tempo_usage.worker_usd_path("A").exists())
 
     def test_a_fresh_start_keeps_the_cost_file_of_a_worker_that_is_not_the_nodes(self):
         self.campaign(self.plan([node("A")]))

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1264,7 +1265,10 @@ class Session(Base):
         side, middle = "campaign" if side == "campaigns" else side, name[len("watcher."):-len(".state")]
         state_seed.seed_record("watcher", f"{side}:{middle}" if middle else side,
                                {k: v for k, v in m.items() if v is not None}, cache=self.cache)
-        return self.cache / rel
+        if side == "campaign":
+            return self.cache / rel
+        key = f"{side}:{middle}" if middle else side  # a row of the store: `unlink` is its removal
+        return types.SimpleNamespace(unlink=lambda: state_seed.drop_record("watcher", key, cache=self.cache))
 
     def campaign(self, d, key="K-1", repo=None, cid="camp-1", state="RUNNING", **node):
         state_seed.seed_record("campaign", cid, {"id": cid, "state": state, "repo": str(repo or self.repo),
@@ -1310,22 +1314,19 @@ class Session(Base):
                  {"session": "S2", "repo_id": other}]
         for fields in cases:
             with self.subTest(fields=fields):
-                f = self.cache / "fleet" / "watcher.aa.bb.state"
                 if fields is not None:
                     self.watcher(**fields)
                 self.assertFalse(self.held(d))
-                if f.exists():
-                    f.unlink()
+                state_seed.drop_record("watcher", "fleet:aa.bb", cache=self.cache)
         self.watcher(session="S2")  # another session, the same repo
         self.assertTrue(self.held(d))
         self.watcher(repo_id=other)  # the session that started it, in another repo
         self.assertTrue(self.held(d))
-        rec = self.cache / "fleet" / "K-1.json"
-        rec.write_text("{not json")
+        state_seed.break_record("fleet", "K-1", cache=self.cache)
         self.assertFalse(self.held(d))
-        rec.unlink()
+        state_seed.drop_record("fleet", "K-1", cache=self.cache)
         self.assertFalse(self.held(d))
-        (self.cache / "fleet" / "watcher.aa.bb.state").write_text("{not json")
+        state_seed.drop_record("watcher", "fleet:aa.bb", cache=self.cache)
         self.alert(d)
         self.assertEqual(len(self.po()), 1)
         self.assertEqual(self.spawned, [])

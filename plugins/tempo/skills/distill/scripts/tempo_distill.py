@@ -407,10 +407,11 @@ def fleet_block(d, s):
             continue
 
     def status(k):
-        try:
-            return (tempo_state.record("fleet", k) or {}).get("status")
-        except tempo_state.BadRecord:
-            return None
+        bad = []
+        got = tempo_state.records("fleet", k, unreadable=bad)
+        if any(key == k for key, _ in bad):  # not known to be ended: the folder stays
+            return "UNREADABLE"
+        return (got.get(k) or {}).get("status")
     for k in keys:
         if not isinstance(k, str) or k not in there or status(k) in FLEET_ENDED:
             continue
@@ -428,6 +429,8 @@ def fleet_block(d, s):
 
 
 def cmd_apply(repo, tasks, abandoned, abandon_days, archive):
+    if archive:  # before anything is listed, archived or moved
+        tempo_state.require_import("tasks", "fleet")
     if abandoned and (abandon_days <= 0 or not archive):
         print("REFUSED: --abandoned needs --abandoned-after D above 0 (distill.abandoned_after_days) and --archive:"
               " an abandoned session can still be resumed, so it is archived, never deleted")
@@ -511,7 +514,8 @@ def old_archives(repo, days, skipped):
 
 
 def cmd_archive(repo, days, delete):
-    tempo_state.require_import()  # an archived folder with old files is neither listed nor deleted before the import
+    # an archived folder with old files is neither listed nor deleted before the import
+    tempo_state.require_import("tasks", "fleet")
     if days <= 0:
         print("ARCHIVE: PRUNING-OFF (distill.archive_days is 0)")
         if delete:

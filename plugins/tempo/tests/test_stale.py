@@ -656,22 +656,20 @@ class ArchiveTest(Base):
 
     def test_archive_keeps_a_folder_whose_fleet_record_cannot_be_read(self):
         fleet = self.park("WAITING")
-        (fleet / "K-1.json").chmod(0)
-        self.addCleanup((fleet / "K-1.json").chmod, 0o644)
+        state_seed.break_record("fleet", "K-1", cache=self.fx["cache"])
         r = self.run_cli("archive", "--task", self.tdir("T-merged"))
         self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker record unreadable:", r.stdout, r.stderr)
-        self.assertIn(str(fleet / "K-1.json"), r.stdout)
 
     def test_archive_settles_the_fleet_worker_first(self):
         fleet = self.park("WAITING")
         r = self.run_cli("archive", "--task", self.tdir("T-merged"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ARCHIVED repo/T-merged", r.stdout)
-        rec = json.loads((fleet / "K-1.json").read_text())
+        rec = state_seed.read_record("fleet", "K-1", cache=self.fx["cache"])
         self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: x"))
         self.assertTrue(rec.get("ended"))
-        rows = (fleet / "ledger.tsv").read_text().splitlines()
-        self.assertEqual(sum("K-1" in x.split("\t") for x in rows), 1)
+        ledger = state_seed.read_records("ledger", cache=self.fx["cache"])
+        self.assertEqual([r["key"] for r in ledger.values()], ["K-1"])
 
     def test_archive_keeps_a_folder_whose_fleet_worker_is_not_ended(self):
         fleet = self.park("RELAUNCH")
@@ -681,9 +679,9 @@ class ArchiveTest(Base):
         self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker K-1 RELAUNCH", r.stdout)
         self.assertTrue(self.tasks["T-merged"].exists())
         self.assertEqual(self.registry(), records)
-        rec = json.loads((fleet / "K-1.json").read_text())  # settle_dropped may cache task_dir; nothing else moves
+        rec = state_seed.read_record("fleet", "K-1", cache=self.fx["cache"])  # settle_dropped may cache task_dir; nothing else moves
         self.assertEqual((rec["status"], rec["reason"], rec.get("ended")), ("RELAUNCH", "a question", None))
-        self.assertFalse((fleet / "ledger.tsv").exists())
+        self.assertEqual(state_seed.read_records("ledger", cache=self.fx["cache"]), {})
 
     def apply_docs(self):
         home = self.repo / ".tempo" / "docs"

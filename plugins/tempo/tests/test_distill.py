@@ -386,24 +386,23 @@ class Apply(Base):
         r = self.apply_cli()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ARCHIVED T-x -> ", r.stdout)
-        rec = json.loads((fleet / "K-1.json").read_text())
+        rec = state_seed.read_record("fleet", "K-1")
         self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
         self.assertTrue(rec.get("ended"))
-        rows = (fleet / "ledger.tsv").read_text().splitlines()
-        self.assertEqual(sum("K-1" in x.split("\t") for x in rows), 1)
+        self.assertEqual([r["key"] for r in state_seed.read_records("ledger").values()], ["K-1"])
         self.assertFalse(d.exists())
 
     def test_apply_archive_keeps_a_dropped_folder_whose_fleet_worker_is_not_ended(self):
         d, fleet = self.dropped_with_worker("RELAUNCH")
-        before = (fleet / "K-1.json").read_text()
+        before = state_seed.read_record("fleet", "K-1")
         r = self.apply_cli()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("NOT-ARCHIVED T-x: fleet worker K-1 RELAUNCH", r.stdout)
         self.assertTrue(d.exists())
         self.assertEqual(self.records(), [str(d.resolve())])
-        rec, old = json.loads((fleet / "K-1.json").read_text()), json.loads(before)
+        rec, old = state_seed.read_record("fleet", "K-1"), before
         self.assertEqual((rec["status"], rec["reason"]), (old["status"], old["reason"]))
-        self.assertFalse((fleet / "ledger.tsv").exists())
+        self.assertEqual(state_seed.read_records("ledger"), {})
 
     def test_distill_imports_neither_procs_nor_fleet(self):
         import re

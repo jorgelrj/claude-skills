@@ -968,17 +968,15 @@ class PauseRequests(Base):
         super().setUp()
         self.env["TEMPO_FLEET"] = self.KEY
         self.repo = self.tmp / "repo"
-        self.rec = self.tmp / "cache" / "fleet" / f"{self.KEY}.json"
-        self.rec.parent.mkdir(parents=True)
 
     def fleet_rec(self, pause=True, **fields):
         rec = {"key": self.KEY, "status": "RUNNING", "cwd": str(self.repo), "moves": 0, **fields}
         if pause:
             rec["pause"] = pause if isinstance(pause, dict) else {"at": 100.5, "by": "you"}
-        self.rec.write_text(json.dumps(rec))
+        state_seed.seed_record("fleet", self.KEY, rec, cache=self.tmp / "cache")
 
     def record(self):
-        return json.loads(self.rec.read_text())
+        return state_seed.read_record("fleet", self.KEY, cache=self.tmp / "cache")
 
     def pause(self, *extra, code=0):
         return self.state("pause", *extra, code=code)
@@ -1017,9 +1015,9 @@ class PauseRequests(Base):
         self.assertIn("PAUSE:", self.state("set", "--next", "go"))
         self.fleet_rec(pause=False)
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        self.rec.write_text("{not json")
+        state_seed.break_record("fleet", self.KEY, cache=self.tmp / "cache")
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        self.rec.unlink()
+        state_seed.drop_record("fleet", self.KEY, cache=self.tmp / "cache")
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
 
     def refused(self, why):
@@ -1706,8 +1704,6 @@ class Meanwhile(InProcess):
         import tempo_fleet
         self.state("set", "--next", "the next step")
         with mock.patch.object(tempo_state, "pause_request", return_value=("K-1", {"at": 1.0, "by": "you"}, {})), \
-                mock.patch.object(tempo_fleet, "Locked", lambda key: contextlib.nullcontext()), \
-                mock.patch.object(tempo_fleet, "load", return_value={}), mock.patch.object(tempo_fleet, "_save"), \
                 self.meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
             code, out = self.main("pause")
         self.assertEqual(code, 1, out)

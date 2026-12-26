@@ -401,6 +401,8 @@ def _record_open(key):
     import tempo_state  # inside functions: it imports this module at the top
     try:
         rec = tempo_state.record("fleet", key)
+    except tempo_state.StoreError:  # it cannot be read: never taken as ended, and its slot counts as taken
+        return True
     except Exception:
         return False
     return rec is not None and rec.get("status") not in ENDED

@@ -205,7 +205,7 @@ class Gate(Case):
             with self.assertRaises(NotImplementedError):
                 call()
         # the records of the others answer from the old files
-        self.assertEqual(tempo_state.records("fleet"), {})
+        self.assertEqual(tempo_state.records("campaign"), {})
         self.assertIsNone(tempo_state.record("watcher", "campaign"))
         self.assertFalse(Path(tempo_db.location()["location"]).exists())
 
@@ -619,6 +619,27 @@ class NotImported(Waiting):
         self.assertEqual([p.name for p, _ in tempo_state.tasks(self.repo)], ["T-001"])
         self.assertEqual(tempo_state.sessions(), [])
 
+    def old_fleet(self):
+        (self.cache / "fleet").mkdir(parents=True, exist_ok=True)
+        (self.cache / "fleet" / "K-1.json").write_text(json.dumps({"key": "K-1", "status": "DONE"}), encoding="utf-8")
+
+    def test_the_records_of_fleet_raise_while_it_waits(self):
+        self.old_fleet()
+        calls = {
+            "records": lambda: tempo_state.records("fleet"),
+            "records with a list": lambda: tempo_state.records("ledger", unreadable=[]),
+            "record": lambda: tempo_state.record("usage", "/x"),
+            "change_record": lambda: tempo_state.change_record("usd", "K-1", lambda r: self.fail("called")),
+            "new_record": lambda: tempo_state.new_record("fleet", "K-2", {}),
+            "add_record": lambda: tempo_state.add_record("ledger", {}),
+            "forget_record": lambda: tempo_state.forget_record("usd", "K-1"),
+            "a watcher": lambda: tempo_state.record("watcher", "fleet"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Afleet, 1 old files: run .* db import-files\Z")
+
 
 class NotImportedScripts(Waiting):
     """What NotImported.test_<script> shares."""
@@ -687,6 +708,19 @@ class NotImported(NotImportedScripts):
             status="DROPPED", dropped={"why": "x", "children": [str(late), str(other)]}))
         self.given(late, "tempo_stale.py", "revive", "--task", self.task)
         self.assertEqual([tempo_state.read(d)["status"] for d in (self.task, other)], ["DROPPED", "DROPPED"])
+
+    def test_stale_and_distill_ask_for_fleet_before_they_move_anything(self):
+        self.made(stage="DONE", status="DONE")
+        (self.cache / "fleet").mkdir(parents=True, exist_ok=True)
+        (self.cache / "fleet" / "K-1.json").write_text('{"key": "K-1"}', encoding="utf-8")
+        for script, *args in (("tempo_stale.py", "archive", "--task", self.task, "--offline"),
+                              ("tempo_distill.py", "apply", "--task", "T-001", "--archive", "--repo", self.repo),
+                              ("tempo_distill.py", "archive", "--days", "30", "--repo", self.repo)):
+            with self.subTest(script=script, args=args[:2]):
+                r = self.cli(script, *args)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("NOT IMPORTED: fleet, 1 old files: run ", r.stderr)
+        self.assertTrue(self.task.is_dir())
 
     def test_distill(self):
         self.waiting(("tempo_distill.py", "list", "--repo", self.repo),
@@ -1648,9 +1682,8 @@ class Kinds(Case):
         patch = mock.patch.object(tempo_procs, "HOME_CACHE", cache)
         patch.start()
         self.addCleanup(patch.stop)
-        files = {"fleet": ("K-1", cache / "fleet" / "K-1.json"),
-                 "campaign": ("c", cache / "campaigns" / "c" / "campaign.json"),
-                 "watcher": ("fleet:aa", cache / "fleet" / "watcher.aa.state")}
+        files = {"campaign": ("c", cache / "campaigns" / "c" / "campaign.json"),
+                 "watcher": ("campaign:aa", cache / "campaigns" / "watcher.aa.state")}
         root = hasattr(os, "getuid") and os.getuid() == 0
         for kind, (key, path) in files.items():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1867,6 +1900,7 @@ class LeftBehind(Case):
         self.assert_left(lambda: tempo_state.new_record("campaign", "c", {}), campaign)
 
     def test_a_row_in_use_wins(self):
+        state_seed.mark_imported(group="fleet")
         tempo_state.new_record("fleet", "K-1", {"n": 1})
         tempo_state.change_record("usd", "K-1", lambda rec: rec.update(n=1))
         self.write("fleet/K-1.json", b"{")
@@ -1880,6 +1914,7 @@ class LeftBehind(Case):
         self.assertEqual(unread, [])
 
     def test_a_status_line_and_a_watcher_go_on(self):
+        state_seed.mark_imported(group="fleet")
         files = {("usage", "/x/.claude"): ("usage.json", {"dirs": {"/x/.claude": {}}}),
                  ("usd", "K-1"): ("fleet/usd/K-1.json", {}), ("watcher", "fleet"): ("fleet/watcher.state", {}),
                  ("watcher", "fleet:aa"): ("fleet/watcher.aa.state", {})}
@@ -1997,6 +2032,7 @@ class LeftBehind(Case):
                     self.assertIn(name, self.left(kind, "" if kind == "watcher" else "zz"))
 
     def test_nothing_left_behind_costs_one_look(self):
+        state_seed.mark_imported(group="fleet")
         tempo_state.new_record("fleet", "K-1", {})
         looks = []
         for name in ("lstat", "stat", "listdir", "scandir"):

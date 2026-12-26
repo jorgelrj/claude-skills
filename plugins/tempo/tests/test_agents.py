@@ -55,12 +55,12 @@ STATE_FILE = re.compile(r"(?<![\w-])(state\.md|state\.json|events\.jsonl)")
 
 class NoStateFiles(unittest.TestCase):
     """The state is in the store: a prompt or a doc names the old state files only where it describes the import
-    (fleet.md and campaign.md describe records that are still files)."""
+    (campaign.md describes records that are still files)."""
 
     def pages(self):
         for folder in ("agents", "commands", "skills", "docs"):
             for p in sorted((PLUGIN / folder).rglob("*.md")):
-                if p.name not in ("fleet.md", "campaign.md"):
+                if p.name != "campaign.md":
                     yield p
         yield PLUGIN / "README.md"
 
@@ -70,6 +70,11 @@ class NoStateFiles(unittest.TestCase):
                  for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
                  if STATE_FILE.search(line) and not re.search(r"import|Backup", line)]
         self.assertEqual(found, [])
+
+    def test_the_fleet_page_names_no_file_of_the_fleets_records(self):
+        files = re.compile(r"usage\.json|ledger\.tsv|fleet/usd|fleet/<KEY>\.json")
+        text = (PLUGIN / "docs" / "fleet.md").read_text(encoding="utf-8")
+        self.assertEqual([x[:80] for x in text.splitlines() if files.search(x) and "import" not in x], [])
 
     def test_what_read_the_files_asks_the_state_script(self):
         for rel in ("skills/orchestrator/SKILL.md", "commands/resume.md", "agents/verifier.md",

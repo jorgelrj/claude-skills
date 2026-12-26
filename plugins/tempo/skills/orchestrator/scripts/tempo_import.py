@@ -35,11 +35,9 @@ import tempo_procs
 import tempo_state
 from tempo_db import StoreError
 
-GROUPS = ("tasks",)  # the groups this version imports, in the order of the import
+GROUPS = ("tasks", "fleet")  # the groups this version imports, in the order of the import
 # the files under the cache of the groups that are not in GROUPS yet: only to name them, never to read or delete them
 LATER = {
-    "fleet": ("usage.json", "usage.lock", "fleet/*.json", "fleet/*.lock", "fleet/ledger.tsv", "fleet/usd/*",
-              "fleet/watcher*.state"),
     "campaign": ("campaigns/*/campaign.json", "campaigns/*/*.lock", "campaigns/watch*.lock",
                  "campaigns/watcher*.state"),
     "notify": ("notify/waits/*", "notify/digest.json", "notify/held.json", "notify/digest.lock"),

@@ -73,6 +73,8 @@ if a[0] == "run":
     s["terms"][t] = {"address": t, "name": opts.get("--name"), "cwd": opts.get("--cwd"), "labels": labels,
                      "argv": a[i + 1:], "opts": sorted(opts), "state": "live", "status": "working", "turn": 1, "screen": ""}
     save(); print(json.dumps({"address": t, "state": "live"})); sys.exit(0)
+if a[0] == "ls":
+    print(json.dumps([{"address": t, "labels": v.get("labels") or {}} for t, v in s["terms"].items()])); sys.exit(0)
 if a[0] == "get":  # hc get --json gives status as an object; hc ls --json gives it as a string
     o = dict(term(a[1])); o["status"] = {"app": "claude-code", "state": o["status"]}
     print(json.dumps(o)); sys.exit(0)
@@ -474,6 +476,12 @@ class Base(unittest.TestCase):
         tempo_fleet._save(rec)
         return rec
 
+    def ledger_lines(self):
+        """The ledger as its header and one tab-separated line per row."""
+        names = tempo_fleet.LEDGER_HEAD.rstrip("\n").split("\t")
+        return [tempo_fleet.LEDGER_HEAD.rstrip("\n")] + ["\t".join(row[n] for n in names)
+                                                        for row in tempo_state.records("ledger").values()]
+
     def calls(self):
         p = self.fake / "claude-calls.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
@@ -559,7 +567,7 @@ class Notify(Base):
         return d, rec
 
     def watched(self):
-        tempo_fleet.write_memory(tempo_fleet.home() / "watcher.aa.bb.state",
+        tempo_fleet.write_memory("fleet:aa.bb",
                                  {"pid": os.getpid(), "beat": time.time(), "session": "S1"})
 
     def terminal(self):
@@ -669,7 +677,7 @@ class Notify(Base):
         state_seed.seed_task(d.parent, d.name, st)
         tempo_fleet.tell(rec, "WAITING", "the child's question")
         self.assertEqual((self.pushes(), self.notes()), ([], ""))
-        (tempo_fleet.home() / "watcher.aa.bb.state").unlink()
+        state_seed.drop_record("watcher", "fleet:aa.bb")
         tempo_fleet.tell(tempo_fleet.load("K-1"), "WAITING", "the child's question")
         self.assertIn("TEMPO fleet K-1", self.notes())
 
@@ -931,15 +939,12 @@ class Start(Base):
 
     def test_a_new_worker_does_not_inherit_an_earlier_workers_cost(self):
         import tempo_usage
-        f = self.tmp / "cache" / "fleet" / "usd" / "AV-101.json"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps({"sessions": {"s-old": 4.0}}))
+        state_seed.seed_record("usd", "AV-101", {"sessions": {"s-old": 4.0}})
         self.assertEqual(tempo_usage.worker_usd("AV-101"), 4.0)
         self.assertIn("no such fleet worker", self.fleet("start", "AV-101", "--repo", self.repo, "--after", "Z-9",
                                                         "--", "x", code=1))
-        self.assertTrue(f.exists())  # a refused start keeps it
+        self.assertEqual(tempo_usage.worker_usd("AV-101"), 4.0)  # a refused start keeps it
         self.assertIn("AV-101  RUNNING", self.fleet("start", "AV-101", "--repo", self.repo, "--", "add x"))
-        self.assertFalse(f.exists())
         self.assertIsNone(tempo_usage.worker_usd("AV-101"))
 
     def test_hc_worker_is_labelled_and_gets_the_tempo_command_as_its_first_message(self):
@@ -1086,6 +1091,306 @@ class Herdr(Base):
         self.assertIsNone(rec.get("space"))  # status never points at a space that is gone
 
 
+class FakeBackend:
+    """A backend that opens nothing: it keeps what was launched, typed and ended, and answers a look as told."""
+    launched, sent, ended, found, fail, after = [], [], [], ("none", None), None, staticmethod(lambda: None)
+
+    @classmethod
+    def reset(cls):
+        cls.launched, cls.sent, cls.ended, cls.found, cls.fail = [], [], [], ("none", None), None
+        cls.after = staticmethod(lambda: None)
+
+    def launch(self, rec, argv, env):
+        type(self).launched.append(rec["run_id"])
+        self.after()
+        if self.fail:
+            raise RuntimeError(self.fail)
+        return {"terminal": "t9", "name": "n"}
+
+    def look(self, rec):
+        return self.found
+
+    def look_command(self, rec):
+        return "look-it-up"
+
+    def probe(self, rec):
+        return {"alive": True, "status": "working"}
+
+    def info(self, rec, strict=False):
+        return {"state": "live"}
+
+    def read(self, rec, lines=40, strict=False):
+        return ""
+
+    def send(self, rec, text):
+        type(self).sent.append(text)
+        self.after()
+
+    def end(self, rec):
+        type(self).ended.append(rec.get("terminal"))
+
+    def attach(self, rec):
+        return "attach"
+
+
+class Faked(Base):
+    def setUp(self):
+        super().setUp()
+        FakeBackend.reset()
+        self.refused = 0
+        real = tempo_state.change_record
+
+        def change(kind, key, fn):
+            if self.refused and kind == "fleet":
+                self.refused -= 1
+                raise tempo_state.StoreError("REFUSED: the TEMPO database is busy")
+            return real(kind, key, fn)
+
+        for p in (mock.patch.dict(tempo_fleet.IMPLS, {"hc": FakeBackend}),
+                  mock.patch.object(tempo_state, "change_record", change),
+                  mock.patch.object(tempo_fleet, "SUPERVISING", False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def refuse(self, times=10 ** 6):
+        self.refused = times
+
+    def mark(self, age=0, step="run"):
+        return {"at": time.time() - age, "step": step, "back": "QUEUED", "supervisor": 1}
+
+
+class LaunchMark(Faked):
+    def test_no_launch_without_the_mark(self):
+        rec = self.record(status="RELAUNCH")
+        self.refuse()
+        with self.assertRaises(tempo_state.StoreError):
+            tempo_fleet.launch(rec)
+        self.assertEqual(FakeBackend.launched, [])
+
+    def test_the_mark_says_a_session_is_being_started_before_the_backend_is_called(self):
+        seen = []
+        FakeBackend.after = staticmethod(lambda: seen.append(tempo_fleet.load("K-1")))
+        tempo_fleet.launch(self.record(status="RELAUNCH", terminal="t1", pid=7), "go")
+        got = seen[0]
+        self.assertEqual((got["status"], got["launching"]["step"], got["pending"], got["terminal"], got["pid"]),
+                         ("STARTING", "run", "go", None, None))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["launching"], rec["terminal"], len(rec["runs"])), ("RUNNING", None, "t9", 1))
+
+    def test_the_result_is_repeated_until_it_goes_in(self):
+        tempo_fleet.SUPERVISING = True
+        FakeBackend.after = staticmethod(lambda: self.refuse(3))
+        rec = tempo_fleet.launch(self.record(status="RELAUNCH"))
+        self.assertEqual((rec["status"], rec["terminal"], self.refused), ("RUNNING", "t9", 0))
+        log = tempo_fleet.log_path("K-1").read_text()
+        self.assertEqual(log.count("repeated at each poll"), 1)
+        self.assertEqual(log.count("the write went in"), 1)
+
+    def test_nothing_else_is_started_or_typed_meanwhile(self):
+        tempo_fleet.SUPERVISING = True
+        FakeBackend.after = staticmethod(lambda: self.refuse(5))
+        tempo_fleet.launch(self.record(status="RELAUNCH"))
+        self.assertEqual((len(FakeBackend.launched), FakeBackend.sent, FakeBackend.ended), (1, [], []))
+
+    def test_a_session_that_is_found_is_followed(self):
+        self.record(status="STARTING", launching=self.mark(), terminal=None)
+        FakeBackend.found = ("found", {"terminal": "t5", "name": "n"})
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["terminal"], rec["launching"], FakeBackend.launched),
+                         ("RUNNING", "t5", None, []))
+
+    def test_none_found_launches_once(self):
+        self.record(status="STARTING", launching=self.mark(age=400), terminal=None)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertEqual(len(FakeBackend.launched), 1)
+        self.assertIn("launching it again", tempo_fleet.log_path("K-1").read_text())
+
+    def test_a_young_mark_is_not_none(self):
+        self.record(status="STARTING", launching=self.mark(age=200), terminal=None)
+        self.assertIsNotNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
+        self.assertEqual((FakeBackend.launched, tempo_fleet.load("K-1")["status"]), ([], "STARTING"))
+
+    def test_not_known_starts_nothing(self):
+        for age in (0, 400):
+            with self.subTest(age=age):
+                self.record(status="STARTING", launching=self.mark(age=age), terminal=None)
+                FakeBackend.found = ("unknown", "the listing failed")
+                self.assertIsNone(tempo_fleet.tick(tempo_fleet.load("K-1")))
+                rec = tempo_fleet.load("K-1")
+                self.assertEqual((rec["status"], rec["launching"]["step"], FakeBackend.launched), ("STALLED", "run", []))
+                for part in ("the listing failed", "look-it-up", "resume K-1"):
+                    self.assertIn(part, rec["reason"])
+
+    def test_a_slot_mark_queues_again(self):
+        self.record(status="STARTING", launching=self.mark(step="slot"), terminal=None)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["launching"], FakeBackend.launched), ("QUEUED", None, []))
+
+    def test_a_launch_that_fails_is_looked_for(self):
+        for found, status, marked in ((("none", None), "STALLED", False), (("unknown", "no answer"), "STALLED", True),
+                                      (("found", {"terminal": "t5", "name": "n"}), "RUNNING", False)):
+            with self.subTest(found[0]):
+                FakeBackend.fail, FakeBackend.found = "timed out", found
+                rec = tempo_fleet.launch(self.record(status="RELAUNCH"))
+                self.assertEqual((rec["status"], bool(rec["launching"])), (status, marked))
+
+    def test_status_repair_and_stop_say_it(self):
+        self.record(status="STARTING", launching=self.mark(), terminal=None)
+        self.assertIn("a session may run, started", self.fleet("status"))
+        self.assertEqual(json.loads(self.fleet("status", "K-1", "--json"))["launching"]["step"], "run")
+        with mock.patch.object(tempo_fleet, "sup_alive", lambda rec: True):
+            self.assertIn("a session is being started since", tempo_fleet.line_of(tempo_fleet.load("K-1")))
+        tempo_fleet.update("K-1", supervisor_pid=999999999)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(tempo_fleet, "spawn_supervisor") as spawn:
+            tempo_fleet.cmd_repair(argparse.Namespace())
+        self.assertIn("REPAIRED: K-1 (STARTING): no session of its run was found", out.getvalue())
+        spawn.assert_called_once_with("K-1")
+        FakeBackend.found = ("unknown", "no answer")
+        with contextlib.redirect_stdout(out):
+            tempo_fleet.stop_one("K-1")
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["launching"]), ("ABORTED", None))
+        self.assertIn("may still run: look with look-it-up", rec["reason"])
+
+    def test_stop_ends_the_session_it_finds(self):
+        self.record(status="STARTING", launching=self.mark(), terminal=None)
+        FakeBackend.found = ("found", {"terminal": "t5", "name": "n"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            tempo_fleet.stop_one("K-1")
+        self.assertEqual(FakeBackend.ended, ["t5"])
+        self.assertNotIn("may still run", tempo_fleet.load("K-1")["reason"])
+
+    def test_a_person_resumes_a_stalled_mark(self):
+        self.record(status="STALLED", launching=self.mark(), terminal=None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(tempo_fleet, "spawn_supervisor"):
+            tempo_fleet.cmd_resume(argparse.Namespace(key="K-1", words=[]))
+        self.assertIn("may still run", out.getvalue())
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["launching"]), ("RELAUNCH", None))
+
+    def test_the_slot_stays_taken(self):
+        self.record(key="A", status="STALLED", launching=self.mark(), terminal=None)
+        rec = self.record(key="B", status="QUEUED", cap=1)
+        self.assertIn("slot: 1 of 1", tempo_fleet.slot_wait(rec))
+
+
+class Looks(Base):
+    def test_hc_and_tmux_find_the_run_by_its_tag(self):
+        rec = self.record(status="STARTING", run_id="run7")
+        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "down": False, "terms": {
+            "t1": {"address": "t1", "labels": {"tempo-fleet-run": "run7"}, "state": "live"}}}))
+        self.assertEqual(tempo_fleet.Hc().look(rec), ("found", {"terminal": "t1", "name": "tempo-fleet-" + "k-1-"
+                                                              + tempo_fleet.term_name("K-1", True)[-8:],
+                                                              "space": None}))
+        self.assertEqual(tempo_fleet.Hc().look({**rec, "run_id": "other"}), ("none", None))
+        name = tempo_fleet.Tmux.term_name("K-1")
+        self.assertEqual(tempo_fleet.Tmux().look(rec), ("none", None))
+        (self.fake / "tmux.json").write_text(json.dumps({"sent": [], "absent": False, "sessions": {
+            name: {"opts": {"@tempo-fleet-run": "run7"}, "screen": ""}}}))
+        self.assertEqual(tempo_fleet.Tmux().look(rec), ("found", {"terminal": name, "name": name}))
+        (self.fake / "tmux.json").write_text(json.dumps({"sent": [], "absent": True, "sessions": {}}))
+        self.assertEqual(tempo_fleet.Tmux().look(rec)[0], "unknown")
+
+    def test_headless_finds_the_run_by_its_session_id(self):
+        rec = {"key": "K-1", "session_id": "sid-7", "run_id": "r"}
+        own = {os.getpid(): {"command": "python"}}
+        for table, want in ((own, ("none", None)), ({}, "unknown"),
+                            ({**own, 42: {"command": "claude -p --session-id sid-7"}},
+                             ("found", {"terminal": "42", "pid": 42}))):
+            with mock.patch.object(tempo_procs, "snapshot", lambda: table):
+                got = tempo_fleet.Headless().look(rec)
+                self.assertEqual(got[0] if want == "unknown" else got, want)
+
+
+class TypedWords(Faked):
+    def test_nothing_is_typed_without_the_mark(self):
+        rec = self.record(terminal="t1")
+        self.refuse()
+        with self.assertRaisesRegex(tempo_fleet.Unsent, "nothing was sent"):
+            tempo_fleet.wake(rec, "go")
+        self.assertEqual(FakeBackend.sent, [])
+
+    def test_words_are_typed_once(self):
+        self.record(terminal="t1", sending=time.time() - 10)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        self.assertTrue(tempo_fleet.load("K-1")["sending"])
+        tempo_fleet.update("K-1", sending=time.time() - 400)
+        tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["sending"], FakeBackend.sent), ("RUNNING", None, []))
+
+    def test_an_old_mark_on_an_idle_session_stalls(self):
+        self.record(terminal="t1", sending=time.time() - 400)
+        with mock.patch.object(FakeBackend, "probe", lambda self, rec: {"alive": True, "status": "idle"}):
+            tempo_fleet.tick(tempo_fleet.load("K-1"))
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec["sending"]), ("STALLED", None))
+        self.assertIn("words may have been typed", rec["reason"])
+
+    def test_a_command_says_sent_and_not_recorded(self):
+        self.record(terminal="t1", status="WAITING")
+        FakeBackend.after = staticmethod(self.refuse)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(tempo_fleet.cmd_answer(argparse.Namespace(key="K-1", text=["yes"])), 5)
+        self.assertIn("the words were sent and not recorded", err.getvalue())
+        self.assertEqual(len(FakeBackend.sent), 1)
+
+    def test_a_supervisor_repeats_the_write_after_the_typing(self):
+        tempo_fleet.SUPERVISING = True
+        FakeBackend.after = staticmethod(lambda: self.refuse(2))
+        rec = tempo_fleet.wake(self.record(terminal="t1"), "go")
+        self.assertEqual((rec["sending"], len(FakeBackend.sent), self.refused), (None, 1, 0))
+
+    def test_no_words_into_a_session_that_is_being_closed(self):
+        rec = self.record(terminal="t1", status="WAITING", closing=time.time() - 5)
+        out = tempo_fleet.wake(rec, "go")
+        self.assertEqual((out["status"], FakeBackend.sent), ("RELAUNCH", []))
+
+
+class UnreadableRecords(Base):
+    def broken(self):
+        self.record(key="K-1", status="WAITING")
+        self.record(key="K-2", status="DONE")
+        state_seed.break_record("fleet", "K-1")
+
+    def test_status_names_it_and_lists_the_others(self):
+        self.broken()
+        for out in (self.fleet("status"), self.fleet("status", "K-1")):
+            self.assertIn("K-1  UNREADABLE", out)
+            self.assertIn("db import-files", out)
+        self.assertIn("K-2  DONE", self.fleet("status"))
+        self.assertNotIn("no worker K-1", self.fleet("status", "K-1", "--json", code=1))
+        r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), "status", "--json"], capture_output=True, text=True,
+                           env=self.env, timeout=120)
+        self.assertEqual([x["key"] for x in json.loads(r.stdout)], ["K-2"])
+
+    def test_start_is_refused_and_changes_nothing(self):
+        self.broken()
+        self.fleet("start", "K-1", "--repo", self.repo, "--", "again", code=1)
+        self.assertIn("K-1  UNREADABLE", self.fleet("status", "K-1"))
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.fake / "hc.json").exists())
+
+    def test_its_slot_counts_as_taken(self):
+        self.broken()
+        rec = self.record(key="K-3", status="QUEUED", cap=1, repo=str(self.tmp / "other"))
+        self.assertIn("slot: 1 of 1 tasks running (K-1)", tempo_fleet.slot_wait(rec))
+
+    def test_stop_all_repair_and_the_watcher_name_it(self):
+        self.broken()
+        self.assertIn("K-1  UNREADABLE", self.fleet("stop", "--all", code=1))
+        self.assertIn("K-1  UNREADABLE", self.fleet("repair"))
+        lines, live = tempo_fleet.watch_step({}, time.time())
+        self.assertIn("K-1  UNREADABLE", "\n".join(lines))
+        self.assertTrue(live)
+
+
 class Hc(Base):
     def test_a_question_is_noticed_notified_and_the_answer_typed_into_the_session(self):
         self.notifier_on()
@@ -1113,9 +1418,9 @@ class Hc(Base):
         rec = self.until("PD-2", {"DONE"})
         waits = [json.loads(x) for x in (self.fake / "hc-calls.txt").read_text().splitlines() if '"wait"' in x]
         self.assertTrue(waits and waits[0][:2] == ["wait", "t1"], waits)  # a working session is waited on, not polled
-        self.eventually(lambda: (tempo_fleet.home() / "ledger.tsv").exists())
+        self.eventually(lambda: tempo_state.records("ledger"))
         self.assertNotIn("t1", self.hc()["terms"])  # a DONE session ends; its conversation stays resumable
-        row = (tempo_fleet.home() / "ledger.tsv").read_text().splitlines()
+        row = self.ledger_lines()
         self.assertEqual(row[0].split("\t")[:3], ["ended", "key", "task"])
         cells = row[1].split("\t")
         self.assertEqual((cells[1], cells[2], cells[7], cells[13]), ("PD-2", "T-001", "DONE", "https://github.com/o/r/pull/3"))
@@ -1814,7 +2119,7 @@ class Headless(Base):
         self.scenarios("limit", "done")
         self.fleet("start", "PD-3", "--repo", self.repo, "--", "add a thing")
         rec = self.until("PD-3", {"DONE"})
-        self.eventually(lambda: (tempo_fleet.home() / "ledger.tsv").exists())
+        self.eventually(lambda: tempo_state.records("ledger"))
         calls = self.calls()
         self.assertEqual([c["kind"] for c in calls], ["limit", "done"])
         self.assertEqual(calls[0]["msg"], "/tempo:feature --auto --no-explain add a thing")
@@ -1823,7 +2128,7 @@ class Headless(Base):
                                            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
                                            "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"})
         self.assertEqual((rec["limits_hit"], rec["backend"], rec["task"]), (1, "headless", "T-001"))
-        cells = (tempo_fleet.home() / "ledger.tsv").read_text().splitlines()[1].split("\t")
+        cells = list(tempo_state.records("ledger")["1"].values())
         self.assertEqual((cells[6], cells[7], cells[9], cells[10], cells[11], cells[12]),
                          ("headless", "DONE", "6", "1.35", "1", "1"))  # turns, USD of both runs, one limit, one denial
         self.eventually(lambda: tempo_fleet.load("PD-3")["supervisor_pid"] is None)  # it ended on purpose: not an orphan
@@ -2024,7 +2329,7 @@ class Headless(Base):
         self.assertEqual([c["kind"] for c in self.calls()], ["waiting", "limit", "resume-done"])
         self.assertEqual([c["msg"] for c in self.calls()[1:]], ["/tempo:resume T-001 take b"] * 2)
         self.assertEqual(rec["limits_hit"], 1)
-        self.eventually(lambda: (tempo_fleet.home() / "ledger.tsv").read_text().count("ABORTED") == 1)
+        self.eventually(lambda: [r["status"] for r in tempo_state.records("ledger").values()].count("ABORTED") == 1)
 
     def test_a_resumed_done_task_whose_run_writes_nothing_is_done(self):
         d = self.task("K-1")
@@ -2354,8 +2659,7 @@ class Queue(Base):
         self.assertEqual((ready, failed, why), (False, True, "K-1 ended ABORTED"))
 
     def ledger_rows(self, key):
-        p = tempo_fleet.home() / "ledger.tsv"
-        return [l for l in p.read_text().splitlines() if f"\t{key}\t" in l] if p.exists() else []
+        return [l for l in self.ledger_lines() if f"\t{key}\t" in l]
 
     def test_settle_dropped_claims_once(self):
         old = self.parked("K-1")[1]  # the record as a second reader loaded it, before any call
@@ -2392,24 +2696,12 @@ class Queue(Base):
         self.assertEqual((w["status"], w["task_dir"]), ("WAITING", str(d_w)))
 
     def test_settle_dropped_takes_no_fleet_lock_inside_its_hold(self):
-        held = set()
-        real = tempo_fleet.Locked
-
-        class Watched(real):
-            def __enter__(me):
-                if held:
-                    raise AssertionError(f"Locked({me.name}) taken inside Locked({sorted(held)})")
-                held.add(me.name)
-                return real.__enter__(me)
-
-            def __exit__(me, *exc):
-                held.discard(me.name)
-                return real.__exit__(me, *exc)
-
+        # the claim is one write: it takes no lease, which a nested taker would wait for
         self.parked("L-1")
         old1 = tempo_fleet.update("L-1", task_dir=None, task=None)
         old2 = self.parked("L-2")[1]
-        with mock.patch.object(tempo_fleet, "Locked", Watched), mock.patch.object(tempo_fleet, "tell"):
+        with mock.patch.object(tempo_state, "lease", side_effect=AssertionError("a lease was taken")), \
+                mock.patch.object(tempo_fleet, "tell"):
             tempo_fleet.settle_dropped(old1)
             tempo_fleet.settle_dropped(old2)
         self.assertEqual(tempo_fleet.load("L-1")["status"], "ABORTED")
@@ -2471,8 +2763,7 @@ class NoTaskFolderStates(Base):
         return got, tempo_fleet.load("K-1")
 
     def rows(self):
-        p = tempo_fleet.home() / "ledger.tsv"
-        return [x for x in p.read_text().splitlines()[1:] if x.split("\t")[1] == "K-1"] if p.exists() else []
+        return [x for x in self.ledger_lines()[1:] if x.split("\t")[1] == "K-1"]
 
     def cli(self, *args, code=0):
         out = io.StringIO()
@@ -3015,7 +3306,7 @@ class NoTaskFolderStates(Base):
             self.set_hc("t1", state="live", status="idle")
             rec = tempo_fleet.load("K-1")
             at = time.time()
-            tempo_fleet.commit(rec, status="STARTING", last_working=at, sent_at=at, ended=None, reason=None)
+            tempo_fleet.update(rec["key"], status="STARTING", last_working=at, sent_at=at, ended=None, reason=None)
 
         self.during(tempo_fleet, "ledger", typed)
 
@@ -3145,7 +3436,7 @@ class Stop(Base):
         rec = tempo_fleet.load("PD-7")
         self.assertEqual(rec["status"], "ABORTED")
         self.assertFalse(tempo_fleet.sup_alive({**rec, "supervisor_pid": rec.get("supervisor_pid")}))
-        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
+        self.assertIn("ABORTED", "\n".join(self.ledger_lines()))
         self.assertIn("already ABORTED", self.fleet("stop", "PD-7"))
 
     def test_the_state_command_of_a_stop_starts_no_import(self):
@@ -3173,8 +3464,8 @@ class Stop(Base):
         rec = tempo_fleet.load("PD-8")
         self.assertEqual(rec["status"], "ABORTED")
         self.assertEqual(rec["reason"], "dropped: gone stale")
-        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
-        self.assertNotIn("DROPPED", (tempo_fleet.home() / "ledger.tsv").read_text())
+        self.assertIn("ABORTED", "\n".join(self.ledger_lines()))
+        self.assertNotIn("DROPPED", "\n".join(self.ledger_lines()))
 
     def test_an_orphan_shows_and_repair_takes_it_over(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
@@ -3225,7 +3516,7 @@ class Stop(Base):
         rec = tempo_fleet.load("PD-7")
         self.assertEqual(rec["status"], "RUNNING", (tempo_fleet.log_path("PD-7").read_text()))
         self.assertTrue(tempo_fleet.sup_alive(rec))
-        self.assertEqual((tempo_fleet.home() / "ledger.tsv").read_text().count("ABORTED"), 1)
+        self.assertEqual("\n".join(self.ledger_lines()).count("ABORTED"), 1)
         time.sleep(0.05)
         self.state("set", d, "--status", "RUNNING")  # resume step 5.2
         self.state("set", d, "--pr", "https://github.com/o/r/pull/3")
@@ -3385,7 +3676,7 @@ class Watch(Base):
                 def poll():
                     mine.clear()
                     lines, live = tempo_fleet.watch_step(seen, 0, mine)
-                    with tempo_fleet.Locked("watch"):
+                    with tempo_state.lease("fleet-watch:all"):
                         own, moved, memory = tempo_fleet.record_mine(mine)
                     if memory is not None:
                         tempo_fleet._save_session(memory)
@@ -3704,9 +3995,9 @@ class Pause(Base):
         self.assertIsNone(self.rec_of("NOPE"))
         for status in ("DONE", "FAILED", "ABORTED"):
             self.record(status=status)
-            before = tempo_fleet.rec_path("K-1").read_text()
+            before = tempo_fleet.load("K-1")
             self.assertIn(status, self.fleet("pause", "K-1", code=1))
-            self.assertEqual(tempo_fleet.rec_path("K-1").read_text(), before)
+            self.assertEqual(tempo_fleet.load("K-1"), before)
 
     def interactive(self, backend):
         self.only(backend)
@@ -4019,21 +4310,24 @@ class Pause(Base):
             self.assertEqual(self.rec_of()["status"], want)
 
     def taken_over_after_lock(self, n, args, fields):
-        """`resume K-1 *args` with your `pause K-1` landing right as its n-th lock is released. Whether it took that
-        many locks."""
+        """`resume K-1 *args` with your `pause K-1` landing right after its n-th read or write of the record. Whether it
+        made that many."""
         self.session()
         tempo_fleet.update("K-1", pause={"at": 1.0, "by": "campaign:c1"}, supervisor_pid=os.getpid(), **fields)
-        real, seen = tempo_fleet.Locked, []
+        seen = []
 
-        class Hooked(real):
-            def __exit__(self, *exc):
-                real.__exit__(self, *exc)
+        def hooked(real):
+            def call(*a, **k):
+                got = real(*a, **k)
                 seen.append(1)
                 if len(seen) == n:
                     with contextlib.redirect_stdout(io.StringIO()):
                         tempo_fleet.main(["pause", "K-1"])
+                return got
+            return call
 
-        with mock.patch.object(tempo_fleet, "Locked", Hooked):
+        with mock.patch.object(tempo_fleet, "load", hooked(tempo_fleet.load)), \
+                mock.patch.object(tempo_fleet, "_change", hooked(tempo_fleet._change)):
             self.resume(*args)
         return len(seen) >= n
 
@@ -4519,13 +4813,12 @@ class Unreadable(Base):
 
     def test_status_retries_a_record_it_cannot_open_and_names_one_it_never_can(self):
         self.record("K-1", status="DONE")
-        with self.refuse("K-1.json", 1):
-            code, out, err = self.status()
+        code, out, err = self.status()
         self.assertEqual((code, [r["key"] for r in json.loads(out)]), (0, ["K-1"]), err)
-        with self.refuse("K-1.json", None):
-            code, out, err = self.status()
-        self.assertNotEqual(code, 0, out)
-        self.assertIn(str(tempo_fleet.rec_path("K-1")), err)
+        state_seed.break_record("fleet", "K-1")
+        code, out, err = self.status()
+        self.assertEqual((code, json.loads(out)), (0, []), err)
+        self.assertIn("K-1  UNREADABLE", err)
 
     def test_the_supervisor_survives_a_record_it_cannot_open(self):
         self.record("K-1")
@@ -4601,11 +4894,11 @@ class Unreadable(Base):
         self.record("K-1", status="DONE", created=time.time() + 5)
         real, raised = tempo_fleet.records, []
 
-        def records():
+        def records(unreadable=None):
             if not raised:
                 raised.append(1)
                 raise tempo_fleet.tempo_os.Unreadable("cannot read K-1.json")
-            return real()
+            return real(unreadable)
         out = io.StringIO()
         with mock.patch.object(tempo_fleet, "records", records), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -4766,7 +5059,7 @@ class UnreadableAfterAnAction(Base):
             return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
 
     def test_start_spawns_when_reads_fail_from_the_save(self):
-        self.check(self.start("_save"), "K-2")
+        self.check(self.start("tempo_state.new_record"), "K-2")
         deadline = time.time() + 30
         while time.time() < deadline and not tempo_fleet.load("K-2").get("terminal"):
             time.sleep(0.1)
@@ -4778,7 +5071,7 @@ class UnreadableAfterAnAction(Base):
         dead = mock.Mock(pid=99999)
         dead.poll.return_value = 0
         with mock.patch.object(tempo_fleet.tempo_os, "spawn", return_value=dead):
-            code, out, err = self.start("_save")
+            code, out, err = self.start("tempo_state.new_record")
         self.assertEqual(code, 1, out + err)
         self.assertIn("the supervisor did not answer", err)
         self.assertEqual(tempo_fleet.load("K-2")["status"], "FAILED")
@@ -4938,7 +5231,7 @@ class UnreadableBeforeAnAction(Base):
         self.assertEqual(json.loads((self.fake / "hc.json").read_text())["sent"], list(sent))
 
     def status(self, key="K-1"):
-        return json.loads(tempo_fleet.rec_path(key).read_text())["status"]
+        return state_seed.read_record("fleet", key)["status"]
 
     def test_start(self):
         self.live(status="DONE")
@@ -4963,7 +5256,8 @@ class UnreadableBeforeAnAction(Base):
 
     def test_stop_when_the_stop_flag_cannot_be_written(self):
         self.live()
-        self.refused("stop", "K-1", fails=lambda n, key: n > 1)
+        self.refused("stop", "K-1", fails=lambda n, key: False, patches=[mock.patch.object(
+            tempo_fleet, "_change", side_effect=tempo_fleet.tempo_os.Unreadable("cannot read K-1.json"))])
         self.assertEqual(self.status(), "RUNNING")
 
     def test_stop_all_goes_on_past_one_unreadable_worker(self):
@@ -4997,7 +5291,7 @@ class CannotBeRead(Base):
         self.assertEqual((rec["status"], rec.get("stop")), ("ABORTED", None))
         self.assertIn("its task could not be read", rec["reason"])
         self.assertIn("cannot be read", rec["reason"])
-        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
+        self.assertIn("ABORTED", "\n".join(self.ledger_lines()))
 
     def test_stop_all_goes_on(self):
         state_seed.break_state(self.worker())
@@ -5838,7 +6132,7 @@ class MachineCap(Base):
                 if status:
                     self.theirs(status=status)
                 else:
-                    tempo_fleet.rec_path("B-1").unlink()
+                    state_seed.drop_record("fleet", "B-1")
                 name = "B-1" if status in self.HOLDS else no_slot_name if status in self.NO_SLOT else "T-X"
                 self.assertEqual(self.why(), name and f"slot: 1 of 1 sessions running ({name}), machine-wide limit")
 

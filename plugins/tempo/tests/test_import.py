@@ -720,8 +720,7 @@ class Deletes(Case):
         self.session(self.ended_pid(), [self.task])
         for name in ("task.md", "spec.md", "ticket.json", "decisions.md"):
             self.write(self.task / name, "kept")
-        for path in ("notify/runner.json", "logs/a.log", "reports/r.md", "usage.json", "fleet/K.json",
-                     "locks/heavy-0.lock"):
+        for path in ("notify/runner.json", "logs/a.log", "reports/r.md", "locks/heavy-0.lock"):
             self.write(self.cache / path, "{}")
         before = self.files()
         planned = {line.split(" ", 1)[1] for line in self.run_import(dry_run=True) if line.startswith("DELETE: ")}
@@ -1742,8 +1741,8 @@ class AllGroups(Case):
 
     def test_a_group_without_code_is_named(self):
         self.old()
-        record = self.write(self.cache / "fleet" / "K.json", {"key": "K", "task_dir": str(self.task)})
-        line = "NOT COMPARED: fleet: 1 old files, this version does not import them yet"
+        record = self.write(self.cache / "campaigns" / "K" / "campaign.json", {"id": "K"})
+        line = "NOT COMPARED: campaign: 1 old files, this version does not import them yet"
         self.assertIn(line, self.run_import(dry_run=True))
         self.assertIn(line, self.run_import())
         self.assertTrue(record.is_file())
@@ -1947,8 +1946,97 @@ class Safe(Case):
         self.assertTrue(record.is_file())
 
 
+class Fleet(Case):
+    """The `fleet` group as shipped: its records, cost, ledger, watcher memory and usage readings."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet"})
+
+    def fleet(self):
+        cache = self.cache
+        data = [self.write(cache / "fleet" / "K-1.json", {"key": "K-1", "status": "DONE", "repo": str(self.repo)}),
+                self.write(cache / "fleet" / "usd" / "K-1.json", {"sessions": {"s1": 1.5}}),
+                self.write(cache / "fleet" / "ledger.tsv", "ended\tkey\tstatus\n2026-12-01 10:00\tK-1\tDONE\n"),
+                self.write(cache / "fleet" / "watcher.state", {"seen": {}}),
+                self.write(cache / "usage.json", {"version": 1, "dirs": {"/x": {"five_hour": {"used_pct": 1.0, "at": 1.0}}}})]
+        return data + [self.write(cache / "fleet" / "K-1.lock", "")]
+
+    def test_the_shipped_lists_hold_the_group(self):
+        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet"))
+        self.assertIn("fleet", tempo_state.STORE_GROUPS)
+        self.assertNotIn("fleet", tempo_import.LATER)
+
+    def test_a_mismatch_leaves_every_task_file(self):
+        self.old(next="go")
+        self.fleet()
+        before = self.files(self.repo / ".tempo", self.cache)
+        real = tempo_state._load_own
+
+        def other(db, kind, uid):
+            return {**real(db, kind, uid), "status": "RUNNING"}
+
+        with mock.patch.object(tempo_state, "_load_own", other):
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        self.assertIn(f"{self.cache / 'fleet' / 'K-1.json'}: status", "\n".join(stop.lines))
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), before)
+        self.assertEqual((self.rows("tasks"), self.rows("fleets"), self.backups()), ([], [], []))
+        self.assertFalse((self.task / ".task").exists())
+
+    def crash(self, point):
+        data = self.fleet()
+        before = self.files(self.cache)
+
+        def kill():
+            raise Kill()
+
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assert_gone(before)
+        self.run_import()
+        self.assertEqual([p for p in data if p.exists()], [])
+        self.assertEqual((len(self.rows("fleets")), len(self.rows("fleet_ledger"))), (1, 1))
+        self.assert_gone(before)
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_a_kill_while_the_backup_is_written(self):
+        self.crash("backup-writing")
+
+    def test_a_kill_after_the_backup(self):
+        self.crash("backed-up")
+
+    def test_a_kill_after_the_commit(self):
+        self.crash("committed")
+
+    def test_a_kill_during_the_deletion(self):
+        self.crash("deleted-one")
+
+    def test_the_backup_holds_every_deleted_file(self):
+        data = self.fleet()
+        before = self.files(self.cache)
+        self.run_import()
+        [backup] = self.backups()
+        self.assertTrue(backup.name.startswith("tempo.db.import-fleet-"), backup.name)
+        if not tempo_os.WINDOWS:
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(self.members().values()), sorted(before.values()))
+        self.assertEqual([p for p in data if p.exists()], [])
+        self.run_import()
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_the_dry_run_lists_and_changes_nothing(self):
+        data = self.fleet()
+        before = self.files(self.cache)
+        lines = self.run_import(dry_run=True)
+        self.assertEqual({x for x in lines if x.startswith("DELETE: ")}, {f"DELETE: {p}" for p in data})
+        self.assertEqual(self.files(self.cache), before)
+        self.assertEqual((self.backups(), self.store.exists()), ([], False))
+
+
 class CacheCase(Case):
-    """A group that lives only in the cache: `fleet`, switched on here and in no shipped list."""
+    """A group that lives only in the cache: `fleet`, its cases with the lists set here."""
 
     def setUp(self):
         super().setUp()

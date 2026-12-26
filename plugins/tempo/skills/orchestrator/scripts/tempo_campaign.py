@@ -232,7 +232,7 @@ campaign is RUNNING or CAPPED, every node it paused is resumed (`resume KEY --by
 starts, and a CAPPED one starts nothing new; your own pauses stay. A plan node whose plan is written has the
 campaign's pause withdrawn at once, in any state. A refused resume is tried again 5 min later, and after 3 refusals
 the node is a `stalled` need. false: running nodes finish.
-Readings: <cache>/usage.json, which the workers' status line (tempo_usage.py record) and headless
+Readings: the usage records of the database, which the workers' status line (tempo_usage.py record) and headless
 rate-limit events write, and <config dir>/statusline-rate-limits.json; per window the newest window wins and, within
 one, the highest use; a window whose reset passed counts as 0%.
 Campaign states: RUNNING, PAUSED, LIMIT, CAPPED (max_usd or max_hours), DONE, PARTIAL, STOPPED; ORPHANED is shown when
@@ -591,10 +591,8 @@ def ledger_hours():
     """{lane: median hours} from the fleet ledger's DONE rows, for each lane with at least 3."""
     by = {}
     try:
-        rows = tempo_state.records("ledger").values()
-    except tempo_state.BadRecord as e:
-        if not isinstance(e.__cause__, OSError):
-            raise
+        rows = tempo_state.records("ledger", unreadable=[]).values()  # a row left behind is left out of the estimate
+    except tempo_state.StoreError:  # cannot tell: no time is estimated from the ledger
         return {}
     for row in rows:
         try:
@@ -2108,6 +2106,8 @@ def usage_now(s, t):
     whose reset passed counts as 0%."""
     try:
         got = tempo_usage.readings()
+    except tempo_state.StoreError:  # cannot tell is not "no reading": nothing starts in this tick
+        return {"state": "unreadable", **{w: None for w in WINDOWS}}
     except Exception:  # an unreadable file is no reading
         got = {}
     stale = float(s.get("usage_stale_minutes") or DEFAULTS["usage_stale_minutes"]) * 60
@@ -2422,6 +2422,9 @@ def order_ready(rec, t):
                                         -down.get(i, est.get(i, 0)), idx[i]))
 
 
+USAGE_UNREADABLE = "the usage readings cannot be read; nothing starts"
+
+
 def unknown_usage(rec, use, t):
     """Whether admission starts one node at a time for want of a fresh usage reading. Never with the usage rules
     off (campaign.usage_max_pct null). And only for hold_max_minutes after the readings went stale while the
@@ -2518,6 +2521,8 @@ def admit(cid, fl, t):
     pressure = rec.get("pressure")
     if pressure:
         hold = pressure["why"]
+    if use.get("state") == "unreadable":
+        hold = USAGE_UNREADABLE
     if ready:
         m = machine()
         samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
@@ -2586,7 +2591,7 @@ def admit(cid, fl, t):
         idle_since = idle_since or t
     else:
         idle_since = None
-    override = bool(hold and not pressure and not hold.startswith("usage unknown") and idle_since is not None
+    override = bool(hold and not pressure and hold != USAGE_UNREADABLE and not hold.startswith("usage unknown") and idle_since is not None
                     and int(s.get("hold_max_minutes") or 0) > 0 and t - idle_since >= int(s["hold_max_minutes"]) * 60)
     if override:
         starts, why, _ = pick(True)

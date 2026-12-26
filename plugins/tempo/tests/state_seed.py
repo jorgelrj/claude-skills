@@ -128,11 +128,22 @@ def drop_record(kind, key=None, cache=None):
             tempo_state._record_path(kind, k).unlink(missing_ok=True)
 
 
-def mark_imported(cache=None):
-    """The store is that of a machine whose old task files are imported: the importer looks at no checkout any more."""
+def read_record(kind, key, cache=None):
+    with _in(cache):
+        return tempo_state.record(kind, key)
+
+
+def read_records(kind, cache=None):
+    with _in(cache):
+        return tempo_state.records(kind)
+
+
+def mark_imported(cache=None, group="tasks"):
+    """The store is that of a machine whose old files of `group` are imported; with `tasks`, the importer looks at no
+    checkout any more."""
     with _in(cache):
         with _store().write() as db:
-            tempo_state._insert(db, "imports", {"uid": tempo_state._uid(), "import_group": "tasks",
+            tempo_state._insert(db, "imports", {"uid": tempo_state._uid(), "import_group": group,
                                                 "imported_at": tempo_state._stamp()})
 
 
