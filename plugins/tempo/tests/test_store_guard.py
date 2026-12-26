@@ -158,8 +158,9 @@ class WithoutSqlite(unittest.TestCase):
         for args in ((SCRIPTS / "tempo_state.py", "show", task), (SCRIPTS / "tempo_dash.py", "list")):
             with self.subTest(args[0].name):  # they read the store, so they say in one line that they cannot
                 got = self.run_python(self.without, *args, cwd=repo)
-                self.assertNotEqual(got.returncode, 0, got.stdout)
+                self.assertEqual(got.returncode, 5, got.stdout + got.stderr)
                 [line] = (got.stdout + got.stderr).strip().splitlines()
+                self.assertIn("REFUSED: ", line)
                 self.assertIn("has no sqlite3 module", line)
         calls = {
             "guard_write": hook("guard_write.py", "Write", {"file_path": str(repo / "src" / "a.py"), "content": "x"},
@@ -174,6 +175,12 @@ class WithoutSqlite(unittest.TestCase):
                 self.assertEqual(got.returncode, 0, got.stdout + got.stderr)  # the call is allowed
                 self.assertNotIn("Traceback", got.stderr)
                 self.assertNotIn('"deny"', got.stdout)
+                if name == "reorient":  # no guard: it has nothing to allow, and adds no note
+                    self.assertEqual(got.stdout, "")
+                else:
+                    said = json.loads(got.stdout)["systemMessage"]
+                    self.assertIn("guard is off", said)
+                    self.assertIn("tempo_state.py db status", said)
 
     @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
     def test_db_status_switches_or_refuses_with_one_line(self):
@@ -192,6 +199,90 @@ class WithoutSqlite(unittest.TestCase):
         switched = self.run_python(self.without, *status)
         self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
         self.assertIn("tempo.db", switched.stdout)
+
+
+# No switch() for these: tempo_config.py never opens the store (AC-59), and it may run in an environment uv made, which
+# another Python would not have. The other two are switched with the records they move.
+NO_SWITCH = {"tempo_config.py"}
+OPEN_UNTIL_THEIR_GROUP = {"tempo_usage.py", "tempo_ticket.py"}
+STORE_MODULES = {"tempo_state", "tempo_db"}
+
+
+def imported(source):
+    """The TEMPO modules a file imports, at any depth."""
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+            [node.module] if isinstance(node, ast.ImportFrom) else []
+        found.update(n for n in names if n and n.startswith("tempo_"))
+    return found
+
+
+def reaches_the_store(path, modules):
+    seen, todo = set(), imported(path.read_text(encoding="utf-8"))
+    while todo:
+        name = todo.pop()
+        if name not in seen and name in modules:
+            seen.add(name)
+            todo |= imported(modules[name].read_text(encoding="utf-8"))
+    return bool((seen | {path.stem}) & STORE_MODULES)
+
+
+def is_main_block(node):
+    return isinstance(node, ast.If) and "__name__ == '__main__'" in ast.unparse(node.test)
+
+
+def calls(node, name):
+    return any(isinstance(n, ast.Call) and ast.unparse(n.func) == name for n in ast.walk(node))
+
+
+def switches_first(source):
+    """Whether a `__main__` block that stands before the first other TEMPO import calls tempo_python.switch()."""
+    for node in ast.parse(source).body:
+        if is_main_block(node) and calls(node, "tempo_python.switch"):
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and imported(ast.unparse(node)) - {"tempo_python"}:
+            return False
+    return False
+
+
+class EveryEntrySwitches(unittest.TestCase):
+    """Every script and hook that can reach the store starts on a fixed Python (AC-58). Found by their imports."""
+
+    def modules(self):
+        return {p.stem: p for p in SCRIPTS.glob("tempo_*.py")}
+
+    def test_every_script_that_reaches_the_store_switches_first(self):
+        modules = self.modules()
+        reaching = [p for p in ENTRIES if p.parent.name != "hooks" and reaches_the_store(p, modules)
+                    and any(is_main_block(n) for n in ast.parse(p.read_text(encoding="utf-8")).body)]
+        names = {p.name for p in reaching}
+        self.assertLessEqual({"tempo_state.py", "tempo_procs.py", "tempo_run.py", "tempo_distill.py",
+                              "tempo_notify_install.py", "tempo_stale.py"}, names)
+        self.assertEqual(sorted(p.name for p in reaching if p.name not in NO_SWITCH | OPEN_UNTIL_THEIR_GROUP
+                                and not switches_first(p.read_text(encoding="utf-8"))), [])
+
+    def test_a_script_that_needs_no_store_is_not_asked(self):
+        modules = self.modules()
+        for name in ("tempo_ci.py", "tempo_stack.py", "tempo_notify_channels.py"):
+            with self.subTest(name):
+                self.assertFalse(reaches_the_store(SCRIPTS / name, modules))
+
+    def test_the_hooks_that_reach_the_store_run_again_at_that_point(self):
+        modules = self.modules()
+        hooks = [p for p in ENTRIES if p.parent.name == "hooks" and reaches_the_store(p, modules)]
+        self.assertEqual({p.name for p in hooks}, {"guard_push.py", "guard_spawn.py", "guard_write.py", "reorient.py"})
+        for path in hooks:
+            with self.subTest(path.name):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                self.assertTrue(calls(tree, "tempo_state.hook_dirs"))
+                self.assertFalse(calls(tree, "tempo_python.switch"))
+
+    def test_the_scan_finds_a_script_that_does_not_switch(self):
+        good = "if __name__ == '__main__':\n    import tempo_python\n    tempo_python.switch()\nimport tempo_state\n"
+        self.assertTrue(switches_first(good))
+        self.assertFalse(switches_first("import tempo_state\n" + good))
+        self.assertFalse(switches_first("import tempo_state\n"))
 
 
 class PortableSql(unittest.TestCase):

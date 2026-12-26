@@ -89,6 +89,13 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # run as a command: the `import tempo_procs` of tempo_state means this module
     sys.modules.setdefault("tempo_procs", sys.modules[__name__])
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    if sys.argv[1:2] in (["session-end"], ["reap-job"], ["reap"], ["owner"], ["tag"]):
+        # these end processes or need no store, so they go on without a fixed Python; a session's end never searches
+        tempo_python.switch(search=False, required=False)
+    else:
+        tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 
 HOME_CACHE = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
@@ -604,10 +611,11 @@ def unscoped_stop(cmd):
     return None
 
 
-def task_status(d):
+def task_status(d, stored=False):
+    """`stored`: from the store and the Marker alone, recording nothing, as a hook reads it."""
     import tempo_state
     try:
-        s = tempo_state.read(d)
+        s = (tempo_state.read_stored if stored else tempo_state.read)(d)
     except tempo_state.StoreError:  # never gone: nothing of it is stopped for that
         return "UNKNOWN", {}
     if s is None:
@@ -1217,20 +1225,21 @@ def session_end():
     pids = [p["pid"] for p in table.values() if marks(p)["owner"] == owner and p["pid"] not in protected(table)]
     stops = []
     import tempo_state
-    try:
-        dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
-    except tempo_state.StoreError:  # the hook never fails a session's end: what carries the owner mark is still stopped
-        dirs = []
-    for d in dirs:
+    with tempo_state.short_waits():
         try:
-            rows = load_ledger(d)
-        except tempo_state.StoreError:
-            continue
-        mine = [r for r in rows if not r.get("stopped") and r.get("owner") == owner]
-        stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
-        # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
-        if tempo_os.WINDOWS:
-            pids += [p for p in win_targets(table, mine, protected(table)) if p not in pids]
+            dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
+        except tempo_state.StoreError:  # the hook never fails a session's end: what carries the owner mark still stops
+            dirs = []
+        for d in dirs:
+            try:
+                rows = load_ledger(d)
+            except tempo_state.StoreError:
+                continue
+            mine = [r for r in rows if not r.get("stopped") and r.get("owner") == owner]
+            stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
+            # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
+            if tempo_os.WINDOWS:
+                pids += [p for p in win_targets(table, mine, protected(table)) if p not in pids]
     if pids or stops:
         # Hand the work to a detached reaper: the hook returns at once, the reaper outlives the session.
         job = HOME_CACHE / f"reap-{owner}.json"

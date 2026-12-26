@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -365,6 +366,26 @@ class TempoSession(unittest.TestCase):
                 mock.patch("builtins.print", side_effect=out.append):
             guard.main()
         self.assertIn('"deny"', out[0])
+
+    def test_a_store_that_cannot_be_read_keeps_the_tempo_rule_and_says_it_is_off(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "tempo.db").write_bytes(b"not a database\n" * 300)
+        env = {**os.environ, "TEMPO_CACHE": str(d), "TEMPO_OWNER": "4242"}
+
+        def hook(command):
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo})
+            r = subprocess.run([sys.executable, guard.__file__], input=payload, capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout or "{}")
+
+        allowed = hook("git push origin develop")
+        self.assertEqual(set(allowed), {"systemMessage"})
+        self.assertIn("guard is off", allowed["systemMessage"])
+        denied = hook("git push origin HEAD:tempo/y")
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("guard is off", denied["systemMessage"])
+        self.assertEqual(hook("git status"), {})
 
     def test_dropped_task_not_live(self):
         sys.path.insert(0, guard.SCRIPTS)

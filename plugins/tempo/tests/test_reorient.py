@@ -51,6 +51,19 @@ class Reorient(unittest.TestCase):
         self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
         return data["hookSpecificOutput"]["additionalContext"]
 
+    def test_a_folder_that_cannot_be_read_is_left_out_beside_a_good_one(self):
+        bad = self.task("T-001", "BUILD")
+        self.task("T-002", "QA")
+        state_seed.break_state(bad)
+        text = self.context(self.run_hook())
+        self.assertNotIn("T-001", text)
+        self.assertIn("- T-002 (", text)
+
+    def test_a_store_that_cannot_be_read_adds_no_note(self):
+        self.task("T-001", "BUILD")
+        (self.cache / "tempo.db").write_bytes(b"not a database\n" * 300)
+        self.assertEqual(self.run_hook(), "")
+
     def test_no_task_is_silent(self):
         self.assertEqual(self.run_hook(), "")
         (self.repo / ".tempo").mkdir()
@@ -63,7 +76,8 @@ class Reorient(unittest.TestCase):
         self.assertIn("stage REVIEW", text)
         self.assertIn("§3.10", text)
         self.assertIn("§2 and §4", text)
-        self.assertIn(str((d / "state.md").as_posix()), text)
+        self.assertIn(f"tempo_state.py show {d.as_posix()}", text)
+        self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
         self.assertIn("skills/orchestrator/SKILL.md", text)
 

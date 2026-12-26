@@ -882,7 +882,8 @@ def _deny(reason):
 
 def main():
     try:
-        data = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        data = json.loads(raw)
         ti = data.get("tool_input") or {}
         command = ti.get("command") or ""
         bg = bool(ti.get("run_in_background"))
@@ -926,14 +927,25 @@ def main():
             if bg and not detaches(command) and WATCH.fullmatch(quoted_parens_hidden(command.strip())):
                 return 0
         sys.path.insert(0, SCRIPTS)
-        import tempo_procs
         import tempo_state
+    except Exception:
+        return 0
+    try:
+        import tempo_procs
         owner = tempo_procs.find_owner()
-        mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), []) if owner else []
-        open_tasks = [d for d in mine
-                      if tempo_procs.task_status(d)[0] not in tempo_procs.ENDED | {"GONE"}]
+        if not owner:
+            return 0
+        with tempo_state.short_waits():
+            mine = tempo_state.hook_dirs(owner, raw) or []
+            open_tasks = [d for d in mine
+                          if tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE"}]
         if not open_tasks:
             return 0
+    except tempo_state.Reran as again:
+        return again.code
+    except tempo_state.StoreError as e:
+        print(json.dumps(tempo_state.hook_off(e)))
+        return 0
     except Exception:
         return 0
     procs = f"{SCRIPTS}/tempo_procs.py"

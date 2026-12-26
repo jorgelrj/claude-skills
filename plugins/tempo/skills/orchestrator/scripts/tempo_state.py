@@ -247,9 +247,9 @@ from typing import NamedTuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # run as a command: `import tempo_state` elsewhere means this module, not a second copy
     sys.modules.setdefault("tempo_state", sys.modules[__name__])
-if __name__ == "__main__" and sys.argv[1:2] == ["db"]:  # the db group opens the store: on a fixed Python, first of all
+if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
-    tempo_python.switch()
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -2895,6 +2895,60 @@ def end_session(owner, start):
     with backend.write() as db:
         for uid in running(db):
             _update(db, "sessions", {"uid": uid}, {"ended_at": _stamp()})
+
+
+# ---------- what a hook reads ----------
+
+HOOK_WAIT = 1.0  # the seconds a hook waits for a busy store
+
+
+class Reran(BaseException):
+    """A hook ran again on a fixed Python, and that run printed the answer. `code`: its exit code. No Exception, so
+    that no fail-open catch of a hook takes it."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@contextlib.contextmanager
+def short_waits():
+    """Every open of a store waits HOOK_WAIT for a busy one. For a hook, which Claude Code ends after a few seconds."""
+    before = tempo_db.open_backend.__defaults__
+    tempo_db.open_backend.__defaults__ = (HOOK_WAIT,)
+    try:
+        yield
+    finally:
+        tempo_db.open_backend.__defaults__ = before
+
+
+def hook_dirs(owner, raw):
+    """For a hook, at the point where it needs the store: the task folders of the session with pid `owner`, or None when
+    no store was ever made, so there is nothing to read; that needs no SQLite. On a Python that may not open the store
+    the hook runs again on the recorded one, with its input `raw`, and Reran is raised. Raises StoreError when what the
+    session has cannot be told. It imports nothing and writes no task row."""
+    path = Path(tempo_db.location()["location"]).expanduser()
+    if not os.path.lexists(path) and not tempo_db._is_named(path):
+        import tempo_import  # inside: it imports this module at the top
+        if owner and os.path.lexists(tempo_import._cache() / "sessions" / f"{owner}.json"):
+            raise _not_imported("the list of this session's tasks")
+        return None
+    import tempo_python
+    if not tempo_python.fixed():
+        code = tempo_python.rerun_hook(raw)
+        if code is None:
+            raise StoreError(f"{sys.executable} may not open the store, and no fixed Python that answers is recorded")
+        raise Reran(code)
+    return next((s["dirs"] for s in sessions() if s["pid"] == owner), []) if owner else []
+
+
+def hook_off(error):
+    """What a guard prints when it cannot read the store: it allows the call and says that it is off."""
+    python = sys.executable if tempo_os.WINDOWS else "python3"
+    command = shlex.join([python, str(Path(__file__).resolve()), "db", "status"])
+    why = ("NOT IMPORTED: " if isinstance(error, NotImported) else "") + tempo_db.shown(str(error))
+    return {"systemMessage": f"TEMPO guard is off, so this call was not checked: {why}. "
+                             f"To see the state of the store, run: {command}"}
 
 
 def _plugin_version():

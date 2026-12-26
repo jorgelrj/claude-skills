@@ -71,6 +71,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 sys.path.insert(0, str(HERE.parents[1] / "distill" / "scripts"))
 import tempo_branches  # noqa: E402
 import tempo_ci  # noqa: E402

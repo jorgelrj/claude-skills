@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 
 MARK = "TEMPO_PYTHON_SWITCH"  # "<starts so far>:<the path last started>", removed as soon as it is read
+FIRST = "TEMPO_PYTHON_FIRST"  # the interpreter the script was first started with, removed as soon as it is read
+first = sys.executable  # that interpreter, also after a start again
 NAMES = ("python3", "python", *(f"python3.{n}" for n in range(9, 20)))
 # the folders, or patterns of folders, that are searched after PATH and uv's Pythons
 FIXED_PLACES = ("/opt/homebrew/bin", "/usr/local/bin", "/Library/Frameworks/Python.framework/Versions/*/bin")
@@ -58,6 +60,17 @@ def affected(version):
 def _fixed_here():
     version = _sqlite_version()
     return sys.version_info >= (3, 9) and version is not None and not affected(version)
+
+
+def fixed():
+    """Whether this Python may open the store."""
+    return _fixed_here()
+
+
+def helps():
+    """Whether the command line only asks what a script takes, which needs no store. Words after `--` are a command's."""
+    words = sys.argv[1:]
+    return bool({"-h", "--help"} & set(words[:words.index("--")] if "--" in words else words))
 
 
 def checkout(leases=False):
@@ -275,6 +288,7 @@ def _start(target, mark):
     rest = sys.orig_argv[1:] if hasattr(sys, "orig_argv") \
         else [*subprocess._args_from_interpreter_flags(), *sys.argv]
     os.environ[MARK] = mark
+    os.environ[FIRST] = first
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -282,7 +296,7 @@ def _start(target, mark):
             sys.exit(subprocess.call([target, *rest]))
         os.execv(target, [target, *rest])
     except OSError:
-        del os.environ[MARK]
+        del os.environ[MARK], os.environ[FIRST]
 
 
 def switch(search=True, required=True):
@@ -290,7 +304,9 @@ def switch(search=True, required=True):
     searched for (unless `search` is False) and then recorded. A recorded one that turns out affected is searched past
     once, and no run starts itself more than twice. With none, print the refusal and exit 5, or return False when
     `required` is False. Call it before reading stdin or changing anything."""
+    global first
     starts, _, tried = os.environ.pop(MARK, "").partition(":")
+    first = os.environ.pop(FIRST, None) or sys.executable
     os.environ.pop("__PYVENV_LAUNCHER__", None)
     if _fixed_here():
         return True

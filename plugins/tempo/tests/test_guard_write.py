@@ -106,6 +106,18 @@ class Hook(unittest.TestCase):
         state_seed.seed_task(task.parent, task.name, {"status": "DONE"})
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # the session's task ended
 
+    def test_a_store_that_cannot_be_read_allows_the_write_and_says_so(self):
+        src = self.tmp / "repo" / "src" / "app.py"
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], self.env)
+        (self.tmp / "cache" / "tempo.db").write_bytes(b"not a database\n" * 300)
+        out = json.loads(self.hook("tempo:reviewer", src))
+        self.assertEqual(set(out), {"systemMessage"})
+        self.assertIn("guard is off", out["systemMessage"])
+        self.assertIn("damaged", out["systemMessage"])
+        self.assertEqual(self.hook("tempo:builder", src), "")  # a role with no rule needs no store
+
     def test_dropped_task_not_live(self):
         src = self.tmp / "repo" / "src" / "app.py"
         task = self.tmp / "repo" / ".tempo" / "T-001"

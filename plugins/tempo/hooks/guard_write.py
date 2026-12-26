@@ -46,23 +46,39 @@ def denied(agent_type, path, cwd=""):
     return role
 
 
-def in_session():
-    sys.path.insert(0, SCRIPTS)
+def in_session(raw):
+    """Whether this session has an open task. `raw`: the hook's input, for a run again on a fixed Python."""
     import tempo_procs
     import tempo_state
     owner = tempo_procs.find_owner()
-    mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), []) if owner else []
-    return any(tempo_procs.task_status(d)[0] not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}
-               for d in mine)
+    if not owner:
+        return False
+    with tempo_state.short_waits():
+        mine = tempo_state.hook_dirs(owner, raw) or []
+        return any(tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}
+                   for d in mine)
 
 
 def main():
     try:
-        data = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        data = json.loads(raw)
         path = (data.get("tool_input") or {}).get("file_path") or ""
         role = path and denied(data.get("agent_type"), path, data.get("cwd") or "")
-        if not role or not in_session():
+        if not role:
             return 0
+        sys.path.insert(0, SCRIPTS)
+        import tempo_state
+    except Exception:
+        return 0
+    try:
+        if not in_session(raw):
+            return 0
+    except tempo_state.Reran as again:
+        return again.code
+    except tempo_state.StoreError as e:
+        print(json.dumps(tempo_state.hook_off(e)))
+        return 0
     except Exception:
         return 0
     where = " or ".join(f".tempo/<task-id>/{g}" for g in ALLOWED[role]) or "nowhere: reply with your findings instead"
