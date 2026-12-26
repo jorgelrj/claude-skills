@@ -617,7 +617,7 @@ def save_ledger(d, rows):
 def _change_ledger(d, fn):
     """fn(rows) edits the task's process rows in one locked step; False writes nothing."""
     import tempo_state
-    tempo_state.change_procs(d, fn)
+    return tempo_state.change_procs(d, fn)
 
 
 # Stop commands that act on whatever answers to a shared name: each needs the scope that names only ours.
@@ -1017,6 +1017,53 @@ def _no_task(d):
     return True
 
 
+def _record(d, fn):
+    """`_change_ledger` for the row of a process that is being added: why it could not be written, else None."""
+    import tempo_state
+    try:
+        written = _change_ledger(d, fn)
+    except (tempo_state.StoreError, OSError) as e:
+        return e
+    return None if written is not None else tempo_state.StoreError(f"{d.as_posix()} is no task any more")
+
+
+def _refused(a, what, error):
+    """One line for a `start` or `adopt` whose row the store did not take, and exit 5."""
+    import tempo_state
+    said = " ".join(tempo_state._said(error, [a.cmd]).split())
+    print(f"REFUSED: {a.label}: {what}: {said}", file=sys.stderr)
+    return 5
+
+
+def _stop_unrecorded(proc, row):
+    """Stop the process just started, whose row could not be written, with its tree, after its --stop: none runs
+    unrecorded. Gives the pids that still run."""
+    if row["stop"]:
+        try:
+            run_stop_cmd(row)
+        except OSError:
+            pass  # the process is stopped all the same
+    try:
+        table = snapshot()
+    except (OSError, RuntimeError):
+        table = {}
+    pids = [proc.pid]
+    for pid in pids:  # it grows while it is walked
+        pids += [p["pid"] for p in table.values() if p["ppid"] == pid and p["pid"] not in pids]
+    pids += [p["pid"] for p in table.values() if p.get("pgid") == proc.pid and p["pid"] not in pids]
+    for pid in pids:
+        tempo_os.kill(pid)
+    try:  # reaped here: a child that exited and is not waited for still counts as alive
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        tempo_os.kill(proc.pid, force=True)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+    return ([proc.pid] if proc.poll() is None else []) + kill_all(pids[1:])
+
+
 def start(a):
     d = Path(a.task).resolve()
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
@@ -1027,7 +1074,11 @@ def start(a):
     if _no_task(d):
         return 1
     owner = find_owner()
-    register(d, owner)
+    import tempo_state
+    try:
+        register(d, owner)
+    except tempo_state.StoreError as e:
+        return _refused(a, "nothing was started", e)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-")[:40] or "proc"
     log = logs / f"{slug}.log"
@@ -1044,7 +1095,11 @@ def start(a):
            "log": str(log), "owner": owner}
     def add(rows):
         rows[:] = [r for r in rows if not (r["label"] == slug and r.get("stopped"))] + [row]
-    _change_ledger(d, add)
+    error = _record(d, add)
+    if error:
+        left = _stop_unrecorded(proc, row)
+        still = f", still running: {' '.join(map(str, left))}" if left else ""
+        return _refused(a, f"its row could not be written, so pid {proc.pid} was stopped{still}", error)
     if a.ready:
         rx, end = re.compile(a.ready), time.monotonic() + a.max
         while time.monotonic() < end:
@@ -1073,7 +1128,12 @@ def adopt(a):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     if _no_task(d):
         return 1
-    owner = find_owner(); register(d, owner)
+    import tempo_state
+    owner = find_owner()
+    try:
+        register(d, owner)
+    except tempo_state.StoreError as e:
+        return _refused(a, "nothing was adopted", e)
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
            "stop": a.stop, "owner": owner, "cwd": os.getcwd(), "command": "adopted"}
@@ -1084,7 +1144,9 @@ def adopt(a):
         if p["pid"] in protected(table):
             print("tempo_procs: refusing to adopt this shell or Claude Code", file=sys.stderr); return 2
         row.update(pgid=p["pgid"] if p["pgid"] == p["pid"] else None, start=p["start"], command=p["command"][:300])
-    _change_ledger(d, lambda rows: rows.append(row))
+    error = _record(d, lambda rows: rows.append(row))
+    if error:
+        return _refused(a, "nothing was adopted, and nothing is stopped", error)
     refresh_trees(d)
     print(f"ADOPTED: {row['label']}" + (f"  PID: {a.pid}" if a.pid else "") + (f"  STOP: {a.stop}" if a.stop else ""))
     return 0

@@ -20,6 +20,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -504,6 +505,79 @@ class SessionEndOnAStoreThatFails(unittest.TestCase):
             self.assertEqual(tempo_procs.reap_job(job), 0)
         self.assertIn("stopped", tempo_procs.load_ledger(self.good)[0])
         self.assertFalse(job.exists())
+
+
+class UnrecordedProcess(unittest.TestCase):
+    """A process whose row cannot be written does not run on unrecorded."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.task = self.tmp / "repo" / ".tempo" / "T-001"
+        task(self.task)
+        self.stopped = self.tmp / "stopped"
+
+    def run_main(self, *args, when=lambda: None):
+        def cannot(d, fn):
+            when()
+            raise tempo_state.StoreError(f"{d}: the disk is full")
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tempo_state, "change_procs", cannot), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = tempo_procs.main(list(args))
+        self.assertEqual((code, out.getvalue()), (5, ""), err.getvalue())
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+        self.assertTrue(err.getvalue().startswith("REFUSED: "), err.getvalue())
+        self.assertIn("the disk is full", err.getvalue())
+        return err.getvalue()
+
+    def gone(self, pid):
+        until = time.monotonic() + 20
+        while tempo_os.alive(pid) and time.monotonic() < until:
+            time.sleep(0.05)
+        return not tempo_os.alive(pid)
+
+    def test_start_stops_the_process_and_its_tree_and_runs_its_stop(self):
+        child = self.tmp / "child.pid"
+        command = self.tmp / "serve.py"
+        command.write_text("import subprocess, sys, time\n"
+                           "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+                           "                     start_new_session=True)\n"
+                           f"open({str(child)!r} + '.part', 'w').write(str(c.pid))\n"
+                           "import os\n"
+                           f"os.replace({str(child)!r} + '.part', {str(child)!r})\n"
+                           "time.sleep(120)\n")
+        started, spawn = [], tempo_os.spawn
+
+        def spawned(*args, **kw):
+            started.append(spawn(*args, **kw))
+            self.addCleanup(tempo_os.kill, started[-1].pid, True, True)  # its group, should a failure leave it
+            return started[-1]
+
+        def wait():
+            until = time.monotonic() + 30
+            while not child.exists() and time.monotonic() < until:
+                time.sleep(0.05)
+
+        with mock.patch.object(tempo_os, "spawn", spawned):
+            self.run_main("start", "--task", str(self.task), "--label", "svc", "--stop",
+                          f'echo done > "{self.stopped}"', "--", sys.executable, str(command), when=wait)
+        pids = [started[0].pid, int(child.read_text())]
+        for pid in pids:
+            self.addCleanup(tempo_os.kill, pid, True)
+        self.assertEqual([self.gone(pid) for pid in pids], [True, True])
+        self.assertTrue(self.stopped.exists())
+
+    def test_adopt_stops_nothing(self):
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=str(self.tmp))
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self.run_main("adopt", "--task", str(self.task), "--label", "svc", "--pid", str(sleeper.pid), "--stop",
+                      f'echo done > "{self.stopped}"')
+        self.assertIsNone(sleeper.poll())
+        self.assertFalse(self.stopped.exists())
 
 
 class Ledger(unittest.TestCase):
