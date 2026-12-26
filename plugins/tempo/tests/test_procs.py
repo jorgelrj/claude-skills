@@ -227,6 +227,25 @@ class SessionEnd(unittest.TestCase):
         self.assertIsNone(row["ended_at"])
         self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(case.task)]])
 
+    def test_a_register_after_the_end_drops_the_earlier_tasks(self):
+        case = self.ending()
+        second, third = (case.task.parent / n for n in ("T-002", "T-003"))
+        task(second), task(third)
+        case.ended()
+        tempo_state.register(second, 4242)
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(second)]])
+        tempo_state.register(third, 4242)  # a session that did not end keeps what it has
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(second), str(third)]])
+
+    def test_the_row_of_another_process_with_the_same_pid_is_left(self):
+        case = self.ending()
+        [mine] = case.rows()
+        with tempo_state._backend().write() as db:
+            tempo_state._insert(db, "sessions", {"uid": "f" * 32, "pid": 4242, "start_token": "another",
+                                                 "plugin_version": None, "level": tempo_state.LEVEL})
+        case.ended()
+        self.assertEqual({r["uid"]: bool(r["ended_at"]) for r in case.rows()}, {mine["uid"]: True, "f" * 32: False})
+
     def test_only_the_ending_session_s_rows_are_marked_stopped(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)

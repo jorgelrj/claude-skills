@@ -2924,8 +2924,10 @@ def _link(db, owner, start, task_uid):
     if not row:
         _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
                                  "plugin_version": _plugin_version(), "level": LEVEL})
-    elif row["ended_at"]:
+    elif row["ended_at"]:  # the same process after a clear: the tasks the conversation left are not its tasks
         _update(db, "sessions", {"uid": uid}, {"ended_at": None})
+        _delete(db, "session_tasks", {"session_uid": uid})
+        linked = None
     if not linked:
         _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task_uid})
 
