@@ -241,6 +241,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -3119,17 +3120,18 @@ def _data_file(kind, key):
     return _record_path(kind, key)
 
 
-_ONE_FILE = ("usage", "ledger", "held", "digest")  # one file holds the records of many keys
+_MANY = ("usage", "ledger", "held", "claims")  # a file holds many records: it is left behind for those the store lacks
+_ONE_FILE = ("usage", "ledger", "held", "digest")  # one file for all keys, named by its own name
 
 
 def _data_files(kind, sides):
-    """[(key, file)] of the old data files of a kind that are there, by their names alone. A kind with one file for
-    all keys gives the file's name as the key; so does a wait, whose file's name does not tell its folder, and a
-    folder that cannot be listed."""
+    """[(key, file, unlisted)] of the old data files of a kind that are there. A kind with one file for all keys gives
+    the file's name as the key, a claims file its record, and a wait the file's name, which does not tell its folder.
+    `unlisted`: what is given is a folder that cannot be listed, so any key of the kind may be in it."""
     cache = _record_folder("fleet").parent
     if kind in _ONE_FILE:
         path = _data_file(kind, "")
-        return [(path.name, path)] if _there(path, False) else []
+        return [(path.name, path, False)] if _there(path, False) else []
 
     def names(folder):
         try:
@@ -3141,8 +3143,9 @@ def _data_files(kind, sides):
         try:
             found = names(folder)
         except OSError:
-            return [(folder.name, folder)]
-        return [(key(m), folder / m.group(0)) for m in filter(None, (re.fullmatch(pattern, n) for n in found))]
+            return [(folder.name, folder, True)]
+        return [(key(m), folder / m.group(0), False)
+                for m in filter(None, (re.fullmatch(pattern, n) for n in found))]
 
     if kind == "fleet":
         return records(cache / "fleet", lambda m: m.group(1))
@@ -3157,23 +3160,91 @@ def _data_files(kind, sides):
     try:
         campaigns = names(cache / "campaigns")
     except OSError:
-        return [("campaigns", cache / "campaigns")]
+        campaigns, closed = [], [("campaigns", cache / "campaigns", True)]
+    else:
+        closed = []
     if kind == "campaign":
-        return [(i, cache / "campaigns" / i / "campaign.json") for i in campaigns
-                if _there(cache / "campaigns" / i / "campaign.json", False)]
-    out = records(cache / "fleet" / "claims", lambda m: f"fleet:{m.group(1)}")
+        return closed + [(i, cache / "campaigns" / i / "campaign.json", False) for i in campaigns
+                         if _there(cache / "campaigns" / i / "campaign.json", False)]
+    out = closed + records(cache / "fleet" / "claims", lambda m: f"fleet:{m.group(1)}")
     for i in campaigns:
-        out += [(f"campaign:{i}.{key}", path) for key, path in
+        out += [(key if unlisted else f"campaign:{i}.{key}", path, unlisted) for key, path, unlisted in
                 records(cache / "campaigns" / i, lambda m: m.group(1), r"claims\.(.+)\.json")]
+    return out
+
+
+def _in_file(kind, path, record=""):
+    """[(key, record)] of a file of many records, None when it cannot be read. `record`: a claims file's."""
+    import tempo_import  # inside: it imports this module at the top
+    found = tempo_import._File(path)
+    if found.data is None:
+        return None
+    try:
+        if kind in ("usage", "ledger"):
+            return [(key, rec) for _, key, rec in tempo_import.CACHE_GROUPS["fleet"].rows(path, found.data)]
+        value = json.loads(found.data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if kind == "held":  # its rows have no key
+        return [("", e) for e in value if isinstance(e, dict)] if isinstance(value, list) else None
+    return [(f"{record}/{card}", e) for card, e in value.items()] if isinstance(value, dict) else None
+
+
+def _lacking(kind, path, record, rows):
+    """The keys of a file of many records that the store lacks, by `rows`, its rows in use; the file's own name, or its
+    record, when it cannot be read. A numbered row has no key: it is named by the file and its number in it."""
+    held = _in_file(kind, path, record)
+    if held is None:
+        return [record or path.name]
+    if kind not in _NUMBERED:
+        in_use = {key for key, _, _ in rows}
+        return [key for key, _ in held if key not in in_use]
+    have = Counter(json.dumps(rec, sort_keys=True) for _, _, rec in rows)
+    out = []
+    for number, (_, rec) in enumerate(held, 1):
+        text = json.dumps(rec, sort_keys=True)
+        if have[text]:
+            have[text] -= 1
+        else:
+            out.append(f"{path.name}:{number}")
+    return out
+
+
+def _left_keys(kind, sides, prefix, rows, broken):
+    """[(key, NotImported)] of what the old files of a kind hold and the store has no record in use for. `rows`: the
+    store's rows in use; `broken`: the keys of those that cannot be read, which are in use all the same."""
+    in_use = {key for key, _, _ in rows} | set(broken)
+    if kind == "wait":  # a file is named by the folder's tag
+        in_use = {f"{tempo_procs.tag(key)}.json" for key in in_use}
+    out = []
+    for key, path, unlisted in _data_files(kind, sides):
+        if unlisted:  # whatever the prefix: it is never answered as empty
+            found = [key]
+        elif kind in _MANY:
+            record = key if kind == "claims" else ""
+            found = [k for k in _lacking(kind, path, record, rows)
+                     if k not in in_use and (kind in _NUMBERED or k == path.name or k.startswith(prefix)
+                                             or (k == record and prefix.startswith(record)))]
+        elif key not in in_use and (kind in ("wait", "digest") or key.startswith(prefix)):
+            found = [key]
+        else:
+            continue
+        out += [(k, _not_imported(path)) for k in found]
     return out
 
 
 def _left_behind(kind, key):
     """Records left behind, one rule for every access (spec §4): raise NotImported while the data file of `key` is
-    there and the store has no row in use for it, which the caller has found out. Only the file's name is looked at."""
+    there and the store has no row in use for it, which the caller has found out. A file of many records counts only
+    when it holds the key or cannot be read."""
     path = _data_file(kind, key)
-    if _there(path, False):
-        raise _not_imported(path)
+    if not _there(path, False):
+        return
+    if kind in _MANY:
+        held = _in_file(kind, path, key.split("/", 1)[0])
+        if held is not None and key not in [k for k, _ in held]:
+            return
+    raise _not_imported(path)
 
 
 def _rows_of(db, kind, where=None, unreadable=None):
@@ -3349,20 +3420,12 @@ def records(kind, prefix="", unreadable=None):
         switched, bad = [side for side in sides if side not in old], []
         with _backend().read() as db:
             rows = _rows_of(db, kind, unreadable=bad)
+        broken = [key for key, _ in bad]
         found.update((key, rec) for key, _, rec in rows
                      if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
         bad = [(key, e) for key, e in bad
                if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old)]
-        in_use = {key for key, _, _ in rows} | {key for key, _ in bad}
-        if kind == "wait":  # a file is named by the folder's tag
-            in_use = {f"{tempo_procs.tag(key)}.json" for key in in_use}
-        elif kind == "claims":
-            in_use = set()  # a file holds many cards: it is named while it is there
-        for key, path in _data_files(kind, switched):
-            whole = kind in _ONE_FILE or kind == "wait"
-            if (whole or key.startswith(prefix) or (kind == "claims" and prefix.startswith(key))) \
-                    and key not in in_use:
-                bad.append((key, _not_imported(path)))
+        bad += _left_keys(kind, switched, prefix, rows, broken)
         if bad:
             if unreadable is None:
                 raise bad[0][1]

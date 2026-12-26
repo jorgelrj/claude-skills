@@ -1880,11 +1880,12 @@ class LeftBehind(Case):
         self.assertEqual(unread, [])
 
     def test_a_status_line_and_a_watcher_go_on(self):
-        files = {("usage", "/x/.claude"): "usage.json", ("usd", "K-1"): "fleet/usd/K-1.json",
-                 ("watcher", "fleet"): "fleet/watcher.state", ("watcher", "fleet:aa"): "fleet/watcher.aa.state"}
-        for (kind, key), name in files.items():
+        files = {("usage", "/x/.claude"): ("usage.json", {"dirs": {"/x/.claude": {}}}),
+                 ("usd", "K-1"): ("fleet/usd/K-1.json", {}), ("watcher", "fleet"): ("fleet/watcher.state", {}),
+                 ("watcher", "fleet:aa"): ("fleet/watcher.aa.state", {})}
+        for (kind, key), (name, content) in files.items():
             with self.subTest(kind=kind, key=key):
-                path = self.write(name, {})
+                path = self.write(name, content)
                 self.assert_left(lambda: tempo_state.record(kind, key), path)
                 self.assert_left(lambda: tempo_state.records(kind), path)
                 seen = []
@@ -1901,16 +1902,16 @@ class LeftBehind(Case):
                  ("claims", "campaign:C-1.ab/7"): "campaigns/C-1/claims.ab.json"}
         for (kind, key), name in files.items():
             with self.subTest(kind=kind, key=key):
-                path = self.write(name, {})
+                path = self.write(name, {"7": {}})
                 self.assert_left(lambda: tempo_state.record(kind, key), path)
                 unread = []
                 tempo_state.records(kind, unreadable=unread)
                 self.assertEqual([type(e) for _, e in unread], [tempo_state.NotImported])
                 path.unlink()
-        held = self.write("notify/held.json", [])
+        held = self.write("notify/held.json", [{"at": "x"}])
         unread = []
         self.assertEqual(tempo_state.records("held", unreadable=unread), {})
-        self.assertEqual([k for k, _ in unread], ["held.json"])
+        self.assertEqual([k for k, _ in unread], ["held.json:1"])
         self.assertEqual(tempo_state.add_record("held", {}), "1")
         self.assert_left(lambda: tempo_state.records("held"), held)
 
@@ -1924,6 +1925,76 @@ class LeftBehind(Case):
         self.assert_left(lambda: tempo_state.records("ledger"), ledger)
         self.assertEqual(tempo_state.add_record("ledger", {"key": "K-1"}), "1")
         self.assertEqual(tempo_state.record("ledger", "1"), {"key": "K-1"})
+
+    def left(self, kind, prefix=""):
+        unread = []
+        tempo_state.records(kind, prefix, unreadable=unread)
+        return [k for k, _ in unread]
+
+    def test_a_usage_file_is_left_behind_only_for_what_the_store_lacks(self):
+        tempo_state.change_record("usage", "/x/.claude", lambda rec: rec.update(n=1))
+        path = self.write("usage.json", {"dirs": {"/x/.claude": {}}})
+        self.assertEqual(list(tempo_state.records("usage")), ["/x/.claude"])
+        self.assertIsNone(tempo_state.record("usage", "/y/.claude"))
+        self.write("usage.json", {"dirs": {"/x/.claude": {}, "/y/.claude": {}}})
+        self.assertEqual(self.left("usage"), ["/y/.claude"])
+        self.assertEqual(self.left("usage", "/x"), [])
+        self.assert_left(lambda: tempo_state.record("usage", "/y/.claude"), path)
+        path.write_bytes(b"{")
+        self.assertEqual(self.left("usage", "/x"), ["usage.json"])
+        self.assertEqual(tempo_state.record("usage", "/x/.claude"), {"n": 1})
+
+    def test_a_ledger_is_left_behind_only_for_the_rows_the_store_lacks(self):
+        tempo_state.add_record("ledger", {"key": "K-1"})
+        path = self.write("fleet/ledger.tsv", b"key\nK-1\n")
+        self.assertEqual(list(tempo_state.records("ledger")), ["1"])
+        path.write_bytes(b"key\nK-1\nK-1\n")
+        self.assertEqual(self.left("ledger"), ["ledger.tsv:2"])
+
+    def test_claims_and_held_are_left_behind_by_what_they_hold(self):
+        self.switch(GROUPS)
+        tempo_state.change_record("claims", "fleet:K-1.ab/7", lambda rec: rec.update(n=1))
+        tempo_state.add_record("held", {"n": 1})
+        self.write("fleet/claims/K-1.ab.json", {"7": {}, "8": {}})
+        self.write("notify/held.json", [{"n": 1}, {"n": 2}])
+        self.assertEqual(self.left("claims"), ["fleet:K-1.ab/8"])
+        self.assertEqual(self.left("claims", "fleet:K-1.ab/"), ["fleet:K-1.ab/8"])
+        self.assertEqual(self.left("claims", "fleet:K-2"), [])
+        self.assertEqual(self.left("held"), ["held.json:2"])
+        self.write("fleet/claims/K-1.ab.json", [])
+        self.assertEqual(self.left("claims", "fleet:K-1.ab/"), ["fleet:K-1.ab"])
+        self.assertEqual(self.left("claims", "campaign:"), [])
+
+    def test_a_wait_in_use_is_not_named_by_its_file(self):
+        self.switch(GROUPS)
+        self.made()
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        self.write(f"notify/waits/{tempo_procs.tag(self.task)}.json", {})
+        self.assertEqual(self.left("wait"), [])
+        self.write("notify/waits/ffff.json", {})
+        self.assertEqual(self.left("wait"), ["ffff.json"])
+
+    def test_an_unreadable_row_outside_the_prefix_is_left_out(self):
+        for key in ("K-1", "K-2"):
+            tempo_state.new_record("fleet", key, {"n": 1})
+        state_seed.break_record("fleet", "K-1")
+        self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
+
+    def test_a_folder_that_cannot_be_listed_is_named_for_every_prefix(self):
+        self.switch(GROUPS)
+        real = os.listdir
+        closed = {self.cache / name for name in ("fleet", "fleet/usd", "fleet/claims", "campaigns", "notify/waits")}
+
+        def listdir(path="."):
+            if Path(path) in closed:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        with mock.patch.object(os, "listdir", listdir):
+            for kind, name in (("fleet", "fleet"), ("usd", "usd"), ("watcher", "fleet"), ("campaign", "campaigns"),
+                               ("claims", "campaigns"), ("claims", "claims"), ("wait", "waits")):
+                with self.subTest(kind=kind, folder=name):
+                    self.assertIn(name, self.left(kind, "" if kind == "watcher" else "zz"))
 
     def test_nothing_left_behind_costs_one_look(self):
         tempo_state.new_record("fleet", "K-1", {})

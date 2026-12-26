@@ -1947,7 +1947,7 @@ class Safe(Case):
         self.assertTrue(record.is_file())
 
 
-class CacheGroups(Case):
+class CacheCase(Case):
     """A group that lives only in the cache: `fleet`, switched on here and in no shipped list."""
 
     def setUp(self):
@@ -1991,6 +1991,8 @@ class CacheGroups(Case):
     def marked(self):
         return {r["import_group"] for r in self.rows("imports")}
 
+
+class CacheGroups(CacheCase):
     def test_the_files_are_counted_everywhere(self):
         data, locks = self.everything()
         groups = ["tasks", "fleet"]
@@ -2174,6 +2176,225 @@ class CacheGroups(Case):
         self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
         self.usd(usd=10.0, at=later + 1)  # changed: it is named again
         self.assertTrue(tempo_import.old_files_warning().startswith("WARN: OLD FILES: 1 old files"))
+
+
+class LaterTasks(CacheCase):
+    """`tasks` is imported, `fleet` is not: old task files are later files, whatever fleet has."""
+
+    def commands(self):
+        """Three commands, as a person runs them one after the other: the lines and warnings of each."""
+        return [tempo_import.start(self.repo, ["tasks", "fleet"]) for _ in range(3)]
+
+    def imported_tasks(self):
+        self.old()
+        self.run_import(groups=["tasks"])
+
+    def assert_warned(self, results):
+        for lines, warning in results:
+            self.assertEqual(lines, [])
+            self.assertEqual(warning.count("WARN: OLD FILES: "), 1, warning)
+        self.assertEqual(self.marked(), {"tasks", "fleet"})
+
+    def later(self):
+        added = self.old(self.repo / ".tempo" / "T-009")
+        self.write(self.task / "state.json", state(next="written by the older plugin"))
+        return added
+
+    def test_later_task_files_are_only_warned_of(self):
+        self.imported_tasks()
+        added = self.later()
+        self.assert_warned(self.commands())
+        self.assertTrue((added / "state.json").is_file())
+        self.assertEqual(len(self.rows("tasks")), 1)
+
+    def test_an_older_session_does_not_hold_them_back(self):
+        self.imported_tasks()
+        self.later()
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            self.assert_warned(self.commands())
+
+    def test_a_kept_unreadable_file_is_no_work(self):
+        self.old()
+        broken = self.write(self.repo / ".tempo" / "T-002" / "state.json", "{")
+        self.run_import(groups=["tasks"])
+        self.assertEqual(self.commands(), [([], None)] * 3)
+        self.assertTrue(broken.is_file())
+        self.assertEqual(self.marked(), {"tasks", "fleet"})
+
+    def test_a_fleet_file_does_not_bring_the_later_tasks_in(self):
+        self.imported_tasks()
+        added = self.later()
+        self.record()
+        lines, warning = tempo_import.start(self.repo, ["tasks", "fleet"])
+        self.assertIn("IMPORTED: 1 fleet record", lines)
+        self.assertEqual([x for x in lines if x.startswith("CONFLICT: ")], [])
+        self.assertIn("WARN: OLD FILES: ", warning)
+        self.assertTrue((added / "state.json").is_file())
+
+    def test_a_cut_short_import_is_finished_on_the_way(self):
+        self.old()
+
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import(groups=["tasks"])
+        self.assertTrue((self.task / "state.json").is_file())
+        tempo_import.start(self.repo, ["tasks", "fleet"])
+        self.assertFalse((self.task / "state.json").exists())
+        self.assertEqual(self.marked(), {"tasks", "fleet"})
+
+    def test_an_older_process_holds_back_the_end_of_a_cut_short_import(self):
+        self.old()
+
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import(groups=["tasks"])
+        with other_process("_supervise", "K-1") as pid:
+            self.record(supervisor_pid=pid)
+            _, warning = tempo_import.start(self.repo, ["tasks"])
+            self.assertIn("the import is not finished: IMPORT WAITS: ", warning)
+            self.assertIn(f"pid {pid}", warning)
+            self.assertTrue((self.task / "state.json").is_file())
+
+
+class CacheSafety(CacheCase):
+    """What keeps a file of the cache from being lost or imported twice."""
+
+    def kill_at(self, point):
+        def kill():
+            raise Kill()
+
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+
+    def test_a_kill_at_each_step(self):
+        for point in ("inserted", "backup-writing", "backup-written", "backed-up", "committed", "flushed",
+                      "deleted-one"):
+            with self.subTest(point):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                data, locks = self.everything()
+                self.ledger("K-1", "K-1")
+                before = self.files(self.cache)
+                self.kill_at(point)
+                tempo_import.start(self.repo, ["tasks", "fleet"])
+                self.assertEqual([p for p in data + locks if p.exists()], [])
+                self.assert_gone(before)
+                self.assertEqual((len(self.rows("fleets")), len(self.rows("fleet_ledger"))), (1, 2))
+
+    def test_an_older_supervisor_that_starts_before_the_transaction(self):
+        self.record()
+        with other_process("_supervise", "K-1") as pid:
+            with self.at("hashed", lambda: self.record(supervisor_pid=pid)):
+                stop = self.stopped()
+            self.assertEqual(stop.code, 4)
+            self.assertIn(f"pid {pid}", stop.lines[-1])
+            self.assertEqual((self.rows("fleets"), self.backups()), ([], []))
+
+    def test_a_file_changed_after_the_commit_is_kept_and_warned_of(self):
+        path = self.record()
+        with self.at("committed", lambda: self.record(status="FAILED")):
+            lines = self.run_import()
+        self.assertIn(f"SKIPPED: {path}: {tempo_import.CHANGED}", lines)
+        self.assertTrue(path.is_file())
+        self.assertTrue(tempo_import.old_files_warning().startswith("WARN: OLD FILES: 1 "))
+
+    def test_a_file_that_changes_at_each_read_waits_alone(self):
+        path, other = self.record(), self.record("K-2")
+        count = []
+
+        def change():
+            count.append(1)
+            self.record(n=len(count))
+
+        with self.at("inserted", change, times=20):
+            lines = self.run_import()
+        self.assertIn(f"SKIPPED: {path}: it changed while it was read", lines)
+        self.assertEqual((path.exists(), other.exists()), (True, False))
+
+    def test_skip_keeps_a_file_of_the_cache(self):
+        path, other = self.record(), self.record("K-2")
+        lines = self.run_import(skip=[str(path)])
+        self.assertIn(f"SKIPPED: {path}: skipped by --skip", lines)
+        self.assertEqual((path.exists(), other.exists()), (True, False))
+
+    def test_a_folder_that_cannot_be_listed(self):
+        self.record()
+        names = tempo_import._names
+
+        def closed(folder):
+            if folder == self.fleet_dir:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return names(folder)
+
+        with mock.patch.object(tempo_import, "_names", closed):
+            self.assertEqual(tempo_import.waiting("fleet"), 1)
+            lines, _ = tempo_import.start(self.repo, ["tasks", "fleet"])
+            self.assertTrue(any(x.startswith(f"SKIPPED: {self.fleet_dir}: it cannot be read") for x in lines), lines)
+            self.assertNotIn("fleet", self.marked())
+            self.assertFalse(tempo_import._has_later(["fleet"]))
+
+    def test_the_stored_rows_of_a_ledger_are_read_once_per_plan(self):
+        self.ledger(*["K-1"] * 6)
+        whole, rows_of = [], tempo_state._rows_of
+
+        def counted(db, kind, where=None, unreadable=None):
+            if kind == "ledger" and where is None:
+                whole.append(1)
+            return rows_of(db, kind, where, unreadable)
+
+        with mock.patch.object(tempo_state, "_rows_of", counted):
+            self.run_import()
+        self.assertEqual(len(whole), 2)  # the comparison and the import
+        self.assertEqual(len(self.rows("fleet_ledger")), 6)
+
+    def test_a_stored_row_that_cannot_be_read_stops_its_file_alone(self):
+        self.record()
+        self.ledger("K-1")
+        self.run_import()
+        with tempo_state._backend().write() as db:
+            db.run("UPDATE fleet_ledger SET value = ?", ("{",))
+            db.run("UPDATE attrs SET value = ? WHERE name = ?", ("{", "status"))
+        broken = self.record(at=WRITTEN + 9)
+        added = self.record("K-2", at=WRITTEN + 9)
+        ledger = self.ledger("K-1", at=WRITTEN + 9)
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith(f"SKIPPED: {broken}: the store's record of it cannot be read") for x in lines),
+                        lines)
+        self.assertEqual((broken.exists(), added.exists(), ledger.exists()), (True, False, False))
+        self.assertEqual([r["position"] for r in self.rows("fleet_ledger")], [1, 2])
+
+    def test_a_usage_file_is_warned_of_once(self):
+        self.usage()
+        self.run_import()
+        groups = ["tasks", "fleet"]
+        self.usage(20.0)
+        with mock.patch.object(tempo_import, "_scan", wraps=tempo_import._scan) as scan:
+            tempo_import.start(self.repo, groups)  # `tasks` has nothing yet and is marked here
+            scan.reset_mock()
+            self.usage(30.0)
+            self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
+            self.record(at=WRITTEN + 9)
+            _, warning = tempo_import.start(self.repo, groups)
+            self.assertTrue(warning.startswith("WARN: OLD FILES: 1 old files"), warning)
+            self.assertEqual(scan.call_count, 0)
+        self.assertIn("WARN: OLD FILES: 2 ", tempo_import.old_files_warning())  # db status names both
+        self.run_import()  # a conflict: said there, and no warning follows
+        self.usage(40.0)
+        self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
+
+    def test_the_first_warning_of_a_usage_file(self):
+        self.record()
+        self.run_import()
+        self.usage()
+        _, warning = tempo_import.start(self.repo, ["tasks", "fleet"])
+        self.assertTrue(warning.startswith("WARN: OLD FILES: 1 old files"), warning)
+        self.assertEqual(tempo_import.start(self.repo, ["tasks", "fleet"]), ([], None))
 
 
 class CommandLine(Case):

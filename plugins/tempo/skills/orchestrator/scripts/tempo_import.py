@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -703,6 +704,7 @@ def _read_group(world, group, entry, unread):
             paths = listing(cache)
         except OSError as e:
             unread(Path(e.filename or cache), e)
+            world.unlisted.add(group)
             continue
         for path in paths:
             read = _File(path)
@@ -739,6 +741,7 @@ class _World:
         self.claim_locks = []
         self.cache = {}  # group of the cache -> [(file, its records or None, why none)]
         self.locks = {}  # group of the cache -> its lock files
+        self.unlisted = set()  # the groups of the cache with a folder that cannot be listed
         self.unread = 0  # places that cannot be listed or asked for: what they hold is not known to be nothing
 
 
@@ -1434,37 +1437,46 @@ def _insert_group(db, world, keys, held_changed):
     return result
 
 
-def _put(db, kind, key, rec, at, taken):
-    """Add the record of an old file unless the store holds one for it: ("added", its rows) or ("known", None) or
-    ("conflict", None). `at`: the file's write time. `taken`: the numbered rows that already stand for a row of the
-    files, so that a row that is there twice is two rows."""
-    numbered = kind in tempo_state._NUMBERED
-    where = None if numbered else tempo_state._where(kind, key)
-    held = tempo_state._rows_of(db, kind, where)
-    for _, uid, stored in held:
-        if uid not in taken and _differs(rec, stored, "") is None:
-            taken.add(uid)
+def _row_text(rec):
+    """A numbered row as it is compared: the rows have no key, so an equal one is the same row."""
+    return json.dumps(rec, sort_keys=True)
+
+
+def _put(db, kind, key, rec, at, numbered):
+    """Add the record of an old file unless the store holds one for it: ("added", its rows), ("known", None),
+    ("conflict", None), or ("unreadable", why) when the stored record of its key cannot be read. `at`: the file's write
+    time. `numbered`: {kind: how many rows of each text the store holds and no row of the files stands for yet}, filled
+    at the first row of a kind, so that the stored rows are read once and a row that is there twice is two rows. A
+    stored row that cannot be read is equal to none."""
+    if kind in tempo_state._NUMBERED:
+        if kind not in numbered:
+            numbered[kind] = Counter(_row_text(x) for _, _, x in tempo_state._rows_of(db, kind, unreadable=[]))
+        text = _row_text(rec)
+        if numbered[kind][text]:
+            numbered[kind][text] -= 1
             return "known", None
-    if held and not numbered:
-        return "conflict", None
-    if numbered:
         table = tempo_state.KINDS[kind].table
         last = db.one(f"SELECT MAX(position) AS n FROM {table} WHERE machine_id = ?",
                       (tempo_state._machine(db),))["n"]
         where = {"position": 1 if last is None else last + 1}
+    else:
+        where, bad = tempo_state._where(kind, key), []
+        held = tempo_state._rows_of(db, kind, where, bad)
+        if bad:
+            return "unreadable", bad[0][1]
+        if held:
+            return ("known" if _differs(rec, held[0][2], "") is None else "conflict"), None
     if kind in tempo_state._OWN_ROWS:
         tempo_state._save_own(db, kind, key, None, {}, rec, at)
     else:  # a watcher of an older TEMPO is of level 0, whatever this version's level is
         tempo_state._save_value(db, kind, where, None, {}, rec, at, {"level": 0} if kind == "watcher" else None)
-    made = tempo_state._rows_of(db, kind, where)
-    taken.update(uid for _, uid, _ in made)
-    return "added", made
+    return "added", tempo_state._rows_of(db, kind, where)
 
 
 def _cache_plan(group):
     """The plan of a group of the cache: the records each file gives are added to the store and compared."""
     def plan(db, world, keys, held):
-        result, known, taken = _Result(), _known(db, group), set()
+        result, known, numbered = _Result(), _known(db, group), {}
         result.group = group
         for found, rows, why in world.cache.get(group, []):
             if not _fresh(found, known):
@@ -1477,11 +1489,13 @@ def _cache_plan(group):
                 result.skipped[path] = (found.hash, why)
                 result.lines.append(f"SKIPPED: {_shown(path)}: {why}")
                 continue
-            conflict = False
+            conflict, unreadable = False, None
             try:
                 for kind, key, rec in rows:
-                    did, made = _put(db, kind, key, rec, tempo_db.utc_text(found.mtime), taken)
+                    did, made = _put(db, kind, key, rec, tempo_db.utc_text(found.mtime), numbered)
                     conflict = conflict or did == "conflict"
+                    if did == "unreadable":
+                        unreadable = made
                     if did != "added":
                         continue
                     result.records += 1
@@ -1490,7 +1504,11 @@ def _cache_plan(group):
                         result.mismatches.append((found.path, field))
             except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as e:
                 raise _Unfit(found.path, f"the store cannot take it: {e}") from e
-            if conflict:
+            if unreadable:  # this file alone: it is kept until the stored record can be read
+                why = f"the store's record of it cannot be read: {unreadable}"
+                result.skipped[path] = (found.hash, why)
+                result.lines.append(f"SKIPPED: {_shown(path)}: {why}")
+            elif conflict:
                 result.skipped[path] = (found.hash, "the store holds another version of a record in it")
                 result.lines.append(f"CONFLICT: {_shown(path)}")
             else:
@@ -2021,6 +2039,10 @@ def _import_group(store, group, skip, lines, held):
                     _record_backup(db, group, backup)
                 elif result.made or result.skipped or result.kept:  # one that is skipped never blocks the machine
                     _mark_group(db, group)
+                if group in CACHE_GROUPS:  # one that stays is said here; one that goes is warned of when written anew
+                    usage = str(_usage_file())
+                    if usage in result.skipped or any(str(f.path) == usage for f in result.files):
+                        _set_warned(db, group, usage in result.skipped)
                 _at("backed-up")
                 _unchanged(result.made, result.files)
         except _Changed as e:
@@ -2151,51 +2173,63 @@ def start(where, groups):
     except OSError:
         here = None
     named = [x for x in (where, here) if x is not None]
-    if any(g not in imported for g in groups):
-        def look():
-            with _naming(where):
-                return _scan(checkouts, set())
-
-        def files_of(world):
-            return any(world.cache.get(g) for g in groups if g not in imported)
-
-        world, lines = look(), []
-        if world.tasks or world.records or world.sessions or world.unread or world.bad or files_of(world):
-            lines, world = run(groups, where=where), look()
-        # no store is made for this: a command that only reads, or is refused, writes nothing
-        if not (world.tasks or world.records or world.sessions or world.unread) \
-                and os.path.exists(tempo_db.location()["location"]):
-            # no later command looks for their old files again. A busy store is not waited for: a command that only
-            # reads goes on, and the next one marks them
-            with contextlib.suppress(StoreError):
-                _mark_empty(_store(limit=0.2), [g for g in groups if not world.cache.get(g)])
-        warning = None
-        if _has_later(groups):
-            with _naming(where):
-                warning = old_files_warning()
-        return lines, warning
     left = {}
     for row in recorded:
         if row["state"] == "imported" and row["import_group"] in groups and not _gone(row["path"]):
             left.setdefault(row["import_group"], []).append(row["path"])
     warnings = _finish_left(left, _unimported(imported)) if left else []
     lines = []
+
+    def warn(scan):
+        with _naming(where):
+            warnings.extend(filter(None, [old_files_warning(scan=scan, once=True)]))
+
+    open_groups = [g for g in groups if g not in imported]
+    if open_groups:
+        lines = _import_open(where, checkouts, open_groups)
+        if "tasks" in open_groups:
+            if _has_later(groups):
+                warn(False)
+            return lines, "\n".join(warnings) or None
     holders = {h for h in map(_checkout_of, named) if h}
     old = [h for h in holders if any(_old_folders(h))]
-    warn = _has_later(groups)
-    if old:
+    scan = False
+    if old and "tasks" in groups:
         skipped = {os.path.realpath(r["path"]): r["hash"] for r in recorded if r["state"] == "skipped"}
         # a checkout no import has seen, with files that no import has skipped as they are
         if not _scoped() and any(os.path.realpath(h) not in seen and _new_old(h, skipped) for h in old):
-            lines = run(groups, where=where)
-            lines = [] if lines == ["IMPORTED: nothing", *_not_compared()] else lines
-            warn = False
+            found = run(["tasks"], where=where)
+            lines += [] if found == ["IMPORTED: nothing", *_not_compared()] else found
         else:
-            warn = True
-    if warn:
-        with _naming(where):
-            warnings += filter(None, [old_files_warning()])
+            scan = True
+    if scan or _has_later(groups):
+        warn(scan)
     return lines, "\n".join(warnings) or None
+
+
+def _import_open(where, checkouts, open_groups):
+    """Import the groups of `open_groups` that have something to import, and mark those that have nothing. What a group
+    has is judged for it alone: old files of a group that is imported are later files, which a command only warns of."""
+    def look():
+        with _naming(where):
+            return _scan(checkouts, set())
+
+    def has(world, group):
+        if group in CACHE_GROUPS:
+            return bool(world.cache.get(group)) or group in world.unlisted
+        return bool(world.tasks or world.records or world.sessions or world.unread)
+
+    world, lines = look(), []
+    if any(has(world, g) or (g not in CACHE_GROUPS and world.bad) for g in open_groups):
+        lines, world = run(open_groups, where=where), look()
+    # no store is made for this: a command that only reads, or is refused, writes nothing
+    empty = [g for g in open_groups if not has(world, g)]
+    if empty and os.path.exists(tempo_db.location()["location"]):
+        # no later command looks for their old files again. A busy store is not waited for: a command that only
+        # reads goes on, and the next one marks them
+        with contextlib.suppress(StoreError):
+            _mark_empty(_store(limit=0.2), empty)
+    return lines
 
 
 def run(groups=None, skip=(), dry_run=False, where=None):
@@ -2320,8 +2354,21 @@ def _unrecorded(folder, known):
     return out
 
 
-def _later_files(db, groups):
-    """The files of the imported groups of the cache among `groups` that no import recorded as they are now."""
+def _usage_file():
+    return _cache() / "usage.json"
+
+
+_WARNED = "warned:usage.json"  # an attribute of the group's row: its later usage.json was warned of
+
+
+def _set_warned(db, group, on):
+    tempo_state._set_attr(db, _mark_group(db, group), _WARNED, True if on else tempo_state._MISSING)
+
+
+def _later_files(db, groups, once=False):
+    """The files of the imported groups of the cache among `groups` that no import recorded as they are now, found by
+    listing the cache alone. With `once`, a usage.json that was warned of is left out: an older session rewrites it at
+    every turn."""
     out, imported = [], _imported(db)
     for group in groups:
         if group not in CACHE_GROUPS or group not in imported:
@@ -2331,7 +2378,10 @@ def _later_files(db, groups):
             paths = CACHE_GROUPS[group].files(_cache())
         except OSError:
             continue
+        warned = once and tempo_state._attrs(db, imported[group][0]).get(_WARNED)
         for path in paths:
+            if warned and path == _usage_file():
+                continue
             found, row = _File(path), known.get(str(path))
             if not _fresh(found, known):
                 continue
@@ -2346,17 +2396,28 @@ def _has_later(groups):
     if not any(g in CACHE_GROUPS for g in groups):
         return False
     with _store().read() as db:
-        return bool(_later_files(db, groups))
+        return bool(_later_files(db, groups, once=True))
 
 
-def old_files_warning():
-    """The `WARN: OLD FILES:` line for files an older TEMPO wrote for a group that is imported, else None."""
+def _note_warned():
+    """Record that the later usage.json was warned of. A busy store is not waited for: it is warned of again."""
+    with contextlib.suppress(StoreError):
+        with _store(limit=0.2).write() as db:
+            for group in _imported(db):
+                if group in CACHE_GROUPS and _usage_file() in CACHE_GROUPS[group].files(_cache()):
+                    _set_warned(db, group, True)
+
+
+def old_files_warning(scan=True, once=False):
+    """The `WARN: OLD FILES:` line for files an older TEMPO wrote for a group that is imported, else None. Without
+    `scan` no checkout is looked at: only the cache's files are counted. With `once`, the line of a command: a
+    usage.json is warned of one time only."""
     with _store().read() as db:
-        tasks = "tasks" in _imported(db)
+        tasks = scan and "tasks" in _imported(db)
         known, checkouts = _known(db, "tasks"), _checkouts(db)
         changed = {path for path, row in known.items()
                    if row["state"] == "skipped" and tempo_state._attrs(db, row["uid"]).get("why") == CHANGED}
-        later = _later_files(db, GROUPS)
+        later = _later_files(db, GROUPS, once)
     world, found = _World(), []
     if tasks:
         world = _scan(checkouts, set())
@@ -2371,5 +2432,8 @@ def old_files_warning():
     except StoreError:  # which sessions run cannot be told: the line says to close them all
         waits = []
     close = f"close the session with pid {', '.join(waits)}" if waits else "close the sessions of the older TEMPO"
+    if once and _usage_file() in later:
+        with contextlib.suppress(OSError):
+            _note_warned()
     return (f"WARN: OLD FILES: {len(found)} old files were written after the import, the first {_shown(found[0])}: "
             f"{close}, then run {_command()}")
