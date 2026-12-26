@@ -814,6 +814,34 @@ class Kinds(Base):
         self.assertEqual([s for s, _, r in self.via(b, "pushover") if r == "ok"], ["240"])
 
 
+class OneBadTask(Base):
+    """A task that cannot be read never stops what the notifier does for the others."""
+
+    def test_a_child_that_cannot_be_read_is_skipped(self):
+        good, bad = self.task("T-A", wait=False), self.task("T-B", wait=False)
+        state_seed.break_state(bad)
+        st = {"children": {"a": {"folder": str(bad)}, "b": {"folder": str(good)}}}
+        self.assertEqual([f for f, _ in N.child_states(st)], [good])
+        self.assertEqual(N.workspace_prs(st), "")
+
+    def test_one_wait_that_cannot_be_read_never_stops_the_others(self):
+        a, b = self.task("T-QA"), self.task("T-QB")
+        self.at(NOW0)
+        self.alert(a)
+        self.alert(b)
+        real = N.peek
+
+        def peek(d, st):
+            if Path(d) == a:
+                raise tempo_state.StoreError(f"{d}: cannot be read")
+            return real(d, st)
+
+        with mock.patch.object(N, "peek", peek):
+            out = self.tick(at(16))
+        self.assertIn(f"skip {a}: {a}: cannot be read", out)
+        self.assertEqual([s for s, _, _ in self.via(b, "pushover")], ["alert", "15"])
+
+
 class Tick(Base):
     def test_ladder_steps_once_each_and_latest_after_a_sleep(self):
         d = self.task()

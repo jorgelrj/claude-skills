@@ -154,6 +154,14 @@ def read_state(d):
     return tempo_state.read(d)
 
 
+def _child(folder):
+    """The state of a child's folder, None for one with none or that cannot be read: its siblings go on."""
+    try:
+        return tempo_state.read(folder)
+    except tempo_state.StoreError:
+        return None
+
+
 def child_states(st):
     """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
     child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
@@ -171,7 +179,7 @@ def child_states(st):
             if key in seen:
                 continue
             seen.add(key)
-            cs = tempo_state.read(folder)
+            cs = _child(folder)
             if cs is None:
                 continue
             out.append((folder, cs))
@@ -902,7 +910,7 @@ def workspace_prs(st):
     for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
         if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
             continue
-        kid = tempo_state.read(c["folder"])
+        kid = _child(c["folder"])
         if kid is not None:
             kids.append(kid)
     parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
@@ -1275,6 +1283,25 @@ def cmd_close(d, seq, say=print):
     return 0
 
 
+def _tick_task(e, waits, now, say):
+    """What a tick does for one task: how many notifications it sent."""
+    d = e["dir"]
+    st, w = e["st"], e["wait"]
+    led = peek(d, st)
+    if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
+        return 0  # most registered tasks wait on nothing and have no receipt: they cost one file read
+    c = context(d, st, now)
+    with Ledger(d) as L:  # a wait that ended or was dismissed: its receipt goes to the cancels list
+        if (L.sync(st) | bool(L.data["seq"] and L.settle(st))):
+            L.save()
+    if not c["error"]:
+        for line in process_cancels(d, c["notify"]):
+            say(f"tick: {c['task']} {line}")
+    if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
+        return 0
+    return tick_wait(c, w, waits, say)
+
+
 def cmd_tick(say=print):
     if _off():
         return 0
@@ -1282,26 +1309,18 @@ def cmd_tick(say=print):
     entries = scan(now, mark=True)
     waits = open_waits(entries)
     sent = 0
+    unread = set()  # one task that cannot be read never stops the alerts and digests of the others
     for e in entries:
         d = e["dir"]
         if e["st"] is None:
             say(f"skip {d}: {e['why']}")
             continue
-        st, w = e["st"], e["wait"]
-        led = peek(d, st)
-        if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
-            continue  # most registered tasks wait on nothing and have no receipt: they cost one file read
-        c = context(d, st, now)
-        with Ledger(d) as L:  # a wait that ended or was dismissed: its receipt goes to the cancels list
-            if (L.sync(st) | bool(L.data["seq"] and L.settle(st))):
-                L.save()
-        if not c["error"]:
-            for line in process_cancels(d, c["notify"]):
-                say(f"tick: {c['task']} {line}")
-        if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
-            continue
-        sent += tick_wait(c, w, waits, say)
-    sent += tick_digest(waits, now, say)
+        try:
+            sent += _tick_task(e, waits, now, say)
+        except tempo_state.StoreError as error:
+            unread.add(d)
+            say(f"skip {d}: {error}")
+    sent += tick_digest([w for w in waits if w["dir"] not in unread], now, say)
     try:
         ndir().mkdir(parents=True, exist_ok=True)
         with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
