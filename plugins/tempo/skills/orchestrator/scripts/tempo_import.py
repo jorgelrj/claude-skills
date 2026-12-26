@@ -1809,7 +1809,10 @@ def start(where, groups):
         # no store is made for this: a command that only reads, or is refused, writes nothing
         if not (world.tasks or world.records or world.sessions or world.unread) \
                 and os.path.exists(tempo_db.location()["location"]):
-            _mark_empty(_store(), groups)  # no later command looks for their old files again
+            # no later command looks for their old files again. A busy store is not waited for: a command that only
+            # reads goes on, and the next one marks them
+            with contextlib.suppress(StoreError):
+                _mark_empty(_store(limit=0.2), groups)
         return lines, None
     holders = {h for h in map(_checkout_of, named) if h}
     old = [h for h in holders if _any_old(h)]

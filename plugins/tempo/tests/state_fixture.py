@@ -236,7 +236,7 @@ def setup(a, root):
             for folder, title in tasks:
                 make_task(folder, title)
             register_session([folder for folder, _ in tasks])
-    if not a.old and not (a.verb == "make" and a.empty):
+    if not getattr(a, "old", False) and not getattr(a, "empty", False):
         import tempo_state
         tempo_state.start_import()  # as the first command of a machine that has nothing to import
     # opening the store recorded the running Python: a fixture starts without that record
