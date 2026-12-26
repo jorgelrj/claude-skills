@@ -115,10 +115,7 @@ def refusal(r):
 
 
 def load(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
 def checkout(d):

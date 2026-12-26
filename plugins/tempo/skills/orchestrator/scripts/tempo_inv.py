@@ -46,10 +46,7 @@ SECTION = re.compile(r"^##\s+(\d+)\s+(.+?)\s*$")
 
 
 def state(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
 def find(root, key):

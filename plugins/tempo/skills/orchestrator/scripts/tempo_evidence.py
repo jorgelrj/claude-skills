@@ -398,10 +398,7 @@ def task_branch(args):
     """--task-branch, else the task's state.json; the main checkout stays on the base, so HEAD is not it."""
     if args.task_branch:
         return args.task_branch
-    try:
-        return (tempo_state.read(args.task) or {}).get("task_branch") or ""
-    except tempo_state.BadState:
-        return ""
+    return (tempo_state.read(args.task) or {}).get("task_branch") or ""
 
 
 # ---------- render ----------

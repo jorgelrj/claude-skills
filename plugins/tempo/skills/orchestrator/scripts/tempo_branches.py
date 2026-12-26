@@ -315,10 +315,7 @@ def slice_branches(root, s):
     tempo, names = (root / ".tempo").resolve(), []
     for c in (s.get("children") or {}).values():
         f = Path(c.get("folder") or "").resolve()
-        try:
-            b = (tempo_state.read(f) or {}).get("task_branch") if f.parent == tempo else None
-        except tempo_state.BadState:
-            b = None
+        b = (tempo_state.read(f) or {}).get("task_branch") if f.parent == tempo else None
         if b:
             names.append(b)
     return names
@@ -388,10 +385,7 @@ def owner(name, ids):
 
 
 def load_state(folder):
-    try:
-        return tempo_state.read(folder)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(folder)
 
 
 def task_set(root, d):

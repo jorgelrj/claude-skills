@@ -202,10 +202,7 @@ def check_reviews(d, repo, a):
 
 
 def state(d):
-    try:
-        found = tempo_state.read(d)
-    except tempo_state.BadState as e:
-        raise Unclear(f"state.json: {e.__cause__}")
+    found = tempo_state.read(d)
     if found is None:
         missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(d / "state.json"))
         raise Unclear(f"state.json: {missing}")

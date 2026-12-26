@@ -39,7 +39,8 @@ option. The session lookup runs only once a push is found, and a failed lookup r
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
-so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md).
+so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md). When the
+store cannot be read, the rules of a TEMPO session are off and the hook says so, with why, in a systemMessage.
 """
 import functools
 import json

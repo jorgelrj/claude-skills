@@ -55,7 +55,8 @@ It also denies a command that waits on standard input nobody feeds: `cat > f` or
 a bare `read`. The Bash tool's stdin never ends, so the command hangs until its timeout, moves to the background and
 stays there after the task is done (issue #285: a builder lost 2 minutes and the session never went idle).
 
-Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through.
+Outside TEMPO sessions it does nothing else. Any error in the hook lets the command through. When the store cannot be read,
+it also says that the guard is off, and why.
 """
 import collections
 import json

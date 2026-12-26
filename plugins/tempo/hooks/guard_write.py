@@ -9,7 +9,8 @@ id). Claude Code names the calling subagent in `agent_type` (`tempo:reviewer`); 
 (the orchestrator) has none, and roles not in ALLOWED (builders, architect, ...) pass. Bash is not
 read: a judge that writes a file through the shell is not stopped here.
 
-Outside TEMPO sessions it does nothing. Any error in the hook lets the write through.
+Outside TEMPO sessions it does nothing. Any error in the hook lets the write through; when the store cannot be read it
+also says that the guard is off, and why.
 """
 import fnmatch
 import json

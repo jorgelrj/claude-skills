@@ -160,10 +160,7 @@ def tempo(repo):
 
 
 def load(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
 def pr_state(repo, url):

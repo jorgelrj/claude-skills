@@ -1730,16 +1730,6 @@ class TaskState(dict):
     written = None
 
 
-class BadState(StoreError):
-    """A state.json that is there and cannot be read, so it is never taken for no task. Only the old files raise it.
-    `why`: what is wrong; `written`: the file's write time, None when it cannot be told. `__cause__` is an OSError when
-    the file could not be opened, a ValueError when it is no JSON, a TypeError when it is no object."""
-
-    def __init__(self, path, why, written):
-        super().__init__(f"{path}: {why}")
-        self.why, self.written = why, written
-
-
 class BadRecord(StoreError):
     """A record that is there and cannot be read or is no object. Only the old files raise it; the original error is
     `__cause__`."""

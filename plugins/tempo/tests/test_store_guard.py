@@ -325,9 +325,8 @@ OLD = re.compile(r"state\.json|events\.jsonl|procs\.json|SESSIONS|HOME_CACHE|REG
 
 # file -> the number of times its code names one. Lower an entry when an access goes; the last slice empties the list.
 OLD_FILE_READS = {
-    "skills/config/scripts/tempo_config.py": 2,
     "skills/distill/scripts/tempo_distill.py": 4,
-    "skills/orchestrator/scripts/tempo_audit.py": 3,
+    "skills/orchestrator/scripts/tempo_audit.py": 2,
     "skills/orchestrator/scripts/tempo_branches.py": 3,
     "skills/orchestrator/scripts/tempo_campaign.py": 1,
     "skills/orchestrator/scripts/tempo_dash.py": 3,
