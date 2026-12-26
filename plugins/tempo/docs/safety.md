@@ -81,22 +81,37 @@ Your documents stay. Each task folder gets a `.task` file that names it in the s
 
 **The Backup.** Before it deletes anything, the import saves those files, and `notify/runner.json` as it was, in `tempo.db.import-tasks-<YYYYMMDD>-<digest>.tar.gz` in the store's folder, and checks it. When the Backup cannot be written and checked, nothing is imported or deleted. A Backup holds your requests, decisions and command lines: it is private data. TEMPO never deletes, moves or changes one; deleting it is yours to do. `db status` names each one.
 
-A file that cannot be read or parsed is not deleted: the import names it with `SKIPPED:` and `db status` lists it.
+A `state.json`, `events.jsonl` or `procs.json` that cannot be read or parsed is not deleted: nothing of its folder is imported, the import names it with `SKIPPED:` and `db status` lists it. A line of `events.jsonl` that is not an event is different: the import names it with `SKIPPED:` and imports the rest, the file is deleted, and the line stays in the Backup.
 
-**Do this in order**, after you update and before any other TEMPO command. `<state>` is `python3 <plugin>/skills/orchestrator/scripts/tempo_state.py`.
+A record of a task folder that is gone is not imported; the Backup holds it. The import prints one line for all of them: `SKIPPED: <n> records of task folders that are gone: db import-files --dry-run and the Backup name them`.
 
-1. `<state> db import-files --dry-run` on your real records. It changes nothing and lists what would be deleted (`DELETE:`), what would be skipped (`SKIPPED:`) and what waits.
-2. Finish or stop campaigns and fleets. A finished campaign needs nothing: its record stays as it is.
-3. Close every session of the older TEMPO. While one runs, the import changes nothing and exits 4 with `IMPORT WAITS: session pid <pid> (<task folders>): close it`.
-4. Check that a fixed Python is there ([install.md](install.md#the-fixed-python)): `uv python install 3.12` gets one.
-5. `<state> db import-files`.
-6. Compare `<state> db status` with the dry run: the Backup holds the files listed as `DELETE:`, and `runner.json` when the import changed it.
-7. Keep the Backups.
+**Do this in order.** The first two steps are done with the old version, before you update.
+
+1. Finish or stop campaigns and fleets, from a session still on the old version (`/tempo:campaign stop <ID>`, `/tempo:fleet stop --all`; a stopped fleet task is marked ABORTED, and `/tempo:resume` continues it). A finished campaign needs nothing: its record stays as it is.
+2. Close every session of the older TEMPO.
+3. Update: `claude plugin marketplace update jorgelrj-skills && claude plugin update tempo@jorgelrj-skills`. Run no other TEMPO command before step 6.
+4. `<state> db import-files --dry-run` on your real records. It changes nothing and lists what would be deleted (`DELETE:`), what would be skipped (`SKIPPED:`, each record of a folder that is gone by its name) and what waits (`IMPORT WAITS:`).
+5. Check that a fixed Python is there ([install.md](install.md#the-fixed-python)): `uv python install 3.12` gets one. With none, step 4 exits 5 and names the command to run; run it, then step 4 again.
+6. `<state> db import-files`.
+7. Compare `<state> db status` with the dry run: the Backup holds the files listed as `DELETE:`, and `runner.json` when the import changed it.
+8. Keep the Backups.
+
+`<state>` is `python3 <plugin>/skills/orchestrator/scripts/tempo_state.py`, run in a terminal. `<plugin>` is the folder of the version you updated to: `~/.claude/plugins/cache/jorgelrj-skills/tempo/<version>` (under `$CLAUDE_CONFIG_DIR` in place of `~/.claude` when you set it). `claude plugin list --json` prints it as `installPath`.
+
+**If the update came first.** The new version changes nothing while an older session runs: every task, fleet and campaign command exits 4 with `IMPORT WAITS: session pid <pid> (<task folders>): close it`. End the campaign or fleet from a session that still runs the old version, or close its sessions. Then go on from step 4.
 
 **There is no command to go back.** An older TEMPO cannot read the store. To return to 0.53.1:
 
 1. Close all sessions.
-2. Extract every Backup: `tar -xzpf <Backup> -C /` (Windows: extract to an empty folder, then copy the files back to their paths).
-3. Install 0.53.1.
+2. Copy aside what is newer than the Backups. Extracting overwrites the files with what the Backups hold. That is right the first time you go back. If you went back before, worked with 0.53.1 and updated again, the state files written then are newer and are in no Backup: `<state> db import-files --dry-run` names each such folder with `CONFLICT: <folder>` (`db status` warns with `WARN: OLD FILES:`). Copy those folders somewhere else first.
+3. Extract every Backup, the oldest first: `tar -xzpf <Backup> -C /` (Windows: extract to an empty folder, then copy the files back to their paths). `<state> db status` names them.
+4. Install 0.53.1 from its release tag, `tempo-v0.53.1`, and keep that folder: TEMPO runs from it. Removing the marketplace also removes the other plugins you installed from it; install them again.
+
+   ```bash
+   git clone --branch tempo-v0.53.1 https://github.com/jorgelrj/claude-skills <folder>
+   claude plugin marketplace remove jorgelrj-skills
+   claude plugin marketplace add <folder>
+   claude plugin install tempo@jorgelrj-skills
+   ```
 
 The files show each task as it was at the import. Nothing done since is in them, and 0.53.1 does not see the store. If you update again, the store is still the source: TEMPO warns about the files (`WARN: OLD FILES:`), and `db import-files` answers `CONFLICT:` for a task the store already has.

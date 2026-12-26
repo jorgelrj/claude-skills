@@ -87,6 +87,26 @@ class NoStateFiles(unittest.TestCase):
         self.assertNotIn("adopt", resume)
 
 
+class ManyTasks(unittest.TestCase):
+    """`show` registers the session on the task it reads, so a step that reads many tasks reads the list."""
+
+    def line(self, rel, start):
+        return next(x for x in (PLUGIN / rel).read_text(encoding="utf-8").splitlines() if x.lstrip("- ").startswith(start))
+
+    def test_a_step_over_many_tasks_reads_the_list(self):
+        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 "),
+                           ("commands/cleanup.md", "3. "), ("commands/cleanup.md", "3.2.2 ")):
+            line = self.line(rel, start)
+            self.assertRegex(line, r"list --json|step 3's list", f"{rel} {start}")
+            self.assertNotIn("`<state> show <dir> --json`)", line, f"{rel} {start}")
+        self.assertNotIn("show <dir>` of each", self.line("commands/resume.md", "3. "))
+
+    def test_the_claim_step_stops_on_a_folder_that_is_not_imported(self):
+        step = self.line("skills/orchestrator/SKILL.md", "1.6.0 ")
+        for words in ("exits 4", "NOT IMPORTED:", "show Jorge", "stop"):
+            self.assertIn(words, step)
+
+
 class Overlap(unittest.TestCase):
     """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
 

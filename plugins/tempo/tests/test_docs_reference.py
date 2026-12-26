@@ -165,6 +165,33 @@ class StoreDocsTest(unittest.TestCase):
         self.assertNotIn("and reinstall", (DOCS / "install.md").read_text(encoding="utf-8"))
         self.holds(DOCS / "internals.md", "`orchestrator/scripts/tempo_stack.py`")
 
+    def switching(self):
+        return (DOCS / "safety.md").read_text(encoding="utf-8").split("### Switching from 0.53.1 or earlier", 1)[1]
+
+    def in_order(self, text, *words):
+        at = [text.find(w) for w in words]
+        self.assertNotIn(-1, at, [w for w, i in zip(words, at) if i < 0])
+        self.assertEqual(at, sorted(at), words)
+
+    def test_the_old_version_is_stopped_before_the_update(self):
+        self.in_order(self.switching().split("**Do this in order.**", 1)[1], "Finish or stop campaigns and fleets", "Close every session of the older",
+                      "claude plugin update tempo@jorgelrj-skills", "db import-files --dry-run", "**If the update came first.**")
+        unreleased = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1]
+        self.in_order(unreleased, "finish or stop campaigns and fleets", "close every session of the older", "Then update",
+                      "db import-files --dry-run")
+
+    def test_the_way_back_warns_before_it_overwrites(self):
+        back = self.switching().split("**There is no command to go back.**", 1)[1]
+        self.in_order(back, "overwrites", "CONFLICT:", "tar -xzpf", "git clone --branch tempo-v0.53.1",
+                      "claude plugin marketplace add")
+
+    def test_the_plugin_folder_and_the_import_s_lines_are_said(self):
+        self.holds(DOCS / "safety.md", "~/.claude/plugins/cache/jorgelrj-skills/tempo/<version>",
+                   "records of task folders that are gone", "line of `events.jsonl`")
+        row = next(x for x in (DOCS / "commands.md").read_text(encoding="utf-8").splitlines()
+                   if x.startswith("| `<state> db import-files"))
+        self.assertIn("`--dry-run` exits 0", row)
+
     def test_the_changelog_says_what_a_person_has_to_do(self):
         text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
         unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]

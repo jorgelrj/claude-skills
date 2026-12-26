@@ -23,7 +23,7 @@ description: Carries the rules Jorge gave in past TEMPO sessions into .tempo/rul
 
 ## 2 Which sessions it may clear
 
-2.1 A session is a folder under `.tempo/` that holds a task: `<state> show <dir>` prints its state (`<state>` is `python3 <distill-skill>/../orchestrator/scripts/tempo_state.py`). `worktrees/`, `baselines/`, `archive/` and `rules.md` are not sessions.
+2.1 A session is a folder under `.tempo/` that holds a task: To read the states, use `python3 <distill-skill>/../orchestrator/scripts/tempo_dash.py list --json --hours 0 --only-roots --root <repo>` (each of its `tasks` has `state`): it registers this session on none. Run `tempo_state.py show <dir>` (`<state> show <dir>`) only on a task you picked, since it registers the session on that task. `worktrees/`, `baselines/`, `archive/` and `rules.md` are not sessions.
 2.2 `<distill> list` prints ELIGIBLE or KEPT for each, with the reason. Only an ELIGIBLE session may be deleted or archived:
   - 2.2.1 its stage or status is DONE;
   - 2.2.2 its PR is merged (`gh pr view`), or it has no PR and is a delivered plan, a slice of a split task (it ships in its parent's PR), or a workspace task whose every repo task is ELIGIBLE;
