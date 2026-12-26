@@ -2905,8 +2905,8 @@ def sessions(ended=False):
 
 
 def end_session(owner, start):
-    """Set `ended_at` on the row of this machine's session with the pid `owner` and the start token `start`; nothing when
-    there is none or it is ended already. It waits 1 s for a busy store: the session-end hook calls it."""
+    """Set `ended_at` on the row of this machine's session with the pid `owner` and the start token `start`; nothing
+    when there is none or it is ended already. It waits 1 s for a busy store: the session-end hook calls it."""
     backend = tempo_db.open_backend(tempo_db.location(), 1)
 
     def running(db):

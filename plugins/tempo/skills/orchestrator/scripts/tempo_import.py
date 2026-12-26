@@ -1410,8 +1410,8 @@ def _notifier():
 
 
 def _old_runner():
-    """runner.json as it was read, when there is one that does not name this version's notifier; else None. The scheduled
-    job runs the script it names."""
+    """runner.json as it was read, when there is one that does not name this version's notifier; else None. The
+    scheduled job runs the script it names."""
     path = _runner()
     if not os.path.isfile(path):
         return None
@@ -1829,8 +1829,8 @@ def _mark_empty(store, groups):
 
 def _finish_left(left):
     """End an import that was cut short, as a run does: `left` is {group: the files it recorded as imported and that are
-    still there}. Gives the lines to warn with, again at each command for as long as the end cannot be done. A busy store
-    is not waited for."""
+    still there}. Gives the lines to warn with, again at each command for as long as the end cannot be done. A busy
+    store is not waited for."""
     lines, unfinished = [], "WARN: OLD FILES: the import is not finished:"
     try:
         waits = _waits(_World(), [path for paths in left.values() for path in paths])
