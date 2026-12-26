@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""TEMPO task state: the only writer of .tempo/<task-id>/state.json and state.md.
+"""TEMPO task state: the only access to the control state of a task.
 
-state.json is the source of truth. state.md is rendered from it after every
-change, in the layout of the state template, for Jorge and /tempo:resume.
-Every command that changes state also appends one line to events.jsonl, the history tempo_dash.py shows.
+The state lives in the store (tempo_db.py); `show` renders it in the layout of the state template. No state.json,
+state.md or events.jsonl is written: old files that are not imported yet make a command exit 4 with NOT IMPORTED.
+Every command that changes state also adds one event, the history tempo_dash.py shows.
 A command holds a lock on <task-dir>/.state.lock from its read to its write, so parallel commands never lose a change.
 Times come from this machine's clock, never from the caller.
 
