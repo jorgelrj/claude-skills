@@ -7,15 +7,18 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import tempo_db  # noqa: E402
 import tempo_state  # noqa: E402
 import tempo_usage as tu  # noqa: E402
 
@@ -78,6 +81,20 @@ class Record(unittest.TestCase):
         self.assertIsNone(tu.worker_usd("K-1"))
         tempo_state.change_record("usd", "K-1", lambda r: r.update(sessions="broken"))  # a bad record: no cost
         self.assertIsNone(tu.worker_usd("K-1"))
+
+    def test_a_busy_store_is_waited_for_once_for_all_a_record_does(self):
+        self.record({"session_id": "s1"})
+        tempo_state.change_record("usage", tu.dir_key(), lambda r: None)  # the store is there
+        other = sqlite3.connect(Path(tempo_db.location()["location"]).expanduser(), isolation_level=None)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")  # another process writes
+        began = time.monotonic()
+        code, line = self.record({"session_id": "s1", "cost": {"total_cost_usd": 1},
+                                  "rate_limits": {"five_hour": {"used_percentage": 42}}})
+        took = time.monotonic() - began
+        other.execute("ROLLBACK")
+        self.assertEqual((code, line.startswith("TEMPO K-1")), (0, True))
+        self.assertLess(took, tempo_state.HOOK_WAIT * 1.8)
 
     def test_ten_status_lines_at_once_keep_the_highest_use(self):
         script = SCRIPTS / "tempo_usage.py"

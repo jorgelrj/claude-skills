@@ -2966,10 +2966,11 @@ class Reran(BaseException):
 
 
 @contextlib.contextmanager
-def short_waits():
-    """Every open of a store waits HOOK_WAIT for a busy one. For a hook, which Claude Code ends after a few seconds."""
+def short_waits(until=None):
+    """Every open of a store waits HOOK_WAIT for a busy one. For a hook, which Claude Code ends after a few seconds.
+    until: a time.monotonic() that several such blocks share: each waits no longer than what is left of it."""
     before = tempo_db.open_backend.__defaults__
-    tempo_db.open_backend.__defaults__ = (HOOK_WAIT,)
+    tempo_db.open_backend.__defaults__ = (HOOK_WAIT if until is None else max(0.0, until - time.monotonic()),)
     try:
         yield
     finally:

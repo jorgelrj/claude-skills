@@ -1326,7 +1326,7 @@ class Session(Base):
         self.assertFalse(self.held(d))
         state_seed.drop_record("fleet", "K-1", cache=self.cache)
         self.assertFalse(self.held(d))
-        state_seed.drop_record("watcher", "fleet:aa.bb", cache=self.cache)
+        state_seed.break_record("watcher", "fleet:aa.bb", cache=self.cache)  # one that cannot be read holds nothing
         self.alert(d)
         self.assertEqual(len(self.po()), 1)
         self.assertEqual(self.spawned, [])

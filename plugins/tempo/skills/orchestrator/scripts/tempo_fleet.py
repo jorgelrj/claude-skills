@@ -207,6 +207,7 @@ RESET_RE = re.compile(r"(?i)resets?\s+(?:at\s+)?(?:(?:[A-Z][a-z]{2,8})\s+(\d{1,2
                       r"(?:\s*\(([^)]+)\))?")
 WORKING_RE = re.compile(r"(?i)esc to interrupt")
 PARK_GRACE = 120.0  # idle seconds before the session of a worker parked on its PR's merge is closed
+LEDGER_MAX = 600  # how long a supervisor repeats a ledger row the store refuses
 SENDING_MAX = 300.0  # seconds a `sending` mark holds: longer than wake's probe and send can take
 TMUX_DIALOG_RE = re.compile(r"(?im)^\W*\d+\. (?:yes|no)\b|esc to cancel|enter to confirm")
 DONE_GRACE = 60.0  # seconds an idle session that was resumed on a DONE task gets before it counts as DONE again
@@ -274,7 +275,19 @@ def unreadable_line(key, why):
     return f"{key}  UNREADABLE  {why}; {way}, or delete it"
 
 
+def may_run(at):
+    return f"a session started at {hhmm(at)} may still run"
+
+
 def _clean(rec):
+    if rec.get("status") in ENDED:  # an ended record holds no slot and waits for nothing
+        mark = rec.get("launching") or {}
+        if mark.get("step") == "run":
+            note = may_run(mark.get("at") or now())
+            rec["reason"] = f"{rec['reason']}; {note}" if rec.get("reason") else note
+        for k in ("launching", "sending", "sending_words", "closing", "typed_unsure"):
+            if rec.get(k) is not None:
+                rec[k] = None
     for k in ("pause", "paused_from", "wakes_due"):  # an ended worker has none; a cleared one leaves no key behind
         if rec.get("status") in ENDED or not rec.get(k):
             rec.pop(k, None)
@@ -773,10 +786,25 @@ def ledger(rec, status):
            "" if usd(rec) is None else f"{usd(rec):.2f}", str(rec.get("limits_hit") or 0),
            str(rec.get("denied") or 0), pr_of(st) or ""]
     columns = LEDGER_HEAD.rstrip("\n").split("\t")
-    try:
-        tempo_state.add_record("ledger", {name: x.replace("\t", " ") for name, x in zip(columns, row)})
-    except tempo_state.StoreError as e:  # the worker's end is recorded and told all the same
-        log(rec["key"], f"ledger row not kept: {e}")
+    kept = {name: x.replace("\t", " ") for name, x in zip(columns, row)}
+    began, said = now(), False
+    while True:
+        try:
+            tempo_state.add_record("ledger", kept)
+            return
+        except tempo_state.StoreError as e:  # the worker's end is recorded and told all the same
+            line = "\t".join(kept.values())
+            if not SUPERVISING:  # a command cannot wait: the row is printed for you
+                log(rec["key"], f"ledger row not kept: {e}: {line}")
+                print(f"tempo_fleet: {rec['key']}: ledger row not kept: {e}\n{line}", file=sys.stderr)
+                return
+            if now() - began >= LEDGER_MAX:
+                log(rec["key"], f"ledger row not kept, given up: {e}: {line}")
+                return
+            if not said:
+                log(rec["key"], f"ledger row not kept yet: {e}; it is written again at each poll")
+                said = True
+            time.sleep(poll_seconds(rec))
 
 
 # ---------------------------------------------------------------- worker command line
@@ -972,6 +1000,10 @@ class NotOurs(Exception):
     pass
 
 
+class NotStarted(RuntimeError):
+    """The backend refused: no session was started."""
+
+
 class Unsent(tempo_state.StoreError):
     """The record could not be marked, so nothing was typed."""
 
@@ -1020,8 +1052,9 @@ class Hc:
                *[x for lb in labels for x in ("--label", lb)],
                "--no-parent", "--no-notify", "--outlive-parent", "--", *line]
         r = run(cmd, timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}")
+        if r.returncode != 0:  # 127: hc did not answer in time, and may still open the session
+            why = f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}"
+            raise (RuntimeError if r.returncode == 127 else NotStarted)(why)
         try:
             address = json.loads(r.stdout)["address"]
         except (ValueError, KeyError, TypeError):
@@ -1091,18 +1124,42 @@ class Hc:
             found = [(t["address"], t.get("labels")) for t in listed]
         except (ValueError, KeyError, TypeError, AttributeError):
             return "unknown", "hc ls printed no list of terminals"
+        known = {}
         for address, labels in found:
             if labels is None:  # a listing without labels: ask for this one
-                g = run(["hc", "get", address, "--json"], timeout=30)
-                try:
-                    labels = json.loads(g.stdout).get("labels") or {}
-                except (ValueError, AttributeError):
-                    if '"not_found"' in (g.stderr or "") + (g.stdout or ""):
-                        continue
+                labels = self.labels_of(address)
+                if labels is None:
+                    continue  # hc knows no such terminal
+                if labels is False:
                     return "unknown", f"hc get {address} gave no answer"
+            known[address] = labels
             if isinstance(labels, dict) and labels.get("tempo-fleet-run") == rec["run_id"]:
-                return "found", {"terminal": address, "name": self.term_name(rec["key"]), "space": None}
+                space = next((sid for sid, (_, terms) in (herdr_spaces() or {}).items() if address in terms), None)
+                return "found", {"terminal": address, "name": self.term_name(rec["key"]), "space": space}
+        if not tempo_os.which("herdr-app"):
+            return "none", None
+        # a space is made before its terminal is labelled: an unlabelled one in the worker's space may be this run's
+        spaces = herdr_spaces()
+        if spaces is None:
+            return "unknown", "the Herdr spaces could not be listed"
+        name = self.space_name(rec["key"])
+        for _, terminals in (x for x in spaces.values() if x[0] == name):
+            for address in terminals:
+                labels = known[address] if address in known else self.labels_of(address)
+                if labels is None:
+                    continue
+                if not (labels and labels.get("tempo-fleet-run")):
+                    return "unknown", f"the space '{name}' holds terminal {address} without a run label"
         return "none", None
+
+    @staticmethod
+    def labels_of(address):
+        """The labels of one terminal, None when hc knows no such terminal, False when it cannot be asked."""
+        g = run(["hc", "get", address, "--json"], timeout=30)
+        try:
+            return json.loads(g.stdout).get("labels") or {}
+        except (ValueError, AttributeError):
+            return None if '"not_found"' in (g.stderr or "") + (g.stdout or "") else False
 
     def look_command(self, rec):
         return f"hc ls --json (label tempo-fleet-run={rec.get('run_id')})"
@@ -1155,6 +1212,8 @@ class Hc:
         if self.status(info) == "blocked":
             raise RuntimeError(f"the session shows a dialog; attach with `hc attach {rec['terminal']}` and answer it")
         r = run(["hc", "send", rec["terminal"], text], timeout=120)
+        if r.returncode == 127:
+            raise SentUnrecorded(f"hc send did not answer, so the words may have been sent: {r.stderr.strip()[:200]}")
         if r.returncode != 0:
             raise RuntimeError(f"hc send failed: {(r.stderr or r.stdout).strip()[:300]}")
 
@@ -1237,15 +1296,25 @@ class Tmux:
     def launch(self, rec, argv, env):
         name = self.term_name(rec["key"])
         if run(["tmux", "has-session", "-t", f"={name}"]).returncode == 0:
-            raise RuntimeError(f"a tmux session {name} already exists")
-        cmd = ["tmux", "new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", rec["cwd"],
-               *launch_argv(rec["key"], argv, env)]
+            raise NotStarted(f"a tmux session {name} already exists; end it first: {self.end_command(rec)}")
+        # tmux reads an argument that ends in `;` as the end of a command: such a one is escaped
+        line = [x[:-1] + "\\;" if x.endswith(";") else x for x in launch_argv(rec["key"], argv, env)]
+        cmd = ["tmux", "new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", rec["cwd"], *line]
+        tags = [["set-option", "-t", f"={name}", k, v]
+                for k, v in (("@tempo-fleet", rec["key"]), ("@tempo-fleet-run", rec["run_id"]))]
+        if not tempo_os.WINDOWS:  # in one command: no session is left without its tags
+            cmd += [x for tag in tags for x in (";", *tag)]
         r = run(cmd)
         if r.returncode != 0:
-            raise RuntimeError(f"tmux new-session failed: {(r.stderr or r.stdout).strip()[:300]}")
-        for k, v in (("@tempo-fleet", rec["key"]), ("@tempo-fleet-run", rec["run_id"])):
-            run(["tmux", "set-option", "-t", f"={name}", k, v])
+            why = f"tmux new-session failed: {(r.stderr or r.stdout).strip()[:300]}"
+            raise (RuntimeError if r.returncode == 127 else NotStarted)(why)
+        if tempo_os.WINDOWS:  # its tmux may not take chained commands
+            for tag in tags:
+                run(["tmux", *tag])
         return {"terminal": name, "name": name}
+
+    def end_command(self, rec):
+        return f"tmux kill-session -t ={self.term_name(rec['key'])}"
 
     def look(self, rec):
         """As Hc.look: by the session's name and its run tag."""
@@ -1261,7 +1330,7 @@ class Tmux:
         if tag.stdout.strip() == rec["run_id"]:
             return "found", {"terminal": name, "name": name}
         if not tag.stdout.strip():  # a session of that name with no tag yet may be this run's
-            return "unknown", f"the tmux session {name} carries no run tag"
+            return "unknown", f"the tmux session {name} carries no run tag; end it first: {self.end_command(rec)}"
         return "none", None
 
     def look_command(self, rec):
@@ -1301,6 +1370,8 @@ class Tmux:
             raise RuntimeError("the session ended")
         target = f"={rec['terminal']}:"
         r = run(["tmux", "send-keys", "-t", target, "-l", text])
+        if r.returncode == 127:
+            raise SentUnrecorded(f"tmux did not answer, so the words may have been sent: {r.stderr.strip()[:200]}")
         if r.returncode != 0:
             raise RuntimeError(f"tmux send-keys failed: {r.stderr.strip()[:300]}")
         run(["tmux", "send-keys", "-t", target, "Enter"])
@@ -1328,7 +1399,7 @@ class Headless:
         if tempo_os.WINDOWS:  # CreateProcess would look for a bare `claude` in the checkout; an npm shim needs cmd.exe
             argv, refusal = launch_command(argv, avoid=(rec["cwd"],))
             if refusal:
-                raise RuntimeError(refusal)
+                raise NotStarted(refusal)
         out = open(log, "a", encoding="utf-8")
         try:
             Headless.proc = tempo_os.spawn(argv, cwd=rec["cwd"], env={**os.environ, **env}, stdin=subprocess.DEVNULL,
@@ -1351,7 +1422,11 @@ class Headless:
         return "none", None
 
     def look_command(self, rec):
-        return f"ps -ax -o pid=,command= | grep {rec.get('session_id')}"
+        sid = rec.get("session_id")
+        if tempo_os.WINDOWS:
+            return ('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object CommandLine -like '
+                    f"'*{sid}*' | Select-Object ProcessId,CommandLine\"")
+        return f"ps -ax -o pid=,command= | grep {sid}"
 
     @staticmethod
     def ours(rec, strict=False):
@@ -1521,7 +1596,7 @@ def _record_launch(cur, got, session, message):
                **{k: v for k, v in got.items() if k in ("terminal", "pid", "name", "space", "session_id", "log_offset")})
 
 
-def launch(rec, message=None):
+def launch(rec, message=None, resume=None):
     """Start a worker session (a new run) for the record. Returns the new record. The record says so before the backend
     is called: when that write is refused (StoreError) nothing is launched. Nothing is launched either when the record
     is no longer as `rec` was read (its status or its mark), has ended or carries a stop."""
@@ -1538,11 +1613,13 @@ def launch(rec, message=None):
     if cur is None or not as_read(cur):
         return cur or rec
     run_id = uuid.uuid4().hex[:12]
-    session = str(uuid.uuid4())
+    session = resume or str(uuid.uuid4())
     # everything that reads or can fail is made before the mark: after it a session may run
     text = message or first_message(rec)
     new = {**rec, "run_id": run_id, "session_id": session}
     argv, env = worker_argv(new, text, headless), worker_env(new, headless)
+    if resume:  # the same conversation goes on
+        argv[argv.index("--session-id")] = "--resume"
     if rec.get("backend") in ("hc", "tmux") and rec.get("terminal"):
         try:
             b.end(rec)  # a finished session of the same name would block the new one
@@ -1586,19 +1663,30 @@ def launch(rec, message=None):
 
 
 def launch_failed(rec, b, error, message):
-    """The backend answered with an error. It may have opened the session all the same (a time-out): look for it."""
+    """The backend answered with an error. It may have opened the session all the same (a time-out): look for it, and
+    unless the error proves that nothing started, go on looking until the mark is SENDING_MAX old."""
     log(rec["key"], f"launch failed: {error}")
     kind, got = b.look(rec)
     if kind == "found":
         log(rec["key"], f"its session runs all the same: {got['terminal']}")
         return followed(rec, got, message)
     why = f"launch failed: {error}"
-    # no session runs: an old run's terminal or pid is not this run's (session_step and wake start a new one)
+    if not isinstance(error, (NotStarted, OSError)):
+        def wait(cur):
+            if not cur.get("launching"):
+                return False
+            cur.update(launching={**cur["launching"], "failed": why}, pending=message)
+            if cur.get("status") == "STARTING":
+                cur["reason"] = f"{why}; its session is looked for"
+
+        return written(rec["key"], wait) or rec
+    return stall_launch(rec, why)
+
+
+def stall_launch(rec, why):
+    """A launch that failed and left no session."""
+    # an old run's terminal or pid is not this run's (session_step and wake start a new one)
     fields = dict(status="STALLED", reason=why, terminal=None, pid=None, space=None, launching=None)
-    if kind == "unknown":
-        del fields["launching"]
-        why = f"{why}; {not_known(rec, b, got)}"
-        fields["reason"] = why
     rec = written(rec["key"], lambda cur: cur.update(fields)) or rec
     try:
         tell(rec, "STALLED", why)
@@ -1641,16 +1729,51 @@ def launching_step(rec):
         log(rec["key"], f"found the session of the unrecorded run: {got['terminal']}")
         followed(rec, got, rec.get("pending") or first_message(rec))
         return 0
-    if kind == "none":
-        if now() - float(mark.get("at") or 0) < SENDING_MAX:  # the backend's own program may still be at work
-            return poll_seconds(rec)
+    if now() - float(mark.get("at") or 0) < SENDING_MAX:  # the backend's own program may still be at work
+        return poll_seconds(rec)
+    if kind == "unknown":
+        why = not_known(rec, b, got)
+        if mark.get("failed"):
+            why = f"{mark['failed']}; {why}"
+        rec = update(rec["key"], status="STALLED", reason=why) or rec
+        tell(rec, "STALLED", why)
+        return None
+    if mark.get("failed"):
+        stall_launch(rec, mark["failed"])
+        return None
+    return launch_again(rec, mark)
+
+
+def launch_again(rec, mark):
+    """No session of the unrecorded run runs. It may have run and ended: the task it left says so."""
+    st = task_state(rec)
+    if st and st.get("status") in TASK_ENDED and not resumed_unseen(rec, st):
+        rec = update(rec["key"], launching=None) or rec
+        return finish(rec, st)
+    if st:  # its task goes on, in the same conversation
+        words = rec.get("pending")
+        if not (words or "").startswith("/tempo:resume"):
+            words = None
+        log(rec["key"], f"the run of {rec['task']} ended unrecorded: resuming its session")
+        launch(rec, words, resume=rec["session_id"])
+    elif rec["backend"] == "headless" and run_began(rec):
+        why = (f"the run started at {hhmm(mark['at'])} was not recorded and left no task folder: read its log "
+               f"{log_path(rec['key'], 'jsonl')}; `resume {rec['key']}` starts a new one")
+        rec = update(rec["key"], status="STALLED", reason=why, launching=None) or rec
+        tell(rec, "STALLED", why)
+        return None
+    else:
         log(rec["key"], f"no session of the run started at {hhmm(mark['at'])} runs: launching it again")
         launch(rec, rec.get("pending"))
-        return poll_seconds(rec)
-    why = not_known(rec, b, got)
-    rec = update(rec["key"], status="STALLED", reason=why) or rec
-    tell(rec, "STALLED", why)
-    return None
+    return poll_seconds(rec)
+
+
+def run_began(rec):
+    """Whether the headless run wrote anything to its log."""
+    try:
+        return log_path(rec["key"], "jsonl").stat().st_size > (rec.get("log_offset") or 0)
+    except OSError:
+        return False
 
 
 def dep_state(k):
@@ -1698,18 +1821,40 @@ def settle_dropped(rec):
     judged = {k: cur.get(k) for k in ("status", "stop", "supervisor_pid", "resumed_from", "resumed_at", "run_id")}
     claimed = []
 
+    mark = {}
+
     def claim(r):
         if any(r.get(k) != v for k, v in judged.items()):
             return False
+        mark.update(r.get("launching") or {})  # its session is looked for below, outside the transaction
         r.update(status="ABORTED", reason=f"dropped: {(st.get('dropped') or {}).get('why', '')}", ended=now(),
-                 resumed_from=None, resumed_at=None)
+                 resumed_from=None, resumed_at=None, launching=None)
         claimed.append(True)
 
     cur = _change(key, claim) or cur
     if not claimed:
         return cur
+    if mark.get("step") == "run":
+        cur = end_unrecorded(cur, mark)
     finish(cur, st, claimed=True)
     return load(key) or cur
+
+
+def end_unrecorded(rec, mark):
+    """The session of an unrecorded run of a record that ended: end it as `stop` does, else say that it may run."""
+    b = backend_of(rec)
+    kind, got = b.look(rec)
+    why = None
+    if kind == "found":
+        try:
+            b.end({**rec, **got})
+        except (NotOurs, Unreachable) as e:
+            why = f"{may_run(mark['at'])}: {e}"
+    else:
+        why = f"{may_run(mark['at'])}: look with {b.look_command(rec)}"
+    if why:
+        rec = update(rec["key"], reason=f"{rec.get('reason')}; {why}") or rec
+    return rec
 
 
 def limit_until():
@@ -1875,10 +2020,10 @@ def finish(rec, st, claimed=False):
             log(rec["key"], f"left the session alone: {e}")
     if not claimed:
         rec = update(rec["key"], status=status, reason=why if status != "DONE" else None, ended=now()) or rec
-    ledger(rec, status)
     pr = pr_of(st)
     tell(rec, status, f"{rec.get('task')} {status}" + (f": {pr}" if pr else (f": {st.get('next')}" if st.get("next") else "")))
     log(rec["key"], f"task {status}")
+    ledger(rec, status)  # last: a supervisor may have to repeat it
     return None
 
 
@@ -1999,7 +2144,7 @@ def park_or_wake(rec, st):
         wake_after_limit(rec, what="the pause was withdrawn", by_you=True)
 
 
-def wake(rec, words=None, only_from=None, by_you=False, lift=None):
+def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=False):
     """Continue the worker: type `/tempo:resume <task> [words]` into its live session, else start a new run.
     only_from: a set of statuses; the relaunch is recorded only while the record still has one of them (checked under
     its lock), so a wake that comes late never replaces one already recorded (e.g. Jorge's words).
@@ -2010,6 +2155,8 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
     lift: the id (`at`) of the pause a `resume` read. The same record write takes that pause off the record; one
     asked since (a take-over while this one is sent) has another id and stays. None: a pause stays."""
     rec = load(rec["key"]) or rec
+    if rec.get("sending") and now() - float(rec["sending"]) < SENDING_MAX:
+        raise Unsent(f"words sent at {hhmm(rec['sending'])} are not recorded yet: nothing was sent")
     # The session's resume clears the wait only after its base sync: until then state.json still shows the
     # question this answer is for. Remember which one, so it is neither reported nor answered twice.
     # A bare resume answers a PR wait (pr.md) too: it is what that wait asks for.
@@ -2045,7 +2192,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
             if statuses is not None and cur.get("status") not in statuses:
                 return False
             cur.update(fields)
-            cur["sending"] = None
+            cur.update(sending=None, sending_words=None, typed_unsure=None)
             if not relaunch:
                 cur["session_closed"] = None  # it took the words, so it is open
             if rec.get("task"):  # a `/tempo:resume` is on its way: its `--clear` takes it off (on_clear). A new run
@@ -2071,7 +2218,7 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
         if now() - float(cur.get("closing") or 0) < SENDING_MAX:  # it is being ended: no words go into it
             closing.append(True)
             return False
-        cur["sending"] = now()
+        cur.update(sending=now(), sending_words=words)
 
     typing = rec["backend"] in ("hc", "tmux") and rec.get("terminal")
     if typing:
@@ -2115,6 +2262,8 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                 return out
         except NotOurs as e:
             log(rec["key"], f"not ours, relaunching instead: {e}")
+        except SentUnrecorded:
+            raise  # the mark stays: it is judged as an old one is
         except Exception:
             if not sent:  # nothing was sent: the caller says so
                 try:
@@ -2126,6 +2275,8 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None):
                   answered=answered, answer=answer_words, answer_at=now() if answer_words else None, answer_next=answer_next,
                   by_you=bool(by_you) or None,
                   limit_wake=None, sent_at=None, **pausing)
+    if drop_mark:
+        fields["launching"] = None
     if rec.get("status") == "PAUSED":
         fields["reason"] = None  # a relaunch keeps its reason until the run starts: not `paused by ...`
     out = recorded(fields, only_from, relaunch=True)
@@ -2181,7 +2332,7 @@ def stop_for_jorge(rec, st, ended=False, again=False):
         if (q and not again and cur.get("answered") == q) or cur.get("status") == "RELAUNCH" or cur.get("stop"):
             left.append(True)
             return False
-        cur.update(status="WAITING", reason=reason, limit_until=None)
+        cur.update(status="WAITING", reason=reason, limit_until=None, typed_unsure=None)
 
     cur = _change(rec["key"], wait)
     if cur is None:
@@ -2481,10 +2632,12 @@ def tick(rec):
     status = rec["status"]
     if status in ENDED:
         return None
+    if rec.get("sending"):
+        if now() - float(rec["sending"]) < SENDING_MAX:
+            return poll_seconds(rec)  # words may be on their way: nothing is typed beside them
+        return judge_typed(rec)
     if rec.get("launching"):
         return launching_step(rec)
-    if rec.get("sending") and now() - float(rec["sending"]) < SENDING_MAX:
-        return poll_seconds(rec)  # words may be on their way: nothing is typed beside them
     if status == "PAUSED":
         return paused_step(rec)
     if rec.get("pause") and (status == "QUEUED" or (status == "RELAUNCH" and not rec.get("by_you"))):
@@ -2687,17 +2840,34 @@ def forget_answered(rec, question):
     return _change(rec["key"], forget) or rec
 
 
-def judge_typed(rec, b, p, st):
-    """A `sending` mark that another writer left and that grew old: judge the session as it is, type nothing."""
-    at = float(rec["sending"])
-    if p.get("status") == "working":
-        rec = update(rec["key"], status="RUNNING", reason=None, sending=None, last_working=now()) or rec
+def judge_typed(rec):
+    """A `sending` mark that another writer left and that grew old: the session is judged as it is and nothing is typed.
+    The write that takes the mark off takes what would type again with it: a reset's resume that waits (`limit_wake`)
+    and the LIMIT status."""
+    at, words = float(rec["sending"]), rec.get("sending_words")
+    b = backend_of(rec)
+    try:
+        p = b.probe(rec) if rec.get("terminal") else {"alive": False}
+    except NotOurs:
+        p = {"alive": False}
+    except Unreachable as e:
+        log(rec["key"], f"backend did not answer: {e}")
+        return poll_seconds(rec)
+    st = task_state(rec)
+    off = dict(sending=None, sending_words=None, limit_wake=None, limit_until=None)
+    if (rec.get("launching") or {}).get("step") == "slot":
+        off["launching"] = None
+    said = f"; your words were not sent again: {words}" if words else ""
+    if p.get("alive") and p.get("status") == "working":
+        update(rec["key"], status="RUNNING", reason=None, last_working=now(), **off)
     elif asked(st):
-        rec = update(rec["key"], sending=None) or rec
+        rec = update(rec["key"], status="STALLED", **off) or rec
         rec = stop_for_jorge(rec, st, again=True)
+        if words:
+            update(rec["key"], reason=f"{rec.get('reason')}{said}")
     else:
-        why = f"words may have been typed into the session at {hhmm(at)}, which was not recorded: {b.attach(rec)}"
-        rec = update(rec["key"], status="STALLED", reason=why, sending=None) or rec
+        why = f"words may have been typed into the session at {hhmm(at)}, which was not recorded: {b.attach(rec)}{said}"
+        rec = update(rec["key"], status="STALLED", reason=why, typed_unsure=at, **off) or rec
         tell(rec, "STALLED", why)
     return poll_seconds(rec)
 
@@ -2743,10 +2913,6 @@ def _session_step(rec):
         elif rec["status"] == "PAUSED" and not rec.get("pause"):  # resumed by hand: it holds no slot
             update_if(rec["key"], {"PAUSED"}, status="WAITING", reason="the task goes on outside the fleet")
         return poll_seconds(rec)
-    if rec.get("sending"):  # old: tick leaves a young one alone
-        if p.get("alive"):
-            return judge_typed(rec, b, p, st)
-        rec = update(rec["key"], sending=None) or rec
     if not p.get("alive"):
         if no_folder(rec, st):  # this end is final: a backend that could not be asked raises Unreachable instead
             info = b.info(rec, strict=True)
@@ -2796,7 +2962,8 @@ def _session_step(rec):
         return poll_seconds(rec)
     if p.get("status") == "working":
         if rec["status"] != "RUNNING" or rec.get("reason") or rec.get("limit_wake"):
-            update(rec["key"], status="RUNNING", reason=None, last_working=now(), notified=None, limit_wake=None)
+            update(rec["key"], status="RUNNING", reason=None, last_working=now(), notified=None, limit_wake=None,
+                   typed_unsure=None)
         else:
             update(rec["key"], last_working=now())
         if hasattr(b, "wait") and b.wait(rec, poll_seconds(rec)):
@@ -2822,6 +2989,8 @@ def _session_step(rec):
     hit, reset = screen_limit(screen)
     if hit:  # at the watch too: its verdict wakes the session, and the account may refuse that first turn
         return handle_limit(rec, reset)
+    if rec.get("typed_unsure") and rec["status"] == "STALLED":  # until it works, asks or gets new words
+        return poll_seconds(rec)
     stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
     if unseen and st["status"] == "DONE" and now() - quiet_since(rec) > min(stall, DONE_GRACE):
         # A DONE task's bare resume writes nothing (resume 5.3): the session said so and sits idle, so the task is
@@ -2900,7 +3069,7 @@ def supervise(key):
                     log(key, f"supervisor {os.getpid()}: another one (pid {rec.get('supervisor_pid')}) runs; this one ends")
                     return 0
                 break
-            except tempo_os.Unreadable as e:
+            except (tempo_os.Unreadable, tempo_state.StoreError) as e:
                 log(key, f"{e}; trying again")
                 time.sleep(poll_seconds())
         OWNER = owner
@@ -3607,8 +3776,10 @@ def cmd_status(a):
             out.append({**r, **({"worker_alive": worker_alive(r)} if orphaned(r) else {}),
                         **({"task_unreadable": unread} if unread else {}),  # a campaign leaves its node as it is
                         "line": line_of(r, st), "task_next": (st or {}).get("next")})
+        for key, why in bad:  # listed by key and why alone, so that its slot counts as taken
+            out.append({"key": key, "status": "UNREADABLE", "unreadable": str(why)})
         print(json.dumps(out, indent=1))
-        for key, why in bad:  # not listed: a caller that asks for the key by name learns nothing about it
+        for key, why in bad:
             print(unreadable_line(key, why), file=sys.stderr)
         return 0
     if not recs and not bad:
@@ -3644,7 +3815,7 @@ def cmd_answer(a):
     try:
         rec = wake(rec, text, by_you=True)
     except SentUnrecorded as e:
-        return sent_unrecorded(a.key, e)
+        return sent_unrecorded(a.key, e, rec)
     except (RuntimeError, NotOurs, Unsent) as e:
         sys.exit(f"NOT SENT: {a.key} {e}")
     try:  # the words are in by now: a supervisor that fails to start is no NOT SENT
@@ -3660,7 +3831,11 @@ def cmd_answer(a):
     return 0
 
 
-def sent_unrecorded(key, why):
+def sent_unrecorded(key, why, rec):
+    try:  # someone has to judge the mark and follow the session
+        ensure_supervisor(key, rec)
+    except (RuntimeError, tempo_state.StoreError, tempo_os.Unreadable) as e:
+        print(f"tempo_fleet: {key}: no supervisor started ({e}); run `repair`", file=sys.stderr)
     print(f"tempo_fleet: {key}: {why}", file=sys.stderr)
     return 5
 
@@ -3791,11 +3966,8 @@ def cmd_resume(a):
     if rec["status"] == "PAUSED" and not words and words_unseen(rec) and not asked(task_state(rec)):
         words = rec["answer"]  # a usage limit cut the run that had them short
     mark = rec.get("launching") or {}
-    if rec["status"] == "STALLED" and mark.get("step") == "run" and not by:
-        # a person's resume is the way on from a session that could not be looked for
-        print(f"RESUME: {a.key} a session started at {hhmm(mark['at'])} may still run: look with "
-              f"{backend_of(rec).look_command(rec)}; a new one starts")
-        rec = update(a.key, launching=None) or rec
+    # a person's resume is the way on from a session that could not be looked for
+    unlooked = rec["status"] == "STALLED" and mark.get("step") == "run" and not by
     if rec["status"] == "QUEUED":
         sys.exit(f"tempo_fleet: {a.key} is queued: {rec.get('reason')}")
     if rec["status"] == "LIMIT" and not words:
@@ -3842,9 +4014,13 @@ def cmd_resume(a):
         try:
             rec = update(a.key, limit_retries_used=0, ended=None, resumed_from=ended,
                          resumed_at=now() if ended else None) or rec
-            rec = wake(rec, words, by_you=True, lift=lift)
+            old = rec
+            rec = wake(rec, words, by_you=True, lift=lift, drop_mark=unlooked)
+            if unlooked:
+                print(f"RESUME: {a.key} {may_run(mark['at'])}: look with {backend_of(old).look_command(old)}; "
+                      f"a new one starts")
         except SentUnrecorded as e:
-            return sent_unrecorded(a.key, e)
+            return sent_unrecorded(a.key, e, rec)
         except (RuntimeError, NotOurs, tempo_state.StoreError) as e:
             sys.exit(f"NOT SENT: {a.key} {e}" if words else f"tempo_fleet: {e}")
     try:
@@ -3976,7 +4152,8 @@ def cmd_repair(a):
         unsupervised = (r["status"] in ("QUEUED", "STARTING", "RELAUNCH") and not r.get("supervisor_pid")
                         and now() - float(r.get("updated") or r["created"]) > START_GRACE_S)
         unlooked = r["status"] == "STALLED" and mark.get("step") == "run" and not sup_alive(r)
-        if not (orphaned(r) or unsupervised or unlooked):
+        unjudged = r.get("sending") and r["status"] not in ENDED and not sup_alive(r)  # typed words, nobody to judge
+        if not (orphaned(r) or unsupervised or unlooked or unjudged):
             continue
         found = ""
         if mark.get("step") == "run":

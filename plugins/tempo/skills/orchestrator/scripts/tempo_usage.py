@@ -209,6 +209,7 @@ def forget_worker_usd(key):
 
 def cmd_record(chain=None):
     values = {}
+    until = None
     raw = ""
     try:
         raw = sys.stdin.read()
@@ -217,16 +218,18 @@ def cmd_record(chain=None):
     try:
         data = json.loads(raw or "{}")
         values = from_rate_limits(data.get("rate_limits") if isinstance(data, dict) else None)
-        with _store_access().short_waits():  # an import holds the store for minutes: a status line does not wait
-            try:
+        until = time.monotonic() + _store_access().HOOK_WAIT  # one wait for all `record` does
+        try:
+            with _store_access().short_waits(until):  # an import holds the store for minutes: a status line does not wait
                 store(values, time.time(), "statusline")
-            finally:
+        finally:
+            with _store_access().short_waits(until):  # what is left of it
                 note_worker_usd(data)
     except Exception:  # a status line must print, whatever came in and whatever the store does
         pass
     if not values:
         try:
-            with _store_access().short_waits():
+            with _store_access().short_waits(until):
                 values = readings()
         except Exception:
             values = {}
