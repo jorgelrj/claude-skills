@@ -3104,7 +3104,7 @@ class StoreBusy(Base):
                 self.assertIsNotNone(wait)
                 rec = tempo_fleet.load("K-1")
                 self.assertNotIn(rec["status"], tempo_fleet.ENDED, rec["reason"])
-                self.assertFalse(rec["ended"])
+                self.assertFalse(rec.get("ended"))
 
 
 class Stop(Base):

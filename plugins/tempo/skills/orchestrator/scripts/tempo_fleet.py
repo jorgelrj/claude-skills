@@ -2343,7 +2343,12 @@ def no_answer(rec, e):
     stall = float(rec["fleet"].get("stall_minutes", 45)) * 60
     # a held end stalls a WAITING or STALLED worker too: it was about to end, and only this reason says why not
     statuses = SLOT | {"WAITING", "STALLED"} if held else SLOT
-    if rec["status"] in statuses and now() - quiet_since(rec) > stall:
+    try:
+        quiet = now() - quiet_since(rec)
+    except tempo_state.StoreError as e:  # how long it is quiet cannot be told: look again at the next poll
+        log(rec["key"], str(e))
+        return poll_seconds(rec)
+    if rec["status"] in statuses and quiet > stall:
         if held:
             why = (f"quiet for {int(stall // 60)} min and {e.path} cannot be read, so the worker is not ended; "
                    f"fix or remove that file: {backend_of(rec).attach(rec)}")
