@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -120,6 +121,27 @@ def holds_old(dir):
         except OSError:
             return True
         return True
+    return False
+
+
+def _there(path):
+    """Whether `path` is a folder; None when that cannot be told."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+
+
+def _gone(path):
+    """Whether nothing is at `path`. One that cannot be asked for is not gone."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
     return False
 
 
@@ -514,7 +536,10 @@ def _state_of(folder):
 def _other_records(cache):
     """The task folders that fleet, campaign and wait records name. Those files belong to later groups and stay."""
     out = []
-    for path in [*_listed(cache / "fleet"), *cache.glob("campaigns/*/campaign.json"), *_listed(cache / "notify" / "waits")]:
+    campaigns = []
+    with contextlib.suppress(OSError):
+        campaigns = list(cache.glob("campaigns/*/campaign.json"))
+    for path in [*_listed(cache / "fleet"), *campaigns, *_listed(cache / "notify" / "waits")]:
         found = _File(path)
         value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
         if why:
@@ -530,7 +555,7 @@ def _other_records(cache):
 def _cwd_checkout():
     with contextlib.suppress(OSError):
         here = Path.cwd().resolve()
-        return next((p for p in (here, *here.parents) if (p / ".tempo").is_dir()), None)
+        return next((p for p in (here, *here.parents) if _there(p / ".tempo")), None)
     return None
 
 
@@ -539,9 +564,13 @@ def _why_gone(folder):
     try:
         os.listdir(folder)
     except (FileNotFoundError, NotADirectoryError):
-        if tempo_state._place(folder)[0].is_dir():
-            return "the task folder is gone"
-        return "its checkout or disk is not there"
+        try:
+            holder = _there(tempo_state._place(folder)[0])
+        except OSError:
+            holder = None
+        if holder is None:
+            return "the folder may not be entered"
+        return "the task folder is gone" if holder else "its checkout or disk is not there"
     except OSError as e:
         return f"the folder may not be entered: {e.strerror or e}"
     return None
@@ -590,13 +619,29 @@ def _scan(checkouts, skip):
 
     seen, scanned, queue = set(), set(), []
 
+    def unread(path, error):
+        world.lines.append(f"SKIPPED: {_shown(path)}: it cannot be read: {error.strerror or error}")
+
     def beside(holder):
         if scoped or holder in scanned:
             return
         scanned.add(holder)
-        for pattern in (".tempo/*", ".tempo/archive/*"):
-            with contextlib.suppress(OSError):
-                queue.extend((str(p), False) for p in sorted(holder.glob(pattern)) if p.is_dir() and holds_old(p))
+        for top in (holder / ".tempo", holder / ".tempo" / "archive"):
+            try:
+                names = sorted(os.listdir(top))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as e:
+                unread(top, e)
+                break  # nothing below a closed folder can be asked for either
+            for name in names:  # one by one: what cannot be asked about hides no other
+                try:
+                    if stat.S_ISDIR(os.stat(top / name).st_mode) and holds_old(top / name):
+                        queue.append((str(top / name), False))
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as e:
+                    unread(top / name, e)
 
     queue += named
     while queue:
@@ -645,8 +690,13 @@ def _scan(checkouts, skip):
     if not scoped:
         for holder in sorted({t.holder for t in world.tasks}):
             path = holder / ".tempo" / CLAIM_LOCK
-            if path.is_file():
-                world.claim_locks.append(_File(path))
+            try:
+                if stat.S_ISREG(os.stat(path).st_mode):
+                    world.claim_locks.append(_File(path))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as e:
+                unread(path, e)
     return world
 
 
@@ -665,7 +715,7 @@ def _later():
         found = set()
         for pattern in LATER.get(group, ()):
             with contextlib.suppress(OSError):
-                found.update(p for p in cache.glob(pattern) if p.is_file() or p.is_symlink())
+                found.update(p for p in cache.glob(pattern) if os.path.isfile(p) or os.path.islink(p))
         out[group] = len(found - seen)
         seen |= found
     return {group: out[group] for group in LATER if out.get(group)}
@@ -750,12 +800,22 @@ def _waits(world):
             continue
         try:
             dirs = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            dirs = None
+        try:
             written = os.stat(path).st_mtime
-        except (OSError, ValueError):
-            dirs, written = [], time.time()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            written = time.time()
         if written < time.time() - process["age_s"] - 2:  # the pid was used again since
             continue
-        dirs = [x for x in dirs if isinstance(x, str)] if isinstance(dirs, list) else []
+        if not isinstance(dirs, list):  # it may name any folder of this import
+            lines.append(f"IMPORT WAITS: session pid {pid} (its session file {_shown(path)} cannot be read): close it")
+            continue
+        dirs = [x for x in dirs if isinstance(x, str)]
         if only is not None:
             dirs = [x for x in dirs if "\0" not in x and os.path.realpath(x) in only]
             if not dirs:
@@ -1292,7 +1352,7 @@ def _check_backups(store, group, rows, lines):
             if found.hash == row["hash"]:
                 files.append(found)
                 still.append(row)
-            elif not os.path.lexists(row["path"]):
+            elif _gone(row["path"]):
                 good.append(row)  # already deleted: nothing left to guard
         if not files:
             continue
@@ -1357,7 +1417,9 @@ def _delete_rows(folder, rows, lines):
 
 def _delete_one(row, lines):
     path = row["path"]
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)  # one that cannot be asked for raises: it is not recorded as deleted
+    except (FileNotFoundError, NotADirectoryError):
         return path, "deleted", row["hash"], None
     if _unlink_old(path, row["hash"]):
         _at("deleted-one")
@@ -1385,11 +1447,18 @@ def _finish(store, group, lines):
         if not task:
             ready[name] = held
             continue
-        if not folder.is_dir():
-            if tempo_state._place(folder)[0].is_dir():  # deleted with its files; a disk that is away waits
+        try:
+            there = _there(folder)
+            holder, rel, _ = tempo_state._place(folder)
+        except OSError:
+            there = None
+        if there is None:  # as a disk that is away: the rows stay for a later run
+            lines.append(f"WARN: {_shown(folder)}: it cannot be read, so its files are kept")
+            continue
+        if not there:
+            if _there(holder):  # deleted with its files; a disk that is away waits
                 _mark(store, group, [(r["path"], "deleted", r["hash"], None) for r in held])
             continue
-        holder, rel, _ = tempo_state._place(folder)
         with store.read() as db:
             row = tempo_state._row_at(db, holder, rel)
         if not row:
@@ -1447,7 +1516,7 @@ def _unchanged(made, files):
             raise _Changed(found.path.parent)
     for task, _ in made:
         for name in DATA:
-            if name not in task.files and os.path.lexists(task.folder / name):
+            if name not in task.files and not _gone(task.folder / name):
                 raise _Changed(task.folder)
 
 
@@ -1608,7 +1677,7 @@ def run(groups=None, skip=(), dry_run=False):
     with store.read() as db:
         checkouts = _checkouts(db)
     named += [x for x in _scan(checkouts, skip).lines if x not in named]
-    lines = named + [x for x in lines if x not in named]
+    lines = named + [x for x in dict.fromkeys(lines) if x not in named]  # what both deletions found is said once
     lines.append(f"IMPORTED: {', '.join(done) if done else 'nothing'}")
     return lines + _not_compared()
 
@@ -1626,7 +1695,7 @@ def status_lines(folder=None):
                    for group in GROUPS for path, row in sorted(_known(db, group).items()) if row["state"] == "skipped"]
     lines = [f"IMPORTED GROUPS: {', '.join(f'{g} at {imported[g][1]}' for g in sorted(imported)) or 'NIL'}"]
     lines += map(_backup_line, backups())
-    lines += [f"SKIPPED: {_shown(path)}: {why}" for path, why in skipped if os.path.lexists(path)]
+    lines += [f"SKIPPED: {_shown(path)}: {why}" for path, why in skipped if not _gone(path)]
     warning = old_files_warning()
     return lines + ([warning] if warning else [])
 

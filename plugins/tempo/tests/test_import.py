@@ -1386,6 +1386,100 @@ class Reloaded(Case):
         self.assertEqual({table: self.rows(table) for table in tempo_db.TABLES}, rows)
 
 
+class Closed(Case):
+    """A file or folder that cannot be read holds back itself only, and is named."""
+
+    def closed(self, path):
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o700)
+
+    def test_a_live_session_whose_file_cannot_be_read_is_waited_for(self):
+        self.scope()
+        self.old()
+        home = self.tmp / "home" / ".cache" / "tempo" / "sessions"
+        with self.claude() as pid:
+            for name, spoil in (("no permission", lambda f: os.chmod(f, 0)),
+                                ("not JSON", lambda f: f.write_text("[", encoding="utf-8")),
+                                ("no list", lambda f: f.write_text("{}", encoding="utf-8"))):
+                with self.subTest(name):
+                    file = self.write(home / f"{pid}.json", [str(self.task)], time.time())
+                    spoil(file)
+                    before = self.files(self.task)
+                    stopped = self.stopped()
+                    self.assertIsInstance(stopped, tempo_import.ImportWaits)
+                    self.assertIn(f"{file} cannot be read", str(stopped))
+                    self.assertEqual(self.files(self.task), before)
+                    os.chmod(file, 0o600)
+
+    def test_a_parent_whose_marker_cannot_be_read_holds_itself_only(self):
+        for name in ("a folder", "no permission"):
+            with self.subTest(name):
+                parent = self.old(self.repo / ".tempo" / f"P-{len(name)}")
+                if name == "a folder":
+                    (parent / ".task").mkdir()
+                else:
+                    self.closed(self.write(parent / ".task", "0" * 32))
+                child = self.old(self.repo / ".tempo" / f"C-{len(name)}", parent=str(parent))
+                lines = "\n".join(self.run_import())
+                self.assertIn("IMPORTED: 1 task", lines)
+                self.assertIn(f"SKIPPED: {parent}", lines)
+                self.assertTrue((parent / "state.json").exists())
+                self.assertEqual(self.read(child)["parent"], str(parent))
+
+    def test_a_link_into_a_closed_folder_hides_no_other_task(self):
+        (self.tmp / "closed" / "x").mkdir(parents=True)
+        self.old(registered=False)
+        link = self.repo / ".tempo" / "A-link"
+        os.symlink(self.tmp / "closed" / "x", link)
+        self.closed(self.tmp / "closed")
+        os.chdir(self.repo)
+        lines = "\n".join(self.run_import())
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertIn(f"SKIPPED: {link}: ", lines)
+
+    def test_a_folder_closed_after_the_commit_waits_like_a_disk_that_is_away(self):
+        self.old()
+
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+        before = self.files(self.task)
+        other = self.checkout("zz")
+        self.old(other / ".tempo" / "T-009")
+        os.chmod(self.repo / ".tempo", 0)
+        self.addCleanup(os.chmod, self.repo / ".tempo", 0o700)
+        lines = self.run_import()
+        self.assertEqual(len([x for x in lines if x.startswith("WARN:") and str(self.task) in x]), 1, lines)
+        self.assertIn("IMPORTED: 1 task", "\n".join(lines))
+        self.assertFalse((other / ".tempo" / "T-009" / "state.json").exists())
+        mine = [r for r in self.rows("imported_files") if r["path"].startswith(str(self.task))]
+        self.assertEqual({r["state"] for r in mine}, {"imported"})
+        os.chmod(self.repo / ".tempo", 0o700)
+        self.assertEqual(self.files(self.task), before)
+        self.run_import()
+        self.assertFalse((self.task / "state.json").exists())
+
+    def test_a_folder_that_closes_before_its_deletion_is_not_recorded_as_deleted(self):
+        self.old()
+        with self.at("flushed", lambda: os.chmod(self.task, 0)):
+            self.addCleanup(os.chmod, self.task, 0o700)
+            lines = self.run_import()
+        self.assertTrue([x for x in lines if x.startswith("WARN:")], lines)
+        self.assertNotIn("deleted", [r["state"] for r in self.rows("imported_files")
+                                     if r["path"].startswith(str(self.task) + os.sep)])
+        os.chmod(self.task, 0o700)
+        self.assertTrue((self.task / "state.json").exists())
+
+    def test_a_claim_lock_that_cannot_be_asked_for_stops_nothing(self):
+        (self.tmp / "closed").mkdir()
+        self.old()
+        os.symlink(self.tmp / "closed" / "lock", self.repo / ".tempo" / ".claim.lock")
+        self.closed(self.tmp / "closed")
+        self.assertIn("IMPORTED: 1 task", "\n".join(self.run_import()))
+
+
 class AllGroups(Case):
     """A second group of the test's own stands for a later one."""
 

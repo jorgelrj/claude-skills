@@ -2088,9 +2088,13 @@ def _ref(db, value, base=None):
         holder, folder, p = _place(candidate)
         row = _row_at(db, holder, folder)
         if _can_be_asked(p):  # one that cannot is kept as one that is not there
-            marker = _read_marker(p)
-            if not row or not _holds(row, marker):
-                row = _row(db, marker) if marker else None
+            try:
+                marker = _read_marker(p)
+            except StoreError:  # so is one whose Marker cannot be read: the calls of that folder report it
+                pass
+            else:
+                if not row or not _holds(row, marker):
+                    row = _row(db, marker) if marker else None
         if row:
             return {"$task": row["uid"]}
     if not path.is_absolute():
