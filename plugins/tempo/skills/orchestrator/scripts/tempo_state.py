@@ -2035,8 +2035,6 @@ def _take_place(db, row, checkout, holder, folder, more):
     here = _row_at(db, holder, folder)
     if here and here["uid"] != row["uid"]:  # its Marker is no longer there
         _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
-    if not row["replaced_at"]:  # a load can bring a task and a link to its place together: the link comes along too
-        _claim_refs(db, row["uid"], row["checkout_uid"], row["folder"])
     _update(db, "tasks", {"uid": row["uid"]}, {"checkout_uid": checkout, "folder": folder, **more})
     _claim_refs(db, row["uid"], checkout, folder)
 
@@ -3583,6 +3581,7 @@ def _load_rows(db, file, rows):
     empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
     tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
     _merge_places(db, rows)
+    _tie_links(db, rows)
     reasons, added = [], _merge_imports(db, rows)
     for table, spec in tempo_db.TABLES.items():
         for row in rows[table]:
@@ -3658,6 +3657,56 @@ def _merge_places(db, rows):
     owners = {**repos, **checkouts}
     rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
                      for row in rows["attrs"] if row["owner_uid"] not in files]
+
+
+_PLACE = re.compile(r'\{"\$place": \["[^"]*", "(?:[^"\\]|\\.)*"\]\}')
+
+
+def _tie_links(db, rows):
+    """A link that one side stored as a place, while only the other side has the task there, names that task from now on,
+    so that it follows the task. It is done here, where it is known which task is meant: once either has moved, it is not.
+    A side that has both the link and the task keeps the link as it is: it means a folder that was made again. A stored
+    row keeps its revision, for a row of the file is compared with it."""
+    def places(tasks):
+        return {_json({"$place": [r["checkout_uid"], r["folder"]]}): r["uid"] for r in tasks if r["replaced_at"] is None}
+
+    def tied(value, tasks):
+        """(`value` with its places turned into tasks, the last of those tasks or None)."""
+        found = [uid for uid in map(tasks.get, _PLACE.findall(value)) if uid]
+        turned = _PLACE.sub(lambda m: _json({"$task": tasks[m[0]]}) if m[0] in tasks else m[0], value)
+        return turned, found[-1] if found else None
+
+    stored = db.all("SELECT uid, checkout_uid, folder, replaced_at FROM tasks")
+    ours, theirs = {r["uid"] for r in stored}, {r["uid"]: r for r in rows["tasks"]}
+    here = places(r for r in stored if r["uid"] not in theirs)
+    brought = places(r for uid, r in theirs.items() if uid not in ours)
+    for table, keys in _REF_ROWS:
+        kept, given = [], set()
+        for row in rows[table]:
+            given.add(tuple(row[k] for k in keys))
+            row["value"], uid = tied(row["value"], here)
+            if uid and table == "campaign_nodes":
+                row["task_uid"] = uid
+            if uid and table == "attrs" and row["name"] == "parent" and row["owner_uid"] in theirs:
+                theirs[row["owner_uid"]]["parent_uid"] = uid
+            else:
+                kept.append(row)
+        rows[table] = kept
+        if not brought:
+            continue
+        for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", ('%{"$place": %',)):
+            key = tuple(row[k] for k in keys)
+            value, uid = tied(row["value"], brought)
+            if not uid or key in given:
+                continue
+            where = " AND ".join(f"{k} = ?" for k in keys)
+            if table == "attrs" and row["name"] == "parent" and row["owner_uid"] in ours:
+                db.run(f"DELETE FROM attrs WHERE {where}", key)
+                db.run("UPDATE tasks SET parent_uid = ? WHERE uid = ?", (uid, row["owner_uid"]))
+            elif table == "campaign_nodes":
+                db.run(f"UPDATE campaign_nodes SET value = ?, task_uid = ? WHERE {where}", (value, uid, *key))
+            else:
+                db.run(f"UPDATE {table} SET value = ? WHERE {where}", (value, *key))
 
 
 def _merge_imports(db, rows):

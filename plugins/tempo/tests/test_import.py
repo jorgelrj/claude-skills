@@ -1383,23 +1383,77 @@ class Reloaded(Case):
                 for file in (*self.store.parent.glob("tempo.db*"), self.tmp / "machine" / "machine.json"):
                     file.unlink()
 
-    def test_a_link_follows_a_task_that_a_load_brought_together_with_it(self):
-        child = self.repo / ".tempo" / "T-009"
-        self.old(children={"api": {"folder": str(child), "stage": None, "status": None, "pr": None}})
-        broken = self.write(self.repo / ".tempo" / "T-005" / "state.json", "{")
+    @staticmethod
+    def child(folder):
+        return {"api": {"folder": str(folder), "stage": None, "status": None, "pr": None}}
+
+    def together(self, *others):
+        """T-001 with the child T-009 comes back by a load, into a store that has T-009 with the parent T-001. Returns the
+        export and T-009's folder."""
+        child = self.task.with_name("T-009")
+        self.old(children=self.child(child))
         self.run_import()
         out = self.saved("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 0")
-        shutil.rmtree(broken.parent)
         self.old(child, parent=str(self.task))
+        for name in others:
+            self.old(self.task.with_name(name))
         self.run_import()
         self.db("load", out)
+        return out, child
+
+    def kid(self, folder=None):
+        return self.read(folder)["children"]["api"]["folder"]
+
+    def test_a_link_follows_a_task_that_a_load_brought_together_with_it(self):
+        out, child = self.together()
+        rows = {table: self.rows(table) for table in tempo_db.TABLES}
+        self.assertNotIn("$place", json.dumps(rows))
+        self.assertIn("LOADED: 0 rows", self.db("load", out))
+        self.assertEqual({table: self.rows(table) for table in tempo_db.TABLES}, rows)
         moved, parent = child.with_name("T-009-new"), self.task.with_name("T-001-new")
         child.rename(moved)
-        tempo_state.read(moved)
-        self.assertEqual(tempo_state.read(self.task)["children"]["api"]["folder"], str(moved))
+        self.read(moved)
+        self.assertEqual(self.kid(), str(moved))
         self.task.rename(parent)
-        tempo_state.read(parent)
-        self.assertEqual(tempo_state.read(moved)["parent"], str(parent))
+        self.read(parent)
+        self.assertEqual(self.read(moved)["parent"], str(parent))
+
+    def test_a_loaded_link_does_not_go_to_the_task_that_takes_the_place(self):
+        for name in ("another task", "a new task"):
+            with self.subTest(name):
+                self.repo = self.checkout(name.replace(" ", "-"))
+                self.task = self.repo / ".tempo" / "T-001"
+                _, child = self.together("T-010")
+                moved = child.with_name("old9")
+                child.rename(moved)
+                if name == "another task":
+                    child.with_name("T-010").rename(child)
+                    self.read(child)
+                else:
+                    child.mkdir()
+                    tempo_state.create(child, state("T-009", title="new"), event={"ev": "init"})
+                self.read(moved)
+                self.assertEqual(self.kid(), str(moved))
+                for file in (*self.store.parent.glob("tempo.db*"), self.tmp / "machine" / "machine.json"):
+                    file.unlink()
+
+    def test_a_link_to_a_folder_made_again_stays_there(self):
+        other, archived = self.task.with_name("T-002"), self.task.parent / "archive" / "T-001"
+        self.old()
+        self.old(other)
+        self.run_import()
+        self.read()
+        archived.parent.mkdir()
+        self.task.rename(archived)
+        self.task.mkdir()
+        tempo_state.change(other, lambda s: s["children"].update(self.child(self.task)))
+        self.read(archived)
+        self.assertEqual(self.kid(other), str(self.task))
+        out = self.tmp / "whole.jsonl"
+        self.db("export", out)
+        self.assertIn("LOADED: 0 rows", self.db("load", out))
+        tempo_state.create(self.task, state("T-001", title="new"), event={"ev": "init"})
+        self.assertEqual(self.kid(other), str(self.task))
 
     def test_a_lost_row_keeps_its_file_after_a_load(self):
         self.old(events=[{"n": i} for i in range(3)])
