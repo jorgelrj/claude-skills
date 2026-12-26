@@ -305,6 +305,7 @@ NOT_STARTED = {"PENDING", "READY", "SKIPPED", "BLOCKED-BY"}
 FLEET_ENDED = {"DONE", "FAILED", "ABORTED"}
 # the stored fleet statuses that take a fleet slot: tempo_fleet.SLOT, and PAUSED, whose slot fleet keeps too
 FLEET_SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED", "PAUSED"}
+UNREAD_RECORD = "UNREADABLE"  # `status --json`'s entry for a record fleet cannot read: only its key and why
 PROBED = FLEET_SLOT - {"RELAUNCH", "PAUSED"}  # tempo_fleet.PROBED: the stored statuses whose worker should be running now
 NODE_STATES = {"PENDING", "READY", "STARTING", "QUEUED", "RUNNING", "WAITING", "BLOCKED", "STALLED", "LIMIT",
                "CI-WAIT", "PAUSED", "ORPHANED", "DONE", "FAILED", "ABORTED", "BLOCKED-BY", "SKIPPED"}
@@ -456,6 +457,19 @@ def fleet_usd(r):
     if vals:
         return round(sum(vals), 2)
     return tempo_usage.worker_usd(r.get("key"))  # no headless run reported: the worker's status-line cost
+
+
+def read_cost(cid, nid, n, r):
+    """The node's cost, from its fleet record `r`. One that cannot be read is unknown, never none: the node keeps the
+    last one read and says so once in the log."""
+    try:
+        n["usd"] = fleet_usd(r)
+    except tempo_state.StoreError as e:
+        if not n.get("usd_unknown"):
+            log(cid, f"{nid}: the cost of {r.get('key')} cannot be read: {e}")
+        n["usd_unknown"] = str(e)
+    else:
+        n.pop("usd_unknown", None)
 
 
 # ---------------------------------------------------------------- registry
@@ -1319,7 +1333,7 @@ def own_fleet(n, key):
     r = next((x for x in recs if x.get("key") == key), None)
     if r is None:
         return ("none" if known else "unknown"), None
-    return ("unknown" if ours(n, r) else "none"), None
+    return ("unknown" if r.get("status") == UNREAD_RECORD or ours(n, r) else "none"), None
 
 
 def stop_own(n, key, why, rec=None):
@@ -1373,7 +1387,7 @@ def sync(rec, by_key, t, unknown=()):
     for nid, n in rec["nodes"].items():
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
-        if key in unknown or (r or {}).get("task_unreadable") or (r is not None and n.get("fleet_created")
+        if key in unknown or (r or {}).get("task_unreadable") or (r or {}).get("status") == UNREAD_RECORD or (r is not None and n.get("fleet_created")
                               and (float(r.get("created") or 0), int(r.get("moves") or 0))
                               < (float(n["fleet_created"]), int(n.get("fleet_moves") or 0))):
             continue
@@ -1405,7 +1419,7 @@ def sync(rec, by_key, t, unknown=()):
         n["required_checks"] = list(r.get("required_checks") or [])
         was_moves = n.get("fleet_moves")
         n["fleet_moves"] = int(r.get("moves") or 0)
-        n["usd"] = fleet_usd(r)
+        read_cost(rec["id"], nid, n, r)
         n["task"] = r.get("task") or n.get("task")
         n["task_dir"] = r.get("task_dir") or n.get("task_dir")
         n["worker_alive"] = r.get("worker_alive")  # fleet gives it to an ORPHANED record; None when absent
@@ -1728,7 +1742,7 @@ def apply_poll(rec, nid, j, t):
     n["stage"] = (j.get("task_state") or {}).get("stage") or n.get("stage")
     n["next"] = (j.get("task_state") or {}).get("next") or None
     if j.get("usd") is None and j.get("runs") is not None:
-        n["usd"] = fleet_usd(j)
+        read_cost(rec["id"], nid, n, j)
     n["wait_kind"], n["question"] = question_of(j, n["status"])
 
 
@@ -1888,7 +1902,12 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
     stale = [p["url"] for p in n.get("prs") or [] if p.get("state") == "OPEN" and p.get("url")] if rebuild else []
     moves = int(old.get("moves") or 0) if old is not None else None
     # the dollars spent so far: the record's, else (the record is gone) the last ones read from it
-    prior = fleet_usd(old) if old else n.get("usd")
+    prior = n.get("usd")
+    if old:
+        try:
+            prior = fleet_usd(old)
+        except tempo_state.StoreError as e:
+            log(cid, f"{nid}: the cost of {key} cannot be read, so its last one is kept: {e}")
     got = {}
 
     spent = []
@@ -1906,7 +1925,7 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
         if stale:
             m.update(stale_prs=stale, conflicts=None)
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,
-                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None,
+                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None, usd_unknown=None,
                  retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
 
     sessions = None if fl is None else session_list()
@@ -2508,7 +2527,7 @@ def counts_running(rec, n):
 def slot_records(fl):
     """The fleet records that hold a fleet slot (fleet's SLOT). One shown ORPHANED keeps it unless its worker is
     known to have ended (`worker_alive` false, and only for a stored status that should be running)."""
-    return [r for r in fl if r.get("status") in FLEET_SLOT
+    return [r for r in fl if r.get("status") == UNREAD_RECORD or r.get("status") in FLEET_SLOT
             and not (fleet_shown(r) == "ORPHANED" and r.get("status") in PROBED and r.get("worker_alive") is False)]
 
 
@@ -2551,6 +2570,11 @@ def admit(cid, fl, t):
         hold = pressure["why"]
     if use.get("state") == "unreadable":
         hold = USAGE_UNREADABLE
+    # max_usd cannot be judged while a cost is unknown: nothing starts, as with the readings
+    unpriced = next((i for i, n in rec["nodes"].items() if n.get("usd_unknown")), None)
+    cost_unknown = s.get("max_usd") is not None and unpriced is not None
+    if cost_unknown:
+        hold = f"cost unknown: {unpriced} ({rec['nodes'][unpriced]['usd_unknown']}); nothing starts"
     if ready:
         m = machine()
         samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
@@ -2619,7 +2643,7 @@ def admit(cid, fl, t):
         idle_since = idle_since or t
     else:
         idle_since = None
-    override = bool(hold and not pressure and hold != USAGE_UNREADABLE and not hold.startswith("usage unknown") and idle_since is not None
+    override = bool(hold and not pressure and hold != USAGE_UNREADABLE and not cost_unknown and not hold.startswith("usage unknown") and idle_since is not None
                     and int(s.get("hold_max_minutes") or 0) > 0 and t - idle_since >= int(s["hold_max_minutes"]) * 60)
     if override:
         starts, why, _ = pick(True)
@@ -2736,21 +2760,27 @@ def tick(cid):
             if why:
                 r.update(state="CAPPED", reason=why, limit=None)
                 log(cid, why)
-        lim, due[:] = limit_of(r, fl, use, t)
-        prev = r.get("limit") or {}
-        r["usage"] = use
-        if lim:
-            lim["since"] = prev.get("since") or t
-        r["limit"] = lim
-        if r["state"] == "RUNNING" and lim:
-            r.update(state="LIMIT", reason=lim["reason"])
-            log(cid, f"LIMIT: {lim['reason']}")
-        elif r["state"] == "LIMIT" and lim:
-            r["reason"] = lim["reason"]
-        elif r["state"] == "LIMIT":
-            what = {"account": "the account's usage limit"}.get(prev.get("window"), f"the {prev.get('window')} window")
-            r.update(state="RUNNING", reason=f"resumed: {what} reset" if prev else "resumed: no usage limit holds")
-            log(cid, "the usage limit reset: running again")
+        if use.get("state") == "unreadable":  # the stored limit stands: a reading that cannot be read lifts none
+            due[:] = []
+            r["usage"] = use
+            if r["state"] == "LIMIT":
+                r["reason"] = USAGE_UNREADABLE
+        else:
+            lim, due[:] = limit_of(r, fl, use, t)
+            prev = r.get("limit") or {}
+            r["usage"] = use
+            if lim:
+                lim["since"] = prev.get("since") or t
+            r["limit"] = lim
+            if r["state"] == "RUNNING" and lim:
+                r.update(state="LIMIT", reason=lim["reason"])
+                log(cid, f"LIMIT: {lim['reason']}")
+            elif r["state"] == "LIMIT" and lim:
+                r["reason"] = lim["reason"]
+            elif r["state"] == "LIMIT":
+                what = {"account": "the account's usage limit"}.get(prev.get("window"), f"the {prev.get('window')} window")
+                r.update(state="RUNNING", reason=f"resumed: {what} reset" if prev else "resumed: no usage limit holds")
+                log(cid, "the usage limit reset: running again")
         # the stale clock runs only while the campaign runs: a pause, cap or limit starts it over, so a resume
         # starts one node at a time until a fresh reading comes, however long it was stopped
         note_pressure(cid, r, load_m, t)
@@ -2778,7 +2808,8 @@ def tick(cid):
                 left.discard(nid)
     fresh = True
     # before any new start; a CAPPED campaign resumes them too (a cap holds new starts only), a PAUSED one waits for you
-    if rec["state"] in ("RUNNING", "CAPPED") and not rec.get("limit") and resume_paused(cid):
+    if rec["state"] in ("RUNNING", "CAPPED") and not rec.get("limit") and use.get("state") != "unreadable" \
+            and resume_paused(cid):
         fl = fleet_records()
         fresh = fl is not None
         if fresh:

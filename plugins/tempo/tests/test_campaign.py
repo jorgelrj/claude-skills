@@ -68,6 +68,8 @@ def out(r):  # fleet's line: key, shown status, task, stage, ...
                                     (r.get("task_state") or {}).get("stage") or "-")
     return d
 def stored(r):  # `status --json` lists the stored records: no task_state, PRs or waiting line (read per KEY)
+    if r.get("status") == "UNREADABLE":
+        return dict(r)
     return {k: v for k, v in out(r).items() if k not in ("task_state", "pr_status", "waiting_line")}
 if a[0] == "status":
     if a[1:] == ["--json"]:
@@ -75,6 +77,8 @@ if a[0] == "status":
     r = s["records"].get(a[1])
     if r is None:
         sys.stderr.write("tempo_fleet: no worker %s\n" % a[1]); sys.exit(1)
+    if r.get("status") == "UNREADABLE":
+        sys.stderr.write("tempo_fleet: %s cannot be read\\n" % a[1]); sys.exit(1)
     d = out(r)
     for k, v in (("pr_status", []), ("task_state", None), ("waiting_line", None)):
         d.setdefault(k, v)
@@ -2692,6 +2696,68 @@ class Store(Base):
         self.assertIsNone(tempo_state.leased("campaign-watch:all"))
 
 
+class UnknownCost(Base):
+    """A cost that cannot be read is unknown, never none."""
+
+    def running(self, **settings):
+        self.campaign(self.plan([node(x) for x in "ABC"]), max_weight=4, **settings)
+        state_seed.seed_record("usd", "A", {"sessions": {"s1": 1.5}})
+        self.tick()
+        self.tick()
+        self.assertEqual((self.rec()["nodes"]["A"]["usd"], self.started()), (1.5, ["A", "B"]))
+        state_seed.break_record("usd", "A")
+
+    def test_the_node_keeps_its_cost_and_the_tick_goes_on(self):
+        self.running()
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.tick()
+        rec = self.rec()
+        self.assertEqual((rec["nodes"]["A"]["status"], rec["nodes"]["A"]["usd"]), ("DONE", 1.5))
+        self.assertEqual(self.started(), ["A", "B", "C"])  # no max_usd: nothing is held
+        said = [x for x in tc.log_path("camp-1").read_text().splitlines() if "cost of A cannot be read" in x]
+        self.assertEqual(len(said), 1, said)
+
+    def test_with_max_usd_no_node_starts_while_a_cost_is_unknown(self):
+        self.running(max_usd=100)
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.assertIn("cost unknown: A", self.rec()["hold"])
+        self.assertIn("cost unknown: A", self.rec()["nodes"]["C"]["reason"])
+        state_seed.drop_record("usd", "A")
+        state_seed.seed_record("usd", "A", {"sessions": {"s1": 2.0}})
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B", "C"])
+        self.assertEqual(self.rec()["nodes"]["A"]["usd"], 2.0)
+
+
+class UnreadableFleetRecord(Base):
+    """`status --json` lists a fleet record that cannot be read as its key, UNREADABLE and why."""
+
+    def unreadable(self, key):
+        with self.fleet_locked() as s:
+            s["records"][key] = {"key": key, "status": "UNREADABLE", "unreadable": "bad text"}
+
+    def test_its_slot_counts_as_taken(self):
+        self.cap = 3
+        self.unreadable("other")
+        self.campaign(self.plan([node("A", lane="S"), node("B", lane="S"), node("C", lane="S")]))
+        self.tick()
+        self.assertEqual(self.started(), ["A", "B"])
+        self.assertIn("3 of 3 busy", self.rec()["nodes"]["C"]["reason"])
+
+    def test_the_nodes_own_one_is_not_taken_as_gone(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.tick()
+        self.unreadable("A")
+        self.tick()
+        self.assertEqual(self.st("A"), "RUNNING")
+        self.assertIn("A is RUNNING", self.run_main("skip", "camp-1", "A", code=1))
+        self.assertIn("fleet could not be read", self.run_main("skip", "camp-1", "A", "--stop", code=1))
+
+
 class QueuedResume(Base):
     """#254: `resume` or `answer` of a node with no slot waits for admission when there is no room."""
 
@@ -4071,6 +4137,33 @@ class LimitPause(Base):
 
     def needs(self):
         return [n for n in tc.status_body()["campaigns"][0]["needs_you"] if n["kind"] == "stalled"]
+
+    def test_readings_that_cannot_be_read_keep_the_limit_and_resume_nothing(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        self.tick()
+        self.at(self.t0 + 7201)
+        unread = mock.patch.object(tc.tempo_usage, "readings", side_effect=tempo_state.StoreError("busy"))
+        with unread:
+            self.tick()
+        self.assertEqual(self.keys("resume"), [])
+        rec = self.rec()
+        self.assertEqual((rec["state"], rec["limit"]["window"]), ("LIMIT", "five_hour"))
+        self.assertIn("the usage readings cannot be read", rec["reason"])
+        self.usage(2, 5 * 3600)
+        self.tick()
+        self.assertEqual(self.keys("resume"), ["A", "B"])
+        self.assertEqual(self.rec()["state"], "RUNNING")
+
+    def test_readings_that_cannot_be_read_resume_no_pause_of_a_capped_campaign(self):
+        self.running()
+        self.limit()
+        self.paused("A", "B")
+        tc.update("camp-1", lambda r: r.update(state="CAPPED", limit=None))
+        with mock.patch.object(tc.tempo_usage, "readings", side_effect=tempo_state.StoreError("busy")):
+            self.tick()
+        self.assertEqual(self.keys("resume"), [])
 
     def test_limit_asks_for_one_pause_per_running_node_and_shows_it_pending(self):
         self.running()
