@@ -43,7 +43,8 @@ LATER = {
     "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
 }
 LIMIT = 300.0  # seconds an import waits for the store: a second first run waits for the whole of the first
-DATA = ("state.json", "state.md", "events.jsonl", "procs.json", ".claim")  # what makes a folder one with old files
+TASK = ("state.json", ".claim")  # the old files that make a folder a task's, as 0.53.1 saw one
+DATA = (TASK[0], "state.md", "events.jsonl", "procs.json", TASK[1])  # what makes a folder one with old files
 LOCKS = (".state.lock", ".procs.lock")
 CLAIM_LOCK = ".claim.lock"
 BACKUP_PREFIX = "tempo.db.import-"
@@ -159,7 +160,7 @@ def _tells(folder):
 def holds_task(dir):
     """Whether the folder holds a task in old files: a state.json or a .claim, as 0.53.1 saw one. A folder that may not
     be entered counts as one that does."""
-    return _holds(dir, ("state.json", ".claim"))
+    return _holds(dir, TASK)
 
 
 def holds_old(dir):
