@@ -958,14 +958,24 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
 
 # ---------- start ----------
 
+def _no_task(d):
+    """Refuse a folder that is no task: nothing started there could be recorded, listed or stopped."""
+    import tempo_state
+    if tempo_state.is_task(d):
+        return False
+    print(f"tempo_procs: refusing: {d.as_posix()} is no task, so nothing is started or adopted there", file=sys.stderr)
+    return True
+
+
 def start(a):
     d = Path(a.task).resolve()
-    d.mkdir(parents=True, exist_ok=True)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         print("tempo_procs: start needs a command after --", file=sys.stderr); return 2
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
+    if _no_task(d):
+        return 2
     owner = find_owner()
     register(d, owner)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
@@ -1007,11 +1017,13 @@ def start(a):
 
 def adopt(a):
     d = Path(a.task).resolve()
-    owner = find_owner(); register(d, owner)
     if not a.pid and not a.stop:
         print("tempo_procs: adopt needs --pid or --stop", file=sys.stderr); return 2
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
+    if _no_task(d):
+        return 2
+    owner = find_owner(); register(d, owner)
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
            "stop": a.stop, "owner": owner, "cwd": os.getcwd(), "command": "adopted"}

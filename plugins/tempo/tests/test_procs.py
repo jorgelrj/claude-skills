@@ -155,6 +155,36 @@ class Registry(unittest.TestCase):
         self.assertEqual(tempo_procs.registry(), {})
 
 
+class NoTask(unittest.TestCase):
+    def test_start_and_adopt_refuse_a_folder_that_is_no_task(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
+        d = tmp / "repo" / ".tempo" / "T-009"
+        for args in (["start", "--task", str(d), "--label", "db", "--stop", "true", "--", "true"],
+                     ["adopt", "--task", str(d), "--label", "db", "--stop", "true"]):
+            with self.subTest(args[0]), mock.patch.object(tempo_procs.tempo_os, "spawn") as spawn, \
+                    contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tempo_procs.main(args), 2)
+                spawn.assert_not_called()
+                self.assertEqual(err.getvalue(), f"tempo_procs: refusing: {d.as_posix()} is no task, so nothing is started "
+                                                 "or adopted there\n")
+                self.assertFalse(d.exists())
+
+
+class HandSessions(unittest.TestCase):
+    def test_a_task_that_cannot_be_read_counts_as_open(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
+        d = tmp / "repo" / ".tempo" / "T-001"
+        task(d)
+        state_seed.seed_session(4242, [d], start="x")
+        state_seed.break_state(d)
+        with mock.patch.object(tempo_procs, "snapshot", return_value={4242: proc(4242, 1, "claude")}):
+            self.assertEqual(tempo_procs.hand_sessions(), ["T-001"])
+
+
 class Children(unittest.TestCase):
     def test_a_services_teardown_skips_running_children(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-"))
