@@ -488,6 +488,13 @@ class Check(Base):
         self.assertIn("WARN: B is live in the fleet registry; start will refuse it until it ends", lines)
         self.assertIn("## Open questions", (self.repo / ".tempo" / "campaigns" / "camp-1" / "plan.md").read_text())
 
+    def test_usage_that_cannot_be_read_is_not_no_reading(self):
+        with mock.patch.object(tc.tempo_usage, "readings", side_effect=tc.tempo_state.StoreError("busy")):
+            got = tc.usage_now({}, time.time())
+        self.assertEqual((got["state"], got["five_hour"], got["seven_day"]), ("unreadable", None, None))
+        with mock.patch.object(tc.tempo_state, "records", side_effect=tc.tempo_state.StoreError("busy")):
+            self.assertEqual(tc.ledger_hours(), {})
+
     def test_estimates_come_from_the_fleet_ledger_with_three_done_rows(self):
         rows = [("M", "DONE", 30), ("M", "DONE", 60), ("M", "DONE", 90), ("L", "DONE", 600),  # one L row: not enough
                 ("M", "FAILED", 900)]

@@ -1273,6 +1273,25 @@ class LaunchMark(Faked):
         rec = tempo_fleet.load("K-1")
         self.assertEqual((rec["status"], rec["launching"]), ("RELAUNCH", None))
 
+    def test_a_supervisor_that_ends_at_once_is_no_failure(self):
+        self.record(status="WAITING", backend="headless")
+        proc = mock.Mock(pid=4242)
+        proc.poll.return_value = 0
+
+        def came_and_went(*a, **k):
+            tempo_fleet.update("K-1", supervisor_ready=True, supervisor_pid=None)
+            return proc
+
+        with mock.patch.object(tempo_fleet.tempo_os, "spawn", came_and_went):
+            self.assertEqual(tempo_fleet.spawn_supervisor("K-1"), 4242)
+
+    def test_a_key_used_again_is_a_new_record_and_the_ended_one_stays(self):
+        self.record(status="DONE")
+        tempo_state.new_record("fleet", "K-1", {"key": "K-1", "status": "QUEUED"})
+        with tempo_state._backend().read() as db:
+            rows = db.all("SELECT status, replaced_at FROM fleets WHERE name = 'K-1' ORDER BY replaced_at IS NULL")
+        self.assertEqual([(r["status"], r["replaced_at"] is None) for r in rows], [("DONE", False), ("QUEUED", True)])
+
     def test_the_slot_stays_taken(self):
         self.record(key="A", status="STALLED", launching=self.mark(), terminal=None)
         rec = self.record(key="B", status="QUEUED", cap=1)

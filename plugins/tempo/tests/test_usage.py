@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,29 @@ class Record(unittest.TestCase):
         self.assertIsNone(tu.worker_usd("K-1"))
         tempo_state.change_record("usd", "K-1", lambda r: r.update(sessions="broken"))  # a bad record: no cost
         self.assertIsNone(tu.worker_usd("K-1"))
+
+    def test_ten_status_lines_at_once_keep_the_highest_use(self):
+        script = SCRIPTS / "tempo_usage.py"
+        env = {**os.environ, "TEMPO_FLEET": "K-1", "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+               "TEMPO_LOCK_DIR": str(self.tmp / "locks")}
+        running = []
+        for n in range(10):
+            p = subprocess.Popen([sys.executable, str(script), "record"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True, env=env)
+            p.stdin.write(json.dumps({"session_id": f"s{n}", "cost": {"total_cost_usd": 1},
+                                      "rate_limits": {"five_hour": {"used_percentage": n * 10,
+                                                                    "resets_at": 4102444800}}}))
+            running.append(p)
+        for p in running:
+            out, _ = p.communicate(timeout=60)
+            self.assertEqual((p.returncode, out.startswith("TEMPO")), (0, True), out)
+        self.assertEqual(tempo_state.record("usage", tu.dir_key())["five_hour"]["used_pct"], 90.0)
+        self.assertEqual(tu.worker_usd("K-1"), 10.0)
+
+    def test_a_store_that_cannot_be_read_still_prints_the_line(self):
+        with mock.patch.object(tempo_state, "change_record", side_effect=tempo_state.StoreError("newer schema")):
+            code, line = self.record({"rate_limits": {"five_hour": {"used_percentage": 5}}})
+        self.assertEqual((code, line), (0, "TEMPO K-1  5h 5%"))
 
     def test_prints_the_line_when_the_write_fails(self):
         with mock.patch.object(tempo_state, "change_record", side_effect=tempo_state.StoreError("denied")):
