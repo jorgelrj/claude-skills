@@ -359,9 +359,10 @@ def strip_prefixes(words, here):
     return words, env, here, appended, xargs
 
 
-def tempo_bases(raw=""):
+def tempo_bases(raw="", unreadable=None):
     """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session. `raw`: the hook's
-    input, for a run again on a fixed Python."""
+    input, for a run again on a fixed Python. `unreadable`: a list that gets the error of each task whose state cannot
+    be read."""
     sys.path.insert(0, SCRIPTS)
     import tempo_procs
     import tempo_state
@@ -370,21 +371,24 @@ def tempo_bases(raw=""):
         return None
     with tempo_state.short_waits():
         mine = tempo_state.hook_dirs(owner, raw) or []
-        read = [tempo_procs.task_status(d, stored=True) for d in mine]
+        read = [tempo_procs.task_status(d, stored=True, unreadable=unreadable) for d in mine]
     states = [s for st, s in read if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
     return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
 
 
 def session_bases(raw="", off=None):
     """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs. When the store cannot be
-    read, what the guard says of that goes into the list `off`."""
+    read, or the state of a task, what the guard says of that goes into the list `off`, with whether another task's
+    rules are on all the same."""
+    unreadable, bases = [], None
     try:
-        return tempo_bases(raw)
+        bases = tempo_bases(raw, unreadable)
     except Exception as e:
-        tempo_state = sys.modules.get("tempo_state")
-        if off is not None and tempo_state and isinstance(e, tempo_state.StoreError):
-            off.append(tempo_state.hook_off(e))
-        return None
+        unreadable.append(e)
+    tempo_state = sys.modules.get("tempo_state")
+    if off is not None and unreadable and tempo_state and isinstance(unreadable[0], tempo_state.StoreError):
+        off.append((tempo_state.hook_off(unreadable[0]), bases is not None))
+    return bases
 
 
 def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
@@ -543,7 +547,9 @@ def main():
         if not (tempo_state and isinstance(again, tempo_state.Reran)):
             raise
         return again.code
-    said = off[0] if off else {}
+    said, guarded = off[0] if off else ({}, False)
+    if bad and guarded:  # another task's rules deny it: nothing to add
+        said = {}
     if bad:
         print(json.dumps({**said, "hookSpecificOutput": {
             "hookEventName": "PreToolUse",

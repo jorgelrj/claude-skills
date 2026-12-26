@@ -105,6 +105,35 @@ class Decisions(Base):
         self.assertEqual(self.hook("guard_push.py"), "")
         self.assertEqual(self.hook("guard_write.py"), "")
 
+    def test_a_task_that_cannot_be_read_leaves_the_push_and_write_guards_saying_they_are_off(self):
+        d = self.task()
+        state_seed.break_state(d)
+        for name in ("guard_push.py", "guard_write.py"):
+            with self.subTest(name):
+                self.off(self.hook(name), "cannot be read")
+        self.denies(self.hook("guard_spawn.py"))  # it counts such a task as open
+
+    def test_another_task_that_makes_the_guards_deny_says_nothing_of_it(self):
+        bad = self.task(register_it=False)
+        good = state_seed.seed_task(self.repo / ".tempo", "T-002",
+                                    {"task": "T-002", "status": "RUNNING", "base_branch": "develop"})
+        register(self.cache, [bad, good], self.env)
+        state_seed.break_state(bad)
+        for name in ("guard_push.py", "guard_write.py"):
+            with self.subTest(name):
+                out = self.hook(name)
+                self.denies(out)
+                self.assertNotIn("systemMessage", out)
+
+    def test_a_call_the_other_task_allows_says_that_one_cannot_be_read(self):
+        bad = self.task(register_it=False)
+        good = state_seed.seed_task(self.repo / ".tempo", "T-002",
+                                    {"task": "T-002", "status": "RUNNING", "base_branch": "develop"})
+        register(self.cache, [bad, good], self.env)
+        state_seed.break_state(bad)
+        self.off(self.run_hook("guard_push.py", {"tool_input": {"command": "git push origin other"},
+                                                  "cwd": str(self.repo)}), "cannot be read")
+
     def test_no_task_row_is_written(self):
         d = self.task()
         (d / ".task").unlink()  # a read that records the task would write the Marker and the row again
@@ -191,6 +220,13 @@ class FixedPython(Base):
                 self.denies(self.hook(name, self.without))
                 self.assertLess(time.monotonic() - began, 3)
 
+    @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
+    def test_reorient_runs_again_on_the_recorded_one_and_adds_its_note(self):
+        self.task()
+        self.record()
+        out = self.run_hook("reorient.py", {"source": "compact", "cwd": str(self.repo)}, self.without)
+        self.assertIn("- T-001 (", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
     def test_a_call_that_needs_no_store_is_silent_without_it(self):
         self.task()
         for name, payload in (("guard_push.py", {"tool_input": {"command": "git status"}}),
@@ -198,6 +234,52 @@ class FixedPython(Base):
                               ("guard_write.py", {"tool_input": {"file_path": "a.py"}, "agent_type": "tempo:builder"})):
             with self.subTest(name):
                 self.assertEqual(self.run_hook(name, {"cwd": str(self.repo), **payload}, self.without), "")
+
+
+class Moved(Base):
+    """A checkout renamed since the store recorded its tasks: the note is still given, and nothing is written."""
+
+    def rows(self):
+        with tempo_state._backend().read() as db:
+            return db.all("SELECT * FROM tasks ORDER BY uid"), db.all("SELECT * FROM checkouts ORDER BY uid")
+
+    def note(self, folder):
+        return self.run_hook("reorient.py", {"source": "compact", "cwd": str(folder)})
+
+    def test_the_task_is_told_by_its_marker(self):
+        self.task(register_it=False)
+        moved = self.tmp / "renamed"
+        self.repo.rename(moved)
+        before = self.rows()
+        text = json.loads(self.note(moved))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"- T-001 ({(moved / '.tempo' / 'T-001').as_posix()}): stage BUILD", text)
+        self.assertEqual(self.rows(), before)
+
+    def test_a_copy_of_a_task_folder_gets_no_note(self):
+        d = self.task(register_it=False)
+        other = self.tmp / "other"
+        shutil.copytree(d, other / ".tempo" / "T-001")
+        self.assertEqual(self.note(other), "")
+
+
+class Busy(Base):
+    """A store another process holds: every hook gives up after its 1 s, well inside the time Claude Code gives it."""
+
+    def test_no_hook_waits_for_it(self):
+        self.task()
+        con = sqlite3.connect(self.cache / "tempo.db", isolation_level=None)
+        self.addCleanup(con.close)
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("BEGIN EXCLUSIVE")
+        con.execute("COMMIT")  # in this mode the lock stays
+        calls = {name: (lambda name=name: self.off(self.hook(name), "database is locked")) for name in GUARDS}
+        calls["reorient.py"] = lambda: self.assertEqual(
+            self.run_hook("reorient.py", {"source": "compact", "cwd": str(self.repo)}), "")
+        for name, call in calls.items():
+            with self.subTest(name):
+                began = time.monotonic()
+                call()
+                self.assertLess(time.monotonic() - began, 3)
 
 
 class OneSecond(Base):

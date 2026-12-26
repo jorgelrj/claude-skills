@@ -2515,6 +2515,25 @@ def read_stored(dir):
         return _load(db, row)
 
 
+def read_by_marker(dir):
+    """For a hook: the state of the task that the Marker of `dir` names, at a place the store has not recorded, as after
+    a move. None with no Marker, for a task the store does not hold or that has no state, and for a copy of a task's
+    folder. It reads only."""
+    _require_import()
+    _, _, p = _place(dir)
+    marker = _read_marker(p)
+    if not marker:
+        return None
+    with _backend().read() as db:
+        row = _row(db, marker)
+        if not row or row["status"] == CLAIMED:
+            return None
+        old = _folder_of(row)
+        if _there(old) and not _same_folder(old, p) and _read_marker(old) == marker:
+            return None
+        return _load(db, row)
+
+
 def is_task(dir):
     """Whether `dir` has a state, also one that cannot be read, such as old files the store does not know."""
     _require_import()

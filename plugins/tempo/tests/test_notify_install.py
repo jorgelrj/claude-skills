@@ -88,10 +88,21 @@ class FixedPython(Base):
                     mock.patch.object(tempo_procs, "has_packages", return_value=has):
                 said = I.interpreter_problem()
                 self.assertEqual(said is None, ok, said)
-        with mock.patch.object(tempo_procs, "config_python", return_value=["/first/python"]), \
-                mock.patch.object(tempo_procs, "has_packages", return_value=True), \
-                mock.patch.object(I.tempo_python, "first", "/first/python"):
-            self.assertIn("cannot install", I.interpreter_problem())
+
+    @unittest.skipIf(os.name == "nt", "shell scripts as interpreters")
+    def test_the_job_s_own_path_decides(self):
+        """The job puts the folder of its interpreter before the installer's PATH, but for its first entry."""
+        self.uv.unlink()
+        first, good, own = (self.tmp / n for n in ("first", "good", "own"))
+        for folder in (first, good, own):
+            folder.mkdir()
+        script(good / "python3", "exit 0\n")
+        script(own / "python3", "exit 1\n")
+        script(own / "py", "exit 1\n")
+        env = {**self.env, "PATH": os.pathsep.join([str(first), str(good), "/usr/bin", "/bin"])}
+        with mock.patch.object(sys, "executable", str(own / "py")), mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(tempo_procs.config_python(), [str(good / "python3")])  # the installer would have it
+            self.assertIn("cannot install", I.interpreter_problem() or "")
 
     @unittest.skipIf(os.name == "nt", "a link as the other Python")
     def test_the_job_and_the_runner_name_the_fixed_python(self):

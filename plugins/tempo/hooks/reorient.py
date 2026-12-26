@@ -49,7 +49,7 @@ def load(d):
     """The state of the task in `d`; None for no task, and for one whose state cannot be read."""
     tempo_state = access()
     try:
-        return tempo_state.read_stored(d)
+        return tempo_state.read_stored(d) or tempo_state.read_by_marker(d)  # the second: a task that was moved
     except tempo_state.StoreError:
         return None
 

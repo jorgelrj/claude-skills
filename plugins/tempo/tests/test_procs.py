@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -99,7 +100,7 @@ class ConfigPython(unittest.TestCase):
         with mock.patch.object(shutil, "which", return_value=uv), \
                 mock.patch.object(tempo_procs.tempo_os, "which", return_value=found), \
                 mock.patch.object(tempo_python, "first", first), \
-                mock.patch.object(tempo_procs, "has_packages", lambda python: python in has):
+                mock.patch.object(tempo_procs, "has_packages", lambda python, env=None: python in has):
             return tempo_procs.config_python()
 
     def test_uv_when_it_is_there(self):
@@ -361,6 +362,102 @@ class StoreEnv(Ending):
         self.assertEqual(args[0], sys.executable)
         self.assertEqual({k: env.get(k) for k in kept}, kept)
         self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
+
+
+# Run a command as a process of no Claude Code session: its parent ends first, so only TEMPO_OWNER names its owner.
+# A session-end hook run below a real session would stop what that session started.
+ORPHAN = """import json, os, subprocess, sys, time
+out, args = sys.argv[1], sys.argv[2:]
+parent = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == parent:
+    time.sleep(0.01)
+began = time.monotonic()
+r = subprocess.run(args, input="{}", capture_output=True, text=True, timeout=60)
+with open(out + ".part", "w") as f:
+    json.dump({"code": r.returncode, "err": r.stderr, "took": time.monotonic() - began}, f)
+os.replace(out + ".part", out)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "os.fork")
+class Processes(unittest.TestCase):
+    """tempo_procs.py as a process on a Python that may not open the store and has no record."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "blocked").mkdir()
+        (self.tmp / "blocked" / "sitecustomize.py").write_text('import sys\nsys.modules["sqlite3"] = None\n')
+        self.owner = str(7_000_000 + os.getpid())  # no process has such a pid: only the sleeper below is its
+        self.env = {**os.environ, "HOME": str(self.tmp / "home"), "TEMPO_CACHE": str(self.tmp / "cache"),
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                    "TEMPO_NOTIFY": "0", "TEMPO_OWNER": self.owner, "PYTHONPATH": str(self.tmp / "blocked"),
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env.pop("TEMPO_PYTHON_SWITCH", None)
+
+    def sleeper(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=self.env,
+                                 cwd=str(self.tmp))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        time.sleep(0.5)  # until its environment is the one a process listing shows
+        return child
+
+    def procs(self, *args):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), *args], capture_output=True, text=True,
+                           env=self.env, cwd=str(self.tmp), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.tmp / "python.json").exists())
+        return r.stdout.strip()
+
+    def session_end(self):
+        out = self.tmp / "ended.json"
+        subprocess.run([sys.executable, "-c", ORPHAN, str(out), sys.executable, str(SCRIPTS / "tempo_procs.py"),
+                        "session-end"], env=self.env, cwd=str(self.tmp), timeout=60, check=True)
+        until = time.monotonic() + 60
+        while not out.exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        return json.loads(out.read_text())
+
+    def ends(self, child):
+        self.assertIsNotNone(child.wait(timeout=30))
+
+    def test_a_session_s_end_stops_what_carries_its_mark(self):
+        child = self.sleeper()
+        got = self.session_end()
+        self.assertEqual(got["code"], 0, got["err"])
+        self.ends(child)
+        self.assertFalse((self.tmp / "machine.json").parent.joinpath("python.json").exists())  # it never searches
+
+    def test_reap_job_and_reap_end_processes(self):
+        first, second = self.sleeper(), self.sleeper()
+        job = self.tmp / "job.json"
+        job.write_text(json.dumps({"pids": [first.pid], "stops": [], "dirs": [], "owner": int(self.owner)}))
+        self.procs("reap-job", str(job))
+        self.ends(first)
+        self.procs("reap", str(second.pid))
+        self.ends(second)
+
+    def test_owner_and_tag_answer(self):
+        self.assertTrue(self.procs("owner").isdigit())
+        self.assertRegex(self.procs("tag", str(self.tmp)), r"^[0-9a-f]{12}$")
+
+    def test_a_session_s_end_does_not_wait_for_a_busy_store(self):
+        del self.env["PYTHONPATH"]
+        state_seed.use(self, self.tmp / "cache")
+        d = self.tmp / "repo" / ".tempo" / "T-001"
+        task(d)
+        state_seed.seed_session(int(self.owner), [d])
+        con = sqlite3.connect(self.tmp / "cache" / "tempo.db", isolation_level=None)
+        self.addCleanup(con.close)
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("BEGIN EXCLUSIVE")
+        con.execute("COMMIT")  # in this mode the lock stays
+        got = self.session_end()
+        self.assertEqual(got["code"], 0, got["err"])
+        self.assertLess(got["took"], 3)
 
 
 class SessionEndOnAStoreThatFails(unittest.TestCase):

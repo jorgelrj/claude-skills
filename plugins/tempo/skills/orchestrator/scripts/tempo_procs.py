@@ -483,24 +483,28 @@ def event(task_dir, **fields):
         pass
 
 
-def has_packages(python):
-    """Whether the interpreter `python` has PyYAML and jsonschema, which tempo_config.py needs."""
+def has_packages(python, env=None):
+    """Whether the interpreter `python` has PyYAML and jsonschema, which tempo_config.py needs, in the environment
+    `env` (None: this one)."""
     try:  # in this folder of ours: `-c` imports from the working folder first
         return subprocess.run([python, "-c", "import yaml, jsonschema"], stdin=subprocess.DEVNULL, capture_output=True,
-                              cwd=os.path.dirname(os.path.abspath(__file__)), timeout=20).returncode == 0
+                              env=env, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=20).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def config_python():
+def config_python(env=None):
     """The words before the path of tempo_config.py in a command: uv when it is there, else the first of this
     interpreter, the one this script was first started with and `python3` on PATH that has PyYAML and jsonschema. With
-    none it is this one, whose run says what it lacks."""
-    if shutil.which("uv"):
+    none it is this one, whose run says what it lacks. `env`: what a process of this interpreter that is started with
+    that environment would take."""
+    path = None if env is None else env.get("PATH", "")
+    if shutil.which("uv", path=path):
         return ["uv", "run", "--quiet"]
     import tempo_python
-    for python in (sys.executable, tempo_python.first, tempo_os.which("python3")):
-        if python and has_packages(python):
+    first = tempo_python.first if env is None else None  # a process started anew knows no earlier interpreter
+    for python in (sys.executable, first, tempo_os.which("python3") if env is None else shutil.which("python3", path=path)):
+        if python and has_packages(python, env):
             return [python]
     return [sys.executable]
 
@@ -633,12 +637,15 @@ def unscoped_stop(cmd):
     return None
 
 
-def task_status(d, stored=False):
-    """`stored`: from the store and the Marker alone, recording nothing, as a hook reads it."""
+def task_status(d, stored=False, unreadable=None):
+    """`stored`: from the store and the Marker alone, recording nothing, as a hook reads it. `unreadable`: a list that
+    gets the error of a state that cannot be read."""
     import tempo_state
     try:
         s = (tempo_state.read_stored if stored else tempo_state.read)(d)
-    except tempo_state.StoreError:  # never gone: nothing of it is stopped for that
+    except tempo_state.StoreError as e:  # never gone: nothing of it is stopped for that
+        if unreadable is not None:
+            unreadable.append(e)
         return "UNKNOWN", {}
     if s is None:
         return ("GONE" if not Path(d).exists() else "UNKNOWN"), {}

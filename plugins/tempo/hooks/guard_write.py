@@ -48,7 +48,8 @@ def denied(agent_type, path, cwd=""):
 
 
 def in_session(raw):
-    """Whether this session has an open task. `raw`: the hook's input, for a run again on a fixed Python."""
+    """Whether this session has an open task. `raw`: the hook's input, for a run again on a fixed Python. With none that
+    is open, a task whose state cannot be read raises its StoreError: it may be one."""
     import tempo_procs
     import tempo_state
     owner = tempo_procs.find_owner()
@@ -56,8 +57,14 @@ def in_session(raw):
         return False
     with tempo_state.short_waits():
         mine = tempo_state.hook_dirs(owner, raw) or []
-        return any(tempo_procs.task_status(d, stored=True)[0] not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}
-                   for d in mine)
+        unreadable = []
+        for d in mine:
+            status = tempo_procs.task_status(d, stored=True, unreadable=unreadable)[0]
+            if status not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}:
+                return True
+        if unreadable:
+            raise unreadable[0]
+        return False
 
 
 def main():
