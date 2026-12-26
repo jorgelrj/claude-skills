@@ -2042,6 +2042,10 @@ class FirstCommand(CommandLine):
         self.cli("status", script="tempo_fleet.py", TEMPO_NO_IMPORT="1")
         self.cli("status", script="tempo_campaign.py", TEMPO_NO_IMPORT="1")
         self.cli("_supervise", "none", script="tempo_fleet.py", code=1)
+        import tempo_campaign
+        with mock.patch.object(tempo_state, "start_import", side_effect=AssertionError("it imports")), \
+                mock.patch.object(tempo_campaign, "supervise", return_value=0):
+            self.assertEqual(tempo_campaign.main(["_supervise", "none"]), 0)
         self.assertEqual(self.files(self.repo / ".tempo"), before)
 
     def test_a_live_older_session_ends_the_command_with_4(self):
@@ -2115,6 +2119,119 @@ class FirstCommand(CommandLine):
             tempo_state.start_import(folder)
             self.assertIsNone(tempo_state.read(folder))
             self.assertEqual(tempo_state.tasks(), [])
+
+
+class SkippedOnly(CommandLine):
+    """A skipped file blocks neither the machine nor the commands of its checkout."""
+
+    def broken(self):
+        self.old()
+        self.write(self.task / "state.json", "{")
+        return self.task
+
+    def new_task(self):
+        folder = self.checkout("other") / ".tempo" / "T-001"
+        self.cli("init", folder, "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "develop",
+                 "--base-commit", "abc")
+        return folder
+
+    def test_the_only_task_broken_blocks_no_other_folder(self):
+        self.broken()
+        before = self.files(self.task)
+        r = self.cli("show", self.task, code=4)
+        self.assertIn(f"SKIPPED: {self.task / 'state.json'}", r.stdout)
+        self.new_task()
+        self.assertEqual(self.files(self.task).items() >= before.items(), True)
+        self.assertIn(f"SKIPPED: {self.task / 'state.json'}", self.cli("db", "status").stdout)
+
+    def test_the_only_task_left_out_by_skip_blocks_no_other_folder(self):
+        self.old()
+        self.cli("db", "import-files", "--skip", self.task / "state.json")
+        self.new_task()
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def test_a_checkout_of_skipped_files_is_not_imported_again(self):
+        self.broken()
+        self.cli("show", self.task, code=4)
+        r = self.cli("show", self.task, code=4)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(self.cli("status", script="tempo_fleet.py", cwd=self.repo).stdout.count("SKIPPED"), 0)
+
+    def test_a_repaired_file_and_a_new_one_are_imported_by_the_next_command(self):
+        self.broken()
+        self.cli("show", self.task, code=4)
+        self.write(self.task / "state.json", state(next="repaired"))
+        self.assertIn("IMPORTED: 1 task", self.cli("show", self.task).stdout)
+        self.assertFalse((self.task / "state.json").exists())
+
+
+class Unfinished(CommandLine):
+    """A command finishes an import that was cut short after its commit."""
+
+    def setUp(self):
+        super().setUp()
+        self.old(next="as it was")
+        self.runner = self.write(self.cache / "notify" / "runner.json", {"script": "/older/tempo_notify.py"})
+
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+        self.left = self.files(self.task)
+
+    def test_the_next_command_deletes_what_was_left(self):
+        r = self.cli("show", self.task, "--json")
+        self.assertEqual(json.loads(r.stdout)["next"], "as it was")
+        self.assertEqual(sorted(p.name for p in self.task.iterdir()), [".task"])
+        self.assertIn(str(SCRIPTS / "tempo_notify.py"), self.runner.read_text(encoding="utf-8"))
+
+    def test_a_file_changed_since_stays_and_is_warned_about(self):
+        changed = self.write(self.task / "state.json", state(next="written since"))
+        for _ in range(2):
+            r = self.cli("show", self.task, "--json")
+        self.assertEqual(json.loads(r.stdout)["next"], "as it was")
+        self.assertIn("written since", changed.read_text(encoding="utf-8"))
+        self.assertIn("WARN: OLD FILES: ", r.stderr)
+        self.assertFalse((self.task / "events.jsonl").exists())
+
+    def test_a_live_older_session_keeps_the_files_and_is_named(self):
+        with self.claude() as pid:
+            self.session(pid, [self.task])
+            for _ in range(2):
+                r = self.cli("show", self.task, "--json")
+                self.assertIn(f"IMPORT WAITS: session pid {pid}", r.stderr)
+            self.assertEqual(self.files(self.task).items() >= self.left.items(), True)
+        self.cli("show", self.task)
+        self.assertFalse((self.task / "state.json").exists())
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "needs a folder it may not write")
+    def test_the_warning_is_given_again_while_the_end_cannot_be_done(self):
+        self.runner.parent.chmod(0o500)
+        self.addCleanup(self.runner.parent.chmod, 0o700)
+        for _ in range(2):
+            r = self.cli("show", self.task)
+            self.assertIn("runner.json", r.stderr)
+        self.assertEqual(self.files(self.task).items() >= self.left.items(), True)
+
+    def test_a_busy_store_is_not_waited_for(self):
+        def kill():
+            raise Kill()
+
+        with self.at("flushed", kill), self.assertRaises(Kill):  # cut again, with every Marker written
+            self.run_import()
+        with tempo_db.open_backend(tempo_db.location()).write():
+            started = time.monotonic()
+            r = self.cli("show", self.task)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn("WARN: OLD FILES: ", r.stderr)
+        self.assertEqual(self.files(self.task).items() >= self.left.items(), True)
+
+    def test_with_nothing_left_a_command_runs_no_end(self):
+        self.cli("show", self.task)
+        with mock.patch.object(tempo_import, "_finish", side_effect=AssertionError("it finishes")), \
+                mock.patch.object(tempo_import, "_scan", side_effect=AssertionError("it looked")):
+            tempo_state.start_import(self.task)
 
 
 class Runner(CommandLine):

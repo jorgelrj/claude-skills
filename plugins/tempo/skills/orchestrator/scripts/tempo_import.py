@@ -48,6 +48,7 @@ LOCKS = (".state.lock", ".procs.lock")
 CLAIM_LOCK = ".claim.lock"
 BACKUP_PREFIX = "tempo.db.import-"
 SKIPPABLE = ("events.jsonl", "procs.json", "state.md", ".claim")  # a task can be imported without one of these
+CHANGED = "it changed after it was read"  # why a file that was to be deleted stays: it is still warned about
 _TIMED = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)")
 
 
@@ -131,16 +132,22 @@ def _checkout_of(path):
     return next((p for p in (here, *here.parents) if p.name != ".tempo" and _there(p / ".tempo")), None)
 
 
-def _any_old(holder):
-    """Whether a folder in the checkout's `.tempo/`, an archived one too, holds old task files."""
+def _old_folders(holder):
+    """The folders in the checkout's `.tempo/`, archived ones too, that hold old task files."""
     for top in (holder / ".tempo", holder / ".tempo" / "archive"):
         try:
             names = os.listdir(top)
         except OSError:
             continue
-        if any(_there(top / name) is not False and holds_old(top / name) for name in names if name != "archive"):
-            return True
-    return False
+        for name in names:
+            if name != "archive" and _there(top / name) is not False and holds_old(top / name):
+                yield top / name
+
+
+def _new_old(holder, skipped):
+    """Whether the checkout holds an old task file that no import skipped as it is now. `skipped`: {real path: hash}."""
+    return any(not _gone(folder / name) and skipped.get(os.path.realpath(folder / name), "") != _hash(folder / name)
+               for folder in _old_folders(holder) for name in DATA)
 
 
 def holds_old(dir):
@@ -1554,9 +1561,8 @@ def _delete_one(row, lines):
     if _unlink_old(path, row["hash"]):
         _at("deleted-one")
         return path, "deleted", row["hash"], None
-    why = "it changed after it was read"
-    lines.append(f"SKIPPED: {_shown(path)}: {why}")
-    return path, "skipped", _hash(path), why
+    lines.append(f"SKIPPED: {_shown(path)}: {CHANGED}")
+    return path, "skipped", _hash(path), CHANGED
 
 
 def _finish(store, group, lines):
@@ -1694,7 +1700,7 @@ def _import_group(store, group, skip, lines, held):
                     _record_file(db, known, group, path, hash_, "kept")
                 if backup:
                     _record_backup(db, group, backup)
-                elif result.made:
+                elif result.made or result.skipped or result.kept:  # one that is skipped never blocks the machine
                     _mark_group(db, group)
                 _at("backed-up")
                 _unchanged(result.made, result.files)
@@ -1785,14 +1791,35 @@ def _mark_empty(store, groups):
                 _mark_group(db, group)
 
 
+def _finish_left(left):
+    """End an import that was cut short, as a run does: `left` is {group: the files it recorded as imported and that are
+    still there}. Gives the lines to warn with, again at each command for as long as the end cannot be done. A busy store
+    is not waited for."""
+    lines, unfinished = [], "WARN: OLD FILES: the import is not finished:"
+    try:
+        waits = _waits(_World(), [path for paths in left.values() for path in paths])
+        if waits:
+            return [f"{unfinished} {line}" for line in waits]
+        store = _store(limit=0.2)
+        with store.write():  # before anything is touched: whether what is done can be recorded
+            pass
+        for group in left:
+            _finish(store, group, lines)
+    except (StoreError, OSError) as e:
+        lines.append(f"{unfinished} {_shown(e)}")
+    return lines
+
+
 def start(where, groups):
-    """What a command does before its own work, for the groups `groups`: (the lines of an import, the warning about old
+    """What a command does before its own work, for the groups `groups`: (the lines of an import, the warnings about old
     files or None). `where`: the task folder or checkout the command names. Once every group is imported this reads
-    table `imports` and looks at the checkouts of `where` and of the working folder."""
+    tables `imports` and `imported_files` and looks at the checkouts of `where` and of the working folder."""
     if not groups:
         return [], None
     with _store().read() as db:
         imported, checkouts = _imported(db), _checkouts(db)
+        recorded = db.all("SELECT import_group, path, hash, state FROM imported_files WHERE machine_id = ? "
+                          "AND state IN ('imported', 'skipped')", (tempo_state._machine(db),))
     try:
         here = os.getcwd()
     except OSError:
@@ -1814,16 +1841,25 @@ def start(where, groups):
             with contextlib.suppress(StoreError):
                 _mark_empty(_store(limit=0.2), groups)
         return lines, None
+    left = {}
+    for row in recorded:
+        if row["state"] == "imported" and row["import_group"] in groups and not _gone(row["path"]):
+            left.setdefault(row["import_group"], []).append(row["path"])
+    warnings = _finish_left(left) if left else []
+    lines = []
     holders = {h for h in map(_checkout_of, named) if h}
-    old = [h for h in holders if _any_old(h)]
-    if not old:
-        return [], None
-    known = {os.path.realpath(x) for x in checkouts}
-    if not _scoped() and any(os.path.realpath(h) not in known for h in old):  # a checkout no import has seen
-        lines = run(groups, where=where)
-        return ([] if lines == ["IMPORTED: nothing", *_not_compared()] else lines), None
-    with _naming(where):
-        return [], old_files_warning()
+    old = [h for h in holders if any(_old_folders(h))]
+    if old:
+        known = {os.path.realpath(x) for x in checkouts}
+        skipped = {os.path.realpath(r["path"]): r["hash"] for r in recorded if r["state"] == "skipped"}
+        # a checkout no import has seen, with files that no import has skipped as they are
+        if not _scoped() and any(os.path.realpath(h) not in known and _new_old(h, skipped) for h in old):
+            lines = run(groups, where=where)
+            lines = [] if lines == ["IMPORTED: nothing", *_not_compared()] else lines
+        else:
+            with _naming(where):
+                warnings += filter(None, [old_files_warning()])
+    return lines, "\n".join(warnings) or None
 
 
 def run(groups=None, skip=(), dry_run=False, where=None):
@@ -1952,10 +1988,12 @@ def old_files_warning():
         if "tasks" not in _imported(db):
             return None
         known, checkouts = _known(db, "tasks"), _checkouts(db)
+        changed = {path for path, row in known.items()
+                   if row["state"] == "skipped" and tempo_state._attrs(db, row["uid"]).get("why") == CHANGED}
     world = _scan(checkouts, set())
     found = [t.files[n].path for t in world.tasks for n in _fresh_data(t, known)
              if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
-             or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
+             or str(t.files[n].path) in changed or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
     if not found:
         return None
     try:
