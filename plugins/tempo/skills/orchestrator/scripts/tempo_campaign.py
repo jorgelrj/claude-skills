@@ -1363,7 +1363,7 @@ def sync(rec, by_key, t, unknown=()):
     for nid, n in rec["nodes"].items():
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
-        if key in unknown or (r is not None and n.get("fleet_created")
+        if key in unknown or (r or {}).get("task_unreadable") or (r is not None and n.get("fleet_created")
                               and (float(r.get("created") or 0), int(r.get("moves") or 0))
                               < (float(n["fleet_created"]), int(n.get("fleet_moves") or 0))):
             continue
@@ -2678,7 +2678,12 @@ def tick(cid):
     for nid, n in list(rec["nodes"].items()):  # which files a conflicting PR conflicts in, read once, outside the lock
         clash = any(p.get("state") == "OPEN" and p.get("merge") == "conflicts" for p in n.get("prs") or [])
         if not stacked(rec) and clash and n.get("conflicts") is None:
-            files = [f for h in node_branches(rec, nid)[0] for f in conflict_files(h["repo"], h["base"], h["branch"])]
+            try:
+                heads = node_branches(rec, nid)[0]
+            except tempo_state.StoreError as e:  # this node is left as it is until the next poll; the others go on
+                log(cid, f"{nid}: {e}")
+                continue
+            files = [f for h in heads for f in conflict_files(h["repo"], h["base"], h["branch"])]
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=files)) or rec
         elif not clash and n.get("conflicts") is not None:
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=None)) or rec

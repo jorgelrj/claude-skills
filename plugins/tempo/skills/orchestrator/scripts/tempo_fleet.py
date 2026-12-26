@@ -3142,6 +3142,14 @@ def line_of(rec, st=None):
     return "  ".join(str(c) for c in cells)
 
 
+def _state_or_why(rec):
+    """(the state of the worker's task, None), or ({}, why it cannot be read): one task never ends a list."""
+    try:
+        return (task_state(rec) if rec.get("cwd") else None), None
+    except tempo_state.StoreError as e:
+        return {}, str(e)
+
+
 def cmd_status(a):
     if a.watch or (a.wait and not a.key):
         if a.key:
@@ -3200,19 +3208,20 @@ def cmd_status(a):
             print(waiting_line(rec, st))
         print(f"  log: {log_path(rec['key'])}")
         return 0
-    recs = [settle_dropped(r) for r in records() if allowed(r)]
+    recs = [_settled(r) for r in records() if allowed(r)]
     if a.json:
         out = []
         for r in recs:  # the task's state is read once per record: no gh call, a campaign reads `next` from it
-            st = task_state(r) if r.get("cwd") else None
+            st, unread = _state_or_why(r)
             out.append({**r, **({"worker_alive": worker_alive(r)} if orphaned(r) else {}),
+                        **({"task_unreadable": unread} if unread else {}),  # a campaign leaves its node as it is
                         "line": line_of(r, st), "task_next": (st or {}).get("next")})
         print(json.dumps(out, indent=1))
         return 0
     if not recs:
         print("FLEET: no workers")
     for r in recs:
-        print(line_of(r))
+        print(line_of(r, _state_or_why(r)[0]))
     return 0
 
 

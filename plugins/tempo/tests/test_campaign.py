@@ -1516,6 +1516,30 @@ class Sync(Base):
             self.tick()
         self.assertEqual(self.st("A"), "READY")
 
+    def test_a_node_whose_task_cannot_be_read_is_left_as_it_is(self):
+        self.campaign(self.plan([node("A"), node("B")]))
+        self.tick()
+        self.tick()
+        before = self.st("A")
+        self.fleet_set("A", status="DONE", task_unreadable="cannot be read")
+        self.fleet_set("B", status="DONE")
+        self.tick()
+        self.assertEqual((self.st("A"), self.st("B")), (before, "DONE"))
+
+    def test_a_conflicting_node_whose_task_cannot_be_read_stops_no_tick(self):
+        self.campaign(self.plan([node("A")]), delivery="per-node")
+        self.tick()
+        self.tick()
+        self.wait_as("A", "merge")
+        self.fleet_set("A", pr_status=[{"url": "https://github.com/o/r/pull/1", "state": "OPEN", "ci": "green",
+                                        "merge": "conflicts"}])
+        self.at(self.clock + 3600)  # its PRs are due a look
+        busy = tempo_state.StoreError("the task cannot be read")
+        with mock.patch.object(tc, "node_branches", side_effect=busy) as read:
+            self.tick()  # it does not raise
+        read.assert_called()
+        self.assertIsNone(self.rec()["nodes"]["A"].get("conflicts"))
+
     def test_a_vanished_record_fails_the_node(self):
         self.campaign(self.plan([node("A")]), retries=0)
         self.tick()
