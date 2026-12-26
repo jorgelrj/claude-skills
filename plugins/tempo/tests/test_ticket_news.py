@@ -35,6 +35,7 @@ class TicketNews(unittest.TestCase):
 
     def setUp(self):
         tc.Config.setUp(self)
+        state_seed.use(self, self.tmp / "cache")  # the store the commands of this test use
         (self.tmp / "bin").mkdir()
         (self.tmp / "bin" / "gh").write_text(GH)
         (self.tmp / "bin" / "gh").chmod(0o755)

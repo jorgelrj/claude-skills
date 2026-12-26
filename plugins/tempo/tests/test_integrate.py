@@ -34,7 +34,7 @@ class Integrate(unittest.TestCase):
         self.tmp = Path(t.name).resolve()
         self.repo, self.wt = self.tmp / "repo", self.tmp / "T-1-int"
         self.d = self.repo / ".tempo" / "T-1"
-        self.d.mkdir(parents=True)
+        state_seed.use(self, self.tmp / "cache")
         state_seed.seed_task(self.d.parent, self.d.name, {})
         (self.tmp / "cfg.py").write_text(CFG)
         self.config(bars="BARS: NARROW  WHY: routine change")
