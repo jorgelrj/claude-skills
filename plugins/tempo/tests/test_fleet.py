@@ -2890,6 +2890,17 @@ class NoTaskFolderStates(Base):
                 self.assertEqual(self.look()[1]["status"], "STALLED")
                 self.assertEqual(self.rows(), [])
 
+    def test_a_task_the_store_cannot_read_is_named_as_a_task_not_as_a_state_file(self):
+        d = self.task("K-1")
+        state_seed.set_written(d, time.time() - 7200, events=True)
+        state_seed.break_state(d)
+        self.fresh("headless", quiet=True, ended=True)
+        tempo_fleet.update("K-1", task="T-001", task_dir=str(d))
+        got, rec = self.look()
+        self.assertEqual(rec["status"], "STALLED", rec["reason"])
+        self.assertIn(f"the state of the task in {d} cannot be read", rec["reason"])
+        self.assertNotIn("state.json", rec["reason"])
+
     # ---- after a resume
 
     def resumed(self):
@@ -3366,6 +3377,18 @@ class Watch(Base):
                 self.assertNotIn("A-1", third)
                 state_seed.mend_state(a)
                 shutil.rmtree(self.repo / ".tempo")
+
+    def test_a_list_gives_the_others_beside_a_task_that_cannot_be_read(self):
+        a = self.worker("A-1", "T-001")
+        self.worker("B-2", "T-002")
+        state_seed.break_state(a)
+        got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
+        self.assertIn("cannot be read", got["A-1"]["task_unreadable"])
+        self.assertNotIn("task_unreadable", got["B-2"])
+        self.assertTrue(got["B-2"]["task_next"])
+        out = self.fleet("status")
+        self.assertIn("A-1  ", out)
+        self.assertIn("B-2  ", out)
 
     def test_every_change_of_every_worker_is_one_event_and_an_answer_needs_no_rearm(self):
         a = self.worker("A-1", "T-001")

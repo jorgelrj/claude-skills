@@ -476,9 +476,11 @@ def unread_state(rec):
     unread = []
     tempo_state.tasks(rec["cwd"], unreadable=unread)
     for folder, _ in unread:
-        path = folder / "state.json"
+        path = folder / "state.json"  # an old file the store does not know, else the task itself is named
+        if not os.path.lexists(path):
+            path = folder
         try:
-            written = os.stat(path if os.path.lexists(path) else folder).st_mtime
+            written = os.stat(path).st_mtime
         except (OSError, ValueError):
             written = None
         if written is None or written >= rec["created"] - 1:
@@ -2350,8 +2352,11 @@ def no_answer(rec, e):
         return poll_seconds(rec)
     if rec["status"] in statuses and quiet > stall:
         if held:
-            why = (f"quiet for {int(stall // 60)} min and {e.path} cannot be read, so the worker is not ended; "
-                   f"fix or remove that file: {backend_of(rec).attach(rec)}")
+            old = Path(e.path).name == "state.json"
+            what, fix = (e.path, "fix or remove that file") if old else (f"the state of the task in {e.path}",
+                                                                        "see what `show` says of it")
+            why = (f"quiet for {int(stall // 60)} min and {what} cannot be read, so the worker is not ended; "
+                   f"{fix}: {backend_of(rec).attach(rec)}")
         else:
             why = (f"quiet for {int(stall // 60)} min and the {rec['backend']} backend does not answer; "
                    f"the session may still run: {backend_of(rec).attach(rec)}")
