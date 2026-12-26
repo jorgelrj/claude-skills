@@ -487,6 +487,19 @@ class Read(Case):
         self.assertEqual([p for p, _ in tempo_state.tasks(other)], [other / ".tempo" / "T-007"])
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_value_that_cannot_be_read_is_never_no_task(self):
+        self.made()
+        self.run_sql("UPDATE attrs SET value = '{' WHERE name = 'title'")
+        for call in (lambda: tempo_state.read(self.task),
+                     lambda: tempo_state.change(self.task, lambda st: self.fail("not read"))):
+            with self.assertRaisesRegex(tempo_state.StoreError, "cannot be read"):
+                call()
+        self.assertTrue(tempo_state.is_task(self.task))
+        self.assertIsNone(tempo_state.create(self.task, state()))  # nothing overwrites it
+        unread = []
+        self.assertEqual(tempo_state.tasks(self.repo, unreadable=unread), [])
+        self.assertEqual([p for p, _ in unread], [self.task])
+
     def test_only_no_such_file_is_no_task(self):
         self.task.parent.mkdir(parents=True)
         self.assertFalse(tempo_state.is_task(self.task))  # no folder

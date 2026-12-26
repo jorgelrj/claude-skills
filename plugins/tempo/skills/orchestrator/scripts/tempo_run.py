@@ -780,8 +780,8 @@ def main(argv=None):
         import tempo_state  # inside functions: it imports tempo_procs at the top
         try:
             tempo_procs.register(task, owner)
-        except tempo_state.StoreError as e:  # the run is wanted all the same
-            print(f"WARN: this run is not recorded with its task: {e}", file=sys.stderr)
+        except tempo_state.StoreError:  # the run is wanted all the same, as when its event cannot be added
+            pass
         tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy)
     env = tempo_procs.task_env(task, owner, run=run.name)
     w = tempo_os.spawn([sys.executable, os.path.abspath(__file__), "--worker", str(run)],
