@@ -1806,7 +1806,9 @@ def start(where, groups):
         world, lines = look(), []
         if world.tasks or world.records or world.sessions or world.unread or world.bad:
             lines, world = run(groups, where=where), look()
-        if not (world.tasks or world.records or world.sessions or world.unread):
+        # no store is made for this: a command that only reads, or is refused, writes nothing
+        if not (world.tasks or world.records or world.sessions or world.unread) \
+                and os.path.exists(tempo_db.location()["location"]):
             _mark_empty(_store(), groups)  # no later command looks for their old files again
         return lines, None
     holders = {h for h in map(_checkout_of, named) if h}

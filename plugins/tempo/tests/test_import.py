@@ -2085,6 +2085,13 @@ class FirstCommand(CommandLine):
         self.assertIn("IMPORTED: 1 task", self.cli("status", script="tempo_fleet.py", cwd=other).stdout)
         self.assertFalse((folder / "state.json").exists())
 
+    def test_a_command_that_finds_nothing_makes_no_store(self):
+        folder = self.repo / ".tempo" / "T-001"
+        folder.mkdir(parents=True)
+        self.cli("show", folder, code=1)
+        self.cli("status", script="tempo_fleet.py")
+        self.assertFalse(self.store.exists())
+
     def test_later_old_files_in_a_known_checkout_are_only_warned_about(self):
         self.old()
         self.cli("show", self.task)
@@ -2099,6 +2106,7 @@ class FirstCommand(CommandLine):
         folder = self.repo / ".tempo" / "T-001"
         folder.mkdir(parents=True)
         out = io.StringIO()
+        tempo_db.make(tempo_db.location())
         with contextlib.redirect_stdout(out):
             tempo_state.start_import(self.repo)
         self.assertEqual(out.getvalue(), "")
