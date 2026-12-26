@@ -839,6 +839,17 @@ def _from_desktop(pid, table):
     return False
 
 
+def _children(table):
+    """{pid: the pids of its children} of the processes of `table`, read by the parent's pid. A child counts only when
+    its parent is listed and it is no older: Windows keeps a dead parent's pid, and a later process reuses it."""
+    out = {}
+    for p in table.values():
+        parent = table.get(p["ppid"])
+        if parent and p["pid"] != p["ppid"] and p["age_s"] <= parent["age_s"]:
+            out.setdefault(p["ppid"], []).append(p["pid"])
+    return out
+
+
 def win_targets(table, rows, keep, paths=(), runs=()):
     """Windows: {pid: label} of a task's live processes, found without marks or process groups:
     - each ledger row's process (its PID, created at the row's start) and its descendants;
@@ -857,6 +868,7 @@ def win_targets(table, rows, keep, paths=(), runs=()):
     kids = {}
     for p in table.values():
         kids.setdefault(p["ppid"], []).append(p)
+    children = _children(table)
     out = {}
 
     def tree(pid, name):
@@ -866,7 +878,7 @@ def win_targets(table, rows, keep, paths=(), runs=()):
             if q in out or q in keep or q not in table or _users_app(table[q], table):
                 continue
             out[q] = name
-            stack += [c["pid"] for c in kids.get(q, ()) if c["pid"] != q and c["age_s"] <= table[q]["age_s"]]
+            stack += children.get(q, ())
 
     for r in rows:
         for pid, start in r.get("tree") or []:  # what note_trees wrote down while the row's process lived: exact
@@ -1037,19 +1049,22 @@ def _refused(a, what, error):
 
 def _stop_unrecorded(proc, row):
     """Stop the process just started, whose row could not be written, with its tree, after its --stop: none runs
-    unrecorded. Gives the pids that still run."""
+    unrecorded. Gives (the pids that still run, whether the processes could be listed)."""
     if row["stop"]:
         try:
             run_stop_cmd(row)
         except OSError:
             pass  # the process is stopped all the same
     try:
-        table = snapshot()
+        table, listed = snapshot(), True
     except (OSError, RuntimeError):
-        table = {}
+        table, listed = {}, False
+    # one that exited is not listed: what it started is no older than the time since it was started
+    table.setdefault(proc.pid, {"pid": proc.pid, "ppid": 0, "age_s": time.time() - row["started_at"] + 5})
+    children = _children(table)
     pids = [proc.pid]
     for pid in pids:  # it grows while it is walked
-        pids += [p["pid"] for p in table.values() if p["ppid"] == pid and p["pid"] not in pids]
+        pids += [p for p in children.get(pid, ()) if p not in pids]
     pids += [p["pid"] for p in table.values() if p.get("pgid") == proc.pid and p["pid"] not in pids]
     for pid in pids:
         tempo_os.kill(pid)
@@ -1061,7 +1076,7 @@ def _stop_unrecorded(proc, row):
             proc.wait(10)
         except subprocess.TimeoutExpired:
             pass
-    return ([proc.pid] if proc.poll() is None else []) + kill_all(pids[1:])
+    return ([proc.pid] if proc.poll() is None else []) + kill_all(pids[1:]), listed
 
 
 def start(a):
@@ -1097,8 +1112,10 @@ def start(a):
         rows[:] = [r for r in rows if not (r["label"] == slug and r.get("stopped"))] + [row]
     error = _record(d, add)
     if error:
-        left = _stop_unrecorded(proc, row)
+        left, listed = _stop_unrecorded(proc, row)
         still = f", still running: {' '.join(map(str, left))}" if left else ""
+        if not listed:
+            still += ", but the processes could not be listed, so what it started may still run"
         return _refused(a, f"its row could not be written, so pid {proc.pid} was stopped{still}", error)
     if a.ready:
         rx, end = re.compile(a.ready), time.monotonic() + a.max

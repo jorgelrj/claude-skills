@@ -570,6 +570,43 @@ class UnrecordedProcess(unittest.TestCase):
         self.assertEqual([self.gone(pid) for pid in pids], [True, True])
         self.assertTrue(self.stopped.exists())
 
+    def test_an_older_process_that_names_the_pid_as_its_parent_is_left(self):
+        def row(pid, ppid, age):
+            return pid, {"pid": pid, "ppid": ppid, "pgid": pid, "age_s": age, "command": "x"}
+
+        # 5001 ran before the new process: its parent ended, and the pid was used again
+        older, younger, grandchild = row(5001, 5000, 3600), row(5002, 5000, 0), row(5003, 5002, 0)
+        for table in (dict([row(5000, 1, 1), older, younger, grandchild]), dict([older, younger, grandchild])):
+            with self.subTest(listed=5000 in table):
+                proc = mock.Mock(pid=5000)
+                proc.poll.return_value = 0
+                with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                        mock.patch.object(tempo_os, "kill") as kill, \
+                        mock.patch.object(tempo_procs, "kill_all", return_value=[]) as rest:
+                    tempo_procs._stop_unrecorded(proc, {"stop": None, "started_at": time.time()})
+                self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [5000, 5002, 5003])
+                self.assertEqual(sorted(rest.call_args.args[0]), [5002, 5003])
+
+    def test_processes_that_cannot_be_listed_are_said_to_maybe_run(self):
+        def unlisted():
+            patch = mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table"))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        started, spawn = [], tempo_os.spawn
+
+        def spawned(*args, **kw):
+            started.append(spawn(*args, **kw))
+            self.addCleanup(tempo_os.kill, started[-1].pid, True, True)
+            return started[-1]
+
+        with mock.patch.object(tempo_os, "spawn", spawned):
+            said = self.run_main("start", "--task", str(self.task), "--label", "svc", "--", sys.executable, "-c",
+                                 "import time; time.sleep(120)", when=unlisted)
+        self.assertIn(f"pid {started[0].pid} was stopped", said)
+        self.assertIn("what it started may still run", said)
+        self.assertTrue(self.gone(started[0].pid))
+
     def test_adopt_stops_nothing(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=str(self.tmp))
         self.addCleanup(sleeper.wait)
