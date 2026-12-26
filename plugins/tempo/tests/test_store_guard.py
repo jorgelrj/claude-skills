@@ -241,10 +241,10 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_campaign.py": 1,
     "skills/orchestrator/scripts/tempo_dash.py": 3,
     "skills/orchestrator/scripts/tempo_fleet.py": 3,
-    "skills/orchestrator/scripts/tempo_import.py": 27,  # the one file that may read them: it moves them into the store
+    "skills/orchestrator/scripts/tempo_import.py": 25,  # the one file that may read them: it moves them into the store
     "skills/orchestrator/scripts/tempo_inv.py": 1,
     "skills/orchestrator/scripts/tempo_notify.py": 4,
-    "skills/orchestrator/scripts/tempo_procs.py": 8,
+    "skills/orchestrator/scripts/tempo_procs.py": 5,
     "skills/orchestrator/scripts/tempo_prompt.py": 1,
     "skills/orchestrator/scripts/tempo_stale.py": 1,
     "skills/orchestrator/scripts/tempo_state.py": 1,
