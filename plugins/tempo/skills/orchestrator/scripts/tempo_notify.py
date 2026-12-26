@@ -135,9 +135,13 @@ def read_json(path, default):
 
 
 def write_runner():
+    runner = ndir() / "runner.json"
     try:
-        write_json(ndir() / "runner.json", {"script": os.path.abspath(__file__), "python": sys.executable})
-    except OSError:
+        # until the tasks are imported the scheduled job keeps running the older notifier, which reads their old files
+        if runner.exists() and tempo_state.import_waits("tasks"):
+            return
+        write_json(runner, {"script": os.path.abspath(__file__), "python": sys.executable})
+    except (OSError, tempo_state.StoreError):
         pass
 
 
@@ -1037,7 +1041,8 @@ def result_text(res, notify):
 def record(c, step, channel, result, fin):
     """tempo_state.py notified (state.json and events.jsonl), and for a fleet task its log."""
     try:
-        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), "notified", str(c["dir"]),
+        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), "--no-import",
+                        "notified", str(c["dir"]),
                         "--seq", str(c["seq"]), "--step", step, "--channel", channel, "--result", result],
                        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                        env={**os.environ, "TEMPO_NOTIFY": "0"})

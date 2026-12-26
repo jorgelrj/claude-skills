@@ -75,8 +75,6 @@ class Base(unittest.TestCase):
         reg = tempo_procs.REGISTRY
         tempo_procs.REGISTRY = self.tmp / "cache" / "tasks"  # an empty registry, whatever the environment holds
         self.addCleanup(setattr, tempo_procs, "REGISTRY", reg)
-        self.addCleanup(setattr, tempo_procs, "SESSIONS", tempo_procs.SESSIONS)
-        tempo_procs.SESSIONS = self.tmp / "cache" / "sessions"
         tempo_dash.OWNED[0] = 0.0
         self.root = self.tmp / "root"
         self.root.mkdir()
@@ -1157,8 +1155,9 @@ class Owners(Base):
         state_seed.seed_session(parent, [d])
         state_seed.seed_session(plain, [d, nobody])  # runs, but is no Claude session
         state_seed.seed_session(ended, [nobody])
-        tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
-        (tempo_procs.SESSIONS / "4242.json").write_text("{not a list")  # an older TEMPO's, broken: nothing waits for it
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / "4242.json").write_text("{not a list")  # an older TEMPO's, broken: nothing waits for it
         self.claude(mine, parent, ended)
         self.serve()
         got = self.tasks()
@@ -1173,6 +1172,16 @@ class Owners(Base):
         self.assertEqual(self.tasks()["T-001"]["owners"], [])
         state_seed.seed_session(os.getpid(), [d])
         self.assertEqual(self.tasks()["T-001"]["owners"], [os.getpid()])
+
+    def test_a_task_whose_session_ended_is_said_to_have_none(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        state_seed.seed_session(os.getpid(), [d])
+        start = tempo_state.sessions()[0]["start"]
+        tempo_state.end_session(os.getpid(), start)
+        self.claude(os.getpid())
+        self.serve()
+        t = self.tasks()["T-001"]
+        self.assertEqual((t["owners"], t["alive"]), ([], False))
 
     def test_no_session_gives_an_empty_list(self):
         make_task(self.root / ".tempo" / "T-001")
@@ -1190,6 +1199,30 @@ class Owners(Base):
         r = script("tempo_dash.py", "list", "--json", "--lite", "--root", self.root, "--only-roots", cache=cache)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["tasks"][0]["owners"], [session.pid])
+
+
+class StoreEnv(Base):
+    def test_the_server_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        with mock.patch.dict(os.environ, {**kept, "TEMPO_TAG": "abc", "TEMPO_OWNER": "4"}), \
+                mock.patch.object(tempo_dash, "RECORD", self.tmp / "cache" / "dash.json"), \
+                mock.patch.object(tempo_dash, "answers", return_value=False), \
+                mock.patch.object(tempo_dash.tempo_os, "spawn") as spawn, \
+                contextlib.redirect_stderr(io.StringIO()):
+            spawn.return_value.poll.return_value = 1
+            self.assertEqual(tempo_dash.start(4399, []), 1)
+        args, env = spawn.call_args[0][0], spawn.call_args[1]["env"]
+        self.assertEqual(args[0], sys.executable)
+        self.assertEqual({k: env.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
+
+    def test_the_campaign_lines_start_no_import(self):
+        with mock.patch.object(tempo_dash.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            tempo_dash.campaigns_text(0)
+        self.assertEqual(run.call_args[1]["env"]["TEMPO_NO_IMPORT"], "1")
 
 
 class Unreadable(Base):

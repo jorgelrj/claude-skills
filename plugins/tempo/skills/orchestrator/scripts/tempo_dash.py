@@ -142,15 +142,16 @@ def owned():
     """({task folder: the pids of the live Claude sessions that registered it}, the folders any session registered).
     A resumed task has a new session, so the one that claimed it says nothing. The sessions are read at each call; the
     processes are listed once every 10 s, and again for a session that registered since."""
-    sessions = tempo_state.sessions()
-    seen = {(x["pid"], x["start"]) for x in sessions}
+    sessions = tempo_state.sessions(ended=True)  # an ended one still says that its task had a session
+    seen = {(x["pid"], x["start"]) for x in sessions if not x["ended"]}
     if time.time() - OWNED[0] > 10 or not seen <= OWNED[2]:
         OWNED[:] = [time.time(), tempo_procs.snapshot(), seen]
     table, live, known = OWNED[1], {}, set()
     for session in sessions:
         dirs, pid = set(session["dirs"]), session["pid"]
         known |= dirs
-        if tempo_procs.is_claude(pid, table) and tempo_procs.alive(pid, session["start"], table):
+        if not session["ended"] and tempo_procs.is_claude(pid, table) \
+                and tempo_procs.alive(pid, session["start"], table):
             for d in dirs:
                 live.setdefault(d, set()).add(pid)
     return live, known
@@ -550,6 +551,7 @@ def campaigns_text(hours=24):
     if not CAMPAIGN_SCRIPT.is_file():
         return "CAMPAIGN: none (tempo_campaign.py is missing)", 0
     r = subprocess.run([sys.executable, str(CAMPAIGN_SCRIPT), "status", "--hours", f"{hours:g}"], capture_output=True,
+                       env={**os.environ, "TEMPO_NO_IMPORT": "1"},
                        text=True, stdin=subprocess.DEVNULL)
     return (r.stdout + r.stderr).rstrip("\n"), r.returncode
 
@@ -750,8 +752,8 @@ def start(port, roots, hosts=()):
         return 1
     RECORD.parent.mkdir(parents=True, exist_ok=True)
     # No TEMPO_TAG, TEMPO_OWNER, TEMPO_SVC or TEMPO_RUN: the server is no task's process, so no teardown or
-    # SessionEnd hook stops it. TEMPO_CACHE stays, so it reads the registry this command wrote its record to.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_") or k == "TEMPO_CACHE"}
+    # SessionEnd hook stops it. The variables of the store stay, so it reads the store this command reads.
+    env = tempo_procs.child_env()
     roots = [str(Path(r).resolve()) for r in roots]
     args = [sys.executable, os.path.abspath(__file__), "serve", "--port", str(port)] + (["--root"] + roots if roots else []) + \
         [x for h in hosts for x in ("--allow-host", h)]

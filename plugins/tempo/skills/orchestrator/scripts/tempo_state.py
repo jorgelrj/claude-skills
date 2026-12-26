@@ -2,7 +2,8 @@
 """TEMPO task state: the only access to the control state of a task.
 
 The state lives in the store (tempo_db.py); `show` renders it in the layout of the state template. No state.json,
-state.md or events.jsonl is written: old files that are not imported yet make a command exit 4 with NOT IMPORTED.
+state.md or events.jsonl is written. A command first imports the old files that wait; `watch`, `db` and a call with
+the private option `--no-import` do not, and old files not imported yet make those exit 4 with NOT IMPORTED.
 Every command that changes state also adds one event, the history tempo_dash.py shows.
 A command changes a task in one transaction of the store, so parallel commands never lose a change. What is slow (git,
 `ps`, config and `gh` calls) is read before it, and read again when the task changed meanwhile.
@@ -1834,6 +1835,32 @@ def _delete(db, table, where):
 
 # ---------- what is not imported, and what is gone ----------
 
+def start_import(where=None):
+    """Import the old files that wait, before a command does anything else: `where` is the task folder or checkout the
+    command names. An import prints its lines; old files written since are only warned about. A live older process ends
+    the command with exit 4, a mismatch with exit 5."""
+    import tempo_import  # inside: it imports this module at the top
+    try:
+        lines, warning = tempo_import.start(where, [g for g in tempo_import.GROUPS if g in STORE_GROUPS])
+    except tempo_import.Stopped as e:
+        print("\n".join(map(tempo_db.shown, e.lines)), file=sys.stderr)
+        raise SystemExit(e.code) from e
+    except OSError as e:
+        raise StoreError(str(e)) from e
+    for line in lines:
+        print(line)
+    if warning:  # not on stdout: a command's output may be read as JSON
+        print(warning, file=sys.stderr)
+    sys.stdout.flush()
+
+
+def import_waits(group):
+    """Whether the group's old files wait for their import."""
+    if group not in STORE_GROUPS:
+        return False
+    import tempo_import
+    return tempo_import.pending(group)
+
 def _require_import(folder=None):
     """The one place that raises NotImported for the tasks group: while its old files wait for the import, or, with
     `folder`, for a folder that holds old files and that the store does not know."""
@@ -2832,19 +2859,42 @@ def change_procs(dir, fn):
     return rows
 
 
-def sessions():
+def sessions(ended=False):
     """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
-    with tempo_procs.alive(pid, start, tempo_procs.start_table([pid]))."""
+    with tempo_procs.alive(pid, start, tempo_procs.start_table([pid])). With `ended`, the ended ones too, and each row
+    has "ended": whether it is one."""
     _require_import()
     out = []
     with _backend().read() as db:
-        for s in db.all("SELECT uid, pid, start_token, plugin_version, level FROM sessions "
-                        "WHERE machine_id = ? AND ended_at IS NULL ORDER BY pid", (_machine(db),)):
+        for s in db.all("SELECT uid, pid, start_token, plugin_version, level, ended_at FROM sessions "
+                        "WHERE machine_id = ? ORDER BY pid", (_machine(db),)):
+            if s["ended_at"] and not ended:
+                continue
             found = db.all(_TASK_ROW + "JOIN session_tasks s ON s.task_uid = t.uid WHERE s.session_uid = ? "
                            "AND t.replaced_at IS NULL ORDER BY s.updated_at", (s["uid"],))
             out.append({"pid": s["pid"], "start": s["start_token"], "version": s["plugin_version"],
                         "level": s["level"], "dirs": [str(_folder_of(r)) for r in found]})
+            if ended:
+                out[-1]["ended"] = bool(s["ended_at"])
     return out
+
+
+def end_session(owner, start):
+    """Set `ended_at` on the row of this machine's session with the pid `owner` and the start token `start`; nothing when
+    there is none or it is ended already. It waits 1 s for a busy store: the session-end hook calls it."""
+    backend = tempo_db.open_backend(tempo_db.location(), 1)
+
+    def running(db):
+        rows = db.all("SELECT uid, start_token FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",
+                      (_machine(db), owner))
+        return [s["uid"] for s in rows if s["start_token"] == start]
+
+    with backend.read() as db:
+        if not running(db):
+            return
+    with backend.write() as db:
+        for uid in running(db):
+            _update(db, "sessions", {"uid": uid}, {"ended_at": _stamp()})
 
 
 def _plugin_version():
@@ -3539,7 +3589,36 @@ def _incomplete(left_out):
     return tempo_db.shown(f"INCOMPLETE: left out: {count}: {', '.join(named)}")
 
 
+def _marked_in(file):
+    """The groups the export `file` records as imported; none when it cannot be read as one."""
+    found = set()
+    try:
+        with open(file, encoding="utf-8") as f:
+            for line in f:
+                value = json.loads(line)
+                if value.get("table") == "imports":
+                    found.add(value["row"]["import_group"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+    return found
+
+
+def _refuse_waiting(marked=()):
+    """`db new`, `db load` and `db export` wait for the import (AC-21). A store that is lost or damaged cannot say what
+    it has imported: these commands are the way on from it. `marked`: the groups an export to load records as imported,
+    as it does after a `db new` for a damaged store."""
+    import tempo_import
+    try:
+        for group in (g for g in tempo_import.GROUPS if g in STORE_GROUPS and g not in marked):
+            count = tempo_import.waiting(group)
+            if count:
+                raise _not_imported(f"{group}, {count} old files")
+    except (tempo_db.Lost, tempo_db.Damaged):
+        pass
+
+
 def db_export(a):
+    _refuse_waiting()
     store = _backend()
     try:
         found = tempo_db.header(store) if a.partial else store.status()
@@ -3881,6 +3960,7 @@ def _replace_row(db, table, key, row):
 
 
 def db_load(a):
+    _refuse_waiting(_marked_in(a.file))
     store = _backend()
     given_up = False  # the file at the default place leads nowhere, and is moved aside once the export is accepted
     try:
@@ -3934,6 +4014,7 @@ def _move_aside():
 
 
 def db_new(a):
+    _refuse_waiting()
     try:
         found = _backend().status()
         if found["exists"]:
@@ -4028,6 +4109,9 @@ def db_command(a):
     except _Stop as e:
         refused(e)
         return e.code
+    except NotImported as e:
+        refused(f"NOT IMPORTED: {e}")
+        return 4
     except StoreError as e:
         refused(f"REFUSED: {e}")
         return 5
@@ -4035,8 +4119,12 @@ def db_command(a):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    importing = argv[:1] != ["--no-import"]  # private: for the scripts that never start the import
+    if not importing:
+        del argv[0]
     try:
-        return _run(argv)
+        return _run(argv, importing)
     except NotImported as e:
         print(f"NOT IMPORTED: {e}", file=sys.stderr)
         return 4
@@ -4048,7 +4136,7 @@ def main(argv=None):
 def _said(error, argv):
     """The refusal of a task's command whose write could not get the store's lock in time (AC-4)."""
     cause = error.__cause__
-    if (argv if argv is not None else sys.argv[1:])[:1] != ["db"] and type(cause).__module__ == "sqlite3" \
+    if argv[:1] != ["db"] and type(cause).__module__ == "sqlite3" \
             and tempo_db._busy(cause):
         return f"the TEMPO database {tempo_db.shown(tempo_db.location()['location'])} is busy"
     return str(error)
@@ -4727,7 +4815,7 @@ def _command(a, d):
     return 0
 
 
-def _run(argv):
+def _run(argv, importing):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
     cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
@@ -4828,6 +4916,8 @@ def _run(argv):
     if a.cmd == "db":
         return db_command(a)
     d = Path(a.dir)
+    if importing and a.cmd != "watch":
+        start_import(d)
     if a.cmd == "claim":
         owner = tempo_procs.find_owner()
         tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)

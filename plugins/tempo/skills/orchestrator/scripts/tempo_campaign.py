@@ -371,7 +371,8 @@ def fleet(*args, timeout=110, env=None):
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout,
-                              env={**os.environ, "TEMPO_CLAIM": "0", **(env or {}), "TEMPO_FLEET_SCOPE": "all"})
+                              env={**os.environ, "TEMPO_CLAIM": "0", **(env or {}), "TEMPO_FLEET_SCOPE": "all",
+                                   "TEMPO_NO_IMPORT": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     finally:
@@ -3706,13 +3707,13 @@ def end_task(d, pr=None):
     st = read_state(d) or {}
     for args in (["wait", d, "--clear"], ["set", d, *(["--pr", pr] if pr else []), "--stage", "DONE"]):
         try:
-            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), *args], stdin=subprocess.DEVNULL,
+            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", *args], stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:
             return str(e)
         if r.returncode != 0:
             if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): its merge wait stands again
-                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "wait", d, st["waiting"]],
+                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "wait", d, st["waiting"]],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
             return last_line(r)
     return None
@@ -4658,6 +4659,14 @@ def main(argv=None):
     for name in ("text", "words"):
         if hasattr(a, name):
             setattr(a, name, (getattr(a, name) or []) + tail)
+    # set by a script that never starts the import
+    imported = os.environ.pop("TEMPO_NO_IMPORT", None)
+    if not a.cmd.startswith("_") and not imported:
+        try:
+            tempo_state.start_import(getattr(a, "repo", None))
+        except tempo_state.StoreError as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
     if a.cmd == "_supervise":
         return supervise(a.id)
     cmds = {"check": cmd_check, "start": cmd_start, "status": cmd_status, "pause": cmd_pause, "resume": cmd_resume,

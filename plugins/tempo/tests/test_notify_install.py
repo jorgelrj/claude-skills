@@ -243,6 +243,17 @@ class Launchd(Base):
         self.assertNotIn("WARN: notify.", r.stdout)
 
 
+class BakedEnv(Base):
+    def test_the_job_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.cache), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        r = self.cli("install", "--scheduler", "launchd", env=kept)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = plistlib.loads(self.plist().read_bytes())["EnvironmentVariables"]
+        self.assertEqual({k: e.get(k) for k in kept}, kept)
+
+
 class Destinations(Base):
     def project(self, name, dest=None):
         d = self.tmp / name

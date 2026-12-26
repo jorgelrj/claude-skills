@@ -197,7 +197,6 @@ class Base(unittest.TestCase):
         self.slept = 0.0  # time the fake machine spent asleep: the wall clock runs ahead of the monotonic one
         for p in (mock.patch.dict(os.environ, self.env, clear=True),
                   mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"),
-                  mock.patch.object(tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions"),
                   mock.patch.object(tc, "now", lambda: self.clock),
                   mock.patch.object(tc, "monotonic", lambda: self.clock - self.slept),
                   mock.patch.object(tc, "resolve_config", lambda repo: (tc.merge_settings(self.settings), self.cap)),

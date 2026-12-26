@@ -808,7 +808,7 @@ def worker_argv(rec, message, headless):
 
 def worker_env(rec, headless):
     env = {"TEMPO_FLEET": rec["key"], "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
-    for k in ("CLAUDE_CONFIG_DIR", "TEMPO_CACHE"):  # the worker's status line keeps its usage reading in this cache
+    for k in ("CLAUDE_CONFIG_DIR", *tempo_procs.STORE_ENV):  # the worker's commands and status line use this store
         if os.environ.get(k):
             env[k] = os.environ[k]
     if headless:
@@ -3496,7 +3496,7 @@ def stop_one(key):
                     f"({backend_of(rec).attach(rec)}, then exit)")
     st = task_state(rec)
     if st and st.get("status") not in TASK_ENDED:
-        r = run([sys.executable, str(STATE_PY), "set", rec["task_dir"], "--status", "ABORTED",
+        r = run([sys.executable, str(STATE_PY), "--no-import", "set", rec["task_dir"], "--status", "ABORTED",
                  "--next", "Stopped by tempo_fleet stop; /tempo:resume to continue"], timeout=120)
         if r.returncode != 0:
             note += f"; tempo_state set failed: {(r.stderr or r.stdout).strip()[:200]}"
@@ -3627,6 +3627,14 @@ def main(argv=None):
             setattr(a, name, (getattr(a, name) or []) + tail)
     global SCOPE
     SCOPE = os.environ.pop("TEMPO_FLEET_SCOPE", None)  # before anything is spawned: no supervisor or worker has it
+    # set by a script that never starts the import, or whose own command did already
+    imported = os.environ.pop("TEMPO_NO_IMPORT", None)
+    if not a.cmd.startswith("_") and not imported:
+        try:
+            tempo_state.start_import(getattr(a, "repo", None))
+        except tempo_state.StoreError as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
     if a.cmd == "_supervise":
         return supervise(a.key)
     if a.cmd == "_exec":

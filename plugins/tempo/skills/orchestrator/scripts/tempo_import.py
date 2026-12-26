@@ -111,6 +111,38 @@ def _scoped():
     return bool(os.environ.get("TEMPO_CACHE"))
 
 
+_NAMED = []  # the checkouts a command names: looked at beside the ones the store knows
+
+
+@contextlib.contextmanager
+def _naming(where):
+    """While this lasts, a scan also looks at the checkout of `where`."""
+    holder = where and _checkout_of(where)
+    _NAMED.extend([str(holder)] if holder else [])
+    try:
+        yield
+    finally:
+        _NAMED.clear()
+
+
+def _checkout_of(path):
+    """The folder at or above `path` that holds `.tempo/`, None for none."""
+    here = Path(os.path.abspath(os.path.expanduser(path)))
+    return next((p for p in (here, *here.parents) if p.name != ".tempo" and _there(p / ".tempo")), None)
+
+
+def _any_old(holder):
+    """Whether a folder in the checkout's `.tempo/`, an archived one too, holds old task files."""
+    for top in (holder / ".tempo", holder / ".tempo" / "archive"):
+        try:
+            names = os.listdir(top)
+        except OSError:
+            continue
+        if any(_there(top / name) is not False and holds_old(top / name) for name in names if name != "archive"):
+            return True
+    return False
+
+
 def holds_old(dir):
     """Whether the folder holds old task files. A folder that may not be entered counts as one that does."""
     for name in DATA:
@@ -613,6 +645,7 @@ def _scan(checkouts, skip):
     folders its records name are read."""
     world, cache, scoped = _World(), _cache(), _scoped()
     world.skip = skip
+    checkouts = [*checkouts, *_NAMED]
     named = []  # (folder, whether a registry record or a session names it)
 
     def unread(path, error):
@@ -633,7 +666,7 @@ def _scan(checkouts, skip):
         world.records.append(_Listed(path, value, found))
         named.append((value["dir"], True))
     # one that cannot be listed gives none here: _waits(), which every change asks first, refuses it
-    for path in _listed(tempo_procs.SESSIONS, unlisted):
+    for path in _listed(cache / "sessions", unlisted):
         if not path.stem.isdigit():
             continue
         found = _File(path)
@@ -836,7 +869,7 @@ def _waits(world, left=()):
     session file and the processes cannot be listed."""
     found = []
     try:
-        for path in _listed(tempo_procs.SESSIONS):
+        for path in _listed(_cache() / "sessions"):
             if path.stem.isdigit():
                 found.append((path, None))
         if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
@@ -1323,6 +1356,47 @@ def _fill_backup(part, files):
         tempo_os.flush(out.fileno())
 
 
+# ---------- notify/runner.json ----------
+
+def _runner():
+    return _cache() / "notify" / "runner.json"
+
+
+def _notifier():
+    return str(Path(tempo_state.__file__).resolve().with_name("tempo_notify.py"))
+
+
+def _old_runner():
+    """runner.json as it was read, when there is one that does not name this version's notifier; else None. The scheduled
+    job runs the script it names."""
+    path = _runner()
+    if not os.path.isfile(path):
+        return None
+    found = _File(path)
+    if not found.error:
+        value, why = _json_file(found, dict, "object")
+        if not why and value.get("script") == _notifier():
+            return None
+    return found
+
+
+def _runner_backup(group):
+    """The files the Backup of `group` holds beside those it deletes: runner.json, which the import of the tasks
+    changes. It is never recorded as an old file, so nothing deletes it."""
+    found = _old_runner() if group == "tasks" else None
+    return [found] if found and not found.error else []
+
+
+def _point_runner():
+    """Point runner.json to this version, when there is one: the older notifier cannot read what is in the store."""
+    found = _old_runner()
+    if not found:
+        return
+    if found.error:
+        raise StoreError(found.error)
+    tempo_procs._write(_runner(), json.dumps({"script": _notifier(), "python": sys.executable}) + "\n")
+
+
 # ---------- recording ----------
 
 def _record_file(db, known, group, path, hash_, state, backup=None, why=None):
@@ -1414,7 +1488,7 @@ def _check_backups(store, group, rows, lines):
             continue
         try:
             with store.write() as db:
-                backup = _write_backup(Path(db._path).parent, group, files)
+                backup = _write_backup(Path(db._path).parent, group, files + _runner_backup(group))
                 known = _known(db, group)
                 for row in still:
                     _record_file(db, known, group, row["path"], row["hash"], "imported", backup)
@@ -1540,6 +1614,13 @@ def _finish(store, group, lines):
                      f"{e.strerror or e}")
         return
     _at("flushed")
+    if group == "tasks":
+        try:
+            _point_runner()  # before the first delete
+        except (StoreError, OSError) as e:
+            lines.append(f"WARN: {_shown(_runner())}: it cannot be pointed to this version, so the old files are kept: "
+                         f"{_shown(e)}")
+            return
     wanted = {r["path"] for r in good}
     for name, held in ready.items():
         held = [current[r["path"]] for r in held if r["path"] in wanted]
@@ -1603,7 +1684,8 @@ def _import_group(store, group, skip, lines, held):
                 if result.mismatches:
                     raise Stopped(_mismatch_lines(result.mismatches))
                 known = _known(db, group)
-                backup = _write_backup(Path(db._path).parent, group, result.files) if result.files else None
+                backup = _write_backup(Path(db._path).parent, group, result.files + _runner_backup(group)) \
+                    if result.files else None
                 for found in result.files:
                     _record_file(db, known, group, str(found.path), found.hash, "imported", backup)
                 for path, (hash_, why) in result.skipped.items():
@@ -1639,7 +1721,7 @@ def _store(**limit):
     return tempo_db.open_backend(tempo_db.location(), **limit)
 
 
-def waiting(group):
+def waiting(group, where=None):
     """The number of old files of a group that wait for its import: 0 once the group is marked imported, and for a group
     this version has no import for. One of them per task folder's file, record and session file, and one per place that
     cannot be read. A lock file alone is none."""
@@ -1649,7 +1731,8 @@ def waiting(group):
         if group in _imported(db):
             return 0
         checkouts = _checkouts(db)
-    world = _scan(checkouts, set())
+    with _naming(where):
+        world = _scan(checkouts, set())
     files = sum(len([name for name in task.files if name in DATA]) for task in world.tasks)
     return files + len(world.records) + len(world.sessions) + world.unread
 
@@ -1692,10 +1775,61 @@ def _dry_run(groups, skip):
     return lines
 
 
-def run(groups=None, skip=(), dry_run=False):
+def _mark_empty(store, groups):
+    """Mark the groups for which nothing is left, so that no later command looks for their old files again."""
+    with store.read() as db:
+        missing = [g for g in groups if g not in _imported(db)]
+    if missing:
+        with store.write() as db:
+            for group in missing:
+                _mark_group(db, group)
+
+
+def start(where, groups):
+    """What a command does before its own work, for the groups `groups`: (the lines of an import, the warning about old
+    files or None). `where`: the task folder or checkout the command names. Once every group is imported this reads
+    table `imports` and looks at the checkouts of `where` and of the working folder."""
+    if not groups:
+        return [], None
+    with _store().read() as db:
+        imported, checkouts = _imported(db), _checkouts(db)
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = None
+    named = [x for x in (where, here) if x is not None]
+    if any(g not in imported for g in groups):
+        def look():
+            with _naming(where):
+                return _scan(checkouts, set())
+
+        world, lines = look(), []
+        if world.tasks or world.records or world.sessions or world.unread or world.bad:
+            lines, world = run(groups, where=where), look()
+        if not (world.tasks or world.records or world.sessions or world.unread):
+            _mark_empty(_store(), groups)  # no later command looks for their old files again
+        return lines, None
+    holders = {h for h in map(_checkout_of, named) if h}
+    old = [h for h in holders if _any_old(h)]
+    if not old:
+        return [], None
+    known = {os.path.realpath(x) for x in checkouts}
+    if not _scoped() and any(os.path.realpath(h) not in known for h in old):  # a checkout no import has seen
+        lines = run(groups, where=where)
+        return ([] if lines == ["IMPORTED: nothing", *_not_compared()] else lines), None
+    with _naming(where):
+        return [], old_files_warning()
+
+
+def run(groups=None, skip=(), dry_run=False, where=None):
     """Import the groups' old files into the active store and give the lines to print. With `dry_run` nothing is
-    changed: it compares and lists. Raises Stopped, ImportWaits for a live older process, or StoreError."""
-    skip = _resolved(skip)
+    changed: it compares and lists. `where`: a task folder or checkout whose checkout is looked at too. Raises Stopped,
+    ImportWaits for a live older process, or StoreError."""
+    with _naming(where):
+        return _import(groups, _resolved(skip), dry_run)
+
+
+def _import(groups, skip, dry_run):
     groups = [g for g in GROUPS if groups is None or g in groups]
     if dry_run:
         return _dry_run(groups, skip)

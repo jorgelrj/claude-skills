@@ -18,8 +18,8 @@ answers, else cron; anywhere else `install` refuses, writes nothing and prints `
 
 The job runs `<python> <cache>/notify/tick.py`. The shim reads <cache>/notify/runner.json (rewritten by every notifier run), so
 a plugin update does not break the job; it falls back to the path baked at install and logs `runner: <path> missing`.
-The job env holds PATH, HOME and, when set at install, TEMPO_CACHE, TEMPO_NOTIFY_FILE, TEMPO_PUSHOVER_API, TEMPO_SLACK_API and
-TEMPO_NOTIFY_NOW and XDG_CONFIG_HOME. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
+The job env holds PATH, HOME and, when set at install, TEMPO_CACHE, TEMPO_MACHINE_FILE, TEMPO_LOCK_DIR,
+TEMPO_CHECKOUT_STORE, XDG_CONFIG_HOME, TEMPO_NOTIFY_FILE, TEMPO_PUSHOVER_API, TEMPO_SLACK_API and TEMPO_NOTIFY_NOW. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
 """
 import argparse
 import datetime as dt
@@ -40,8 +40,8 @@ LABEL = "tempo.notify"
 UNIT = "tempo-notify"
 CRON_MARK = "# tempo-notify"
 SCHEDULERS = ("launchd", "systemd", "cron")
-BAKED_ENV = ("TEMPO_CACHE", "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW",
-             "XDG_CONFIG_HOME")
+BAKED_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME",
+             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW")
 SECRET_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN")
 NO_CRONTAB_CMD = "(exit 127)"
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tempo_notify.py")

@@ -2765,8 +2765,7 @@ class DropTest(Base):
         import tempo_state
         with mock.patch.object(tempo_state, "start_notifier") as notifier, \
                 mock.patch.object(tempo_state, "teardown") as teardown, \
-                mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(tempo_state.tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions"):
+                mock.patch.dict(os.environ, self.env):
             code = tempo_state.main(["drop", str(self.d), *args])
         return code, notifier, teardown
 

@@ -94,7 +94,6 @@ import tempo_os  # noqa: E402
 HOME_CACHE = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "scripts" / "tempo_config.py"
 REGISTRY = HOME_CACHE / "tasks"
-SESSIONS = HOME_CACHE / "sessions"
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 TAG_RE = re.compile(r"\bTEMPO_TAG=([0-9a-f]{12})\b")
 OWNER_RE = re.compile(r"\bTEMPO_OWNER=(\d+)\b")
@@ -551,6 +550,15 @@ def registry():
     return {tag(d): str(d) for d in [*tempo_state.folders(), *(folder for folder, _ in unread)]}
 
 
+# the variables that say which store a process opens: every process TEMPO starts gets the ones its starter has
+STORE_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME")
+
+
+def child_env():
+    """The environment of a process that belongs to no task: no TEMPO variable but those of the store."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_") or k in STORE_ENV}
+
+
 def task_env(task_dir, owner=None, **extra):
     env = dict(os.environ)
     env["TEMPO_TAG"] = tag(task_dir) if task_dir else env.get("TEMPO_TAG", "")
@@ -979,7 +987,7 @@ def start(a):
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     if _no_task(d):
-        return 2
+        return 1
     owner = find_owner()
     register(d, owner)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
@@ -1026,7 +1034,7 @@ def adopt(a):
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
     if _no_task(d):
-        return 2
+        return 1
     owner = find_owner(); register(d, owner)
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
@@ -1230,10 +1238,10 @@ def session_end():
         job.write_text(json.dumps({"pids": pids, "stops": stops, "dirs": dirs, "owner": owner}), encoding="utf-8")
         tempo_os.spawn([sys.executable, os.path.abspath(__file__), "reap-job", str(job)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       env={k: v for k, v in os.environ.items() if not k.startswith("TEMPO_")})
-    try:
-        (SESSIONS / f"{owner}.json").unlink()
-    except OSError:
+                       env=child_env())
+    try:  # the row stays: the same process can go on, and its next register opens it again
+        tempo_state.end_session(owner, table.get(owner, {}).get("start"))
+    except (tempo_state.StoreError, OSError):
         pass
     return 0
 

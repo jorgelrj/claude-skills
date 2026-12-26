@@ -348,8 +348,7 @@ class Base(unittest.TestCase):
         os.chdir(self.repo)
         # in this process too: the module functions read the registry and run the fakes
         for p in (mock.patch.dict(os.environ, self.env, clear=True),
-                  mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"),
-                  mock.patch.object(tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions")):
+                  mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache")):
             p.start()
             self.addCleanup(p.stop)
         # after the patches, so it runs before they stop: while the registry is still this test's (#222)
@@ -3089,6 +3088,18 @@ class NoTaskFolderStates(Base):
         self.worker(began="FAILED", fields={"reason": "tests fail"})
         self.assertEqual(self.cli("stop", "K-1").strip(), "STOP: K-1 already FAILED")
         self.assertEqual(self.hc()["terms"]["t1"]["state"], "live")
+
+
+class WorkerEnv(Base):
+    def test_a_worker_gets_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        rec = {"key": "K-1", "fleet": {}}
+        for headless in (True, False):
+            with self.subTest(headless=headless), mock.patch.dict(os.environ, kept):
+                env = tempo_fleet.worker_env(rec, headless=headless)
+                self.assertEqual({k: env.get(k) for k in kept}, kept)
 
 
 class StoreBusy(Base):

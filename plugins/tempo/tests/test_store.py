@@ -523,8 +523,7 @@ class Waiting(Case):
     def setUp(self):
         super().setUp()
         self.cache = self.tmp / "cache"
-        for name, path in (("HOME_CACHE", self.cache), ("REGISTRY", self.cache / "tasks"),
-                           ("SESSIONS", self.cache / "sessions")):
+        for name, path in (("HOME_CACHE", self.cache), ("REGISTRY", self.cache / "tasks")):
             patch = mock.patch.object(tempo_procs, name, path)
             patch.start()
             self.addCleanup(patch.stop)

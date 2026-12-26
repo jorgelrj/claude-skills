@@ -166,7 +166,7 @@ class NoTask(unittest.TestCase):
                      ["adopt", "--task", str(d), "--label", "db", "--stop", "true"]):
             with self.subTest(args[0]), mock.patch.object(tempo_procs.tempo_os, "spawn") as spawn, \
                     contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(tempo_procs.main(args), 2)
+                self.assertEqual(tempo_procs.main(args), 1)
                 spawn.assert_not_called()
                 self.assertEqual(err.getvalue(), f"tempo_procs: refusing: {d.as_posix()} is no task, so nothing is started "
                                                  "or adopted there\n")
@@ -202,6 +202,31 @@ class Children(unittest.TestCase):
 
 
 class SessionEnd(unittest.TestCase):
+    def ending(self):
+        case = Ending()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def test_the_row_is_marked_ended_and_stays(self):
+        case = self.ending()
+        [before] = case.rows()
+        case.ended()
+        [after] = case.rows()
+        self.assertEqual((after["uid"], after["pid"], before["ended_at"]), (before["uid"], 4242, None))
+        self.assertTrue(after["ended_at"])
+        self.assertEqual(tempo_state.sessions(), [])
+        case.ended()  # once ended, it stays as it is
+        self.assertEqual(case.rows(), [after])
+
+    def test_the_same_process_can_register_again(self):
+        case = self.ending()
+        case.ended()
+        tempo_state.register(case.task, 4242)
+        [row] = case.rows()
+        self.assertIsNone(row["ended_at"])
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(case.task)]])
+
     def test_only_the_ending_session_s_rows_are_marked_stopped(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -211,8 +236,7 @@ class SessionEnd(unittest.TestCase):
         tempo_procs.save_ledger(d, [{"label": "mine", "owner": 4242, "stop": "true"}, {"label": "theirs", "owner": 77, "stop": "true"}])
         state_seed.seed_session(4242, [d], cache=tmp)
         table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", "TEMPO_OWNER=77")}
-        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
-                mock.patch.object(tempo_procs, "snapshot", return_value=table), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "snapshot", return_value=table), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
                 mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
             self.assertEqual(tempo_procs.session_end(), 0)
         job = Path(popen.call_args[0][0][-1])
@@ -220,6 +244,45 @@ class SessionEnd(unittest.TestCase):
         tempo_procs.reap_job(job)
         self.assertEqual([(r["label"], "stopped" in r) for r in tempo_procs.load_ledger(d)], [("mine", True), ("theirs", False)])
         self.assertFalse(job.exists())
+
+
+class Ending(unittest.TestCase):
+    """A task with the session 4242, whose session-end hook runs here."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.task = self.tmp / "repo" / ".tempo" / "T-001"
+        task(self.task)
+        state_seed.seed_session(4242, [self.task], cache=self.tmp)
+
+    def ended(self, table=None, **env):
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=table or {}), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242", **env}), \
+                mock.patch.object(tempo_procs.tempo_os, "spawn") as spawn:
+            self.assertEqual(tempo_procs.session_end(), 0)
+        return spawn
+
+    def rows(self):
+        with tempo_state._backend().read() as db:
+            return db.all("SELECT uid, pid, ended_at FROM sessions")
+
+
+class StoreEnv(Ending):
+    def test_the_reaper_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        mine = {"pid": 7, "ppid": 1, "pgid": 7, "rss_kb": 0, "uid": 0, "age_s": 0, "start": "x",
+                "command": "sleep 9", "env": "TEMPO_OWNER=4242"}
+        spawn = self.ended({7: mine}, TEMPO_TAG="abc", TEMPO_RUN="r1", **kept)
+        args, env = spawn.call_args[0][0], spawn.call_args[1]["env"]
+        self.assertEqual(args[0], sys.executable)
+        self.assertEqual({k: env.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
 
 
 class SessionEndOnAStoreThatFails(unittest.TestCase):
@@ -244,7 +307,7 @@ class SessionEndOnAStoreThatFails(unittest.TestCase):
         self.failing = mock.patch.object(tempo_state, "procs", rows)
 
     def ended(self):
-        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), mock.patch.object(tempo_procs, "SESSIONS", self.tmp / "sessions"), \
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), \
                 mock.patch.object(tempo_procs, "snapshot", return_value={}), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
                 mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), mock.patch.object(tempo_procs.tempo_os, "spawn"):
             return tempo_procs.session_end()
@@ -339,8 +402,7 @@ class StopOrder(unittest.TestCase):
             r.pop("stopped")
         tempo_procs.save_ledger(d, rows)
         state_seed.seed_session(4242, [d], cache=tmp)
-        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
-                mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
                 mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
                 mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
             tempo_procs.session_end()
