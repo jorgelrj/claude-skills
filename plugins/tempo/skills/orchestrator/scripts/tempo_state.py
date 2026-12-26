@@ -454,13 +454,20 @@ def print_pause_line(d, st):
               f"their results and the Next action, then run `pause {parks_in(d, st).as_posix()}` (orchestrator 2.5.1)")
 
 
+def archived(folder):
+    """Whether `folder` lies in a .tempo/archive/. A walk over a task's children leaves such a child out: it was put
+    away. Its parent's link follows it there, so `read` still finds it."""
+    parts = Path(folder).resolve().parts
+    return (".tempo", "archive") in zip(parts, parts[1:-1])
+
+
 def live_children(st, path="", seen=None):
     """(name by path as `a/S-1`, folder, state or None) of each child at every level that is not dropped, nor under
     a dropped one; a folder is listed once."""
     seen = set() if seen is None else seen
     out = []
     for name, c in (st.get("children") or {}).items():
-        if c.get("dropped") or not c.get("folder"):
+        if c.get("dropped") or not c.get("folder") or archived(c["folder"]):
             continue
         folder = Path(c["folder"]).resolve()
         if folder in seen:
@@ -4289,7 +4296,8 @@ def _drop_checks(a, d, st):
         return drop_refusal("already DROPPED")
     if a.expect and st["status"] != a.expect:
         return drop_refusal(f"status changed to {st['status']}")
-    kids = {k: c["folder"] for k, c in (st.get("children") or {}).items() if c.get("folder")}
+    kids = {k: c["folder"] for k, c in (st.get("children") or {}).items()
+            if c.get("folder") and not archived(c["folder"])}
     waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
     for g in a.guard:
         m = re.match(r"^child (\S+): ", g)

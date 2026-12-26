@@ -7,7 +7,7 @@ and only it deletes or archives a session folder.
 
 Usage: tempo_distill.py <command> --repo R [args]
   list     [--abandoned-after D] [--json]
-                                         every session folder under R/.tempo (a folder with state.json):
+                                         every task folder under R/.tempo:
                                          ELIGIBLE <id> <reason> | SOURCES: <files to read for rules>
                                            | CORRECTIONS: <what reviewers, CI and QA sent back: findings-ext-*,
                                              findings-ci-*, ci/round-*, ci/reviews.md, qa-r*/qa-joint-r* that FAIL>
@@ -228,8 +228,8 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
             worst = ("ELIGIBLE", "done, every child shipped")
             for name, ch in s["children"].items():
                 cd = Path(ch.get("folder") or "")
-                if ch.get("dropped") or not ch.get("folder") or not cd.is_dir():
-                    continue  # a child dropped from the plan (orchestrator 6.6.9) never ships
+                if ch.get("dropped") or not ch.get("folder") or not cd.is_dir() or tempo_state.archived(cd):
+                    continue  # a child dropped from the plan (orchestrator 6.6.9) never ships; an archived one is put away
                 crepo = cd.parent.parent
                 try:
                     v, why = own_verdict(crepo, cd, load(cd), linked_worktrees(crepo), abandon_days, depth + 1)
@@ -417,7 +417,8 @@ def fleet_block(d, s):
         try:
             subprocess.run([sys.executable, str(FLEET), "status", k, "--json"], capture_output=True, text=True,
                            timeout=120, stdin=subprocess.DEVNULL,
-                           env={**os.environ, "TEMPO_FLEET_SCOPE": "all"})  # --repo may be another project's
+                           # --repo may be another project's; this script never starts the import
+                           env={**os.environ, "TEMPO_FLEET_SCOPE": "all", "TEMPO_NO_IMPORT": "1"})
         except (OSError, subprocess.TimeoutExpired):
             pass
         after = status(k)

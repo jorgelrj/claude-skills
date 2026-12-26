@@ -120,6 +120,16 @@ class HomeFolder(Base):
         self.assertEqual(bad, [])
 
 
+class ArchivedChildren(Base):
+    def test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent(self):
+        child = self.root / ".tempo" / "archive" / "T-002"
+        parent = make_task(self.root / ".tempo" / "T-001", children={"api": {"folder": str(child)}})
+        make_task(child, status="WAITING-ON-JORGE", waiting="esc-1.md", parent=str(parent))
+        found = tempo_dash.tasks([str(self.root)], 0, registered=False)
+        self.assertEqual([t["task"] for t in found], ["T-001"])
+        self.assertNotEqual(found[0]["section"], "needs")
+
+
 class StateEvents(Base):
     def test_state_commands_write_events(self):
         d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"

@@ -550,7 +550,8 @@ def folder_problem(d, st, offline, own=True, seen=None):
 
 def child_folders(st):
     for c in (st.get("children") or {}).values():
-        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists():
+        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists() \
+                and not tempo_state.archived(c["folder"]):
             yield Path(c["folder"]).resolve()
 
 
@@ -599,7 +600,7 @@ def archive_one(d, offline, seen=None):
     st = load(d)
     pre = f"{pname(d)}/{d.name}"
     if st is None:
-        print(f"NOT-ARCHIVED {pre}: no readable state.json")
+        print(f"NOT-ARCHIVED {pre}: no readable task state")
         return False
     seen = {} if seen is None else seen
     why = folder_problem(d, st, offline, seen=seen)

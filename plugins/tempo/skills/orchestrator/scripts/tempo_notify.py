@@ -171,15 +171,15 @@ def _child(folder):
 
 def child_states(st):
     """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
-    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
-    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
-    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
+    child's slice) that is not dropped or archived, nor under a dropped one, and whose state reads: a parent before
+    its own children, each folder once. A workspace parent has no PR of its own: its children carry them
+    (orchestrator 6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
     out, seen = [], set()
 
     def walk(parent):
         children = parent.get("children") if isinstance(parent, dict) else None
         for c in children.values() if isinstance(children, dict) else []:
-            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder") or tempo_state.archived(c["folder"]):
                 continue
             folder = Path(c["folder"])
             key = folder.resolve()
@@ -920,7 +920,7 @@ def workspace_prs(st):
     (or have no state), else its `pr`. The parent has no PR of its own, and its first child's may have merged."""
     kids = []
     for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
-        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder") or tempo_state.archived(c["folder"]):
             continue
         kid = _child(c["folder"])
         if kid is not None:
@@ -1191,7 +1191,7 @@ def cmd_alert(d, seq=None, source="wait", say=print):
     d = Path(d).resolve()
     st = read_state(d)
     if not st:
-        say(f"alert: {d} has no state.json")
+        say(f"alert: {d} holds no task")
         return 1
     seq = _int(seq if seq is not None else st.get("wait_seq"))
     if not waits_on(st, seq):

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """TEMPO dashboard: a local, read-only web page of the TEMPO tasks on this machine.
 
-It reads each task folder: state.json, events.jsonl (the history tempo_state.py and
-tempo_run.py append), procs.json and the documents. It writes nothing there. A task from
-before 0.22.0 has no events.jsonl and shows only the agents still in flight. The server
+It reads each task's state, events (the history tempo_state.py and tempo_run.py add) and
+process rows from the store, and the documents of its folder. It writes nothing there. A task from
+before 0.22.0 has no events and shows only the agents still in flight. The server
 listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs or `prs`
 asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
@@ -11,7 +11,7 @@ line (it can hold passwords), and the files that repeat it (procs.json, procs.lo
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
   list     [--json] [--hours N] [--lite] [--only-roots]
            the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
-           workspace's children under their parent, then one UNREADABLE line per task folder whose state.json cannot
+           workspace's children under their parent, then one UNREADABLE line per task folder whose state cannot
            be read. --json prints the body of /api/tasks. --lite leaves out what costs a scan (agent models, files,
            processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
            --only-roots lists only the --root folders' tasks (and their children), not every registered one.
@@ -33,7 +33,7 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
 Endpoints:
   /                          dashboard.html, the file next to this script
   /api/tasks[?hours=N]       tasks RUNNING or WAITING-ON-JORGE, or with a PR not recorded MERGED or CLOSED, or changed in
-                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state.json could not be
+                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state could not be
                              read. Each task carries `section` (needs, running, done), `reason`, `issues`, `criteria`
                              (met x of y in the latest QA report's §3) and `pr_live` (the cached GitHub look, never a new one)
   /api/prs                   the open PRs in merge order with their live state: gh runs only for this request, only for
@@ -457,7 +457,8 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
                 sessions = sessions or owned()  # asked here, so a failed process listing is this task's error
                 out[str(d)] = task(d, st, mtime, lite, cache, sessions)
-                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
+                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values()
+                          if isinstance(ch, dict) and ch.get("folder") and not tempo_state.archived(ch["folder"])]
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
             continue

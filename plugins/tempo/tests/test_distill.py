@@ -618,6 +618,22 @@ class NotReadable(Base):
         self.assertIn("child api is kept: NOT IMPORTED: ", self.verdicts()["W-1"][1])
 
 
+class ArchivedChildren(Base):
+    def test_a_child_in_the_archive_keeps_no_finished_parent(self):
+        other = self.tmp / "api" / ".tempo" / "archive"
+        self.task("AV-1", stage="BUILD", status="ABORTED", root=other, parent=self.root / "W-1")
+        self.task("AV-2", pr="https://x/pull/8", pr_state="MERGED", root=self.tmp / "web" / ".tempo",
+                  parent=self.root / "W-1")
+        self.task("W-1", children={"api": other / "AV-1", "web": self.tmp / "web" / ".tempo" / "AV-2"})
+        self.assertEqual(self.verdicts()["W-1"], (True, "done, every child shipped"))
+
+    def test_the_fleet_command_of_an_apply_starts_no_import(self):
+        state_seed.seed_record("fleet", "K-1", {"key": "K-1", "status": "WAITING", "task_dir": str(self.root / "T-001")})
+        with mock.patch.object(td.subprocess, "run") as run:
+            td.fleet_block(self.root / "T-001", {"fleet": "K-1"})
+        self.assertEqual(run.call_args.kwargs["env"].get("TEMPO_NO_IMPORT"), "1")
+
+
 class Archive(Base):
     def test_a_store_that_cannot_record_the_place_loses_no_archive(self):
         self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")

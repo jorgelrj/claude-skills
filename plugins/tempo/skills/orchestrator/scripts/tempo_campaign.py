@@ -3506,7 +3506,8 @@ def node_branches(rec, nid):
     if st:
         folders.append((Path(n["task_dir"]), st))
         for child in (st.get("children") or {}).values():  # keyed by repo or slice; the folder is in the entry
-            if isinstance(child, dict) and child.get("folder") and not child.get("dropped"):
+            if isinstance(child, dict) and child.get("folder") and not child.get("dropped") \
+                    and not tempo_state.archived(child["folder"]):
                 cs = read_state(child["folder"])
                 if cs:
                     folders.append((Path(child["folder"]), cs))
@@ -3528,7 +3529,7 @@ def node_branch_map(rec):
         if not st:
             continue
         for s in [st] + [read_state(c["folder"]) for c in (st.get("children") or {}).values()
-                         if isinstance(c, dict) and c.get("folder")]:
+                         if isinstance(c, dict) and c.get("folder") and not tempo_state.archived(c["folder"])]:
             if s and s.get("task_branch"):
                 main = next((e for e in s.get("prs") or [] if e.get("main")), None)
                 out[s["task_branch"]] = (nid, (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"))

@@ -54,7 +54,7 @@ Usage: tempo_procs.py <command> [args]
            Prints STOPPED per process, RAN per stop command, EXITED for a ledger entry with nothing
            left, FAILED for a process that would not stop, and (Windows) UNSURE for a live process that
            still names an exited entry's PID as parent but that no rule could tie to it (not stopped).
-           Children of a workspace task or split task (state.json children) are torn down too.
+           Children of a workspace task or split task (the children its state names) are torn down too.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
            FAILED, ABORTED or DROPPED, or whose folder is gone (services also when the task waits on
@@ -943,9 +943,11 @@ def unsure(d, rows, table, targets):
 
 def children_of(d, skip_running=False):
     """Child task folders; skip_running leaves out children whose own state says RUNNING."""
+    import tempo_state  # inside: it imports this module at the top
     _, s = task_status(d)
     return [c["folder"] for c in (s.get("children") or {}).values()
-            if c.get("folder") and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
+            if c.get("folder") and not tempo_state.archived(c["folder"])
+            and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
 
 
 def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):

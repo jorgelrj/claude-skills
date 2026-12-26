@@ -56,6 +56,13 @@ def wrapped(args):
 
 
 tempo_stale.call_state = wrapped
+if cfg.get("keep"):  # the move of this folder fails
+    move = tempo_stale.tempo_distill.shutil.move
+    def refuse(src, dst):
+        if Path(src).name == cfg["keep"]:
+            raise OSError("disk full")
+        return move(src, dst)
+    tempo_stale.tempo_distill.shutil.move = refuse
 if cfg.get("move_fails"):
     def busy(*a):
         raise tempo_stale.tempo_state.StoreError("the database is busy")
@@ -561,6 +568,38 @@ class ArchiveTest(Base):
             self.assertIn(f"ARCHIVED repo/{'T-ws/' if tid != 'T-ws' else ''}{tid} -> {dest}", r.stdout)
             self.assertTrue((dest / ".archived").is_file())
         self.assertEqual(r.stdout.count("could not record the new place yet"), 2)
+
+    def assert_one_archive(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.repo / ".tempo" / ".tempo").exists(), r.stdout)
+        for tid in ("T-ws", "T-ws-api"):
+            self.assertTrue((self.repo / ".tempo" / "archive" / tid).is_dir(), tid)
+        self.assertNotIn("ARCHIVED repo/T-ws/T-ws-api", r.stdout)
+
+    def test_a_child_archived_before_its_parent_is_not_archived_again(self):
+        self.drop_stale("T-ws")
+        self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws-api")).returncode, 0)
+        self.assert_one_archive(self.run_cli("archive", "--task", self.tdir("T-ws")))
+
+    def test_a_second_run_after_the_parent_s_move_failed(self):
+        self.drop_stale("T-ws")
+        r, _ = self.run_driven({"keep": "T-ws"}, "archive", "--task", self.tdir("T-ws"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED T-ws: disk full", r.stdout)
+        self.assert_one_archive(self.run_cli("archive", "--task", self.tdir("T-ws")))
+
+    def test_a_revive_after_a_child_was_archived_leaves_the_child_in_the_archive(self):
+        self.drop_stale("T-ws")
+        self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws-api")).returncode, 0)
+        r = self.run_cli("revive", "--task", self.tdir("T-ws"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x for x in r.stdout.splitlines() if x.startswith("REVIVED ")], ["REVIVED repo/T-ws"])
+        self.assertEqual(tempo_state.read(self.repo / ".tempo" / "archive" / "T-ws-api")["status"], "DROPPED")
+
+    def test_an_archive_of_a_folder_with_no_task_names_no_file(self):
+        (self.repo / ".tempo" / "empty").mkdir()
+        r = self.run_cli("archive", "--task", self.repo / ".tempo" / "empty")
+        self.assertIn("NOT-ARCHIVED repo/empty: no readable task state", r.stdout)
 
     def test_not_archived(self):
         self.run_cli("drop", "--guarded", self.tdir("T-dirty"))

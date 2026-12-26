@@ -813,6 +813,29 @@ class NotImported(NotImportedScripts):
             self.assertEqual(words[words.index(str(SCRIPTS / "tempo_state.py")) + 1], "--no-import", words)
 
 
+class ArchivedChildren(Case):
+    """Every walk over a task's children leaves out one in .tempo/archive/, where the store's link follows it."""
+
+    def test_each_walk_leaves_it_out(self):
+        import tempo_campaign
+        import tempo_notify
+        here, away = self.repo / ".tempo" / "T-002", self.repo / ".tempo" / "archive" / "T-003"
+        url = "https://x/pull/{}".format
+        for folder, n in ((here, 2), (away, 3)):
+            self.made(folder, task_branch=f"feat/{n}", status="RUNNING",
+                      prs=[{"url": url(n), "state": "OPEN"}], pr=url(n))
+        self.made(children={"a": {"folder": str(here)}, "b": {"folder": str(away)}}, stage="CI-WAIT")
+        st = tempo_state.read(self.task)
+        self.assertEqual([f.name for f, _ in tempo_notify.child_states(st)], ["T-002"])
+        self.assertEqual(tempo_notify.workspace_prs(st), url(2))
+        self.assertEqual([Path(f).name for f in tempo_procs.children_of(self.task)], ["T-002"])
+        self.assertEqual([name for name, _, _ in tempo_state.live_children(st)], ["a"])
+        node = {"task_dir": str(self.task), "prs": [{"url": url(n), "state": "OPEN"} for n in (2, 3)]}
+        heads, left = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
+        self.assertEqual(([h["branch"] for h in heads], left), (["feat/2"], [url(3)]))
+        self.assertNotIn("feat/3", tempo_campaign.node_branch_map({"nodes": {"n": node}}))
+
+
 class TaskList(Case):
     def names(self, folders):
         return [p.name for p in folders]
