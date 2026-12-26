@@ -394,7 +394,7 @@ def task_set(root, d):
     tempo = (root / ".tempo").resolve()
     s = load_state(d)
     if s is None:
-        raise RuntimeError(f"no readable state.json in {d}")
+        raise RuntimeError(f"no readable task state in {d}")
     tasks = [(Path(d).resolve().name, s)]
     for c in (s.get("children") or {}).values():
         if not c.get("folder"):
@@ -793,7 +793,7 @@ def task_root(repo, task_dir):
     d = Path(task_dir).resolve()
     root = d.parent.parent
     if d.parent.name != ".tempo" or not tempo_state.is_task(d):
-        raise RuntimeError(f"{task_dir} is not a task folder <checkout>/.tempo/<task-id> with a state.json")
+        raise RuntimeError(f"{task_dir} is not a task folder <checkout>/.tempo/<task-id> with a task")
     top = git(root, "rev-parse", "--show-toplevel", check=False)
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root:
         raise RuntimeError(f"{root} is not the top of a git checkout, so {task_dir} is not under <checkout>/.tempo")
@@ -1044,7 +1044,7 @@ def _main():
                 folder, e = unread[0]
                 if isinstance(e, tempo_state.NotImported):
                     raise e
-                raise RuntimeError(f"{folder / 'state.json'}: {e.__cause__}")
+                raise RuntimeError(f"{folder}: the task's state cannot be read: {e}")
             # slices before their parent: the parent's prune deletes a slice's task branch, and the slice's own
             # prune needs that branch to check its work-order branches against
             for f, s in sorted(states, key=lambda x: (not x[1].get("parent"), x[0])):

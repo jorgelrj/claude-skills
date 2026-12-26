@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import os
 import re
+import ast
 import unittest
 from pathlib import Path
 
@@ -208,6 +209,27 @@ class StoreDocsTest(unittest.TestCase):
                      "uv python install 3.12", "no command to go back"):
             self.assertIn(word, unreleased)
         self.assertNotIn("Task state is still in the old files", unreleased)
+
+
+class NoStateFileTest(unittest.TestCase):
+    """Nobody writes state.json or state.md: what is printed or documented names the task's state."""
+
+    def test_the_fleet_and_campaign_guides(self):
+        for name, word in (("fleet.md", "state.json"), ("campaign.md", "state.json")):
+            self.assertNotIn(word, (DOCS / name).read_text(encoding="utf-8"), name)
+
+    def test_the_help_and_the_messages_of_the_scripts(self):
+        for path in [*(PLUGIN / "skills").glob("*/scripts/*.py")]:
+            if path.name in ("tempo_state.py", "tempo_import.py"):  # they say which old files are imported
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            docs = {id(n.body[0].value) for n in ast.walk(tree)
+                    if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(n) is not None}
+            said = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and id(n) not in docs and ("state.json" in n.value or "state.md" in n.value)]
+            # a file the report's snapshot writes, and the old file the fleet names when one is there
+            said = [x for x in said if x != "state.json" and x != "state.md"]
+            self.assertEqual(said, [], path.name)
 
 
 class ChangelogTest(unittest.TestCase):

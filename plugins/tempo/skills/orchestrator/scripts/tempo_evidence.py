@@ -16,7 +16,7 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
-                    branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
+                    branch names the comment: --task-branch, else the task's `task_branch`; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR; but <task>/stamp-moves.txt (one
                     `<FROM> <HEAD>` line per stamp-only update or doc-only move before one, 3.12.1) may lead from the QA head to it, and

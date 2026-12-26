@@ -257,11 +257,11 @@ class Snapshot(ReportBase):
         state_seed.seed_task(task.parent, task.name,
                              tempo_state.new_state("T-002", "FULL", "Globex export", "main", "abc1234"))
         out = self.context("--full-context", "--task", "T-002")
-        self.assertIn("<summary>state.md</summary>", out)
+        self.assertIn("<summary>task state</summary>", out)
         self.assertIn("# Task State: T-002", out)
         self.assertNotIn(".task", out)
         out = self.context("--task", "T-002")
-        self.assertIn("state.md is left out", out)
+        self.assertIn("The task state is left out", out)
         self.assertNotIn("Globex", out)
 
 

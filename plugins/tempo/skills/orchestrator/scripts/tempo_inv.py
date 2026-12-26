@@ -106,7 +106,7 @@ def check(d, repo, head):
     st = state(d)
     tid = (st or {}).get("task") or d.name
     if not st or st.get("flow") != "INV":
-        return 3, [f"FROM: {tid} NOT-READY not an investigation task (no state.json with flow INV)"]
+        return 3, [f"FROM: {tid} NOT-READY not an investigation task (no task state with flow INV)"]
     if st.get("status") != "DONE":
         return 3, [f"FROM: {tid} NOT-READY status {st.get('status')}: finish it first (/tempo:resume {tid})"]
     doc = d / "investigation.md"

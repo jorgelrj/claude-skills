@@ -236,6 +236,15 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stderr)
         return r.stdout + r.stderr
 
+    def test_a_sweep_beside_a_state_that_cannot_be_read_names_no_file(self):
+        state_seed.use(self, Path(os.environ["TEMPO_CACHE"]))
+        state_seed.break_state(self.repo / ".tempo" / "T-001-2")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(self.repo)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"ERROR {self.repo / '.tempo' / 'T-001-2'}: the task's state cannot be read: ", r.stderr)
+        self.assertNotIn("state.json", r.stderr)
+
     def wrap_git(self, body):
         """A git on PATH that runs `body` (sh) first, then the real git."""
         real = shutil.which("git")

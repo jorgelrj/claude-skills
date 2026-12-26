@@ -107,6 +107,12 @@ class ManyTasks(unittest.TestCase):
             self.assertIn(words, step)
 
 
+    def test_the_claim_step_reads_a_taken_task_from_the_list(self):
+        step = self.line("skills/orchestrator/SKILL.md", "1.6.0 ")
+        self.assertIn("tempo_dash.py list --json --hours 0 --only-roots --root <repo>", step)
+        self.assertNotIn("`<state> show <dir>` exits 0", step)
+
+
 class Overlap(unittest.TestCase):
     """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
 

@@ -8,7 +8,7 @@ Usage: tempo_report.py <command> [args]
            Print a markdown block with the run's context. The TEMPO repo is public, so the default is
            safe: plugin version, OS, python, the task's local id and its flow, mode, lane, stage and
            status, a count of artifacts, other recent tasks' stage and status. Paths are written
-           <repo>, <home>, <plugin>; no machine name, branch, commit subject, state.md or transcript
+           <repo>, <home>, <plugin>; no machine name, branch, commit subject, task state or transcript
            path. --full-context adds all of those, for a private target repo only (file refuses it
            on a public one). Reads only; changes nothing.
   file     --title T --body-file F [--label L ...] [--target OWNER/NAME] [--snapshot TASK_DIR] [--dry-run]
@@ -347,10 +347,10 @@ def cmd_context(a):
             if text:
                 cut = len(text) > STATE_MD_CAP
                 text = text[:STATE_MD_CAP]
-                out += ["", "<details><summary>state.md" + (" (cut)" if cut else "") + "</summary>", "",
+                out += ["", "<details><summary>task state" + (" (cut)" if cut else "") + "</summary>", "",
                         "```markdown", text.rstrip(), "```", "", "</details>"]
         elif st:
-            out += ["", "state.md is left out (it holds the request and decisions): read it in the "
+            out += ["", "The task state is left out (it holds the request and decisions): read it in the "
                     "local snapshot named below."]
         rows = artifacts(d)
         if rows and full:

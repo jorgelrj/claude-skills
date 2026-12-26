@@ -235,7 +235,7 @@ def _main(argv):
         return 0
     d = Path(a.dir).resolve()
     if not tempo_state.is_task(d):
-        fail(f"{d} is not a task folder (no state.json)")
+        fail(f"{d} is not a task folder (no task state)")
     tempo_state.read(d)  # is_task is true for a folder that is not imported: reading it ends the command
     if a.cmd == "make":
         return make(d, a)

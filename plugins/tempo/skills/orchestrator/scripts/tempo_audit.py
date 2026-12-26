@@ -18,7 +18,6 @@ Prints `CHECK <n>: PASS | <what>` or `CHECK <n>: UNCLEAR | <why>` per check, the
 It never prints FAIL: only the verifier fails an audit, so a slip in a document's format cannot stop a run.
 """
 import argparse
-import errno
 import json
 import os
 import re
@@ -204,8 +203,7 @@ def check_reviews(d, repo, a):
 def state(d):
     found = tempo_state.read(d)
     if found is None:
-        missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(d / "state.json"))
-        raise Unclear(f"state.json: {missing}")
+        raise Unclear(f"task state: {d} holds no task")
     return found
 
 

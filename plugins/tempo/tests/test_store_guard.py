@@ -326,18 +326,18 @@ OLD = re.compile(r"state\.json|events\.jsonl|procs\.json|SESSIONS|HOME_CACHE|REG
 # file -> the number of times its code names one. Lower an entry when an access goes; the last slice empties the list.
 OLD_FILE_READS = {
     "skills/distill/scripts/tempo_distill.py": 0,
-    "skills/orchestrator/scripts/tempo_audit.py": 2,
-    "skills/orchestrator/scripts/tempo_branches.py": 3,
+    "skills/orchestrator/scripts/tempo_audit.py": 0,
+    "skills/orchestrator/scripts/tempo_branches.py": 0,
     "skills/orchestrator/scripts/tempo_campaign.py": 1,
     "skills/orchestrator/scripts/tempo_dash.py": 3,
-    "skills/orchestrator/scripts/tempo_fleet.py": 3,
+    "skills/orchestrator/scripts/tempo_fleet.py": 2,
     "skills/orchestrator/scripts/tempo_import.py": 25,  # the one file that may read them: it moves them into the store
-    "skills/orchestrator/scripts/tempo_inv.py": 1,
-    "skills/orchestrator/scripts/tempo_notify.py": 4,
+    "skills/orchestrator/scripts/tempo_inv.py": 0,
+    "skills/orchestrator/scripts/tempo_notify.py": 3,
     "skills/orchestrator/scripts/tempo_procs.py": 3,
-    "skills/orchestrator/scripts/tempo_prompt.py": 1,
+    "skills/orchestrator/scripts/tempo_prompt.py": 0,
     "skills/orchestrator/scripts/tempo_report.py": 2,  # a snapshot writes these two files; it reads no old one
-    "skills/orchestrator/scripts/tempo_stale.py": 1,
+    "skills/orchestrator/scripts/tempo_stale.py": 0,
     "skills/orchestrator/scripts/tempo_state.py": 1,
     "skills/orchestrator/scripts/tempo_usage.py": 1,
 }
