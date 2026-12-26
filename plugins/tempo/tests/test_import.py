@@ -2203,12 +2203,14 @@ class NothingOutside(unittest.TestCase):
                 mock.patch.object(run_tests, "sweep", lambda folder: None):
             run_tests.run_job(("test_import", 0, 1), self.tmp, {}, 5, set(), threading.Event(), False)
         job, env = self.tmp / "import-0", seen["env"]
-        self.assertEqual(Path(seen["cwd"]), job)
+        cwd = Path(seen["cwd"])
+        self.assertEqual(cwd.parent, job)
+        self.assertNotIn(cwd, [Path(env["TMPDIR"]), *Path(env["TMPDIR"]).parents])  # `which` skips what lies under it
         for name in ("HOME", "TEMPO_CACHE", "TEMPO_LOCK_DIR", "TEMPO_MACHINE_FILE", "TMPDIR"):
             self.assertIn(job, Path(env[name]).parents, name)
         self.assertEqual(env["TEMPO_NOTIFY"], "0")
         self.assertEqual([n for n in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE") if n in env], [])
-        self.assertEqual(under_tempo(job), [])
+        self.assertEqual(under_tempo(cwd), [])
 
     def test_this_job_runs_outside_every_tempo_folder(self):
         if not any(name.startswith("TEMPO_TEST_JOB_") for name in os.environ):

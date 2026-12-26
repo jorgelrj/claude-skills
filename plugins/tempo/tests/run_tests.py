@@ -327,7 +327,7 @@ def under_tempo(folder):
 def run_job(job, root, shared, timeout, running, stopping, fast):
     module, index, count = job
     d = root / f"{module[5:]}-{index}"
-    for sub in ("home", "cache", "tmp", "locks"):
+    for sub in ("home", "cache", "tmp", "locks", "cwd"):
         (d / sub).mkdir(parents=True)
     env = {**os.environ, **shared, **dict([job_mark(d)]), "HOME": str(d / "home"), "USERPROFILE": str(d / "home"),
            "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"), "TEMPO_NOTIFY": "0",
@@ -341,7 +341,7 @@ def run_job(job, root, shared, timeout, running, stopping, fast):
         return None
     with open(d / "log.txt", "wb") as log:  # a file, not a pipe: a process a test leaves behind cannot hold us open
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", module, str(index),
-                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(d), env=env,
+                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(d / "cwd"), env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **group)
         running.add(proc)
         try:
