@@ -1351,7 +1351,9 @@ class Claim(Base):
         return p.pid
 
     def run_claim(self, *args, owner=None, die_at=None):
-        code = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+        code = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db, tempo_procs\n"
+                # the test itself may run under a Claude session, which would be the owner of every claim
+                "tempo_procs.find_owner = lambda table=None, pid=None: int(os.environ['TEMPO_OWNER'])\n"
                 "tempo_db._at = lambda point: os._exit(9) if point == sys.argv[2] else None\n"
                 "sys.exit(tempo_state.main(['claim', *sys.argv[3:]]))\n")
         env = {**self.env, **({"TEMPO_OWNER": str(owner)} if owner is not None else {})}

@@ -4652,6 +4652,7 @@ def _command(a, d):
     out, logged = _Outcome(), []
 
     def apply(held):
+        migrate(held)  # as `load` gives it, so a state of an older version gets its missing keys with this write
         out.code = _edit(a, d, held, slow, out)
         if not out.write:
             return False
