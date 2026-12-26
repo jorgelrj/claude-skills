@@ -155,9 +155,13 @@ class WithoutSqlite(unittest.TestCase):
                        "session_id": "s", **({"agent_type": agent} if agent else {})}
             return (PLUGIN / "hooks" / name,), json.dumps(payload)
 
+        for args in ((SCRIPTS / "tempo_state.py", "show", task), (SCRIPTS / "tempo_dash.py", "list")):
+            with self.subTest(args[0].name):  # they read the store, so they say in one line that they cannot
+                got = self.run_python(self.without, *args, cwd=repo)
+                self.assertNotEqual(got.returncode, 0, got.stdout)
+                [line] = (got.stdout + got.stderr).strip().splitlines()
+                self.assertIn("has no sqlite3 module", line)
         calls = {
-            "show": ((SCRIPTS / "tempo_state.py", "show", task), ""),
-            "list": ((SCRIPTS / "tempo_dash.py", "list"), ""),
             "guard_write": hook("guard_write.py", "Write", {"file_path": str(repo / "src" / "a.py"), "content": "x"},
                                 "tempo:reviewer"),
             "guard_push": hook("guard_push.py", "Bash", {"command": "git push origin develop"}),
@@ -166,12 +170,10 @@ class WithoutSqlite(unittest.TestCase):
         }
         for name, (args, stdin) in calls.items():
             with self.subTest(name):
-                answers = []
-                for env in (self.env, self.without):
-                    got = self.run_python(env, *args, stdin=stdin, cwd=repo)
-                    answers.append((got.returncode, re.sub(r"\b\d+ ?[smhd]\b", "N", got.stdout), got.stderr))
-                self.assertTrue(answers[0][1].strip() or answers[0][2].strip(), "nothing to compare")
-                self.assertEqual(answers[1], answers[0])
+                got = self.run_python(self.without, *args, stdin=stdin, cwd=repo)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)  # the call is allowed
+                self.assertNotIn("Traceback", got.stderr)
+                self.assertNotIn('"deny"', got.stdout)
 
     @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
     def test_db_status_switches_or_refuses_with_one_line(self):
@@ -241,12 +243,12 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_fleet.py": 3,
     "skills/orchestrator/scripts/tempo_import.py": 27,  # the one file that may read them: it moves them into the store
     "skills/orchestrator/scripts/tempo_inv.py": 1,
-    "skills/orchestrator/scripts/tempo_notify.py": 5,
+    "skills/orchestrator/scripts/tempo_notify.py": 4,
     "skills/orchestrator/scripts/tempo_notify_install.py": 1,
-    "skills/orchestrator/scripts/tempo_procs.py": 10,
+    "skills/orchestrator/scripts/tempo_procs.py": 8,
     "skills/orchestrator/scripts/tempo_prompt.py": 1,
     "skills/orchestrator/scripts/tempo_stale.py": 1,
-    "skills/orchestrator/scripts/tempo_state.py": 33,
+    "skills/orchestrator/scripts/tempo_state.py": 10,
     "skills/orchestrator/scripts/tempo_usage.py": 1,
 }
 

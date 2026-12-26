@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 PY = sys.executable
 
@@ -5441,8 +5442,7 @@ class Stacked(Base):
 
         def end(d, pr):  # as the real one: the task now names the stacked PR, not the node's
             ended.append((Path(d).name, pr))
-            f = Path(d) / "state.json"
-            state_seed.seed_task(Path(d).parent, Path(d).name, {**json.loads(f.read_text()), "pr": pr or "x"})
+            state_seed.seed_task(Path(d).parent, Path(d).name, {**tempo_state.read(d), "pr": pr or "x"})
         args = ("release", "camp-1", "--pr", "https://github.com/o/r/pull/9")
         with mock.patch.object(tc, "end_task", end):
             with mock.patch.object(tc, "stop_own", lambda *a, **k: (None, "fleet could not be read")):
@@ -5466,14 +5466,14 @@ class Stacked(Base):
 
     def test_a_node_stacked_on_another_one_is_part_of_the_same_stack(self):
         self.two_parked(self.LOG_A, self.LOG_B)
-        d = self.repo / ".tempo" / "B" / "state.json"
-        state_seed.seed_task(d.parent.parent, "B", {**json.loads(d.read_text()), "base_branch": "feat/A"})
+        d = self.repo / ".tempo" / "B"
+        state_seed.seed_task(d.parent, "B", {**tempo_state.read(d), "base_branch": "feat/A"})
         self.assertIn("STACKED: 2 nodes feat/campaign-camp-1 base main", self.run_main("stack", "camp-1"))
 
     def test_a_node_built_on_one_that_is_not_delivered_is_left_out(self):
         self.two_parked(self.LOG_A, self.LOG_B)
-        d = self.repo / ".tempo" / "B" / "state.json"
-        state_seed.seed_task(d.parent.parent, "B", {**json.loads(d.read_text()), "base_branch": "feat/A"})
+        d = self.repo / ".tempo" / "B"
+        state_seed.seed_task(d.parent, "B", {**tempo_state.read(d), "base_branch": "feat/A"})
         tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
         out = self.run_main("stack", "camp-1")
         self.assertIn("B: https://github.com/o/r/pull/2 is left out: it is built on A", out)

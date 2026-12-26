@@ -56,7 +56,7 @@ class Base(unittest.TestCase):
 
     def task(self, config=None):
         d = self.tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         if config:
             (d.parent / "config.yaml").write_text(config)
             subprocess.run(["git", "init", "-q", str(self.tmp / "repo")], check=True)  # tempo_config.py reads a git repo's config
@@ -171,7 +171,7 @@ class BeforeRun(Base):
             except ImportError:
                 self.skipTest("tempo_config.py needs uv, or PyYAML and jsonschema")
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run:\n    - rm -f stray\n    - exit 4\n")
         (wt / "stray").write_text("x")
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
@@ -183,7 +183,7 @@ class BeforeRun(Base):
     def test_a_task_run_names_a_config_it_cannot_resolve(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run: [touch ran]\nnot_a_key: 1\n")
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
                             "test ! -e ran"], cwd=wt, capture_output=True, text=True, env=self.env)
@@ -256,7 +256,7 @@ class Env(BeforeRun):
     def test_a_task_run_gets_the_config_env_and_the_tree_s_tools(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text(
             "version: 1\nenv:\n  PATH: ${env:HOME}/tempo-test-bin:${env:PATH}\n  TEMPO_T: from config\n"
             "worktree:\n  env:\n    TEMPO_W: wt\n  before_run:\n    - test \"$TEMPO_W\" = wt\n")
@@ -283,7 +283,7 @@ class Tree(BeforeRun):
     def test_a_task_run_in_the_main_checkout_with_task_worktrees_is_refused(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         run = lambda cwd, *a: subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), *a,
                                               "--max", "0", "--", "pwd"], cwd=cwd, capture_output=True, text=True, env=self.env)
         self.assertEqual(run(main).returncode, 0)  # no worktree of this task yet
@@ -488,7 +488,7 @@ class Summary(Base):
         git("init", "-q"); (repo / "a.txt").write_text("a"); git("add", "."); git("commit", "-qm", "a")
         head = git("rev-parse", "HEAD")
         d = repo / ".tempo" / "T-001"  # the task folder inside the repo, not ignored: TEMPO's own files never dirty it
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         r = self.run_in(repo, "exit 0", "--task", d)
         at = f"  AT: {repo.as_posix()}"
         self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
@@ -833,7 +833,7 @@ class Guard(Base):
     def test_kill_by_name_is_denied_only_in_a_tempo_session(self):
         self.assertEqual(self.hook('pkill -f "flutter_tester"'), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         for cmd in ('cd x && sed -n 1p f; pkill -f "flutter_tester" -n; pkill -f "tempo-run-abc"', "killall node",
@@ -865,7 +865,7 @@ class Guard(Base):
         qa = 'R="python3 /p/tempo_run.py --task /t"; F=/w/.tempo/T-001/examples/fixture; rm -f $F/*.pdf; ls $F'
         self.assertEqual(self.hook(qa), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         deny = (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", "rm -rf ${D}/build",
@@ -938,7 +938,7 @@ class Guard(Base):
 
     def session(self):
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 

@@ -156,7 +156,7 @@ class Base(unittest.TestCase):
         return d
 
     def state(self, d):
-        return json.loads((Path(d) / "state.json").read_text())
+        return tempo_state.read(d)
 
     def ledger(self, d):
         return json.loads(N.Ledger(d).path.read_text())
@@ -584,7 +584,7 @@ class Secrets(Base):
         r = self.cli("test")
         seen += [r.stdout, r.stderr]
         files = [p for p in list(self.repo.rglob("*")) + list(self.cache.rglob("*")) if p.is_file() and ".git/" not in str(p)]
-        self.assertTrue(any(p.name == "state.json" for p in files) and any("notify" in str(p) for p in files))
+        self.assertTrue(any(p.name == "tempo.db" for p in files) and any("notify" in str(p) for p in files))
         for p in files:
             text = p.read_text(errors="ignore")
             for s in self.SECRETS:
@@ -847,7 +847,7 @@ class Tick(Base):
         self.assertIn(f"skip {b}: gone", r.stdout.splitlines())
         self.assertFalse(any(f"skip {b}" in l for l in self.cli("tick", "--at", at(17)).stdout.splitlines()))
         self.assertEqual(len(self.po()), 2)  # a's alert and its 15 reminder
-        (self.repo / ".tempo" / "T-QA" / "state.json").write_text("{not json")
+        state_seed.break_state(self.repo / ".tempo" / "T-QA")
         r = self.cli("tick", "--at", at(300))
         self.assertEqual(r.returncode, 0)
         self.assertIn("unreadable", r.stdout)
@@ -856,7 +856,7 @@ class Tick(Base):
     def test_a_folder_that_may_not_be_entered_keeps_its_record(self):
         a = self.task("T-QA")
         b = self.task("T-QB")
-        records = lambda: len(list((self.cache / "tasks").glob("*.json")))  # noqa: E731
+        records = lambda: len(tempo_state.folders())  # noqa: E731
         a.chmod(0)
         self.addCleanup(a.chmod, 0o700)
         shutil.rmtree(b)
@@ -873,8 +873,8 @@ class Tick(Base):
         b = self.task("T-QB")
         c = self.task("T-QC")
         shutil.rmtree(b)
-        (c / "state.json").write_text("{not json")
-        records = lambda: sorted(p.name for p in (self.cache / "tasks").glob("*.json"))  # noqa: E731
+        state_seed.break_state(c)
+        records = lambda: sorted(d.name for d in [*tempo_state.folders(), *tempo_state.prune(write=False)])  # noqa: E731
         self.assertEqual(len(records()), 3)
         out = self.tick(at(2))
         self.assertIn(f"skip {b}: gone", out)
@@ -941,7 +941,7 @@ class Tick(Base):
             state_seed.set_events(d, [e for e in keep if e.get("ev") != "wait"])
 
     def wait_event_time(self, d):
-        e = [json.loads(l) for l in tempo_state.events(d) if '"wait"' in l][-1]
+        e = [e for e in tempo_state.events(d) if e.get("ev") == "wait"][-1]
         return dt.datetime.fromisoformat(e["at"]).astimezone().replace(tzinfo=None)
 
     def test_a_wait_without_waiting_since_takes_its_wait_event(self):

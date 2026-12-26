@@ -476,12 +476,13 @@ def unread_state(rec):
     unread = []
     tempo_state.tasks(rec["cwd"], unreadable=unread)
     for folder, _ in unread:
+        path = folder / "state.json"
         try:
-            written = max(os.stat(p).st_mtime for p in (folder, folder / "state.json") if os.path.lexists(p))
+            written = max(os.stat(p).st_mtime for p in (folder, path) if os.path.lexists(p))
         except (OSError, ValueError):
             written = None
         if written is None or written >= rec["created"] - 1:
-            return folder / "state.json"
+            return path
     return None
 
 

@@ -253,8 +253,8 @@ class Destinations(Base):
         return d
 
     def register(self, key, folder):
-        (self.cache / "tasks").mkdir(parents=True, exist_ok=True)
-        (self.cache / "tasks" / f"{key}.json").write_text(json.dumps({"dir": str(folder)}))
+        """A task `key` inside `folder`, so that the project of `folder` is one TEMPO knows."""
+        state_seed.seed_task(folder, key, {"status": "RUNNING"}, cache=self.cache)
 
     def write(self, text):
         self.notify_file.write_text(text)

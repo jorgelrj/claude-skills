@@ -798,7 +798,11 @@ def main(argv=None):
         return code
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
-        body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        try:
+            body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        except tempo_state.StoreError as e:  # never an empty list
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
         print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(list_lines(body) if a.cmd == "list" else prs_lines(body)))
         return 0
     if a.cmd == "start":
