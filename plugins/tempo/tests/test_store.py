@@ -1401,7 +1401,7 @@ class Processes(Case):
         self.run_sql("UPDATE sessions SET ended_at = ?", (tempo_db.utc_text(0),))
         self.assertEqual(tempo_state.sessions(), [])
         tempo_state.register(self.task, os.getpid())
-        self.assertEqual(len(self.session()["dirs"]), 2)
+        self.assertEqual(self.session()["dirs"], [str(self.task)])  # not what the ended conversation had
         tempo_state.register(self.task, 0)
         self.assertEqual(len(self.rows("sessions")), 1)
 
