@@ -810,7 +810,7 @@ class WindowsLateChild(unittest.TestCase):
             return mock.Mock(pid=520, poll=lambda: None)
         with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=spawn), \
                 mock.patch.object(tempo_procs, "snapshot", return_value=t), mock.patch.object(tempo_procs, "find_owner", return_value=0), \
-                mock.patch.object(tempo_procs, "REGISTRY", self.d / "reg"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
+                mock.patch.object(tempo_procs, "HOME_CACHE", self.d / "cache"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
                 mock.patch.object(sys, "stdout", io.StringIO()):
             self.assertEqual(tempo_procs.main(["start", "--task", str(self.d), "--label", "server", "--ready", "listening", "--", "pnpm start"]), 0)
         self.assertEqual(tempo_procs.load_ledger(self.d)[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])

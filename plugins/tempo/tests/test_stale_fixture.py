@@ -14,6 +14,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 import stale_fixture  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
+import state_seed  # noqa: E402
 
 IDS = ["T-wait", "T-run", "T-done", "T-aborted", "T-merged", "T-closed", "T-old", "T-open", "T-local", "T-dirty",
        "T-live", "T-ws", "T-ws-api", "7", "7-2", "T-new", "T-start", "T-docs"]
@@ -24,7 +26,7 @@ def git(repo, *a):
 
 
 def state(fx, tid):
-    return json.loads((fx["tasks"][tid] / "state.json").read_text(encoding="utf-8"))
+    return tempo_state.read(fx["tasks"][tid])
 
 
 def days_old(path):
@@ -36,6 +38,9 @@ class FixtureTest(unittest.TestCase):
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp()).resolve()
         cls.fx = stale_fixture.build(cls.root)
+        patch = state_seed._in(cls.fx["cache"])  # this process reads the fixture's store
+        patch.__enter__()
+        cls.addClassCleanup(patch.__exit__, None, None, None)
 
     @classmethod
     def tearDownClass(cls):
@@ -59,7 +64,7 @@ class FixtureTest(unittest.TestCase):
             self.assertEqual((s["status"], s["stage"]), (status, stage), tid)
             self.assertEqual((s["base_branch"], s["base_commit"]), ("main", base), tid)
             self.assertEqual(fx["tasks"][tid], repo / ".tempo" / tid)
-            self.assertTrue((fx["tasks"][tid] / "state.md").is_file(), tid)
+            self.assertTrue((fx["tasks"][tid] / ".task").is_file(), tid)
         # PRs: in pr and prs[]
         for tid, n, st in (("T-merged", 11, "MERGED"), ("T-closed", 12, "CLOSED"), ("T-open", 13, "OPEN"),
                            ("T-live", 14, "MERGED"), ("T-docs", 15, "MERGED")):
@@ -75,8 +80,9 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue((fx["tasks"]["T-wait"] / "esc-1.md").is_file())
         self.assertEqual([(f["id"], f["status"]) for f in w["followups"]], [("F-1", "OPEN")])
         for tid in ("T-run", "T-start"):
-            owner = json.loads((fx["tasks"][tid] / ".claim").read_text())["owner"]
-            self.assertFalse(tempo_procs.alive(owner), tid)
+            holders = [x["pid"] for x in tempo_state.sessions() if str(fx["tasks"][tid]) in x["dirs"]]
+            self.assertEqual(len(holders), 1, tid)
+            self.assertFalse(tempo_procs.alive(holders[0]), tid)
         # branches
         heads = set(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split())
         remote = set(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin").stdout.split())
@@ -117,29 +123,26 @@ class FixtureTest(unittest.TestCase):
                 if f.is_file():
                     self.assertGreater(days_old(f), 19.9, f)
             self.assertIn(state(fx, tid)["started"][:4], ("2025", "2026", "2027"))
-        for tid in ("T-wait", "T-merged", "T-closed", "T-live", "T-ws", "7-2", "T-new", "T-start", "T-docs", "T-run"):
-            self.assertLess(days_old(fx["tasks"][tid] / "state.json"), 1, tid)
-        self.assertLess(days_old(fx["tasks"]["7"] / "state.json"), 1)
+        for tid in ("T-wait", "T-merged", "T-closed", "T-live", "T-ws", "7", "7-2", "T-new", "T-start", "T-docs", "T-run"):
+            self.assertLess((time.time() - tempo_state.touched(fx["tasks"][tid])) / 86400, 1, tid)
+        for tid in ("T-old", "T-open", "T-local", "T-dirty", "T-ws-api"):
+            self.assertGreater((time.time() - tempo_state.touched(fx["tasks"][tid], procs=True)) / 86400, 19.9, tid)
         self.assertLess(state(fx, "7")["started"], state(fx, "7-2")["started"])
         # staged doc
         d = fx["tasks"]["T-docs"]
         self.assertTrue((d / "docs" / "new" / "guide.md").is_file())
         self.assertFalse((d / "docs" / "applied.json").exists())
-        # registry
-        reg = {json.loads(p.read_text())["dir"]: p for p in (fx["cache"] / "tasks").glob("*.json")}
-        for tid, path in fx["tasks"].items():
-            self.assertIn(str(path), reg, tid)
-            self.assertEqual(reg[str(path)].name, f"{tempo_procs.tag(path)}.json")
-            self.assertEqual(json.loads(reg[str(path)].read_text()), {"dir": str(path), "task": tid})
+        # the store's tasks, the gone one among them until it is pruned
+        self.assertEqual(sorted(p.name for p in tempo_state.folders()), sorted(IDS))
         self.assertEqual(fx["gone"], self.root / "gone" / ".tempo" / "T-1")
-        self.assertIn(str(fx["gone"]), reg)
         self.assertFalse((self.root / "gone").exists())
+        self.assertEqual(tempo_state.prune(write=False), [fx["gone"]])
         # live stub
         pid = fx["live_pid"]
         self.assertTrue(tempo_procs.alive(pid))
         self.assertTrue(tempo_procs.is_claude(pid, tempo_procs.snapshot()))
         self.assertEqual(int((self.root / "live.pid").read_text()), pid)
-        self.assertEqual(json.loads((fx["cache"] / "sessions" / f"{pid}.json").read_text()), [str(fx["tasks"]["T-live"])])
+        self.assertEqual([x["dirs"] for x in tempo_state.sessions() if x["pid"] == pid], [[str(fx["tasks"]["T-live"])]])
         self.assertFalse((self.root / "bin" / "claude").exists())
         self.assertEqual(fx["env"], {"TEMPO_CACHE": str(self.root / "cache"),
                                      "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TEMPO_NOTIFY": "0"})

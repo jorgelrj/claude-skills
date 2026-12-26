@@ -21,6 +21,7 @@ import tempo_distill as td  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 
@@ -47,7 +48,7 @@ class Base(unittest.TestCase):
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
-        r = mock.patch.object(tempo_procs, "REGISTRY", self.cache / "tasks")
+        r = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
         r.start()
         self.addCleanup(r.stop)
         self.repo = self.tmp / "repo"
@@ -152,7 +153,7 @@ class Eligibility(Base):
         d = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
         self.prs["https://x/pull/2"] = "OPEN"
         self.write_prs()
-        s = json.loads((d / "state.json").read_text())
+        s = dict(tempo_state.read(d))
         s["prs"] = [{"url": "https://x/pull/1", "main": True}, {"url": "https://x/pull/2"}]
         state_seed.seed_task(d.parent, d.name, s)
         ok, why = self.verdicts()["T-001"]
@@ -167,7 +168,7 @@ class Eligibility(Base):
 
     def test_a_task_whose_only_pr_was_added_with_pr_add_is_not_never_shipped(self):
         d = self.task("T-001")
-        s = json.loads((d / "state.json").read_text())
+        s = dict(tempo_state.read(d))
         s["prs"] = [{"url": "https://x/pull/5", "main": False}]
         state_seed.seed_task(d.parent, d.name, s)
         self.prs["https://x/pull/5"] = "OPEN"; self.write_prs()
@@ -194,7 +195,7 @@ class Eligibility(Base):
         self.write_prs()
         self.assertEqual(self.verdicts()["W-1"], (True, "done, every child shipped"))
         self.task("AV-1", stage="BUILD", status="ABORTED", root=self.tmp / "db" / ".tempo", parent=self.root / "W-1")
-        s = json.loads((self.root / "W-1" / "state.json").read_text())
+        s = dict(tempo_state.read(self.root / "W-1"))
         s["children"]["db"] = {"folder": str(self.tmp / "db" / ".tempo" / "AV-1"), "dropped": True}
         s["children"]["ui"] = {"folder": None, "dropped": True}  # a dependent dropped before it was registered
         state_seed.seed_task(self.root, "W-1", s)
@@ -273,59 +274,58 @@ class Apply(Base):
         self.assertFalse((self.root / "T-001").exists())
 
     def records(self):
-        reg = self.cache / "tasks"
-        return sorted(json.loads(f.read_text())["dir"] for f in reg.glob("*.json")) if reg.is_dir() else []
+        return sorted(map(str, tempo_state.folders()))
 
-    def test_delete_and_archive_drop_registry_records(self):
+    def test_delete_and_archive_leave_the_task_list(self):
         a = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
         b = self.task("T-002", pr="https://x/pull/2", pr_state="MERGED")
         c = self.task("T-003", pr="https://x/pull/3", pr_state="OPEN")
-        for d in (a, b, c):
-            tempo_procs.register(d)
         self.assertEqual(len(self.records()), 3)
         self.assertEqual(self.run_cli("apply", "--task", "T-001", "--delete")[0], 0)
         self.assertEqual(self.run_cli("apply", "--task", "T-002", "--archive")[0], 0)
-        self.assertEqual(self.records(), [str(c.resolve())])  # the kept task keeps its record
-        self.assertTrue(all(Path(d).exists() for d in self.records()))
+        self.assertEqual(self.records(), [str(c.resolve())])  # the kept task stays in the list
+        self.assertEqual(tempo_state.prune(write=False), [])  # the deleted one is never reported as gone
+        self.assertEqual(tempo_state.read(self.root / "archive" / "T-002")["status"], "DONE")
         self.assertEqual(list(tempo_procs.registry()), [tempo_procs.tag(c)])
 
     def test_archive_folder(self):
         (self.root / "archive" / "T-001").mkdir(parents=True)
         a = self.task("T-001", files=("decisions.md",))
-        sub = a / "sub"
-        sub.mkdir()
-        tempo_procs.register(a)
-        tempo_procs.register(sub)
         other = self.task("T-002")
-        tempo_procs.register(other)
+        tempo_state.add_event(a, ev="note")
         dest = td.archive_folder(self.repo, a)
         self.assertEqual(dest.resolve(), (self.root / "archive" / "T-001-2").resolve())
         self.assertEqual(td.archive_folder(self.repo, self.task("T-001")).name, "T-001-3")
-        self.assertTrue((dest / "decisions.md").exists() and (dest / "state.json").exists())
+        self.assertTrue((dest / "decisions.md").exists())
+        self.assertEqual(tempo_state.read(dest)["task"], "T-001")
         self.assertTrue((dest / td.STAMP).read_text().strip().endswith("Z"))
         self.assertFalse(a.exists())
         self.assertEqual(self.records(), [str(other.resolve())])
 
-    def test_archive_folder_move_fails_reregisters(self):
+    def test_an_archived_task_keeps_its_row_state_and_events_at_the_new_folder(self):
+        a = self.task("T-001")
+        tempo_state.add_event(a, ev="note")
+        with tempo_state._backend().read() as db:
+            uid = state_seed._task(db, a)
+        dest = td.archive_folder(self.repo, a)
+        with tempo_state._backend().read() as db:
+            self.assertEqual(state_seed._task(db, dest), uid)  # the move recorded its place
+        self.assertEqual([e["ev"] for e in tempo_state.events(dest)], ["note"])
+
+    def test_archive_folder_move_fails_keeps_the_row(self):
         a = self.task("T-001", files=("decisions.md",))
-        sub = a / "sub"
-        sub.mkdir()
-        tempo_procs.register(a)
-        tempo_procs.register(sub)
-        before = sorted(f.name for f in (self.cache / "tasks").glob("*.json"))
+        before = self.records()
         out = io.StringIO()
         with mock.patch.object(td.shutil, "move", side_effect=OSError("disk full")), redirect_stdout(out):
             with self.assertRaises(OSError):
                 td.archive_folder(self.repo, a)
         self.assertIn("FAILED T-001: disk full", out.getvalue())
         self.assertTrue(a.exists())
-        self.assertEqual(sorted(f.name for f in (self.cache / "tasks").glob("*.json")), before)
-        rec = json.loads((self.cache / "tasks" / before[0]).read_text())
-        self.assertEqual(set(rec), {"dir", "task"})
+        self.assertEqual(self.records(), before)
+        self.assertEqual(tempo_state.read(a)["task"], "T-001")
 
-    def test_archive_folder_stamp_fails_keeps_records_gone(self):
+    def test_archive_folder_stamp_fails_leaves_the_task_archived(self):
         a = self.task("T-001")
-        tempo_procs.register(a)
         out = io.StringIO()
         with mock.patch.object(Path, "write_text", side_effect=OSError("read-only")), redirect_stdout(out):
             with self.assertRaises(OSError):
@@ -333,8 +333,9 @@ class Apply(Base):
         self.assertIn("FAILED T-001", out.getvalue())
         self.assertIn("archive", out.getvalue())
         self.assertFalse(a.exists())
-        self.assertTrue((self.root / "archive" / "T-001" / "state.json").exists())
-        self.assertEqual(self.records(), [])  # no record points at the old, gone path
+        self.assertEqual(tempo_state.read(self.root / "archive" / "T-001")["task"], "T-001")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(tempo_state.prune(write=False), [])
 
     def test_apply_archive_goes_on_after_a_failed_move(self):
         a = self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
@@ -361,16 +362,12 @@ class Apply(Base):
     def dropped_with_worker(self, status):
         """T-x DROPPED with `fleet: K-1`, its files 20 days old, and a parked fleet record K-1 in `status`."""
         d = self.task("T-x", status="DROPPED")
-        s = json.loads((d / "state.json").read_text())
+        s = dict(tempo_state.read(d))
         s.update(fleet="K-1", dropped={"why": "done elsewhere"})
         state_seed.seed_task(d.parent, d.name, s)
         self.age(d, 20)
-        tempo_procs.register(d)
         fleet = self.cache / "fleet"
         fleet.mkdir(parents=True)
-        cache = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)  # fleet_block reads the records there
-        cache.start()
-        self.addCleanup(cache.stop)
         now = time.time()
         rec = {"key": "K-1", "cwd": str(self.repo), "repo": str(self.repo), "created": now - 30 * td.DAY, "status": status,
                "reason": "a question", "task": "T-x", "request": "r", "flow": "FEATURE", "backend": "headless",
@@ -445,7 +442,7 @@ class Abandoned(Base):
 
     def test_dropped_is_abandoned(self):
         d = self.task("T-001", stage="BUILD", status="DROPPED")
-        st = json.loads((d / "state.json").read_text())
+        st = dict(tempo_state.read(d))
         st["dropped"] = {"why": "done elsewhere"}
         state_seed.seed_task(d.parent, d.name, st)
         self.age(d, 20)
@@ -503,7 +500,7 @@ class Abandoned(Base):
         self.assertTrue(d.exists())
         code, out = self.run_cli("apply", "--abandoned", "T-006", "--abandoned-after", "30", "--archive")
         self.assertEqual(code, 0, out)
-        self.assertTrue((self.root / "archive" / "T-006" / "state.json").exists())
+        self.assertTrue(tempo_state.is_task(self.root / "archive" / "T-006"))
         self.assertFalse(d.exists())
 
     def test_apply_refuses_an_abandoned_task_that_came_back(self):
@@ -514,6 +511,45 @@ class Abandoned(Base):
         self.assertEqual(code, 1)
         self.assertIn("REFUSED T-006", out)
         self.assertTrue(d.exists())
+
+
+class Idle(Base):
+    def test_the_marker_and_the_folder_own_time_are_no_activity(self):
+        d = self.task("T-001", stage="BUILD", status="FAILED", files=("task.md",))
+        self.age(d, 40)
+        os.utime(d / ".task")
+        os.utime(d)
+        self.assertEqual(td.idle_days(d), 40)
+        tempo_state.add_event(d, ev="note")
+        self.assertEqual(td.idle_days(d), 0)
+
+    def test_a_process_row_is_activity(self):
+        d = self.task("T-001", stage="BUILD", status="FAILED")
+        self.age(d, 40)
+        tempo_state.change_procs(d, lambda rows: rows.append({"label": "db", "pid": 0}))
+        self.assertEqual(td.idle_days(d), 0)
+
+
+class HomeFolder(Base):
+    def test_the_tasks_of_a_home_that_is_a_repo_are_archived_beside_the_store(self):
+        home = self.repo
+        os.environ.pop("TEMPO_CACHE")
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "TEMPO_CHECKOUT_STORE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        r = mock.patch.object(tempo_procs, "HOME_CACHE", home / ".cache" / "tempo")
+        r.start()
+        self.addCleanup(r.stop)
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.task("T-002", pr="https://x/pull/2", pr_state="MERGED")
+        store = home / ".tempo" / "tempo.db"
+        self.assertTrue(store.is_file())
+        self.assertEqual(sorted(self.verdicts()), ["T-001", "T-002"])
+        self.assertEqual(self.run_cli("apply", "--task", "T-001", "--archive")[0], 0)
+        self.assertEqual(self.run_cli("apply", "--task", "T-002", "--delete")[0], 0)
+        self.assertEqual(self.run_cli("archive", "--days", "1")[0], 0)
+        self.assertTrue(store.is_file())
+        self.assertEqual(tempo_state.read(home / ".tempo" / "archive" / "T-001")["task"], "T-001")
 
 
 class ArchivePrune(Base):

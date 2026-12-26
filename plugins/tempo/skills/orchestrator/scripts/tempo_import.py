@@ -662,7 +662,7 @@ def _scan(checkouts, skip):
     def unlisted(*_):
         world.unread += 1
 
-    for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks", unread):
+    for path in _listed(tempo_procs.HOME_CACHE / "tasks", unread):
         found = _File(path)
         value, why = _json_file(found, dict, "object")
         if not why and not isinstance(value.get("dir"), str):

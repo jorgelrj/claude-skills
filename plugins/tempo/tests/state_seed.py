@@ -23,7 +23,7 @@ def _in(cache):
         yield
         return
     cache = Path(cache)
-    with mock.patch.multiple(tempo_procs, HOME_CACHE=cache, REGISTRY=cache / "tasks"), \
+    with mock.patch.object(tempo_procs, "HOME_CACHE", cache), \
             mock.patch.dict(os.environ, {"TEMPO_CACHE": str(cache)}):  # the store lies there too
         yield
 

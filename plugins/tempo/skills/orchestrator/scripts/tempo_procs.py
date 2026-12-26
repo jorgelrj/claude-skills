@@ -100,7 +100,6 @@ import tempo_os  # noqa: E402
 
 HOME_CACHE = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "scripts" / "tempo_config.py"
-REGISTRY = HOME_CACHE / "tasks"
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 TAG_RE = re.compile(r"\bTEMPO_TAG=([0-9a-f]{12})\b")
 OWNER_RE = re.compile(r"\bTEMPO_OWNER=(\d+)\b")
