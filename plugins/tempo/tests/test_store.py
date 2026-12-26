@@ -29,12 +29,14 @@ from unittest import mock
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(PLUGIN / "tests"))
 import tempo_db  # noqa: E402
 import tempo_import  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_state  # noqa: E402
+import state_seed  # noqa: E402
 
 GROUPS = {"tasks", "fleet", "campaign", "notify", "run"}
 UNSET = ("TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME", "TEMPO_PYTHON_SWITCH", "GIT_DIR", "GIT_COMMON_DIR",
@@ -1669,6 +1671,30 @@ class Kinds(Case):
             path.unlink()
             self.assertIsNone(tempo_state.record(kind, key))
 
+    def test_unreadable_rows_are_named(self):
+        cases = {"fleet": ("K-1", "K-2"), "usage": ("/a", "/b"), "usd": ("K-1", "K-2"), "ledger": ("1", "2"),
+                 "watcher": ("fleet", "fleet:aa")}
+        for kind, (bad, good) in cases.items():
+            with self.subTest(kind):
+                for key in (bad, good):
+                    state_seed.seed_record(kind, key, {"n": key})
+                state_seed.break_record(kind, bad)
+                for call in (lambda: tempo_state.record(kind, bad), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError) as raised:
+                        call()
+                    self.assertNotIsInstance(raised.exception, tempo_state.BadRecord)
+                unread = []
+                self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
+                self.assertEqual([(k, type(e)) for k, e in unread], [(bad, tempo_state.StoreError)])
+
+    def test_a_folder_that_may_not_be_entered_keeps_its_wait(self):
+        self.made()
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        with mock.patch.object(tempo_state, "_read_marker", side_effect=tempo_state._Closed("closed")):
+            unread = []
+            self.assertEqual(tempo_state.records("wait", unreadable=unread), {})
+        self.assertEqual([k for k, _ in unread], [str(self.task)])
+
     def test_a_new_kind_needs_only_a_table_and_an_entry(self):
         table = tempo_db.Migration(2, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
                                                        "value TEXT NOT NULL", "UNIQUE (machine_id, name)"),), True)
@@ -1792,6 +1818,136 @@ class Kinds(Case):
         self.assertEqual(seen, [{"seq": 3, "receipt": "r"}])
         self.assertEqual(tempo_state.record("wait", str(self.task))["seq"], 1)
         self.assertEqual(sorted(r["wait_seq"] for r in self.rows("waits")), [1, 3])
+
+
+class LeftBehind(Case):
+    """A data file of the cache that the store has no record in use for (spec §4 Records left behind)."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("GROUPS", ("tasks", "fleet")),
+                            ("LATER", {g: p for g, p in tempo_import.LATER.items() if g != "fleet"})):
+            patch = mock.patch.object(tempo_import, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.cache = self.tmp / "cache"
+        patch = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, name, content):
+        path = self.cache / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+        return path
+
+    def assert_left(self, call, path):
+        with self.assertRaises(tempo_state.NotImported) as raised:
+            call()
+        self.assertRegex(str(raised.exception), re.escape(str(path)) + r": run .* db import-files\Z")
+
+    def test_a_skipped_record_raises_and_is_named(self):
+        broken = self.write("fleet/K-1.json", b"{")
+        self.write("fleet/K-2.json", {"key": "K-2"})
+        tempo_import.run()
+        self.assertTrue(broken.is_file())
+        for call in (lambda: tempo_state.record("fleet", "K-1"),
+                     lambda: tempo_state.change_record("fleet", "K-1", lambda rec: self.fail("called")),
+                     lambda: tempo_state.new_record("fleet", "K-1", {}),
+                     lambda: tempo_state.records("fleet")):
+            self.assert_left(call, broken)
+        unread = []
+        self.assertEqual(list(tempo_state.records("fleet", unreadable=unread)), ["K-2"])
+        self.assertEqual([(k, type(e)) for k, e in unread], [("K-1", tempo_state.NotImported)])
+        self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
+        self.assertEqual([r["name"] for r in self.rows("fleets")], ["K-2"])
+        campaign = self.write("campaigns/c/campaign.json", b"{")
+        self.switch(("tasks", "fleet", "campaign"))
+        self.assert_left(lambda: tempo_state.record("campaign", "c"), campaign)
+        self.assert_left(lambda: tempo_state.new_record("campaign", "c", {}), campaign)
+
+    def test_a_row_in_use_wins(self):
+        tempo_state.new_record("fleet", "K-1", {"n": 1})
+        tempo_state.change_record("usd", "K-1", lambda rec: rec.update(n=1))
+        self.write("fleet/K-1.json", b"{")
+        self.write("fleet/usd/K-1.json", b"{")
+        self.assertEqual(tempo_state.record("fleet", "K-1")["n"], 1)
+        self.assertEqual(tempo_state.record("usd", "K-1"), {"n": 1})
+        tempo_state.change_record("fleet", "K-1", lambda rec: rec.update(n=2))
+        tempo_state.new_record("fleet", "K-1", {"n": 3})
+        unread = []
+        self.assertEqual(tempo_state.records("fleet", unreadable=unread)["K-1"]["n"], 3)
+        self.assertEqual(unread, [])
+
+    def test_a_status_line_and_a_watcher_go_on(self):
+        files = {("usage", "/x/.claude"): "usage.json", ("usd", "K-1"): "fleet/usd/K-1.json",
+                 ("watcher", "fleet"): "fleet/watcher.state", ("watcher", "fleet:aa"): "fleet/watcher.aa.state"}
+        for (kind, key), name in files.items():
+            with self.subTest(kind=kind, key=key):
+                path = self.write(name, {})
+                self.assert_left(lambda: tempo_state.record(kind, key), path)
+                self.assert_left(lambda: tempo_state.records(kind), path)
+                seen = []
+                tempo_state.change_record(kind, key, lambda rec: seen.append(dict(rec)) or rec.update(n=1))
+                self.assertEqual(seen, [{}])
+                self.assertEqual(tempo_state.record(kind, key), {"n": 1})
+
+    def test_the_kinds_of_the_later_groups_are_named_too(self):
+        self.switch(GROUPS)
+        self.made()
+        files = {("wait", str(self.task)): f"notify/waits/{tempo_procs.tag(self.task)}.json",
+                 ("digest", "2026-12-23/slack:a"): "notify/digest.json",
+                 ("claims", "fleet:K-1.ab/7"): "fleet/claims/K-1.ab.json",
+                 ("claims", "campaign:C-1.ab/7"): "campaigns/C-1/claims.ab.json"}
+        for (kind, key), name in files.items():
+            with self.subTest(kind=kind, key=key):
+                path = self.write(name, {})
+                self.assert_left(lambda: tempo_state.record(kind, key), path)
+                unread = []
+                tempo_state.records(kind, unreadable=unread)
+                self.assertEqual([type(e) for _, e in unread], [tempo_state.NotImported])
+                path.unlink()
+        held = self.write("notify/held.json", [])
+        unread = []
+        self.assertEqual(tempo_state.records("held", unreadable=unread), {})
+        self.assertEqual([k for k, _ in unread], ["held.json"])
+        self.assertEqual(tempo_state.add_record("held", {}), "1")
+        self.assert_left(lambda: tempo_state.records("held"), held)
+
+    def test_a_ledger_that_was_skipped_is_named(self):
+        ledger = self.write("fleet/ledger.tsv", b"\xff\n")
+        tempo_import.run()
+        self.assertTrue(ledger.is_file())
+        unread = []
+        self.assertEqual(tempo_state.records("ledger", unreadable=unread), {})
+        self.assertEqual([(k, type(e)) for k, e in unread], [("ledger.tsv", tempo_state.NotImported)])
+        self.assert_left(lambda: tempo_state.records("ledger"), ledger)
+        self.assertEqual(tempo_state.add_record("ledger", {"key": "K-1"}), "1")
+        self.assertEqual(tempo_state.record("ledger", "1"), {"key": "K-1"})
+
+    def test_nothing_left_behind_costs_one_look(self):
+        tempo_state.new_record("fleet", "K-1", {})
+        looks = []
+        for name in ("lstat", "stat", "listdir", "scandir"):
+            real = getattr(os, name)
+
+            def counted(path=".", *a, real=real, name=name, **k):
+                if str(path).startswith(str(self.cache / "fleet")):
+                    looks.append(name)
+                return real(path, *a, **k)
+
+            patch = mock.patch.object(os, name, counted)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for call, expected in ((lambda: tempo_state.record("fleet", "K-1"), 0),
+                               (lambda: tempo_state.record("fleet", "K-2"), 1),
+                               (lambda: tempo_state.change_record("fleet", "K-1", lambda rec: False), 0),
+                               (lambda: tempo_state.records("fleet"), 1),
+                               (lambda: tempo_state.records("ledger"), 1),
+                               (lambda: tempo_state.records("usd"), 1)):
+            looks.clear()
+            call()
+            self.assertEqual(len(looks), expected, looks)
 
 
 class Location(Case):

@@ -10,6 +10,7 @@ This is the only code that deletes what a person's tasks were kept in. A file is
 when `imported_files` names it with the hash it still has, and only with a Backup that holds it.
 """
 import contextlib
+import csv
 import datetime as dt
 import hashlib
 import io
@@ -25,6 +26,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import tempo_db
 import tempo_os
@@ -69,11 +71,12 @@ class ImportWaits(Stopped):
 
 
 class _Changed(Exception):
-    """A file of `folder` changed, came or went after it was read. None: the folder of no task."""
+    """A file of `folder` changed, came or went after it was read. None: the folder of no task. `file`: the one that
+    did, when one is known."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, file=None):
         super().__init__(folder)
-        self.folder = folder
+        self.folder, self.file = folder, file
 
 
 class _Unfit(Exception):
@@ -554,8 +557,173 @@ class _Listed:
         self.path, self.value, self.file = Path(path), value, found
 
 
+# ---------- the groups that live only in the cache ----------
+
+class CacheGroup(NamedTuple):
+    """What the import needs to know of a group whose old files lie under the cache alone."""
+    files: "object"  # (cache) -> the data files, in the order they are imported; OSError for a folder not listed
+    locks: "object"  # (cache) -> the lock files, deleted with them and never waited for
+    rows: "object"  # (path, data) -> [(kind, key, record)] of one file; ValueError when it cannot be parsed
+    holders: "object"  # (cache, table) -> [(pid or None, what it is, how to end it)] of the live older processes
+
+
+_WATCHER = re.compile(r"watcher(?:\.(.+))?\.state")
+FRESH = 60.0  # seconds after its last heartbeat in which a watcher of an older TEMPO runs: it beats every 15 s at most
+
+
+def _is_file_there(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _visible(folder, suffix):
+    return [folder / name for name in _names(folder) if name.endswith(suffix) and not name.startswith(".")]
+
+
+def _fleet_files(cache):
+    fleet = cache / "fleet"
+    records = _visible(fleet, ".json")
+    usd = _visible(fleet / "usd", ".json")
+    ledger = fleet / "ledger.tsv"
+    watchers = [fleet / name for name in _names(fleet) if _WATCHER.fullmatch(name)]
+    usage = cache / "usage.json"
+    # the records first: a ledger row names the record of its worker
+    return [*records, *usd, *([ledger] if _is_file_there(ledger) else []), *watchers,
+            *([usage] if _is_file_there(usage) else [])]
+
+
+def _fleet_locks(cache):
+    usage = cache / "usage.lock"
+    return [*_visible(cache / "fleet", ".lock"), *([usage] if _is_file_there(usage) else [])]
+
+
+def _object(data):
+    """The JSON object a file holds. ValueError when it holds none the store can take."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError("it is no UTF-8") from e
+    value, why = _parsed(text)
+    if not why and not isinstance(value, dict):
+        why = "it is no object"
+    if why:
+        raise ValueError(why)
+    return value
+
+
+def _ledger(data):
+    """The rows of a ledger, each by the names of its header line."""
+    try:
+        rows = list(csv.DictReader(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8"), delimiter="\t"))
+    except UnicodeDecodeError as e:
+        raise ValueError("it is no UTF-8") from e
+    except csv.Error as e:
+        raise ValueError(f"it is no table: {e}") from e
+    if any(None in row for row in rows):
+        raise ValueError("a row has more fields than its header line names")
+    return rows
+
+
+def _fleet_rows(path, data):
+    if path.name == "ledger.tsv":
+        return [("ledger", "", row) for row in _ledger(data)]
+    watcher = _WATCHER.fullmatch(path.name)
+    if watcher:
+        key = f"fleet:{watcher.group(1)}" if watcher.group(1) else "fleet"
+        return [("watcher", key, _object(data))]
+    value = _object(data)
+    if path == _cache() / "usage.json":
+        dirs = value.get("dirs", {})
+        if not isinstance(dirs, dict) or not all(isinstance(x, dict) for x in dirs.values()):
+            raise ValueError("it holds a reading that is no object")
+        return [("usage", key, entry) for key, entry in dirs.items()]
+    if path.parent.name == "usd":
+        return [("usd", path.stem, value)]
+    if isinstance(value.get("task_dir"), str) and "\0" in value["task_dir"]:
+        raise ValueError("it names a folder with a NUL character")
+    return [("fleet", path.stem, value)]
+
+
+def _kill(pid):
+    return f"taskkill /PID {pid} /F" if tempo_os.WINDOWS else f"kill {pid}"
+
+
+def _read_object(path):
+    """The object a file holds, None when it cannot be read as one: such a file names no process."""
+    found = _File(path)
+    if found.data is None:
+        return None
+    try:
+        return _object(found.data)
+    except ValueError:
+        return None
+
+
+def _fleet_holders(cache, table):
+    """The supervisors and watchers of an older fleet that run."""
+    try:
+        files = _fleet_files(cache)
+    except OSError:  # the import does not run either: the folder is named where it is listed
+        return []
+    found = []
+    for path in files:
+        watcher = _WATCHER.fullmatch(path.name)
+        if path.parent.name != "fleet" or not (watcher or path.suffix == ".json"):
+            continue
+        value = _read_object(path) or {}
+        pid = value.get("pid" if watcher else "supervisor_pid")
+        if type(pid) is not int or pid not in table:
+            continue
+        if watcher:
+            beat = value.get("beat")
+            if isinstance(beat, (int, float)) and time.time() - beat <= FRESH:
+                found.append((pid, f"fleet watcher ({_shown(path.name)})", _kill(pid)))
+        elif re.search(rf'_supervise"?\s+"?{re.escape(path.stem)}"?(?:\s|$)', table[pid]["command"]):
+            found.append((pid, f"fleet supervisor of {_shown(path.stem)}",
+                          f"{_kill(pid)}, then `tempo_fleet.py repair`"))
+    return found
+
+
+CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fleet_holders)}
+
+
+def _unimported(imported):
+    """The groups of the cache that are not imported yet: an older process of one of them holds the import back."""
+    return [g for g in GROUPS if g in CACHE_GROUPS and g not in imported]
+
+
+def _read_group(world, group, entry, unread):
+    """The files of a group of the cache: each with its records, or why it cannot be taken."""
+    cache, found = _cache(), []
+    for kind, listing in (("data", entry.files), ("locks", entry.locks)):
+        try:
+            paths = listing(cache)
+        except OSError as e:
+            unread(Path(e.filename or cache), e)
+            continue
+        for path in paths:
+            read = _File(path)
+            if kind == "locks":
+                if read.hash is not None:
+                    world.locks.setdefault(group, []).append(read)
+                continue
+            rows, why = None, read.error
+            if not why:
+                try:
+                    rows = entry.rows(path, read.data)
+                except ValueError as e:
+                    why = str(e)
+            found.append((read, rows, why))
+    if found:
+        world.cache[group] = found
+
+
 class _World:
-    """What is on disk: the task folders that hold old files, the registry records and the session files."""
+    """What is on disk: the task folders that hold old files, the registry records, the session files and the files
+    of the groups of the cache."""
 
     def __init__(self):
         self.tasks = []
@@ -569,6 +737,8 @@ class _World:
         self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
         self.claim_locks = []
+        self.cache = {}  # group of the cache -> [(file, its records or None, why none)]
+        self.locks = {}  # group of the cache -> its lock files
         self.unread = 0  # places that cannot be listed or asked for: what they hold is not known to be nothing
 
 
@@ -747,6 +917,10 @@ def _scan(checkouts, skip):
                 except OSError as e:
                     unread(top / name, e)
 
+    for group in GROUPS:
+        if group in CACHE_GROUPS:
+            _read_group(world, group, CACHE_GROUPS[group], unread)
+
     queue += named
     while queue:
         text, told = queue.pop(0)
@@ -819,6 +993,7 @@ def _scan(checkouts, skip):
 def _signature(world):
     files = [f for t in world.tasks for f in t.files.values()]
     files += [r.file for r in world.records + world.sessions]
+    files += [f for found in world.cache.values() for f, _, _ in found]
     return {str(f.path): f.hash for f in files}
 
 
@@ -917,11 +1092,12 @@ def _processes():
     return table
 
 
-def _waits(world, left=()):
+def _waits(world, left=(), groups=()):
     """One line per older process that runs: a session named by a sessions/<pid>.json of the cache, and under
-    TEMPO_CACHE one of this machine's cache that lists a folder of this import. `left`: the files an earlier run
-    recorded and has not deleted yet, which the deletion takes whatever the scan finds. StoreError when there is a
-    session file and the processes cannot be listed."""
+    TEMPO_CACHE one of this machine's cache that lists a folder of this import, and the live older processes of each
+    of `groups`, the groups of the cache that are not imported yet. `left`: the files an earlier run recorded and has
+    not deleted yet, which the deletion takes whatever the scan finds. StoreError when there is a session file, or a
+    file of one of `groups`, and the processes cannot be listed."""
     found = []
     try:
         for path in _listed(_cache() / "sessions"):
@@ -934,7 +1110,14 @@ def _waits(world, left=()):
     except OSError as e:
         raise StoreError(f"{_shown(e.filename)}: it cannot be listed, so it cannot be told whether an older session is "
                          f"running: nothing is changed ({e.strerror or e})") from e
-    if not found:
+    cache, asked = _cache(), []
+    for group in groups:
+        try:
+            if CACHE_GROUPS[group].files(cache):
+                asked.append(CACHE_GROUPS[group])
+        except OSError:  # the scan names it, and the group is not imported while it cannot be listed
+            continue
+    if not found and not asked:
         return []
     table, lines = _processes(), []
     for path, only in found:
@@ -965,6 +1148,9 @@ def _waits(world, left=()):
             if not dirs:
                 continue
         lines.append(f"IMPORT WAITS: session pid {pid} ({', '.join(map(_shown, dirs)) or 'no task folder'}): close it")
+    for entry in asked:
+        for pid, what, how in entry.holders(cache, table):
+            lines.append(f"IMPORT WAITS: {what}{'' if pid is None else f' pid {pid}'}: {how}")
     return lines
 
 
@@ -1008,7 +1194,8 @@ def _differs(source, built, base, at=()):
     if type(source) is type(built) and source == built:
         return None
     if isinstance(source, str) and isinstance(built, str):
-        folder = at == ("parent",) or (len(at) == 3 and at[0] == "children" and at[2] == "folder")
+        folder = at in (("parent",), ("task_dir",)) or (len(at) == 3 and (at[0], at[2]) in (("children", "folder"),
+                                                                                           ("nodes", "task_dir")))
         if _equal_time(source, built) or (folder and _same_folder(source, built, base)):
             return None
     return name
@@ -1036,13 +1223,15 @@ def _rebuild(db, uid):
 class _Result:
     def __init__(self):
         self.lines, self.mismatches, self.files, self.skipped, self.kept = [], [], [], {}, {}
-        self.tasks = self.claims = self.sessions = 0
+        self.tasks = self.claims = self.sessions = self.records = 0
+        self.group = None  # the group of the cache whose records are counted
         self.made = []  # (task, uid)
 
     def counts(self):
         out = []
         for n, one, many in ((self.tasks, "task", "tasks"), (self.claims, "claimed folder", "claimed folders"),
-                             (self.sessions, "session", "sessions")):
+                             (self.sessions, "session", "sessions"),
+                             (self.records, f"{self.group} record", f"{self.group} records")):
             if n:
                 out.append(f"{n} {one if n == 1 else many}")
         return ", ".join(out)
@@ -1245,6 +1434,74 @@ def _insert_group(db, world, keys, held_changed):
     return result
 
 
+def _put(db, kind, key, rec, at, taken):
+    """Add the record of an old file unless the store holds one for it: ("added", its rows) or ("known", None) or
+    ("conflict", None). `at`: the file's write time. `taken`: the numbered rows that already stand for a row of the
+    files, so that a row that is there twice is two rows."""
+    numbered = kind in tempo_state._NUMBERED
+    where = None if numbered else tempo_state._where(kind, key)
+    held = tempo_state._rows_of(db, kind, where)
+    for _, uid, stored in held:
+        if uid not in taken and _differs(rec, stored, "") is None:
+            taken.add(uid)
+            return "known", None
+    if held and not numbered:
+        return "conflict", None
+    if numbered:
+        table = tempo_state.KINDS[kind].table
+        last = db.one(f"SELECT MAX(position) AS n FROM {table} WHERE machine_id = ?",
+                      (tempo_state._machine(db),))["n"]
+        where = {"position": 1 if last is None else last + 1}
+    if kind in tempo_state._OWN_ROWS:
+        tempo_state._save_own(db, kind, key, None, {}, rec, at)
+    else:  # a watcher of an older TEMPO is of level 0, whatever this version's level is
+        tempo_state._save_value(db, kind, where, None, {}, rec, at, {"level": 0} if kind == "watcher" else None)
+    made = tempo_state._rows_of(db, kind, where)
+    taken.update(uid for _, uid, _ in made)
+    return "added", made
+
+
+def _cache_plan(group):
+    """The plan of a group of the cache: the records each file gives are added to the store and compared."""
+    def plan(db, world, keys, held):
+        result, known, taken = _Result(), _known(db, group), set()
+        result.group = group
+        for found, rows, why in world.cache.get(group, []):
+            if not _fresh(found, known):
+                continue
+            path = str(found.path)
+            if os.path.realpath(path) in world.skip:
+                why = "skipped by --skip"
+            why = held.get(found.path) or why
+            if why:
+                result.skipped[path] = (found.hash, why)
+                result.lines.append(f"SKIPPED: {_shown(path)}: {why}")
+                continue
+            conflict = False
+            try:
+                for kind, key, rec in rows:
+                    did, made = _put(db, kind, key, rec, tempo_db.utc_text(found.mtime), taken)
+                    conflict = conflict or did == "conflict"
+                    if did != "added":
+                        continue
+                    result.records += 1
+                    field = _differs(rec, made[0][2] if made else None, "")
+                    if field:
+                        result.mismatches.append((found.path, field))
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as e:
+                raise _Unfit(found.path, f"the store cannot take it: {e}") from e
+            if conflict:
+                result.skipped[path] = (found.hash, "the store holds another version of a record in it")
+                result.lines.append(f"CONFLICT: {_shown(path)}")
+            else:
+                result.files.append(found)
+        if result.files:
+            result.files += [f for f in world.locks.get(group, []) if _fresh(f, known)]
+        return result
+
+    return plan
+
+
 def _mismatch_lines(mismatches):
     return [f"REFUSED: {_shown(path)}: {field} does not read back from the store as it is in the file, so nothing is "
             f"imported or deleted. To keep that file and import the rest: {_command('--skip', str(path))}"
@@ -1270,10 +1527,10 @@ def _scratch():
 
 def _compare(groups, skip):
     """Try the import of `groups` in a copy of the store, one after the other. Returns (world, what each gave, the
-    files an earlier import recorded and has not deleted yet)."""
+    files an earlier import recorded and has not deleted yet, the groups of the cache that are not imported)."""
     with _scratch() as store:
         with store.read() as db:
-            checkouts = _checkouts(db)
+            checkouts, unimported = _checkouts(db), _unimported(_imported(db))
             left = [path for group in GROUPS for path, row in sorted(_known(db, group).items())
                     if row["state"] == "imported" and _hash(path) == row["hash"]]
         world = _scan(checkouts, skip)
@@ -1287,10 +1544,11 @@ def _compare(groups, skip):
                     break
                 except _Unfit as e:
                     held[e.folder] = e.why
-    return world, results, left
+    return world, results, left, unimported
 
 
-_PLANS = {"tasks": _insert_group}  # a later group joins here and in GROUPS
+# a group of the cache joins by its entry in CACHE_GROUPS and its place in GROUPS
+_PLANS = {"tasks": _insert_group, **{group: _cache_plan(group) for group in CACHE_GROUPS}}
 
 
 # ---------- the Backup ----------
@@ -1402,7 +1660,7 @@ def _fill_backup(part, files):
             for found in files:
                 now = _File(found.path)
                 if now.hash != found.hash:
-                    raise _Changed(found.path.parent)
+                    raise _Changed(found.path.parent, found.path)
                 member = tarfile.TarInfo(_arc(found.path))
                 member.size, member.mtime, member.mode = len(now.data), int(now.mtime), 0o600
                 tar.addfile(member, io.BytesIO(now.data))
@@ -1632,6 +1890,9 @@ def _finish(store, group, lines):
     ready = {}
     for name, held in sorted(folders.items()):
         folder = Path(name)
+        if group in CACHE_GROUPS:  # no task folder: a KEY may well be called `state`
+            ready[name] = held
+            continue
         task = [r for r in held if os.path.basename(r["path"]) in (*DATA, *LOCKS)]
         if not task:
             ready[name] = held
@@ -1686,7 +1947,8 @@ def _finish(store, group, lines):
         if not held:
             continue
         try:
-            done = _delete_rows(Path(name), held, lines)
+            done = [_delete_one(r, lines) for r in held] if group in CACHE_GROUPS \
+                else _delete_rows(Path(name), held, lines)
         except OSError as e:
             lines.append(f"WARN: {_shown(name)}: its files are not all deleted: {e.strerror or e}")
             continue
@@ -1709,7 +1971,7 @@ def _unchanged(made, files):
     one."""
     for found in files:
         if _hash(found.path) != found.hash:
-            raise _Changed(found.path.parent)
+            raise _Changed(found.path.parent, found.path)
     for task, _ in made:
         for name in DATA:
             if name not in task.files and not _gone(task.folder / name):
@@ -1721,17 +1983,21 @@ def _import_group(store, group, skip, lines, held):
     changes = {}
     while True:
         with store.read() as db:
-            known, checkouts = _known(db, group), _checkouts(db)
+            known, checkouts, unimported = _known(db, group), _checkouts(db), _unimported(_imported(db))
         world = _scan(checkouts, skip)
         _at("listed")
         keys = _keys(world)
-        fresh = any(_fresh_data(t, known) for t in world.tasks) \
-            or any(_fresh(x.file, known) for x in world.records + world.sessions) \
-            or any(known.get(path, {}).get("hash", "") != hash_ for path, (hash_, _) in world.bad.items())
+        data = [f for f, _, _ in world.cache.get(group, [])]
+        if group in CACHE_GROUPS:
+            fresh = any(_fresh(f, known) for f in data)
+        else:
+            fresh = any(_fresh_data(t, known) for t in world.tasks) \
+                or any(_fresh(x.file, known) for x in world.records + world.sessions) \
+                or any(known.get(path, {}).get("hash", "") != hash_ for path, (hash_, _) in world.bad.items())
         if not fresh:
             return None
         _at("hashed")
-        waits = _waits(world)  # again, right before the transaction: a session may have started since the run began
+        waits = _waits(world, groups=unimported)  # again, right before the transaction: a session may have started since the run began
         if waits:
             raise ImportWaits(waits)
         for holder in sorted({t.holder for t in world.tasks}):
@@ -1758,12 +2024,13 @@ def _import_group(store, group, skip, lines, held):
                 _at("backed-up")
                 _unchanged(result.made, result.files)
         except _Changed as e:
-            changes[e.folder] = changes.get(e.folder, 0) + 1
-            if changes[e.folder] > 3:
-                if e.folder not in {t.folder for t in world.tasks}:  # no task waits for it: nothing to hold back
+            where = e.file if e.file in {f.path for f in data} else e.folder  # a file of the cache waits alone
+            changes[where] = changes.get(where, 0) + 1
+            if changes[where] > 3:
+                if where not in {t.folder for t in world.tasks} | {f.path for f in data}:  # no task waits for it: nothing to hold back
                     raise Stopped([f"REFUSED: {_shown(e.folder)}: a file in it changes each time it is read, so nothing "
                                    "is imported or deleted: run the command again"]) from e
-                held[e.folder] = "it changed while it was read"
+                held[where] = "it changed while it was read"
             continue
         except _Unfit as e:
             held[e.folder] = e.why
@@ -1783,13 +2050,19 @@ def _store(**limit):
 def waiting(group, where=None):
     """The number of old files of a group that wait for its import: 0 once the group is marked imported, and for a group
     this version has no import for. One of them per task folder's file, record and session file, and one per place that
-    cannot be read. A lock file alone is none."""
+    cannot be read. A lock file alone is none. For a group of the cache only the cache is listed, never a checkout:
+    each access to its records asks this."""
     if group not in GROUPS:
         return 0
     with _store().read() as db:
         if group in _imported(db):
             return 0
         checkouts = _checkouts(db)
+    if group in CACHE_GROUPS:
+        try:
+            return len(CACHE_GROUPS[group].files(_cache()))
+        except OSError:
+            return 1
     with _naming(where):
         world = _scan(checkouts, set())
     files = sum(len([name for name in task.files if name in DATA]) for task in world.tasks)
@@ -1818,9 +2091,9 @@ def _resolved(skip):
 
 
 def _dry_run(groups, skip):
-    world, results, left = _compare(groups, skip)
+    world, results, left, unimported = _compare(groups, skip)
     try:
-        waits = _waits(world, left)
+        waits = _waits(world, left, unimported)
     except StoreError as e:  # it compares all the same: a dry run changes nothing
         waits = [f"REFUSED: {e}"]
     lines = list(world.lines) + waits + [f"DELETE: {_shown(path)}" for path in left]
@@ -1844,13 +2117,13 @@ def _mark_empty(store, groups):
                 _mark_group(db, group)
 
 
-def _finish_left(left):
+def _finish_left(left, groups=()):
     """End an import that was cut short, as a run does: `left` is {group: the files it recorded as imported and that are
     still there}. Gives the lines to warn with, again at each command for as long as the end cannot be done. A busy
     store is not waited for."""
     lines, unfinished = [], "WARN: OLD FILES: the import is not finished:"
     try:
-        waits = _waits(_World(), [path for paths in left.values() for path in paths])
+        waits = _waits(_World(), [path for paths in left.values() for path in paths], groups)
         if waits:
             return [f"{unfinished} {line}" for line in waits]
         store = _store(limit=0.2)
@@ -1883,8 +2156,11 @@ def start(where, groups):
             with _naming(where):
                 return _scan(checkouts, set())
 
+        def files_of(world):
+            return any(world.cache.get(g) for g in groups if g not in imported)
+
         world, lines = look(), []
-        if world.tasks or world.records or world.sessions or world.unread or world.bad:
+        if world.tasks or world.records or world.sessions or world.unread or world.bad or files_of(world):
             lines, world = run(groups, where=where), look()
         # no store is made for this: a command that only reads, or is refused, writes nothing
         if not (world.tasks or world.records or world.sessions or world.unread) \
@@ -1892,25 +2168,33 @@ def start(where, groups):
             # no later command looks for their old files again. A busy store is not waited for: a command that only
             # reads goes on, and the next one marks them
             with contextlib.suppress(StoreError):
-                _mark_empty(_store(limit=0.2), groups)
-        return lines, None
+                _mark_empty(_store(limit=0.2), [g for g in groups if not world.cache.get(g)])
+        warning = None
+        if _has_later(groups):
+            with _naming(where):
+                warning = old_files_warning()
+        return lines, warning
     left = {}
     for row in recorded:
         if row["state"] == "imported" and row["import_group"] in groups and not _gone(row["path"]):
             left.setdefault(row["import_group"], []).append(row["path"])
-    warnings = _finish_left(left) if left else []
+    warnings = _finish_left(left, _unimported(imported)) if left else []
     lines = []
     holders = {h for h in map(_checkout_of, named) if h}
     old = [h for h in holders if any(_old_folders(h))]
+    warn = _has_later(groups)
     if old:
         skipped = {os.path.realpath(r["path"]): r["hash"] for r in recorded if r["state"] == "skipped"}
         # a checkout no import has seen, with files that no import has skipped as they are
         if not _scoped() and any(os.path.realpath(h) not in seen and _new_old(h, skipped) for h in old):
             lines = run(groups, where=where)
             lines = [] if lines == ["IMPORTED: nothing", *_not_compared()] else lines
+            warn = False
         else:
-            with _naming(where):
-                warnings += filter(None, [old_files_warning()])
+            warn = True
+    if warn:
+        with _naming(where):
+            warnings += filter(None, [old_files_warning()])
     return lines, "\n".join(warnings) or None
 
 
@@ -1932,14 +2216,15 @@ def _import(groups, skip, dry_run):
             imported, checkouts = _imported(db), _checkouts(db)
             left = [path for group in GROUPS for path, row in _known(db, group).items() if row["state"] == "imported"]
         world = _scan(checkouts, skip)
-        waits = _waits(world, left)
+        waits = _waits(world, left, _unimported(imported))
         if waits:
             raise ImportWaits(waits)
         open_groups = [g for g in GROUPS if g not in imported]
-        if not open_groups or not (world.tasks or world.records or world.sessions):
+        if not open_groups or not (world.tasks or world.records or world.sessions
+                                   or any(world.cache.get(g) for g in open_groups)):
             break
         try:
-            seen, results, _ = _compare(open_groups, skip)
+            seen, results, *_ = _compare(open_groups, skip)
         except (StoreError, OSError):
             with store.read() as db:
                 if _imported(db).keys() != imported.keys() and attempt < 3:
@@ -2035,18 +2320,50 @@ def _unrecorded(folder, known):
     return out
 
 
-def old_files_warning():
-    """The `WARN: OLD FILES:` line for task files an older TEMPO wrote for a group that is imported, else None."""
+def _later_files(db, groups):
+    """The files of the imported groups of the cache among `groups` that no import recorded as they are now."""
+    out, imported = [], _imported(db)
+    for group in groups:
+        if group not in CACHE_GROUPS or group not in imported:
+            continue
+        known = _known(db, group)
+        try:
+            paths = CACHE_GROUPS[group].files(_cache())
+        except OSError:
+            continue
+        for path in paths:
+            found, row = _File(path), known.get(str(path))
+            if not _fresh(found, known):
+                continue
+            if row and row["state"] == "skipped" and row["hash"] == found.hash \
+                    and tempo_state._attrs(db, row["uid"]).get("why") != CHANGED:
+                continue
+            out.append(found.path)
+    return out
+
+
+def _has_later(groups):
+    if not any(g in CACHE_GROUPS for g in groups):
+        return False
     with _store().read() as db:
-        if "tasks" not in _imported(db):
-            return None
+        return bool(_later_files(db, groups))
+
+
+def old_files_warning():
+    """The `WARN: OLD FILES:` line for files an older TEMPO wrote for a group that is imported, else None."""
+    with _store().read() as db:
+        tasks = "tasks" in _imported(db)
         known, checkouts = _known(db, "tasks"), _checkouts(db)
         changed = {path for path, row in known.items()
                    if row["state"] == "skipped" and tempo_state._attrs(db, row["uid"]).get("why") == CHANGED}
-    world = _scan(checkouts, set())
-    found = [t.files[n].path for t in world.tasks if _tells(t.folder) for n in _fresh_data(t, known)
-             if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
-             or str(t.files[n].path) in changed or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
+        later = _later_files(db, GROUPS)
+    world, found = _World(), []
+    if tasks:
+        world = _scan(checkouts, set())
+        found = [t.files[n].path for t in world.tasks if _tells(t.folder) for n in _fresh_data(t, known)
+                 if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
+                 or str(t.files[n].path) in changed or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
+    found += later
     if not found:
         return None
     try:

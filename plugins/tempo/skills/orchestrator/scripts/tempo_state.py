@@ -1872,10 +1872,17 @@ def _require_import(folder=None):
         raise _not_imported(where)
 
 
-def require_import():
-    """For a script that lists tasks, before it reads any: raise NotImported while the old task files wait, so that
-    it never answers with an empty list."""
-    _require_import()
+def require_import(*groups):
+    """For a script that lists, before it reads any: raise NotImported for the first of `groups` whose old files wait,
+    so that it never answers with an empty list. Without an argument it asks for `tasks`."""
+    for group in groups or ("tasks",):
+        if group == "tasks":
+            _require_import()
+        elif group in STORE_GROUPS:
+            import tempo_import  # inside: it imports this module at the top
+            count = tempo_import.waiting(group)
+            if count:
+                raise _not_imported(f"{group}, {count} old files")
 
 
 def not_imported_exit(run):
@@ -3090,28 +3097,133 @@ def _where(kind, key):
     return dict(zip(spec.keys, parts)) if len(parts) == 2 else None
 
 
-def _rows_of(db, kind, where=None):
-    """[(key, uid, record)] of this machine's rows of a kind, those that match `where`."""
+def _data_file(kind, key):
+    """The old file that holds the record `key` of a kind."""
+    cache = _record_folder("fleet").parent
+    if kind == "usage":
+        return cache / "usage.json"
+    if kind == "usd":
+        return cache / "fleet" / "usd" / f"{key}.json"
+    if kind == "ledger":
+        return cache / "fleet" / "ledger.tsv"
+    if kind in ("held", "digest"):
+        return cache / "notify" / f"{kind}.json"
+    if kind == "wait":
+        return cache / "notify" / "waits" / f"{tempo_procs.tag(key)}.json"
+    if kind == "claims":
+        side, _, record = key.split("/", 1)[0].partition(":")
+        name, _, repo = record.rpartition(".")
+        if side == "campaign":
+            return cache / "campaigns" / name / f"claims.{repo}.json"
+        return cache / "fleet" / "claims" / f"{record}.json"
+    return _record_path(kind, key)
+
+
+_ONE_FILE = ("usage", "ledger", "held", "digest")  # one file holds the records of many keys
+
+
+def _data_files(kind, sides):
+    """[(key, file)] of the old data files of a kind that are there, by their names alone. A kind with one file for
+    all keys gives the file's name as the key; so does a wait, whose file's name does not tell its folder, and a
+    folder that cannot be listed."""
+    cache = _record_folder("fleet").parent
+    if kind in _ONE_FILE:
+        path = _data_file(kind, "")
+        return [(path.name, path)] if _there(path, False) else []
+
+    def names(folder):
+        try:
+            return sorted(os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+
+    def records(folder, key, pattern=r"([^.].*)\.json"):
+        try:
+            found = names(folder)
+        except OSError:
+            return [(folder.name, folder)]
+        return [(key(m), folder / m.group(0)) for m in filter(None, (re.fullmatch(pattern, n) for n in found))]
+
+    if kind == "fleet":
+        return records(cache / "fleet", lambda m: m.group(1))
+    if kind == "usd":
+        return records(cache / "fleet" / "usd", lambda m: m.group(1))
+    if kind == "wait":
+        return records(cache / "notify" / "waits", lambda m: m.group(0))
+    if kind == "watcher":
+        return [found for side in sides for found in records(
+            _record_folder(side), lambda m, side=side: f"{side}:{m.group(1)}" if m.group(1) else side,
+            r"watcher(?:\.(.+))?\.state")]
+    try:
+        campaigns = names(cache / "campaigns")
+    except OSError:
+        return [("campaigns", cache / "campaigns")]
+    if kind == "campaign":
+        return [(i, cache / "campaigns" / i / "campaign.json") for i in campaigns
+                if _there(cache / "campaigns" / i / "campaign.json", False)]
+    out = records(cache / "fleet" / "claims", lambda m: f"fleet:{m.group(1)}")
+    for i in campaigns:
+        out += [(f"campaign:{i}.{key}", path) for key, path in
+                records(cache / "campaigns" / i, lambda m: m.group(1), r"claims\.(.+)\.json")]
+    return out
+
+
+def _left_behind(kind, key):
+    """Records left behind, one rule for every access (spec §4): raise NotImported while the data file of `key` is
+    there and the store has no row in use for it, which the caller has found out. Only the file's name is looked at."""
+    path = _data_file(kind, key)
+    if _there(path, False):
+        raise _not_imported(path)
+
+
+def _rows_of(db, kind, where=None, unreadable=None):
+    """[(key, uid, record)] of this machine's rows of a kind, those that match `where`. A record that cannot be read
+    raises; with a list as `unreadable` it is left out and (key, error) goes there."""
     spec = KINDS[kind]
     wanted = {"machine_id": _machine(db), **(where or {})}
     found = " AND ".join(f"t.{name} = ?" for name in wanted)
+    out = []
+
+    def take(key, uid, load):
+        try:
+            out.append((key, uid, load()))
+        except StoreError as e:
+            if unreadable is None:
+                raise
+            unreadable.append((key, e))
+
     if kind in _OWN_ROWS:
         rows = db.all(f"SELECT t.uid, t.{spec.keys[0]} FROM {spec.table} t WHERE {found} AND t.replaced_at IS NULL "
                       f"ORDER BY t.{spec.keys[0]}", tuple(wanted.values()))
-        return [(r[spec.keys[0]], r["uid"], _load_own(db, kind, r["uid"])) for r in rows]
+        for r in rows:
+            take(r[spec.keys[0]], r["uid"], lambda: _load_own(db, kind, r["uid"]))
+        return out
     if kind == "wait":
-        out = {}
+        newest = {}
         for r in db.all(f"SELECT t.uid, t.task_uid, t.value FROM waits t JOIN tasks k ON k.uid = t.task_uid "
                         f"WHERE {found} AND k.replaced_at IS NULL ORDER BY t.updated_at", tuple(wanted.values())):
-            folder = _folder_of(_row(db, r["task_uid"]))
-            if folder.is_dir() and _holds(_row(db, r["task_uid"]), _read_marker(folder)):
-                out[str(folder)] = r["uid"], _with(_loads(r["value"]), "dir", lambda f: _deref(db, f))
-        return [(key, *out[key]) for key in sorted(out)]
+            task = _row(db, r["task_uid"])
+            newest[str(_folder_of(task))] = task, r
+        for key in sorted(newest):
+            task, r = newest[key]
+            folder = _folder_of(task)
+            try:  # one that may not be entered is not gone
+                if not (_there(folder) and _holds(task, _read_marker(folder))):
+                    continue
+            except StoreError as e:
+                if unreadable is None:
+                    raise
+                unreadable.append((key, e))
+                continue
+            take(key, r["uid"], lambda: _with(_loads(r["value"]), "dir", lambda f: _deref(db, f)))
+        return out
     order = ", ".join(f"t.{name}" for name in spec.keys)
     rows = db.all(f"SELECT t.uid, t.value, {order} FROM {spec.table} t WHERE {found} ORDER BY {order}",
                   tuple(wanted.values()))
-    return [("/".join(str(r[name]) for name in spec.keys), r["uid"],
-             None if r["value"] is None else _loads(r["value"])) for r in rows]
+    for r in rows:
+        take("/".join(str(r[name]) for name in spec.keys), r["uid"],
+             lambda: None if r["value"] is None else _loads(r["value"]))
+    return out
 
 
 def _load_own(db, kind, uid):
@@ -3126,15 +3238,16 @@ def _load_own(db, kind, uid):
     return rec
 
 
-def _save_own(db, kind, key, uid, old, new):
-    """Write the keys of a fleet or campaign record that differ; `uid` None makes its row."""
+def _save_own(db, kind, key, uid, old, new, at=None):
+    """Write the keys of a fleet or campaign record that differ; `uid` None makes its row. `at`: the rows'
+    `updated_at`, only for the import."""
     spec = KINDS[kind]
     status = new.get("status" if kind == "fleet" else "state")
     status = status if isinstance(status, str) else None
     made = uid is None
     if made:
         uid = _uid()
-        _insert(db, spec.table, {"uid": uid, spec.keys[0]: key, "status": status})
+        _insert(db, spec.table, {"uid": uid, spec.keys[0]: key, "status": status}, at)
     differs = False
     for name in dict.fromkeys([*new, *old]):
         a, b = old.get(name, _MISSING), new.get(name, _MISSING)
@@ -3144,13 +3257,13 @@ def _save_own(db, kind, key, uid, old, new):
         if kind == "fleet" and name == "task_dir" and b is not _MISSING:
             b = _ref(db, b)
         if kind == "campaign" and name == "nodes":
-            b = _write_nodes(db, uid, a if isinstance(a, dict) else {}, b)
-        _set_attr(db, uid, name, b)
+            b = _write_nodes(db, uid, a if isinstance(a, dict) else {}, b, at)
+        _set_attr(db, uid, name, b, at)
     if differs and not made:
         _update(db, spec.table, {"uid": uid}, {"status": status})
 
 
-def _write_nodes(db, uid, old, new):
+def _write_nodes(db, uid, old, new, at=None):
     """Write the nodes that differ, one row each. Returns what stands for `nodes` in the attributes."""
     after = new if isinstance(new, dict) else {}
     rows = {r["node_key"]: r["position"]
@@ -3173,7 +3286,7 @@ def _write_nodes(db, uid, old, new):
             _update(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key}, columns)
         else:
             last += 1
-            _insert(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key, "position": last, **columns})
+            _insert(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key, "position": last, **columns}, at)
     return {"$nodes": True} if isinstance(new, dict) else new
 
 
@@ -3208,14 +3321,15 @@ def _extra_columns(db, kind, rec):
     return {}
 
 
-def _save_value(db, kind, where, uid, old, new):
-    """Write a record that is one value; `uid` None makes its row."""
+def _save_value(db, kind, where, uid, old, new, at=None, more=None):
+    """Write a record that is one value; `uid` None makes its row. Only the import passes `at`, the row's
+    `updated_at`, and `more`, columns that are not this version's own."""
     if uid is not None and _same(old, new):
         return
     stored = _with(new, "dir", lambda f: _ref(db, f)) if kind == "wait" else new
-    columns = {"value": _json(stored), **_extra_columns(db, kind, new)}
+    columns = {"value": _json(stored), **_extra_columns(db, kind, new), **(more or {})}
     if uid is None:
-        _insert(db, KINDS[kind].table, {"uid": _uid(), **where, **columns})
+        _insert(db, KINDS[kind].table, {"uid": _uid(), **where, **columns}, at)
     else:
         _update(db, KINDS[kind].table, {"uid": uid}, columns)
 
@@ -3232,9 +3346,27 @@ def records(kind, prefix="", unreadable=None):
     for side in old:
         found.update(_file_records(kind, side, prefix, unreadable))
     if len(old) < len(sides):
+        switched, bad = [side for side in sides if side not in old], []
         with _backend().read() as db:
-            found.update((key, rec) for key, _, rec in _rows_of(db, kind)
-                         if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
+            rows = _rows_of(db, kind, unreadable=bad)
+        found.update((key, rec) for key, _, rec in rows
+                     if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
+        bad = [(key, e) for key, e in bad
+               if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old)]
+        in_use = {key for key, _, _ in rows} | {key for key, _ in bad}
+        if kind == "wait":  # a file is named by the folder's tag
+            in_use = {f"{tempo_procs.tag(key)}.json" for key in in_use}
+        elif kind == "claims":
+            in_use = set()  # a file holds many cards: it is named while it is there
+        for key, path in _data_files(kind, switched):
+            whole = kind in _ONE_FILE or kind == "wait"
+            if (whole or key.startswith(prefix) or (kind == "claims" and prefix.startswith(key))) \
+                    and key not in in_use:
+                bad.append((key, _not_imported(path)))
+        if bad:
+            if unreadable is None:
+                raise bad[0][1]
+            unreadable.extend(bad)
     return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
 
 
@@ -3243,10 +3375,14 @@ def record(kind, key):
     if _files(kind, group):
         return _file_record(kind, key)
     where = _where(kind, key)
-    if where is None:
-        return None
-    with _backend().read() as db:
-        return next((rec for _, _, rec in _rows_of(db, kind, where)), None)
+    if where is not None:
+        with _backend().read() as db:
+            rows = _rows_of(db, kind, where)
+        if rows:
+            return rows[0][2]
+    if kind not in _NUMBERED:
+        _left_behind(kind, key)
+    return None
 
 
 def _left_wait(db, folder):
@@ -3273,6 +3409,8 @@ def change_record(kind, key, fn):
     with _backend().write() as db:
         found = next(iter(_rows_of(db, kind, where)), None)
         if not found and spec.missing == "none":
+            if kind in _OWN_ROWS:
+                _left_behind(kind, key)
             return None
         if found:
             _, uid, old = found
@@ -3301,7 +3439,10 @@ def new_record(kind, key, rec):
         return new
     _count_moves(kind, {}, new)
     with _backend().write() as db:
-        for _, uid, _old in _rows_of(db, kind, _where(kind, key)):
+        rows = _rows_of(db, kind, _where(kind, key))
+        if not rows:
+            _left_behind(kind, key)
+        for _, uid, _old in rows:
             _update(db, spec.table, {"uid": uid}, {"replaced_at": _stamp()})
         _save_own(db, kind, key, None, {}, new)
     return new

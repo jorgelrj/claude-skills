@@ -150,6 +150,24 @@ def mend_state(dir, cache=None):
             tempo_state._delete(db, "attrs", {"owner_uid": _task(db, dir), "name": "broken"})
 
 
+def break_record(kind, key, cache=None):
+    """A record that is there cannot be read, on the side its group uses now: a file with bad text, or a row whose
+    value is no JSON."""
+    with _in(cache):
+        spec = tempo_state.KINDS[kind]
+        group = spec.group or key.split(":", 1)[0]
+        if group not in tempo_state.STORE_GROUPS:
+            tempo_state._data_file(kind, key).write_bytes(b"\xff{")
+            return
+        with _store().write() as db:
+            where = tempo_state._where(kind, key)
+            [(_, uid, _)] = tempo_state._rows_of(db, kind, where)
+            if kind in ("fleet", "campaign"):
+                tempo_state._insert(db, "attrs", {"owner_uid": uid, "name": "broken", "value": "{"})
+            else:
+                tempo_state._update(db, spec.table, {"uid": uid}, {"value": "{"})
+
+
 def set_events(dir, events, cache=None):
     """Replace the task's events with `events`."""
     with _in(cache):

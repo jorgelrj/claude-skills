@@ -61,6 +61,17 @@ def arc(path):
     return os.path.realpath(path).lstrip("/")
 
 
+@contextlib.contextmanager
+def other_process(*words):
+    """The pid of a process that runs for the block, with `words` in its command line."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *words])
+    try:
+        yield process.pid
+    finally:
+        process.kill()
+        process.wait()
+
+
 class Case(unittest.TestCase):
     scoped = False  # TEMPO_CACHE set
 
@@ -1934,6 +1945,235 @@ class Safe(Case):
         self.assertTrue(any(x.startswith(f"SKIPPED: {self.task}: ") and "without TEMPO_CACHE" in x for x in lines), lines)
         self.assertEqual((self.files(self.task), self.rows("tasks")), (before, []))
         self.assertTrue(record.is_file())
+
+
+class CacheGroups(Case):
+    """A group that lives only in the cache: `fleet`, switched on here and in no shipped list."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(tempo_import, "GROUPS", ("tasks", "fleet"))
+        self.patch(tempo_import, "LATER", {g: p for g, p in tempo_import.LATER.items() if g != "fleet"})
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet"})
+        self.fleet_dir = self.cache / "fleet"
+
+    def record(self, key="K-1", at=WRITTEN, **more):
+        rec = {"key": key, "status": "DONE", "repo": str(self.repo), **more}
+        return self.write(self.fleet_dir / f"{key}.json", rec, at)
+
+    def usd(self, key="K-1", usd=1.5, at=WRITTEN):
+        return self.write(self.fleet_dir / "usd" / f"{key}.json", {"sessions": {"s1": usd}}, at)
+
+    def ledger(self, *keys, at=WRITTEN):
+        head = "ended\tkey\tstatus\n"
+        return self.write(self.fleet_dir / "ledger.tsv",
+                          head + "".join(f"2026-12-01 10:00\t{k}\tDONE\n" for k in keys), at)
+
+    def watcher(self, name="watcher.state", at=WRITTEN, **memory):
+        return self.write(self.fleet_dir / name, {"seen": {}, **memory}, at)
+
+    def usage(self, pct=10.0):
+        return self.write(self.cache / "usage.json", {"version": 1, "dirs": {"/x/.claude": {
+            "five_hour": {"used_pct": pct, "at": 1.0}}}})
+
+    def everything(self):
+        """One file of each kind of the group, and its two lock files."""
+        self.record()
+        self.usd()
+        self.ledger("K-1")
+        self.watcher()
+        self.usage()
+        data = [self.fleet_dir / "K-1.json", self.fleet_dir / "usd" / "K-1.json", self.fleet_dir / "ledger.tsv",
+                self.fleet_dir / "watcher.state", self.cache / "usage.json"]
+        locks = [self.write(self.fleet_dir / "K-1.lock", ""), self.write(self.cache / "usage.lock", "")]
+        return data, locks
+
+    def marked(self):
+        return {r["import_group"] for r in self.rows("imports")}
+
+    def test_the_files_are_counted_everywhere(self):
+        data, locks = self.everything()
+        groups = ["tasks", "fleet"]
+        self.assertTrue(tempo_import.pending("fleet"))
+        self.assertEqual(tempo_import.waiting("fleet"), len(data))
+        self.assertEqual(set(tempo_import.old_files("fleet")), set(data + locks))
+        lines = self.run_import(dry_run=True)
+        self.assertEqual({x for x in lines if x.startswith("DELETE: ")}, {f"DELETE: {p}" for p in data + locks})
+        with tempo_import._store().write():  # a store is there, so that an empty group would be marked
+            pass
+        with mock.patch.object(tempo_import, "run", lambda *a, **k: []):
+            tempo_import.start(self.repo, groups)
+        self.assertEqual(self.marked(), {"tasks"})
+        lines, _ = tempo_import.start(self.repo, groups)
+        self.assertIn("IMPORTED: 5 fleet records", lines)
+        self.assertIn("fleet", self.marked())
+        self.assertEqual([p for p in data + locks if p.exists()], [])
+        self.assertFalse(tempo_import.pending("fleet"))
+        self.assertEqual(tempo_state.record("fleet", "K-1")["status"], "DONE")
+        self.assertEqual(tempo_state.record("usd", "K-1"), {"sessions": {"s1": 1.5}})
+        self.assertEqual(tempo_state.records("ledger")["1"]["key"], "K-1")
+        self.assertEqual(tempo_state.record("watcher", "fleet"), {"seen": {}})
+        self.assertEqual(tempo_state.record("usage", "/x/.claude")["five_hour"]["used_pct"], 10.0)
+        [row] = self.rows("fleet_ledger")
+        self.assertEqual(row["fleet_uid"], self.rows("fleets")[0]["uid"])
+        self.assertEqual(self.rows("fleets")[0]["updated_at"], tempo_db.utc_text(WRITTEN))
+
+    def test_waiting_scans_no_checkout(self):
+        self.old()
+        self.record()
+        with mock.patch.object(tempo_import, "_scan", side_effect=AssertionError("a scan")):
+            self.assertEqual(tempo_import.waiting("fleet"), 1)
+            self.assertTrue(tempo_import.pending("fleet"))
+            with self.assertRaises(tempo_state.NotImported) as raised:
+                tempo_state.require_import("fleet")
+        self.assertRegex(str(raised.exception), r"\Afleet, 1 old files: run .* db import-files\Z")
+        with self.assertRaisesRegex(tempo_state.NotImported, r"\Atasks, "):
+            tempo_state.require_import()
+        with mock.patch.object(tempo_state, "STORE_GROUPS", {"tasks"}):
+            tempo_state.require_import("fleet")
+
+    def test_a_file_changed_after_the_comparison(self):
+        self.record()
+        compared, compare = [], tempo_import._compare
+
+        def counted(groups, skip):
+            compared.append(groups)
+            return compare(groups, skip)
+
+        self.patch(tempo_import, "_compare", counted)
+        with self.at("compared", lambda: self.record(status="FAILED")):
+            self.run_import()
+        self.assertEqual(len(compared), 2)
+        self.assertEqual(tempo_state.record("fleet", "K-1")["status"], "FAILED")
+
+    def test_a_broken_file_is_skipped_alone(self):
+        self.record()
+        broken = self.write(self.fleet_dir / "K-2.json", "{")
+        usd = self.write(self.fleet_dir / "usd" / "K-1.json", "[1]")
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 fleet record", lines)
+        for path in (broken, usd):
+            self.assertTrue(any(x.startswith(f"SKIPPED: {path}: ") for x in lines), lines)
+            self.assertTrue(path.exists())
+        self.assertFalse((self.fleet_dir / "K-1.json").exists())
+        self.assertIn("fleet", self.marked())
+
+    def test_a_mismatch_changes_nothing(self):
+        self.old()
+        self.everything()
+        before = self.files()
+        with mock.patch.object(tempo_state, "_load_own", lambda *a: {"key": "other"}):
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        self.assertIn(str(self.fleet_dir / "K-1.json"), "\n".join(stop.lines))
+        self.assertEqual(self.files(), before)
+        self.assertEqual((self.rows("tasks"), self.rows("fleets"), self.backups()), ([], [], []))
+
+    def test_the_backup_holds_the_files(self):
+        data, locks = self.everything()
+        before = self.files(self.cache)
+        self.run_import()
+        self.assert_gone(before)
+        self.assertEqual(set(self.members()), {arc(p) for p in data + locks})
+
+    def test_only_these_files_go(self):
+        data, locks = self.everything()
+        others = [self.write(self.cache / name, "{}") for name in (
+            "fleet/claims/K-1.abc.json", "fleet/logs/K-1.jsonl", "fleet/K-1.log", "fleet/.K-1.json.7.tmp",
+            "fleet/watcher.tmp7", "notify/held.json", "campaigns/c/campaign.json", "notify/runner.json.bak")]
+        before = self.files(self.cache)
+        self.run_import()
+        after = self.files(self.cache)
+        self.assertEqual(set(before) - set(after), {str(p) for p in data + locks})
+        self.assertTrue(all(p.exists() for p in others))
+
+    def test_a_lock_file_alone_waits_for_nothing(self):
+        locks = [self.write(self.fleet_dir / "K-1.lock", ""), self.write(self.cache / "usage.lock", "")]
+        self.assertFalse(tempo_import.pending("fleet"))
+        self.assertEqual(tempo_import.start(self.repo, ["tasks", "fleet"]), ([], None))
+        self.assertEqual(self.run_import(), ["IMPORTED: nothing"])
+        self.assertTrue(all(p.exists() for p in locks))
+
+    def test_a_live_supervisor_and_watcher_wait(self):
+        self.old()
+        with other_process("_supervise", "K-1") as sup, other_process("watch") as watch:
+            self.record(supervisor_pid=sup, status="RUNNING")
+            self.watcher("watcher.ab.cd.state", pid=watch, beat=time.time())
+            before = self.files()
+            stop = self.stopped()
+            self.assertEqual(stop.code, 4)
+            self.assertEqual(len(stop.lines), 2, stop.lines)
+            [first] = [x for x in stop.lines if f"pid {sup}" in x]
+            [second] = [x for x in stop.lines if f"pid {watch}" in x]
+            self.assertTrue(first.startswith("IMPORT WAITS: ") and second.startswith("IMPORT WAITS: "), stop.lines)
+            end = f"taskkill /PID {sup} /F" if tempo_os.WINDOWS else f"kill {sup}"
+            self.assertIn(end, first)
+            self.assertIn("then `tempo_fleet.py repair`", first)
+            self.assertIn("K-1", first)
+            self.assertNotIn("repair", second)
+            self.assertEqual(self.files(), before)
+            self.assertEqual(self.rows("tasks"), [])
+            dry = self.run_import(dry_run=True)
+            self.assertEqual([x for x in dry if x.startswith("IMPORT WAITS: ")], stop.lines)
+            with mock.patch.object(tempo_procs, "snapshot", lambda *a, **k: {}):
+                with self.assertRaisesRegex(tempo_db.StoreError, "processes cannot be listed"):
+                    self.run_import()
+        self.assertIn("IMPORTED: 1 task, 2 fleet records", self.run_import())
+
+    def test_a_pid_used_again_is_no_supervisor(self):
+        with other_process("_supervise", "K-10") as other, other_process("watch") as watch:
+            self.record(supervisor_pid=other)  # the process is the supervisor of another KEY
+            self.watcher(pid=watch, beat=time.time() - 3600)
+            self.assertIn("IMPORTED: 2 fleet records", self.run_import())
+
+    def test_a_folder_that_is_away_comes_back(self):
+        far = self.checkout("far")
+        task = far / ".tempo" / "T-002"
+        self.old(task)
+        self.record(task_dir=str(task), task="T-002")
+        far.rename(self.tmp / "away")
+        self.run_import()
+        self.assertEqual(tempo_state.record("fleet", "K-1")["task_dir"], str(task))
+        (self.tmp / "away").rename(far)
+        self.run_import()
+        self.assertEqual(tempo_state.record("fleet", "K-1")["task_dir"], str(task))
+        [value] = [r["value"] for r in self.rows("attrs") if r["name"] == "task_dir"]
+        self.assertEqual(json.loads(value), {"$task": self.rows("tasks")[0]["uid"]})
+
+    def test_an_imported_watcher_has_level_0(self):
+        self.watcher(pid=1, start="x")
+        self.run_import()
+        [row] = self.rows("watchers")
+        self.assertEqual((row["name"], row["level"], row["pid"], row["start_token"]), ("fleet", 0, 1, "x"))
+
+    def test_later_files(self):
+        self.record()
+        self.usd()
+        self.ledger("K-1")
+        self.run_import()
+        groups = ["tasks", "fleet"]
+        self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
+        later = WRITTEN + 1000
+        added = self.record("K-2", at=later)
+        known = self.record(at=later)
+        other = self.usd(usd=9.0, at=later)
+        ledger = self.ledger("K-1", "K-1", at=later)
+        warning = tempo_import.old_files_warning()
+        self.assertTrue(warning.startswith("WARN: OLD FILES: 4 old files"), warning)
+        _, warned = tempo_import.start(self.repo, groups)
+        self.assertEqual(warned, warning)
+        self.assertEqual(tempo_state.record("usd", "K-1"), {"sessions": {"s1": 1.5}})
+        lines = self.run_import()
+        self.assertIn(f"CONFLICT: {other}", lines)
+        self.assertIn("IMPORTED: 2 fleet records", lines)
+        self.assertEqual([p for p in (added, known, ledger, other) if p.exists()], [other])
+        self.assertEqual(sorted(tempo_state.records("fleet")), ["K-1", "K-2"])
+        self.assertEqual(list(tempo_state.records("ledger")), ["1", "2"])
+        self.assertEqual(tempo_state.record("usd", "K-1"), {"sessions": {"s1": 1.5}})
+        self.assertIsNone(tempo_import.old_files_warning())
+        self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
+        self.usd(usd=10.0, at=later + 1)  # changed: it is named again
+        self.assertTrue(tempo_import.old_files_warning().startswith("WARN: OLD FILES: 1 old files"))
 
 
 class CommandLine(Case):
