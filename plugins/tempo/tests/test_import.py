@@ -1320,6 +1320,31 @@ class Reloaded(Case):
     LOSE_TASK = "UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001'"
     LOSE_EVENT = "UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 1"
 
+    def test_a_load_passes_what_an_import_made_meanwhile_recorded(self):
+        for name in ("a skipped file", "a task in the same checkout"):
+            with self.subTest(name):
+                self.repo = self.checkout(name.replace(" ", "-"))
+                self.task = self.repo / ".tempo" / "T-001"
+                self.old()
+                broken = self.write(self.repo / ".tempo" / "T-005" / "state.json", "{")
+                self.register(broken.parent)
+                self.run_import()
+                out = self.saved("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 0")
+                if name == "a task in the same checkout":
+                    self.old(self.repo / ".tempo" / "T-009")
+                self.run_import()
+                stored = {r["path"]: r for r in self.rows("imported_files")}
+                self.db("load", out)
+                self.assertIn("T-001", [r["label"] for r in self.rows("tasks")])
+                self.assertEqual(self.read()["task"], "T-001")
+                rows = {table: self.rows(table) for table in tempo_db.TABLES}
+                self.assertEqual(stored, {r["path"]: r for r in rows["imported_files"] if r["path"] in stored})
+                self.assertEqual(len([r for r in rows["checkouts"] if r["path"] == str(self.repo)]), 1)
+                self.assertIn("LOADED: 0 rows", self.db("load", out))
+                self.assertEqual({table: self.rows(table) for table in tempo_db.TABLES}, rows)
+                for file in (*self.store.parent.glob("tempo.db*"), self.tmp / "machine" / "machine.json"):
+                    file.unlink()
+
     def test_a_lost_row_keeps_its_file_after_a_load(self):
         self.old(events=[{"n": i} for i in range(3)])
         self.killed_after_commit()

@@ -2287,6 +2287,41 @@ class Export(Case):
             [row] = self.rows(table)
             self.assertIn("$place", row["value"], table)
 
+    def test_a_load_ties_folders_to_the_checkout_the_store_has(self):
+        other = self.checkout("other")
+        place = other / ".tempo" / "T-009"
+        self.made(parent=str(other / ".tempo" / "T-008"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(place), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(place)}}})
+        tempo_state.new_record("fleet", "f1", {"task_dir": str(place)})
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        self.empty_cache()
+        self.made(self.repo / ".tempo" / "T-002")
+        self.made(other / ".tempo" / "T-007")  # both repos have a checkout row of their own here
+        db(self, "load", out)
+        found = tempo_state.read(self.task)
+        self.assertEqual((found["parent"], found["children"]["s1"]["folder"]),
+                         (str(other / ".tempo" / "T-008"), str(place)))
+        self.assertEqual(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"], str(place))
+        self.assertEqual(tempo_state.records("fleet")["f1"]["task_dir"], str(place))
+        self.assertEqual(sorted(r["path"] for r in self.rows("checkouts")), sorted([str(self.repo), str(other)]))
+        rows = self.everything()
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+        self.assertEqual(self.everything(), rows)
+
+    def test_a_load_over_the_same_folder_of_another_task_changes_nothing(self):
+        self.made()
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        self.empty_cache()
+        shutil.rmtree(self.task)
+        self.made()
+        rows = self.everything()
+        self.assertIn("another row with the same folder", db(self, "load", out, code=1))
+        self.assertEqual(self.everything(), rows)
+
     def test_a_load_names_what_was_left_out(self):
         self.with_events(3)
         self.spoil(1)

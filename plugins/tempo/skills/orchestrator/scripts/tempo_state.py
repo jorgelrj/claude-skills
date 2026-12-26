@@ -3580,6 +3580,7 @@ def _load_rows(db, file, rows):
     """Add the rows the store misses. Raises with the reasons, so that the transaction writes nothing."""
     empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
     tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
+    _merge_places(db, rows)
     reasons, added = [], _merge_imports(db, rows)
     for table, spec in tempo_db.TABLES.items():
         for row in rows[table]:
@@ -3616,6 +3617,45 @@ def _load_rows(db, file, rows):
     if reasons:
         raise _load_refused(file, reasons)
     return added
+
+
+def _take_stored(db, rows, table, columns):
+    """Take the rows of `table` that the store has under the same `columns` out of `rows`. Returns {the uid of the file's
+    row: that of the stored one, which stays}."""
+    same, kept = {}, []
+    for row in rows[table]:
+        stored = db.one(f"SELECT uid FROM {table} WHERE {' AND '.join(f'{c} = ?' for c in columns)}",
+                        tuple(row[c] for c in columns))
+        if stored:
+            same[row["uid"]] = stored["uid"]
+        else:
+            kept.append(row)
+    rows[table] = kept
+    return same
+
+
+def _merge_places(db, rows):
+    """A repo, a checkout and an old file that both the store and the file have are one thing, whatever their uids: what
+    an import made since the export is such a row. The stored one stays, and what the file ties to its own row is tied
+    to the stored one."""
+    repos = _take_stored(db, rows, "repos", ("repo_key",))
+    for row in rows["checkouts"]:
+        row["repo_uid"] = repos.get(row["repo_uid"], row["repo_uid"])
+    checkouts = _take_stored(db, rows, "checkouts", ("machine_id", "path"))
+    for table in ("tasks", "fleets", "campaigns"):
+        for row in rows[table]:
+            row["checkout_uid"] = checkouts.get(row["checkout_uid"], row["checkout_uid"])
+    moved = [('{"$place": [' + _json(old) + ", ", '{"$place": [' + _json(new) + ", ")
+             for old, new in checkouts.items() if old != new]
+    for row in (row for table in rows.values() for row in table):
+        if isinstance(row.get("value"), str):
+            for old, new in moved:
+                row["value"] = row["value"].replace(old, new)
+    # an old file's stored row is the newer truth, and so are its attributes
+    files = _take_stored(db, rows, "imported_files", ("machine_id", "path"))
+    owners = {**repos, **checkouts}
+    rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
+                     for row in rows["attrs"] if row["owner_uid"] not in files]
 
 
 def _merge_imports(db, rows):
