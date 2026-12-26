@@ -597,10 +597,20 @@ def task_status(d):
     try:
         s = tempo_state.read(d)
     except tempo_state.StoreError:  # never gone: nothing of it is stopped for that
-        return "UNKNOWN", {"unreadable": True}
+        return "UNKNOWN", {}
     if s is None:
         return ("GONE" if not Path(d).exists() else "UNKNOWN"), {}
     return s.get("status") or "RUNNING", s
+
+
+def _unreadable(d):
+    """Whether the task in `d` is there and what it is at cannot be read."""
+    import tempo_state
+    try:
+        tempo_state.read(d)
+    except tempo_state.StoreError:
+        return True
+    return False
 
 
 # ---------- stopping ----------
@@ -1084,9 +1094,9 @@ def sweep(a):
         m = marks(p)
         if m["tag"]:
             d = reg.get(m["tag"])
-            status, st = task_status(d) if d else ("UNREGISTERED", {})
+            status, _ = task_status(d) if d else ("UNREGISTERED", {})
             why = None
-            if st.get("unreadable"):
+            if status == "UNKNOWN" and d and _unreadable(d):
                 pass  # what this task is at cannot be told: nothing of it is a leftover
             elif m["owner"] and not is_claude(m["owner"], table):
                 why = "its session ended"
