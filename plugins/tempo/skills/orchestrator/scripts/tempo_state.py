@@ -560,7 +560,8 @@ def load(d):
 
 
 def save(d, s):
-    """Replace the task's whole state with `s`."""
+    """Replace the task's whole state with `s`. A command that saves has written the state, also when the values are
+    those it had: a resumed session that ends a task as it was ended before is told from the old end by that (#328)."""
     if s.get("status") in ENDED:
         s.pop("paused", None)
 
@@ -568,7 +569,7 @@ def save(d, s):
         held.clear()
         held.update(s)
 
-    if change(d, replace) is None:
+    if change(d, replace, written=True) is None:
         raise StoreError(f"{d}: it holds no task any more")
 
 
@@ -2432,10 +2433,10 @@ def create(dir, state, event=None):
     return new
 
 
-def change(dir, fn, event=None):
+def change(dir, fn, event=None, written=False):
     """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
     that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
-    is only claimed."""
+    is only claimed. `written`: count it as a write of the state also when nothing differs."""
     _require_import()
     p, row = _locate(dir)
     if not row or row["status"] == CLAIMED:
@@ -2448,10 +2449,10 @@ def change(dir, fn, event=None):
             return old
         new = _plain(new)
         columns, differs = _apply(db, row["uid"], p, old, new)
-        if differs:
-            written = _stamp()
-            _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": written})
-            new.written = tempo_db.epoch_seconds(written)
+        if differs or written:
+            stamp = _stamp()
+            _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": stamp})
+            new.written = tempo_db.epoch_seconds(stamp)
         if event is not None:
             _add_event(db, row["uid"], event)
     return new

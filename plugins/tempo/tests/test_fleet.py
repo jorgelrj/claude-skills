@@ -206,8 +206,9 @@ def claim():
     st("init", td, "--task", tid, "--flow", "FEATURE", "--title", "t", "--base-branch", "main", "--base-commit", "abc")
     return td
 def mine():
-    for p in glob.glob(".tempo/*/state.json"):
-        if json.load(open(p)).get("fleet") == os.environ.get("TEMPO_FLEET"):
+    for p in glob.glob(".tempo/*/.task"):
+        r = subprocess.run(state + ["show", os.path.dirname(p), "--json"], capture_output=True, text=True)
+        if r.returncode == 0 and json.loads(r.stdout).get("fleet") == os.environ.get("TEMPO_FLEET"):
             return os.path.dirname(p)
 if msg.startswith("/tempo:resume") and mine():
     st("pause", mine(), "--clear")
@@ -242,7 +243,7 @@ elif kind == "done":
     st("set", td, "--stage", "DONE")
 elif kind == "resume-done":
     td = mine()
-    status = json.load(open(os.path.join(td, "state.json")))["status"]
+    status = json.loads(st("show", td, "--json"))["status"]
     if status == "WAITING-ON-JORGE":
         st("wait", td, "--clear")
     elif status in ("ABORTED", "FAILED"):  # resume 5.2
@@ -2882,7 +2883,7 @@ class NoTaskFolderStates(Base):
                 self.worker(fields={"task": "T-001", "task_dir": str(d), "fleet": {**tempo_fleet.DEFAULTS,
                                                                                  "stall_minutes": 1}}, **kw)
                 if name == "state cannot be read":
-                    (d / "state.json").write_text("{")
+                    state_seed.break_state(d)
                 for f in d.iterdir():
                     os.utime(f, (time.time() - 7200,) * 2)
                 state_seed.set_written(d, time.time() - 7200, events=True)
@@ -3625,7 +3626,7 @@ class Pause(Base):
         self.only("headless")
         (self.fake / "claude-scenarios.json").write_text(json.dumps(["work", "resume-done"]))
         self.fleet("start", "K-1", "--repo", self.repo, "--", "add a thing")
-        self.eventually(lambda: (self.repo / ".tempo" / "T-001" / "state.json").exists())
+        self.eventually(lambda: tempo_state.read(self.repo / ".tempo" / "T-001") is not None)
         self.fleet("pause", "K-1")
         self.until("K-1", {"PAUSED"})
         self.assertEqual(self.status_of(self.repo / ".tempo" / "T-001"), "RUNNING")
@@ -5525,10 +5526,9 @@ class StateMachine(Base):
 
         self.assertEqual(step()["answered"], q)
         self.assertIn("answer sent", self.fleet("status", "K-1"))
-        state = json.dumps(tempo_state.read(parent))
-        (parent / "state.json").write_text("{")  # a state that cannot be read says nothing about the question
+        state_seed.break_state(parent)  # a state that cannot be read says nothing about the question
         self.assertEqual(step()["answered"], q)
-        state_seed.seed_task(parent.parent, parent.name, json.loads(state))
+        state_seed.mend_state(parent)
         self.state("wait", piece, "--clear")
         self.assertIsNone(step()["answered"])
         out = self.fleet("status", "K-1")
@@ -5745,7 +5745,7 @@ class MachineCap(Base):
     def test_a_session_is_named_by_its_top_task(self):
         hand = self.hand("T-TOP")
         child = self.hand("T-CHILD", parent=str(hand.folder))
-        listed = json.loads((self.sessions / f"{child.pid}.json").read_text())
+        listed = next(s["dirs"] for s in tempo_state.sessions() if s["pid"] == child.pid)
         child.end()
         state_seed.seed_session(hand.pid, [hand.folder, *listed], cache=self.sessions.parent)
         self.assertEqual(tempo_procs.hand_sessions(), ["T-TOP"])

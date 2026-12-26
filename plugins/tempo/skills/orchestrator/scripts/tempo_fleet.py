@@ -478,7 +478,7 @@ def unread_state(rec):
     for folder, _ in unread:
         path = folder / "state.json"
         try:
-            written = max(os.stat(p).st_mtime for p in (folder, path) if os.path.lexists(p))
+            written = os.stat(path if os.path.lexists(path) else folder).st_mtime
         except (OSError, ValueError):
             written = None
         if written is None or written >= rec["created"] - 1:
@@ -2235,10 +2235,7 @@ def paused_step(rec):
 
 
 def headless_step(rec):
-    try:
-        return _headless_step(rec)
-    except Unreachable as e:
-        return no_answer(rec, e)
+    return judged_step(_headless_step, rec)
 
 
 def _headless_step(rec):
@@ -2318,11 +2315,20 @@ def never_started(rec, p, st, screen):
                 and now() - float(rec.get("launched") or rec["created"]) > START_GRACE_S)
 
 
-def session_step(rec):
+def judged_step(step, rec):
+    """One look at a worker by `step`. A look that failed, or a task of its own that cannot be read, never ends it."""
     try:
-        return _session_step(rec)
+        return step(rec)
     except Unreachable as e:
         return no_answer(rec, e)
+    except tempo_state.StoreError:
+        if not rec.get("task_dir"):
+            raise
+        return no_answer(rec, StateUnread(rec["task_dir"]))  # the end is held, and a stall is still told
+
+
+def session_step(rec):
+    return judged_step(_session_step, rec)
 
 
 def no_answer(rec, e):

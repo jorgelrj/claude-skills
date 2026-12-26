@@ -143,6 +143,13 @@ def break_state(dir, cache=None):
             tempo_state._insert(db, "attrs", {"owner_uid": _task(db, dir), "name": "broken", "value": "{"})
 
 
+def mend_state(dir, cache=None):
+    """The value break_state spoilt is gone."""
+    with _in(cache):
+        with _store().write() as db:
+            tempo_state._delete(db, "attrs", {"owner_uid": _task(db, dir), "name": "broken"})
+
+
 def set_events(dir, events, cache=None):
     """Replace the task's events with `events`."""
     with _in(cache):
@@ -153,8 +160,9 @@ def set_events(dir, events, cache=None):
 
 
 def set_status(dir, status, cache=None):
+    """Write a status: a write of the state also when it is the one the task has."""
     with _in(cache):
-        tempo_state.change(dir, lambda st: st.__setitem__("status", status))
+        tempo_state.change(dir, lambda st: st.__setitem__("status", status), written=True)
 
 
 def set_written(dir, at, events=False, cache=None):
