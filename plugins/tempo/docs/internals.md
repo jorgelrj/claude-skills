@@ -120,6 +120,7 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops |
 | `orchestrator/scripts/tempo_baseline.py` | which platform-target tests already fail on the base commit |
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR's checks, reviews and comments, collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
+| `orchestrator/scripts/tempo_stack.py` | GitHub stacks of pull requests: `status` shows a PR's stack, `link` puts PRs into one, `merge` merges a PR and the open ones below it, only when a person says merge; nothing in TEMPO calls it yet |
 | `orchestrator/scripts/tempo_evidence.py` | posts the QA report a push rests on as a PR comment, screenshots attached through gh; `render --standalone` for a `/tempo:qa` report |
 | `orchestrator/scripts/tempo_report.py` | collects a run's context and files a TEMPO issue |
 | `orchestrator/scripts/tempo_notify.py` | the notifier: `wait` starts its `alert`; a scheduler runs `tick` (reminders, quiet hours, the daily digest, one per Slack destination and one Pushover digest for the machine); `relay` alerts a held worker question at once, `hold` is the timer that alerts it when the hold ends; `test`, `list`, `dismiss`, `preview`, and `install`, `uninstall`, `status` for the scheduler |

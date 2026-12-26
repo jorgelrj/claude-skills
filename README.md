@@ -126,6 +126,12 @@ claude plugin marketplace add ./
 claude plugin install atlassian-multi@jorgelrj-skills
 ```
 
+For tempo, a checkout registered as a local marketplace runs from the checkout
+folder, so it is refused this machine's store. Start Claude Code with
+`TEMPO_CACHE=<scratch folder>`, or with `TEMPO_CHECKOUT_STORE=1` to use your
+real records. The second one lets unreleased code import your real old state
+files and then delete them.
+
 Run a plugin's tests:
 
 ```sh

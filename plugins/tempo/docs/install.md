@@ -70,7 +70,9 @@ Why `TEMPO_CACHE`: a TEMPO that runs from a git checkout does not use this machi
 
 `TEMPO_CHECKOUT_STORE=1` lifts the refusal: the checkout then uses your real store, and its first command imports and deletes the old files of your real tasks ([safety.md](safety.md#switching-from-0531-or-earlier)). Set it only when you mean that.
 
-After editing files, restart Claude Code (Option A), or run `/plugin marketplace update jorgelrj-skills` and reinstall (Option B).
+**Option B and this machine's store.** A checkout registered as a local marketplace runs from the checkout folder, not from a copy (seen with Claude Code 2.1.358). It is therefore refused this machine's store, like Option A. Start Claude Code with `TEMPO_CACHE=<scratch folder>`, or with `TEMPO_CHECKOUT_STORE=1` to use your real records. The second one lets unreleased code import your real old state files and then delete them.
+
+After editing files, restart Claude Code. Option B needs no reinstall: the folder itself is read.
 
 ## Run the tests
 

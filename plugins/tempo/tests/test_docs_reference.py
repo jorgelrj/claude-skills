@@ -154,6 +154,17 @@ class StoreDocsTest(unittest.TestCase):
         for path in (REPO / "CLAUDE.md", REPO / "README.md", DOCS / "install.md"):
             self.holds(path, "TEMPO_CACHE=<scratch folder> claude --plugin-dir")
 
+    def test_a_local_marketplace_is_said_to_be_refused_the_store(self):
+        for path in (REPO / "README.md", DOCS / "install.md"):
+            text = path.read_text(encoding="utf-8")
+            said = next((p for p in (" ".join(x.split()) for x in text.split("\n\n"))
+                         if "local marketplace" in p and "real records" in p), "")
+            for word in ("checkout folder", "refused this machine's store", "TEMPO_CACHE=<scratch folder>",
+                         "TEMPO_CHECKOUT_STORE=1", "unreleased code", "delete"):
+                self.assertIn(word, said, f"{path.name}: {word}")
+        self.assertNotIn("and reinstall", (DOCS / "install.md").read_text(encoding="utf-8"))
+        self.holds(DOCS / "internals.md", "`orchestrator/scripts/tempo_stack.py`")
+
     def test_the_changelog_says_what_a_person_has_to_do(self):
         text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
         unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
