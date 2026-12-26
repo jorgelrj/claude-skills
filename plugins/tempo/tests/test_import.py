@@ -845,6 +845,27 @@ class Isolation(Case):
             self.assertIsInstance(self.stopped(), tempo_import.ImportWaits)
         self.assertTrue((self.task / "state.json").is_file())
 
+    def test_no_folder_is_taken_when_the_machine_s_own_tasks_cannot_be_told(self):
+        home = Path(os.environ["HOME"]) / ".cache" / "tempo" / "tasks"
+        for name in ("the registry", "one record"):
+            with self.subTest(name):
+                self.old()
+                record = self.write(home / "a.json", {"dir": str(self.task), "task": "T-001"})
+                closed = home if name == "the registry" else record
+                before = self.files(self.task)
+                os.chmod(closed, 0)
+                try:
+                    lines = self.run_import()
+                finally:
+                    os.chmod(closed, 0o700)
+                self.assertTrue([x for x in lines if x.startswith(f"SKIPPED: {closed}: ")], lines)
+                self.assertTrue([x for x in lines if x.startswith(f"SKIPPED: {self.task}: ")], lines)
+                self.assertEqual(self.files(self.task), before)
+                self.assertNotIn(self.task.name, [r["label"] for r in self.rows("tasks")])
+                record.unlink()
+                self.assertIn("IMPORTED: 1 task", "\n".join(self.run_import()))  # with the registry readable again
+                self.task = self.repo / ".tempo" / "T-002"
+
     def test_a_checkout_is_refused(self):
         self.old()
         os.environ.pop("TEMPO_CACHE")

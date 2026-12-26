@@ -507,7 +507,7 @@ class _World:
         self.lines = []  # what is named whether or not anything is imported
         self.bad = {}  # path -> (hash, why): a file of the cache that cannot be read
         self.kept = set()  # paths of the cache that stay, so that a later run finds a folder again
-        self.machines = set()  # folders that are the machine's own tasks, under TEMPO_CACHE
+        self.machines = set()  # folders that are, or may be, the machine's own tasks, under TEMPO_CACHE
         self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
         self.claim_locks = []
@@ -645,13 +645,20 @@ def _scan(checkouts, skip):
         cwd = _cwd_checkout()
         named += [(str(c), None) for c in ([cwd] if cwd else []) + [Path(c) for c in checkouts]]
 
-    mine = set()
+    mine, untold = set(), []  # untold: what may name more of the machine's own tasks and cannot be read
     if scoped and os.path.realpath(cache) != os.path.realpath(_home_cache()):
-        for path in _listed(_home_cache() / "tasks", unread):
+        def closed(path, error):
+            unread(path, error)
+            untold.append(path)
+
+        for path in _listed(_home_cache() / "tasks", closed):
             found = _File(path)
-            value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
+            value, why = _json_file(found, dict, "object")
             if not why and isinstance(value.get("dir"), str):
                 mine.add(os.path.realpath(value["dir"]))
+            elif not _gone(path):
+                world.lines.append(f"SKIPPED: {_shown(path)}: {why or 'it names no folder'}")
+                untold.append(path)
 
     seen, scanned, queue = set(), set(), []
 
@@ -708,6 +715,11 @@ def _scan(checkouts, skip):
             world.machines.add(real)
             world.lines.append(f"SKIPPED: {_shown(folder)}: it is a task of this machine's own registry; `db import-files` "
                                "without TEMPO_CACHE imports it")
+            continue
+        if untold:  # taken, it would leave the machine's own store without it
+            world.machines.add(real)
+            world.lines.append(f"SKIPPED: {_shown(folder)}: it may be a task of this machine's own registry, which cannot "
+                               f"be told while {_shown(untold[0])} cannot be read")
             continue
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
