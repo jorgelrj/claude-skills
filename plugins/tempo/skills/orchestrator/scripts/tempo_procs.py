@@ -423,7 +423,11 @@ def session_tasks():
             continue
         held = []
         for d in map(Path, s["dirs"]):
-            st = tempo_state.read(d)
+            try:
+                st = tempo_state.read(d)
+            except tempo_state.StoreError:  # what it is at cannot be told: it counts as open, under its folder's name
+                held.append(({}, d))
+                continue
             if st is None or st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
                 continue
             held.append((st, d))
