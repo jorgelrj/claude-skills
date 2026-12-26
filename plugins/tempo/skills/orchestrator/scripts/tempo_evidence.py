@@ -431,6 +431,10 @@ def collect(task, results):
 
 
 def render(args):
+    try:
+        tempo_state.read(args.task)  # a task that is not imported ends the render, also when nothing more is read of it
+    except tempo_state.NotThisFolder:  # a copy of a task's folder: its documents still render
+        pass
     report = Path(args.report)
     tbranch = task_branch(args)
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
@@ -740,6 +744,10 @@ def post(args):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(prog="tempo_evidence.py", description="TEMPO QA evidence on the PR")
     sp = p.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("render")

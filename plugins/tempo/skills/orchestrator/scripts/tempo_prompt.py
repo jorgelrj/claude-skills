@@ -204,6 +204,10 @@ def make(d, a):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     c = sp.add_parser("common")
@@ -232,6 +236,7 @@ def main(argv=None):
     d = Path(a.dir).resolve()
     if not tempo_state.is_task(d):
         fail(f"{d} is not a task folder (no state.json)")
+    tempo_state.read(d)  # is_task is true for a folder that is not imported: reading it ends the command
     if a.cmd == "make":
         return make(d, a)
     known = {"language", "limits"} | {f for facts, _, _ in ROLES.values() for f in facts}

@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 import stale_fixture  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 STALE = SCRIPTS / "tempo_stale.py"
 STATE = SCRIPTS / "tempo_state.py"
@@ -31,6 +32,8 @@ DRIVER = f'''
 import json, os, sys
 from pathlib import Path
 sys.path.insert(0, {str(SCRIPTS)!r})
+sys.path.insert(0, {str(HERE)!r})
+import state_seed
 import tempo_stale
 cfg = json.loads(os.environ["STALE_HOOK"])
 orig, calls = tempo_stale.call_state, []
@@ -46,7 +49,7 @@ def wrapped(args):
             h["done"] = True
             for act in h["do"]:
                 if act["kind"] == "session":
-                    Path(act["file"]).write_text(json.dumps(act["folders"]))
+                    state_seed.seed_session(act["pid"], act["folders"], cache=os.environ["TEMPO_CACHE"])
                 else:
                     orig(act["args"])
     return orig(args)
@@ -76,6 +79,7 @@ class Base(unittest.TestCase):
         self.root = self.tmp / "fx"
         self.fx = stale_fixture.build(self.root)
         self.addCleanup(stale_fixture.stop, self.root)
+        state_seed.use(self, self.fx["cache"])
         self.repo = self.fx["repo"]
         self.env = {**os.environ, **self.fx["env"]}
         self.tasks = self.fx["tasks"]
@@ -96,7 +100,12 @@ class Base(unittest.TestCase):
         return sh(sys.executable, STATE, *args, env=self.env)
 
     def state(self, tid):
-        return json.loads((self.tasks[tid] / "state.json").read_text(encoding="utf-8"))
+        return tempo_state.read(self.tasks[tid])
+
+    def stored(self, tid):
+        """The state and when it was last written: what a refused command leaves as it was."""
+        st = self.state(tid)
+        return dict(st), st.written
 
     def tdir(self, tid):
         return str(self.tasks[tid])
@@ -112,7 +121,7 @@ class Base(unittest.TestCase):
         return found
 
     def registry(self):
-        return sorted(p.name for p in (self.fx["cache"] / "tasks").glob("*.json"))
+        return sorted(map(str, tempo_state.folders()))
 
     def stub_session(self, name):
         """A second running `claude`-named process; returns its pid."""
@@ -155,14 +164,14 @@ class Base(unittest.TestCase):
 class ScanTest(Base):
     def test_pruned_lines(self):
         before = self.registry()
+        self.assertEqual(tempo_state.prune(write=False), [self.fx["gone"]])
         r = self.run_cli("scan", "--root", self.repo, "--offline")
         self.assertEqual(r.returncode, 0, r.stderr)
         gone = f"PRUNED: {self.fx['gone']}"
         self.assertEqual(r.stdout.splitlines()[0], gone)
         self.assertEqual(r.stdout.count("PRUNED:"), 1)
-        after = self.registry()
-        self.assertEqual(len(after), len(before) - 1)
-        self.assertEqual(set(after) - set(before), set())
+        self.assertEqual(self.registry(), before)
+        self.assertEqual(tempo_state.prune(write=False), [])
         self.assertTrue(r.stdout.splitlines()[-1].endswith("1 pruned"))
 
     def test_each_evidence_class(self):
@@ -282,7 +291,8 @@ class ScanTest(Base):
         r = self.run_cli("scan", "--root", self.repo, "--days", 14)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.git_state_tree(), before)
-        self.assertEqual(len(self.registry()), len(records) - 1)  # only the gone folder's record
+        self.assertEqual(self.registry(), records)
+        self.assertEqual(tempo_state.prune(write=False), [])  # only the gone folder's row was marked
 
     def test_days_zero_no_idle(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 0)
@@ -397,12 +407,12 @@ class DropTest(Base):
 
     def test_refused_parent_leaves_children_unchanged(self):
         hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "state", "args": ["set", self.tdir("T-ws"), "--status", "ABORTED"]}]}]}
-        api = (self.tasks["T-ws-api"] / "state.json").read_bytes()
+        api = self.stored("T-ws-api")
         r, calls = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("REFUSED repo/T-ws: status changed to ABORTED", r.stdout)
         self.assertEqual([Path(c[1]).name for c in calls if c[0] == "drop"], ["T-ws"])
-        self.assertEqual((self.tasks["T-ws-api"] / "state.json").read_bytes(), api)
+        self.assertEqual(self.stored("T-ws-api"), api)
         self.assertEqual(self.state("T-ws")["status"], "ABORTED")
 
     def test_drop_with_why(self):
@@ -414,7 +424,7 @@ class DropTest(Base):
 
     def test_refusals_change_nothing(self):
         names = ["T-open", "T-closed", "T-done", "T-wait", "T-ws-api"]
-        before = {t: (self.tasks[t] / "state.json").read_bytes() for t in names}
+        before = {t: self.stored(t) for t in names}
         r = self.run_cli("drop", *[a for t in names for a in ("--task", self.tdir(t))], "--task", self.repo / ".tempo" / "nope")
         self.assertEqual(r.returncode, 1)
         out = r.stdout.splitlines()
@@ -425,7 +435,7 @@ class DropTest(Base):
         self.assertIn("REFUSED repo/nope: not a task", out)
         self.assertNotIn("REFUSED repo/T-closed", r.stdout)  # fine by itself, dropped with none of the others
         self.assertEqual(out[-1], "Nothing was changed.")
-        self.assertEqual(before, {t: (self.tasks[t] / "state.json").read_bytes() for t in names})
+        self.assertEqual(before, {t: self.stored(t) for t in names})
 
     def test_guarded_needs_by_name(self):
         r = self.run_cli("drop", "--guarded", self.tdir("T-open"), "--guarded", self.tdir("T-live"))
@@ -450,7 +460,7 @@ class DropTest(Base):
         self.assertEqual(self.state("T-closed")["status"], "RUNNING")
         self.assertNotIn("dropped", self.state("T-closed"))
         # a session registers the folder after the re-scan, the status unchanged
-        hook = {"before_drop": [{"task": "T-docs", "do": [{"kind": "session", "file": str(self.fx["cache"] / "sessions" / f"{self.fx['live_pid']}.json"),
+        hook = {"before_drop": [{"task": "T-docs", "do": [{"kind": "session", "pid": self.fx["live_pid"],
                                                           "folders": [self.tdir("T-live"), self.tdir("T-docs")]}]}]}
         r, _ = self.run_driven(hook, "drop", "--task", self.tdir("T-docs"))
         self.assertEqual(r.returncode, 1)
@@ -459,7 +469,7 @@ class DropTest(Base):
 
     def test_child_refused_after_parent(self):
         live = self.fx["live_pid"]
-        hook = {"before_drop": [{"task": "T-ws-api", "do": [{"kind": "session", "file": str(self.fx["cache"] / "sessions" / f"{live}.json"),
+        hook = {"before_drop": [{"task": "T-ws-api", "do": [{"kind": "session", "pid": live,
                                                             "folders": [self.tdir("T-live"), self.tdir("T-ws-api")]}]}]}
         r, calls = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -480,22 +490,20 @@ class DropTest(Base):
 
     def test_child_session_races_parent_drop(self):
         live = self.fx["live_pid"]
-        sfile = self.fx["cache"] / "sessions" / f"{live}.json"
         both = lambda *f: [self.tdir("T-live"), *map(self.tdir, f)]
-        api = (self.tasks["T-ws-api"] / "state.json").read_bytes()
-        ws = (self.tasks["T-ws"] / "state.json").read_bytes()
+        api, ws = self.stored("T-ws-api"), self.stored("T-ws")
         # a session lists the child between the re-scan and the parent's write
-        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "file": str(sfile), "folders": both("T-ws-api")}]}]}
+        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "pid": live, "folders": both("T-ws-api")}]}]}
         r, calls = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("REFUSED repo/T-ws: guard: session running", r.stdout)
         self.assertEqual([Path(c[1]).name for c in calls if c[0] == "drop"], ["T-ws"])
-        self.assertEqual((self.tasks["T-ws-api"] / "state.json").read_bytes(), api)
-        self.assertEqual((self.tasks["T-ws"] / "state.json").read_bytes(), ws)
+        self.assertEqual(self.stored("T-ws-api"), api)
+        self.assertEqual(self.stored("T-ws"), ws)
         # the child's session is live at the re-scan and named --guarded; a second session lists the parent's own folder
         self.session_file(live, [self.tasks["T-live"], self.tasks["T-ws-api"]])
         pid2 = self.stub_session("live2")
-        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "file": str(self.fx["cache"] / "sessions" / f"{pid2}.json"),
+        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "pid": pid2,
                                                         "folders": [self.tdir("T-ws")]}]}]}
         r, calls = self.run_driven(hook, "drop", "--guarded", self.tdir("T-ws"), "--why", "x")
         self.assertEqual(r.returncode, 1)
@@ -503,8 +511,8 @@ class DropTest(Base):
         self.assertEqual([Path(c[1]).name for c in calls if c[0] == "drop"], ["T-ws"])
         guard_args = [c for c in calls if c[0] == "drop"][0]
         self.assertIn("child api: session running", guard_args)
-        self.assertEqual((self.tasks["T-ws-api"] / "state.json").read_bytes(), api)
-        self.assertEqual((self.tasks["T-ws"] / "state.json").read_bytes(), ws)
+        self.assertEqual(self.stored("T-ws-api"), api)
+        self.assertEqual(self.stored("T-ws"), ws)
 
 
 class ArchiveTest(Base):
@@ -522,7 +530,8 @@ class ArchiveTest(Base):
         dest = self.repo / ".tempo" / "archive" / "T-merged"
         self.assertIn(f"ARCHIVED repo/T-merged -> {dest}", r.stdout)
         self.assertTrue((dest / ".archived").is_file())
-        self.assertTrue((dest / "state.json").is_file())
+        self.assertEqual(tempo_state.read(dest)["status"], "DROPPED")
+        self.assertTrue(tempo_state.events(dest))
         self.assertFalse(self.tasks["T-merged"].exists())
         self.assertEqual(len(self.registry()), len(before) - 1)
 
@@ -536,11 +545,7 @@ class ArchiveTest(Base):
         for tid in ("T-ws", "T-ws-api"):
             self.assertFalse(self.tasks[tid].exists())
             self.assertTrue((self.repo / ".tempo" / "archive" / tid / ".archived").is_file())
-        self.assertFalse(any(p for p in self.registry() if p in (self.tdirtag("T-ws"), self.tdirtag("T-ws-api"))))
-
-    def tdirtag(self, tid):
-        import hashlib as h
-        return h.sha1(str(self.tasks[tid].resolve()).encode()).hexdigest()[:12] + ".json"
+        self.assertFalse({self.tdir("T-ws"), self.tdir("T-ws-api")} & set(self.registry()))
 
     def test_not_archived(self):
         self.run_cli("drop", "--guarded", self.tdir("T-dirty"))
@@ -553,7 +558,7 @@ class ArchiveTest(Base):
         self.assertIn("NOT-ARCHIVED repo/T-ws: child T-ws-api RUNNING", out)
         for tid in ("T-dirty", "T-run", "T-ws"):
             self.assertTrue(self.tasks[tid].exists(), tid)
-        self.assertEqual(len(self.registry()), 19)
+        self.assertEqual(len(self.registry()), 18)
 
     def test_not_archived_does_not_stop_the_others(self):
         self.drop_stale("T-closed")
@@ -689,11 +694,11 @@ class ReviveTest(Base):
             self.assertNotIn("dropped", s)
 
     def test_revive_refusal(self):
-        before = (self.tasks["T-run"] / "state.json").read_bytes()
+        before = self.stored("T-run")
         r = self.run_cli("revive", "--task", self.tdir("T-run"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("REFUSED repo/T-run: status RUNNING", r.stdout)
-        self.assertEqual((self.tasks["T-run"] / "state.json").read_bytes(), before)
+        self.assertEqual(self.stored("T-run"), before)
 
 
 if __name__ == "__main__":

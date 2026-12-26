@@ -523,10 +523,9 @@ class Waiting(Case):
     def setUp(self):
         super().setUp()
         self.cache = self.tmp / "cache"
-        for name, path in (("HOME_CACHE", self.cache), ("REGISTRY", self.cache / "tasks")):
-            patch = mock.patch.object(tempo_procs, name, path)
-            patch.start()
-            self.addCleanup(patch.stop)
+        patch = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def old(self, folder, record=True):
         """The state.json an older TEMPO wrote in `folder`, and with `record` its line in that TEMPO's task list."""
@@ -617,6 +616,185 @@ class NotImported(Waiting):
         self.assertFalse(tempo_state.is_task(bare))
         self.assertEqual([p.name for p, _ in tempo_state.tasks(self.repo)], ["T-001"])
         self.assertEqual(tempo_state.sessions(), [])
+
+
+class NotImportedScripts(Waiting):
+    """What NotImported.test_<script> shares."""
+
+    def cli(self, script, *args):
+        folder = PLUGIN / "skills" / ("distill" if script == "tempo_distill.py" else
+                                      "config" if script == "tempo_config.py" else "orchestrator") / "scripts"
+        return subprocess.run([sys.executable, str(folder / script), *map(str, args)], cwd=str(self.tmp),
+                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+
+
+class NotImported(NotImportedScripts):
+    WAITS = r"(?m)^NOT IMPORTED: tasks, \d+ old files: run .*tempo_state\.py.* db import-files$"
+
+    def waiting(self, *calls):
+        """While the group waits, each command exits 4 with the line, prints no list and leaves the old files."""
+        self.old(self.task)
+        for script, *args in calls:
+            with self.subTest(script=script, args=args[:2]):
+                r = self.cli(script, *args)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertRegex(r.stderr, self.WAITS)
+                self.assertNotRegex(r.stdout, "(?i)none|nil|total|no open")
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def late_folder(self):
+        """Once imported: T-001 is in the store, and T-003 holds old files the store does not know."""
+        tempo_import.run()
+        if tempo_state.change(self.task, lambda st: st.update(stage="DONE", status="DONE")) is None:
+            self.made(stage="DONE", status="DONE")
+        late = self.repo / ".tempo" / "T-003"
+        self.old(late, record=False)
+        return late
+
+    def given(self, late, script, *args):
+        r = self.cli(script, *args)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"NOT IMPORTED: {late}: run ", r.stderr)
+
+    def listed(self, late, script, *args):
+        r = self.cli(script, *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((r.stdout + r.stderr).count(f"NOT IMPORTED: {late}: run "), 1, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_stale(self):
+        self.waiting(("tempo_stale.py", "scan", "--root", self.repo, "--offline"),
+                     ("tempo_stale.py", "drop", "--task", self.task, "--why", "x", "--offline"),
+                     ("tempo_stale.py", "archive", "--task", self.task, "--offline"),
+                     ("tempo_stale.py", "revive", "--task", self.task))
+        late = self.late_folder()
+        self.assertIn("1 read", self.listed(late, "tempo_stale.py", "scan", "--root", self.repo, "--offline"))
+        for verb, more in (("drop", ["--why", "x", "--offline"]), ("archive", ["--offline"]), ("revive", [])):
+            self.given(late, "tempo_stale.py", verb, "--task", late, *more)
+
+    def test_distill(self):
+        self.waiting(("tempo_distill.py", "list", "--repo", self.repo),
+                     ("tempo_distill.py", "list", "--json", "--repo", self.repo),
+                     ("tempo_distill.py", "apply", "--task", "T-001", "--delete", "--repo", self.repo),
+                     ("tempo_distill.py", "due", "--threshold", "1", "--repo", self.repo))
+        late = self.late_folder()
+        self.assertIn("T-001", self.listed(late, "tempo_distill.py", "list", "--repo", self.repo))
+        out = self.listed(late, "tempo_distill.py", "list", "--json", "--repo", self.repo)
+        self.assertEqual([x["id"] for x in json.loads(out)], ["T-001"])
+        self.given(late, "tempo_distill.py", "apply", "--task", "T-003", "--delete", "--repo", self.repo)
+        self.assertTrue((late / "state.json").is_file())
+        archived = self.repo / ".tempo" / "archive" / "T-004"
+        self.old(archived, record=False)
+        r = self.cli("tempo_distill.py", "archive", "--days", "1", "--repo", self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"NOT IMPORTED: {archived}: run ", r.stdout)
+        self.given(archived, "tempo_distill.py", "archive", "--days", "1", "--delete", "T-004", "--repo", self.repo)
+        self.assertTrue(archived.is_dir())
+
+    def test_branches(self):
+        self.waiting(("tempo_branches.py", "finish", "--repo", self.repo, "--task", self.task),
+                     ("tempo_branches.py", "sweep", "--repo", self.repo))
+        late = self.late_folder()
+        self.given(late, "tempo_branches.py", "finish", "--repo", self.repo, "--task", late)
+        self.given(late, "tempo_branches.py", "sweep", "--repo", self.repo)  # it deletes branches: nothing goes
+
+    def test_report(self):
+        body = self.tmp / "body.md"
+        body.write_text("x", encoding="utf-8")
+        filing = ("tempo_report.py", "file", "--title", "t", "--body-file", body, "--dry-run", "--target", "a/b",
+                  "--repo", self.repo, "--snapshot")
+        self.waiting(("tempo_report.py", "context", "--repo", self.repo), (*filing, self.task))
+        late = self.late_folder()
+        out = self.listed(late, "tempo_report.py", "context", "--full-context", "--repo", self.repo)
+        self.assertIn("T-001", out)
+        out = self.cli("tempo_report.py", "context", "--repo", self.repo).stdout
+        self.assertIn("NOT IMPORTED: <repo>/.tempo/T-003: run ", out)
+        self.assertNotIn(str(self.tmp), out)
+        self.given(late, "tempo_report.py", "context", "--task", "T-003", "--repo", self.repo)
+        self.given(late, *filing, late)
+
+    def test_audit(self):
+        self.waiting(("tempo_audit.py", self.task, "--head", "x", "--base", "y"))
+        late = self.late_folder()
+        self.given(late, "tempo_audit.py", late, "--head", "x", "--base", "y")
+
+    def test_inv(self):
+        root = self.repo / ".tempo"
+        self.waiting(("tempo_inv.py", "find", root, "--ticket", "K-1"),
+                     ("tempo_inv.py", "check", self.task, "--repo", self.repo, "--head", "abc"))
+        late = self.late_folder()
+        self.made(root / "INV-K-1", flow="INV", status="DONE")
+        other = root / "INV-K-1-2"
+        self.old(other, record=False)
+        out = self.listed(other, "tempo_inv.py", "find", root, "--ticket", "K-1")
+        self.assertIn("INV: INV-K-1 DONE", out)
+        self.given(late, "tempo_inv.py", "check", late, "--repo", self.repo, "--head", "abc")
+
+    def test_evidence(self):
+        args = lambda d: ("tempo_evidence.py", "render", "--task", d, "--report", self.tmp / "qa.md", "--out",
+                          d / "qa" / "c.md", "--task-branch", "feat/x")
+        self.waiting(args(self.task))
+        late = self.late_folder()
+        self.given(late, *args(late))
+
+    def test_prompt(self):
+        self.waiting(("tempo_prompt.py", "common", self.task))
+        late = self.late_folder()
+        self.given(late, "tempo_prompt.py", "common", late)
+        self.assertFalse((late / "prompts").exists())
+
+    def test_integrate(self):
+        args = lambda d: ("tempo_integrate.py", d, "--cfg", "c", "--repo", self.repo, "--worktree", self.repo,
+                          "--task-branch", "t", "--base", "b", "--base-branch", "main", "--kind", "WAVE")
+        self.waiting(args(self.task))
+        late = self.late_folder()
+        self.given(late, *args(late))
+
+    def test_config(self):
+        args = lambda d: ("tempo_config.py", "sync", "start", "--repo", self.repo, "--text", "nothing", "--task", d)
+        if subprocess.run([sys.executable, "-c", "import yaml, jsonschema"], capture_output=True).returncode:
+            self.skipTest("pyyaml and jsonschema cannot be imported")
+        (self.repo / ".tempo").mkdir(exist_ok=True)
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\n", encoding="utf-8")
+        self.old(self.task)
+        r = self.cli(*args(self.task))
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("NOT IMPORTED: tasks, 2 old files: run ", r.stdout + r.stderr)
+
+    def test_dash(self):
+        roots = ["--root", self.repo]
+        self.waiting(("tempo_dash.py", "list", *roots), ("tempo_dash.py", "list", "--only-roots", *roots),
+                     ("tempo_dash.py", "list", "--json"), ("tempo_dash.py", "prs", *roots))
+        late = self.late_folder()
+        for more in ([], ["--only-roots"]):
+            self.assertIn("T-001", self.listed(late, "tempo_dash.py", "list", "--hours", "0", *more, *roots))
+        body = json.loads(self.cli("tempo_dash.py", "list", "--json", "--hours", "0", *roots).stdout)
+        self.assertEqual([t["task"] for t in body["tasks"]], ["T-001"])
+        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
+        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body["unreadable"])
+        self.listed(late, "tempo_dash.py", "prs", "--hours", "0", *roots)
+
+    def test_notify_list(self):
+        self.waiting(("tempo_notify.py", "list"), ("tempo_notify.py", "list", "--json"),
+                     ("tempo_notify.py", "preview", self.task))
+        late = self.late_folder()
+        self.listed(late, "tempo_notify.py", "list")
+        body = json.loads(self.cli("tempo_notify.py", "list", "--json").stdout)
+        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
+        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body)
+        self.given(late, "tempo_notify.py", "preview", late)
+        self.given(late, "tempo_notify.py", "dismiss", late)
+
+    def test_the_commands_that_stale_and_audit_start_start_no_import(self):
+        import tempo_audit
+        import tempo_stale
+        done = subprocess.CompletedProcess([], 0, "REVIEWS: OK\n", "")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            tempo_stale.call_state(["set", self.task])
+            tempo_audit.check_reviews(self.task, self.repo, types.SimpleNamespace(head="x", order_check=False))
+        for call in run.call_args_list:
+            words = call.args[0]
+            self.assertEqual(words[words.index(str(SCRIPTS / "tempo_state.py")) + 1], "--no-import", words)
 
 
 class TaskList(Case):

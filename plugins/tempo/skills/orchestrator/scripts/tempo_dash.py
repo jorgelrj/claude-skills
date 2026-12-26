@@ -435,6 +435,7 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     """The tasks to show. A folder whose state exists but cannot be read goes to `unreadable` (a list the caller
     passes) as {dir, why}, never into the list and never breaking it. registered=False leaves out the machine's
     registry: only the roots' tasks (and their children)."""
+    tempo_state.require_import()  # before any folder: its error would else count as that folder's
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
@@ -448,7 +449,7 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             try:
                 st = load_state(d)
             except tempo_state.StoreError as e:
-                bad[str(d)] = str(e)
+                bad[str(d)] = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else str(e)
                 continue
             if st is None:
                 continue
@@ -517,7 +518,8 @@ def merge_order(found, cache=None):
 
 def prs_body(roots, hours=24):
     """The body of /api/prs and `prs --json`: the open PRs in merge order, each with its look (gh at most every 120 s)."""
-    rows = merge_order(tasks(roots, hours, lite=True))
+    bad = []
+    rows = merge_order(tasks(roots, hours, lite=True, unreadable=bad))
     looks, now = live([(r["url"], r["checkout"] if r["checkout"] else None) for r in rows]), time.time()
     for r in rows:
         look = looks.get(r["url"]) or {}
@@ -525,7 +527,9 @@ def prs_body(roots, hours=24):
         r["unverified"], r["trouble"] = unverified(look, now), pr_trouble(look)
     asked = len(rows)
     answered = sum(1 for r in rows if r["live"] and not r["live"].get("error"))
-    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
+    skipped = [u for u in bad if u["why"].startswith("NOT IMPORTED: ")]
+    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered,
+            "prs": rows, **({"unreadable": skipped} if skipped else {})}
 
 
 def tasks_body(roots, hours, lite=False, registered=True):
@@ -601,7 +605,8 @@ def list_lines(body):
                 out += line(t, "  ")
     if not found:
         out.append("TASKS: none")
-    out += [f"UNREADABLE: {u['dir']}  ({u['why']})" for u in body.get("unreadable") or []]
+    out += [u["why"] if u["why"].startswith("NOT IMPORTED: ") else f"UNREADABLE: {u['dir']}  ({u['why']})"
+            for u in body.get("unreadable") or []]
     return out
 
 
@@ -616,6 +621,7 @@ def prs_lines(body):
                    + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
                    + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
                    + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
+    out += [u["why"] for u in body.get("unreadable") or []]
     return out + [f"PRS: {body['asked']} open, {body['answered']} answered by GitHub"]
 
 
@@ -805,6 +811,9 @@ def main(argv=None):
         roots = [str(Path(r).resolve()) for r in a.root]
         try:
             body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        except tempo_state.NotImported as e:
+            print(f"NOT IMPORTED: {e}", file=sys.stderr)
+            return 4
         except tempo_state.StoreError as e:  # never an empty list
             print(f"REFUSED: {e}", file=sys.stderr)
             return 5

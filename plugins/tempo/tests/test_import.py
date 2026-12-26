@@ -79,7 +79,6 @@ class Case(unittest.TestCase):
             if name not in env:
                 os.environ.pop(name, None)
         self.patch(tempo_procs, "HOME_CACHE", self.cache)
-        self.patch(tempo_procs, "REGISTRY", self.cache / "tasks")
         self.patch(tempo_state, "STORE_GROUPS", {"tasks"})
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
@@ -106,8 +105,7 @@ class Case(unittest.TestCase):
         self.cache = self.tmp / "cache"
         os.environ["TEMPO_CACHE"] = str(self.cache)
         os.environ.pop("TEMPO_CHECKOUT_STORE", None)
-        for name, path in (("HOME_CACHE", self.cache), ("REGISTRY", self.cache / "tasks")):
-            self.patch(tempo_procs, name, path)
+        self.patch(tempo_procs, "HOME_CACHE", self.cache)
         self.store = self.cache / "tempo.db"
 
     def checkout(self, name):
@@ -2264,7 +2262,7 @@ class Runner(CommandLine):
         self.assertTrue(self.runner.is_file())
 
     def test_the_notifier_leaves_it_before_the_import(self):
-        self.cli("list", script="tempo_notify.py", code=1)
+        self.cli("list", script="tempo_notify.py", code=4)
         self.assertEqual(self.runner.read_bytes(), self.was)
         self.cli("db", "import-files")
         self.assertEqual(self.script(), str(SCRIPTS / "tempo_notify.py"))
@@ -2363,6 +2361,62 @@ class NothingOutside(unittest.TestCase):
                 self.assertIn(".tempo", r.stderr)
                 self.assertFalse(Path(args[1]).exists())
 
+
+class Idle(CommandLine):
+    def test_stale_and_distill_count_the_same_days_after_an_import(self):
+        self.old(status="FAILED", stage="BUILD", procs=[{"label": "db", "pid": 0, "stop": "true"}])
+        then = time.time() - 40 * 86400 - 60
+        for path in [*self.task.rglob("*"), self.task]:
+            os.utime(path, (then, then))
+        self.run_import()
+        self.assertFalse((self.task / "state.json").exists())
+        now = time.time()
+        self.assertGreater(os.stat(self.task).st_mtime, now - 3600)  # the import wrote and deleted files there
+        self.assertGreater(os.stat(self.task / ".task").st_mtime, now - 3600)
+        out = self.cli("scan", "--root", self.repo, "--offline", script="tempo_stale.py").stdout
+        self.assertIn("idle 40 days", out)
+        out = self.cli("list", "--repo", self.repo, "--abandoned-after", "1",
+                       script="../../distill/scripts/tempo_distill.py").stdout
+        self.assertIn("idle 40 days", out)
+
+
+class Snapshots(Case):
+    """A report's snapshot names its files as old ones are named. It lies in the cache, where nothing looks for them."""
+
+    def test_an_import_neither_imports_warns_of_nor_deletes_one(self):
+        folder = self.cache / "reports" / "20261201-090000" / "T-009"
+        kept = [self.write(folder / "state.json", state("T-009")), self.write(folder / "events.jsonl", "{}\n")]
+        hashes = [sha(p) for p in kept]
+        self.old()
+        lines = self.run_import()
+        self.assertEqual([x for x in lines if "reports" in x or "T-009" in x or x.startswith("WARN")], [])
+        self.assertEqual([sha(p) for p in kept], hashes)
+        self.assertEqual([r["label"] for r in self.rows("tasks")], ["T-001"])
+        self.assertIsNone(tempo_import.old_files_warning())
+        self.assertFalse(tempo_import.pending("tasks"))
+        self.assertFalse([p for p in tempo_import.old_files("tasks") if "reports" in str(p)])
+
+
+class ScopedSnapshots(Snapshots):
+    scoped = True
+
+
+class HomeFolder(Case):
+    """The home folder is itself a repo: its tasks lie in ~/.tempo beside the store."""
+
+    def test_an_import_takes_them_and_leaves_the_store(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        git(home, "init", "-q")
+        task = home / ".tempo" / "T-001"
+        self.old(task)
+        os.chdir(home)
+        self.run_import()
+        self.assertEqual(tempo_state.read(task)["task"], "T-001")
+        self.assertFalse((task / "state.json").exists())
+        self.assertTrue(self.store.is_file())
+        self.assertEqual(self.store.parent, home / ".tempo")
+        self.assertEqual(tempo_state.claim(home / ".tempo"), ("T-002", True))
 
 if __name__ == "__main__":
     unittest.main()

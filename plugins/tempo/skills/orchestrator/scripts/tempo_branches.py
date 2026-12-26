@@ -975,6 +975,10 @@ def pushed_local(repo):
 
 
 def main():
+    return tempo_state.not_imported_exit(_main)
+
+
+def _main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     pr = sp.add_parser("prune")
@@ -1038,6 +1042,8 @@ def main():
             states = tempo_state.tasks(root, unreadable=unread)
             if unread:  # before anything is deleted
                 folder, e = unread[0]
+                if isinstance(e, tempo_state.NotImported):
+                    raise e
                 raise RuntimeError(f"{folder / 'state.json'}: {e.__cause__}")
             # slices before their parent: the parent's prune deletes a slice's task branch, and the slice's own
             # prune needs that branch to check its work-order branches against

@@ -778,10 +778,12 @@ def scan(now, mark=False):
     gone = set(tempo_state.prune(write=mark))
     tempo_state.tasks(unreadable=unread)
     for d in sorted({*tempo_state.folders(), *gone, *(folder for folder, _ in unread)}, key=str):
-        st, why = None, "gone" if d in gone else ""
+        st, why, skipped = None, "gone" if d in gone else "", None
         if not why:
             try:
                 st = read_state(d)
+            except tempo_state.NotImported as e:
+                why, skipped = "unreadable", f"NOT IMPORTED: {e}"
             except tempo_state.StoreError:
                 why = "unreadable"
             if st is None and not why:
@@ -795,7 +797,7 @@ def scan(now, mark=False):
                 w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
         except tempo_state.StoreError as e:  # one task that cannot be read never ends the scan of the others
             st, w, why = None, None, f"unreadable: {e}"
-        out.append({"dir": d, "st": st, "why": why, "wait": w})
+        out.append({"dir": d, "st": st, "why": why, "wait": w, "not_imported": skipped})
     ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
     for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
         if e["wait"]:
@@ -1633,13 +1635,16 @@ def dest_name(key):
 
 def cmd_list(as_json, say=print):
     now = clock()
-    ws = open_waits(scan(now))
+    found = scan(now)
+    ws = open_waits(found)
+    skipped = [{"dir": str(e["dir"]), "why": e["not_imported"]} for e in found if e["not_imported"]]
     rows = [{"task": w["task"], "label": w.get("label", w["task"]), "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
              "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else ""), "slack": dest_name(wait_key(w))}
             for w in ws]
     fails = failed_cancels()
     if as_json:
-        say(json.dumps({"waits": rows, "cancel_failed": fails}, indent=1))
+        say(json.dumps({"waits": rows, "cancel_failed": fails,
+                        **({"unreadable": skipped} if skipped else {})}, indent=1))
         return 0
     if not rows:
         say("list: no open waits")
@@ -1648,6 +1653,8 @@ def cmd_list(as_json, say=print):
                               f"slack:{r['slack']}" if r["slack"] else "") if x))
     for line in fails:
         say(line)
+    for u in skipped:
+        say(u["why"])
     return 0
 
 
@@ -1748,6 +1755,9 @@ def main(argv=None):
         if a.cmd == "hold":
             return cmd_hold(a.dir, a.seq)
         return cmd_dismiss(a.task)
+    except tempo_state.NotImported as e:
+        print(f"NOT IMPORTED: {e}", file=sys.stderr)
+        return 4
     except Exception as e:
         print(f"tempo_notify: {a.cmd}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return 1

@@ -1864,6 +1864,22 @@ def _require_import(folder=None):
         raise _not_imported(where)
 
 
+def require_import():
+    """For a script that lists tasks, before it reads any: raise NotImported while the old task files wait, so that
+    it never answers with an empty list."""
+    _require_import()
+
+
+def not_imported_exit(run):
+    """What `run` returns, for a script that never starts the import: records that are not imported end it with their
+    line and exit 4."""
+    try:
+        return run()
+    except NotImported as e:
+        print(f"NOT IMPORTED: {e}", file=sys.stderr)
+        return 4
+
+
 def _not_imported(where):
     import tempo_import
     return NotImported(f"{where}: run {tempo_import._command()}")

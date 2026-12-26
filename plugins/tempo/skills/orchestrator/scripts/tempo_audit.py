@@ -192,7 +192,7 @@ def check_docs(d, repo, a):
 
 
 def check_reviews(d, repo, a):
-    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "reviews", str(d), "--head", a.head, "--repo", str(repo),
+    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "reviews", str(d), "--head", a.head, "--repo", str(repo),
                         *(["--order-check"] if a.order_check else [])], capture_output=True, text=True)
     lines = r.stdout.strip().splitlines()
     if r.returncode or not lines or lines[-1] != "REVIEWS: OK":
@@ -227,6 +227,10 @@ def to_judge(d):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
     p.add_argument("--head", required=True)
