@@ -879,6 +879,9 @@ def _insert_task(db, task, key):
         old = tempo_state._load(db, found)
     else:
         uid = found or tempo_state._uid()
+        if found:  # the Marker names a task the store lost: what is left under its uid is not this one's
+            for table, column in (("procs", "task_uid"), ("events", "task_uid"), ("attrs", "owner_uid")):
+                tempo_state._delete(db, table, {column: found})
         checkout = tempo_state._checkout(db, task.holder, key)
         tempo_state._insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": task.rel,
                                           "label": task.folder.name}, at)

@@ -1284,6 +1284,108 @@ class Backup(Case):
                 self.assertEqual(out.strip(), "True", "deleted while the lock was held")
                 self.assertFalse((self.task / "state.json").exists())
 
+class Reloaded(Case):
+    """An import into a store that was damaged, saved in part and loaded again."""
+
+    def db(self, *args, code=0):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            got = tempo_state.main(["db", *map(str, args)])
+        self.assertEqual(got, code, said.getvalue())
+        return said.getvalue()
+
+    def sql(self, *statements):
+        with contextlib.closing(sqlite3.connect(str(self.store))) as con:
+            with con:
+                for statement in statements:
+                    con.execute(statement)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def killed_after_commit(self):
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+
+    def saved(self, *statements):
+        """Damage the store, save what can be read and put an empty store in its place. Returns the export."""
+        self.sql(*statements)
+        out = self.tmp / "p.jsonl"
+        self.db("export", "--partial", out, code=1)
+        self.db("new")
+        return out
+
+    LOSE_TASK = "UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001'"
+    LOSE_EVENT = "UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 1"
+
+    def test_a_lost_row_keeps_its_file_after_a_load(self):
+        self.old(events=[{"n": i} for i in range(3)])
+        self.killed_after_commit()
+        before = self.files(self.task)
+        said = self.db("load", self.saved(self.LOSE_EVENT))
+        self.assertIn("JUDGED AGAIN:", said)
+        self.assertNotIn("imported", [r["state"] for r in self.rows("imported_files")])
+        lines = self.run_import()
+        self.assertTrue([x for x in lines if x.startswith("CONFLICT:")], lines)
+        self.assertEqual(self.files(self.task), before)
+
+    def test_a_task_whose_row_was_lost_is_imported_from_its_files(self):
+        other = self.repo / ".tempo" / "T-002"
+        self.old()
+        self.old(other)
+        self.killed_after_commit()
+        kept = self.files(other)
+        self.db("load", self.saved(self.LOSE_TASK))
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task", "\n".join(lines))
+        self.assertIn(f"CONFLICT: {other}", lines)
+        self.assertEqual(self.read()["task"], "T-001")
+        self.assertFalse((self.task / "state.json").exists())
+        self.assertEqual(self.files(other), kept)
+
+    def test_rows_left_under_a_lost_tasks_uid_go_when_it_is_imported_again(self):
+        self.old(procs=[{"label": "web", "pid": 1}])
+        self.run_import()
+        [uid] = [r["uid"] for r in self.rows("tasks")]
+        out = self.saved(self.LOSE_TASK)
+        self.db("load", out)
+        self.assertEqual(len(self.rows("procs")), 1)
+        other = self.repo / ".tempo" / "T-002"
+        self.sql(f"INSERT INTO attrs (owner_uid, name, value, machine_id, updated_at, revision) "
+                 f"VALUES ('{uid}', 'left', '1', 'm', '2026-12-01T09:00:00.000000Z', 1)")
+        [backup] = self.backups()
+        with tarfile.open(backup, "r:gz") as tar:
+            for member in tar:
+                path = Path("/") / member.name
+                self.assertIn(self.tmp, path.parents)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(tar.extractfile(member).read())
+        self.old(other)
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 2 tasks", "\n".join(lines))
+        self.assertEqual(len([r for r in self.rows("procs") if r["task_uid"] == uid]), 1)
+        self.assertNotIn("left", [r["name"] for r in self.rows("attrs")])
+
+    def test_a_load_merges_the_record_of_an_import_made_meanwhile(self):
+        self.old()
+        self.run_import()
+        out = self.saved("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 0")
+        other = self.checkout("zother")
+        self.old(other / ".tempo" / "T-009")
+        self.run_import()
+        later = self.rows("imports")[0]["imported_at"]
+        self.db("load", out)
+        [row] = self.rows("imports")
+        self.assertLess(row["imported_at"], later)
+        self.assertEqual(len(tempo_import.backups()), 2)
+        self.assertEqual({b["state"] for b in tempo_import.backups()}, {"ok"})
+        self.assertEqual(sorted(r["label"] for r in self.rows("tasks")), ["T-001", "T-009"])
+        rows = {table: self.rows(table) for table in tempo_db.TABLES}
+        self.assertIn("LOADED: 0 rows", self.db("load", out))
+        self.assertEqual({table: self.rows(table) for table in tempo_db.TABLES}, rows)
+
+
 class AllGroups(Case):
     """A second group of the test's own stands for a later one."""
 

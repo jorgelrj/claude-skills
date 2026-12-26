@@ -3557,7 +3557,7 @@ def _load_rows(db, file, rows):
     """Add the rows the store misses. Raises with the reasons, so that the transaction writes nothing."""
     empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
     tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
-    reasons, added = [], 0
+    reasons, added = [], _merge_imports(db, rows)
     for table, spec in tempo_db.TABLES.items():
         for row in rows[table]:
             key = {name: row[name] for name in spec.key}
@@ -3595,6 +3595,38 @@ def _load_rows(db, file, rows):
     return added
 
 
+def _merge_imports(db, rows):
+    """A store that imported a group since the export was made holds its own row for it. The file's row is merged into
+    that one and taken out of `rows`: the earlier time stays, and the Backup records of both. Returns how many records
+    were added."""
+    added, kept = 0, []
+    for row in rows["imports"]:
+        stored = db.one("SELECT uid, imported_at FROM imports WHERE machine_id = ? AND import_group = ?",
+                        (row["machine_id"], row["import_group"]))
+        if not stored:
+            kept.append(row)
+            continue
+        if row["imported_at"] < stored["imported_at"]:
+            _update(db, "imports", {"uid": stored["uid"]}, {"imported_at": row["imported_at"]})
+        mine = {r["name"]: r["value"] for r in
+                db.all("SELECT name, value FROM attrs WHERE owner_uid = ?", (stored["uid"],))}
+        for attr in [x for x in rows["attrs"] if x["owner_uid"] == row["uid"]]:
+            rows["attrs"].remove(attr)
+            if attr["value"] in mine.values():
+                continue
+            name, number = attr["name"], 1
+            while name in mine:  # another record of the same name: both stay
+                number += 1
+                name = f"{attr['name']}:{number}"
+            values = {**attr, "owner_uid": stored["uid"], "name": name}
+            db.run(f"INSERT INTO attrs ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                   tuple(values.values()))
+            mine[name] = attr["value"]
+            added += 1
+    rows["imports"] = kept
+    return added
+
+
 def _replace_row(db, table, key, row):
     sets = [name for name in row if name not in key]
     db.run(f"UPDATE {table} SET {', '.join(f'{n} = ?' for n in sets)} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
@@ -3618,8 +3650,12 @@ def db_load(a):
         with store.read() as db:
             _newer(db, location)
     rows, left_out = _read_export(a.file)
+    again = 0
     if left_out:
         print(_incomplete(left_out))
+        # a row the store lost can be what such a file holds: the next import judges the files anew, deleting none
+        kept = [row for row in rows["imported_files"] if row["state"] != "imported"]
+        again, rows["imported_files"] = len(rows["imported_files"]) - len(kept), kept
     if given_up:
         _move_aside()
     added = []
@@ -3635,6 +3671,9 @@ def db_load(a):
     else:
         location = tempo_db.make(tempo_db.location(), fill)
     print(f"LOADED: {added[-1]} rows of {a.file} into {tempo_db.shown(location)}")
+    if again:
+        print(f"JUDGED AGAIN: old files recorded as imported and not yet deleted: {again}. The export does not vouch "
+              "for them: `db import-files` reads them again and deletes none on its word")
 
 
 def _move_aside():
