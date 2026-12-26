@@ -866,6 +866,23 @@ class Isolation(Case):
                 self.assertIn("IMPORTED: 1 task", "\n".join(self.run_import()))  # with the registry readable again
                 self.task = self.repo / ".tempo" / "T-002"
 
+    def test_what_a_killed_import_left_waits_for_a_session_of_the_machine(self):
+        def kill():
+            raise Kill()
+
+        self.old()
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+        home, before = Path(os.environ["HOME"]) / ".cache" / "tempo", self.files(self.task)
+        (home / "tasks").mkdir(parents=True)
+        os.chmod(home / "tasks", 0)
+        self.addCleanup(os.chmod, home / "tasks", 0o700)
+        with self.claude() as pid:
+            self.write(home / "sessions" / f"{pid}.json", [str(self.task)], time.time())
+            self.assertIsInstance(self.stopped(), tempo_import.ImportWaits)
+            self.assertTrue([x for x in self.run_import(dry_run=True) if x.startswith("IMPORT WAITS:")])
+        self.assertEqual(self.files(self.task), before)
+
     def test_a_checkout_is_refused(self):
         self.old()
         os.environ.pop("TEMPO_CACHE")
@@ -1365,6 +1382,24 @@ class Reloaded(Case):
                 self.assertEqual({table: self.rows(table) for table in tempo_db.TABLES}, rows)
                 for file in (*self.store.parent.glob("tempo.db*"), self.tmp / "machine" / "machine.json"):
                     file.unlink()
+
+    def test_a_link_follows_a_task_that_a_load_brought_together_with_it(self):
+        child = self.repo / ".tempo" / "T-009"
+        self.old(children={"api": {"folder": str(child), "stage": None, "status": None, "pr": None}})
+        broken = self.write(self.repo / ".tempo" / "T-005" / "state.json", "{")
+        self.run_import()
+        out = self.saved("UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = 0")
+        shutil.rmtree(broken.parent)
+        self.old(child, parent=str(self.task))
+        self.run_import()
+        self.db("load", out)
+        moved, parent = child.with_name("T-009-new"), self.task.with_name("T-001-new")
+        child.rename(moved)
+        tempo_state.read(moved)
+        self.assertEqual(tempo_state.read(self.task)["children"]["api"]["folder"], str(moved))
+        self.task.rename(parent)
+        tempo_state.read(parent)
+        self.assertEqual(tempo_state.read(moved)["parent"], str(parent))
 
     def test_a_lost_row_keeps_its_file_after_a_load(self):
         self.old(events=[{"n": i} for i in range(3)])

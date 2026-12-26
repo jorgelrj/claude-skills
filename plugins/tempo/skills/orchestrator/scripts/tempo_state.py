@@ -2035,6 +2035,8 @@ def _take_place(db, row, checkout, holder, folder, more):
     here = _row_at(db, holder, folder)
     if here and here["uid"] != row["uid"]:  # its Marker is no longer there
         _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+    if not row["replaced_at"]:  # a load can bring a task and a link to its place together: the link comes along too
+        _claim_refs(db, row["uid"], row["checkout_uid"], row["folder"])
     _update(db, "tasks", {"uid": row["uid"]}, {"checkout_uid": checkout, "folder": folder, **more})
     _claim_refs(db, row["uid"], checkout, folder)
 

@@ -824,17 +824,19 @@ def _processes():
     return table
 
 
-def _waits(world):
+def _waits(world, left=()):
     """One line per older process that runs: a session named by a sessions/<pid>.json of the cache, and under
-    TEMPO_CACHE one of this machine's cache that lists a folder of this import. StoreError when there is such a file and
-    the processes cannot be listed."""
+    TEMPO_CACHE one of this machine's cache that lists a folder of this import. `left`: the files an earlier run
+    recorded and has not deleted yet, which the deletion takes whatever the scan finds. StoreError when there is a
+    session file and the processes cannot be listed."""
     found = []
     try:
         for path in _listed(tempo_procs.SESSIONS):
             if path.stem.isdigit():
                 found.append((path, None))
         if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
-            folders = {os.path.realpath(t.folder) for t in world.tasks}
+            folders = {os.path.realpath(t.folder) for t in world.tasks} \
+                | {os.path.realpath(os.path.dirname(path)) for path in left}
             found += [(path, folders) for path in _listed(_home_cache() / "sessions") if path.stem.isdigit()]
     except OSError as e:
         raise StoreError(f"{_shown(e.filename)}: it cannot be listed, so it cannot be told whether an older session is "
@@ -1657,7 +1659,7 @@ def _resolved(skip):
 def _dry_run(groups, skip):
     world, results, left = _compare(groups, skip)
     try:
-        waits = _waits(world)
+        waits = _waits(world, left)
     except StoreError as e:  # it compares all the same: a dry run changes nothing
         waits = [f"REFUSED: {e}"]
     lines = list(world.lines) + waits + [f"DELETE: {_shown(path)}" for path in left]
@@ -1682,8 +1684,9 @@ def run(groups=None, skip=(), dry_run=False):
     for attempt in range(4):
         with store.read() as db:
             imported, checkouts = _imported(db), _checkouts(db)
+            left = [path for group in GROUPS for path, row in _known(db, group).items() if row["state"] == "imported"]
         world = _scan(checkouts, skip)
-        waits = _waits(world)
+        waits = _waits(world, left)
         if waits:
             raise ImportWaits(waits)
         open_groups = [g for g in GROUPS if g not in imported]
