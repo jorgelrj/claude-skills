@@ -1968,12 +1968,18 @@ def _holds(row, marker):
     return marker == row["uid"] or (marker is None and not row["marked_at"])
 
 
-def _confirm(row):
+def _confirm(row, limit=None):
     """Record that the task's Marker is written. Bookkeeping, so it sets this column alone: a new `updated_at` or
     `revision` would make an export taken before differ from the row."""
     if not row["marked_at"]:
-        with _backend().write() as db:
+        with (_backend() if limit is None else tempo_db.open_backend(tempo_db.location(), limit)).write() as db:
             db.run("UPDATE tasks SET marked_at = ? WHERE uid = ?", (_stamp(), row["uid"]))
+
+
+def _confirm_if_free(row):
+    """`_confirm` for a call that may only be reading: a busy store is not waited for, and a later one records it."""
+    with contextlib.suppress(StoreError):
+        _confirm(row, 0.2)
 
 
 def _write_marker(folder, uid):
@@ -2198,10 +2204,10 @@ def _locate(path):
             _require_import(p)  # old files there are a task the store does not know, not the lack of one
             return p, None  # no task, or a folder that was made again
         _write_marker(p, here["uid"])  # a kill came between the commit and the Marker
-        _confirm(here)
+        _confirm_if_free(here)
         return p, here
     if here and here["uid"] == marker:
-        _confirm(here)
+        _confirm_if_free(here)
         return p, here
     with _backend().read() as db:
         marked = _row(db, marker)
@@ -2212,12 +2218,12 @@ def _locate(path):
     there = _there(old)
     if there and _same_folder(old, p):
         if not marked["replaced_at"]:
-            _confirm(marked)
+            _confirm_if_free(marked)
             return p, marked  # the same folder spelt differently
     elif there and _read_marker(old) == marker:
         raise NotThisFolder(f"{p}: this folder is a copy of the task in {old}: use the original folder")
     elif folder == marked["folder"] and not marked["replaced_at"] and _move_checkout(marked, holder):
-        _confirm(marked)
+        _confirm_if_free(marked)
         with _backend().read() as db:
             return p, _row(db, marker)
     return p, _move(marker, holder, folder, p)

@@ -1841,8 +1841,7 @@ class Safe(Case):
         self.assertTrue(any(x.startswith(f"SKIPPED: {gone}: the task folder is gone") for x in lines), lines)
         self.assertTrue(any(x.startswith(f"SKIPPED: {away}: its checkout or disk is not there") for x in lines), lines)
         lines = self.run_import()
-        self.assertIn("SKIPPED: 1 records of task folders that are gone: db import-files --dry-run and the Backup name "
-                      "them", lines)
+        self.assertIn("SKIPPED: 1 record of a task folder that is gone: db import-files --dry-run and the Backup name it", lines)
         self.assertEqual([x for x in lines if "no task is made" in x],
                          [f"SKIPPED: {away}: its checkout or disk is not there; no task is made for it"])
         self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-001"])
@@ -2230,6 +2229,48 @@ class Unfinished(CommandLine):
         self.assertIn("WARN: OLD FILES: ", r.stderr)
         self.assertEqual(self.files(self.task).items() >= self.left.items(), True)
 
+    def test_a_read_does_not_wait_to_record_a_marker(self):
+        """Killed before the Markers: the rows have no `marked_at`, which a read records only when the store is
+        free."""
+        with tempo_db.open_backend(tempo_db.location()).write():
+            for script, args in (("tempo_state.py", ["show", self.task, "--json"]),
+                                 ("tempo_dash.py", ["list", "--json", "--hours", "0", "--only-roots",
+                                                    "--root", self.repo])):
+                with self.subTest(script):
+                    started = time.monotonic()
+                    body = json.loads(self.cli(*args, script=script).stdout)
+                    self.assertLess(time.monotonic() - started, 15)
+                    if script == "tempo_dash.py":
+                        self.assertEqual(body["unreadable"], [])
+                        self.assertEqual([t["state"]["next"] for t in body["tasks"]], ["as it was"])
+                    else:
+                        self.assertEqual(body["next"], "as it was")
+        self.assertIsNone(self.rows("tasks")[0]["marked_at"])
+        self.cli("show", self.task)
+        self.assertIsNotNone(self.rows("tasks")[0]["marked_at"])
+
+    def test_a_file_another_command_deleted_counts_as_deleted(self):
+        real = tempo_import._unlink_old
+        for when in ("before it is read", "before it is removed"):
+            with self.subTest(when):
+                def other(path, hash_):
+                    if os.path.basename(path) != "events.jsonl":
+                        return real(path, hash_)
+                    if when == "before it is read":
+                        os.remove(path)
+                        return real(path, hash_)
+                    os.remove(path)
+                    raise FileNotFoundError(path)
+
+                with mock.patch.object(tempo_import, "_unlink_old", other):
+                    lines = tempo_import.start(self.task, {"tasks"})
+                self.assertNotIn("events.jsonl", str(lines))
+                self.assertEqual(sorted(p.name for p in self.task.iterdir()), [".task"])
+                self.assertEqual({r["state"] for r in self.rows("imported_files")
+                                  if r["path"].startswith(str(self.task))}, {"deleted"})
+            self.doCleanups()
+            self.setUp()
+
     def test_with_nothing_left_a_command_runs_no_end(self):
         self.cli("show", self.task)
         with mock.patch.object(tempo_import, "_finish", side_effect=AssertionError("it finishes")), \
@@ -2402,6 +2443,27 @@ class GoneRecords(CommandLine):
         folder = self.old(self.checkout("deleted") / ".tempo" / "T-001", registered=False)
         self.assertIn("IMPORTED: 1 task", self.cli("show", folder).stdout)
         self.assertFalse((folder / "state.json").exists())
+
+    def linked(self, **link):
+        """Import `repo`, whose task names a task on a disk that is away, then run a command on that one once the disk
+        is back."""
+        folder = self.old(self.checkout("disk") / ".tempo" / "T-001")
+        away = self.tmp / "away"
+        (self.tmp / "disk").rename(away)
+        self.old(**{name: value(folder) for name, value in link.items()})
+        self.cli("show", self.task)
+        away.rename(self.tmp / "disk")
+        r = self.cli("show", folder)
+        self.assertIn("IMPORTED: 1 task", r.stdout)
+        self.assertNotIn("WARN: OLD FILES", r.stderr)
+        self.assertFalse((folder / "state.json").exists())
+
+    def test_a_child_link_to_a_missing_checkout_does_not_keep_its_tasks_out(self):
+        self.linked(children=lambda folder: {"api": {"folder": str(folder), "stage": "BUILD", "status": "RUNNING",
+                                                     "pr": None}})
+
+    def test_a_parent_link_to_a_missing_checkout_does_not_keep_its_tasks_out(self):
+        self.linked(parent=str)
 
 
 class Runner(CommandLine):

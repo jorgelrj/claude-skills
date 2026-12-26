@@ -841,9 +841,10 @@ def _counted(world):
     """The lines of a scan as an import says them: the records of task folders that are gone from a checkout that is
     there are counted, not named. A dry run names each."""
     lines = [x for x in world.lines if x not in world.gone_lines]
-    if world.gone_records:
-        lines.append(f"SKIPPED: {world.gone_records} records of task folders that are gone: db import-files --dry-run "
-                     "and the Backup name them")
+    n = world.gone_records
+    if n:
+        what, them = ("record of a task folder that is", "it") if n == 1 else ("records of task folders that are", "them")
+        lines.append(f"SKIPPED: {n} {what} gone: db import-files --dry-run and the Backup name {them}")
     return lines
 
 
@@ -871,6 +872,17 @@ def _imported(db):
 def _checkouts(db):
     return [r["path"] for r in db.all("SELECT path FROM checkouts WHERE machine_id = ? ORDER BY path",
                                       (tempo_state._machine(db),))]
+
+
+def _seen(db):
+    """The checkouts an import has recorded something of: one with a task, or with a file below its `.tempo/` that was
+    taken. A stored link to a folder makes a row in `checkouts` too, so that row alone tells nothing."""
+    machine, below = tempo_state._machine(db), f"{os.sep}.tempo{os.sep}"
+    held = db.all("SELECT c.path FROM checkouts c JOIN tasks t ON t.checkout_uid = c.uid WHERE c.machine_id = ?",
+                  (machine,))
+    files = db.all("SELECT path FROM imported_files WHERE machine_id = ? AND state <> 'skipped'", (machine,))
+    return {os.path.realpath(x) for x in [r["path"] for r in held]
+            + [r["path"].rsplit(below, 1)[0] for r in files if below in r["path"]]}
 
 
 def _fresh(found, known):
@@ -1594,8 +1606,13 @@ def _delete_one(row, lines):
         os.lstat(path)  # one that cannot be asked for raises: it is not recorded as deleted
     except (FileNotFoundError, NotADirectoryError):
         return path, "deleted", row["hash"], None
-    if _unlink_old(path, row["hash"]):
+    try:
+        unlinked = _unlink_old(path, row["hash"])
+    except FileNotFoundError:
+        unlinked = False
+    if unlinked:
         _at("deleted-one")
+    if unlinked or _gone(path):  # another command that ends the same import may delete it first
         return path, "deleted", row["hash"], None
     lines.append(f"SKIPPED: {_shown(path)}: {CHANGED}")
     return path, "skipped", _hash(path), CHANGED
@@ -1853,7 +1870,7 @@ def start(where, groups):
     if not groups:
         return [], None
     with _store().read() as db:
-        imported, checkouts = _imported(db), _checkouts(db)
+        imported, checkouts, seen = _imported(db), _checkouts(db), _seen(db)
         recorded = db.all("SELECT import_group, path, hash, state FROM imported_files WHERE machine_id = ? "
                           "AND state IN ('imported', 'skipped')", (tempo_state._machine(db),))
     try:
@@ -1886,10 +1903,9 @@ def start(where, groups):
     holders = {h for h in map(_checkout_of, named) if h}
     old = [h for h in holders if any(_old_folders(h))]
     if old:
-        known = {os.path.realpath(x) for x in checkouts}
         skipped = {os.path.realpath(r["path"]): r["hash"] for r in recorded if r["state"] == "skipped"}
         # a checkout no import has seen, with files that no import has skipped as they are
-        if not _scoped() and any(os.path.realpath(h) not in known and _new_old(h, skipped) for h in old):
+        if not _scoped() and any(os.path.realpath(h) not in seen and _new_old(h, skipped) for h in old):
             lines = run(groups, where=where)
             lines = [] if lines == ["IMPORTED: nothing", *_not_compared()] else lines
         else:
