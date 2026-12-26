@@ -1424,6 +1424,16 @@ class Recovery(Faked):
         self.assertIn("\tK-1\t", err.getvalue())
 
 
+class MessageFirst(Faked):
+    def test_a_message_that_cannot_be_built_leaves_no_mark(self):
+        rec = self.record(status="RELAUNCH")
+        with mock.patch.object(tempo_fleet, "first_message", side_effect=tempo_state.StoreError("unreadable")):
+            with self.assertRaises(tempo_state.StoreError):
+                tempo_fleet.launch(rec)
+        got = tempo_fleet.load("K-1")
+        self.assertEqual((got["status"], got.get("launching"), FakeBackend.launched), ("RELAUNCH", None, []))
+
+
 class Closing(Faked):
     def parked(self, **fields):
         return self.record(terminal="t1", status="WAITING", **fields)
