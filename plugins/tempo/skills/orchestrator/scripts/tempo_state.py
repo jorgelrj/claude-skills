@@ -1729,7 +1729,7 @@ def live_session(folders):
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
-STORE_GROUPS = {"tasks", "fleet", "campaign"}  # the import groups whose access functions use the store
+STORE_GROUPS = {"tasks", "fleet", "campaign", "notify"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
@@ -2171,6 +2171,13 @@ def _claim_refs(db, uid, checkout_uid, folder):
             if table == "campaign_nodes":
                 values["task_uid"] = uid
             _update(db, table, where, values)
+    # a wait ledger imported without a task, the newest of this place, is the task's from now on
+    if not db.one("SELECT uid FROM waits WHERE task_uid = ?", (uid,)):
+        for row in db.all("SELECT uid, value FROM waits WHERE task_uid IS NULL AND value LIKE ? "
+                          "ORDER BY updated_at DESC", (f"%{old}%",)):
+            if old in row["value"]:
+                _update(db, "waits", {"uid": row["uid"]}, {"task_uid": uid, "value": row["value"].replace(old, new)})
+                break
     for owner in owners - {uid}:  # their Change number; a fleet or campaign row for its own attributes
         for table in ("tasks", "fleets", "campaigns"):
             _update(db, table, {"uid": owner}, {})
@@ -3492,9 +3499,10 @@ def _left_wait(db, folder):
     return _with(_loads(found["value"]), "dir", lambda f: _deref(db, f)) if found else {}
 
 
-def change_record(kind, key, fn):
+def change_record(kind, key, fn, number=None):
     """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
-    campaign, ledger or held record gives None without a call of fn; any other one is made."""
+    campaign, ledger or held record gives None without a call of fn; any other one is made. `number`, for a `wait`: when
+    it is no longer its task's Change number, fn is not called and ChangedMeanwhile is raised."""
     spec, group = _gate(kind, key)
     _use(group)
     where = _where(kind, key)
@@ -3503,6 +3511,8 @@ def change_record(kind, key, fn):
             return None
         raise ValueError(f"no key of a {kind} record: {key!r}")
     with _backend().write() as db:
+        if number is not None and _row(db, where["task_uid"])["revision"] != number:
+            raise ChangedMeanwhile(f"{key}: the task changed")
         found = next(iter(_rows_of(db, kind, where)), None)
         if not found and spec.missing == "none":
             if kind in _OWN_ROWS:

@@ -655,7 +655,7 @@ class Skips(Case):
         other = self.write(self.cache / "tasks" / "zz.txt", "x")
         odd = self.write(self.cache / "sessions" / "read.me", "x")
         bad = self.write(self.cache / "tasks" / "bad.json", [1])
-        waits = self.write(self.cache / "notify" / "waits" / "w.json", {"dir": str(self.task)})
+        waits = self.write(self.cache / "notify" / "waits" / "w.txt", {"dir": str(self.task)})
         lines = self.run_import()
         self.assertTrue(any(x.startswith(f"SKIPPED: {bad}: it is no object") for x in lines), lines)
         self.assertTrue(any(x.startswith(f"SKIPPED: {bad}: it is no object") for x in tempo_import.status_lines()))
@@ -1764,8 +1764,8 @@ class AllGroups(Case):
 
     def test_a_group_without_code_is_named(self):
         self.old()
-        record = self.write(self.cache / "notify" / "held.json", [])
-        line = "NOT COMPARED: notify: 1 old files, this version does not import them yet"
+        record = self.write(self.cache / "locks" / "heavy-0.lock", "")
+        line = "NOT COMPARED: run: 1 old files, this version does not import them yet"
         self.assertIn(line, self.run_import(dry_run=True))
         self.assertIn(line, self.run_import())
         self.assertTrue(record.is_file())
@@ -2083,7 +2083,7 @@ class Campaign(Case):
         return data, locks, stays
 
     def test_the_shipped_lists_hold_the_group(self):
-        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet", "campaign"))
+        self.assertEqual(tempo_import.GROUPS[:3], ("tasks", "fleet", "campaign"))
         self.assertIn("campaign", tempo_state.STORE_GROUPS)
         self.assertNotIn("campaign", tempo_import.LATER)
 
@@ -2262,6 +2262,206 @@ class Campaign(Case):
         self.assertTrue(other.exists())
         self.assertEqual(tempo_state.record("campaign", "c-1")["state"], "PAUSED")
         self.assertEqual(tempo_state.record("campaign", "c-2")["state"], "PAUSED")
+
+
+class Notify(Case):
+    """The `notify` group as shipped: the wait ledgers, the held events and the digest claims."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign", "notify"})
+        self.notify_dir = self.cache / "notify"
+        self.waits = self.notify_dir / "waits"
+
+    def ledger(self, folder=None, name=None, at=WRITTEN, **more):
+        """A wait ledger as 0.53.1 writes it, of the alert sent for wait 1."""
+        folder = folder or self.task
+        rec = {"seq": 1, "task": folder.name, "steps": {"alert": {"pushover": {"state": "sent", "at": 1.0, "attempts": 1,
+                                                                                "reason": ""}}},
+               "dismissed": False, "receipt": None, "cancels": [], "logged": False,
+               "owner": {"task": folder.name, "started": "2026-12-01 09:00"}, **more}
+        return self.write(self.waits / f"{name or tempo_procs.tag(folder)}.json", rec, at)
+
+    def digest(self, at=WRITTEN, **more):
+        return self.write(self.notify_dir / "digest.json",
+                          {"2026-12-19": {"pushover": {"state": "sent", "at": 1.0, "attempts": 1, "reason": ""}}, **more},
+                          at)
+
+    def held(self, *keys, at=WRITTEN):
+        return self.write(self.notify_dir / "held.json",
+                          [{"at": "2026-12-18 23:30", "key": k, "status": "FAILED", "text": "x", "repo": str(self.repo),
+                            "listed": []} for k in keys], at)
+
+    def everything(self):
+        """One file of each kind of the group, its lock files, and what stays."""
+        data = [self.ledger(dir=str(self.task)), self.digest(), self.held("QA-1", "QA-1")]
+        locks = [self.write(self.waits / "abc.lock", ""), self.write(self.waits / "abc.1.hold", ""),
+                 self.write(self.notify_dir / "digest.lock", "")]
+        stays = [self.write(self.notify_dir / "tick.log", "x\n"), self.write(self.notify_dir / "tick.py", "x\n")]
+        return data, locks, stays
+
+    def wait_of(self, folder=None):
+        return tempo_state.record("wait", str(folder or self.task))
+
+    def test_the_shipped_lists_hold_the_group(self):
+        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet", "campaign", "notify"))
+        self.assertNotIn("notify", tempo_import.LATER)
+
+    def test_the_files_are_imported_and_deleted_and_the_rest_stays(self):
+        self.old()
+        data, locks, stays = self.everything()
+        self.assertEqual(tempo_import.waiting("notify"), len(data))
+        self.assertEqual(set(tempo_import.old_files("notify")), set(data + locks))
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task, 4 notify records", lines)
+        self.assertEqual([p for p in data + locks if p.exists()], [])
+        self.assertEqual([p for p in stays if not p.exists()], [])
+        self.assertEqual(self.wait_of()["steps"]["alert"]["pushover"]["state"], "sent")
+        self.assertEqual([e["key"] for e in tempo_state.records("held").values()], ["QA-1", "QA-1"])
+        self.assertEqual(tempo_state.record("digest", "2026-12-19/pushover")["state"], "sent")
+        [row] = self.rows("waits")
+        self.assertEqual((row["task_uid"], row["wait_seq"]), (self.rows("tasks")[0]["uid"], 1))
+        self.assertTrue(row["uid"])
+        [backup] = [b for b in self.backups() if "import-notify-" in b.name]
+        with tarfile.open(backup, "r:gz") as tar:
+            self.assertEqual(sorted(m.name for m in tar), sorted(arc(p) for p in data + locks))
+
+    def test_a_wait_without_a_folder_is_matched_by_its_tag(self):
+        self.old()
+        self.ledger()
+        self.run_import()
+        self.assertEqual(self.wait_of()["seq"], 1)
+
+    def test_a_wait_of_no_task_is_imported_and_shown_by_no_list(self):
+        self.old()
+        self.ledger(self.repo / ".tempo" / "T-050", dir=str(self.repo / ".tempo" / "T-050"))
+        self.ledger(name="0123456789ab")
+        self.assertIn("IMPORTED: 1 task, 2 notify records", self.run_import())
+        self.assertEqual([r["task_uid"] for r in self.rows("waits")], [None, None])
+        self.assertEqual(tempo_state.records("wait"), {})
+
+    def test_a_wait_whose_checkout_is_away_comes_back_with_it(self):
+        self.old()
+        away = self.checkout("away")
+        folder = self.old(away / ".tempo" / "T-007")
+        self.ledger(folder, dir=str(folder))
+        away.rename(self.tmp / "gone")
+        self.run_import()
+        self.assertEqual(tempo_state.records("wait"), {})
+        (self.tmp / "gone").rename(away)
+        os.chdir(away)
+        self.run_import()
+        self.assertEqual(self.wait_of(folder)["seq"], 1)
+        self.assertEqual(list(tempo_state.records("wait")), [str(folder)])
+
+    def test_a_mismatch_leaves_every_task_file(self):
+        self.old(next="go")
+        self.everything()
+        before = self.files(self.repo / ".tempo", self.cache)
+        with mock.patch.object(tempo_import, "_built_wait",
+                               lambda db, uid, real=tempo_import._built_wait: {**real(db, uid), "seq": 9}):
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        self.assertIn(f"{self.waits / (tempo_procs.tag(self.task) + '.json')}: seq", "\n".join(stop.lines))
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), before)
+        self.assertEqual((self.rows("tasks"), self.rows("waits"), self.backups()), ([], [], []))
+        self.assertFalse((self.task / ".task").exists())
+
+    def test_a_file_that_cannot_be_parsed_stays(self):
+        self.old()
+        broken = self.write(self.waits / f"{tempo_procs.tag(self.task)}.json", "{")
+        bad = self.write(self.notify_dir / "held.json", "{}")
+        lines = self.run_import()
+        self.assertEqual(len([x for x in lines if x.startswith("SKIPPED: ")]), 2, lines)
+        self.assertTrue(broken.is_file() and bad.is_file())
+        with self.assertRaises(tempo_state.NotImported):
+            self.wait_of()
+
+    def test_later_files(self):
+        self.old()
+        other = self.old(self.repo / ".tempo" / "T-002")
+        self.ledger(dir=str(self.task))
+        self.digest()
+        self.held("QA-1")
+        self.run_import()
+        new = self.ledger(other, dir=str(other))
+        changed = self.ledger(dir=str(self.task), dismissed=True)
+        held = self.held("QA-1", "QA-2")
+        self.assertIn("3 old files", tempo_import.old_files_warning(scan=False))
+        lines = self.run_import()
+        self.assertIn(f"CONFLICT: {changed}", lines)
+        self.assertEqual((new.exists(), held.exists(), changed.exists()), (False, False, True))
+        self.assertFalse(self.wait_of()["dismissed"])
+        self.assertEqual(self.wait_of(other)["seq"], 1)
+        self.assertEqual([e["key"] for e in tempo_state.records("held").values()], ["QA-1", "QA-2"])
+
+    def crash(self, point):
+        self.old()
+        data, _, _ = self.everything()
+        before = self.files(self.cache)
+
+        def kill():
+            raise Kill()
+
+        self.run_import(groups=["tasks"])  # so that the point is one of this group
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assert_gone({k: v for k, v in before.items() if "notify" in k})
+        self.run_import()
+        self.assertEqual([p for p in data if p.exists()], [])
+        self.assertEqual((len(self.rows("waits")), len(self.rows("held_events")), len(self.rows("digests"))), (1, 2, 1))
+        self.assert_gone({k: v for k, v in before.items() if "notify" in k})
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+        self.assertEqual(len([b for b in self.backups() if "import-notify-" in b.name]), 1)
+
+    def test_a_kill_while_the_backup_is_written(self):
+        self.crash("backup-writing")
+
+    def test_a_kill_after_the_backup(self):
+        self.crash("backed-up")
+
+    def test_a_kill_after_the_commit(self):
+        self.crash("committed")
+
+    def test_a_kill_during_the_deletion(self):
+        self.crash("deleted-one")
+
+    def test_a_hold_timer_holds_the_import_back(self):
+        self.old()
+        self.ledger(dir=str(self.task))
+        fake = self.tmp / "bin" / "tempo_notify.py"
+        self.write(fake, "import time\ntime.sleep(60)\n")
+        timer = subprocess.Popen([sys.executable, str(fake), "hold", str(self.task), "--seq", "1"])
+        try:
+            self.write(self.waits / f"{tempo_procs.tag(self.task)}.1.hold", "")
+            before = self.files(self.cache)
+            stop = self.stopped()
+            self.assertEqual(stop.code, 4)
+            end = "taskkill /PID {} /F" if tempo_os.WINDOWS else "kill {}"
+            self.assertEqual(stop.lines, [f"IMPORT WAITS: hold timer of {self.task} pid {timer.pid}: "
+                                          f"{end.format(timer.pid)}"])
+            self.assertEqual(self.files(self.cache), before)
+            lines = self.run_import(dry_run=True)
+            self.assertEqual([x for x in lines if x.startswith("IMPORT WAITS: ")], stop.lines)
+        finally:
+            timer.kill()
+            timer.wait()
+        self.assertIn("IMPORTED: 1 task, 1 notify record", self.run_import())
+
+    def test_a_timer_of_another_cache_holds_nothing_back(self):
+        self.old()
+        self.ledger(dir=str(self.task))
+        with other_process("tempo_notify.py", "hold", str(self.task), "--seq", "1"):
+            self.assertIn("IMPORTED: 1 task, 1 notify record", self.run_import())
+
+    def test_a_dry_run_lists_the_files_and_changes_nothing(self):
+        self.old()
+        data, locks, _ = self.everything()
+        before = self.files(self.repo / ".tempo", self.cache)
+        lines = self.run_import(dry_run=True)
+        self.assertLessEqual({f"DELETE: {p}" for p in data + locks}, set(lines))
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), before)
+        self.assertEqual((self.backups(), self.store.exists()), ([], False))
 
 
 class CacheCase(Case):

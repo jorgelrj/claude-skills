@@ -8,6 +8,8 @@
                                                    a Claude session, listed by a sessions file; it ends by itself. Two fleet records
                                                    as 0.53.1 wrote them, AV-1 (DONE) and AV-2 (WAITING), and a usage
                                                    reading, and a paused campaign camp-1 of three nodes.
+                                                   T-002 waits on a question whose Pushover alert was sent, as the
+                                                   ledger of 0.53.1 says; <F>/notify.yaml is a stub channel
                                                    --live-supervisor: a process that reads as AV-2's
                                                    `_supervise`, named in its record; it ends by itself
     state_fixture.py make <F> [--home] [--empty]   a git repo <F>/repo with two tasks, and the `export` lines to set.
@@ -37,6 +39,7 @@ With the exports of one of these set:
 `access` exits 0, or 5 with the line of the refusal. The script starts again on a fixed Python when it has to.
 """
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -268,6 +271,7 @@ def old_make(a, root):
                        ("reports/T-001.md", "# Report\n")):
         (cache / path).parent.mkdir(parents=True, exist_ok=True)
         (cache / path).write_text(text, encoding="utf-8")
+    old_wait(root, two)
     drop_sessions()
     old_fleet(a, root)
     old_campaign(root)
@@ -286,6 +290,28 @@ def old_write(root):
     drop_sessions()
     live_session(root, [tempo / "T-001", tempo / "T-009"])
     return 0
+
+
+def old_wait(root, folder):
+    """T-002 waits on a question, and the notifier of 0.53.1 sent its alert: its ledger, in that format. The notify
+    file sets a Pushover channel with made-up keys, which TEMPO_PUSHOVER_API points at the stand-in, and no banner."""
+    (folder / "esc-1.md").write_text("## 1 Question\nWhich order comes first?\n", encoding="utf-8")
+    old(root, "wait", folder, "esc-1.md")
+    state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+    sent = {"state": "sent", "at": time.time(), "attempts": 1, "reason": ""}
+    ledger = {"seq": state["wait_seq"], "task": folder.name, "dir": str(folder.resolve()), "steps": {"alert": {"pushover": sent}},
+              "dismissed": False, "receipt": None, "cancels": [], "logged": False,
+              "owner": {"task": state["task"], "started": state["started"]}}
+    tag = hashlib.sha1(str(folder.resolve()).encode()).hexdigest()[:12]
+    path = cache_folder() / "notify" / "waits" / f"{tag}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(ledger, indent=1) + "\n", encoding="utf-8")
+    (root / "notify.yaml").write_text("pushover:\n  user_key: uQA\n  app_token: aQA\ndesktop:\n  enabled: false\n",
+                                      encoding="utf-8")
+    (root / "notify.yaml").chmod(0o600)
+    print(f"# STUB CHANNEL: python3 {Path(__file__).with_name('notify_standin.py')} --port <n> --log {root}/requests.jsonl; "
+          f"then export TEMPO_NOTIFY_FILE={root}/notify.yaml TEMPO_PUSHOVER_API=http://127.0.0.1:<n>, "
+          "and unset TEMPO_NOTIFY")
 
 
 def setup(a, root):

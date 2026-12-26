@@ -620,10 +620,11 @@ class Notify(Base):
         d, rec = self.held_worker(watched=False)
         self.terminal()
         st = tempo_state.read(d)
-        with tempo_notify.Ledger(d) as L:  # an emergency was sent
+        def emergency(L):
             L.at_seq(st, 1)
             L.data["receipt"] = {"id": "rcQA", "seq": 1, "expire": None}
-            L.save()
+
+        tempo_notify.update_ledger(d, emergency)  # an emergency was sent
         seen = []
 
         def cancel(notify, receipt):

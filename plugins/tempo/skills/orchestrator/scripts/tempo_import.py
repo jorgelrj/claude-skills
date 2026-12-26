@@ -35,10 +35,9 @@ import tempo_procs
 import tempo_state
 from tempo_db import StoreError
 
-GROUPS = ("tasks", "fleet", "campaign")  # the groups this version imports, in the order of the import
+GROUPS = ("tasks", "fleet", "campaign", "notify")  # the groups this version imports, in the order of the import
 # the files under the cache of the groups that are not in GROUPS yet: only to name them, never to read or delete them
 LATER = {
-    "notify": ("notify/waits/*", "notify/digest.json", "notify/held.json", "notify/digest.lock"),
     "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
 }
 LIMIT = 300.0  # seconds an import waits for the store: a second first run waits for the whole of the first
@@ -597,15 +596,15 @@ def _fleet_locks(cache):
     return [*_visible(cache / "fleet", ".lock"), *([usage] if _is_file_there(usage) else [])]
 
 
-def _object(data):
-    """The JSON object a file holds. ValueError when it holds none the store can take."""
+def _object(data, shape=dict, what="object"):
+    """The JSON object, or `shape`, a file holds. ValueError when it holds none the store can take."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as e:
         raise ValueError("it is no UTF-8") from e
     value, why = _parsed(text)
-    if not why and not isinstance(value, dict):
-        why = "it is no object"
+    if not why and not isinstance(value, shape):
+        why = f"it is no {what}"
     if why:
         raise ValueError(why)
     return value
@@ -743,8 +742,55 @@ def _campaign_holders(cache, table):
     return found
 
 
+def _notify_files(cache):
+    notify = cache / "notify"
+    lists = [notify / "digest.json", notify / "held.json"]
+    return [*_visible(notify / "waits", ".json"), *(path for path in lists if _is_file_there(path))]
+
+
+def _notify_locks(cache):
+    """The locks of the ledgers, of the hold timers and of the digest."""
+    waits, digest = cache / "notify" / "waits", cache / "notify" / "digest.lock"
+    return [*_visible(waits, ".lock"), *_visible(waits, ".hold"), *([digest] if _is_file_there(digest) else [])]
+
+
+def _notify_rows(path, data):
+    if path.name == "held.json":
+        events = _object(data, list, "list")
+        if not all(isinstance(e, dict) for e in events):
+            raise ValueError("it holds an event that is no object")
+        return [("held", "", e) for e in events]
+    value = _object(data)
+    if path.name == "digest.json" and path.parent.name == "notify":
+        days = [(date, day) for date, day in value.items() if isinstance(day, dict)]
+        claims = [("digest", f"{date}/{key}", entry) for date, day in days for key, entry in day.items()]
+        if len(days) != len(value) or not all(isinstance(entry, dict) for _, _, entry in claims):
+            raise ValueError("it holds a claim that is no object")
+        return claims
+    if isinstance(value.get("dir"), str) and "\0" in value["dir"]:
+        raise ValueError("it names a folder with a NUL character")
+    return [("wait", path.stem, value)]  # the folder's tag
+
+
+_HOLD = re.compile(r'tempo_notify\.py"?\s+"?hold"?\s+"?(.+?)"?\s+--seq\s+(\d+)')
+
+
+def _notify_holders(cache, table):
+    """The hold timers of an older notifier that run on a wait of this cache: each holds its .hold file open."""
+    found = []
+    for pid, process in sorted(table.items()):
+        timer = _HOLD.search(process["command"])
+        if not timer:
+            continue
+        folder, seq = timer.groups()
+        if _is_file_there(cache / "notify" / "waits" / f"{tempo_procs.tag(folder)}.{seq}.hold"):
+            found.append((pid, f"hold timer of {_shown(folder)}", _kill(pid)))
+    return found
+
+
 CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fleet_holders),
-                "campaign": CacheGroup(_campaign_files, _campaign_locks, _campaign_rows, _campaign_holders)}
+                "campaign": CacheGroup(_campaign_files, _campaign_locks, _campaign_rows, _campaign_holders),
+                "notify": CacheGroup(_notify_files, _notify_locks, _notify_rows, _notify_holders)}
 
 
 def _unimported(imported):
@@ -1172,7 +1218,9 @@ def _waits(world, left=(), groups=()):
     cache, asked = _cache(), []
     for group in groups:
         try:
-            if CACHE_GROUPS[group].files(cache):
+            # a hold timer may run with no ledger yet: its .hold file is all there is of it
+            if CACHE_GROUPS[group].files(cache) \
+                    or any(p.suffix == ".hold" for p in CACHE_GROUPS[group].locks(cache)):
                 asked.append(CACHE_GROUPS[group])
         except OSError:  # the scan names it, and the group is not imported while it cannot be listed
             continue
@@ -1229,7 +1277,7 @@ def _equal_time(a, b):
 
 
 def _same_folder(a, b, base):
-    if not (a and b) or "\0" in a or "\0" in b:
+    if not (isinstance(a, str) and isinstance(b, str) and a and b) or "\0" in a or "\0" in b:
         return False
     return os.path.realpath(os.path.join(base, a)) == os.path.realpath(os.path.join(base, b))
 
@@ -1253,7 +1301,7 @@ def _differs(source, built, base, at=()):
     if type(source) is type(built) and source == built:
         return None
     if isinstance(source, str) and isinstance(built, str):
-        folder = at in (("parent",), ("task_dir",)) or (len(at) == 3 and (at[0], at[2]) in (("children", "folder"),
+        folder = at in (("parent",), ("task_dir",), ("dir",)) or (len(at) == 3 and (at[0], at[2]) in (("children", "folder"),
                                                                                            ("nodes", "task_dir")))
         if _equal_time(source, built) or (folder and _same_folder(source, built, base)):
             return None
@@ -1498,12 +1546,54 @@ def _row_text(rec):
     return json.dumps(rec, sort_keys=True)
 
 
+def _built_wait(db, uid):
+    """The record of the wait row `uid`, as it reads back."""
+    value = tempo_state._loads(db.one("SELECT value FROM waits WHERE uid = ?", (uid,))["value"])
+    return tempo_state._with(value, "dir", lambda f: tempo_state._deref(db, f))
+
+
+def _wait_task(db, tag, rec):
+    """The uid of the task a ledger is of, None for none: that of the folder it names, else the task whose folder has
+    the tag its file is named by."""
+    folder = rec.get("dir")
+    if isinstance(folder, str) and os.path.isabs(folder):
+        return _task_at(db, folder)
+    rows = db.all(tempo_state._TASK_ROW + "WHERE c.machine_id = ? AND t.replaced_at IS NULL",
+                  (tempo_state._machine(db),))
+    return next((row["uid"] for row in rows if tempo_procs.tag(tempo_state._folder_of(row)) == tag), None)
+
+
+def _put_wait(db, tag, rec, at):
+    """`_put` for a wait ledger: one row per task, and a row without a task for one whose folder is none."""
+    task = _wait_task(db, tag, rec)
+    held = db.all(f"SELECT uid FROM waits WHERE machine_id = ? AND task_uid {'= ?' if task else 'IS NULL'}",
+                  (tempo_state._machine(db), *([task] if task else [])))
+    for row in held:
+        try:
+            stored = _built_wait(db, row["uid"])
+        except StoreError as e:
+            if task:
+                return "unreadable", e
+            continue
+        if _differs(rec, stored, "") is None:
+            return "known", None
+        if task or _same_folder(rec.get("dir"), stored.get("dir"), ""):
+            return "conflict", None
+    uid = tempo_state._uid()
+    value = tempo_state._with(rec, "dir", lambda f: tempo_state._ref(db, f))
+    tempo_state._insert(db, "waits", {"uid": uid, "task_uid": task, "value": tempo_state._json(value),
+                                      **tempo_state._extra_columns(db, "wait", rec)}, at)
+    return "added", [(tag, uid, _built_wait(db, uid))]
+
+
 def _put(db, kind, key, rec, at, numbered):
     """Add the record of an old file unless the store holds one for it: ("added", its rows), ("known", None),
     ("conflict", None), or ("unreadable", why) when the stored record of its key cannot be read. `at`: the file's write
     time. `numbered`: {kind: how many rows of each text the store holds and no row of the files stands for yet}, filled
     at the first row of a kind, so that the stored rows are read once and a row that is there twice is two rows. A
     stored row that cannot be read is equal to none."""
+    if kind == "wait":
+        return _put_wait(db, key, rec, at)
     if kind in tempo_state._NUMBERED:
         if kind not in numbered:
             numbered[kind] = Counter(_row_text(x) for _, _, x in tempo_state._rows_of(db, kind, unreadable=[]))

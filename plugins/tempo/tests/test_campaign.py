@@ -5627,10 +5627,11 @@ class Watcher(Base):
         cancels = []
 
         def emergency_sent(d, st):
-            with tempo_notify.Ledger(d) as L:
+            def emergency(L):
                 L.at_seq(st, 1)
                 L.data["receipt"] = {"id": "rcQA", "seq": 1, "expire": None}
-                L.save()
+
+            tempo_notify.update_ledger(d, emergency)
 
         def cancel(notify, receipt):
             cancels.append(receipt)

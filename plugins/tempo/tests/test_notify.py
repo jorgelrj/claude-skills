@@ -160,7 +160,19 @@ class Base(unittest.TestCase):
         return tempo_state.read(d)
 
     def ledger(self, d):
-        return json.loads(N.Ledger(d).path.read_text())
+        return tempo_state.record("wait", str(Path(d).resolve()))
+
+    def edit_ledger(self, d, fn):
+        tempo_state.change_record("wait", str(Path(d).resolve()), fn)
+
+    def digest_day(self, day):
+        return {k.split("/", 1)[1]: v for k, v in tempo_state.records("digest", f"{day}/").items()}
+
+    def held_rows(self):
+        return list(tempo_state.records("held").values())
+
+    def lease_of(self, d, seq):
+        return f"hold:{tempo_procs.tag(Path(d).resolve())}:{seq}"
 
     def via(self, d, channel=None, step=None):
         return [(v["step"], v["channel"], v["result"]) for v in self.state(d).get("notified_via", [])
@@ -354,9 +366,7 @@ class Ledger(Base):
         out = self.alert(d)
         self.assertIn("alert: pushover already claimed for seq 1", out)  # young: not free
         self.assertEqual(len(self.po()), 0)
-        with N.Ledger(d) as L:
-            L.data["steps"]["alert"]["pushover"]["at"] -= 300
-            L.save()
+        self.edit_ledger(d, lambda rec: rec["steps"]["alert"]["pushover"].update(at=time.time() - 300))
         out = self.alert(d)
         self.assertEqual(len(self.po()), 1, out)
         self.alert(d)
@@ -384,15 +394,14 @@ class Ledger(Base):
     def test_an_old_ledger_without_owner_is_adopted_or_reset(self):
         d = self.task()
         self.alert(d)
-        led = self.ledger(d)
-        del led["owner"]  # written before owners existed
-        N.Ledger(d).path.write_text(json.dumps(led))
+        self.edit_ledger(d, lambda rec: rec.pop("owner") and None)  # written before owners existed
         self.assertIn("alert: pushover already sent for seq 1", self.alert(d))  # kept
         self.assertEqual(self.ledger(d)["owner"]["task"], "T-QA")
-        led = self.ledger(d)
-        del led["owner"]
-        led["seq"] = 3  # higher than the state's wait_seq 1: it belongs to another task
-        N.Ledger(d).path.write_text(json.dumps(led))
+        def another(rec):
+            del rec["owner"]
+            rec["seq"] = 3  # higher than the state's wait_seq 1: it belongs to another task
+
+        self.edit_ledger(d, another)
         before = len(self.po())
         self.alert(d)
         self.assertEqual(len(self.po()), before + 1)
@@ -401,11 +410,163 @@ class Ledger(Base):
     def test_a_stale_claim_is_taken_over_by_a_tick(self):
         d = self.task()
         N.claim(d, 1, "T-QA", "alert", "pushover")
-        with N.Ledger(d) as L:
-            L.data["steps"]["alert"]["pushover"]["at"] -= 300
-            L.save()
+        self.edit_ledger(d, lambda rec: rec["steps"]["alert"]["pushover"].update(at=time.time() - 300))
         self.tick(at(1))
         self.assertEqual(len(self.po()), 1)
+
+
+class UnreadableLedger(Base):
+    """A wait, digest or held record that cannot be read or is left behind: nothing is sent on it."""
+
+    def tick_log(self):
+        path = self.cache / "notify" / "tick.log"
+        return path.read_text() if path.exists() else ""
+
+    def old_file(self, d):
+        path = self.cache / "notify" / "waits" / f"{tempo_procs.tag(Path(d).resolve())}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    def broken(self):
+        d = self.task()
+        self.at(NOW0)
+        self.alert(d)
+        state_seed.break_record("wait", str(d.resolve()))
+        return d, len(self.po()), len(self.banners())
+
+    def assert_nothing_more(self, po, banners):
+        self.assertEqual((len(self.po()), len(self.banners())), (po, banners))
+
+    def test_claim_sends_nothing(self):
+        d, po, banners = self.broken()
+        how, why = N.claim(d, 1, "T-QA", "alert", "pushover")
+        self.assertEqual(how, "skip", why)
+        self.assertIn("cannot tell", why)
+        self.assertIn("cannot tell", self.tick_log())
+
+    def test_alert_tick_and_hold_send_nothing(self):
+        d, po, banners = self.broken()
+        out = self.alert(d)
+        self.assertIn("cannot tell", out[0])
+        out = self.tick(at(16))
+        self.assertTrue([x for x in out if x.startswith(f"skip {d}: ")], out)
+        self.assertTrue(N.ensure_hold(d))
+        self.assert_nothing_more(po, banners)
+
+    def test_a_wait_left_behind_gets_no_alert(self):
+        d = self.task()
+        self.old_file(d)
+        with self.assertRaises(tempo_state.NotImported):
+            N.cmd_alert(d, say=lambda *_: None)
+        self.assertEqual(N.claim(d, 1, "T-QA", "alert", "pushover")[0], "skip")
+        self.assert_nothing_more(0, 0)
+
+    def test_a_hold_looks_again_at_its_next_poll(self):
+        d = self.task(fleet="QA-1")
+        looks = [tempo_state.StoreError("busy"), None]
+        real = tempo_state.record
+
+        def record(kind, key):
+            if kind == "wait" and looks:
+                got = looks.pop(0)
+                if got:
+                    raise got
+                self.st(d, "wait", "--clear")  # the next look finds no wait
+            return real(kind, key)
+
+        with mock.patch.object(tempo_state, "record", record), \
+                mock.patch.dict(os.environ, {"TEMPO_NOTIFY_HOLD_POLL": "0.01"}):
+            self.assertEqual(N.cmd_hold(d, 1), 0)
+        self.assertEqual(looks, [])
+        self.assert_nothing_more(0, 0)
+
+    def test_list_names_the_task_whose_wait_cannot_be_read(self):
+        d, _, _ = self.broken()
+        out = []
+        N.cmd_list(False, say=out.append)
+        self.assertTrue([x for x in out if str(d) in x and "UNREADABLE" in x], out)
+        self.assertNotIn("list: no open waits", out)
+
+    def test_a_digest_record_that_cannot_be_read_sends_no_digest(self):
+        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+        d = self.task(since="2026-12-18 23:10")
+        self.at("2026-12-18 23:10")
+        self.alert(d)
+        state_seed.seed_record("digest", "2026-12-19/pushover", {"state": "failed", "attempts": 1})
+        state_seed.break_record("digest", "2026-12-19/pushover")
+        self.tick("2026-12-19 07:05")
+        self.assertEqual(self.po(title="TEMPO digest"), [])
+        self.assertIn("cannot tell", self.tick_log())
+
+    def test_a_refused_finish_is_tried_again(self):
+        d = self.task()
+        real, left = tempo_state.change_record, [3]
+
+        def change_record(kind, key, fn, **kw):
+            if kind == "wait" and self.po() and left[0]:
+                left[0] -= 1
+                raise tempo_state.StoreError("busy")
+            return real(kind, key, fn, **kw)
+
+        with mock.patch.object(tempo_state, "change_record", change_record), \
+                mock.patch.object(N, "REPEAT_PAUSE", 0.01):
+            self.alert(d)
+        self.assertEqual(left, [0])
+        self.assertEqual(self.ledger(d)["steps"]["alert"]["pushover"]["state"], "sent")
+        self.assertEqual(len(self.po()), 1)
+
+    def test_a_finish_refused_for_long_is_logged(self):
+        d = self.task()
+        real = tempo_state.change_record
+
+        def change_record(kind, key, fn, **kw):
+            if kind == "wait" and self.po():
+                raise tempo_state.StoreError("busy")
+            return real(kind, key, fn, **kw)
+
+        with mock.patch.object(tempo_state, "change_record", change_record), \
+                mock.patch.object(N, "REPEAT_PAUSE", 0.01), mock.patch.object(N, "REPEAT_FOR", 0.05):
+            self.alert(d)
+        self.assertIn("not recorded", self.tick_log())
+        self.assertEqual(self.ledger(d)["steps"]["alert"]["pushover"]["state"], "sending")
+
+    def test_a_claim_on_a_task_that_changed_reads_it_again(self):
+        d = self.task()
+        real, once = N.read_state, [True]
+
+        def read(folder):
+            st = real(folder)
+            if once:
+                once.clear()
+                self.st(d, "set", "--next", "moved on")
+            return st
+
+        with mock.patch.object(N, "read_state", read):
+            self.assertEqual(N.claim(d, 1, "T-QA", "alert", "pushover")[0], "go")
+
+
+class HeldEvents(Base):
+    def rec(self):
+        return {"key": "QA-2", "cwd": str(self.repo), "fleet": {"notify": True}}
+
+    def night(self):
+        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
+        self.at("2026-12-18 23:30")
+
+    def test_a_refused_store_keeps_the_banner(self):
+        self.night()
+        with mock.patch.object(tempo_state, "add_record", side_effect=tempo_state.StoreError("busy")):
+            N.event(self.rec(), "STALLED", "no output for 30 min")
+        self.assertEqual(len(self.banners()), 1)
+        self.assertEqual(self.held_rows(), [])
+        self.assertIn("QA-2", (self.cache / "notify" / "tick.log").read_text())
+
+    def test_events_older_than_a_week_are_forgotten(self):
+        state_seed.seed_record("held", None, {"at": "2026-12-01 10:00", "key": "K", "status": "FAILED", "text": "x",
+                                              "repo": str(self.repo), "listed": []})
+        self.night()
+        N.event(self.rec(), "STALLED", "y")
+        self.assertEqual([e["key"] for e in self.held_rows()], ["QA-2"])
 
 
 class Emergency(Base):
@@ -459,9 +620,7 @@ class Emergency(Base):
     def test_an_expired_receipt_needs_no_cancel(self):
         self.tick(at(31))
         self.st(self.d, "wait", "--clear")
-        with N.Ledger(self.d) as L:
-            L.data["receipt"]["expire"] = 1.0
-            L.save()
+        self.edit_ledger(self.d, lambda rec: rec["receipt"].update(expire=1.0))
         self.tick(at(45))
         self.assertEqual(self.cancels(), [])
         self.assertEqual(self.ledger(self.d)["cancels"][0]["state"], "expired")
@@ -1110,13 +1269,13 @@ class Quiet(Base):
         self.two()
         self.mode("http-500", only="/hooks")
         self.tick("2026-12-19 07:05")
-        day = json.loads((self.cache / "notify" / "digest.json").read_text())["2026-12-19"]
+        day = self.digest_day("2026-12-19")
         key = f"slack:@{self.repo}"  # no named destination: the inline one is keyed by its project
         self.assertEqual((day["pushover"]["state"], day[key]["state"], day[key]["attempts"]), ("sent", "failed", 1))
         self.assertNotIn("slack", day)
         for m in ("07:10", "07:15", "07:20"):
             self.tick(f"2026-12-19 {m}")
-        day = json.loads((self.cache / "notify" / "digest.json").read_text())["2026-12-19"]
+        day = self.digest_day("2026-12-19")
         self.assertEqual(day[key]["attempts"], 3)  # at most three, then no more
         self.assertEqual(len(self.hooks()), 3)
         self.tick("2026-12-19 07:25")
@@ -1165,7 +1324,7 @@ class Quiet(Base):
         self.assertEqual(len(self.hooks()), 1)
         self.tick("2026-12-19 07:10")
         self.assertEqual((len(self.po()), len(self.hooks())), (1, 1))
-        self.assertEqual(json.loads((self.cache / "notify" / "held.json").read_text())[0]["listed"],
+        self.assertEqual(self.held_rows()[0]["listed"],
                          ["pushover", f"slack:@{self.repo}"])
 
     def test_the_digest_uses_the_first_repos_settings(self):
@@ -1630,8 +1789,7 @@ class Session(Base):
         self.watcher()
         d = self.worker()
         N.cmd_alert(d, say=lambda *_: None)
-        lock = N.hold_path(d, 1)
-        self.until(lambda: not N.lock_free(lock))
+        self.until(lambda: tempo_state.leased(self.lease_of(d, 1)))
         N.cmd_alert(d, say=lambda *_: None)
         self.assertTrue(N.ensure_hold(d))
         self.assertEqual(len(self.spawned), 1)
@@ -1688,7 +1846,7 @@ class Dismiss(Base):
         self.assertEqual(N.cmd_dismiss("T-001", say=out.append), 0)
         self.assertEqual(out, ["dismissed T-001 seq 1"])
         self.assertTrue(self.ledger(b)["dismissed"])
-        self.assertFalse(N.Ledger(a).path.exists())
+        self.assertIsNone(self.ledger(a))
         o = []
         self.assertEqual(N.cmd_preview("T-001", say=o.append), 0)
 
@@ -1699,7 +1857,7 @@ class Dismiss(Base):
             self.assertEqual(fn("T-001", say=out.append), 1)
             self.assertEqual(out[0], "T-001 names several waiting tasks; give the folder:")
             self.assertEqual(sorted(out[1:]), sorted([str(a), str(b)]))
-        self.assertFalse(N.Ledger(a).path.exists() or N.Ledger(b).path.exists())
+        self.assertEqual((self.ledger(a), self.ledger(b)), (None, None))
         rows = []
         N._AT = at(10)
         N.cmd_list(False, say=rows.append)
@@ -1750,7 +1908,7 @@ class Event(Base):
         self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
         self.at("2026-12-18 23:30")
         N.event(self.rec(), "DONE", "finished")
-        self.assertFalse((self.cache / "notify" / "held.json").exists())  # not a remote status: nothing held
+        self.assertEqual(self.held_rows(), [])  # not a remote status: nothing held
 
     def test_a_remote_event_in_quiet_hours_goes_into_the_digest(self):
         self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
@@ -1759,7 +1917,7 @@ class Event(Base):
         self.assertEqual(self.reqs(), [])  # nothing remote
         (call,) = self.banners()
         self.assertTrue(sys.platform != "darwin" or "sound name" not in call["argv"][-1])  # the banner is silent
-        (e,) = json.loads((self.cache / "notify" / "held.json").read_text())
+        (e,) = self.held_rows()
         self.assertEqual((e["at"], e["key"], e["status"], e["text"], e["listed"]),
                          ("2026-12-18 23:30", "QA-2", "STALLED", "no output for 30 min", []))
         self.assertEqual(e["repo"], str(self.repo))
@@ -1827,7 +1985,7 @@ class Scope(Base):
         return json.dumps(r.get("json") or r.get("form") or r)
 
     def digest_day(self, day=None):
-        return json.loads((self.cache / "notify" / "digest.json").read_text())[day or self.DAY]
+        return super().digest_day(day or self.DAY)
 
     def test_slack_key(self):
         a = self.fake(self.repos["a"])
@@ -1868,9 +2026,8 @@ class Scope(Base):
     def test_reminders_and_catch_up_go_to_their_own_destination(self):
         self.tasks()
         # the day's digests went out already: a tick after quiet_hours.end holds every step for the digest until then
-        (self.cache / "notify").mkdir(parents=True)
-        (self.cache / "notify" / "digest.json").write_text(json.dumps({"2026-12-18": {
-            k: {"state": "sent", "attempts": 1} for k in ("pushover", "slack:acme", "slack:beta")}}))
+        for k in ("pushover", "slack:acme", "slack:beta"):
+            state_seed.seed_record("digest", f"2026-12-18/{k}", {"state": "sent", "attempts": 1})
         self.tick(at(5))
         self.assertEqual(len(self.slack("/hooks/A")), 2)
         self.assertEqual(len(self.slack("/hooks/B")), 1)
@@ -1926,7 +2083,7 @@ class Scope(Base):
         day = self.digest_day()
         self.assertEqual({k: v["state"] for k, v in day.items()}, {"pushover": "sent", "slack:acme": "sent", "slack:beta": "sent"})
         self.assertFalse([k for k in day if "hooks" in k])
-        held = json.loads((self.cache / "notify" / "held.json").read_text())
+        held = self.held_rows()
         self.assertEqual(sorted(held[0]["listed"]), ["pushover", "slack:beta"])
         self.tick(f"{self.DAY} 07:10")
         self.assertEqual((len(self.slack()), len(self.po())), (2, 1))  # the held steps stay covered by the digest
@@ -1946,7 +2103,7 @@ class Scope(Base):
         self.assertEqual(len(self.slack("/hooks/B")), n_b)
         self.assertEqual(self.digest_day()["slack:acme"]["state"], "sent")
         self.assertEqual(self.digest_day()["slack:acme"]["attempts"], 2)
-        held = json.loads((self.cache / "notify" / "held.json").read_text())
+        held = self.held_rows()
         self.assertEqual(sorted(held[0]["listed"]), ["pushover", "slack:beta"])
 
     def test_a_failing_alert_fails_only_its_own_destination(self):

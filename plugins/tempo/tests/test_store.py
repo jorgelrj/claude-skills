@@ -857,6 +857,24 @@ class NotImported(NotImportedReaders, NotImportedScripts):
         self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body["unreadable"])
         self.listed(late, "tempo_dash.py", "prs", "--hours", "0", *roots)
 
+    def test_the_records_of_notify_raise_while_it_waits(self):
+        self.made()
+        (self.cache / "notify").mkdir(parents=True, exist_ok=True)
+        (self.cache / "notify" / "held.json").write_text("[]", encoding="utf-8")
+        calls = {
+            "records": lambda: tempo_state.records("wait"),
+            "records with a list": lambda: tempo_state.records("held", unreadable=[]),
+            "record": lambda: tempo_state.record("digest", "2026-01-02/pushover"),
+            "record of a wait": lambda: tempo_state.record("wait", str(self.task)),
+            "change_record": lambda: tempo_state.change_record("wait", str(self.task), lambda r: self.fail("called")),
+            "add_record": lambda: tempo_state.add_record("held", {}),
+            "forget_record": lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Anotify, 1 old files: run .* db import-files\Z")
+
     def test_notify_list(self):
         self.waiting(("tempo_notify.py", "list"), ("tempo_notify.py", "list", "--json"),
                      ("tempo_notify.py", "preview", self.task))
@@ -1753,6 +1771,35 @@ class Kinds(Case):
                 unread = []
                 self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
                 self.assertEqual([(k, type(e)) for k, e in unread], [(bad, tempo_state.StoreError)])
+
+    def test_unreadable_rows_of_notify_are_named(self):
+        first, second = str(self.made()), str(self.made(self.repo / ".tempo" / "T-002"))
+        for key in (first, second):
+            tempo_state.change_record("wait", key, lambda rec: rec.update(seq=1))
+        for key in ("2026-01-02/a", "2026-01-02/b"):
+            state_seed.seed_record("digest", key, {"n": 1})
+        for _ in (1, 2):
+            tempo_state.add_record("held", {"n": 1})
+        for kind, bad, good in (("wait", first, second), ("digest", "2026-01-02/a", "2026-01-02/b"),
+                                ("held", "1", "2")):
+            with self.subTest(kind):
+                state_seed.break_record(kind, bad)
+                for call in (lambda: tempo_state.record(kind, bad), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError):
+                        call()
+                unread = []
+                self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
+                self.assertEqual([k for k, _ in unread], [bad])
+
+    def test_a_wait_changes_only_while_the_task_is_the_one_read(self):
+        self.made()
+        number = tempo_state.read(self.task).number
+        tempo_state.change(self.task, lambda st: st.update(next="on"))
+        with self.assertRaises(tempo_state.ChangedMeanwhile):
+            tempo_state.change_record("wait", str(self.task), lambda rec: self.fail("called"), number=number)
+        number = tempo_state.read(self.task).number
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1), number=number)
+        self.assertEqual(tempo_state.record("wait", str(self.task))["seq"], 1)
 
     def test_a_folder_that_may_not_be_entered_keeps_its_wait(self):
         self.made()

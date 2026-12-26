@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_notify as N  # noqa: E402
 import tempo_notify_install as I  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -782,6 +783,40 @@ class Shim(Base):
         self.assertRegex(log, r"^\d{4}-\d\d-\d\d \d\d:\d\d runner: \S+ missing$")
 
 
+class Waiting(Base):
+    """While old files of a group the tick reads wait, the scheduled job stays with the older notifier."""
+
+    def old_wait(self):
+        path = self.cache / "notify" / "waits" / "abc.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    def runner(self):
+        return self.cache / "notify" / "runner.json"
+
+    def test_a_tick_writes_one_line_imports_nothing_and_exits_0(self):
+        self.old_wait()
+        r = self.cli("tick")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (line,) = (self.cache / "notify" / "tick.log").read_text().splitlines()
+        self.assertRegex(line, r"^\d{4}-\d\d-\d\d \d\d:\d\d tick: NOT IMPORTED: notify, 1 old files: run .* db import-files$")
+        self.assertTrue((self.cache / "notify" / "waits" / "abc.json").is_file())
+
+    def test_the_runner_record_stays_with_the_older_notifier(self):
+        self.old_wait()
+        self.runner().write_text(json.dumps({"script": "/old/v1/tempo_notify.py", "python": "/old/python"}))
+        self.cli("tick")
+        self.assertEqual(json.loads(self.runner().read_text())["script"], "/old/v1/tempo_notify.py")
+
+    def test_list_preview_and_dismiss_exit_4(self):
+        self.old_wait()
+        for args in (("list",), ("list", "--json"), ("preview", "T-QA"), ("dismiss", "T-QA")):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual((r.returncode, r.stdout), (4, ""), r.stderr)
+                self.assertIn("NOT IMPORTED: notify, 1 old files", r.stderr)
+
+
 class Secrets(Base):
     def test_no_secret_in_job_files_or_output(self):
         self.notify_file.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\nslack:\n  webhook_url: https://hooks.example/B0/QA\n")
@@ -819,10 +854,9 @@ class Secrets(Base):
 
 class Status(Base):
     def test_status_shows_failed_cancels(self):
-        w = self.cache / "notify" / "waits"
-        w.mkdir(parents=True)
-        (w / "t.json").write_text(json.dumps({"task": "T-QA", "cancels": [
-            {"seq": 2, "state": "failed", "reason": "HTTP 500"}, {"seq": 3, "state": "done"}]}))
+        d = state_seed.seed_task(self.repo / ".tempo", "T-QA", tempo_state.new_state("T-QA", "FEATURE", "t", "main", "abc"))
+        state_seed.seed_record("wait", str(d), {"task": "T-QA", "dir": str(d), "cancels": [
+            {"seq": 2, "state": "failed", "reason": "HTTP 500"}, {"seq": 3, "state": "done"}]})
         r = self.cli("status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("T-QA seq 2: cancel failed: HTTP 500 — acknowledge it in the Pushover app", r.stdout)
