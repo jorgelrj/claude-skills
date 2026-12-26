@@ -779,12 +779,15 @@ def scan(now, mark=False):
                 why = "unreadable"
             if st is None and not why:
                 continue  # a claimed folder with no state yet
-        if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
-                and event_start(d, st) is None:
-            mark_seen(d, st, now)
-        w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
-        if w:
-            w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
+        try:
+            if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") \
+                    and parse_ts(st.get("waiting_since")) is None and event_start(d, st) is None:
+                mark_seen(d, st, now)
+            w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
+            if w:
+                w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
+        except tempo_state.StoreError as e:  # one task that cannot be read never ends the scan of the others
+            st, w, why = None, None, f"unreadable: {e}"
         out.append({"dir": d, "st": st, "why": why, "wait": w})
     ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
     for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder

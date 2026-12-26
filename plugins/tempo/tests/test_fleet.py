@@ -3378,6 +3378,21 @@ class Watch(Base):
                 state_seed.mend_state(a)
                 shutil.rmtree(self.repo / ".tempo")
 
+    def test_a_wait_on_one_key_prints_the_record_as_it_is_after_the_state_was_read(self):
+        self.worker("A-1", "T-001")
+        tempo_fleet.update("A-1", status="BLOCKED", supervisor_pid=os.getpid())
+        real = tempo_fleet.task_state
+
+        def moved(rec):  # its supervisor moves on while the state is read
+            tempo_fleet.update("A-1", status="FAILED")
+            return real(rec)
+
+        with mock.patch.object(tempo_fleet, "task_state", moved):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                tempo_fleet.main(["status", "--wait", "A-1"])
+        self.assertTrue(out.getvalue().startswith("A-1  FAILED  "), out.getvalue())
+
     def test_a_list_gives_the_others_beside_a_task_that_cannot_be_read(self):
         a = self.worker("A-1", "T-001")
         self.worker("B-2", "T-002")

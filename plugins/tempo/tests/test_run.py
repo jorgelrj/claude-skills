@@ -67,6 +67,14 @@ class Base(unittest.TestCase):
         return [e for e in rows if e["ev"] == ev]
 
 
+class NotRecorded(Base):
+    def test_a_run_goes_on_when_its_task_cannot_be_recorded(self):
+        d = self.task()
+        (d / ".task").write_text("a task this store does not know\n")
+        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--label", "x", "--", "true")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class Heavy(Base):
     def test_the_config_decides_the_slot_for_the_commands_it_knows(self):
         always, never, flag = (True, True), (False, False), (False, True)  # the result without and with --heavy

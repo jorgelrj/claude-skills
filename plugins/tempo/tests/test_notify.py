@@ -824,6 +824,20 @@ class OneBadTask(Base):
         self.assertEqual([f for f, _ in N.child_states(st)], [good])
         self.assertEqual(N.workspace_prs(st), "")
 
+    def test_a_hold_looks_again_at_a_task_that_cannot_be_read(self):
+        d = self.task()
+        looks = [tempo_state.StoreError("busy"), {}]  # then it waits on nothing
+
+        def read(folder):
+            got = looks.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        with mock.patch.object(N, "read_state", read), mock.patch.dict(os.environ, {"TEMPO_NOTIFY_HOLD_POLL": "0.01"}):
+            self.assertEqual(N.cmd_hold(d, 1), 0)
+        self.assertEqual(looks, [])
+
     def test_one_wait_that_cannot_be_read_never_stops_the_others(self):
         a, b = self.task("T-QA"), self.task("T-QB")
         self.at(NOW0)
@@ -838,7 +852,7 @@ class OneBadTask(Base):
 
         with mock.patch.object(N, "peek", peek):
             out = self.tick(at(16))
-        self.assertIn(f"skip {a}: {a}: cannot be read", out)
+        self.assertIn(f"skip {a}: unreadable: {a}: cannot be read", out)
         self.assertEqual([s for s, _, _ in self.via(b, "pushover")], ["alert", "15"])
 
 

@@ -835,6 +835,55 @@ class Busy(Commands):
         self.assertIsNone(tempo_state.read(self.task)["next"])
 
 
+class Guards(Case):
+    """What a list or a look does when one thing cannot be read or another process came first."""
+
+    def test_a_folder_given_by_another_process_is_not_given_again(self):
+        self.made()
+        shutil.rmtree(self.task)
+        real = tempo_state._row
+
+        def taken(db, uid):
+            return {**real(db, uid), "replaced_at": "2026-01-01T00:00:00Z"}
+
+        with mock.patch.object(tempo_state, "_row", taken):
+            self.assertEqual(tempo_state.prune(), [])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_moved_task_comes_although_its_neighbour_cannot_be_read(self):
+        first, second = self.made(), self.made(self.repo / ".tempo" / "T-002")
+        there = self.checkout("other")
+        self.made(there / ".tempo" / "T-009")
+        for folder in (first, second):
+            folder.rename(there / ".tempo" / folder.name)
+        marker = there / ".tempo" / "T-002" / tempo_state.MARKER
+        marker.chmod(0)
+        self.addCleanup(marker.chmod, 0o600)
+        self.assertEqual(tempo_state.read(there / ".tempo" / "T-001")["task"], "T-001")
+
+    def test_a_folder_that_cannot_be_told_still_has_the_archive_looked_at(self):
+        self.made()
+        archived = self.repo / ".tempo" / "archive" / "T-001"
+        archived.parent.mkdir()
+        self.task.rename(archived)
+        real, told = tempo_state._standing, []
+
+        def standing(row):  # the first look cannot tell, as for a folder that may not be read just then
+            if not told:
+                told.append(row)
+                return tempo_state.StoreError("cannot be told")
+            return real(row)
+
+        with mock.patch.object(tempo_state, "_standing", standing):
+            tempo_state.tasks(self.repo)
+        self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/archive/T-001"])
+
+    def test_activity_is_now_while_the_store_cannot_be_read(self):
+        with mock.patch.object(tempo_state, "touched", side_effect=tempo_state.StoreError("busy")):
+            os.utime(self.tmp, (0, 0))  # the output file is old: only "now" is close to now
+            self.assertAlmostEqual(tempo_state.activity(self.task, self.tmp), time.time(), delta=60)
+
+
 class Procs(Case):
     def test_order_is_kept_and_only_changed_rows_move(self):
         self.made()

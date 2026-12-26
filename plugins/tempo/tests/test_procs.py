@@ -21,6 +21,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_state  # noqa: E402
 import state_seed  # noqa: E402
 
 
@@ -218,6 +219,52 @@ class SessionEnd(unittest.TestCase):
         self.assertEqual((job.parent, json.loads(job.read_text())["owner"], json.loads(job.read_text())["pids"]), (tmp, 4242, []))
         tempo_procs.reap_job(job)
         self.assertEqual([(r["label"], "stopped" in r) for r in tempo_procs.load_ledger(d)], [("mine", True), ("theirs", False)])
+        self.assertFalse(job.exists())
+
+
+class SessionEndOnAStoreThatFails(unittest.TestCase):
+    """The hook never fails a session's end, and a task that cannot be read holds back only itself."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.bad, self.good = (self.tmp / "repo" / ".tempo" / n for n in ("T-001", "T-002"))
+        for d in (self.bad, self.good):
+            task(d)
+            tempo_procs.save_ledger(d, [{"label": d.name, "owner": 4242, "stop": "true"}])
+        state_seed.seed_session(4242, [self.bad, self.good], cache=self.tmp)
+        real = tempo_state.procs
+
+        def rows(d):
+            if Path(d) == self.bad:
+                raise tempo_state.StoreError(f"{d}: cannot be read")
+            return real(d)
+
+        self.failing = mock.patch.object(tempo_state, "procs", rows)
+
+    def ended(self):
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), mock.patch.object(tempo_procs, "SESSIONS", self.tmp / "sessions"), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={}), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), mock.patch.object(tempo_procs.tempo_os, "spawn"):
+            return tempo_procs.session_end()
+
+    def test_the_end_of_a_session_passes_a_store_that_cannot_list_sessions(self):
+        with mock.patch.object(tempo_state, "sessions", side_effect=tempo_state.StoreError("busy")):
+            self.assertEqual(self.ended(), 0)
+
+    def test_the_end_of_a_session_stops_the_others_beside_a_task_that_cannot_be_read(self):
+        with self.failing:
+            self.assertEqual(self.ended(), 0)
+        job = json.loads((self.tmp / "reap-4242.json").read_text())
+        self.assertEqual([r["label"] for r in job["stops"]], ["T-002"])
+
+    def test_the_reaper_marks_the_others_beside_a_task_that_cannot_be_read(self):
+        job = self.tmp / "reap-4242.json"
+        job.write_text(json.dumps({"pids": [], "stops": [], "dirs": [str(self.bad), str(self.good)], "owner": 4242}))
+        with self.failing:
+            self.assertEqual(tempo_procs.reap_job(job), 0)
+        self.assertIn("stopped", tempo_procs.load_ledger(self.good)[0])
         self.assertFalse(job.exists())
 
 
