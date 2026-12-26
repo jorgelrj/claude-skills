@@ -2476,6 +2476,44 @@ class CacheSafety(CacheCase):
         self.usage(40.0)
         self.assertEqual(tempo_import.start(self.repo, groups), ([], None))
 
+    def test_a_later_usage_file_that_is_imported_is_warned_of_again(self):
+        self.usage()
+        self.run_import()
+        groups = ["tasks", "fleet"]
+        tempo_import.start(self.repo, groups)  # `tasks` has nothing and is marked here
+
+        def later(**dirs):
+            entry = {"five_hour": {"used_pct": 10.0, "at": 1.0}}
+            return self.write(self.cache / "usage.json",
+                              {"version": 1, "dirs": {"/x/.claude": entry, **dirs}})
+
+        path = later(**{"/y/.claude": {"five_hour": {"used_pct": 5.0, "at": 2.0}}})
+        _, warning = tempo_import.start(self.repo, groups)
+        self.assertTrue(warning.startswith("WARN: OLD FILES: 1 old files"), warning)
+        self.assertEqual(tempo_import.start(self.repo, groups), ([], None))  # warned of once
+        lines = self.run_import()
+        self.assertFalse(path.exists(), lines)
+        later(**{"/z/.claude": {"five_hour": {"used_pct": 6.0, "at": 3.0}}})
+        _, warning = tempo_import.start(self.repo, groups)
+        self.assertTrue((warning or "").startswith("WARN: OLD FILES: 1 old files"), warning)
+
+    def test_a_start_with_a_folder_that_cannot_be_listed_marks_no_group(self):
+        self.fleet_dir.mkdir(parents=True)
+        with tempo_import._store().write():  # a store is there, so that an empty group would be marked
+            pass
+        names = tempo_import._names
+
+        def closed(folder):
+            if folder == self.fleet_dir:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return names(folder)
+
+        with mock.patch.object(tempo_import, "_names", closed):
+            tempo_import.start(self.repo, ["tasks", "fleet"])
+        self.assertEqual(self.marked(), set())
+        tempo_import.start(self.repo, ["tasks", "fleet"])  # listed again: both have nothing
+        self.assertEqual(self.marked(), {"tasks", "fleet"})
+
     def test_the_first_warning_of_a_usage_file(self):
         self.record()
         self.run_import()

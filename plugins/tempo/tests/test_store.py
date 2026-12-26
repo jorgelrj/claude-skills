@@ -1967,6 +1967,7 @@ class LeftBehind(Case):
         return [k for k, _ in unread]
 
     def test_a_usage_file_is_left_behind_only_for_what_the_store_lacks(self):
+        state_seed.mark_imported(group="fleet")
         tempo_state.change_record("usage", "/x/.claude", lambda rec: rec.update(n=1))
         path = self.write("usage.json", {"dirs": {"/x/.claude": {}}})
         self.assertEqual(list(tempo_state.records("usage")), ["/x/.claude"])
@@ -1980,6 +1981,7 @@ class LeftBehind(Case):
         self.assertEqual(tempo_state.record("usage", "/x/.claude"), {"n": 1})
 
     def test_a_ledger_is_left_behind_only_for_the_rows_the_store_lacks(self):
+        state_seed.mark_imported(group="fleet")
         tempo_state.add_record("ledger", {"key": "K-1"})
         path = self.write("fleet/ledger.tsv", b"key\nK-1\n")
         self.assertEqual(list(tempo_state.records("ledger")), ["1"])
@@ -2016,6 +2018,7 @@ class LeftBehind(Case):
         self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
 
     def test_a_folder_that_cannot_be_listed_is_named_for_every_prefix(self):
+        state_seed.mark_imported(group="fleet")
         self.switch(GROUPS)
         real = os.listdir
         closed = {self.cache / name for name in ("fleet", "fleet/usd", "fleet/claims", "campaigns", "notify/waits")}
