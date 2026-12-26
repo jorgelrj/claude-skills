@@ -2731,8 +2731,8 @@ def _listed_rows(db, only):
 
 
 def _unknown_old(only):
-    """[(folder, NotImported)] of the folders in .tempo/ that hold a task in old files and that the store does not know: in the
-    checkout `only`, or in every one the store knows or the import skipped a file of."""
+    """[(folder, NotImported)] of the folders in .tempo/ that hold a task in old files and that the store does not
+    know: in the checkout `only`, or in every one the store knows or the import skipped a file of."""
     import tempo_import
     with _backend().read() as db:
         if only:

@@ -43,13 +43,14 @@ LATER = {
     "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
 }
 LIMIT = 300.0  # seconds an import waits for the store: a second first run waits for the whole of the first
-TASK = ("state.json", ".claim")  # the old files that make a folder a task's, as 0.53.1 saw one
-DATA = (TASK[0], "state.md", "events.jsonl", "procs.json", TASK[1])  # what makes a folder one with old files
+TASK = ("state.json", "state.md", ".claim")  # the old files that make a folder a task's: 0.53.1 adopted a state.md
+DATA = (*TASK[:2], "events.jsonl", "procs.json", TASK[2])  # what makes a folder one with old files
 LOCKS = (".state.lock", ".procs.lock")
 CLAIM_LOCK = ".claim.lock"
 BACKUP_PREFIX = "tempo.db.import-"
 SKIPPABLE = ("events.jsonl", "procs.json", "state.md", ".claim")  # a task can be imported without one of these
 CHANGED = "it changed after it was read"  # why a file that was to be deleted stays: it is still warned about
+GONE = "the task folder is gone"  # from a checkout that is there
 _TIMED = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)")
 
 
@@ -158,8 +159,8 @@ def _tells(folder):
 
 
 def holds_task(dir):
-    """Whether the folder holds a task in old files: a state.json or a .claim, as 0.53.1 saw one. A folder that may not
-    be entered counts as one that does."""
+    """Whether the folder holds a task in old files: a state.json, a state.md or a .claim. A folder that may not be
+    entered counts as one that does."""
     return _holds(dir, TASK)
 
 
@@ -659,7 +660,7 @@ def _why_gone(folder):
             holder = None
         if holder is None:
             return "the folder may not be entered"
-        return "the task folder is gone" if holder else "its checkout or disk is not there"
+        return GONE if holder else "its checkout or disk is not there"
     except OSError as e:
         return f"the folder may not be entered: {e.strerror or e}"
     return None
@@ -791,7 +792,7 @@ def _scan(checkouts, skip):
         if told:
             line = f"SKIPPED: {_shown(folder)}: {why}; no task is made for it"
             world.lines.append(line)
-            if not why.startswith("the folder may not"):
+            if why == GONE:  # one whose checkout or disk is not there is named: it can come back
                 world.gone_lines.add(line)
                 gone.add(os.path.realpath(folder))
         if why.startswith("the folder may not"):  # it is there: what names it stays, so that a later run finds it
@@ -837,8 +838,8 @@ def _later():
 
 
 def _counted(world):
-    """The lines of a scan as an import says them: the records of task folders that are gone are counted, not named. A
-    dry run names each."""
+    """The lines of a scan as an import says them: the records of task folders that are gone from a checkout that is
+    there are counted, not named. A dry run names each."""
     lines = [x for x in world.lines if x not in world.gone_lines]
     if world.gone_records:
         lines.append(f"SKIPPED: {world.gone_records} records of task folders that are gone: db import-files --dry-run "
