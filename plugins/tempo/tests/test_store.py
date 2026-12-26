@@ -761,8 +761,13 @@ class SlowWork(Commands):
         proc = subprocess.Popen(
             [sys.executable, "-c", self.HELD + patch + "\nsys.exit(t.main(sys.argv[3:]))", str(SCRIPTS), str(release),
              verb, str(self.task), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertEqual(proc.stderr.readline().strip(), "at slow")
+        self.addCleanup(self.ended, proc)
+        late = threading.Timer(30, proc.kill)  # one that never gets to its slow call fails the test, not hangs it
+        late.start()
+        try:
+            self.assertEqual(proc.stderr.readline().strip(), "at slow")
+        finally:
+            late.cancel()
         return proc, release, code
 
     def finish(self, proc, release, code):
@@ -770,6 +775,11 @@ class SlowWork(Commands):
         out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, code, out + err)
         return out, err.count("at slow")
+
+    def ended(self, proc):
+        """A held command that a failed case left is ended: nothing waits on it."""
+        proc.kill()
+        proc.communicate(timeout=30)
 
     def again(self):
         shutil.rmtree(self.task)
@@ -780,18 +790,24 @@ class SlowWork(Commands):
         for name in self.CASES:
             with self.subTest(name):
                 proc, release, code = self.held_command(name)
-                self.run_command("wo", "WO-01", "--status", "BUILDING", task=other, timeout=20)
-                self.assertIsNone(proc.poll())
-                self.finish(proc, release, code)
+                try:
+                    self.run_command("wo", "WO-01", "--status", "BUILDING", task=other, timeout=20)
+                    self.assertIsNone(proc.poll())
+                    self.finish(proc, release, code)
+                finally:
+                    proc.kill()
                 self.again()
 
     def changed_meanwhile(self, verb, *args):
         for name in self.CASES:
             with self.subTest(name):
                 proc, release, code = self.held_command(name)
-                self.run_command(verb, *args, timeout=20)
-                number = tempo_state.read(self.task).number
-                _, ran = self.finish(proc, release, code)
+                try:
+                    self.run_command(verb, *args, timeout=20)
+                    number = tempo_state.read(self.task).number
+                    _, ran = self.finish(proc, release, code)
+                finally:
+                    proc.kill()
                 self.assertEqual(ran, 1)  # one more, after the first line that held_command read
                 st = tempo_state.read(self.task)
                 self.assertGreater(st.number, number)
