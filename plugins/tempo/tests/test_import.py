@@ -1933,5 +1933,80 @@ class Safe(Case):
         self.assertTrue(record.is_file())
 
 
+def under_tempo(folder):
+    """The folders above `folder`, itself among them, from which an import without TEMPO_CACHE would read `.tempo/`."""
+    folder = Path(folder).resolve()
+    return [p for p in (folder, *folder.parents) if (p / ".tempo").is_dir()]
+
+
+class NothingOutside(unittest.TestCase):
+    """A test that starts an import deletes old files: neither a job of the runner nor the fixture may reach a `.tempo`
+    folder outside its own scratch folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-outside-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_job_of_the_runner_starts_in_its_scratch_folder(self):
+        import run_tests
+        seen = {}
+
+        class Job:
+            pid, returncode = 1, 0
+
+            def __init__(self, args, **kw):
+                seen.update(kw)
+
+            def wait(self, timeout=None):
+                return 0
+
+        outside = {"XDG_CONFIG_HOME": "/elsewhere/config", "TEMPO_CHECKOUT_STORE": "1", "TEMPO_NOTIFY": "1",
+                   "TEMPO_MACHINE_FILE": "/elsewhere/machine.json", "TEMPO_CACHE": "/elsewhere/cache"}
+        with mock.patch.dict(os.environ, outside), mock.patch.object(run_tests.subprocess, "Popen", Job), \
+                mock.patch.object(run_tests, "sweep", lambda folder: None):
+            run_tests.run_job(("test_import", 0, 1), self.tmp, {}, 5, set(), threading.Event(), False)
+        job, env = self.tmp / "import-0", seen["env"]
+        self.assertEqual(Path(seen["cwd"]), job)
+        for name in ("HOME", "TEMPO_CACHE", "TEMPO_LOCK_DIR", "TEMPO_MACHINE_FILE", "TMPDIR"):
+            self.assertIn(job, Path(env[name]).parents, name)
+        self.assertEqual(env["TEMPO_NOTIFY"], "0")
+        self.assertEqual([n for n in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE") if n in env], [])
+        self.assertEqual(under_tempo(job), [])
+
+    def test_this_job_runs_outside_every_tempo_folder(self):
+        if not any(name.startswith("TEMPO_TEST_JOB_") for name in os.environ):
+            self.skipTest("not a job of run_tests.py")
+        self.assertEqual(under_tempo(os.getcwd()), [])
+
+    def test_the_runner_refuses_a_temp_folder_below_a_tempo_folder(self):
+        import run_tests
+        (self.tmp / "repo" / ".tempo").mkdir(parents=True)
+        inside = self.tmp / "repo" / "tmp"
+        inside.mkdir()
+        with mock.patch.object(run_tests.tempfile, "gettempdir", return_value=str(inside)), \
+                mock.patch.object(run_tests.tempfile, "tempdir", str(inside)), \
+                mock.patch.object(run_tests.subprocess, "Popen") as popen, \
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")) as out:
+            self.assertEqual(run_tests.main(["test_import"]), 2)
+        popen.assert_not_called()
+        out.seek(0)
+        self.assertIn(".tempo", out.read())
+        self.assertEqual(list(inside.iterdir()), [])
+
+    def test_the_fixture_refuses_a_folder_below_a_tempo_folder(self):
+        (self.tmp / "repo" / ".tempo").mkdir(parents=True)
+        fixture = PLUGIN / "tests" / "state_fixture.py"
+        env = {**os.environ, "HOME": str(self.tmp / "home"), "TEMPO_CACHE": str(self.tmp / "cache"),
+               "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0",
+               "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json")}
+        for args in (["make", str(self.tmp / "repo" / "F")], ["clones", str(self.tmp / "repo" / "a" / "F")]):
+            with self.subTest(args[0]):
+                r = subprocess.run([sys.executable, str(fixture), *args], cwd=str(self.tmp), env=env,
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(".tempo", r.stderr)
+                self.assertFalse(Path(args[1]).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -361,6 +361,9 @@ def main(argv=None):
     verbs["newer-schema"].add_argument("--additive", action="store_true")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
+    holder = next((p for p in root.parents if (p / ".tempo").is_dir()), None)
+    if holder:  # an import without TEMPO_CACHE climbs to that folder and deletes the old files it finds there
+        sys.exit(f"state_fixture: {root} lies below {holder}, which holds a .tempo folder: give a folder outside it")
     if a.verb in SETUPS:
         # the second start on a fixed Python finds the record its search wrote here
         if tempo_python.MARK not in os.environ and root.exists() and any(root.iterdir()):
