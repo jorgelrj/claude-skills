@@ -83,7 +83,7 @@ Your documents stay. Each task folder gets a `.task` file that names it in the s
 
 A `state.json`, `events.jsonl` or `procs.json` that cannot be read or parsed is not deleted: nothing of its folder is imported, the import names it with `SKIPPED:` and `db status` lists it. A line of `events.jsonl` that is not an event is different: the import names it with `SKIPPED:` and imports the rest, the file is deleted, and the line stays in the Backup.
 
-A record of a task folder that is gone is not imported; the Backup holds it. The import prints one line for all of them: `SKIPPED: <n> records of task folders that are gone: db import-files --dry-run and the Backup name them`.
+A record of a task folder that is gone from a checkout that is there is not imported; the Backup holds it. The import prints one line for all of them: `SKIPPED: <n> records of task folders that are gone: db import-files --dry-run and the Backup name them`. A checkout or disk that is not there is named, and its tasks are imported by the first TEMPO command run in it once it is back.
 
 **Do this in order.** The first two steps are done with the old version, before you update.
 

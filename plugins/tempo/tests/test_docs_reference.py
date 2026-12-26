@@ -194,6 +194,13 @@ class StoreDocsTest(unittest.TestCase):
                    if x.startswith("| `<state> db import-files"))
         self.assertIn("`--dry-run` exits 0", row)
 
+    def test_the_one_line_for_gone_folders_is_told_from_a_checkout_that_is_away(self):
+        for name in ("safety.md", "commands.md"):
+            self.holds(DOCS / name, "gone from a checkout that is there",
+                       "A checkout or disk that is not there is named")
+        skill = (PLUGIN / "skills" / "distill" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn(": To read the states", skill)
+
     def test_the_changelog_says_what_a_person_has_to_do(self):
         text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
         unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
