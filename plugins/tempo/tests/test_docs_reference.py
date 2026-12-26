@@ -132,6 +132,37 @@ class DiagramsTest(unittest.TestCase):
             self.assertIn(f"assets/{p.name}", shown, p.name)
 
 
+class StoreDocsTest(unittest.TestCase):
+    """The docs say what the store is, what the import does and deletes, and how to get the old files back."""
+
+    def holds(self, path, *words):
+        text = path.read_text(encoding="utf-8")
+        for word in words:
+            self.assertIn(word, text, f"{path.name}: {word}")
+
+    def test_the_store_and_the_import_are_described(self):
+        self.holds(PLUGIN / "README.md", "~/.tempo/tempo.db", "tempo.db.import-")
+        self.holds(DOCS / "internals.md", "tempo.db", "tempo_db.py", "tempo_import.py", "tempo_python.py",
+                   "state_seed.py", "lease")
+        self.holds(DOCS / "safety.md", "tempo.db.import-", "tar -xzpf", "IMPORT WAITS:", "db import-files --dry-run",
+                   "uv python install 3.12", "cloud")
+        self.holds(DOCS / "commands.md", "db status", "db import-files", "--dry-run", "--skip", "db export",
+                   "--partial", "db load", "db use", "db new")
+        self.holds(DOCS / "install.md", "3.51.3", "db status", "uv python install 3.12", "TEMPO_CHECKOUT_STORE=1")
+
+    def test_a_checkout_is_run_with_a_cache_of_its_own(self):
+        for path in (REPO / "CLAUDE.md", REPO / "README.md", DOCS / "install.md"):
+            self.holds(path, "TEMPO_CACHE=<scratch folder> claude --plugin-dir")
+
+    def test_the_changelog_says_what_a_person_has_to_do(self):
+        text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
+        unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
+        for word in ("#273", "state.md", "db import-files --dry-run", "db import-files", "tempo.db.import-",
+                     "uv python install 3.12", "no command to go back"):
+            self.assertIn(word, unreleased)
+        self.assertNotIn("Task state is still in the old files", unreleased)
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_first_then_versions_newest_first(self):
         heads = [l[3:] for l in (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").splitlines() if l.startswith("## ")]

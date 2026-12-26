@@ -50,6 +50,43 @@ class RefusedWriteTest(unittest.TestCase):
         self.assertIn("document-standard §7", rule)
 
 
+STATE_FILE = re.compile(r"(?<![\w-])(state\.md|state\.json|events\.jsonl)")
+
+
+class NoStateFiles(unittest.TestCase):
+    """The state is in the store: a prompt or a doc names the old state files only where it describes the import
+    (fleet.md and campaign.md describe records that are still files)."""
+
+    def pages(self):
+        for folder in ("agents", "commands", "skills", "docs"):
+            for p in sorted((PLUGIN / folder).rglob("*.md")):
+                if p.name not in ("fleet.md", "campaign.md"):
+                    yield p
+        yield PLUGIN / "README.md"
+
+    def test_the_old_files_are_named_only_beside_the_import(self):
+        found = [f"{p.relative_to(PLUGIN)}:{n}: {line[:80]}"
+                 for p in self.pages()
+                 for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+                 if STATE_FILE.search(line) and not re.search(r"import|Backup", line)]
+        self.assertEqual(found, [])
+
+    def test_what_read_the_files_asks_the_state_script(self):
+        for rel in ("skills/orchestrator/SKILL.md", "commands/resume.md", "agents/verifier.md",
+                    "skills/artifact-templates/SKILL.md", "skills/artifact-templates/templates/pr-summary.md",
+                    "README.md", "docs/commands.md"):
+            self.assertIn("<state> show", (PLUGIN / rel).read_text(encoding="utf-8"), rel)
+        templates = PLUGIN / "skills" / "artifact-templates" / "templates"
+        self.assertFalse((templates / "state.md").exists())
+        self.assertIn("<state> show <dir>", (templates / "task-state.md").read_text(encoding="utf-8"))
+
+    def test_a_resume_shows_the_line_of_an_import_that_waits(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8")
+        step = next(l for l in resume.splitlines() if l.startswith("4. "))
+        self.assertIn("IMPORT WAITS: session pid <pid>", step)
+        self.assertNotIn("adopt", resume)
+
+
 class Overlap(unittest.TestCase):
     """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
 
@@ -276,10 +313,10 @@ class ReviewDisciplineTest(unittest.TestCase):
         # here is the session's folder, where step 4 reads `.tempo/<id>`, not git's top folder
         self.assertNotIn("show-toplevel", step)
         self.assertNotIn("repo folder name", step)  # the old match by name
-        self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Read `.tempo/<task-id>/state.md`"))
+        self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Run `<state> show .tempo/<task-id>`"))
 
     def test_a_resume_passes_the_investigation_on(self):
-        """state.json keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
+        """The state keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
         resume = self.read("commands/resume.md")
         step = next(l for l in resume.splitlines() if l.startswith("4.0.1.1 From an investigation."))
         self.assertIn("`From: <inv-id>`", step)
@@ -290,7 +327,7 @@ class ReviewDisciplineTest(unittest.TestCase):
         orch = self.read("skills/orchestrator/SKILL.md")
         for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
             line = next(l for l in orch.splitlines() if needle in l)
-            self.assertIn("the PR base in `state.md` §1 when the run set `--base`", line, needle)
+            self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line, needle)
 
     def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
         """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again
