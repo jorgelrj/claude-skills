@@ -72,7 +72,7 @@ When the port is taken by something else it exits 1 and says so; it never picks 
 - It changes nothing. It reads each task's state, events and processes from the store, and its documents from the task folder. `tempo_state.py` adds one event for every state change and `tempo_run.py` one per run, so the orchestrator and the agents do nothing extra for the page.
 - It never imports the old files of an older TEMPO. Until they are imported, `list` and `prs` print `NOT IMPORTED:` with the command to run and exit 4, and the server gives no task list. After the import, a folder that still holds old files the store does not know gets its own `NOT IMPORTED:` line beside the list.
 - It listens on `127.0.0.1` only, answers GET only, and refuses a request whose Host is not `127.0.0.1`, `localhost` or a name you allowed.
-- It serves only document types inside a listed task folder. A process row never carries its command line, which can hold passwords, and the files that repeat it (`procs.json`, `procs.log`, the service logs under `procs/`) are never listed or served. A run shows its label, which is its command unless the run was given a `--label`.
+- It serves only document types inside a listed task folder. A process row never carries its command line, which can hold passwords, and the files that repeat it (`procs.log`, the service logs under `procs/`) are never listed or served. A run shows its label, which is its command unless the run was given a `--label`.
 - A task started before 0.22.0 has no events: it shows its state, documents and the agents still in flight, and no finished agents or runs.
 
 ## For scripts
