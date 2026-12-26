@@ -896,7 +896,7 @@ class Notified(Base):
         self.state("wait", "esc-2.md")  # seq 2: the record of seq 1 arrives late
         self.assertEqual(self.record(1).strip(), "stale")
         self.assertEqual(self.json().get("notified_via", []), [])
-        self.assertEqual(len([e for e in (json.loads(x) for x in tempo_state.events(self.d))
+        self.assertEqual(len([e for e in tempo_state.events(self.d)
                               if e["ev"] == "notified"]), 2)
 
     def test_a_result_that_starts_with_a_dash_or_holds_a_colon_is_kept_whole(self):

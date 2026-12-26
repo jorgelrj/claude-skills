@@ -3116,6 +3116,7 @@ def cmd_status(a):
             rec = settle_dropped(load_allowed(a.key))
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
                 st = task_state(rec)
+                rec = load(a.key) or rec  # its supervisor may have ended its own way while the state was read
                 print(line_of(rec, st))
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
