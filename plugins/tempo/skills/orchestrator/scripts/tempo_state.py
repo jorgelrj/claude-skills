@@ -1859,7 +1859,7 @@ def _require_import(folder=None):
         count = tempo_import.waiting("tasks")
         where = f"tasks, {count} old files" if count else None
     else:
-        where = folder if tempo_import.holds_old(folder) else None
+        where = folder if tempo_import.holds_task(folder) else None
     if where:
         raise _not_imported(where)
 
@@ -2731,7 +2731,7 @@ def _listed_rows(db, only):
 
 
 def _unknown_old(only):
-    """[(folder, NotImported)] of the folders in .tempo/ that hold old files and that the store does not know: in the
+    """[(folder, NotImported)] of the folders in .tempo/ that hold a task in old files and that the store does not know: in the
     checkout `only`, or in every one the store knows or the import skipped a file of."""
     import tempo_import
     with _backend().read() as db:
@@ -2751,7 +2751,7 @@ def _unknown_old(only):
             continue
         for name in names:
             folder = holder / ".tempo" / name
-            if name == "archive" or not _there(folder) or not tempo_import.holds_old(folder):
+            if name == "archive" or not _there(folder) or not tempo_import.holds_task(folder):
                 continue
             checkout, relative, p = _place(folder)
             with _backend().read() as db:

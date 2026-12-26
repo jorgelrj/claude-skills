@@ -133,26 +133,42 @@ def _checkout_of(path):
 
 
 def _old_folders(holder):
-    """The folders in the checkout's `.tempo/`, archived ones too, that hold old task files."""
+    """The folders in the checkout's `.tempo/`, archived ones too, whose old files a command has to look at."""
     for top in (holder / ".tempo", holder / ".tempo" / "archive"):
         try:
             names = os.listdir(top)
         except OSError:
             continue
         for name in names:
-            if name != "archive" and _there(top / name) is not False and holds_old(top / name):
+            if name != "archive" and _there(top / name) is not False and _tells(top / name):
                 yield top / name
 
 
 def _new_old(holder, skipped):
     """Whether the checkout holds an old task file that no import skipped as it is now. `skipped`: {real path: hash}."""
     return any(not _gone(folder / name) and skipped.get(os.path.realpath(folder / name), "") != _hash(folder / name)
-               for folder in _old_folders(holder) for name in DATA)
+               for folder in _old_folders(holder) if holds_task(folder) for name in DATA)
+
+
+def _tells(folder):
+    """Whether the old files of a folder say something: a task in old files, or old files beside a task the store holds.
+    Others are left as they are, and no command asks for their import or warns about them."""
+    return holds_task(folder) or (holds_old(folder) and not _gone(Path(folder) / tempo_state.MARKER))
+
+
+def holds_task(dir):
+    """Whether the folder holds a task in old files: a state.json or a .claim, as 0.53.1 saw one. A folder that may not
+    be entered counts as one that does."""
+    return _holds(dir, ("state.json", ".claim"))
 
 
 def holds_old(dir):
     """Whether the folder holds old task files. A folder that may not be entered counts as one that does."""
-    for name in DATA:
+    return _holds(dir, DATA)
+
+
+def _holds(dir, names):
+    for name in names:
         try:
             os.lstat(Path(dir) / name)
         except (FileNotFoundError, NotADirectoryError):
@@ -544,6 +560,7 @@ class _World:
         self.records = []  # registry records
         self.sessions = []
         self.lines = []  # what is named whether or not anything is imported
+        self.gone_lines, self.gone_records = set(), 0  # those of them an import counts instead, and their records
         self.bad = {}  # path -> (hash, why): a file of the cache that cannot be read
         self.kept = set()  # paths of the cache that stay, so that a later run finds a folder again
         self.machines = set()  # folders that are, or may be, the machine's own tasks, under TEMPO_CACHE
@@ -768,13 +785,20 @@ def _scan(checkouts, skip):
             continue
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
+    gone = set()  # the real paths of the folders that are not there, which records or sessions name
     for folder, (why, told) in sorted(world.gone.items()):
         if told:
-            world.lines.append(f"SKIPPED: {_shown(folder)}: {why}; no task is made for it")
+            line = f"SKIPPED: {_shown(folder)}: {why}; no task is made for it"
+            world.lines.append(line)
+            if not why.startswith("the folder may not"):
+                world.gone_lines.add(line)
+                gone.add(os.path.realpath(folder))
         if why.startswith("the folder may not"):  # it is there: what names it stays, so that a later run finds it
             real = os.path.realpath(folder)
             world.kept.update(str(r.path) for r in world.records if os.path.realpath(r.value["dir"]) == real)
             world.kept.update(str(s.path) for s in world.sessions if real in map(os.path.realpath, s.value))
+    named = [[r.value["dir"]] for r in world.records] + [s.value for s in world.sessions]
+    world.gone_records = sum(any(os.path.realpath(x) in gone for x in dirs) for dirs in named)
     for path, (_, why) in sorted(world.bad.items()):
         world.lines.append(f"SKIPPED: {_shown(path)}: {why}")
     if not scoped:
@@ -809,6 +833,16 @@ def _later():
         out[group] = len(found - seen)
         seen |= found
     return {group: out[group] for group in LATER if out.get(group)}
+
+
+def _counted(world):
+    """The lines of a scan as an import says them: the records of task folders that are gone are counted, not named. A
+    dry run names each."""
+    lines = [x for x in world.lines if x not in world.gone_lines]
+    if world.gone_records:
+        lines.append(f"SKIPPED: {world.gone_records} records of task folders that are gone: db import-files --dry-run "
+                     "and the Backup name them")
+    return lines
 
 
 def _not_compared():
@@ -1900,13 +1934,13 @@ def _import(groups, skip, dry_run):
         if moved and (mismatches or gone):
             continue
         if mismatches:
-            raise Stopped(list(seen.lines) + _mismatch_lines(mismatches) + _not_compared())
+            raise Stopped(_counted(seen) + _mismatch_lines(mismatches) + _not_compared())
         _at("compared")
         if _signature(_scan(checkouts, skip)) != _signature(seen) and attempt < 3:
             continue
         break
     lines, done, held = [], [], {}
-    named = list(world.lines)  # said before anything goes: a record of a folder that is gone goes with the import
+    named = _counted(world)  # said before anything goes: a record of a folder that is gone goes with the import
     for group in groups:
         try:
             _finish(store, group, lines)  # what an earlier run left
@@ -1922,7 +1956,8 @@ def _import(groups, skip, dry_run):
             raise
     with store.read() as db:
         checkouts = _checkouts(db)
-    named += [x for x in _scan(checkouts, skip).lines if x not in named]
+    after = _scan(checkouts, skip)
+    named += [x for x in after.lines if x not in named and x not in after.gone_lines]
     lines = named + [x for x in dict.fromkeys(lines) if x not in named]  # what both deletions found is said once
     lines.append(f"IMPORTED: {', '.join(done) if done else 'nothing'}")
     return lines + _not_compared()
@@ -1991,7 +2026,7 @@ def old_files_warning():
         changed = {path for path, row in known.items()
                    if row["state"] == "skipped" and tempo_state._attrs(db, row["uid"]).get("why") == CHANGED}
     world = _scan(checkouts, set())
-    found = [t.files[n].path for t in world.tasks for n in _fresh_data(t, known)
+    found = [t.files[n].path for t in world.tasks if _tells(t.folder) for n in _fresh_data(t, known)
              if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
              or str(t.files[n].path) in changed or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
     if not found:

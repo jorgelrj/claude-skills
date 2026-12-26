@@ -1837,9 +1837,11 @@ class Safe(Case):
         away = self.tmp / "disk" / "repo" / ".tempo" / "T-003"
         records = [self.register(gone), self.register(away)]
         self.old()
-        lines = self.run_import()
+        lines = self.run_import(dry_run=True)
         self.assertTrue(any(x.startswith(f"SKIPPED: {gone}: the task folder is gone") for x in lines), lines)
         self.assertTrue(any(x.startswith(f"SKIPPED: {away}: its checkout or disk is not there") for x in lines), lines)
+        self.assertIn("SKIPPED: 2 records of task folders that are gone: db import-files --dry-run and the Backup name "
+                      "them", self.run_import())
         self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-001"])
         for record in records:
             self.assertFalse(record.exists())
@@ -2230,6 +2232,118 @@ class Unfinished(CommandLine):
         with mock.patch.object(tempo_import, "_finish", side_effect=AssertionError("it finishes")), \
                 mock.patch.object(tempo_import, "_scan", side_effect=AssertionError("it looked")):
             tempo_state.start_import(self.task)
+
+
+class NoTaskFolder(CommandLine):
+    """A folder with no state.json and no .claim holds no task, whatever else lies there."""
+
+    def setUp(self):
+        super().setUp()
+        self.old()
+        self.stray = self.repo / ".tempo" / "init"
+        self.write(self.stray / "procs.json", [{"label": "db", "pid": 0}])
+        self.write(self.stray / "events.jsonl", '{"ev": "x"}\n')
+        self.write(self.stray / "state.md", "notes of a person\n")
+        self.kept = self.files(self.stray)
+        self.assertIn("IMPORTED: 1 task", self.cli("show", self.task).stdout)
+
+    def test_it_is_in_no_list_and_starts_no_import(self):
+        unreadable = []
+        self.assertEqual([folder for folder, _ in tempo_state.tasks(unreadable=unreadable)], [self.task])
+        self.assertEqual(unreadable, [])
+        for _ in range(2):
+            r = self.cli("show", self.task)
+            self.assertNotIn("IMPORT", r.stdout)
+        r = self.cli("show", self.stray, code=1)
+        self.assertNotIn("NOT IMPORTED", r.stderr)
+        self.assertEqual(self.files(self.stray), self.kept)
+        self.assertIn(f"SKIPPED: {self.stray / 'procs.json'}", self.cli("db", "status").stdout)
+
+    def test_a_later_write_there_is_not_warned_about(self):
+        self.write(self.stray / "procs.json", [{"label": "db", "pid": 1}])
+        self.assertEqual(self.cli("show", self.task).stderr, "")
+        self.assertNotIn("WARN", self.cli("db", "status").stdout)
+
+    def test_it_refuses_no_init(self):
+        self.cli("init", self.stray, "--task", "init", "--flow", "FEATURE", "--title", "t", "--base-branch", "develop",
+                 "--base-commit", "abc")
+        self.assertEqual({p: h for p, h in self.files(self.stray).items() if p in self.kept}, self.kept)
+        self.assertEqual(self.cli("show", self.task).stderr, "")
+
+    def test_a_checkout_of_only_such_folders_starts_no_import(self):
+        other = self.checkout("other")
+        self.write(other / ".tempo" / "init" / "procs.json", [])
+        r = self.cli("status", script="tempo_fleet.py", cwd=other)
+        self.assertNotIn("IMPORT", r.stdout)
+        self.assertTrue((other / ".tempo" / "init" / "procs.json").is_file())
+
+
+class SkippedStateStaysATask(CommandLine):
+    """A state.json or a .claim that was skipped is reported, and its folder is never taken for no task."""
+
+    def check(self, name, text):
+        self.old()
+        folder = self.repo / ".tempo" / "T-002"
+        self.write(folder / name, text)
+        self.write(folder / "procs.json", [])
+        before = self.files(folder)
+        self.assertIn(f"SKIPPED: {folder / name}", self.cli("show", self.task).stdout)
+        unreadable = []
+        tempo_state.tasks(unreadable=unreadable)
+        self.assertEqual([f for f, _ in unreadable], [folder])
+        self.assertTrue(tempo_state.is_task(folder))
+        self.assertTrue(self.cli("show", folder, code=4).stderr.startswith("NOT IMPORTED: "))
+        self.cli("init", folder, "--task", "T-002", "--flow", "FEATURE", "--title", "t", "--base-branch", "develop",
+                 "--base-commit", "abc", code=4)
+        self.assertEqual(self.files(folder), before)
+
+    def test_a_broken_state_json(self):
+        self.check("state.json", "{")
+
+    def test_a_broken_claim(self):
+        self.check(".claim", "{")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "needs a folder it may not enter")
+    def test_a_folder_that_may_not_be_entered(self):
+        folder = self.repo / ".tempo" / "T-002"
+        folder.mkdir(parents=True)
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertTrue(tempo_import.holds_task(folder))
+
+
+class GoneRecords(CommandLine):
+    """Records of task folders that are gone are counted in one line; a dry run names each."""
+
+    LINE = "SKIPPED: 4 records of task folders that are gone: db import-files --dry-run and the Backup name them"
+
+    def setUp(self):
+        super().setUp()
+        self.old()
+        self.gone = [self.repo / ".tempo" / "T-008", self.tmp / "deleted" / ".tempo" / "T-001"]
+        for folder in self.gone:
+            self.register(folder)
+        self.session(self.ended_pid(), [self.task, self.gone[0]])
+        self.session(self.ended_pid(), [self.gone[1]])
+        self.broken = self.write(self.cache / "tasks" / "broken.json", "{")
+
+    def test_a_dry_run_names_each(self):
+        out = self.cli("db", "import-files", "--dry-run").stdout
+        for folder in self.gone:
+            self.assertIn(f"SKIPPED: {folder}: ", out)
+        self.assertNotIn("records of task folders", out)
+        self.assertIn(f"SKIPPED: {self.broken}", out)
+
+    def test_an_import_counts_them(self):
+        out = self.cli("show", self.task).stdout
+        self.assertIn(self.LINE, out.splitlines())
+        self.assertNotIn("no task is made", out)
+        self.assertIn(f"SKIPPED: {self.broken}", out)
+
+    def test_db_import_files_counts_them_too(self):
+        out = self.cli("db", "import-files").stdout
+        self.assertIn(self.LINE, out.splitlines())
+        self.assertNotIn("no task is made", out)
 
 
 class Runner(CommandLine):
