@@ -47,8 +47,7 @@ class GuardRmGlob(unittest.TestCase):
 
     def session(self):
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 
     def test_cd_then_rm_rf_glob_is_denied_with_a_mktemp_hint_in_a_tempo_session(self):

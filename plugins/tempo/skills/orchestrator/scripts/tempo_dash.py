@@ -140,7 +140,7 @@ def inside(d, rel):
 
 def owned():
     """({task folder: the pids of the live Claude sessions that registered it}, the folders any session registered).
-    A resumed task has a new session, so the pid in .claim says nothing. The sessions are read at each call; the
+    A resumed task has a new session, so the one that claimed it says nothing. The sessions are read at each call; the
     processes are listed once every 10 s, and again for a session that registered since."""
     sessions = tempo_state.sessions()
     seen = {(x["pid"], x["start"]) for x in sessions}
@@ -409,7 +409,7 @@ def task(d, st, mtime, lite=False, cache=None, owned_=None):
         qa = []
     live_, known = owned() if owned_ is None else owned_
     owners = sorted(live_.get(str(d), ()))
-    alive = True if owners else False if str(d) in known or (d / ".claim").exists() else None
+    alive = True if owners else False if str(d) in known else None
     cache = live_cache() if cache is None else cache
     looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
     crit = criteria(d)

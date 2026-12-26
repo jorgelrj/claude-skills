@@ -192,7 +192,7 @@ class Claim(Base):
         self.assertIn("TASK: AV-1-2 ", self.claim("--more"))
         self.finish("AV-1-2")
         self.assertIn("TASK: AV-1-3 ", self.claim("--more"))
-        self.assertTrue((self.root / "AV-1-3" / ".claim").exists())
+        self.assertTrue((self.root / "AV-1-3" / ".task").exists())
 
     def test_more_does_not_take_a_folder_another_session_is_starting(self):
         self.claim("--more")  # AV-1 claimed, no state yet: a live start

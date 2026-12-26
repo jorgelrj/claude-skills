@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fleet  # noqa: E402
+import state_seed  # noqa: E402
 
 # Loaded by the watcher's interpreter at startup: it notes every file opened and folder listed under $WATCHED_DIR.
 AUDIT = r'''
@@ -38,6 +39,7 @@ class OtherProjectsWorkers(test_fleet.Base):
         super().setUp()
         self.other = self.tmp / "other-project"
         subprocess.run(["git", "init", "-q", str(self.other)], check=True)
+        state_seed.mark_imported()  # an imported machine: no look for old files in every checkout
         # nothing of the session that runs the tests may make the two sides look like one session
         for k in list(self.env):
             if k.startswith(("CLAUDE", "HC_")) and k != "CLAUDE_CONFIG_DIR":
@@ -94,7 +96,7 @@ class OtherProjectsWorkers(test_fleet.Base):
         lines, opened = self.watch_from(self.repo, self.repo)
         self.assertTrue(any(x.startswith("MINE-3  WAITING") for x in lines), lines)
         self.assertIn(f"TEMPO WAITING: T-001 TRIAGE {mine.as_posix()}/esc-1.md", lines)
-        self.assertIn(str(mine / "state.json"), opened)
+        self.assertIn(str(mine / ".task"), opened)
         first = lines
 
         # the other project's worker is not: no line about it in either watcher run, and none of its files opened

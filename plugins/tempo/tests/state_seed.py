@@ -128,6 +128,21 @@ def drop_record(kind, key=None, cache=None):
             tempo_state._record_path(kind, k).unlink(missing_ok=True)
 
 
+def mark_imported(cache=None):
+    """The store is that of a machine whose old task files are imported: the importer looks at no checkout any more."""
+    with _in(cache):
+        with _store().write() as db:
+            tempo_state._insert(db, "imports", {"uid": tempo_state._uid(), "import_group": "tasks",
+                                                "imported_at": tempo_state._stamp()})
+
+
+def break_state(dir, cache=None):
+    """One stored value of the task's state cannot be read."""
+    with _in(cache):
+        with _store().write() as db:
+            tempo_state._insert(db, "attrs", {"owner_uid": _task(db, dir), "name": "broken", "value": "{"})
+
+
 def set_events(dir, events, cache=None):
     """Replace the task's events with `events`."""
     with _in(cache):

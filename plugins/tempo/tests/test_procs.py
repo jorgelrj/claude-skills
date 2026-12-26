@@ -90,71 +90,52 @@ class Cfg(unittest.TestCase):
         self.assertTrue(tempo_procs.CONFIG.is_file())
 
 
+def task(d):
+    """The folder `d` as a task."""
+    return state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
+
+
 class Registry(unittest.TestCase):
-    def test_reading_drops_records_of_folders_that_are_gone(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live, gone = tmp / "repo" / ".tempo" / "T-001", tmp / "repo" / ".tempo" / "T-002"
-        live.mkdir(parents=True)
-        gone.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(live)
-            tempo_procs.register(gone)
-            (tmp / "tasks" / "junk.json").write_text("not json")
-            shutil.rmtree(gone)
-            self.assertEqual(tempo_procs.registry(), {tempo_procs.tag(live): str(live.resolve())})
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
-            self.assertTrue((tmp / "tasks" / "junk.json").exists())  # unreadable: skipped, not deleted
+    """registry() and prune_registry() over the store's task list."""
 
-    def test_a_record_that_cannot_be_unlinked_is_not_registered(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        gone = tmp / "repo" / ".tempo" / "T-002"
-        gone.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(gone)
-            shutil.rmtree(gone)
-            with mock.patch.object(Path, "unlink", side_effect=PermissionError("read-only")):
-                self.assertEqual(tempo_procs.prune_registry(), [])  # not removed, so not reported
-                self.assertEqual(tempo_procs.registry(), {})
-            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp / "cache")
+        self.live, self.gone = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "repo" / ".tempo" / "T-002"
+        task(self.live)
+        task(self.gone)
 
-    def test_registry_reads_the_records_once(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live = tmp / "repo" / ".tempo" / "T-001"
-        live.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(live)
-            with mock.patch.object(tempo_procs, "_records", wraps=tempo_procs._records) as rd:
-                self.assertEqual(tempo_procs.registry(), {tempo_procs.tag(live): str(live.resolve())})
-                rd.assert_called_once()
+    def registry(self, *folders):
+        return {tempo_procs.tag(d): str(d) for d in folders}
+
+    def test_reading_leaves_out_folders_that_are_gone(self):
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone))
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_folder_that_may_not_be_entered_stays_registered(self):
+        self.gone.chmod(0)
+        self.addCleanup(self.gone.chmod, 0o700)
+        self.assertEqual(tempo_procs.prune_registry(), [])  # not gone, so not reported
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone))
+
+    def test_reading_takes_no_report_away(self):
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live))
+        self.assertEqual(tempo_procs.prune_registry(), [str(self.gone)])
 
     def test_prune_registry_reports(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live, gone = tmp / "repo" / ".tempo" / "T-001", tmp / "repo" / ".tempo" / "T-002"
-        live.mkdir(parents=True)
-        gone.mkdir(parents=True)
-        keep = tmp / "keep.txt"
+        keep = self.tmp / "keep.txt"
         keep.write_text("x")
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            self.assertEqual(tempo_procs.prune_registry(), [])  # no registry folder yet
-            tempo_procs.register(live)
-            tempo_procs.register(gone)
-            (tmp / "tasks" / "junk.json").write_text("not json")
-            shutil.rmtree(gone)
-            self.assertEqual(tempo_procs.prune_registry(), [str(gone.resolve())])
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
-            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
-            self.assertTrue((tmp / "tasks" / "junk.json").exists())
-            self.assertTrue(live.exists() and keep.exists())
-            self.assertEqual(tempo_procs.prune_registry(), [])  # nothing left to prune
-            shutil.rmtree(live)
-            with mock.patch.object(tempo_procs, "prune_registry", wraps=tempo_procs.prune_registry) as pr:
-                self.assertEqual(tempo_procs.registry(), {})
-                pr.assert_called_once()
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
+        self.assertEqual(tempo_procs.prune_registry(), [])
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.prune_registry(), [str(self.gone)])
+        self.assertTrue(self.live.exists() and keep.exists())
+        self.assertEqual(tempo_procs.prune_registry(), [])  # given once
+        shutil.rmtree(self.live)
+        self.assertEqual(tempo_procs.registry(), {})
 
 
 class Children(unittest.TestCase):
@@ -177,7 +158,8 @@ class SessionEnd(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.use(self, tmp)
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "mine", "owner": 4242, "stop": "true"}, {"label": "theirs", "owner": 77, "stop": "true"}])
         state_seed.seed_session(4242, [d], cache=tmp)
         table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", "TEMPO_OWNER=77")}
@@ -197,7 +179,8 @@ class Ledger(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(d)
         env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache"), "TEMPO_NOTIFY": "0"}
         procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_procs.py"), "adopt", "--task", str(d), "--label",
                                    f"svc{i}", "--stop", "true"], env=env, stdin=subprocess.DEVNULL,
@@ -212,7 +195,7 @@ class Ledger(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "old", "started_at": 1, "stop": "true"}])
         late = {"label": "late", "started_at": 9e12}
 
@@ -245,7 +228,8 @@ class StopOrder(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        state_seed.use(self, tmp)
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "docker", "started_at": 10, "stop": "docker desktop stop", "owner": 4242},
                                     {"label": "server", "started_at": 30, "owner": 4242},
                                     {"label": "compose", "started_at": 20, "stop": "docker compose -p t stop", "owner": 4242},
@@ -296,7 +280,8 @@ class WindowsTeardown(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.d = tmp / "ws" / ".tempo" / "PD-1090"
-        self.d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(self.d)
         now = NOW
         tempo_procs.save_ledger(self.d, [
             {"label": "server", "pid": 500, "start": ticks(600), "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
@@ -394,13 +379,13 @@ class WindowsTeardown(unittest.TestCase):
 
     def test_session_end_takes_the_orphans_of_its_own_entries(self):
         tmp = self.d.parent.parent.parent
-        state_seed.seed_session(4242, [self.d], cache=tmp)
+        state_seed.seed_session(4242, [self.d])
         rows = tempo_procs.load_ledger(self.d)
         for r in rows:
             r["owner"] = 4242 if r["label"] == "server" else 77
         tempo_procs.save_ledger(self.d, rows)
         with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "HOME_CACHE", tmp), \
-                mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
                 mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
                 mock.patch.object(tempo_procs.tempo_os, "spawn") as popen:
             tempo_procs.session_end()
@@ -440,7 +425,8 @@ class WindowsLateChild(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.d = tmp / "ws" / ".tempo" / "PD-1"
-        self.d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(self.d)
         self.table = {p["pid"]: p for p in (
             wproc(4, 0, "System", 9000),
             wproc(521, 520, "node pnpm.cjs start", 510), wproc(522, 521, "node dist/main.js", 505),
@@ -504,7 +490,8 @@ class PosixTargets(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        state_seed.use(self, tmp / "cache")
+        task(d)
         t = tempo_procs.tag(d)
         now = time.time()
         tempo_procs.save_ledger(d, [{"label": "api", "pid": 50, "pgid": 50, "start": "x", "started_at": now - 60},

@@ -55,7 +55,7 @@ class GuardCliPrompts(unittest.TestCase):
         return d["permissionDecisionReason"] if d.get("permissionDecision") == "deny" else None
 
     def open_task(self):
-        (self.claim() / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(self.claim().parent, self.claim().name, {"status": "RUNNING"})
         # control: the guard acts in this session
         self.assertIsNotNone(self.reason("D=/w/sources; rm $D/*"), "the guard is not active in this session")
 

@@ -34,9 +34,8 @@ class Reorient(unittest.TestCase):
 
     def task(self, tid, stage, status="RUNNING", root=None, **extra):
         d = (root or self.repo) / ".tempo" / tid
-        d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": tid, "stage": stage, "status": status, "mode": "FULL",
-                                                  "next": None, "waiting": None, **extra}))
+        state_seed.seed_task(d.parent, d.name, {"task": tid, "stage": stage, "status": status, "mode": "FULL",
+                                                  "next": None, "waiting": None, **extra})
         return d
 
     def run_hook(self, cwd=None, source="compact", cache=None):
@@ -181,9 +180,9 @@ class BesideCheckUpdate(unittest.TestCase):
     def test_outputs_combine_without_clashing(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
         d = tmp / ".tempo" / "T-001"
-        d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": "T-001", "stage": "QA", "status": "RUNNING"}))
+        state_seed.seed_task(d.parent, d.name, {"task": "T-001", "stage": "QA", "status": "RUNNING"})
         env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache")}
         payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "cwd": str(tmp)})
         ours = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env).stdout

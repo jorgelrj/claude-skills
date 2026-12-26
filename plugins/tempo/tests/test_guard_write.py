@@ -94,8 +94,7 @@ class Hook(unittest.TestCase):
         src = self.tmp / "repo" / "src" / "app.py"
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], self.env)
         out = json.loads(self.hook("tempo:reviewer", src))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
@@ -104,17 +103,16 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.hook("tempo:reviewer", task / "review" / "security-r1.md"), "")
         self.assertEqual(self.hook("tempo:builder", src), "")
         self.assertEqual(self.hook(None, src), "")  # the main session
-        (task / "state.json").write_text(json.dumps({"status": "DONE"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "DONE"})
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # the session's task ended
 
     def test_dropped_task_not_live(self):
         src = self.tmp / "repo" / "src" / "app.py"
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], self.env)
         self.assertTrue(self.hook("tempo:reviewer", src))  # running: denied
-        (task / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        state_seed.seed_task(task.parent, task.name, {"status": "DROPPED", "dropped": {"why": "x"}})
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # dropped: not live
 
 

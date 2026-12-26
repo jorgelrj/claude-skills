@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
 from unittest import mock
 
 import notify_standin
@@ -54,10 +57,10 @@ class Contract(unittest.TestCase):
     def test_list_lite_prints_what_the_panel_reads(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-panel-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
         d = tmp / "root" / ".tempo" / "T-1"
-        d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": "T-1", "stage": "QA", "status": "RUNNING", "title": "x",
-                                                  "prs": [{"url": "https://github.com/o/a/pull/1"}], "children": {}}))
+        state_seed.seed_task(d.parent, d.name, {"task": "T-1", "stage": "QA", "status": "RUNNING", "title": "x",
+                                                  "prs": [{"url": "https://github.com/o/a/pull/1"}], "children": {}})
         (d / "qa-r1.md").write_text("## 3 Criteria results\n- AC-1: PASS. ok\n")
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_dash.py"), "list", "--json", "--lite", "--root", str(tmp / "root")],
                            capture_output=True, text=True, env={**os.environ, "TEMPO_CACHE": str(tmp / "cache")})

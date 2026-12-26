@@ -47,10 +47,9 @@ def script(name, *args, cache, **env):
 
 
 def make_task(d, status="RUNNING", **extra):
-    d.mkdir(parents=True)
     state = {"version": 1, "task": d.name, "stage": "BUILD", "status": status, "waiting": None,
              "agents": {}, "children": {}, **extra}
-    (d / "state.json").write_text(json.dumps(state))
+    state_seed.seed_task(d.parent, d.name, state)
     return d
 
 
@@ -177,9 +176,7 @@ class StateEvents(Base):
         for aid, out in (("s1", "explore/A.md"), ("s2", "explore/B.md"), ("r1", "review/correctness-r1.md"),
                          ("r2", "review/security-r2.md"), ("b1", "report-01.md")):
             state("agent", "start", aid, "--label", "x-" + aid, "--output", out)
-        inode = (d / "state.json").stat().st_ino
         state("agent", "done", "b1")
-        self.assertNotEqual((d / "state.json").stat().st_ino, inode)  # replaced, never written in place
         state("log", "EXPLORE", "context.md", "PASS")
         state("log", "REVIEW", "findings-r1.md", "PASS")
         state("wo", "WO-01", "--status", "BUILDING")
@@ -187,7 +184,6 @@ class StateEvents(Base):
         state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
         state("wait", "esc-1.md")
         self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE  STATUS: RUNNING\n")
-        state("adopt")
         ev = tempo_state.events(d)[6:]
         for e in ev:
             e.pop("at")
@@ -216,7 +212,7 @@ class StateEvents(Base):
         r = script("tempo_run.py", "--task", d, "--label", "unit", "--", "true", cache=self.tmp / "cache",
                    TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        e, end = map(json.loads, tempo_state.events(d))
+        e, end = tempo_state.events(d)
         self.assertEqual((end["ev"], end["id"], end["exit"]), ("run-end", e["id"], 0))
         self.assertEqual((e["ev"], e["label"], e["heavy"], Path(e["dir"]).name), ("run", "unit", False, e["id"]))
         self.assertTrue(Path(e["dir"]).is_absolute() and e["id"].startswith("tempo-run-"))
@@ -237,10 +233,9 @@ class Api(Base):
         child = make_task(self.tmp / "elsewhere" / "S-1", status="DONE")
         old = make_task(self.root / "repo" / ".tempo" / "T-002", status="DONE")
         parent = make_task(self.root / "repo" / ".tempo" / "T-003", children={"s1": {"folder": str(child)}})
-        (self.root / "repo" / ".tempo" / "broken").mkdir()
-        (self.root / "repo" / ".tempo" / "broken" / "state.json").write_text("{not json")
+        state_seed.break_state(make_task(self.root / "repo" / ".tempo" / "broken"))
         for p in (old, child):
-            os.utime(p / "state.json", (time.time() - 3 * 86400,) * 2)
+            state_seed.set_written(p, time.time() - 3 * 86400)
         self.serve()
 
         status, body, r = self.get("/api/tasks")
@@ -248,8 +243,9 @@ class Api(Base):
         self.assertEqual((status, r.getheader("Content-Type"), r.getheader("Cache-Control")),
                          (200, "application/json", "no-store"))
         self.assertEqual(set(data), {"now", "host", "tasks", "unreadable"})
-        self.assertEqual(data["unreadable"], [{"dir": str(self.root / "repo" / ".tempo" / "broken"),
-                                               "why": "state.json cannot be read as JSON"}])
+        [broken] = data["unreadable"]
+        self.assertEqual(broken["dir"], str(self.root / "repo" / ".tempo" / "broken"))
+        self.assertIn("a stored value cannot be read", broken["why"])
         got = {t["task"]: t for t in data["tasks"]}
         self.assertEqual(set(got), {"T-001", "T-003", "S-1"})  # the old DONE task is out, the child is always in
         for t in got.values():
@@ -263,9 +259,8 @@ class Api(Base):
     def test_details_of_a_task(self):
         d = make_task(self.root / ".tempo" / "T-001", waiting="esc-1.md")
         gone = make_task(self.root / ".tempo" / "T-002")
-        (gone / ".claim").write_text(json.dumps({"owner": 1}))  # claimed by a session that is not registered any more
-        tempo_procs.SESSIONS.mkdir(parents=True)
-        (tempo_procs.SESSIONS / f"{os.getpid()}.json").write_text(json.dumps([str(d)]))  # the session that resumed it
+        state_seed.seed_session(999999999, [gone])  # the session that worked on it does not run any more
+        state_seed.seed_session(os.getpid(), [d])  # the session that resumed it
         claude = mock.patch.object(tempo_procs, "is_claude", lambda pid, table: pid == os.getpid())
         claude.start()
         self.addCleanup(claude.stop)
@@ -292,14 +287,14 @@ class Api(Base):
         self.assertEqual(t["results"], {"qa-r1.md": "FAIL", "findings-r1.md": "PASS", "report-01.md": "BLOCKED",
                                         "repro.md": "NOT REPRODUCED"})
         self.assertEqual(t["files"], sorted(["a/b/ok.txt", "esc-1.md", "findings-r1.md", "qa-r1.md", "qa/progress.md",
-                                             "report-01.md", "repro.md", "state.json", "task.md"]))
+                                             "report-01.md", "repro.md", "task.md"]))
 
     def test_procs_never_carry_the_command(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "procs.json").write_text(json.dumps([
+        tempo_procs.save_ledger(d, [
             {"label": "db", "pid": os.getpid(), "pgid": 1, "started_at": 5.0, "log": "/x/db.log", "cwd": "/x",
              "command": "psql postgres://app:hunter2@db/prod", "stop": "docker compose down --secret hunter2"},
-            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}]))
+            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}])
         self.serve()
         status, body, _ = self.get("/api/tasks")
         self.assertNotIn("hunter2", body)
@@ -361,13 +356,13 @@ class Api(Base):
              "started": "2026-11-11 10:00", "ended": None, "model": None}])
 
         at = "2026-11-11T10:0%d:00-03:00"
-        (d / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+        state_seed.set_events(d, [
             {"at": at % 1, "ev": "agent", "action": "start", "id": "n1", "label": "builder", "output": "report-01.md"},
             {"at": at % 2, "ev": "agent", "action": "start", "id": "n2", "label": "rev", "output": "review/c-r1.md"},
             {"at": at % 3, "ev": "agent", "action": "start", "id": "n3", "label": "qa", "output": "qa-r1.md"},
             {"at": at % 4, "ev": "agent", "action": "done", "id": "n1", "state": "BUILD/RUNNING"},
             {"at": at % 5, "ev": "log", "stage": "REVIEW", "artifact": "findings-r1.md", "closed": ["n2"]},
-        ]) + '{"at": "half a li')
+        ])
         got = self.tasks()["T-001"]["agents"]
         self.assertEqual([(a["id"], a["ended"]) for a in got],
                          [("old1", None), ("n1", at % 4), ("n2", at % 5), ("n3", None)])
@@ -380,8 +375,8 @@ class Api(Base):
         meta.mkdir(parents=True)
         (meta / "agent-n1.meta.json").write_text(json.dumps({"model": "sonnet"}))
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "events.jsonl").write_text(json.dumps(
-            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}) + "\n")
+        state_seed.set_events(d, [
+            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}])
         self.serve()
         self.assertEqual([a["model"] for a in self.tasks()["T-001"]["agents"] if a["id"] == "n1"], ["sonnet"])
 
@@ -390,7 +385,8 @@ class Api(Base):
         (d / "spec.md").write_bytes("# Spec ✓\n".encode())  # bytes: no CRLF on Windows
         (d / "qa").mkdir()
         (d / "qa" / "progress.md").write_bytes(b"ok\n")
-        (d / "procs.json").write_text('[{"command": "hunter2"}]')
+        tempo_procs.save_ledger(d, [{"command": "hunter2"}])
+        (d / "procs.json").write_text('[{"command": "hunter2"}]')  # an old file beside the rows is never served
         (d / "secret.env").write_text("hunter2")
         outside = self.tmp / "outside.md"
         outside.write_text("hunter2")
@@ -469,7 +465,7 @@ URL = "https://github.com/o/app/pull/{}"
 
 
 def old(path):
-    os.utime(path / "state.json", (time.time() - 3 * 86400,) * 2)
+    state_seed.set_written(path, time.time() - 3 * 86400)
     return path
 
 
@@ -634,8 +630,6 @@ class Visibility(Base):
         other = make_task(self.tmp / "elsewhere" / ".tempo" / "T-1", status="WAITING-ON-JORGE", waiting="esc-1.md",
                           title="there")
         cache = self.tmp / "cache"
-        (cache / "tasks").mkdir(parents=True)
-        (cache / "tasks" / "other.json").write_text(json.dumps({"dir": str(other), "task": "T-1"}))
         dirs = lambda *a: [t["dir"] for t in json.loads(script("tempo_dash.py", "list", "--json", "--hours", "0", *a,
                                                                  "--root", self.root, cache=cache).stdout)["tasks"]]
         self.assertEqual(sorted(dirs()), sorted([str(other), str(self.root / ".tempo" / "T-1")]))
@@ -1163,7 +1157,8 @@ class Owners(Base):
         state_seed.seed_session(parent, [d])
         state_seed.seed_session(plain, [d, nobody])  # runs, but is no Claude session
         state_seed.seed_session(ended, [nobody])
-        (tempo_procs.SESSIONS / "4242.json").write_text("{not a list")
+        tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
+        (tempo_procs.SESSIONS / "4242.json").write_text("{not a list")  # an older TEMPO's, broken: nothing waits for it
         self.claude(mine, parent, ended)
         self.serve()
         got = self.tasks()
@@ -1198,30 +1193,29 @@ class Owners(Base):
 
 
 class Unreadable(Base):
-    def test_a_state_that_is_no_object_is_named(self):
+    def test_a_state_that_cannot_be_read_is_named(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "state.json").write_text("[1]")
+        state_seed.break_state(d)
         self.serve()
         data = json.loads(self.get("/api/tasks")[1])
-        self.assertEqual((data["tasks"], data["unreadable"]), ([], [{"dir": str(d), "why": "state.json is not an object"}]))
+        self.assertEqual((data["tasks"], [u["dir"] for u in data["unreadable"]]), ([], [str(d)]))
+        self.assertIn("a stored value cannot be read", data["unreadable"][0]["why"])
 
     def test_a_failed_process_listing_leaves_the_list_readable(self):
         good = make_task(self.root / ".tempo" / "T-001")
         broken = make_task(self.root / ".tempo" / "T-002")
-        (broken / "state.json").write_text("[1]")
+        state_seed.break_state(broken)
         out = io.StringIO()
         with mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table")), \
                 contextlib.redirect_stdout(out):
             code = tempo_dash.main(["list", "--root", str(self.root), "--only-roots"])
         self.assertEqual(code, 0)
         self.assertIn(f"UNREADABLE: {good}  (RuntimeError: no process table)", out.getvalue())
-        self.assertIn(f"UNREADABLE: {broken}  (state.json is not an object)", out.getvalue())
+        self.assertIn(f"UNREADABLE: {broken}  (a stored value cannot be read", out.getvalue())
 
-    def test_a_file_read_mid_write_is_read_again(self):
-        d = make_task(self.root / ".tempo" / "T-001")
-        good = json.dumps(tempo_state.read(d))
-        (d / "state.json").write_text(good[:10])
-        with mock.patch.object(tempo_dash.time, "sleep", lambda s: (d / "state.json").write_text(good)):
+    def test_a_task_is_read_while_another_process_writes(self):
+        make_task(self.root / ".tempo" / "T-001")
+        with tempo_state._backend().write():
             body = tempo_dash.tasks_body([str(self.root)], 0, registered=False)
         self.assertEqual(([t["task"] for t in body["tasks"]], body["unreadable"]), (["T-001"], []))
 

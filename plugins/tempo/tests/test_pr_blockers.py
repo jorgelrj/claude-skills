@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE))
 SCRIPTS = HERE.parents[0] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import tempo_state  # noqa: E402
 import tempo_ci  # noqa: E402
 import tempo_campaign as tc  # noqa: E402
 import tempo_fleet  # noqa: E402

@@ -47,6 +47,7 @@ class FleetScope(test_fleet.Base):
     def setUp(self):
         super().setUp()
         self.other = self.git_repo("other-project")
+        state_seed.mark_imported()  # an imported machine: no look for old files in every checkout
         # nothing of the session that runs the tests may make two sides look like one session
         for k in list(self.env):
             if k.startswith(("CLAUDE", "HC_", "GIT_")) and k != "CLAUDE_CONFIG_DIR":
