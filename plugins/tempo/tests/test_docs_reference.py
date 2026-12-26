@@ -184,6 +184,8 @@ class StoreDocsTest(unittest.TestCase):
         back = self.switching().split("**There is no command to go back.**", 1)[1]
         self.in_order(back, "overwrites", "CONFLICT:", "tar -xzpf", "git clone --branch tempo-v0.53.1",
                       "claude plugin marketplace add")
+        self.in_order(back, "each task folder that still holds state files", "To update again",
+                      "claude plugin marketplace add jorgelrj/claude-skills")
 
     def test_the_plugin_folder_and_the_import_s_lines_are_said(self):
         self.holds(DOCS / "safety.md", "~/.claude/plugins/cache/jorgelrj-skills/tempo/<version>",

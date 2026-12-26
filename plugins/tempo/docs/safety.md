@@ -103,7 +103,7 @@ A record of a task folder that is gone is not imported; the Backup holds it. The
 **There is no command to go back.** An older TEMPO cannot read the store. To return to 0.53.1:
 
 1. Close all sessions.
-2. Copy aside what is newer than the Backups. Extracting overwrites the files with what the Backups hold. That is right the first time you go back. If you went back before, worked with 0.53.1 and updated again, the state files written then are newer and are in no Backup: `<state> db import-files --dry-run` names each such folder with `CONFLICT: <folder>` (`db status` warns with `WARN: OLD FILES:`). Copy those folders somewhere else first.
+2. Copy aside what is newer than the Backups. Extracting overwrites the files with what the Backups hold. That is right the first time you go back. If you went back before, worked with 0.53.1 and updated again, the state files written then are newer and are in no Backup. `<state> db import-files --dry-run` names with `CONFLICT: <folder>` each task folder that still holds state files of a task the store has, changed or not (`db status` warns with `WARN: OLD FILES:` and names the first file). Copy every folder it names somewhere else first.
 3. Extract every Backup, the oldest first: `tar -xzpf <Backup> -C /` (Windows: extract to an empty folder, then copy the files back to their paths). `<state> db status` names them.
 4. Install 0.53.1 from its release tag, `tempo-v0.53.1`, and keep that folder: TEMPO runs from it. Removing the marketplace also removes the other plugins you installed from it; install them again.
 
@@ -113,5 +113,7 @@ A record of a task folder that is gone is not imported; the Backup holds it. The
    claude plugin marketplace add <folder>
    claude plugin install tempo@jorgelrj-skills
    ```
+
+To update again later, the update commands above are not enough, since the marketplace is now your folder. Close every session, then run `claude plugin marketplace remove jorgelrj-skills`, `claude plugin marketplace add jorgelrj/claude-skills` and `claude plugin install tempo@jorgelrj-skills`.
 
 The files show each task as it was at the import. Nothing done since is in them, and 0.53.1 does not see the store. If you update again, the store is still the source: TEMPO warns about the files (`WARN: OLD FILES:`), and `db import-files` answers `CONFLICT:` for a task the store already has.
