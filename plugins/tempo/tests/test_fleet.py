@@ -4980,6 +4980,54 @@ class UnreadableBeforeAnAction(Base):
         self.assertEqual(self.status(), "RUNNING")
 
 
+class CannotBeRead(Base):
+    """A worker whose task cannot be read is still looked at and stopped."""
+
+    def worker(self, key="K-1", tid="T-001"):
+        d = self.task(key, tid)
+        self.record(key, backend="headless", task=tid, task_dir=str(d))
+        return d
+
+    def test_stop_records_the_stop_and_says_that_the_task_is_not_marked(self):
+        state_seed.break_state(self.worker())
+        out = self.fleet("stop", "K-1")
+        self.assertIn("STOP: K-1 ABORTED; its task could not be read", out)
+        self.assertNotIn("Traceback", out)
+        rec = tempo_fleet.load("K-1")
+        self.assertEqual((rec["status"], rec.get("stop")), ("ABORTED", None))
+        self.assertIn("its task could not be read", rec["reason"])
+        self.assertIn("cannot be read", rec["reason"])
+        self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
+
+    def test_stop_all_goes_on(self):
+        state_seed.break_state(self.worker())
+        self.worker("L-2", "T-002")
+        self.fleet("stop", "--all")
+        self.assertEqual([tempo_fleet.load(k)["status"] for k in ("K-1", "L-2")], ["ABORTED", "ABORTED"])
+
+    def test_one_worker_is_shown_with_its_folder_and_log(self):
+        d = self.worker()
+        state_seed.break_state(d)
+        for args, status in ((["K-1"], "RUNNING"), (["--wait", "K-1", "--max", "1"], "RUNNING")):
+            with self.subTest(args):
+                out = self.fleet("status", *args)
+                self.assertNotIn("Traceback", out)
+                self.assertTrue(out.startswith(f"K-1  {status}  "), out)
+                self.assertIn(f"  task: {d}  UNREADABLE  ", out)
+                self.assertIn("cannot be read", out)
+                self.assertIn("attach: ", out)
+                self.assertIn(f"  log: {tempo_fleet.log_path('K-1')}", out)
+        self.assertIn("cannot be read", json.loads(self.fleet("status", "K-1", "--json"))["task_unreadable"])
+
+    def test_a_child_in_the_archive_asks_nothing(self):
+        child = self.repo / ".tempo" / "archive" / "T-002"
+        state_seed.seed_task(child.parent, child.name, {"task": "T-002", "stage": "BUILD", "status": "WAITING-ON-JORGE",
+                                                        "waiting": "esc-1.md", "children": {}})
+        st = {"status": "RUNNING", "children": {"api": {"folder": str(child)}}}
+        self.assertIsNone(tempo_fleet.asked(st))
+        self.assertIsNone(tempo_fleet.waiting_line({"task_dir": str(self.repo)}, st))
+
+
 class StateMachine(Base):
     """Status x command x backend edges of the worker state machine."""
 

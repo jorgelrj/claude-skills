@@ -3,7 +3,7 @@
 
 One dispatcher chat (/tempo:fleet) triages a batch and starts one worker per task with `start`. Each worker is a
 Claude Code session running `/tempo:feature --auto ...` (or bug, or plan) in the task's checkout. The session runs
-the normal stage machine, so tempo_state.py stays the only writer of the task's state.json: this script only reads
+the normal stage machine, so tempo_state.py stays the only writer of the task's state: this script only reads
 it, except `stop`, which marks the task ABORTED through tempo_state.py.
 
 Backends, picked at start and recorded per worker (config `fleet.backend: auto|hc|tmux|headless`; auto takes the
@@ -80,7 +80,7 @@ Usage: tempo_fleet.py <command> ...
                        CONFLICTING or merge state DIRTY) or ` · behind` (BEHIND its base) and ` · review changes-requested|
                        approved|review-required` (the review decision) come from the same read, only when the PR has one.
                        --json with KEY adds them as "pr_status": [{"url", "state", "ci"[, "merge"][, "review"]}]. No PR, no gh call. --json with no KEY adds
-                       "task_next" to each record: the task's next line from its state.json (null with none), no gh call.
+                       "task_next" to each record: the task's next line from its state (null with none), no gh call.
                        Read these instead
                        of running `gh pr view` or `gh pr checks` yourself. A record whose supervisor
                        is gone shows ORPHANED: `repair` takes it over.
@@ -715,7 +715,7 @@ def end_run(rec, **fields):
 def ledger(rec, status):
     p = home() / "ledger.tsv"
     new = not p.exists()
-    st = task_state(rec)
+    st, _ = _state_or_why(rec)  # a task that cannot be read never keeps the row out
     row = [stamp(), rec["key"], rec.get("task") or "", rec["repo"], rec["flow"], rec.get("lane") or "",
            rec.get("backend") or "", status, str(minutes(rec)), str(turns(rec)),
            "" if usd(rec) is None else f"{usd(rec):.2f}", str(rec.get("limits_hit") or 0),
@@ -2067,7 +2067,7 @@ def ci_step(rec, st):
     merging = merge_waits(st)
     rereview = review_waits(st)
     if not watches:
-        rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in state.json")
+        rec = update_if(rec["key"], {"CI-WAIT"}, status="STALLED", reason="CI-WAIT with no open PR in the task state")
         if rec:
             tell(rec, "STALLED", rec["reason"])
         return None
@@ -3158,6 +3158,31 @@ def _state_or_why(rec):
         return {}, str(e)
 
 
+def show_worker(rec, st, unread, looks):
+    """The view of one worker: its line, PRs, session, task and log; `unread`: why its task's state cannot be read."""
+    print(line_of(rec, st))
+    for x in pr_lines(looks):
+        print(x)
+    print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
+    runs = rec.get("runs") or []
+    closed = rec.get("session_closed") and rec["backend"] != "headless"  # no terminal is left to attach to
+    sid = (runs[-1].get("session_id") if runs else None) or rec.get("session_id")
+    attach = f"claude --resume {sid}  (its session is closed)" if closed else backend_of(rec).attach(rec)
+    print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {attach}")
+    print(f"  request: {rec['request'][:300]}")
+    if rec.get("after"):
+        print(f"  after: {', '.join(rec['after'])}")
+    if unread:
+        print(f"  task: {rec.get('task_dir') or rec['cwd']}  UNREADABLE  {unread}")
+    if st:
+        held = answer_hold(rec, st)
+        print(f"  task: {rec.get('task_dir')}  {st.get('stage')}/{st.get('status')}  next: "
+              f"{held + ', the worker has not picked it up yet' if held else st.get('next')}")
+    if waiting_line(rec, st) and not answer_hold(rec, st):
+        print(waiting_line(rec, st))
+    print(f"  log: {log_path(rec['key'])}")
+
+
 def cmd_status(a):
     if a.watch or (a.wait and not a.key):
         if a.key:
@@ -3169,10 +3194,13 @@ def cmd_status(a):
     if a.wait:
         deadline = now() + a.max if a.max else None
         while True:
-            rec = settle_dropped(load_allowed(a.key))
+            rec = _settled(load_allowed(a.key))
             if rec["status"] in ENDED or rec["status"] in NEEDS_YOU or orphaned(rec):
-                st = task_state(rec)
+                st, unread = _state_or_why(rec)
                 rec = load(a.key) or rec  # its supervisor may have ended its own way while the state was read
+                if unread:
+                    show_worker(rec, st, unread, [])
+                    return 0
                 print(line_of(rec, st))
                 if rec["status"] == "WAITING" and waiting_line(rec, st):
                     print(waiting_line(rec, st))
@@ -3180,41 +3208,28 @@ def cmd_status(a):
                     print(x)
                 return 0
             if deadline and now() > deadline:
-                st = task_state(rec)
+                st, unread = _state_or_why(rec)
+                if unread:
+                    show_worker(rec, st, unread, [])
+                    return 0
                 print(line_of(rec, st))
                 for x in pr_lines(pr_status(st, rec.get("task_dir"))):
                     print(x)
                 return 0
             time.sleep(min(15.0, poll_seconds(rec)))
     if a.key:
-        rec = settle_dropped(load_allowed(a.key))
-        st = task_state(rec)
+        rec = _settled(load_allowed(a.key))
+        st, unread = _state_or_why(rec)
         looks = pr_status(st, rec.get("task_dir"))
         if a.json:
             extra = {"worker_alive": worker_alive(rec)} if orphaned(rec) else {}
+            if unread:
+                extra["task_unreadable"] = unread
             print(json.dumps({**rec, **extra, "task_state": st, "line": line_of(rec, st), "pr_status": looks,
                               "waiting_line": None if answer_hold(rec, st) else waiting_line(rec, st)},
                              indent=1))
             return 0
-        print(line_of(rec, st))
-        for x in pr_lines(looks):
-            print(x)
-        print(f"  repo: {rec['repo']}  cwd: {rec['cwd']}  flow: {rec['flow']}  lane: {rec.get('lane') or '-'}")
-        runs = rec.get("runs") or []
-        closed = rec.get("session_closed") and rec["backend"] != "headless"  # no terminal is left to attach to
-        sid = (runs[-1].get("session_id") if runs else None) or rec.get("session_id")
-        attach = f"claude --resume {sid}  (its session is closed)" if closed else backend_of(rec).attach(rec)
-        print(f"  backend: {rec['backend']} ({rec.get('backend_why')})  attach: {attach}")
-        print(f"  request: {rec['request'][:300]}")
-        if rec.get("after"):
-            print(f"  after: {', '.join(rec['after'])}")
-        if st:
-            held = answer_hold(rec, st)
-            print(f"  task: {rec.get('task_dir')}  {st.get('stage')}/{st.get('status')}  next: "
-                  f"{held + ', the worker has not picked it up yet' if held else st.get('next')}")
-        if waiting_line(rec, st) and not answer_hold(rec, st):
-            print(waiting_line(rec, st))
-        print(f"  log: {log_path(rec['key'])}")
+        show_worker(rec, st, unread, looks)
         return 0
     recs = [_settled(r) for r in records() if allowed(r)]
     if a.json:
@@ -3497,8 +3512,10 @@ def stop_one(key):
         except Unreachable as e:
             note += (f"; could not end the session, it may still run: {e}; end it yourself "
                     f"({backend_of(rec).attach(rec)}, then exit)")
-    st = task_state(rec)
-    if st and st.get("status") not in TASK_ENDED:
+    st, unread = _state_or_why(rec)
+    if unread:  # the stop is recorded all the same
+        note += f"; its task could not be read, so it is not marked ABORTED: {unread}"
+    elif st and st.get("status") not in TASK_ENDED:
         r = run([sys.executable, str(STATE_PY), "--no-import", "set", rec["task_dir"], "--status", "ABORTED",
                  "--next", "Stopped by tempo_fleet stop; /tempo:resume to continue"], timeout=120)
         if r.returncode != 0:
@@ -3531,7 +3548,7 @@ def cmd_stop(a):
             if r["status"] not in ENDED:
                 try:
                     rc |= stop_one(r["key"])
-                except tempo_os.Unreadable as e:  # nothing of this one was touched: the others are still stopped
+                except tempo_os.Unreadable as e:  # its record cannot be read or written: the others are still stopped
                     print(f"tempo_fleet: {e}", file=sys.stderr)
                     rc = 1
         return rc
