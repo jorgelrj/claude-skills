@@ -701,6 +701,124 @@ class TaskList(Case):
                 self.assertEqual(self.row(), before)
 
 
+class Commands(Case):
+    """Commands of tempo_state.py as processes of their own, on the store of this test."""
+
+    def setUp(self):
+        super().setUp()
+        self.made()
+
+    def command(self, verb, *args, task=None):
+        return [sys.executable, str(SCRIPTS / "tempo_state.py"), verb, str(task or self.task), *map(str, args)]
+
+    def run_command(self, verb, *args, task=None, code=0, timeout=60):
+        r = subprocess.run(self.command(verb, *args, task=task), capture_output=True, text=True, timeout=timeout)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+
+class Concurrent(Commands):
+    def test_ten_writers_and_a_reader(self):
+        names = [f"WO-{n:02d}" for n in range(1, 11)]
+        writers = [subprocess.Popen(self.command("wo", name, "--status", "BUILDING"), stdout=subprocess.DEVNULL)
+                   for name in names]
+        self.addCleanup(lambda: [p.kill() for p in writers if p.poll() is None])
+        while any(p.poll() is None for p in writers):
+            st = tempo_state.read(self.task)
+            self.assertEqual((st["task"], st["status"]), ("T-001", "RUNNING"))
+            self.assertTrue(all(w["status"] == "BUILDING" for w in st["work_orders"].values()), st["work_orders"])
+        self.assertEqual([p.wait() for p in writers], [0] * 10)
+        self.assertEqual(sorted(tempo_state.read(self.task)["work_orders"]), names)
+        self.assertEqual(sorted(e["wo"] for e in tempo_state.events(self.task) if e["ev"] == "wo"), names)
+
+
+class SlowWork(Commands):
+    """AC-3: what waits for another process waits outside the transaction. Each command runs with the slow call held
+    until `release` is there, and says each time it gets to it."""
+
+    HELD = ("import os, sys, time\nsys.path.insert(0, sys.argv[1])\nimport tempo_state as t, tempo_procs as p\n"
+            "release = sys.argv[2]\n"
+            "def held(real):\n"
+            "    def call(*a, **k):\n"
+            "        print('at slow', file=sys.__stderr__, flush=True)\n"
+            "        while not os.path.exists(release):\n"
+            "            time.sleep(0.02)\n"
+            "        return real(*a, **k)\n"
+            "    return call\n")
+    # what is slow, and a command that waits on it
+    CASES = {"git": ("t.review_audit = held(t.review_audit)", ("reviews", "--head", "HEAD", "--record"), 1),
+             "ps": ("t.live_session = held(t.live_session)", ("drop", "--why", "no longer wanted"), 0),
+             "config": ("p.cfg = held(lambda *a: '')", ("set", "--stage", "BUILD"), 0)}
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "first")
+
+    def held_command(self, name):
+        patch, command, code = self.CASES[name]
+        release = self.tmp / f"release-{name}"
+        verb, *args = command
+        proc = subprocess.Popen(
+            [sys.executable, "-c", self.HELD + patch + "\nsys.exit(t.main(sys.argv[3:]))", str(SCRIPTS), str(release),
+             verb, str(self.task), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.assertEqual(proc.stderr.readline().strip(), "at slow")
+        return proc, release, code
+
+    def finish(self, proc, release, code):
+        release.write_text("")
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, code, out + err)
+        return out, err.count("at slow")
+
+    def again(self):
+        shutil.rmtree(self.task)
+        self.made()
+
+    def test_a_slow_command_blocks_no_other_writer(self):
+        other = self.made(self.repo / ".tempo" / "T-002")
+        for name in self.CASES:
+            with self.subTest(name):
+                proc, release, code = self.held_command(name)
+                self.run_command("wo", "WO-01", "--status", "BUILDING", task=other, timeout=20)
+                self.assertIsNone(proc.poll())
+                self.finish(proc, release, code)
+                self.again()
+
+    def changed_meanwhile(self, verb, *args):
+        for name in self.CASES:
+            with self.subTest(name):
+                proc, release, code = self.held_command(name)
+                self.run_command(verb, *args, timeout=20)
+                number = tempo_state.read(self.task).number
+                _, ran = self.finish(proc, release, code)
+                self.assertEqual(ran, 1)  # one more, after the first line that held_command read
+                st = tempo_state.read(self.task)
+                self.assertGreater(st.number, number)
+                yield st
+                self.again()
+
+    def test_a_change_during_slow_work_is_read_again(self):
+        for st in self.changed_meanwhile("wo", "WO-01", "--status", "BUILDING"):
+            self.assertEqual(list(st["work_orders"]), ["WO-01"])
+
+    def test_an_agent_only_change_is_seen(self):
+        for st in self.changed_meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
+            self.assertIn(st["status"], ("RUNNING", "DROPPED"))
+            self.assertEqual(bool(st["agents"]), st["status"] == "RUNNING")  # a drop ends the agent it then sees
+
+
+class Busy(Commands):
+    def test_reads_pass_and_a_write_gives_up(self):
+        with tempo_db.open_backend(tempo_db.location()).write():
+            began = time.monotonic()
+            self.assertIn("# Task State: T-001", self.run_command("show"))
+            self.assertLess(time.monotonic() - began, 10)
+            said = self.run_command("set", "--next", "never", code=5, timeout=90)
+        self.assertEqual(said.strip(), f"REFUSED: the TEMPO database {tempo_db.location()['location']} is busy")
+        self.assertIsNone(tempo_state.read(self.task)["next"])
+
+
 class Procs(Case):
     def test_order_is_kept_and_only_changed_rows_move(self):
         self.made()

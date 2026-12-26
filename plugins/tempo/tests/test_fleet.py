@@ -3080,6 +3080,33 @@ class NoTaskFolderStates(Base):
         self.assertEqual(self.hc()["terms"]["t1"]["state"], "live")
 
 
+class StoreBusy(Base):
+    """AC-4: a write that cannot get the store's lock raises StoreError; no look takes that for a task that is gone."""
+
+    def test_a_busy_store_never_ends_a_worker(self):
+        d = self.task("K-1")
+        t0 = time.time() - 7200
+        for backend in ("hc", "tmux", "headless"):
+            with self.subTest(backend):
+                state_seed.drop_record("ledger")
+                if backend == "hc":
+                    (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+                    terminal = "t1"
+                else:
+                    (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": False}))
+                    terminal = "K-1"
+                self.record(backend=backend, terminal=terminal, created=t0, launched=t0, status="RUNNING",
+                            task="T-001", task_dir=str(d), supervisor_pid=None, pid=None,
+                            runs=[{"start": t0, "end": t0 + 1, "backend": backend, "session_id": "sid", "turns": 1}])
+                busy = tempo_state.StoreError("the TEMPO database store.db is busy")
+                with mock.patch.object(tempo_state, "_locate", side_effect=busy):
+                    wait = tempo_fleet.tick(tempo_fleet.load("K-1"))
+                self.assertIsNotNone(wait)
+                rec = tempo_fleet.load("K-1")
+                self.assertNotIn(rec["status"], tempo_fleet.ENDED, rec["reason"])
+                self.assertFalse(rec["ended"])
+
+
 class Stop(Base):
     def test_stop_ends_only_its_session_and_marks_the_task_aborted(self):
         (self.fake / "hc.json").write_text(json.dumps({"next": 5, "sent": [], "terms": {"t4": {

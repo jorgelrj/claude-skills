@@ -20,6 +20,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # notify_standin.py
+import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 from test_campaign import hand_session  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -93,13 +94,12 @@ class Base(unittest.TestCase):
 class Lock(Base):
     def test_two_concurrent_wo_updates_both_persist(self):
         self.init()
-        with open(self.d / ".state.lock", "w") as held:
-            tempo_os.lock(held)
+        with tempo_db.open_backend(tempo_db.location()).write():
             procs = [subprocess.Popen(self.cmd("wo", wo, "--status", "BUILDING"), env=self.env, stdout=subprocess.DEVNULL)
                      for wo in ("WO-01", "WO-02")]
             self.addCleanup(lambda: [p.kill() for p in procs if p.poll() is None])
             time.sleep(1)
-            self.assertEqual([p.poll() for p in procs], [None, None])  # both wait for the lock: no read yet
+            self.assertEqual([p.poll() for p in procs], [None, None])  # both wait for the store's lock
             self.assertEqual(self.json()["work_orders"], {})
         self.assertEqual([p.wait(20) for p in procs], [0, 0])
         self.assertEqual(sorted(self.json()["work_orders"]), ["WO-01", "WO-02"])
@@ -117,24 +117,24 @@ class Lock(Base):
         tempo_state.change_procs(self.d, lambda rows: rows.append({"label": "slow", "stop": "sleep 3"}))
         p = subprocess.Popen(self.cmd("set", "--status", "ABORTED"), env=self.env, stdout=subprocess.DEVNULL)
         self.addCleanup(p.wait)
-        for _ in range(100):  # the event is the last thing written under the lock
+        for _ in range(100):  # the event is committed with the change
             if any(e["ev"] == "set" for e in tempo_state.events(self.d)):
                 break
             time.sleep(0.1)
         time.sleep(0.5)
-        with open(self.d / ".state.lock", "w") as f:
-            tempo_os.lock(f, block=False)  # raises when the command still holds it
+        with tempo_db.open_backend(tempo_db.location(), limit=1).write():  # raises when the command still holds it
+            pass
         self.assertIsNone(p.poll())  # the stop command is still running
         self.assertEqual(p.wait(30), 0)
 
     def test_no_folder_and_the_dashboard_list(self):
         r = subprocess.run(self.cmd("show"), capture_output=True, text=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("state.json not found. Run `init`", r.stderr)
+        self.assertIn("is not a task", r.stderr)
         self.assertFalse(self.d.exists())
         self.init()
         self.state("set", "--lane", "M")
-        self.assertTrue((self.d / ".state.lock").exists())
+        self.assertEqual([p.name for p in self.d.iterdir()], [".task"])
         r = subprocess.run([sys.executable, "-c", "import sys, tempo_dash, pathlib; "
                             "print('\\n'.join(tempo_dash.files(pathlib.Path(sys.argv[1]))))", str(self.d)],
                            capture_output=True, text=True, env={**self.env, "PYTHONPATH": str(SCRIPTS)})
@@ -148,7 +148,7 @@ class Counters(Base):
         out = self.state("log", "QA", "qa-r1.md", "FAIL")
         self.assertEqual((self.json()["counters"]["qa"], out.count("\n")), (1, 1), out)
         out = self.state("log", "QA", "qa-r2.md", "FAIL")  # a FAIL at the limit: said, and still exit 0 (3.11)
-        self.assertEqual(out.splitlines(), [f"STATE: {self.d.as_posix()}/state.md  STAGE: QA  STATUS: RUNNING",
+        self.assertEqual(out.splitlines(), [f"STATE: {self.d.as_posix()}  STAGE: QA  STATUS: RUNNING",
                                             "LIMIT: qa rounds 2 of 2; raise LOOP-LIMIT"])
         out = self.state("log", "QA", ".tempo/T-001/qa-r3.md", "FAIL")
         self.assertEqual(out.splitlines()[1], "LIMIT: qa rounds 3 of 2; raise LOOP-LIMIT")
@@ -1350,13 +1350,85 @@ class Claim(Base):
         p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
         return p.pid
 
+    def run_claim(self, *args, owner=None, die_at=None):
+        code = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "tempo_db._at = lambda point: os._exit(9) if point == sys.argv[2] else None\n"
+                "sys.exit(tempo_state.main(['claim', *sys.argv[3:]]))\n")
+        env = {**self.env, **({"TEMPO_OWNER": str(owner)} if owner is not None else {})}
+        return subprocess.run([sys.executable, "-c", code, str(SCRIPTS), die_at or "", str(self.d.parent), *args],
+                              capture_output=True, text=True, env=env)
+
+    def markers(self):
+        return {p.parent.name: p.read_text().strip() for p in self.d.parent.glob("*/.task")}
+
+    def rows(self):
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            return {r["uid"]: r for r in db.all("SELECT * FROM tasks WHERE replaced_at IS NULL")}
+
+    def test_killed_at_each_step(self):
+        """AC-52: the claim of a session that is gone, killed after its row, its folder or its Marker."""
+        for n, point in enumerate(("claim-row", "claim-folder", "claim-marker"), 1):
+            with self.subTest(point):
+                gone = self.dead_pid()
+                r = self.run_claim("--id", f"AV-{n}", owner=gone, die_at=point)
+                self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+                r = self.run_claim("--id", f"AV-{n}", owner=os.getpid())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"TASK: AV-{n}", r.stdout)
+                before = {p.name for p in self.d.parent.iterdir()}
+                r = self.run_claim(owner=gone, die_at=point)
+                self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+                r = self.run_claim(owner=os.getpid())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                free = re.search(r"TASK: (T-\d+)", r.stdout).group(1)
+                self.assertNotIn(free, before)
+                rows = self.rows()
+                for label, uid in self.markers().items():
+                    self.assertEqual(rows[uid]["label"], label)
+                    self.assertTrue(rows[uid]["marked_at"])
+
+    def test_a_folder_made_between_the_row_and_the_folder_is_passed_over(self):
+        code = ("import sys, pathlib\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "root = pathlib.Path(sys.argv[2])\n"
+                "def at(point):\n"
+                "    if point == 'claim-row' and not (root / 'T-001').exists():\n"
+                "        (root / 'T-001').mkdir()\n"
+                "tempo_db._at = at\n"
+                "print(tempo_state.claim(root)[0])\n")
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.stdout.strip(), "T-002", r.stderr)
+        self.assertEqual([x["label"] for x in self.rows().values()], ["T-002"])
+
+    def test_a_parents_child_folder_follows_its_claim(self):
+        self.init()
+        child = self.d.parent / "T-002"
+        self.state("child", "S-1", "--folder", child)
+        r = self.run_claim()
+        self.assertIn("TASK: T-002", r.stdout, r.stderr)
+        uid = self.markers()["T-002"]
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            value = db.one("SELECT value FROM task_items WHERE kind = 'children'")["value"]
+        self.assertEqual(json.loads(value)["folder"], {"$task": uid})
+
+    def test_a_deleted_folder_can_be_claimed_again(self):
+        r = self.run_claim("--id", "T-001", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.init()
+        old = self.markers()["T-001"]
+        shutil.rmtree(self.d)
+        r = self.run_claim("--id", "T-001", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotEqual(self.markers()["T-001"], old)
+        self.assertIsNone(self.json())
+
     def test_a_claim_whose_session_is_gone_is_taken_over(self):
         f = self.left_claim(self.dead_pid())
         r = self.claim()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("TASK: AV-1", r.stdout)
         self.assertEqual(sorted(p.name for p in f.iterdir()), [tempo_state.MARKER])  # the old start's files went with it
-        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])  # nothing left aside
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])  # nothing left aside
 
     def test_two_starts_on_one_orphan_take_it_once(self):
         self.left_claim(self.dead_pid())
@@ -1368,7 +1440,7 @@ class Claim(Base):
                 for pause, owner in (("0.5", str(os.getpid())), ("1.0", str(os.getpid())))]  # live owners, as real ones are
         took = sorted(r.communicate()[0].strip() for r in runs)
         self.assertEqual(took, ["False", "True"])
-        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])
 
     def test_a_live_unknown_or_started_claim_still_says_exists(self):
         for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):
@@ -1381,6 +1453,53 @@ class Claim(Base):
                 self.assertIn("EXISTS", r.stdout)
                 self.assertTrue((f / "dupes-ok.txt").exists())
                 shutil.rmtree(f)
+
+
+class Show(Base):
+    """AC-31: `show` is how a task is read, and no command writes a state file."""
+
+    def test_no_command_writes_a_state_file(self):
+        root = self.d.parent
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(root)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = f"STATE: {self.d.as_posix()}  STAGE: {{}}  STATUS: {{}}"
+        out = self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
+                         "--base-commit", "abc")
+        self.assertEqual(out.splitlines()[0], line.format("TRIAGE", "RUNNING"))
+        self.assertEqual(self.state("set", "--stage", "SPEC").splitlines()[0], line.format("SPEC", "RUNNING"))
+        self.state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual(self.state("wait", "esc-1.md").splitlines()[0], line.format("SPEC", "WAITING-ON-JORGE"))
+        self.state("wait", "--clear")
+        for command in (("log", "SPEC", "spec.md", "PASS"), ("wo", "WO-01", "--status", "BUILDING"), ("tracker",)):
+            self.assertNotRegex(self.state(*command), r"state\.(md|json)|events\.jsonl")
+        shown = self.state("show")
+        for section in ("1 Task", "2 Stage", "3 Stage log", "4 Loop counters", "5 Work orders",
+                        "6 Waiting on Jorge", "7 Next action", "8 Agents in flight", "9 Child tasks"):
+            self.assertIn(f"## {section}", shown)
+        self.assertIn("Current: SPEC", shown)
+        self.assertNotRegex(shown, r"state\.(md|json)")
+        self.assertEqual(json.loads(self.state("show", "--json"))["stage"], "SPEC")
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), [".task", "decisions.md", "tracker.md"])
+        for name in ("decisions.md", "tracker.md"):
+            self.assertNotRegex((self.d / name).read_text(), r"state\.(md|json)")
+
+    def test_a_folder_with_no_task_is_said_so(self):
+        self.d.mkdir(parents=True)
+        r = subprocess.run(self.cmd("show"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr.strip(), f"tempo_state: {self.d} is not a task")
+        self.assertEqual(list(self.d.iterdir()), [])
+
+    def test_a_wait_on_state_md_is_one_on_task_md(self):
+        self.init()
+        self.state("wait", "state.md")
+        self.assertEqual(self.json()["waiting"], "task.md")
+
+    def test_adopt_is_gone(self):
+        self.d.mkdir(parents=True)
+        r = subprocess.run(self.cmd("adopt"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
 
 def _config_runs():
@@ -2335,7 +2454,7 @@ class DropTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0], f"DROPPED: {self.d.as_posix()}  WHY: done in PR #9")
-        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}/state.md"), lines)
+        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}  STAGE: "), lines)
         s = self.json()
         self.assertEqual((s["status"], s["stage"]), ("DROPPED", "SPEC"))
         self.assertEqual(before["stage"], "SPEC")

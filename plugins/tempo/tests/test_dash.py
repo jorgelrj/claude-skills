@@ -183,7 +183,7 @@ class StateEvents(Base):
         state("child", "api", "--folder", self.tmp / "child")
         state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
         state("wait", "esc-1.md")
-        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE  STATUS: RUNNING\n")
+        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}  STAGE: TRIAGE  STATUS: RUNNING\n")
         ev = tempo_state.events(d)[6:]
         for e in ev:
             e.pop("at")

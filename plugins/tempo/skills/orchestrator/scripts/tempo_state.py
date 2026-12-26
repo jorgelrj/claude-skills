@@ -4,7 +4,8 @@
 The state lives in the store (tempo_db.py); `show` renders it in the layout of the state template. No state.json,
 state.md or events.jsonl is written: old files that are not imported yet make a command exit 4 with NOT IMPORTED.
 Every command that changes state also adds one event, the history tempo_dash.py shows.
-A command holds a lock on <task-dir>/.state.lock from its read to its write, so parallel commands never lose a change.
+A command changes a task in one transaction of the store, so parallel commands never lose a change. What is slow (git,
+`ps`, config and `gh` calls) is read before it, and read again when the task changed meanwhile.
 Times come from this machine's clock, never from the caller.
 
 Usage: tempo_state.py <command> <task-dir> [args]
@@ -20,7 +21,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
             [--pr-base B] [--draft] [--from ID]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
-                                                  in state.md §1; unset, SHIP uses the config's pr.base. --draft: the
+                                                  by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
                                                   a WORKSPACE flow or with --parent.
                                                   --from: the investigation task this one builds on (1.0.8).
@@ -51,7 +52,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
                                                  (ends the task as DROPPED, keeping its stage: the drop record `dropped`
-                                                  in state.json, the wait and next action cleared, OPEN follow-ups
+                                                  in the state, the wait and next action cleared, OPEN follow-ups
                                                   DROPPED, a full teardown. Refused with `REFUSED: <reason>` and nothing
                                                   written when there is no --why, the task is DONE or DROPPED, --expect
                                                   differs from its status, or a live Claude session other than the
@@ -59,7 +60,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   running`. `set --status RUNNING` revives it; `set --status DROPPED`
                                                   is refused)
   pr        <dir> add URL [--base B] [--checkout DIR] [--depends-on URL]... | merged URL | closed URL | list
-                                                 (the task's pull requests, in one repo or several: `state.json` `prs`,
+                                                 (the task's pull requests, in one repo or several: `prs`,
                                                   each with repo, number, base branch, the local checkout the CI script
                                                   runs in, depends_on (PRs that must merge first) and state OPEN, MERGED
                                                   or CLOSED. `set --pr URL` still records the main PR, the first entry,
@@ -74,14 +75,14 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   that became ready. Writes nothing when nothing changed. /tempo:cleanup)
   followup  <dir> add --text T [--after URL]... | done F-n | drop F-n --why TEXT | list [--ready]
                                                  (work that waits on a PR merging, such as moving a dependency pin:
-                                                  `followups` in state.json, shown in state.md §1. `set --stage DONE`
+                                                  `followups`, shown by `show` in §1. `set --stage DONE`
                                                   and `--status DONE` are refused while one is OPEN, unless
                                                   --leave-open comes with it: the task ends with it named)
   synced    <dir> start|pr|merged [--result TEXT]
                                                  (record that the ticket sync for the event ran, with what it
-                                                  printed. tempo_config.py sync --task runs it; shown in state.md §1)
+                                                  printed. tempo_config.py sync --task runs it; shown by `show` in §1)
   watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
-                                                 (wait on a background agent: prints STALL when F, events.jsonl and
+                                                 (wait on a background agent: prints STALL when F, the task's events and
                                                   every tempo_run run of the task were quiet --idle seconds (default
                                                   900), GONE when F is deleted, DONE when `agent done` took ID off the
                                                   in-flight list; then exits 0. Never stops anything)
@@ -124,7 +125,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
                                                   under an agent id this machine's subagent metadata knows, or
                                                   knew: `agent start|done` and `reviews --record` keep each id the
-                                                  metadata names in state.json `agents_seen`, so a review outlives
+                                                  metadata names in `agents_seen`, so a review outlives
                                                   Claude Code's cleanup of old sessions.
                                                   --order-check: M and L tasks that are not pattern tasks also owe
                                                   review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
@@ -140,15 +141,15 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   a check-6 accept of H in this folder, in each --accepts folder, or
                                                   in the workspace parent its --parent names (a workspace AUDIT
                                                   records accepts on the parent, orchestrator 6.8). Read-only
-                                                  unless --record, which keeps the result in state.json
-                                                  `review_audit` (the dashboard's chip) and events.jsonl)
+                                                  unless --record, which keeps the result with the task
+                                                  (`review_audit`, the dashboard's chip) and as an event)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED [--to STAGE] [--next TEXT]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
                                                    --to DONE is refused: `set` ends a task.
                                                    logging findings-rN.md raises the review count to N (a FAIL
                                                    whose every HIGH or MEDIUM not left open is INTRODUCED BY a fix
-                                                   still counts, and is kept in `review_fix_only`, which state.md
+                                                   still counts, and is kept in `review_fix_only`, which `show`
                                                    §4 and the LIMIT and HARD STOP lines report apart), and
                                                    qa-rN.md under QA or CI-WAIT (qa-joint-rN.md under JOINT-QA) the QA count; a QA
                                                    or joint QA FAIL past the limit prints the line `bump` prints, and exit 0;
@@ -189,7 +190,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
                                                  alert, detached; --clear removes them and notified_via, and starts close
   notified  <dir> --seq N --step S --channel C --result R
-                                                 (tempo_notify.py's record of one send: notified_via and events.jsonl; prints
+                                                 (tempo_notify.py's record of one send: notified_via and an event; prints
                                                  `stale` and records nothing when the task no longer waits on seq N)
   wait      <dir>                              (print that line again for the open wait, changing nothing: a reminder
                                                  repeats it. Exit 1 when the task waits on nothing)
@@ -217,9 +218,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   worker and when it is newer)
             (under a fleet worker whose record carries a pause, `init`, `log`, `set`, `agent`, `wo`, `bump` and
              `child` print a last line `PAUSE: ...`, unless the task ended or waits on Jorge. Orchestrator 2.5.1)
-  tracker   <dir>                              (refresh children from their state.json, write tracker.md)
+  tracker   <dir>                              (refresh children from their state, write tracker.md)
   show      <dir> [--json]
-  adopt     <dir>                              (build state.json from a hand-written state.md)
 Exit 0 ok, 1 error, 3 claim: the folder exists.
 """
 import argparse
@@ -228,6 +228,7 @@ import datetime as dt
 import csv
 import difflib
 import errno
+import io
 import json
 import os
 import re
@@ -354,7 +355,7 @@ def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
 
 
 def migrate(s):
-    """A state.json written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
+    """A state written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
     if "prs" not in s:
         s["prs"] = [{**pr_entry(s["pr"], base=s.get("base_branch")), "main": True}] if isinstance(s.get("pr"), str) and s["pr"] else []
     if s["prs"] and not any(e.get("main") for e in s["prs"]) and s.get("pr"):  # a list written before the main flag
@@ -406,7 +407,7 @@ def top_folder(d, st):
 
 
 def own_record(d, st):
-    """(key, record) of this task's fleet record, else None. The key is state.json `fleet` (`init` writes it); the
+    """(key, record) of this task's fleet record, else None. The key is the state's `fleet` (`init` writes it); the
     record counts only when it is this task's (a child's: its top task's), so an old task or a test run never reads
     another worker's record. Any error reads as none."""
     try:
@@ -501,7 +502,7 @@ def pause_refusal(d, st):
     return None
 
 
-def pause_task(d, st, lock):
+def pause_task(d, st):
     why = pause_refusal(d, st)
     if why:
         print(f"tempo_state: pause refused: {why}", file=sys.stderr)
@@ -517,14 +518,12 @@ def pause_task(d, st, lock):
                 rec = tempo_fleet.load(req[0])
                 rec["woke_pause"] = None
                 tempo_fleet._save(rec)
-                st["paused"] = {"pause": parked[1].get("at"), "at": now(), "by": parked[1].get("by")}
-                save(d, st)
+                mark = {"pause": parked[1].get("at"), "at": now(), "by": parked[1].get("by")}
+                st = _changed(d, lambda s: s.__setitem__("paused", mark),
+                              {"ev": "pause", "state": f"{st['stage']}/{st['status']}"}, number=st.number)
     if not parked:
         print(f"NOT PAUSED: the pause was withdrawn; go on. Next action: {st['next']}")
         return 0
-    tempo_procs.event(d, ev="pause", state=f"{st['stage']}/{st['status']}")
-    if lock:
-        lock.close()  # a teardown can take 90 s: never under the lock
     for folder in [d] + [Path(f) for _, f, _ in live_children(st)]:  # a services stop skips RUNNING children
         teardown(folder, services_only=True)
     print(f"PAUSED: {d.as_posix()}  asked by {asked_by(st['paused']['by'])}. Write one line and end your turn")
@@ -532,18 +531,16 @@ def pause_task(d, st, lock):
 
 
 def clear_pause(d, st):
-    mark = st.pop("paused", None)
+    mark = st.get("paused")
     # every resume runs this, parked or not, so the fleet's message is taken off; a child's never touches the record
     own, kept = None if st.get("parent") else own_record(d, st), False
     if own:
         import tempo_fleet
         kept = tempo_fleet.on_clear(own[0], mark.get("pause") if mark else None)
     if mark:
-        save(d, st)
-        tempo_procs.event(d, ev="pause", clear=True, state=f"{st['stage']}/{st['status']}")
-        print(f"STATE: {d.as_posix()}/state.md  pause mark cleared")
-    else:
-        print(f"STATE: {d.as_posix()}/state.md  nothing to clear")
+        st = _changed(d, lambda s: s.pop("paused", None),
+                      {"ev": "pause", "clear": True, "state": f"{st['stage']}/{st['status']}"})
+    print(f"{state_line(d, st)}  {'pause mark cleared' if mark else 'nothing to clear'}")
     if kept:
         print(f"STATE: the pause stays, since a fleet message brought this turn; `tempo_fleet.py resume {own[0]}` "
               f"lifts it")
@@ -551,30 +548,28 @@ def clear_pause(d, st):
     return 0
 
 
+def state_line(d, st):
+    """The line a command prints after a change."""
+    return f"STATE: {d.as_posix()}  STAGE: {st['stage']}  STATUS: {st['status']}"
+
+
 def load(d):
     st = read(d)
     if st is None:
-        sys.exit(f"tempo_state: {Path(d) / 'state.json'} not found. Run `init`, or `adopt` for a task started before "
-                 f"v0.3.0.")
+        sys.exit(f"tempo_state: {Path(d)} is not a task. Run `init`.")
     return migrate(st)
 
 
-def save(d, s):
-    """Replace the task's whole state with `s`. A command that saves has written the state, also when the values are
-    those it had: a resumed session that ends a task as it was ended before is told from the old end by that (#328)."""
-    if s.get("status") in ENDED:
-        s.pop("paused", None)
-
-    def replace(held):
-        held.clear()
-        held.update(s)
-
-    if change(d, replace, written=True) is None:
+def _changed(d, fn, event=None, number=None):
+    """`change` for a command: its write counts also when nothing differs, and a folder that lost its task ends it."""
+    new = change(d, fn, event=event, number=number, written=True)
+    if new is None:
         raise StoreError(f"{d}: it holds no task any more")
+    return new
 
 
 def shown_pr(s):
-    """The PR state.md names first: the main one, else the first listed (PRs added before any `set --pr`)."""
+    """The PR `show` names first: the main one, else the first listed (PRs added before any `set --pr`)."""
     return s.get("pr") or next((e["url"] for e in s.get("prs", [])), None)
 
 
@@ -592,7 +587,7 @@ def render(s):
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
          f"{' · Autopilot: ON' if s.get('autopilot') else ''}{' · Critical' if s.get('critical') else ''}"
          f"{' · Pattern' if s.get('pattern') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
-         "Rendered by tempo_state.py from state.json. Do not edit.", ""]
+         "Rendered by tempo_state.py. Do not edit.", ""]
 
     def section(n, title, items):
         L.append(f"## {n} {title}")
@@ -637,17 +632,21 @@ def render(s):
     return "\n".join(L).rstrip() + "\n"
 
 
+def sync_due(d, st, target, mode):
+    """Whether moving to `target` asks the config if the ticket's start sync is due: a call of another process."""
+    return not (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
+                or st["stage"] == "DONE" or "start" in (st.get("synced") or {})
+                or Path(d).resolve().parent.name != ".tempo")
+
+
 def start_sync_missing(d, st, target, mode):
     """The refusal when a task with no parent moves from a stage before the build into BUILD, SLICES or REPOS
     while its ticket's start sync is due and not recorded (orchestrator 1.9.1); else None. A task coming back
     from DONE or a later stage is not checked: it built before, and a start sync now would move its ticket back."""
-    if (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
-            or st["stage"] == "DONE" or "start" in (st.get("synced") or {})):
+    if not sync_due(d, st, target, mode):
         return None
     d = Path(d).resolve()
     root = d.parent.parent  # the task folder is <repo or workspace>/.tempo/<task-id>
-    if d.parent.name != ".tempo":
-        return None
     try:
         out = tempo_procs.cfg(root, "sync", "start", "--text", st["title"], "--check")
     except Exception as e:  # no config tool here, or a config that does not resolve: the sync could not run either
@@ -694,7 +693,7 @@ def child_time(v):
 
 def render_decisions(s):
     L = [f"# Autopilot decisions: {s['task']}",
-         "Rendered by tempo_state.py from state.json. Do not edit. Each line is a stop TEMPO answered with its own",
+         "Rendered by tempo_state.py. Do not edit. Each line is a stop TEMPO answered with its own",
          "recommendation instead of asking Jorge. Review them at the pull request.", "",
          "## 1 Decisions"]
     L.extend(f"- D-{n} | {e['at']} | {e['kind']} | {e['question']} | Chose: {e['choice']}"
@@ -716,23 +715,19 @@ def render_decisions(s):
 ACCEPT_HASH = {"3": "tree", "4": "blob", "6": "head"}  # what an accepted AUDIT check's hash names (4: the test source hash the guard compared, or the blob it fell back to)
 
 
-def tracker(d, s):
-    rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state.json. Do not edit.", "",
+def tracker(d, s, found=None):
+    """Write tracker.md from the children of `s`. `found`: {folder: state} of those read already."""
+    rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
-        cs = read(ch["folder"]) if ch["folder"] else None  # no folder: dropped before it was registered
-        if cs is None and ch["folder"] and (Path(ch["folder"]) / "state.md").is_file():
-            cs = adopt(ch["folder"])  # task from before 0.3.0: read its state.md, write nothing
+        folder = ch["folder"]  # no folder: dropped before it was registered
+        cs = None if not folder else found[folder] if found and folder in found else read(folder)
         if cs:
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
                       started=cs.get("started"), ended=(ends[-1] if ends and cs["status"] == "DONE" else None))
         rows.append(f"| {repo} | {'DROPPED' if ch.get('dropped') else ch.get('stage') or 'NOT STARTED'} | {ch.get('status') or '-'} | {ch.get('pr') or '-'} | {ch.get('next') or '-'} |")
     (Path(d) / "tracker.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
-
-
-def adopt(d):
-    return adopted((Path(d) / "state.md").read_text(encoding="utf-8"), Path(d).name, now())
 
 
 def adopted(text, name, at):
@@ -1014,7 +1009,7 @@ def owed_full(d, st):
 def known_agent(aid, cache={}):
     """True when the subagent metadata Claude Code keeps on this machine names this agent id; None when this machine
     keeps none at all (nothing to check against). Claude Code deletes old sessions' transcripts and metadata (about
-    30 days by default), so an id this check saw once is kept in state.json `agents_seen` (remember_agents) and
+    30 days by default), so an id this check saw once is kept in `agents_seen` (remember_agents) and
     counts as known after the cleanup."""
     if "all" not in cache:
         import glob
@@ -1025,7 +1020,7 @@ def known_agent(aid, cache={}):
 
 
 def remember_agents(st, ids):
-    """Keep in state.json `agents_seen` each id the subagent metadata names now (agent start and done, and
+    """Keep in `agents_seen` each id the subagent metadata names now (agent start and done, and
     `reviews --record`): the audit trusts the record once the metadata is cleaned up. An older reviewer event's id
     carries its lens after a space (`<agent id> <lens>`): the agent id is its first word, as the metadata names it."""
     seen = set(st.get("agents_seen") or [])
@@ -1460,89 +1455,185 @@ LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
 def orphaned(folder):
-    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131).
-    Owner 0 (no session found) never counts: that start may still be going."""
+    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131)."""
+    folder = Path(folder)
     if is_task(folder) or (folder / "state.md").exists():
         return False
-    _, row = _locate(folder)
-    if not row:
-        return False
-    with _backend().read() as db:
-        note = _attrs(db, row["uid"]).get("claim") or {}
-    owner = note.get("owner") or 0
-    if owner <= 0:
-        return False
-    return not tempo_procs.alive(owner, note.get("start"), tempo_procs.start_table([owner]))
-
-
-def _claim_task(folder, owner):
-    """The CLAIMED row and Marker of a folder a claim has just made: its note is the attribute `claim`, which `create`
-    drops. A claim that was there is taken over; the row of a task whose folder was deleted is marked replaced."""
     holder, relative, p = _place(folder)
-    _follow_checkout(holder)
-    key = _key_for(holder)
+    with _backend().read() as db:
+        row = _row_at(db, holder, relative)
+        if not row or row["status"] != CLAIMED:
+            return False
+        note = _attrs(db, row["uid"]).get("claim") or {}
+    if _there(p):
+        import tempo_import  # inside: it imports this module at the top
+        if tempo_import.holds_old(p):  # an older plugin writes in it: it is no leftover
+            return False
+    return _claim_ended(note)
+
+
+def _claim_ended(note):
+    """Whether the session that claimed is gone. Owner 0 (no session found) never counts: that start may still be
+    going."""
+    owner = note.get("owner") or 0
+    return owner > 0 and not tempo_procs.alive(owner, note.get("start"), tempo_procs.start_table([owner]))
+
+
+def _claim_note(owner):
     start = tempo_procs.start_table([owner]).get(owner, {}).get("start") if owner > 0 else None
-    note = {"claimed": now(), "pid": os.getpid(), "owner": owner, "start": start}
-    with _backend().write() as db:
-        here = _row_at(db, holder, relative)
-        if here and here["status"] != CLAIMED:
-            _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
-            here = None
-        if here:
-            uid, checkout = here["uid"], here["checkout_uid"]
-        else:
-            uid, checkout = _uid(), _checkout(db, holder, key)
-            _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": relative, "label": p.name,
-                                  "status": CLAIMED})
-        _set_attr(db, uid, "claim", note)
-        if here:
-            _update(db, "tasks", {"uid": uid}, {})
-        _claim_refs(db, uid, checkout, relative)
-    _write_marker(p, uid)
+    return {"claimed": now(), "pid": os.getpid(), "owner": owner, "start": start}
+
+
+def _claim_row(db, holder, relative, label, key, note):
+    """Make the CLAIMED row of a folder, with its note in the attribute `claim`, which `create` drops. Returns
+    (its uid, its checkout's)."""
+    uid, checkout = _uid(), _checkout(db, holder, key)
+    _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": relative, "label": label,
+                          "status": CLAIMED})
+    _set_attr(db, uid, "claim", note)
+    _claim_refs(db, uid, checkout, relative)
+    return uid, checkout
+
+
+def _unclaim(db, uid, checkout_uid, folder):
+    """Take back a row `_claim_row` made for a folder that turned out to be someone else's: what it took over as
+    references names the place again."""
+    place, task = {"$place": [checkout_uid, folder]}, _json({"$task": uid})
+    for table, keys in _REF_ROWS:
+        for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", (f"%{task}%",)):
+            if task in row["value"]:
+                values = {"value": row["value"].replace(task, _json(place))}
+                if table == "campaign_nodes":
+                    values["task_uid"] = None
+                _update(db, table, {name: row[name] for name in keys}, values)
+    for child in db.all("SELECT uid FROM tasks WHERE parent_uid = ?", (uid,)):
+        _set_attr(db, child["uid"], "parent", place)
+        _update(db, "tasks", {"uid": child["uid"]}, {"parent_uid": None}, step=0)
+    _delete(db, "attrs", {"owner_uid": uid})
+    _delete(db, "tasks", {"uid": uid})
+
+
+def _mark_claim(folder, uid):
+    _write_marker(folder, uid)
+    tempo_db._at("claim-marker")
     _confirm({"uid": uid, "marked_at": None})
 
 
-def claim(root, key=None, owner=0):
-    """Reserve <root>/<id>/ with an atomic mkdir. Returns (id, created).
+def _claim_key(root, key, owner):
+    """Claim <root>/<key>. The row is committed before the folder is made, so a kill at any point leaves what the next
+    claim finds. Returns whether this call claimed it."""
+    holder, relative, p = _place(root / key)
+    _follow_checkout(holder)
+    remote = _key_for(holder)
 
-    Two sessions that scan .tempo/ at the same moment both see T-004 as free; only one
-    mkdir of T-004 succeeds, and the other moves on to T-005. Folders with any T-NNN
-    prefix (a T-003-s1 slice, a T-002-wo-01 worktree) count as taken, so no old id comes back.
+    def held(db):
+        row = _row_at(db, holder, relative)
+        return row, (_attrs(db, row["uid"]).get("claim") if row and row["status"] == CLAIMED else None)
+
+    for _ in range(TRIES):
+        with _backend().read() as db:
+            row, note = held(db)
+        there = _there(p)
+        if row and row["status"] == CLAIMED:
+            # a folder that is gone after its Marker was written was deleted, so no claim is being made of it
+            if not (row["marked_at"] and not there) and not orphaned(p):
+                return False
+        elif there:
+            return False  # a task, or a folder someone made
+        mine = _claim_note(owner)
+        aside = p.parent / f".{p.name}.orphan-{os.getpid()}"
+        with _backend().write() as db:
+            now_row, now_note = held(db)
+            if (now_row and (now_row["uid"], now_row["status"]), now_note) != (row and (row["uid"], row["status"]), note):
+                continue  # another claim came first: judge what it left
+            if row and row["status"] == CLAIMED:  # the takeover of an ended session's claim
+                try:
+                    if there:
+                        p.rename(aside)
+                except OSError:
+                    return False
+                uid = row["uid"]
+                _set_attr(db, uid, "claim", mine)
+                _update(db, "tasks", {"uid": uid}, {"marked_at": None})  # its folder is not made yet
+            else:
+                if _there(p):
+                    return False
+                if row:  # the recorded task's folder was deleted
+                    _update(db, "tasks", {"uid": row["uid"]}, {"replaced_at": _stamp()})
+                uid, _ = _claim_row(db, holder, relative, p.name, remote, mine)
+        tempo_db._at("claim-row")
+        p.mkdir(parents=True, exist_ok=True)
+        tempo_db._at("claim-folder")
+        _mark_claim(p, uid)
+        shutil.rmtree(aside, ignore_errors=True)
+        return True
+    return False
+
+
+def _claim_next(root, owner):
+    """Claim the next free T-NNN under `root`: above every folder there and every row of the checkout."""
+    holder = _place(root / "T-000")[0]
+    _follow_checkout(holder)
+    remote = _key_for(holder)
+    with _backend().read() as db:
+        labels = [r["label"] for r in db.all(
+            "SELECT t.label FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid "
+            "WHERE c.machine_id = ? AND c.path = ?", (_machine(db), str(holder)))]
+    used = [int(m.group(1)) for name in [*(e.name for e in root.iterdir()), *labels] if (m := LOCAL_ID.match(name or ""))]
+    n = max(used, default=0)
+    while True:
+        n += 1
+        tid = f"T-{n:03d}"
+        holder, relative, p = _place(root / tid)
+        if os.path.lexists(p):
+            continue
+        note = _claim_note(owner)
+        with _backend().write() as db:
+            if _row_at(db, holder, relative):
+                continue
+            uid, checkout = _claim_row(db, holder, relative, tid, remote, note)
+        tempo_db._at("claim-row")
+        try:
+            p.mkdir(parents=True)
+        except FileExistsError:
+            with _backend().write() as db:
+                _unclaim(db, uid, checkout, relative)
+            continue
+        tempo_db._at("claim-folder")
+        _mark_claim(p, uid)
+        return tid
+
+
+def _claim_task(folder, owner):
+    """The CLAIMED row and Marker of a folder that is there: what a claim leaves. The test helpers use it."""
+    holder, relative, p = _place(folder)
+    _follow_checkout(holder)
+    remote, note = _key_for(holder), _claim_note(owner)
+    with _backend().write() as db:
+        here = _row_at(db, holder, relative)
+        if here and here["status"] == CLAIMED:
+            uid = here["uid"]
+            _set_attr(db, uid, "claim", note)
+        else:
+            if here:
+                _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+            uid, _ = _claim_row(db, holder, relative, p.name, remote, note)
+    _mark_claim(p, uid)
+
+
+def claim(root, key=None, owner=0):
+    """Reserve <root>/<id>/. Returns (id, created).
+
+    Two sessions that look at the same moment both see T-004 as free; only one gets the row of T-004 committed, and the
+    other moves on to T-005. Folders with any T-NNN prefix (a T-003-s1 slice, a T-002-wo-01 worktree) count as taken,
+    so no old id comes back.
     """
     _require_import()
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     if key:
-        # One lock over check, takeover, mkdir and the claim: two starts that both see an orphan would
-        # otherwise each move the other's fresh folder aside and both print TASK (#131).
-        with open(root / ".claim.lock", "a+", encoding="utf-8") as held:
-            tempo_os.lock(held)
-            try:
-                (root / key).mkdir()
-            except FileExistsError:
-                # An earlier start stopped before `init` and its session is gone: move its folder aside, claim again.
-                aside = root / f".{key}.orphan-{os.getpid()}"
-                try:
-                    if not orphaned(root / key):
-                        return key, False
-                    (root / key).rename(aside)
-                    (root / key).mkdir()
-                except OSError:
-                    return key, False
-                shutil.rmtree(aside, ignore_errors=True)
-            _claim_task(root / key, owner)
-        return key, True
-    used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]
-    n = max(used, default=0)
-    while True:
-        n += 1
-        tid = f"T-{n:03d}"
-        try:
-            (root / tid).mkdir()
-        except FileExistsError:
-            continue
-        _claim_task(root / tid, owner)
-        return tid, True
+        return key, _claim_key(root, key, owner)
+    return _claim_next(root, owner), True
 
 
 def claim_more(root, key, owner=0):
@@ -1578,16 +1669,14 @@ def start_notifier(d, what, seq):
         pass
 
 
-def drop_refusal(why, lock=None):
+def drop_refusal(why):
     print(f"REFUSED: {why}", file=sys.stderr)
-    if lock:
-        lock.close()  # a refusal writes nothing and frees the lock at once
     return 1
 
 
 def live_session(folders):
     """True when a live Claude session other than the caller's own lists one of the task folders `folders`
-    (tempo_procs.register): the check `drop` repeats under the state lock, on the task and its child folders."""
+    (tempo_procs.register): the check of `drop`, on the task and its child folders."""
     found = sessions() if folders else []
     if not found:
         return False
@@ -1615,6 +1704,7 @@ def live_session(folders):
 STORE_GROUPS = {"tasks"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
+TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
 MARKER = ".task"
 _ITEMS = ("log", "work_orders", "agents", "children", "prs", "followups", "decisions", "gates", "synced",
           "audit_accepts")  # one row of task_items per entry
@@ -2255,6 +2345,7 @@ def _load(db, row):
     usual = list(new_state("", "", "", "", ""))
     state = TaskState((k, found[k]) for k in [*usual, *sorted(set(found) - set(usual))] if k in found)
     state.written = tempo_db.epoch_seconds(row["written_at"]) if row["written_at"] else None
+    state.number = row["revision"]
     return state
 
 
@@ -2354,6 +2445,7 @@ def _plain(state):
     """A state as JSON gives it back, so that a tuple equals a list."""
     copy = TaskState(json.loads(_json(state)))
     copy.written = getattr(state, "written", None)
+    copy.number = getattr(state, "number", None)
     return copy
 
 
@@ -2433,16 +2525,23 @@ def create(dir, state, event=None):
     return new
 
 
-def change(dir, fn, event=None, written=False):
+class ChangedMeanwhile(Exception):
+    """The task changed since the read a caller took its Change number from."""
+
+
+def change(dir, fn, event=None, number=None, written=False):
     """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
-    that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
-    is only claimed. `written`: count it as a write of the state also when nothing differs."""
+    that differ are written, and `event` (a dict, or a list of them that fn may fill) is added with them. None, without a
+    call of fn, when the folder is no task or is only claimed. With a `number` that is no longer the task's Change
+    number, fn is not called and ChangedMeanwhile is raised. `written`: count it as a write of the state also when nothing differs."""
     _require_import()
     p, row = _locate(dir)
     if not row or row["status"] == CLAIMED:
         return None
     with _backend().write() as db:
         row = _row(db, row["uid"])
+        if number is not None and row["revision"] != number:
+            raise ChangedMeanwhile(f"{p}: the task changed")
         old = _load(db, row)
         new = _plain(old)
         if fn(new) is False:
@@ -2453,8 +2552,9 @@ def change(dir, fn, event=None, written=False):
             stamp = _stamp()
             _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": stamp})
             new.written = tempo_db.epoch_seconds(stamp)
-        if event is not None:
-            _add_event(db, row["uid"], event)
+            new.number = row["revision"] + 1
+        for one in [event] if isinstance(event, dict) else event or []:
+            _add_event(db, row["uid"], one)
     return new
 
 
@@ -2724,9 +2824,9 @@ def _plugin_version():
         return None
 
 
-def register(dir, owner):
+def register(dir, owner, limit=None):
     """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
-    new to the store, or the session's row was marked ended."""
+    new to the store, or the session's row was marked ended. `limit`: the seconds to wait for a busy store."""
     _require_import()
     _, task = _locate(dir)
     if not task or not owner or owner <= 0:
@@ -2745,7 +2845,7 @@ def register(dir, owner):
         row, linked = known(db)
     if row and linked and not row["ended_at"]:
         return
-    with _backend().write() as db:
+    with (_backend() if limit is None else tempo_db.open_backend(tempo_db.location(), limit)).write() as db:
         row, linked = known(db)
         uid = row["uid"] if row else _uid()
         if not row:
@@ -3901,237 +4001,136 @@ def main(argv=None):
         print(f"NOT IMPORTED: {e}", file=sys.stderr)
         return 4
     except StoreError as e:
-        print(f"REFUSED: {e}", file=sys.stderr)
+        print(f"REFUSED: {_said(e, argv)}", file=sys.stderr)
         return 5
 
 
-def _run(argv):
-    p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
-    sp = p.add_subparsers(dest="cmd", required=True)
-    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
-    i = sp.add_parser("init"); i.add_argument("dir")
-    for a in ("--task", "--title", "--base-branch", "--base-commit"):
-        i.add_argument(a, required=True)
-    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
-    i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
-    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
-    i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
-    i.add_argument("--task-branch"); i.add_argument("--parent")
-    i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
-    i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
-    i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
-    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
-    s_ = sp.add_parser("set"); s_.add_argument("dir")
-    s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
-    s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
-    s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
-    s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
-    s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
-    s_.add_argument("--autopilot", choices=["on", "off"])
-    s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
-    s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
-    s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
-    s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
-    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
-    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
-    s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
-    wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
-    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
-    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
-    for x in ("--question", "--choice", "--why"):
-        dc.add_argument(x)
-    dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
-    dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
-    dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
-    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test source hash (4, or its blob when the guard fell back to it) or the head commit (6)")
-    dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
-    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
-                    "true (decide also reads it from the config; either one turns the order check on)")
-    dc.add_argument("--from", dest="source")
-    dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
-    dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
-    dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
-    l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
-    l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
-    l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
-    b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
-    b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
-    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
-    w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
-    w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
-    ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
-    wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
-    wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
-    nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
-    nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
-    nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
-    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
-    ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
-    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
-    ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
-    tr = sp.add_parser("tracker"); tr.add_argument("dir")
-    pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
-    pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
-    pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
-    fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
-    fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
-    fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
-    sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
-    sy.add_argument("--result", help="what the sync printed")
-    dr = sp.add_parser("drop"); dr.add_argument("dir"); dr.add_argument("--why")
-    dr.add_argument("--evidence", action="append", default=[]); dr.add_argument("--guard", action="append", default=[])
-    dr.add_argument("--child", action="append", default=[]); dr.add_argument("--by", choices=["sweep", "jorge"], default="jorge")
-    dr.add_argument("--expect", metavar="STATUS", help="refuse unless the task has this status now")
-    sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
-    ad = sp.add_parser("adopt"); ad.add_argument("dir")
-    rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
-    rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
-    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
-    rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
-    rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
-                    help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
-    dbs = sp.add_parser("db", help="the store: status, import-files, export, load, use and new")
-    dbs = dbs.add_subparsers(dest="action", required=True)
-    dbs.add_parser("status"); dbs.add_parser("new")
-    im = dbs.add_parser("import-files")
-    im.add_argument("--dry-run", action="store_true", help="compare and list; change nothing")
-    im.add_argument("--skip", action="append", default=[], metavar="<file>", help="keep this old file and import the rest")
-    ex = dbs.add_parser("export"); ex.add_argument("file")
-    ex.add_argument("--partial", action="store_true", help="save what can still be read of a damaged store")
-    dbs.add_parser("load").add_argument("file")
-    dbs.add_parser("use").add_argument("--repo", required=True)
-    a = p.parse_args(argv)
-    if a.cmd == "db":
-        return db_command(a)
-    d = Path(a.dir)
-    if a.cmd == "claim":
-        owner = tempo_procs.find_owner()
-        tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
-        if not created:
-            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
-        tempo_procs.register(d / tid, owner)
-        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
-        if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
-            print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
-                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
-        return 0
-    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no lock, no event, no write
-        result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
-        print_audit(result, missing, unreviewed, notes, classes)
-        return 1 if result == "FAIL" else 0
-    if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
-        ids = a.agent or [None] * len(a.file)
-        if len(ids) != len(a.file):
-            sys.exit("tempo_state: watch needs one --agent per --file")
-        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
-    tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
-    looked = {}  # pr refresh: what GitHub says, read before the lock so gh never holds it
+def _said(error, argv):
+    """The refusal of a task's command whose write could not get the store's lock in time (AC-4)."""
+    cause = error.__cause__
+    if (argv if argv is not None else sys.argv[1:])[:1] != ["db"] and type(cause).__module__ == "sqlite3" \
+            and tempo_db._busy(cause):
+        return f"the TEMPO database {tempo_db.shown(tempo_db.location()['location'])} is busy"
+    return str(error)
+
+
+def _prepare(a, d, st):
+    """What a command reads before its change, from the task as `st` has it: git, `ps`, config and `gh` calls, which no
+    transaction may wait for, and reads of other tasks. A command that waited gives the change the Change number of
+    `st`, so what came in meanwhile makes it read again."""
+    slow = {}
+    target = a.stage if a.cmd == "set" else a.to if a.cmd == "log" else None
+    if target and sync_due(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL")):
+        slow["sync"] = start_sync_missing(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL"))
+    if a.cmd == "set" and a.critical:
+        slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
     if a.cmd == "pr" and a.action == "refresh":
-        import tempo_ci  # only here: no other command needs gh
-        todo = [e for e in load(d)["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]
+        todo = [e for e in st["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]
         if todo:
-            looked = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None, e["url"])
-                                        for e in todo])["prs"]
-    closed = None  # agent ids this command took off the in-flight list
-    notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
-    note = None  # the limit line `log` prints after the STATE line
-    event_extra = {}  # fields the event carries beyond the arguments (the old reason of a revive)
-    try:  # one command at a time reads, changes and writes a task's state: parallel updates lost each other's change
-        lock = open(d / ".state.lock", "w", encoding="utf-8")
-        tempo_os.lock(lock)
-    except OSError:
-        lock = None  # no folder yet (init makes it, load reports it) or a read-only one
-    # Released below before the teardown. Every early return ends the command right after its save and drops it too.
+            import tempo_ci  # only here: no other command needs gh
+            slow["prs"] = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None,
+                                              e["url"]) for e in todo])["prs"]
+    if a.cmd == "reviews":
+        slow["audit"] = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
+        slow["agents"] = started_agents(d)
+    if a.cmd == "decide" and a.accept_audit and a.kind:  # autopilot's check-6 accept (orchestrator 4.5.2, #198)
+        if a.kind.upper() != "SMALL-ASK" or a.accept_audit != "6" or (a.source or "").strip() != AUTO_ACCEPT_FROM:
+            sys.exit(f"tempo_state: autopilot accepts only an AUDIT check 6, as `decide <dir> SMALL-ASK --from "
+                     f"\"{AUTO_ACCEPT_FROM}\" --accept-audit 6 --hash <head> --question ... --choice ... --why ...`. "
+                     "Every other accept is Jorge's: --accept-audit N --hash H --gate '<his answer>', no KIND.")
+        if not all((x or "").strip() for x in (a.question, a.choice, a.why)):
+            sys.exit("tempo_state: decide needs --question, --choice and --why")
+        if st.get("flow") == "WORKSPACE" or st.get("parent"):
+            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8), on the parent or on a child's head, is Jorge's "
+                     "to accept: raise AUDIT and ask him.")
+        repo = review_repo(d, a.repo)
+        full = (git(repo, "rev-parse", "--verify", "--quiet", f"{(a.hash or '').strip()}^{{commit}}") or "").strip()
+        if not full:
+            sys.exit(f"tempo_state: --hash {a.hash!r} is not a commit in {repo}: check 6 is accepted at the head commit")
+        # limits.order_check from the config itself: a missing --order-check must not hide a missing order check.
+        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check or order_check_on(repo))
+        verdict = autopilot_verdict(result, missing, unreviewed, classes)
+        if verdict != "ACCEPTABLE":
+            sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "
+                     f"{result}{', ' + verdict if verdict else ''} (orchestrator 4.5.1 AUDIT). Raise AUDIT and ask Jorge.")
+        slow["accept"] = full, unreviewed, classes
+    if a.cmd in ("child", "tracker"):
+        folders = [c["folder"] for c in st["children"].values() if c["folder"]]
+        if a.cmd == "child" and a.folder:
+            folders.append(str(Path(a.folder).resolve()))
+        slow["children"] = {folder: read(folder) for folder in folders}
+    return slow
 
-    def left_triage(d):  # events.jsonl keeps every stage the task was in, which state.json does not
-        return any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
 
-    def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
-        return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
+# what of `_prepare` waits for another process, so a change that came in meanwhile makes it run again
+_WAITED = ("sync", "prs", "audit", "accept", "drop")
 
-    agent_rows = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
 
-    def emit(st):
-        if a.cmd == "agent":
-            for row in agent_rows:
-                tempo_procs.event(d, ev="agent", action=a.action, **row, state=f"{st['stage']}/{st['status']}")
-            return
-        given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
-        if closed is not None:
-            given["closed"] = closed
-        given.update(event_extra)  # `ev` there renames the event (a revive is a `set`)
-        if a.cmd == "reviews":  # the dashboard reads the audit from the event too
-            given.update({k: st["review_audit"][k] for k in ("result", "missing", "unreviewed")})
-        tempo_procs.event(d, **{"ev": a.cmd, **given}, state=f"{st['stage']}/{st['status']}")
+def _sync_miss(d, st, target, mode, slow):
+    """What `start_sync_missing` found before the change. ChangedMeanwhile when it was not asked and now would be."""
+    if not sync_due(d, st, target, mode):
+        return None
+    if "sync" not in slow:
+        raise ChangedMeanwhile(f"{d}: the task changed")
+    return slow["sync"]
 
-    if a.cmd == "init":
-        if is_task(d):
-            sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
-        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
-                       a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
-        st["next"] = f"Run {st['stage']}"
-        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
-            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
-        if a.draft and (a.parent or a.flow == "WORKSPACE"):
-            sys.exit(WORKSPACE_DRAFT)
-        if a.explain: st["explain"] = True
-        if a.pr_base: st["pr_base"] = a.pr_base
-        if a.draft: st["draft"] = True
-        if a.from_task: st["from"] = a.from_task
-        if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
-        if create(d, st) is None:
-            sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
-        tempo_procs.register(d, tempo_procs.find_owner())  # the call above came before there was a task to link
-        emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}")
-        print_pause_line(d, st)
-        return 0
 
-    if a.cmd == "adopt":
-        st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
+def _drop_checks(a, d, st):
+    """The exit code of a `drop` that is refused, else None."""
+    if not (a.why or "").strip():
+        return drop_refusal("no --why")
+    if st["status"] == "DONE":
+        return drop_refusal("task is DONE")
+    if st["status"] == "DROPPED":
+        return drop_refusal("already DROPPED")
+    if a.expect and st["status"] != a.expect:
+        return drop_refusal(f"status changed to {st['status']}")
+    kids = {k: c["folder"] for k, c in (st.get("children") or {}).items() if c.get("folder")}
+    waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
+    for g in a.guard:
+        m = re.match(r"^child (\S+): ", g)
+        if (g[m.end():] if m else g).startswith("session running"):
+            if not m:
+                waived.add(Path(d).resolve())
+            elif m.group(1) in kids:
+                waived.add(Path(kids[m.group(1)]).resolve())
+    if live_session([x for x in [d, *kids.values()] if Path(x).resolve() not in waived]):
+        return drop_refusal("guard: session running")
+    return None
 
-    st = load(d)
-    if a.cmd == "pause":
-        return clear_pause(d, st) if a.clear else pause_task(d, st, lock)
-    if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
-        if lock:
-            lock.close()
-        sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
-    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: read-only, no event
-        if not st.get("waiting"):
-            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
-        print(waiting_line(d, st)); return 0
+
+class _Outcome:
+    """What one command's change leaves to do once it is committed."""
+
+    def __init__(self):
+        self.code = None  # the exit code of a command that ends at once after its change
+        self.write = self.emit = True
+        self.pause_line = False
+        self.closed = None  # agent ids this command took off the in-flight list
+        self.notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
+        self.note = None  # the limit line `log` prints after the STATE line
+        self.extra = {}  # fields the event carries beyond the arguments (the old reason of a revive)
+        self.agents = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
+
+
+def _edit(a, d, st, slow, out):
+    """Make the command's change to `st`, inside its transaction: no git, `ps`, config or `gh` call here. Returns the
+    exit code of a command that ends at once, else None."""
     if a.cmd == "notified":  # the notifier's record of one send (tempo_notify.py); a wait that moved on drops it
         if (st.get("status") != "WAITING-ON-JORGE" or not st.get("waiting")
                 or int(st.get("wait_seq") or 0) != a.seq):
-            print("stale"); return 0
+            print("stale")
+            out.write, out.emit = False, False
+            return 0
         st.setdefault("notified_via", []).append({"at": now(), "seq": a.seq, "step": a.step,
                                                   "channel": a.channel, "result": a.result})
-        save(d, st); emit(st); print("ok"); return 0
+        print("ok")
+        return 0
+    if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
+        sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
     if a.cmd == "drop":
-        if not (a.why or "").strip():
-            return drop_refusal("no --why", lock)
-        if st["status"] == "DONE":
-            return drop_refusal("task is DONE", lock)
-        if st["status"] == "DROPPED":
-            return drop_refusal("already DROPPED", lock)
-        if a.expect and st["status"] != a.expect:
-            return drop_refusal(f"status changed to {st['status']}", lock)
-        kids = {k: c["folder"] for k, c in (st.get("children") or {}).items() if c.get("folder")}
-        waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
-        for g in a.guard:
-            m = re.match(r"^child (\S+): ", g)
-            if (g[m.end():] if m else g).startswith("session running"):
-                if not m:
-                    waived.add(Path(d).resolve())
-                elif m.group(1) in kids:
-                    waived.add(Path(kids[m.group(1)]).resolve())
-        if live_session([x for x in [d, *kids.values()] if Path(x).resolve() not in waived]):
-            return drop_refusal("guard: session running", lock)
         if st.get("waiting") and int(st.get("wait_seq") or 0):
-            notify_job = ("close", int(st["wait_seq"]))
+            out.notify_job = ("close", int(st["wait_seq"]))
         dropped = [f for f in st["followups"] if f["status"] == "OPEN"]
         for f in dropped:
             f["status"], f["why"] = "DROPPED", f"task dropped: {a.why}"
@@ -4142,7 +4141,7 @@ def _run(argv):
         st["waiting"], st["next"], st["agents"], st["status"] = None, None, {}, "DROPPED"
         st["counters"].pop("review_held", None)
         st["counters"].pop("review_open", None)
-        event_extra.update(why=a.why)
+        out.extra.update(why=a.why)
     elif a.cmd == "set":
         if a.status == "DROPPED":
             sys.exit("tempo_state: DROPPED is written only by `drop --why TEXT`; `set --status RUNNING` revives a dropped task")
@@ -4154,15 +4153,15 @@ def _run(argv):
                 if f["id"] in old.get("followups", []) and f["status"] == "DROPPED":
                     f["status"] = "OPEN"
                     f.pop("why", None)
-            event_extra.update(ev="revive", why=old.get("why"))
-        past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
+            out.extra.update(ev="revive", why=old.get("why"))
+        past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or slow.get("left_triage")  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
             if not a.gate:
                 sys.exit("critical after triage needs Jorge's gate: pass --gate '<his answer>'")
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
-        miss = a.stage and start_sync_missing(d, st, a.stage, a.mode or st.get("mode", "FULL"))
+        miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
         refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
@@ -4238,7 +4237,7 @@ def _run(argv):
         if st["status"] in ENDED:
             if st["agents"]:
                 print(f"CLEARED: {len(st['agents'])} agent(s) still listed in flight: {', '.join(v['label'] for v in st['agents'].values())}")
-            closed = list(st["agents"])
+            out.closed = list(st["agents"])
             st["agents"] = {}
     elif a.cmd == "log":
         held_back = next((x for x in (a.stage, a.to) if x in OVERLAP_HELD), "BUILD" if a.to == "BUILD" else None)
@@ -4278,17 +4277,17 @@ def _run(argv):
             if a.stage == "REVIEW" and rnd and o.parent.name == "review" and o.name.endswith(f"-r{rnd.group(1)}.md"):
                 return True  # the round's findings close its reviewers
             return False
-        closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
-        for aid in closed:
+        out.closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
+        for aid in out.closed:
             st["agents"].pop(aid)  # its output is logged, so it is no longer in flight
-        remember_agents(st, closed)
+        remember_agents(st, out.closed)
         if st["status"] in ENDED and a.to:
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
         if a.to in BUILT_STAGES and st.get("explain") and st.get("mode", "FULL") == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
                      f"Jorge's own reply before stage {a.to}")
-        miss = a.to and start_sync_missing(d, st, a.to, st.get("mode", "FULL"))
+        miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
         refused = flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
@@ -4297,7 +4296,7 @@ def _run(argv):
         if a.to:
             st["stage"] = a.to
         if a.stage == "INTEGRATE" and a.result == "FAIL":
-            note = void_overlap(d, st)  # after every refusal above: it moves files
+            out.note = void_overlap(d, st)  # after every refusal above: it moves files
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
@@ -4319,7 +4318,7 @@ def _run(argv):
             c["qa"] = max(c["qa"], int(m.group(3)))
             if (a.stage in ("QA", "JOINT-QA") and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
                     and st.get("flow") not in REPORT_FLOWS):  # a /tempo:qa FAIL is its report, not a loop to stop  # 3.11, 6.7: QA stops at the limit
-                note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
+                out.note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
     elif a.cmd == "bump":
         c = st["counters"]
         if a.hold and a.counter != "review":
@@ -4332,13 +4331,13 @@ def _run(argv):
             c["review_open"] = c["review"]
             if o:
                 o["took"] = "held"
-            save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it")
-            print_pause_line(d, st)
+            print(f"HELD: review round {c['review']} was counted already; review it")
+            out.pause_line = True
             return 0
-        if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not round_started(c["review"]):
+        if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not _round_started(d, c["review"]):
             # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
-            save(d, st); emit(st); print(f"REUSED: review round {c['review']} was counted and never started; review it")
-            print_pause_line(d, st)
+            print(f"REUSED: review round {c['review']} was counted and never started; review it")
+            out.pause_line = True
             return 0
         if a.counter == "review":
             c.pop("review_open", None)
@@ -4353,8 +4352,8 @@ def _run(argv):
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
                 c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
-            save(d, st); emit(st); print(line)
-            print_pause_line(d, st)
+            print(line)
+            out.pause_line = True
             return code
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
@@ -4363,7 +4362,7 @@ def _run(argv):
         if not re.fullmatch(r"[0-9a-f]{7,40}", head):
             sys.exit(f"tempo_state: overlap --head takes a commit hash, not '{head}'")
         if (st.get("overlap") or {}).get("head") != head:
-            note = void_overlap(d, st)
+            out.note = void_overlap(d, st)
             st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
@@ -4377,17 +4376,17 @@ def _run(argv):
         if a.status in ("DONE", "BLOCKED"):
             cur["finished"] = now()
             nn = re.search(r"\d+$", a.wo)  # its report is in: the builder is no longer in flight
-            closed = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
-            for aid in closed:
+            done = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
+            for aid in done:
                 st["agents"].pop(aid)
-            remember_agents(st, closed)
-            closed = closed or None
+            remember_agents(st, done)
+            out.closed = done or None
         elif a.status:
             cur.pop("finished", None)
     elif a.cmd == "wait":
         if a.clear:
             if st.get("waiting") and int(st.get("wait_seq") or 0):
-                notify_job = ("close", int(st["wait_seq"]))
+                out.notify_job = ("close", int(st["wait_seq"]))
             for k in ("waiting_since", "wait_kind", "notified_via"):
                 st.pop(k, None)
             st["waiting"], st["status"] = None, "RUNNING"
@@ -4399,30 +4398,12 @@ def _run(argv):
                 st["waiting_since"] = at if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at) else now()
                 st["wait_kind"] = a.kind or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
                 st.pop("notified_via", None)  # the history of an earlier question is not this one's
-                notify_job = ("alert", st["wait_seq"])
+                out.notify_job = ("alert", st["wait_seq"])
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
             sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
     elif a.cmd == "decide" and a.accept_audit and a.kind:  # autopilot's check-6 accept (orchestrator 4.5.2, #198)
-        if a.kind.upper() != "SMALL-ASK" or a.accept_audit != "6" or (a.source or "").strip() != AUTO_ACCEPT_FROM:
-            sys.exit(f"tempo_state: autopilot accepts only an AUDIT check 6, as `decide <dir> SMALL-ASK --from "
-                     f"\"{AUTO_ACCEPT_FROM}\" --accept-audit 6 --hash <head> --question ... --choice ... --why ...`. "
-                     "Every other accept is Jorge's: --accept-audit N --hash H --gate '<his answer>', no KIND.")
-        if not all((x or "").strip() for x in (a.question, a.choice, a.why)):
-            sys.exit("tempo_state: decide needs --question, --choice and --why")
-        if st.get("flow") == "WORKSPACE" or st.get("parent"):
-            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8), on the parent or on a child's head, is Jorge's "
-                     "to accept: raise AUDIT and ask him.")
-        repo = review_repo(d, a.repo)
-        full = (git(repo, "rev-parse", "--verify", "--quiet", f"{(a.hash or '').strip()}^{{commit}}") or "").strip()
-        if not full:
-            sys.exit(f"tempo_state: --hash {a.hash!r} is not a commit in {repo}: check 6 is accepted at the head commit")
-        # limits.order_check from the config itself: a missing --order-check must not hide a missing order check.
-        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check or order_check_on(repo))
-        verdict = autopilot_verdict(result, missing, unreviewed, classes)
-        if verdict != "ACCEPTABLE":
-            sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "
-                     f"{result}{', ' + verdict if verdict else ''} (orchestrator 4.5.1 AUDIT). Raise AUDIT and ask Jorge.")
+        full, unreviewed, classes = slow["accept"]
         st.setdefault("decisions", []).append({"at": now(), "kind": "SMALL-ASK", "question": a.question, "choice": a.choice,
                                                "why": a.why, "from": AUTO_ACCEPT_FROM})
         st.setdefault("audit_accepts", []).append({
@@ -4507,14 +4488,14 @@ def _run(argv):
                          "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
             st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
-            agent_rows.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
+            out.agents.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
             if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
                 st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
         if a.action == "done":
             for aid in a.id:
                 st["agents"].pop(aid, None)
-                agent_rows.append({"id": aid})
+                out.agents.append({"id": aid})
         remember_agents(st, [w.rpartition("=")[2] for w in a.id])
     elif a.cmd == "child":
         if a.drop:
@@ -4525,19 +4506,12 @@ def _run(argv):
         else:
             st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None,
                                       **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
-        tracker(d, st)
+        tracker(d, st, slow.get("children"))
     elif a.cmd == "pr":
-        if a.action == "list":
-            for e in sorted(st["prs"], key=lambda x: not x.get("main")):
-                print(f"PR: {e['url']}  MAIN: {'yes' if e.get('main') else 'no'}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
-                      f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
-            if not st["prs"]:
-                print("PR: NIL")
-            return 0
         if a.action == "refresh":
             changed = []
             for e in [e for e in st["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]:
-                got = looked.get(e["url"]) or {"error": "not read (added while this command ran)"}
+                got = slow.get("prs", {}).get(e["url"]) or {"error": "not read (added while this command ran)"}
                 old_state = e.get("state", "OPEN")
                 if got.get("error"):
                     print(f"UNVERIFIED: {e['url']}: {got['error']}")
@@ -4550,12 +4524,12 @@ def _run(argv):
             if not st["prs"]:
                 print("PR: NIL")
             if not changed:
+                out.write, out.emit = False, False
                 return 0
             for f in st["followups"]:
                 if followup_ready(st, f):
                     print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
-            save(d, st); emit(st)
-            print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
+            print(state_line(d, st))
             return 0
         if not a.url:
             sys.exit(f"tempo_state: pr {a.action} needs the PR's URL")
@@ -4582,13 +4556,6 @@ def _run(argv):
             if followup_ready(st, f):
                 print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
     elif a.cmd == "followup":
-        if a.action == "list":
-            for f in st["followups"]:
-                if not a.ready or followup_ready(st, f):
-                    print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{'  READY' if followup_ready(st, f) else ''}{pr_after(f)}: {f['text']}")
-            if not st["followups"]:
-                print("FOLLOWUP: NIL")
-            return 0
         if a.action == "add":
             if not a.text:
                 sys.exit("tempo_state: followup add needs --text")
@@ -4613,30 +4580,105 @@ def _run(argv):
     elif a.cmd == "synced":
         st.setdefault("synced", {})[a.event] = {"at": now(), "result": a.result}
     elif a.cmd == "tracker":
-        tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
-    elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for state.md and the dashboard
-        result, missing, unreviewed, notes, classes = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
-        remember_agents(st, started_agents(d))
+        tracker(d, st, slow.get("children")); print(f"TRACKER: {d.as_posix()}/tracker.md")
+        out.emit = False
+        return 0
+    elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for `show` and the dashboard
+        result, missing, unreviewed, notes, classes = slow["audit"]
+        remember_agents(st, slow["agents"])
         st["review_audit"] = {"at": now(), "head": a.head, "result": result, "missing": missing, "unreviewed": unreviewed}
         print_audit(result, missing, unreviewed, notes, classes)
-        note = None
-    elif a.cmd == "show":
-        if a.json:
-            print(json.dumps(st, indent=2, ensure_ascii=False))
-        else:
-            sys.stdout.write(render(st))
+    return None
+
+
+def _round_started(d, n):
+    """A review round started once a reviewer wrote its file or its findings exist."""
+    return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
+
+
+def _events(a, st, out):
+    state = f"{st['stage']}/{st['status']}"
+    if a.cmd == "agent":
+        return [{"ev": "agent", "action": a.action, **row, "state": state} for row in out.agents]
+    given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
+    if out.closed is not None:
+        given["closed"] = out.closed
+    given.update(out.extra)  # `ev` there renames the event (a revive is a `set`)
+    if a.cmd == "reviews":  # the dashboard reads the audit from the event too
+        given.update({k: st["review_audit"][k] for k in ("result", "missing", "unreviewed")})
+    return [{"ev": a.cmd, **given, "state": state}]
+
+
+def _lists(a, d, st):
+    """A command that only reads, and its exit code; None for any other command."""
+    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: no event
+        if not st.get("waiting"):
+            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr)
+            return 1
+        print(waiting_line(d, st))
         return 0
-    save(d, st)
-    emit(st)
-    if lock:
-        lock.close()  # a teardown can take 90 s: never under the lock
-    if notify_job:
-        start_notifier(d, *notify_job)
+    if a.cmd == "pr" and a.action == "list":
+        for e in sorted(st["prs"], key=lambda x: not x.get("main")):
+            print(f"PR: {e['url']}  MAIN: {'yes' if e.get('main') else 'no'}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
+                  f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
+        if not st["prs"]:
+            print("PR: NIL")
+        return 0
+    if a.cmd == "followup" and a.action == "list":
+        for f in st["followups"]:
+            if not a.ready or followup_ready(st, f):
+                print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{'  READY' if followup_ready(st, f) else ''}{pr_after(f)}: {f['text']}")
+        if not st["followups"]:
+            print("FOLLOWUP: NIL")
+        return 0
+    return None
+
+
+def _command(a, d):
+    """One command on a task that is there: what it reads first, its change in one transaction, and what follows."""
+    st = load(d)
+    if a.cmd == "pause":
+        return clear_pause(d, st) if a.clear else pause_task(d, st)
+    listed = _lists(a, d, st)
+    if listed is not None:
+        return listed
+    if a.cmd == "drop":
+        refused = _drop_checks(a, d, st)
+        if refused is not None:
+            return refused
+    slow = _prepare(a, d, st)
+    if a.cmd == "drop":
+        slow["drop"] = True  # the sessions were looked at
+    out, logged = _Outcome(), []
+
+    def apply(held):
+        out.code = _edit(a, d, held, slow, out)
+        if not out.write:
+            return False
+        if held.get("status") in ENDED:
+            held.pop("paused", None)
+        if out.emit:
+            logged.extend(_events(a, held, out))
+
+    printed = io.StringIO()  # what the change prints is shown once it is committed, or with the refusal that ends it
+    try:
+        with contextlib.redirect_stdout(printed):
+            st = _changed(d, apply, logged, number=st.number if any(k in slow for k in _WAITED) else None)
+    except SystemExit:
+        sys.stdout.write(printed.getvalue())
+        raise
+    sys.stdout.write(printed.getvalue())
+    if out.code is not None:
+        if out.pause_line:
+            print_pause_line(d, st)
+        return out.code
+    if out.notify_job:
+        start_notifier(d, *out.notify_job)
     if a.cmd == "drop":
         print(f"DROPPED: {d.as_posix()}  WHY: {a.why}")
-    print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
-    if note:
-        print(note)
+    print(state_line(d, st))
+    if out.note:
+        print(out.note)
     if a.cmd in ("set", "drop") and st["status"] in ENDED:
         teardown(d, services_only=False)
     elif a.cmd == "wait" and a.file:
@@ -4647,6 +4689,182 @@ def _run(argv):
     if a.cmd == "reviews" and st["review_audit"]["result"] == "FAIL":
         return 1
     return 0
+
+
+def _run(argv):
+    p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
+    i = sp.add_parser("init"); i.add_argument("dir")
+    for a in ("--task", "--title", "--base-branch", "--base-commit"):
+        i.add_argument(a, required=True)
+    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
+    i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
+    i.add_argument("--task-branch"); i.add_argument("--parent")
+    i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
+    i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
+    i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
+    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
+    s_ = sp.add_parser("set"); s_.add_argument("dir")
+    s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
+    s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
+    s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
+    s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
+    s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
+    s_.add_argument("--autopilot", choices=["on", "off"])
+    s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
+    s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
+    s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
+    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
+    wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
+    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
+    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
+    for x in ("--question", "--choice", "--why"):
+        dc.add_argument(x)
+    dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
+    dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
+    dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
+    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test source hash (4, or its blob when the guard fell back to it) or the head commit (6)")
+    dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
+    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
+                    "true (decide also reads it from the config; either one turns the order check on)")
+    dc.add_argument("--from", dest="source")
+    dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
+    dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
+    dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
+    l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
+    l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
+    l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
+    b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
+    b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
+    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
+    w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
+    w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
+    ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
+    wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
+    wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
+    nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
+    nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
+    nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
+    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
+    ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
+    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
+    ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
+    tr = sp.add_parser("tracker"); tr.add_argument("dir")
+    pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
+    pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
+    pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
+    fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
+    fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
+    sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
+    sy.add_argument("--result", help="what the sync printed")
+    dr = sp.add_parser("drop"); dr.add_argument("dir"); dr.add_argument("--why")
+    dr.add_argument("--evidence", action="append", default=[]); dr.add_argument("--guard", action="append", default=[])
+    dr.add_argument("--child", action="append", default=[]); dr.add_argument("--by", choices=["sweep", "jorge"], default="jorge")
+    dr.add_argument("--expect", metavar="STATUS", help="refuse unless the task has this status now")
+    sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
+    rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
+    rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
+    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
+    rv.add_argument("--record", action="store_true", help="keep the result with the task (review_audit) and as an event")
+    rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
+                    help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
+    dbs = sp.add_parser("db", help="the store: status, import-files, export, load, use and new")
+    dbs = dbs.add_subparsers(dest="action", required=True)
+    dbs.add_parser("status"); dbs.add_parser("new")
+    im = dbs.add_parser("import-files")
+    im.add_argument("--dry-run", action="store_true", help="compare and list; change nothing")
+    im.add_argument("--skip", action="append", default=[], metavar="<file>", help="keep this old file and import the rest")
+    ex = dbs.add_parser("export"); ex.add_argument("file")
+    ex.add_argument("--partial", action="store_true", help="save what can still be read of a damaged store")
+    dbs.add_parser("load").add_argument("file")
+    dbs.add_parser("use").add_argument("--repo", required=True)
+    a = p.parse_args(argv)
+    if a.cmd == "db":
+        return db_command(a)
+    d = Path(a.dir)
+    if a.cmd == "claim":
+        owner = tempo_procs.find_owner()
+        tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
+        if not created:
+            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
+        tempo_procs.register(d / tid, owner)
+        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
+        if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
+            print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
+                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
+        return 0
+    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no event, no write
+        result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
+        print_audit(result, missing, unreviewed, notes, classes)
+        return 1 if result == "FAIL" else 0
+    if a.cmd == "watch":  # runs for many minutes: never registers
+        ids = a.agent or [None] * len(a.file)
+        if len(ids) != len(a.file):
+            sys.exit("tempo_state: watch needs one --agent per --file")
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
+    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
+             or (a.cmd == "wait" and a.file is None and not a.clear))
+    try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
+        register(d, tempo_procs.find_owner(), limit=0.2 if reads else None)
+    except NotImported:
+        raise
+    except StoreError:
+        if not reads:
+            raise
+    if a.cmd == "show":
+        st = read(d)
+        if st is None:
+            sys.exit(f"tempo_state: {d} is not a task")
+        st = migrate(st)
+        if a.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(render(st))
+        return 0
+    if a.cmd == "wait" and a.file == "state.md":  # no such file is written: the task's words are in task.md
+        a.file = "task.md"
+
+    if a.cmd == "init":
+        if is_task(d):
+            sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
+        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
+                       a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
+        st["next"] = f"Run {st['stage']}"
+        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
+        if a.draft and (a.parent or a.flow == "WORKSPACE"):
+            sys.exit(WORKSPACE_DRAFT)
+        if a.explain: st["explain"] = True
+        if a.pr_base: st["pr_base"] = a.pr_base
+        if a.draft: st["draft"] = True
+        if a.from_task: st["from"] = a.from_task
+        if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
+        if create(d, st, {"ev": "init", **{k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None
+                                           and v is not False}, "state": f"{st['stage']}/{st['status']}"}) is None:
+            sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
+        tempo_procs.register(d, tempo_procs.find_owner())  # the call above came before there was a task to link
+        print(state_line(d, st))
+        print_pause_line(d, st)
+        return 0
+
+    for _ in range(TRIES):
+        try:
+            return _command(a, d)
+        except ChangedMeanwhile:
+            pass
+    print(f"REFUSED: {d.as_posix()}: the task changed each time this command read what it needs, {TRIES} times; run it "
+          "again", file=sys.stderr)
+    return 5
 
 
 if __name__ == "__main__":
