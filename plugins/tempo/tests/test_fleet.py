@@ -3148,6 +3148,20 @@ class Stop(Base):
         self.assertIn("ABORTED", (tempo_fleet.home() / "ledger.tsv").read_text())
         self.assertIn("already ABORTED", self.fleet("stop", "PD-7"))
 
+    def test_the_state_command_of_a_stop_starts_no_import(self):
+        d = self.task("PD-8")
+        self.record(key="PD-8", backend="headless", task="T-001", task_dir=str(d))
+        real, calls = tempo_fleet.run, []
+
+        def run(cmd, *args, **kw):
+            calls.append(cmd)
+            return real(cmd, *args, **kw)
+
+        with mock.patch.object(tempo_fleet, "run", run), contextlib.redirect_stdout(io.StringIO()):
+            tempo_fleet.stop_one("PD-8")
+        [set_] = [c for c in calls if str(tempo_fleet.STATE_PY) in c]
+        self.assertEqual(set_[2:4], ["--no-import", "set"])
+
     def test_finish_dropped_task_records_aborted(self):
         d = self.task("PD-8")
         self.state("set", d, "--status", "RUNNING")

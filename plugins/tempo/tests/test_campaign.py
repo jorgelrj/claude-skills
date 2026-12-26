@@ -5919,5 +5919,25 @@ class NotUtf8(Base):
         self.assertTrue(tc.sup_alive({"supervisor_pid": p.pid, "id": "C-1"}))
 
 
+class NoImport(unittest.TestCase):
+    """A campaign's own calls start no import: its command already did, and an import deletes old files."""
+
+    def test_its_state_commands(self):
+        for code in (0, 1):  # 1: the DONE is refused, so the wait is set again
+            with self.subTest(code=code), mock.patch.object(tc, "read_state", return_value={"waiting": "w.md"}), \
+                    mock.patch.object(tc.subprocess, "run",
+                                      side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                                          cmd, code if "set" in cmd else 0, "", "")) as run:
+                tc.end_task("/nowhere/.tempo/T-001")
+                calls = [c.args[0][2:4] for c in run.call_args_list]
+                self.assertEqual(calls, [["--no-import", "wait"], ["--no-import", "set"]]
+                                 + ([["--no-import", "wait"]] if code else []))
+
+    def test_its_fleet_commands(self):
+        with mock.patch.object(tc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            tc.fleet("status", "--json")
+        self.assertEqual(run.call_args.kwargs["env"]["TEMPO_NO_IMPORT"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()

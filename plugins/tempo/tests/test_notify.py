@@ -2000,5 +2000,12 @@ class Scope(Base):
         self.assertEqual({r["task"]: r["slack"] for r in json.loads("\n".join(out))["waits"]}["T-C"], "inline")
 
 
+class NoImport(unittest.TestCase):
+    def test_the_record_of_a_send_starts_no_import(self):
+        with mock.patch.object(N.subprocess, "run") as run:
+            N.record({"dir": "/nowhere/.tempo/T-001", "seq": 1, "st": {}}, "alert", "slack", "ok", None)
+        self.assertEqual(run.call_args.args[0][2:4], ["--no-import", "notified"])
+
+
 if __name__ == "__main__":
     unittest.main()
