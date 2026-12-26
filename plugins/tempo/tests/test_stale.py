@@ -56,6 +56,10 @@ def wrapped(args):
 
 
 tempo_stale.call_state = wrapped
+if cfg.get("move_fails"):
+    def busy(*a):
+        raise tempo_stale.tempo_state.StoreError("the database is busy")
+    tempo_stale.tempo_state._move = busy
 try:
     rc = tempo_stale.main(sys.argv[1:])
 finally:
@@ -546,6 +550,17 @@ class ArchiveTest(Base):
             self.assertFalse(self.tasks[tid].exists())
             self.assertTrue((self.repo / ".tempo" / "archive" / tid / ".archived").is_file())
         self.assertFalse({self.tdir("T-ws"), self.tdir("T-ws-api")} & set(self.registry()))
+
+    def test_a_busy_store_leaves_no_child_archived_without_its_parent(self):
+        self.drop_stale("T-ws")
+        r, _ = self.run_driven({"move_fails": True}, "archive", "--task", self.tdir("T-ws"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        for tid in ("T-ws", "T-ws-api"):
+            dest = self.repo / ".tempo" / "archive" / tid
+            self.assertIn(f"ARCHIVED repo/{'T-ws/' if tid != 'T-ws' else ''}{tid} -> {dest}", r.stdout)
+            self.assertTrue((dest / ".archived").is_file())
+        self.assertEqual(r.stdout.count("could not record the new place yet"), 2)
 
     def test_not_archived(self):
         self.run_cli("drop", "--guarded", self.tdir("T-dirty"))

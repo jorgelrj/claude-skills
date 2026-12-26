@@ -113,13 +113,17 @@ def archive_folder(repo, d):
     except (OSError, shutil.Error) as e:
         print(f"FAILED {d.name}: {e}")
         raise
-    tempo_state.read(dest)  # its Marker tells the store the new place
     try:
         (dest / STAMP).write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n",
                                   encoding="utf-8")
     except OSError as e:  # the folder is already in the archive
         print(f"FAILED {d.name}: moved to {dest} but not stamped: {e}")
         raise
+    try:
+        tempo_state.read(dest)  # its Marker tells the store the new place
+    except tempo_state.StoreError as e:  # the folder is archived all the same
+        print(f"WARN {d.name}: archived in {dest}, but the store could not record the new place yet ({e});"
+              " the next list records it")
     return dest
 
 
@@ -159,7 +163,8 @@ def linked_worktrees(repo):
 def newest_write(d):
     """Seconds since the epoch of the last activity of task folder d: the last write of its state, an event or a process
     row, or of a file in it. The Marker, the lock files and the folder's own time are no activity: an import writes and
-    deletes files there. A folder with none of these gives its own time."""
+    deletes files there. A folder with none of these gives its own time.
+    A procs.json that held no row is no activity either: the store has no process row to carry its time."""
     try:
         written = tempo_state.touched(d, procs=True)
     except tempo_state.NotThisFolder:  # a copy of a task's folder: its files say when it was written
@@ -184,7 +189,7 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
     """(verdict, reason) from the task's own state, before parent and child links.
     verdict is ELIGIBLE, ABANDONED or KEPT."""
     if s is None:
-        return "KEPT", "no readable state.json"
+        return "KEPT", "its state cannot be read"
     stage, status = s.get("stage"), s.get("status")
     unshipped = None  # the reason, when the task ended without shipping
     if status == "DROPPED":
@@ -230,6 +235,8 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
                     v, why = own_verdict(crepo, cd, load(cd), linked_worktrees(crepo), abandon_days, depth + 1)
                 except tempo_state.NotImported as e:
                     v, why = "KEPT", f"NOT IMPORTED: {e}"
+                except tempo_state.StoreError as e:
+                    v, why = "KEPT", f"its state cannot be read: {e}"
                 if RANK[v] > RANK[worst[0]]:
                     worst = (v, f"child {name} is {v.lower()}: {why}")
             return worst
@@ -243,39 +250,74 @@ def own_verdict(repo, d, s, worktrees, abandon_days=0, depth=0):
     return "KEPT", unshipped
 
 
+def cannot_be_read(folder):
+    """Whether a folder that is there has a state the store cannot give: then nothing says it has ended."""
+    if not folder.is_dir():
+        return False
+    try:
+        tempo_state.read(folder)
+    except tempo_state.StoreError:
+        return True
+    return False
+
+
 def sessions(repo, abandon_days=0, skipped=None):
     """[(id, dir, verdict, reason)] for every task folder under .tempo, sorted by id.
     verdict is ELIGIBLE, ABANDONED (only when abandon_days is above 0) or KEPT. A folder whose old files the store does
-    not know is no row: `skipped`, a dict, gets {name: NotImported}."""
+    not know is KEPT for its parent and slices and is no row: `skipped`, a dict, gets {name: NotImported}."""
     root = tempo(repo)
     if not root.is_dir():
         return []
     unread = []
     found = tempo_state.tasks(root.parent, unreadable=unread)
+    hidden = {d.name: e for d, e in unread if isinstance(e, tempo_state.NotImported)}
     if skipped is not None:
-        skipped.update({d.name: e for d, e in unread if isinstance(e, tempo_state.NotImported)})
-    unread = [(d, e) for d, e in unread if not isinstance(e, tempo_state.NotImported)]
+        skipped.update(hidden)
     states = {d.name: s for d, s in found} | {d.name: None for d, _ in unread}
     dirs = sorted(d for d, _ in found + unread)
     wts = linked_worktrees(repo)
     verdict = {d.name: own_verdict(repo, d, states[d.name], wts, abandon_days) for d in dirs}
-    parent_of = {}
+    links = set()  # (child, parent), both names of `verdict`
+
+    def known(folder):
+        """The name `folder` of this .tempo has in the groups, None for one that is no part of them."""
+        if folder.resolve().parent != root.resolve():
+            return None
+        if folder.name not in verdict and cannot_be_read(folder):  # such as a copy of a task's folder
+            verdict[folder.name], hidden[folder.name] = ("KEPT", "its state cannot be read"), None
+        return folder.name if folder.name in verdict else None
+
     for d in dirs:
-        p = (states[d.name] or {}).get("parent")
+        s = states[d.name]
+        if s is None:  # its own links cannot be read: a slice is named after its parent
+            slice_of = re.fullmatch(r"(.+)-s\d+", d.name)
+            if slice_of and known(root / slice_of.group(1)):
+                links.add((d.name, slice_of.group(1)))
+            continue
+        p = s.get("parent")
         if p:
             pp = Path(p) if Path(p).is_absolute() else Path(repo).resolve() / p
-            if pp.resolve().parent == root.resolve() and pp.name in verdict:
-                parent_of[d.name] = pp.name
+            name = known(pp)
+            if name:
+                links.add((d.name, name))
+            elif pp.resolve().parent != root.resolve() and cannot_be_read(pp):  # a workspace's, in another .tempo
+                verdict[d.name] = ("KEPT", f"parent {pp.name} is kept: its state cannot be read")
+        for ch in (s.get("children") or {}).values():
+            if ch.get("dropped") or not ch.get("folder"):
+                continue
+            name = known(Path(ch["folder"]))
+            if name and states.get(name) is None:
+                links.add((name, d.name))
     changed = True
     while changed:  # a parent and its slices take the worst verdict of the group: KEPT, then ABANDONED
         changed = False
-        for child, parent in parent_of.items():
+        for child, parent in sorted(links):
             for a, b, who in ((child, parent, f"parent {parent}"), (parent, child, f"child {child}")):
                 v = verdict[b][0]
                 if RANK[verdict[a][0]] < RANK[v]:
                     verdict[a] = (v, f"{who} is {v.lower()}")
                     changed = True
-    return [(d.name, d, *verdict[d.name]) for d in dirs]
+    return [(d.name, d, *verdict[d.name]) for d in dirs if d.name not in hidden]
 
 
 def sources(d):
@@ -468,6 +510,7 @@ def old_archives(repo, days, skipped):
 
 
 def cmd_archive(repo, days, delete):
+    tempo_state.require_import()  # an archived folder with old files is neither listed nor deleted before the import
     if days <= 0:
         print("ARCHIVE: PRUNING-OFF (distill.archive_days is 0)")
         if delete:

@@ -552,6 +552,95 @@ class HomeFolder(Base):
         self.assertEqual(tempo_state.read(home / ".tempo" / "archive" / "T-001")["task"], "T-001")
 
 
+class NotReadable(Base):
+    """A folder whose state the store cannot give stays in its group as KEPT: no parent or slice of it is cleared."""
+
+    def old(self, tid, root=None):
+        """A running task an older TEMPO wrote, which the store does not know."""
+        d = (root or self.root) / tid
+        d.mkdir(parents=True)
+        (d / "state.json").write_text(json.dumps({"task": tid, "stage": "BUILD", "status": "RUNNING"}), encoding="utf-8")
+        return d
+
+    def assert_kept(self, *ids):
+        kinds = self.kinds(1)
+        self.assertEqual({i: kinds[i] for i in ids}, {i: "KEPT" for i in ids})
+        for tid in ids:
+            code, out = self.run_cli("apply", "--task", tid, "--delete")
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"REFUSED {tid}: ", out)
+            self.assertTrue((self.root / tid).is_dir())
+
+    def test_a_slice_of_a_parent_that_is_not_imported(self):
+        self.task("T-002", parent="T-009")
+        self.task("T-002-s1", parent="T-002")
+        self.old("T-009")
+        self.assert_kept("T-002", "T-002-s1")
+        out = self.run_cli("list")[1]
+        self.assertIn("NOT IMPORTED: ", out)
+        self.assertNotIn("KEPT T-009", out)
+        self.assertNotIn("ELIGIBLE T-009", out)
+
+    def test_the_parent_and_other_slices_of_a_slice_that_is_not_imported(self):
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.task("T-001-s1", parent="T-001")
+        self.old("T-001-s2")
+        self.assert_kept("T-001", "T-001-s1")
+
+    def test_a_child_the_parent_lists_and_the_levels_above(self):
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.task("T-002", parent="T-001", pr="https://x/pull/2", pr_state="MERGED",
+                  children={"api": self.root / "API-7"})
+        self.old("API-7")
+        self.assert_kept("T-001", "T-002")
+
+    def test_a_parent_whose_state_cannot_be_read(self):
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        self.task("T-002", parent="T-001")
+        state_seed.break_state(self.root / "T-001")
+        self.assert_kept("T-002")
+        why = self.verdicts(1)["T-001"][1]
+        self.assertNotIn("state.json", why)
+        self.assertIn("cannot be read", why)
+
+    def test_a_copy_of_a_parent_and_a_parent_in_another_checkout(self):
+        first = self.task("T-009")
+        self.task("T-002", parent="T-007")
+        shutil.copytree(first, self.root / "T-007")
+        theirs = self.old("W-1", root=self.tmp / "ws" / ".tempo")
+        self.task("T-003", parent=theirs)
+        self.assert_kept("T-002", "T-003")
+
+    def test_a_workspace_child_that_is_not_imported_keeps_the_parent(self):
+        other = self.old("AV-1", root=self.tmp / "api" / ".tempo")
+        self.task("W-1", children={"api": other})
+        self.assertEqual(self.kinds(1)["W-1"], "KEPT")
+        self.assertIn("child api is kept: NOT IMPORTED: ", self.verdicts()["W-1"][1])
+
+
+class Archive(Base):
+    def test_a_store_that_cannot_record_the_place_loses_no_archive(self):
+        self.task("T-001", pr="https://x/pull/1", pr_state="MERGED")
+        with mock.patch.object(tempo_state, "_move", side_effect=tempo_state.StoreError("the database is busy")):
+            code, out = self.run_cli("apply", "--task", "T-001", "--archive")
+        dest = self.root / "archive" / "T-001"
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"ARCHIVED T-001 -> {dest.resolve()}", out)
+        self.assertIn("could not record the new place yet", out)
+        self.assertIn("the database is busy", out)
+        self.assertTrue((dest / td.STAMP).is_file())
+        self.assertEqual(tempo_state.tasks(self.repo), [])  # the next list records it
+        self.assertEqual(tempo_state.prune(write=False), [])
+        self.assertEqual(tempo_state.read(dest)["task"], "T-001")
+
+    def test_lock_files_are_no_activity(self):
+        d = self.task("T-001", stage="BUILD", status="FAILED")
+        self.age(d, 40)
+        for name in (".state.lock", ".procs.lock"):
+            (d / name).write_text("", encoding="utf-8")
+        self.assertEqual(td.idle_days(d), 40)
+
+
 class ArchivePrune(Base):
     def archive(self, tid, days):
         self.task(tid, pr=f"https://x/pull/{tid}", pr_state="MERGED", files=("decisions.md",))
