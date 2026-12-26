@@ -109,8 +109,11 @@ Load a plugin straight from the working tree, with no install:
 
 ```sh
 claude --plugin-dir plugins/atlassian-multi
-claude --plugin-dir plugins/tempo
+TEMPO_CACHE=<scratch folder> claude --plugin-dir plugins/tempo
 ```
+
+TEMPO needs `TEMPO_CACHE` here: a checkout is refused this machine's store
+([why](plugins/tempo/docs/install.md#load-from-a-checkout)).
 
 Unreleased work is tested this way, from a checkout of `develop` (or of a
 branch off it); nothing publishes `develop` to installed copies.
