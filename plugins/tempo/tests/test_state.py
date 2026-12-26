@@ -1387,7 +1387,8 @@ class Claim(Base):
                 rows = self.rows()
                 for label, uid in self.markers().items():
                     self.assertEqual(rows[uid]["label"], label)
-                    self.assertTrue(rows[uid]["marked_at"])
+                for label in (f"AV-{n}", free):  # the claims that ran to their end
+                    self.assertTrue(rows[self.markers()[label]]["marked_at"], label)
 
     def test_a_folder_made_between_the_row_and_the_folder_is_passed_over(self):
         code = ("import sys, pathlib\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
