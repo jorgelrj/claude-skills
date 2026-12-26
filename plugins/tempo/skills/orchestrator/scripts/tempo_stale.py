@@ -652,7 +652,10 @@ def cmd_revive(a):
     rc = 0
     named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
     for d in named:
-        load(d)  # a folder that is not imported ends the command before anything changes
+        st = load(d) or {}  # a folder that is not imported ends the command before anything changes
+        if st.get("status") == "DROPPED":
+            for k in (st.get("dropped") or {}).get("children") or []:
+                load(Path(k).resolve())
     for d in named:
         st = load(d)
         pre = f"{pname(d)}/{d.name}"

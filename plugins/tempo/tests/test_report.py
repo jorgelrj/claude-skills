@@ -265,6 +265,43 @@ class Snapshot(ReportBase):
         self.assertNotIn("Globex", out)
 
 
+class UnreadableState(ReportBase):
+    """A task whose state the store cannot give is the one to report: its files go, and the report says what is left out."""
+
+    def file(self, task, *extra):
+        body = self.tmp / "body.md"
+        body.write_text("x", encoding="utf-8")
+        home = self.tmp / "home"
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}  # the snapshot lands in the cache under HOME
+        return subprocess.run([sys.executable, str(SCRIPT), "file", "--title", "t", "--body-file", str(body), "--repo",
+                               str(self.repo), "--target", "a/b", "--snapshot", str(task), "--review", *extra],
+                              capture_output=True, text=True, env=env)
+
+    def check(self, task, why):
+        r = self.file(task)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)  # it went as far as the review of the body
+        self.assertRegex(r.stdout, r"(?m)^SNAPSHOT: state and events left out: .*" + why)
+        self.assertIn("state and events left out: ", r.stdout.split("REVIEW:", 1)[1])
+        self.assertNotIn(str(self.tmp), r.stdout.split("REVIEW:", 1)[1])
+        dest = Path(r.stdout.split("SNAPSHOT: ", 2)[2].split(" (")[0])
+        self.assertTrue((dest / "task.md").is_file())
+        self.assertFalse((dest / "state.json").exists() or (dest / "events.jsonl").exists())
+
+    def test_a_copy_of_a_task_folder(self):
+        task = self.repo / ".tempo" / "T-001"
+        (task / "task.md").write_text("x", encoding="utf-8")
+        copy = self.repo / ".tempo" / "T-005"
+        shutil.copytree(task, copy)
+        self.check(copy, "copy")
+
+    def test_a_stored_value_that_cannot_be_read(self):
+        task = self.repo / ".tempo" / "T-001"
+        (task / "task.md").write_text("x", encoding="utf-8")
+        state_seed.break_state(task)
+        self.check(task, "cannot be read")
+
+
 class HomeFolder(unittest.TestCase):
     """~/.tempo holds the store: it is a task root only when it holds a task or a config too."""
 
@@ -286,6 +323,10 @@ class HomeFolder(unittest.TestCase):
                            text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("No `.tempo/` folder found", r.stdout)
+
+    def test_a_folder_that_cannot_be_listed_counts_as_one(self):
+        with mock.patch.object(Path, "iterdir", side_effect=OSError("no access")):
+            self.assertEqual(tempo_report.find_tempo_root(self.plain), self.home / ".tempo")
 
     def test_a_home_with_a_task_or_a_config_is_one(self):
         for name in ("T-001/", "config.yaml", "workspace.yaml"):

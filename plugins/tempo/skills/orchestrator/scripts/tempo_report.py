@@ -373,9 +373,18 @@ def cmd_context(a):
     return 0
 
 
-def snapshot(task, stamp):
-    """Copy the task folder, without its Marker, and write its state and events beside the files."""
-    state = tempo_state.read(task)  # before anything is made: a task that is not imported ends the command
+def snapshot(task, stamp, left=None):
+    """Copy the task folder, without its Marker, and write its state and events beside the files. When the store cannot
+    give them, the files are copied all the same and `left`, a list, gets the error."""
+    try:  # before anything is made: a task that is not imported ends the command
+        state = tempo_state.read(task)
+        events = [] if state is None else tempo_state.events(task)
+    except tempo_state.NotImported:
+        raise
+    except tempo_state.StoreError as e:
+        state, events = None, []
+        if left is not None:
+            left.append(e)
     dest = REPORTS / stamp / Path(task).name
     dest.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -391,7 +400,7 @@ def snapshot(task, stamp):
     if state is not None:
         (dest / "state.json").write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         (dest / "events.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n"
-                                                   for e in tempo_state.events(task)), encoding="utf-8")
+                                                   for e in events), encoding="utf-8")
         copied += 2
     return dest, copied
 
@@ -425,7 +434,12 @@ def cmd_file(a):
         print("ERROR: no target repo: pass --target OWNER/NAME or set TEMPO_REPORT_REPO", file=sys.stderr)
         return 1
     if a.snapshot:
-        tempo_state.read(a.snapshot)  # a task that is not imported ends the command, a dry run too
+        try:
+            tempo_state.read(a.snapshot)  # a task that is not imported ends the command, a dry run too
+        except tempo_state.NotImported:
+            raise
+        except tempo_state.StoreError:  # this is the task to report: the snapshot says what it leaves out
+            pass
     body = Path(a.body_file).read_text(encoding="utf-8")
     vis = repo_visibility(repo)
     public = vis not in ("PRIVATE", "INTERNAL")
@@ -451,10 +465,18 @@ def cmd_file(a):
     if a.snapshot and a.dry_run:
         print(f"DRY RUN: would copy {a.snapshot} to {REPORTS / stamp}")
     elif a.snapshot:
-        dest, n = snapshot(Path(a.snapshot), stamp)
+        left = []
+        dest, n = snapshot(Path(a.snapshot), stamp, left)
         name = dest.name if LOCAL_ID.match(dest.name) else "<task>"
         where = f"~/.cache/tempo/reports/{stamp}/{name}" if public else str(dest)
         body += f"\n\n- Snapshot of the task folder ({n} files, worktrees left out): `{where}` on this machine\n"
+        for e in left:
+            print(f"SNAPSHOT: state and events left out: {e}")
+            why = str(e)
+            if public:  # the error can name folders
+                why = ("it is a copy of a task's folder" if isinstance(e, tempo_state.NotThisFolder)
+                       else "the store could not read them")
+            body += f"- The snapshot has state and events left out: {why}\n"
         print(f"SNAPSHOT: {dest} ({n} files)")
         if public and not scrub(body):
             return 1

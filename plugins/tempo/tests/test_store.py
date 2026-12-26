@@ -672,11 +672,27 @@ class NotImported(NotImportedScripts):
         for verb, more in (("drop", ["--why", "x", "--offline"]), ("archive", ["--offline"]), ("revive", [])):
             self.given(late, "tempo_stale.py", verb, "--task", late, *more)
 
+    def test_stale_checks_every_named_folder_before_it_changes_one(self):
+        late = self.late_folder()
+        tempo_state.change(self.task, lambda st: st.update(status="DROPPED"))
+        self.given(late, "tempo_stale.py", "archive", "--task", self.task, "--task", late, "--offline")
+        self.assertTrue(self.task.is_dir())
+
+    def test_stale_revives_nothing_beside_a_child_that_is_not_imported(self):
+        late = self.late_folder()
+        other = self.made(self.repo / ".tempo" / "T-002", status="DROPPED")
+        tempo_state.change(self.task, lambda st: st.update(
+            status="DROPPED", dropped={"why": "x", "children": [str(late), str(other)]}))
+        self.given(late, "tempo_stale.py", "revive", "--task", self.task)
+        self.assertEqual([tempo_state.read(d)["status"] for d in (self.task, other)], ["DROPPED", "DROPPED"])
+
     def test_distill(self):
         self.waiting(("tempo_distill.py", "list", "--repo", self.repo),
                      ("tempo_distill.py", "list", "--json", "--repo", self.repo),
                      ("tempo_distill.py", "apply", "--task", "T-001", "--delete", "--repo", self.repo),
-                     ("tempo_distill.py", "due", "--threshold", "1", "--repo", self.repo))
+                     ("tempo_distill.py", "due", "--threshold", "1", "--repo", self.repo),
+                     ("tempo_distill.py", "archive", "--days", "30", "--repo", self.repo),
+                     ("tempo_distill.py", "archive", "--days", "30", "--delete", "T-002", "--repo", self.repo))
         late = self.late_folder()
         self.assertIn("T-001", self.listed(late, "tempo_distill.py", "list", "--repo", self.repo))
         out = self.listed(late, "tempo_distill.py", "list", "--json", "--repo", self.repo)
