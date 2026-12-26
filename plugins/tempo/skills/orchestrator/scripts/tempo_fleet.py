@@ -2352,7 +2352,7 @@ def no_answer(rec, e):
         return poll_seconds(rec)
     if rec["status"] in statuses and quiet > stall:
         if held:
-            old = Path(e.path).name == "state.json"
+            old = Path(e.path).suffix == ".json"  # a file of the old kind, else the task folder
             what, fix = (e.path, "fix or remove that file") if old else (f"the state of the task in {e.path}",
                                                                         "see what `show` says of it")
             why = (f"quiet for {int(stall // 60)} min and {what} cannot be read, so the worker is not ended; "
