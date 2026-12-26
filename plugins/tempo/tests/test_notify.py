@@ -1265,8 +1265,6 @@ class Session(Base):
         side, middle = "campaign" if side == "campaigns" else side, name[len("watcher."):-len(".state")]
         state_seed.seed_record("watcher", f"{side}:{middle}" if middle else side,
                                {k: v for k, v in m.items() if v is not None}, cache=self.cache)
-        if side == "campaign":
-            return self.cache / rel
         key = f"{side}:{middle}" if middle else side  # a row of the store: `unlink` is its removal
         return types.SimpleNamespace(unlink=lambda: state_seed.drop_record("watcher", key, cache=self.cache))
 

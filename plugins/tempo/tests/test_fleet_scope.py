@@ -567,7 +567,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
             return f
 
         def campaign_rec():
-            return json.loads((self.tmp / "cache" / "campaigns" / "camp-1" / "campaign.json").read_text())
+            return state_seed.read_record("campaign", "camp-1", cache=self.tmp / "cache")
 
         def end_campaign():
             pid = campaign_rec().get("supervisor_pid")

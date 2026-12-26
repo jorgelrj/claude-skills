@@ -547,12 +547,8 @@ def watched(d, st, limit, campaigns):
         rec = None
     ids = _nodes_of(campaigns, d, st, rec)
     if ids:
-        def memory(key):
-            try:
-                return tempo_state.record("watcher", key)
-            except tempo_state.BadRecord:  # one that cannot be read counts as none
-                return None
-        return any(_alive(memory(k), limit) for k in ["campaign", *(f"campaign:{i}" for i in ids)])
+        memories = tempo_state.records("watcher", "campaign", unreadable=[])  # one that cannot be read counts as none
+        return any(_alive(memories.get(k), limit) for k in ["campaign", *(f"campaign:{i}" for i in ids)])
     if not rec:
         return False
     theirs = rec.get("repo_id") or (_common_dir(rec["repo"]) if rec.get("repo") else None)

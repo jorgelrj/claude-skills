@@ -112,20 +112,11 @@ def drop_record(kind, key=None, cache=None):
     """The record is gone, as after an unlink; without `key`, every record of the kind."""
     with _in(cache):
         spec = tempo_state.KINDS[kind]
-        sides = [spec.group] if spec.group else ["fleet", "campaign"]
-        if sides[0] in tempo_state.STORE_GROUPS:
-            with _store().write() as db:
-                if key is None:
-                    db.run(f"DELETE FROM {spec.table}")
-                else:
-                    tempo_state._delete(db, spec.table, tempo_state._where(kind, key))
-            return
-        if kind == "ledger":
-            (tempo_procs.HOME_CACHE / "fleet" / "ledger.tsv").unlink(missing_ok=True)
-            return
-        keys = [key] if key is not None else [k for side in sides for k, _ in tempo_state._record_keys(kind, side)]
-        for k in keys:
-            tempo_state._record_path(kind, k).unlink(missing_ok=True)
+        with _store().write() as db:
+            if key is None:
+                db.run(f"DELETE FROM {spec.table}")
+            else:
+                tempo_state._delete(db, spec.table, tempo_state._where(kind, key))
 
 
 def read_record(kind, key, cache=None):

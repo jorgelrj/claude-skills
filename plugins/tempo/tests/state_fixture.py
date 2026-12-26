@@ -7,7 +7,8 @@
                                                    T-003 with a state.md only. --live-session: a process that reads as
                                                    a Claude session, listed by a sessions file; it ends by itself. Two fleet records
                                                    as 0.53.1 wrote them, AV-1 (DONE) and AV-2 (WAITING), and a usage
-                                                   reading. --live-supervisor: a process that reads as AV-2's
+                                                   reading, and a paused campaign camp-1 of three nodes.
+                                                   --live-supervisor: a process that reads as AV-2's
                                                    `_supervise`, named in its record; it ends by itself
     state_fixture.py make <F> [--home] [--empty]   a git repo <F>/repo with two tasks, and the `export` lines to set.
                                                    --home: <F> is HOME and the store is its ~/.tempo (no TEMPO_CACHE).
@@ -219,6 +220,34 @@ def old_fleet(a, root):
     (cache_folder() / "usage.json").write_text(json.dumps(usage), encoding="utf-8")
 
 
+OLD_CAMPAIGN = """import json, sys
+sys.path.insert(0, sys.argv[1])
+import tempo_campaign as c
+repo, plan_path = sys.argv[2], sys.argv[3]
+plan = json.load(open(plan_path))
+settings = c.merge_settings({})
+rec = c.new_record(plan, plan_path, repo, settings, 3, c.analyze(plan, settings))
+rec.update(state="PAUSED", reason="paused by you")
+c._save(rec)
+"""
+
+
+def old_campaign(root):
+    """A paused campaign of three nodes, its record written by 0.53.1's own script."""
+    folder = root / "repo" / ".tempo" / "campaigns" / "camp-1"
+    folder.mkdir(parents=True)
+    nodes = [{"id": nid, "key": key, "ticket": None, "title": title, "flow": "feature", "lane": "S", "heavy": False,
+              "request": title, "decided": [], "questions": []}
+             for nid, key, title in (("A", "AV-3", "Show the total"), ("B", "AV-4", "Keep the sort order"),
+                                     ("C", "AV-5", "Name the failed file"))]
+    plan = {"version": 1, "id": "camp-1", "title": "A batch of three", "repo": str(root / "repo"),
+            "source": {"kind": "pasted", "ref": None}, "backend": None, "nodes": nodes,
+            "edges": [{"from": "A", "to": "B", "kind": "after-pr", "source": "explicit"}]}
+    (folder / "plan.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
+    subprocess.run([sys.executable, "-c", OLD_CAMPAIGN, str(old_scripts(root)), str(root / "repo"),
+                    str(folder / "plan.json")], check=True, cwd=str(root / "repo"))
+
+
 def old_make(a, root):
     """Three tasks and what lies around them, written by 0.53.1, and no store."""
     tempo = root / "repo" / ".tempo"
@@ -241,6 +270,7 @@ def old_make(a, root):
         (cache / path).write_text(text, encoding="utf-8")
     drop_sessions()
     old_fleet(a, root)
+    old_campaign(root)
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait()
     session_file(ended.pid, [one])

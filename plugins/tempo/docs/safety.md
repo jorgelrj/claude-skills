@@ -64,25 +64,26 @@ Each builder works in its own git worktree under `git.worktree_root` (default `.
 - **gh.** Sign in with `gh auth login` on every machine that runs TEMPO. Without it there is no PR, no CI-WAIT, no QA comment and no duplicate check.
 - **Draft PRs.** PRs open as draft by default (`pr.draft: true`). Keep that on a repo that auto-merges a ready PR once its checks pass, or a PR could merge before you read it.
 - **Cost.** Each task runs many agents, several on Opus (architect, reviewers, verifier, QA). An L task can take an hour or more of agent time.
-- **Local data.** A task's documents stay in `.tempo/` in your repo. Its state is in the store, one SQLite file for the whole machine: `~/.tempo/tempo.db` (on Windows `%USERPROFILE%\.tempo\tempo.db`), for your user alone, with a `.gitignore` beside it. The records of the fleet, its ledger and the usage readings are in the store too. Records of campaigns, alerts and test runs are still files in `~/.cache/tempo/`.
+- **Local data.** A task's documents stay in `.tempo/` in your repo. Its state is in the store, one SQLite file for the whole machine: `~/.tempo/tempo.db` (on Windows `%USERPROFILE%\.tempo\tempo.db`), for your user alone, with a `.gitignore` beside it. The records of the fleet, its ledger, the usage readings and the records of campaigns are in the store too. Records of alerts and test runs are still files in `~/.cache/tempo/`.
 - **The store's place.** Keep it on a local disk, never on a network share or a cloud-synced folder: SQLite's write-ahead log is not safe there.
 - **Other tools.** Do not open the live store with another SQLite tool: one with an affected SQLite can damage it. Write a copy with `db export` ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and read that.
 - **Fleet workers skip permission prompts.** `/tempo:fleet` starts each worker with `--permission-mode bypassPermissions` by default, so a worker can run any tool and command a session could, in its checkout and outside it, with nobody watching. The guard hooks above still apply, and the task still never merges, pushes only its task branch and opens a draft PR by default. Set `fleet.permission_mode: acceptEdits` or `default` to keep the prompts ([fleet.md](fleet.md#permission-mode)).
 
 ### Switching from 0.53.1 or earlier
 
-Older TEMPO kept each task's state, and the fleet's records, in files. The first task, fleet or campaign command of this version imports them into the store. Then it **deletes** them:
+Older TEMPO kept each task's state, and the records of the fleet and of campaigns, in files. The first task, fleet or campaign command of this version imports them into the store. Then it **deletes** them:
 
 - imported from each task folder, archived ones too: `state.json`, `state.md`, `events.jsonl`, `procs.json`, `.claim`, `.state.lock` and `.procs.lock`;
 - `.tempo/.claim.lock`;
 - under `~/.cache/tempo/`: the records in `tasks/` and `sessions/`;
 - under `~/.cache/tempo/`, the fleet's: `fleet/*.json`, `fleet/*.lock`, `fleet/ledger.tsv`, `fleet/usd/`, `fleet/watcher*.state`, `usage.json` and `usage.lock`. The fleet's logs and claims stay.
+- under `~/.cache/tempo/`, the campaigns': `campaigns/<ID>/campaign.json`, `campaigns/<ID>/*.lock`, `campaigns/watch*.lock` and `campaigns/watcher*.state`. The supervisor logs, summaries and claims stay.
 
-The import waits while an older fleet supervisor or watcher runs, and names each one with how to end it.
+The import waits while an older fleet or campaign supervisor or watcher runs, and names each one with how to end it.
 
 Your documents stay. Each task folder gets a `.task` file that names it in the store.
 
-**The Backup.** Before it deletes anything, the import saves those files, and `notify/runner.json` as it was, in `tempo.db.import-tasks-<YYYYMMDD>-<digest>.tar.gz` in the store's folder (the fleet's files in one of their own, `tempo.db.import-fleet-<YYYYMMDD>-<digest>.tar.gz`), and checks it. When the Backup cannot be written and checked, nothing is imported or deleted. A Backup holds your requests, decisions and command lines: it is private data. TEMPO never deletes, moves or changes one; deleting it is yours to do. `db status` names each one.
+**The Backup.** Before it deletes anything, the import saves those files, and `notify/runner.json` as it was, in `tempo.db.import-tasks-<YYYYMMDD>-<digest>.tar.gz` in the store's folder (the fleet's files in one of their own, `tempo.db.import-fleet-<YYYYMMDD>-<digest>.tar.gz`, and the campaigns' in `tempo.db.import-campaign-<YYYYMMDD>-<digest>.tar.gz`), and checks it. When the Backup cannot be written and checked, nothing is imported or deleted. A Backup holds your requests, decisions and command lines: it is private data. TEMPO never deletes, moves or changes one; deleting it is yours to do. `db status` names each one.
 
 A `state.json`, `events.jsonl` or `procs.json` that cannot be read or parsed is not deleted: nothing of its folder is imported, the import names it with `SKIPPED:` and `db status` lists it. A line of `events.jsonl` that is not an event is different: the import names it with `SKIPPED:` and imports the rest, the file is deleted, and the line stays in the Backup.
 

@@ -35,11 +35,9 @@ import tempo_procs
 import tempo_state
 from tempo_db import StoreError
 
-GROUPS = ("tasks", "fleet")  # the groups this version imports, in the order of the import
+GROUPS = ("tasks", "fleet", "campaign")  # the groups this version imports, in the order of the import
 # the files under the cache of the groups that are not in GROUPS yet: only to name them, never to read or delete them
 LATER = {
-    "campaign": ("campaigns/*/campaign.json", "campaigns/*/*.lock", "campaigns/watch*.lock",
-                 "campaigns/watcher*.state"),
     "notify": ("notify/waits/*", "notify/digest.json", "notify/held.json", "notify/digest.lock"),
     "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
 }
@@ -686,7 +684,67 @@ def _fleet_holders(cache, table):
     return found
 
 
-CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fleet_holders)}
+def _campaign_folders(cache):
+    """The folders campaigns/<ID>/ of the cache: the watcher's files lie beside them."""
+    top = cache / "campaigns"
+    return [top / name for name in _names(top) if not name.startswith(".") and os.path.isdir(top / name)]
+
+
+def _watchers(folder):
+    return [folder / name for name in _names(folder) if _WATCHER.fullmatch(name)]
+
+
+def _campaign_files(cache):
+    records = [path for path in (folder / "campaign.json" for folder in _campaign_folders(cache))
+               if _is_file_there(path)]
+    return [*records, *_watchers(cache / "campaigns")]
+
+
+def _campaign_locks(cache):
+    """The locks of each campaign and of the watchers; a claims file's lock is not of this group."""
+    locks = [path for folder in _campaign_folders(cache) for path in _visible(folder, ".lock")
+             if not path.name.startswith("claims.")]
+    return [*locks, *(p for p in _visible(cache / "campaigns", ".lock") if p.name.startswith("watch"))]
+
+
+def _campaign_rows(path, data):
+    watcher = _WATCHER.fullmatch(path.name)
+    if watcher:
+        return [("watcher", f"campaign:{watcher.group(1)}" if watcher.group(1) else "campaign", _object(data))]
+    value = _object(data)
+    nodes = value.get("nodes")
+    for node in nodes.values() if isinstance(nodes, dict) else ():
+        if isinstance(node, dict) and isinstance(node.get("task_dir"), str) and "\0" in node["task_dir"]:
+            raise ValueError("it names a folder with a NUL character")
+    return [("campaign", path.parent.name, value)]
+
+
+def _campaign_holders(cache, table):
+    """The supervisors and watchers of an older campaign that run."""
+    try:
+        files = _campaign_files(cache)
+    except OSError:  # the import does not run either: the folder is named where it is listed
+        return []
+    found = []
+    for path in files:
+        watcher = _WATCHER.fullmatch(path.name)
+        value = _read_object(path) or {}
+        pid = value.get("pid" if watcher else "supervisor_pid")
+        if type(pid) is not int or pid not in table:
+            continue
+        cid = path.parent.name
+        if watcher:
+            beat = value.get("beat")
+            if isinstance(beat, (int, float)) and time.time() - beat <= FRESH:
+                found.append((pid, f"campaign watcher ({_shown(path.name)})", _kill(pid)))
+        elif re.search(rf'_supervise"?\s+"?{re.escape(cid)}"?(?:\s|$)', table[pid]["command"]):
+            found.append((pid, f"campaign supervisor of {_shown(cid)}",
+                          f"{_kill(pid)}, then `tempo_campaign.py repair {_shown(cid)}`"))
+    return found
+
+
+CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fleet_holders),
+                "campaign": CacheGroup(_campaign_files, _campaign_locks, _campaign_rows, _campaign_holders)}
 
 
 def _unimported(imported):

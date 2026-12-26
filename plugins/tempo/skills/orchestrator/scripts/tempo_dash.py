@@ -546,8 +546,10 @@ CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
 
 def campaigns_body(hours=24):
     """The body of /api/campaigns and `campaigns --json`: tempo_campaign.status_body, which reads only its registry.
-    A missing or broken tempo_campaign gives no campaign and the reason, never an exception."""
+    A missing or broken tempo_campaign gives no campaign and the reason, never an exception; records that are not
+    imported are such a reason, never an empty list."""
     try:
+        tempo_state.require_import("tasks", "fleet", "campaign")
         import tempo_campaign
         return tempo_campaign.status_body(hours=hours)
     except Exception as e:  # noqa: BLE001 - the page and the panel must keep their task view
@@ -802,12 +804,15 @@ def main(argv=None):
     if a.only_roots and not a.root:
         sys.exit("tempo_dash: --only-roots needs --root")
     if a.cmd == "campaigns":
-        if a.json:
-            print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
-            return 0
-        out, code = campaigns_text(a.hours)
-        print(out)
-        return code
+        def show():
+            tempo_state.require_import("tasks", "fleet", "campaign")  # before any line: exit 4, never an empty list
+            if a.json:
+                print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
+                return 0
+            out, code = campaigns_text(a.hours)
+            print(out)
+            return code
+        return tempo_state.not_imported_exit(show)
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
         try:

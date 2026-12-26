@@ -1729,7 +1729,7 @@ def live_session(folders):
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
-STORE_GROUPS = {"tasks", "fleet"}  # the import groups whose access functions use the store
+STORE_GROUPS = {"tasks", "fleet", "campaign"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
@@ -3082,15 +3082,11 @@ def _gate(kind, key):
     return spec, group
 
 
-def _files(kind, group):
-    """Whether the kind's records of `group` are read from the old files. Raises for a group that is not switched and
-    whose kind has no old side."""
-    if not _old(group):
-        require_import(group)  # while its old files wait, no row is read
-        return False
-    if kind not in _FILE_KINDS:
-        _store(group)
-    return True
+def _use(group):
+    """Before a record of `group` is read or written: raises while the group's old files wait for their import, and for
+    a group whose records are not in the store yet."""
+    require_import(group)  # while its old files wait, no row is read
+    _store(group)
 
 
 def _where(kind, key):
@@ -3421,31 +3417,26 @@ def records(kind, prefix="", unreadable=None):
     spec = _kind(kind)
     sides = [spec.group] if spec.group else \
         [side for side in ("fleet", "campaign") if side.startswith(prefix) or prefix.startswith(side)]
-    old = [side for side in sides if _files(kind, side)]
-    found = {}
-    for side in old:
-        found.update(_file_records(kind, side, prefix, unreadable))
-    if len(old) < len(sides):
-        switched, bad = [side for side in sides if side not in old], []
-        with _backend().read() as db:
-            rows = _rows_of(db, kind, unreadable=bad)
-        broken = [key for key, _ in bad]
-        found.update((key, rec) for key, _, rec in rows
-                     if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old))
-        bad = [(key, e) for key, e in bad
-               if key.startswith(prefix) and (spec.group or key.split(":", 1)[0] not in old)]
-        bad += _left_keys(kind, switched, prefix, rows, broken)
-        if bad:
-            if unreadable is None:
-                raise bad[0][1]
-            unreadable.extend(bad)
+    for side in sides:
+        _use(side)
+    if not sides:
+        return {}
+    bad = []
+    with _backend().read() as db:
+        rows = _rows_of(db, kind, unreadable=bad)
+    broken = [key for key, _ in bad]
+    found = {key: rec for key, _, rec in rows if key.startswith(prefix)}
+    bad = [(key, e) for key, e in bad if key.startswith(prefix)] + _left_keys(kind, sides, prefix, rows, broken)
+    if bad:
+        if unreadable is None:
+            raise bad[0][1]
+        unreadable.extend(bad)
     return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
 
 
 def record(kind, key):
     _, group = _gate(kind, key)
-    if _files(kind, group):
-        return _file_record(kind, key)
+    _use(group)
     where = _where(kind, key)
     if where is not None:
         with _backend().read() as db:
@@ -3471,8 +3462,7 @@ def change_record(kind, key, fn):
     """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
     campaign, ledger or held record gives None without a call of fn; any other one is made."""
     spec, group = _gate(kind, key)
-    if _files(kind, group):
-        return _file_change_record(kind, key, fn)
+    _use(group)
     where = _where(kind, key)
     if where is None:
         if kind == "wait" or spec.missing == "none":
@@ -3506,9 +3496,7 @@ def new_record(kind, key, rec):
     if kind not in _OWN_ROWS:
         raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
     new = json.loads(_json(rec))
-    if _files(kind, group):
-        _file_write_record(kind, key, new)
-        return new
+    _use(group)
     _count_moves(kind, {}, new)
     with _backend().write() as db:
         rows = _rows_of(db, kind, _where(kind, key))
@@ -3525,7 +3513,7 @@ def add_record(kind, rec):
     spec = _kind(kind)
     if kind not in _NUMBERED:
         raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
-    _files(kind, spec.group)  # no old side: a group that is not switched raises
+    _use(spec.group)
     with _backend().write() as db:
         last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
         number = 1 if last is None else last + 1
@@ -3538,8 +3526,7 @@ def forget_record(kind, key):
     spec, group = _gate(kind, key)
     if kind in _OWN_ROWS or kind == "ledger":
         raise ValueError(f"a {kind} record is not deleted")
-    if _files(kind, group):
-        return _file_forget_record(kind, key)
+    _use(group)
     where = _where(kind, key)
     if where is None:
         return False
@@ -3551,9 +3538,6 @@ def forget_record(kind, key):
 #
 # Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
 # call.
-
-_FILE_KINDS = ("campaign", "watcher")  # the kinds another script, or a test, reads
-
 
 def _state_text(state):
     return json.dumps(state, indent=2, ensure_ascii=False) + "\n"
@@ -3581,7 +3565,7 @@ def _open_within(path, folder):
     return fd, info.st_mtime
 
 
-# ---------- the old files: records ----------
+# ---------- the old files of records: only their paths, for what is left behind ----------
 
 def _record_folder(side):
     return tempo_procs.HOME_CACHE / ("campaigns" if side == "campaign" else "fleet")
@@ -3594,95 +3578,6 @@ def _record_path(kind, key):
         return _record_folder("campaign") / key / "campaign.json"
     side, _, middle = key.partition(":")  # a watcher
     return _record_folder(side) / (f"watcher.{middle}.state" if middle else "watcher.state")
-
-
-def _record_value(path):
-    """The object the file holds, None when there is no file. Raises BadRecord when it cannot be read."""
-    try:
-        text = tempo_os.read_text(path)
-        if text is None:
-            return None
-        rec = json.loads(text)
-        if not isinstance(rec, dict):
-            raise TypeError(f"{type(rec).__name__}, not an object")
-    except tempo_os.Unreadable as e:
-        raise BadRecord(str(e)) from (e.__cause__ or e)
-    except (ValueError, TypeError) as e:
-        raise BadRecord(f"{path}: {e}") from e
-    return rec
-
-
-def _record_keys(kind, side):
-    """[(key, file)] of a kind's records on one side."""
-    folder = _record_folder(side)
-    if kind == "campaign":
-        return [(f.parent.name, f) for f in folder.glob("*/campaign.json")]
-    out = [(side, folder / "watcher.state")] if (folder / "watcher.state").exists() else []
-    return out + [(f"{side}:{f.name[len('watcher.'):-len('.state')]}", f) for f in folder.glob("watcher.*.state")
-                  if f.name != "watcher.state"]
-
-
-def _file_records(kind, side, prefix, unreadable):
-    found = {}
-    for key, path in sorted(_record_keys(kind, side)):
-        if not key.startswith(prefix):
-            continue
-        try:
-            rec = _record_value(path)
-        except BadRecord as e:
-            if unreadable is None:
-                raise
-            unreadable.append((key, e))
-            continue
-        if rec is not None:
-            found[key] = rec
-    return found
-
-
-def _file_record(kind, key):
-    return _record_value(_record_path(kind, key))
-
-
-def _file_write_record(kind, key, rec):
-    path = _record_path(kind, key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(rec) if kind == "watcher" else json.dumps(rec, indent=1, sort_keys=True)
-    _replace_file(path, text)
-
-
-@contextlib.contextmanager
-def _record_lock(kind, key):
-    """The lock file the record's own script holds from a read to its write; a watcher memory has none."""
-    if kind == "watcher":
-        yield
-        return
-    path = _record_folder("campaign") / key / "campaign.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+", encoding="utf-8") as f:
-        tempo_os.lock(f)
-        yield
-
-
-def _file_change_record(kind, key, fn):
-    if kind in _OWN_ROWS and _file_record(kind, key) is None:  # nothing to lock, and no folder is made
-        return None
-    with _record_lock(kind, key):
-        old = _file_record(kind, key)
-        if old is None and KINDS[kind].missing == "none":
-            return None
-        rec = json.loads(_json(old or {}))
-        if fn(rec) is False:
-            return old
-        _file_write_record(kind, key, rec)
-    return rec
-
-
-def _file_forget_record(kind, key):
-    try:
-        _record_path(kind, key).unlink()
-    except FileNotFoundError:
-        return False
-    return True
 
 
 # ---------- leases ----------

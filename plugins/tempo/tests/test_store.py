@@ -201,24 +201,21 @@ class Gate(Case):
                      lambda: tempo_state.records("wait"), lambda: tempo_state.add_record("held", {}),
                      lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
                      lambda: tempo_state.change_record("claims", "fleet:K-1.aa/7", lambda rec: None),
-                     lambda: tempo_state.leased("heavy:0"), lambda: tempo_state.lease("hold:x:1").__enter__()):
+                     lambda: tempo_state.leased("heavy:0"), lambda: tempo_state.lease("hold:x:1").__enter__(),
+                     lambda: tempo_state.records("campaign"), lambda: tempo_state.record("watcher", "campaign")):
             with self.assertRaises(NotImplementedError):
                 call()
-        # the records of the others answer from the old files
-        self.assertEqual(tempo_state.records("campaign"), {})
-        self.assertIsNone(tempo_state.record("watcher", "campaign"))
         self.assertFalse(Path(tempo_db.location()["location"]).exists())
 
     def test_watchers_of_one_side_need_only_that_group(self):
         self.switch({"fleet"})
         self.assertEqual(tempo_state.records("watcher", "fleet"), {})
-        self.assertEqual(tempo_state.records("watcher"), {})
+        with self.assertRaises(NotImplementedError):  # it would answer for the campaign's side too
+            tempo_state.records("watcher")
+        self.switch({"fleet", "campaign"})
         tempo_state.change_record("watcher", "fleet:aa", lambda rec: rec.update(pid=1))
-        old = self.tmp / "cache" / "campaigns"
-        old.mkdir(parents=True)
-        (old / "watcher.c.state").write_text('{"pid": 2}', encoding="utf-8")
-        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"):
-            found = tempo_state.records("watcher")
+        tempo_state.change_record("watcher", "campaign:c", lambda rec: rec.update(pid=2))
+        found = tempo_state.records("watcher")
         self.assertEqual({key: rec["pid"] for key, rec in found.items()}, {"campaign:c": 2, "fleet:aa": 1})
 
     def test_the_errors_are_the_stores(self):
@@ -639,6 +636,38 @@ class NotImported(Waiting):
             with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
                 call()
             self.assertRegex(str(caught.exception), r"\Afleet, 1 old files: run .* db import-files\Z")
+
+    def old_campaign(self):
+        (self.cache / "campaigns" / "c-1").mkdir(parents=True, exist_ok=True)
+        (self.cache / "campaigns" / "c-1" / "campaign.json").write_text(json.dumps({"id": "c-1", "nodes": {}}),
+                                                                        encoding="utf-8")
+
+    def test_the_records_of_campaign_raise_while_it_waits(self):
+        self.old_campaign()
+        calls = {
+            "records": lambda: tempo_state.records("campaign"),
+            "records with a list": lambda: tempo_state.records("campaign", unreadable=[]),
+            "record": lambda: tempo_state.record("campaign", "c-2"),
+            "change_record": lambda: tempo_state.change_record("campaign", "c-1", lambda r: self.fail("called")),
+            "new_record": lambda: tempo_state.new_record("campaign", "c-2", {}),
+            "a watcher": lambda: tempo_state.record("watcher", "campaign"),
+            "a change of a watcher": lambda: tempo_state.change_record("watcher", "campaign:c-1", lambda r: None),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Acampaign, 1 old files: run .* db import-files\Z")
+
+    def test_dash_campaigns_exits_4_while_a_group_waits(self):
+        self.made()
+        self.old_campaign()
+        for more in ((), ("--json",)):
+            with self.subTest(more=more):
+                script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_dash.py"
+                r = subprocess.run([sys.executable, str(script), "campaigns", *more], cwd=str(self.tmp),
+                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+                self.assertEqual((r.returncode, r.stdout), (4, ""), r.stderr)
+                self.assertRegex(r.stderr, r"(?m)^NOT IMPORTED: campaign, 1 old files: run .* db import-files$")
 
 
 class NotImportedScripts(Waiting):
@@ -1677,35 +1706,21 @@ class Processes(Case):
 
 class Kinds(Case):
     def test_an_unreadable_record_raises_or_is_named(self):
-        self.switch(())
-        cache = self.tmp / "cache"
-        patch = mock.patch.object(tempo_procs, "HOME_CACHE", cache)
-        patch.start()
-        self.addCleanup(patch.stop)
-        files = {"campaign": ("c", cache / "campaigns" / "c" / "campaign.json"),
-                 "watcher": ("campaign:aa", cache / "campaigns" / "watcher.aa.state")}
-        root = hasattr(os, "getuid") and os.getuid() == 0
-        for kind, (key, path) in files.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            for text, cause in (("{", ValueError), ("[1]", TypeError), (None, OSError)):
-                if text is None and (os.name == "nt" or root):
-                    continue
-                with self.subTest(kind=kind, text=text):
-                    path.write_text(text or "{}", encoding="utf-8")
-                    path.chmod(0o600 if text else 0)
-                    for call in (lambda: tempo_state.record(kind, key), lambda: tempo_state.records(kind)):
-                        with self.assertRaises(tempo_state.BadRecord) as caught:
-                            call()
-                        self.assertIsInstance(caught.exception.__cause__, cause)
-                    unread = []
-                    self.assertEqual(tempo_state.records(kind, unreadable=unread), {})
-                    self.assertEqual([k for k, _ in unread], [key])
-            path.chmod(0o600)
-            path.unlink()
-            self.assertIsNone(tempo_state.record(kind, key))
+        for kind, key in (("campaign", "c"), ("watcher", "campaign:aa")):
+            with self.subTest(kind=kind):
+                state_seed.seed_record(kind, key, {"n": 1})
+                state_seed.break_record(kind, key)
+                for call in (lambda: tempo_state.record(kind, key), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError):
+                        call()
+                unread = []
+                self.assertEqual(tempo_state.records(kind, unreadable=unread), {})
+                self.assertEqual([k for k, _ in unread], [key])
+                state_seed.drop_record(kind, key)
+                self.assertIsNone(tempo_state.record(kind, key))
 
     def test_unreadable_rows_are_named(self):
-        cases = {"fleet": ("K-1", "K-2"), "usage": ("/a", "/b"), "usd": ("K-1", "K-2"), "ledger": ("1", "2"),
+        cases = {"fleet": ("K-1", "K-2"), "campaign": ("c-1", "c-2"), "usage": ("/a", "/b"), "usd": ("K-1", "K-2"), "ledger": ("1", "2"),
                  "watcher": ("fleet", "fleet:aa")}
         for kind, (bad, good) in cases.items():
             with self.subTest(kind):

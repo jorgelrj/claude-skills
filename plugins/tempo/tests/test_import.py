@@ -796,6 +796,29 @@ class DryRun(Case):
         self.assertIn("DELETE: ", out.getvalue())
         self.assertEqual(self.listing(), before)
 
+    def campaign_record(self, cid, **more):
+        rec = {"id": cid, "nodes": {}, **more}
+        return rec, self.write(self.cache / "campaigns" / cid / "campaign.json", rec)
+
+    def test_a_campaign_is_listed_and_nothing_changes(self):
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
+        _, record = self.campaign_record("c-1", state="PAUSED")
+        data = [record, self.write(self.cache / "campaigns" / "watcher.state", {"seen": {}}),
+                self.write(self.cache / "campaigns" / "watch.lock", "")]
+        before = self.files(self.cache)
+        lines = self.run_import(dry_run=True)
+        self.assertEqual({x for x in lines if x.startswith("DELETE: ")}, {f"DELETE: {p}" for p in data})
+        self.assertEqual(self.files(self.cache), before)
+        self.assertEqual((self.backups(), self.store.exists()), ([], False))
+
+    def test_a_finished_campaign_delivered_as_a_stack_stays_as_it_is(self):
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
+        rec, path = self.campaign_record("s-1", state="DONE", ended=1.0, settings={"delivery": "stack"},
+                                         plan={"nodes": []})
+        self.assertIn(f"DELETE: {path}", self.run_import(dry_run=True))
+        self.run_import()
+        self.assertEqual(tempo_state.record("campaign", "s-1"), rec)
+
 
 class Command(Case):
     """`db import-files` as the command line gives it, with the exit codes."""
@@ -1741,8 +1764,8 @@ class AllGroups(Case):
 
     def test_a_group_without_code_is_named(self):
         self.old()
-        record = self.write(self.cache / "campaigns" / "K" / "campaign.json", {"id": "K"})
-        line = "NOT COMPARED: campaign: 1 old files, this version does not import them yet"
+        record = self.write(self.cache / "notify" / "held.json", [])
+        line = "NOT COMPARED: notify: 1 old files, this version does not import them yet"
         self.assertIn(line, self.run_import(dry_run=True))
         self.assertIn(line, self.run_import())
         self.assertTrue(record.is_file())
@@ -1963,7 +1986,7 @@ class Fleet(Case):
         return data + [self.write(cache / "fleet" / "K-1.lock", "")]
 
     def test_the_shipped_lists_hold_the_group(self):
-        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet"))
+        self.assertEqual(tempo_import.GROUPS[:2], ("tasks", "fleet"))
         self.assertIn("fleet", tempo_state.STORE_GROUPS)
         self.assertNotIn("fleet", tempo_import.LATER)
 
@@ -2033,6 +2056,167 @@ class Fleet(Case):
         self.assertEqual({x for x in lines if x.startswith("DELETE: ")}, {f"DELETE: {p}" for p in data})
         self.assertEqual(self.files(self.cache), before)
         self.assertEqual((self.backups(), self.store.exists()), ([], False))
+
+
+class Campaign(Case):
+    """The `campaign` group as shipped: the campaign records with their nodes, and the watchers' memories."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
+        self.campaigns = self.cache / "campaigns"
+
+    def record(self, cid="c-1", at=WRITTEN, nodes=None, **more):
+        nodes = nodes or {"A": {"status": "DONE", "moves": 2, "task_dir": str(self.task)},
+                          "B": {"status": "READY"}, "C": {"status": "PENDING", "task_dir": str(self.tmp / "away")}}
+        rec = {"id": cid, "state": "PAUSED", "moves": 3, "nodes": nodes, **more}
+        return self.write(self.campaigns / cid / "campaign.json", rec, at)
+
+    def campaign(self):
+        """One file of each kind of the group, a lock of each, and what stays."""
+        data = [self.record(), self.write(self.campaigns / "watcher.state", {"seen": {}}),
+                self.write(self.campaigns / "watcher.c-1.state", {"seen": {}, "since": 1.0})]
+        locks = [self.write(self.campaigns / name, "") for name in ("c-1/campaign.lock", "c-1/stop.lock",
+                                                                    "watch.lock", "watch.c-1.lock")]
+        stays = [self.write(self.campaigns / "c-1" / name, "x") for name in
+                 ("supervisor.log", "summary.md", "claims.ab.json", "claims.ab.lock")]
+        return data, locks, stays
+
+    def test_the_shipped_lists_hold_the_group(self):
+        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet", "campaign"))
+        self.assertIn("campaign", tempo_state.STORE_GROUPS)
+        self.assertNotIn("campaign", tempo_import.LATER)
+
+    def test_the_files_are_imported_and_deleted_and_the_rest_stays(self):
+        self.old()
+        data, locks, stays = self.campaign()
+        self.assertEqual(tempo_import.waiting("campaign"), len(data))
+        self.assertEqual(set(tempo_import.old_files("campaign")), set(data + locks))
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task, 3 campaign records", lines)
+        self.assertEqual([p for p in data + locks if p.exists()], [])
+        self.assertEqual([p for p in stays if not p.exists()], [])
+        rec = tempo_state.record("campaign", "c-1")
+        self.assertEqual((rec["state"], rec["moves"], rec["nodes"]["A"]["moves"]), ("PAUSED", 3, 2))
+        self.assertEqual(rec["nodes"]["A"]["task_dir"], str(self.task))
+        self.assertEqual(rec["nodes"]["C"]["task_dir"], str(self.tmp / "away"))
+        self.assertEqual(tempo_state.record("watcher", "campaign"), {"seen": {}})
+        self.assertEqual(tempo_state.record("watcher", "campaign:c-1"), {"seen": {}, "since": 1.0})
+        rows = {r["node_key"]: r for r in self.rows("campaign_nodes")}
+        self.assertEqual(sorted(rows), ["A", "B", "C"])
+        self.assertEqual(rows["A"]["task_uid"], self.rows("tasks")[0]["uid"])
+        [backup] = [b for b in self.backups() if "import-campaign-" in b.name]
+        with tarfile.open(backup, "r:gz") as tar:
+            self.assertEqual(sorted(m.name for m in tar), sorted(arc(p) for p in data + locks))
+
+    def test_claims_and_lock_files_alone_make_nothing_wait(self):
+        for name in ("c-1/campaign.lock", "c-1/claims.ab.json", "watch.lock"):
+            self.write(self.campaigns / name, "")
+        self.assertFalse(tempo_import.pending("campaign"))
+        tempo_state.require_import("campaign")
+
+    def test_a_file_that_cannot_be_parsed_stays_and_keeps_its_id(self):
+        broken = self.write(self.campaigns / "c-2" / "campaign.json", "{")
+        other = self.write(self.campaigns / "c-3" / "campaign.json", '{"id": "c-3", "nodes": {"A": {"task_dir": "\\u0000"}}}')
+        self.record()
+        lines = self.run_import()
+        self.assertEqual(len([x for x in lines if x.startswith("SKIPPED: ")]), 2, lines)
+        self.assertTrue(broken.is_file() and other.is_file())
+        with self.assertRaises(tempo_state.NotImported):
+            tempo_state.record("campaign", "c-2")
+        unread = []
+        self.assertEqual(list(tempo_state.records("campaign", unreadable=unread)), ["c-1"])
+        self.assertEqual([k for k, _ in unread], ["c-2", "c-3"])
+
+    def test_a_mismatch_leaves_every_task_file(self):
+        self.old(next="go")
+        self.campaign()
+        before = self.files(self.repo / ".tempo", self.cache)
+        real = tempo_state._load_own
+
+        def other(db, kind, uid):
+            got = real(db, kind, uid)
+            return {**got, "state": "RUNNING"} if kind == "campaign" else got
+
+        with mock.patch.object(tempo_state, "_load_own", other):
+            stop = self.stopped()
+        self.assertEqual(stop.code, 5)
+        self.assertIn(f"{self.campaigns / 'c-1' / 'campaign.json'}: state", "\n".join(stop.lines))
+        self.assertEqual(self.files(self.repo / ".tempo", self.cache), before)
+        self.assertEqual((self.rows("tasks"), self.rows("campaigns"), self.backups()), ([], [], []))
+        self.assertFalse((self.task / ".task").exists())
+
+    def crash(self, point):
+        data, _, _ = self.campaign()
+        before = self.files(self.cache)
+
+        def kill():
+            raise Kill()
+
+        with self.at(point, kill), self.assertRaises(Kill):
+            self.run_import()
+        self.assert_gone(before)
+        self.run_import()
+        self.assertEqual([p for p in data if p.exists()], [])
+        self.assertEqual((len(self.rows("campaigns")), len(self.rows("campaign_nodes"))), (1, 3))
+        self.assert_gone(before)
+        self.assertEqual(list(self.store.parent.glob("*.part")), [])
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_a_kill_while_the_backup_is_written(self):
+        self.crash("backup-writing")
+
+    def test_a_kill_after_the_backup(self):
+        self.crash("backed-up")
+
+    def test_a_kill_after_the_commit(self):
+        self.crash("committed")
+
+    def test_a_kill_during_the_deletion(self):
+        self.crash("deleted-one")
+
+    def test_an_older_supervisor_and_watcher_hold_the_import_back(self):
+        fake = self.tmp / "bin" / "tempo_campaign.py"
+        self.write(fake, "import time\ntime.sleep(60)\n")
+        supervisor = subprocess.Popen([sys.executable, str(fake), "_supervise", "c-1"])
+        watcher = subprocess.Popen([sys.executable, str(fake), "status", "--watch"])
+        try:
+            self.record(supervisor_pid=supervisor.pid)
+            self.write(self.campaigns / "watcher.state", {"pid": watcher.pid, "beat": time.time()})
+            before = self.files(self.cache)
+            stop = self.stopped()
+            self.assertEqual(stop.code, 4)
+            end = "taskkill /PID {} /F" if tempo_os.WINDOWS else "kill {}"
+            self.assertEqual(sorted(stop.lines), sorted([
+                f"IMPORT WAITS: campaign supervisor of c-1 pid {supervisor.pid}: {end.format(supervisor.pid)}, then "
+                f"`tempo_campaign.py repair c-1`",
+                f"IMPORT WAITS: campaign watcher (watcher.state) pid {watcher.pid}: {end.format(watcher.pid)}"]))
+            self.assertEqual(self.files(self.cache), before)
+            lines = self.run_import(dry_run=True)
+            self.assertEqual([x for x in lines if x.startswith("IMPORT WAITS: ")], stop.lines)
+        finally:
+            for process in (supervisor, watcher):
+                process.kill()
+                process.wait()
+        self.assertIn("IMPORTED: 2 campaign records", self.run_import())
+
+    def test_a_pid_that_is_no_supervisor_of_it_and_a_stale_watcher_hold_nothing_back(self):
+        self.record(supervisor_pid=os.getpid())
+        self.write(self.campaigns / "watcher.state", {"pid": os.getpid(), "beat": 1.0})
+        self.assertIn("IMPORTED: 2 campaign records", self.run_import())
+
+    def test_a_file_written_later_is_warned_of_and_added_or_conflicts(self):
+        self.record()
+        self.run_import()
+        new = self.record("c-2")
+        other = self.record("c-1", state="RUNNING")
+        self.assertIn("2 old files", tempo_import.old_files_warning(scan=False))
+        lines = self.run_import()
+        self.assertIn(f"CONFLICT: {other}", lines)
+        self.assertFalse(new.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(tempo_state.record("campaign", "c-1")["state"], "PAUSED")
+        self.assertEqual(tempo_state.record("campaign", "c-2")["state"], "PAUSED")
 
 
 class CacheCase(Case):
