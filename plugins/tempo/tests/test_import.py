@@ -1064,7 +1064,8 @@ class FromStateMd(Case):
         self.assertEqual([p["url"][-1] for p in got["prs"]], ["4", "9"])
         self.assertEqual([(f["id"], f["status"]) for f in got["followups"]], [("F-1", "OPEN"), ("F-2", "DROPPED")])
         again = tempo_state.render(dict(got))
-        self.assertEqual(again.replace("- task.md", "- state.md"), RENDERED)
+        # `show` names no state file any more, which the header 0.53.1 rendered did
+        self.assertEqual(again.replace("- task.md", "- state.md"), RENDERED.replace(" from state.json", ""))
         self.assertFalse((folder / "state.md").exists())
 
     def test_the_layout_before_0_3_0(self):
