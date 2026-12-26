@@ -72,9 +72,6 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-dash-test-")).resolve()
         state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        reg = tempo_procs.REGISTRY
-        tempo_procs.REGISTRY = self.tmp / "cache" / "tasks"  # an empty registry, whatever the environment holds
-        self.addCleanup(setattr, tempo_procs, "REGISTRY", reg)
         tempo_dash.OWNED[0] = 0.0
         self.root = self.tmp / "root"
         self.root.mkdir()
@@ -111,6 +108,16 @@ class Base(unittest.TestCase):
         status, body, _ = self.get("/api/tasks" + query)
         self.assertEqual(status, 200)
         return {t["task"]: t for t in json.loads(body)["tasks"]}
+
+
+class HomeFolder(Base):
+    def test_a_folder_that_holds_only_the_store_lists_nothing(self):
+        home = self.tmp / "home"
+        (home / ".tempo").mkdir(parents=True)
+        (home / ".tempo" / "tempo.db").write_bytes(b"")
+        bad = []
+        self.assertEqual(tempo_dash.tasks([str(home)], 0, unreadable=bad, registered=False), [])
+        self.assertEqual(bad, [])
 
 
 class StateEvents(Base):

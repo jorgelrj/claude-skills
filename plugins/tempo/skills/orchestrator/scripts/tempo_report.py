@@ -212,22 +212,39 @@ def git_root(path):
     return Path(out) if code == 0 and out else None
 
 
+def _task_root(tempo):
+    """Whether `tempo` is a .tempo folder with a task or a config: ~/.tempo holding only the store is none."""
+    if not tempo.is_dir():
+        return False
+    if (tempo / "config.yaml").is_file() or (tempo / "workspace.yaml").is_file():
+        return True
+    try:
+        return any(p.is_dir() for p in tempo.iterdir())
+    except OSError:  # it cannot be told that it holds none
+        return True
+
+
 def find_tempo_root(repo):
     """The .tempo folder of the repo, or of the workspace folder when cwd is not in a repo."""
     start = Path(repo).resolve()
     root = git_root(start)
-    if root and (root / ".tempo").is_dir():
+    if root and _task_root(root / ".tempo"):
         return root / ".tempo"
     for p in [start, *start.parents]:
-        if (p / ".tempo").is_dir():
+        if _task_root(p / ".tempo"):
             return p / ".tempo"
     return None
 
 
-def task_dirs(tempo):
+def task_dirs(tempo, skipped=None):
+    """[(written, folder, state)], the newest first. `skipped`, a list, gets (folder, NotImported) of each folder whose
+    old files the store does not know."""
     unread = []
     found = [(st.written, d, st) for d, st in tempo_state.tasks(tempo.parent, unreadable=unread)]
-    found += [(e.written or 0.0, d, {}) for d, e in unread]
+    if skipped is not None:
+        skipped += [(d, e) for d, e in unread if isinstance(e, tempo_state.NotImported)]
+    found += [(getattr(e, "written", None) or 0.0, d, {}) for d, e in unread
+              if not isinstance(e, tempo_state.NotImported)]
     found = [x for x in found if x[1].name not in SKIP_DIRS]
     found.sort(key=lambda t: t[0], reverse=True)
     return found
@@ -248,7 +265,7 @@ def artifacts(task):
     rows = []
     for p in sorted(task.rglob("*")):
         rel = p.relative_to(task)
-        if any(part in SKIP_DIRS for part in rel.parts) or not p.is_file():
+        if any(part in SKIP_DIRS for part in rel.parts) or rel.as_posix() == tempo_state.MARKER or not p.is_file():
             continue
         st = p.stat()
         rows.append((str(rel), st.st_size, dt.datetime.fromtimestamp(st.st_mtime).strftime("%m-%d %H:%M")))
@@ -292,11 +309,13 @@ def cmd_context(a):
         out += ["", "No `.tempo/` folder found: the report is not tied to a task."]
         print("\n".join(out))
         return 0
-    tasks = task_dirs(tempo)
+    skipped = []
+    tasks = task_dirs(tempo, skipped)
     chosen = None
     if a.task:
         chosen = next((t for t in tasks if t[1].name == a.task), None)
         if not chosen and (tempo / a.task).is_dir():
+            tempo_state.read(tempo / a.task)  # a folder that is not imported ends the command
             chosen = (0, tempo / a.task, {})
         if not chosen:
             print(f"ERROR: no task {a.task} under {tempo if full else base + '/.tempo'}", file=sys.stderr)
@@ -320,14 +339,17 @@ def cmd_context(a):
                 out.append(f"- Agents in flight: {len(agents)}")
             if st.get("parent") and (full or LOCAL_ID.match(str(st["parent"]))):
                 out.append(f"- Parent: `{st['parent']}`")
-        sm = d / "state.md"
-        if sm.is_file() and full:
-            text = sm.read_text(errors="replace", encoding="utf-8")
-            cut = len(text) > STATE_MD_CAP
-            text = text[:STATE_MD_CAP]
-            out += ["", "<details><summary>state.md" + (" (cut)" if cut else "") + "</summary>", "",
-                    "```markdown", text.rstrip(), "```", "", "</details>"]
-        elif sm.is_file():
+        if st and full:
+            try:
+                text = tempo_state.render(st)
+            except (KeyError, TypeError):  # a state with parts missing: the line above shows what it has
+                text = ""
+            if text:
+                cut = len(text) > STATE_MD_CAP
+                text = text[:STATE_MD_CAP]
+                out += ["", "<details><summary>state.md" + (" (cut)" if cut else "") + "</summary>", "",
+                        "```markdown", text.rstrip(), "```", "", "</details>"]
+        elif st:
             out += ["", "state.md is left out (it holds the request and decisions): read it in the "
                     "local snapshot named below."]
         rows = artifacts(d)
@@ -340,6 +362,9 @@ def cmd_context(a):
             out += ["", "</details>"]
         elif rows:
             out += ["", f"- Artifacts: {len(rows)} files (names left out: they can name the project)"]
+    for d, e in skipped:
+        line = f"NOT IMPORTED: {e}"
+        out += ["", line if full else sub(line.replace(str(d), f"{base}/.tempo/{tid(d)}"))]
     others = [t for t in tasks if not chosen or t[1] != chosen[1]][:5]
     if others:
         out += ["", "Other recent tasks: " + "; ".join(
@@ -349,18 +374,25 @@ def cmd_context(a):
 
 
 def snapshot(task, stamp):
+    """Copy the task folder, without its Marker, and write its state and events beside the files."""
+    state = tempo_state.read(task)  # before anything is made: a task that is not imported ends the command
     dest = REPORTS / stamp / Path(task).name
     dest.mkdir(parents=True, exist_ok=True)
     copied = 0
     for p in Path(task).rglob("*"):
         rel = p.relative_to(task)
-        if any(part in SKIP_DIRS for part in rel.parts) or not p.is_file():
+        if any(part in SKIP_DIRS for part in rel.parts) or rel.as_posix() == tempo_state.MARKER or not p.is_file():
             continue
         if p.stat().st_size > SNAPSHOT_FILE_CAP:
             continue
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dest / rel)
         copied += 1
+    if state is not None:
+        (dest / "state.json").write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (dest / "events.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n"
+                                                   for e in tempo_state.events(task)), encoding="utf-8")
+        copied += 2
     return dest, copied
 
 
@@ -392,6 +424,8 @@ def cmd_file(a):
     if not repo:
         print("ERROR: no target repo: pass --target OWNER/NAME or set TEMPO_REPORT_REPO", file=sys.stderr)
         return 1
+    if a.snapshot:
+        tempo_state.read(a.snapshot)  # a task that is not imported ends the command, a dry run too
     body = Path(a.body_file).read_text(encoding="utf-8")
     vis = repo_visibility(repo)
     public = vis not in ("PRIVATE", "INTERNAL")
@@ -485,7 +519,7 @@ def main():
     f.add_argument("--review", action="store_true", help="show the title and body and exit 3 instead of filing, on a public target")
     f.add_argument("--no-review", action="store_true", help="accepted for old callers; filing is the default now")
     a = ap.parse_args()
-    return cmd_context(a) if a.cmd == "context" else cmd_file(a)
+    return tempo_state.not_imported_exit(lambda: cmd_context(a) if a.cmd == "context" else cmd_file(a))
 
 
 if __name__ == "__main__":

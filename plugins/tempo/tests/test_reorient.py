@@ -216,5 +216,19 @@ class BesideCheckUpdate(unittest.TestCase):
         self.assertNotIn("decision", a)
 
 
+class HomeFolder(unittest.TestCase):
+    def test_a_folder_that_holds_only_the_store_names_no_task(self):
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, plain = tmp / "home", tmp / "home" / "plain"
+        plain.mkdir(parents=True)
+        (home / ".tempo").mkdir()
+        (home / ".tempo" / "tempo.db").write_bytes(b"")
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TEMPO_CACHE": str(tmp / "cache"),
+               "TEMPO_NOTIFY": "0"}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "cwd": str(plain)})
+        r = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
 if __name__ == "__main__":
     unittest.main()

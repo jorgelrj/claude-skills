@@ -12,11 +12,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 SCRIPT = SCRIPTS / "tempo_report.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_report  # noqa: E402
+import tempo_state  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 
@@ -41,10 +43,10 @@ class ReportBase(unittest.TestCase):
         task = self.repo / ".tempo" / "T-001"
         task.mkdir(parents=True)
         state_seed.seed_task(task.parent, task.name, {
-            "flow": "FEATURE", "lane": "M", "stage": "BUILD", "status": "RUNNING",
+            **tempo_state.new_state("T-001", "FEATURE", "build the Globex invoice export", "main", "abc1234"),
+            "lane": "M", "stage": "BUILD", "status": "RUNNING",
             "task_branch": "feature/ACME-77", "pr": "https://github.com/acmecorp/acme-billing/pull/9",
             "next": "ask about Globex"})
-        (task / "state.md").write_text("Request: build the Globex invoice export\n")
         (task / "secret-domain-notes.md").write_text("x")
         (self.repo / ".tempo" / "config.yaml").write_text('task:\n  ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"\n')
 
@@ -235,6 +237,63 @@ esac
         p = self.file("## Context (collected by /tempo:report)\n- x", "--no-review")
         self.assertEqual(p.returncode, 1)
         self.assertFalse(self.created())
+
+
+class Snapshot(ReportBase):
+    def test_it_holds_the_state_and_events_as_files_and_no_marker(self):
+        task = self.repo / ".tempo" / "T-001"
+        tempo_state.add_event(task, ev="note")
+        with mock.patch.object(tempo_report, "REPORTS", self.tmp / "reports"):
+            dest, copied = tempo_report.snapshot(task, "stamp")
+        self.assertEqual(json.loads((dest / "state.json").read_text(encoding="utf-8")), tempo_state.read(task))
+        events = [json.loads(x) for x in (dest / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(events, tempo_state.events(task))
+        self.assertEqual(events[-1]["ev"], "note")
+        self.assertFalse((dest / ".task").exists())
+        self.assertEqual(copied, len([p for p in dest.rglob("*") if p.is_file()]))
+
+    def test_the_context_renders_the_state_and_lists_no_marker(self):
+        task = self.repo / ".tempo" / "T-002"
+        state_seed.seed_task(task.parent, task.name,
+                             tempo_state.new_state("T-002", "FULL", "Globex export", "main", "abc1234"))
+        out = self.context("--full-context", "--task", "T-002")
+        self.assertIn("<summary>state.md</summary>", out)
+        self.assertIn("# Task State: T-002", out)
+        self.assertNotIn(".task", out)
+        out = self.context("--task", "T-002")
+        self.assertIn("state.md is left out", out)
+        self.assertNotIn("Globex", out)
+
+
+class HomeFolder(unittest.TestCase):
+    """~/.tempo holds the store: it is a task root only when it holds a task or a config too."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.plain = self.home / "plain"
+        self.plain.mkdir(parents=True)
+        (self.home / ".tempo").mkdir()
+        (self.home / ".tempo" / "tempo.db").write_bytes(b"")
+
+    def test_a_folder_below_finds_no_task_root(self):
+        self.assertIsNone(tempo_report.find_tempo_root(self.plain))
+        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "TEMPO_CHECKOUT_STORE": "1",
+               "TEMPO_NOTIFY": "0"}
+        env.pop("TEMPO_CACHE", None)
+        r = subprocess.run([sys.executable, str(SCRIPT), "context"], cwd=self.plain, env=env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("No `.tempo/` folder found", r.stdout)
+
+    def test_a_home_with_a_task_or_a_config_is_one(self):
+        for name in ("T-001/", "config.yaml", "workspace.yaml"):
+            with self.subTest(name):
+                there = self.home / ".tempo" / name.rstrip("/")
+                there.mkdir() if name.endswith("/") else there.write_text("", encoding="utf-8")
+                self.assertEqual(tempo_report.find_tempo_root(self.plain), self.home / ".tempo")
+                there.rmdir() if name.endswith("/") else there.unlink()
 
 
 if __name__ == "__main__":
