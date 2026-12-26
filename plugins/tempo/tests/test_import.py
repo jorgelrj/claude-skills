@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1410,6 +1411,44 @@ class Closed(Case):
                     self.assertIn(f"{file} cannot be read", str(stopped))
                     self.assertEqual(self.files(self.task), before)
                     os.chmod(file, 0o600)
+
+    def test_a_sessions_folder_that_cannot_be_listed_refuses_the_import(self):
+        for name in ("the cache in use", "the machine's, under TEMPO_CACHE"):
+            with self.subTest(name), self.claude() as pid:
+                if name != "the cache in use":
+                    self.scope()
+                folder = self.cache / "sessions" if name == "the cache in use" else \
+                    self.tmp / "home" / ".cache" / "tempo" / "sessions"
+                self.old()
+                self.write(folder / f"{pid}.json", [str(self.task)], time.time())
+                os.chmod(folder, 0)
+                self.addCleanup(os.chmod, folder, 0o700)
+                os.chmod(folder, 0o700)
+                before = self.files(self.task)
+                os.chmod(folder, 0)
+                with self.assertRaisesRegex(tempo_db.StoreError, re.escape(str(folder))):
+                    self.run_import()
+                lines = self.run_import(dry_run=True)
+                self.assertTrue([x for x in lines if x.startswith("REFUSED:") and str(folder) in x], lines)
+                self.assertEqual(self.files(self.task), before)
+                self.assertEqual(self.rows("tasks"), [])
+                os.chmod(folder, 0o700)
+
+    def test_a_folder_of_the_cache_that_cannot_be_listed_is_named(self):
+        for name in ("tasks", "fleet", "notify/waits", "campaigns", "campaigns/C-1"):
+            with self.subTest(name):
+                task = self.old(self.repo / ".tempo" / f"T-{len(name)}{name[0]}", registered=False)
+                self.session(self.ended_pid(), [task])
+                folder = self.cache / name
+                folder.mkdir(parents=True, exist_ok=True)
+                os.chmod(folder, 0)
+                try:
+                    lines = "\n".join(self.run_import())
+                finally:
+                    if folder.exists():  # an empty registry goes with its import
+                        os.chmod(folder, 0o700)
+                self.assertIn(f"SKIPPED: {folder}", lines)
+                self.assertIn("IMPORTED: 1 task", lines)
 
     def test_a_parent_whose_marker_cannot_be_read_holds_itself_only(self):
         for name in ("a folder", "no permission"):

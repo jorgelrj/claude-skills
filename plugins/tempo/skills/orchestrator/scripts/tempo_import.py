@@ -513,10 +513,22 @@ class _World:
         self.claim_locks = []
 
 
-def _listed(folder):
+def _names(folder):
+    """The names in a folder of the cache: none only when it is not there. OSError when it cannot be listed."""
     try:
-        return sorted(p for p in folder.glob("*.json") if not p.name.startswith("."))
-    except OSError:
+        return sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return []
+
+
+def _listed(folder, unread=None):
+    """The records of a folder of the cache. One that cannot be listed goes to `unread`, else it raises."""
+    try:
+        return [folder / name for name in _names(folder) if name.endswith(".json") and not name.startswith(".")]
+    except OSError as e:
+        if not unread:
+            raise
+        unread(folder, e)
         return []
 
 
@@ -533,13 +545,32 @@ def _state_of(folder):
     return [x for x in named if isinstance(x, str) and x and "\0" not in x]
 
 
-def _other_records(cache):
+def _campaign_records(cache, unread):
+    """Each campaigns/<id>/campaign.json that is there."""
+    out, top = [], cache / "campaigns"
+    try:
+        names = _names(top)
+    except OSError as e:
+        unread(top, e)
+        return out
+    for name in names:
+        path = top / name / "campaign.json"
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            unread(top / name, e)
+            continue
+        out.append(path)
+    return out
+
+
+def _other_records(cache, unread):
     """The task folders that fleet, campaign and wait records name. Those files belong to later groups and stay."""
     out = []
-    campaigns = []
-    with contextlib.suppress(OSError):
-        campaigns = list(cache.glob("campaigns/*/campaign.json"))
-    for path in [*_listed(cache / "fleet"), *campaigns, *_listed(cache / "notify" / "waits")]:
+    for path in [*_listed(cache / "fleet", unread), *_campaign_records(cache, unread),
+                 *_listed(cache / "notify" / "waits", unread)]:
         found = _File(path)
         value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
         if why:
@@ -582,7 +613,11 @@ def _scan(checkouts, skip):
     world, cache, scoped = _World(), _cache(), _scoped()
     world.skip = skip
     named = []  # (folder, whether a registry record or a session names it)
-    for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks"):
+
+    def unread(path, error):
+        world.lines.append(f"SKIPPED: {_shown(path)}: it cannot be read: {error.strerror or error}")
+
+    for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks", unread):
         found = _File(path)
         value, why = _json_file(found, dict, "object")
         if not why and not isinstance(value.get("dir"), str):
@@ -592,7 +627,8 @@ def _scan(checkouts, skip):
             continue
         world.records.append(_Listed(path, value, found))
         named.append((value["dir"], True))
-    for path in _listed(tempo_procs.SESSIONS):
+    # one that cannot be listed gives none here: _waits(), which every change asks first, refuses it
+    for path in _listed(tempo_procs.SESSIONS, lambda *_: None):
         if not path.stem.isdigit():
             continue
         found = _File(path)
@@ -604,23 +640,20 @@ def _scan(checkouts, skip):
             continue
         world.sessions.append(_Listed(path, value, found))
         named += [(x, True) for x in value]
-    named += [(x, False) for x in _other_records(cache)]
+    named += [(x, False) for x in _other_records(cache, unread)]
     if not scoped:
         cwd = _cwd_checkout()
         named += [(str(c), None) for c in ([cwd] if cwd else []) + [Path(c) for c in checkouts]]
 
     mine = set()
     if scoped and os.path.realpath(cache) != os.path.realpath(_home_cache()):
-        for path in _listed(_home_cache() / "tasks"):
+        for path in _listed(_home_cache() / "tasks", unread):
             found = _File(path)
             value, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
             if not why and isinstance(value.get("dir"), str):
                 mine.add(os.path.realpath(value["dir"]))
 
     seen, scanned, queue = set(), set(), []
-
-    def unread(path, error):
-        world.lines.append(f"SKIPPED: {_shown(path)}: it cannot be read: {error.strerror or error}")
 
     def beside(holder):
         if scoped or holder in scanned:
@@ -784,12 +817,16 @@ def _waits(world):
     TEMPO_CACHE one of this machine's cache that lists a folder of this import. StoreError when there is such a file and
     the processes cannot be listed."""
     found = []
-    for path in _listed(tempo_procs.SESSIONS):
-        if path.stem.isdigit():
-            found.append((path, None))
-    if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
-        folders = {os.path.realpath(t.folder) for t in world.tasks}
-        found += [(path, folders) for path in _listed(_home_cache() / "sessions") if path.stem.isdigit()]
+    try:
+        for path in _listed(tempo_procs.SESSIONS):
+            if path.stem.isdigit():
+                found.append((path, None))
+        if _scoped() and os.path.realpath(_cache()) != os.path.realpath(_home_cache()):
+            folders = {os.path.realpath(t.folder) for t in world.tasks}
+            found += [(path, folders) for path in _listed(_home_cache() / "sessions") if path.stem.isdigit()]
+    except OSError as e:
+        raise StoreError(f"{_shown(e.filename)}: it cannot be listed, so it cannot be told whether an older session is "
+                         f"running: nothing is changed ({e.strerror or e})") from e
     if not found:
         return []
     table, lines = _processes(), []
