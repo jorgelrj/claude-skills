@@ -126,6 +126,23 @@ class Registry(unittest.TestCase):
         self.assertEqual(tempo_procs.registry(), self.registry(self.live))
         self.assertEqual(tempo_procs.prune_registry(), [str(self.gone)])
 
+    def test_a_folder_the_store_does_not_know_is_no_leftover(self):
+        state_seed.mark_imported(self.tmp / "cache")
+        old = self.tmp / "repo" / ".tempo" / "T-010"  # an older plugin's task: old files and no row
+        old.mkdir()
+        (old / "state.json").write_text('{"status": "RUNNING"}')
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone, old))
+        env = f"TEMPO_TAG={tempo_procs.tag(old)} TEMPO_OWNER=77"  # its session is not seen: still no leftover
+        table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", env)}
+        for kill in ([], ["--kill"]):
+            with self.subTest(kill=kill), mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                    mock.patch.object(tempo_procs, "kill_all", return_value=[]) as killed, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                tempo_procs.main(["sweep", "--all-users", *kill])
+                self.assertIn("LEFTOVER: 0 ", out.getvalue())
+                self.assertIn("IN USE: T-010 (UNKNOWN)", out.getvalue())
+                killed.assert_not_called()
+
     def test_prune_registry_reports(self):
         keep = self.tmp / "keep.txt"
         keep.write_text("x")

@@ -187,7 +187,9 @@ def known_projects():
     (deduplicated; a folder that is gone is skipped). Returns (settings list, sorted roots of the folders whose settings could not be read)."""
     out, unread, seen_dirs, seen_projects = [], [], set(), set()
     import tempo_state  # inside: only this command reads the task list
-    dirs = [repo_here(), *tempo_state.folders()]
+    unreadable = []
+    tempo_state.tasks(unreadable=unreadable)  # a task that cannot be read still has a project
+    dirs = [repo_here(), *tempo_state.folders(), *(folder for folder, _ in unreadable)]
     for d in dirs:
         if not Path(d).exists():
             continue

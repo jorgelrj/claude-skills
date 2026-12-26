@@ -539,9 +539,12 @@ def prune_registry():
 
 
 def registry():
-    """{tag: folder} of this machine's task folders."""
+    """{tag: folder} of this machine's task folders, one that cannot be read or that the store does not know among
+    them: it is a task all the same."""
     import tempo_state
-    return {tag(d): str(d) for d in tempo_state.folders()}
+    unread = []
+    tempo_state.tasks(unreadable=unread)
+    return {tag(d): str(d) for d in [*tempo_state.folders(), *(folder for folder, _ in unread)]}
 
 
 def task_env(task_dir, owner=None, **extra):
@@ -594,7 +597,7 @@ def task_status(d):
     try:
         s = tempo_state.read(d)
     except tempo_state.StoreError:  # never gone: nothing of it is stopped for that
-        return "UNKNOWN", {}
+        return "UNKNOWN", {"unreadable": True}
     if s is None:
         return ("GONE" if not Path(d).exists() else "UNKNOWN"), {}
     return s.get("status") or "RUNNING", s
@@ -1081,9 +1084,11 @@ def sweep(a):
         m = marks(p)
         if m["tag"]:
             d = reg.get(m["tag"])
-            status, _ = task_status(d) if d else ("UNREGISTERED", {})
+            status, st = task_status(d) if d else ("UNREGISTERED", {})
             why = None
-            if m["owner"] and not is_claude(m["owner"], table):
+            if st.get("unreadable"):
+                pass  # what this task is at cannot be told: nothing of it is a leftover
+            elif m["owner"] and not is_claude(m["owner"], table):
                 why = "its session ended"
             elif status in ENDED or status in ("GONE", "UNREGISTERED"):
                 why = f"task {status}"
