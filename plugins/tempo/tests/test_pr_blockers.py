@@ -306,7 +306,7 @@ class ParkBanner(test_fleet.Base):
         sent = []
         # the notifier's `event` is what builds the banner: record the title it is given (None: its own `TEMPO fleet <KEY>`)
         with mock.patch.object(tempo_notify, "event", lambda r, status, text, title=None: sent.append((title, text))):
-            tempo_fleet.park_at_merge(rec, json.loads((d / "state.json").read_text()))
+            tempo_fleet.park_at_merge(rec, tempo_state.read(d))
         return sent, tempo_fleet.load("K-1")["reason"]
 
     def test_a_re_review_park_is_titled_and_worded_without_merge_in_banner_and_reason(self):
@@ -346,7 +346,7 @@ class CiStep(test_fleet.Base):
         (d / "pr.md").write_text("# PR\n")
         self.state("wait", d, "pr.md")
         rec = self.record(backend="headless", status="CI-WAIT", task="T-001", task_dir=str(d), runs=[{"start": 1, "end": 2}])
-        return rec, json.loads((d / "state.json").read_text())
+        return rec, tempo_state.read(d)
 
     def step(self, nxt, line):
         rec, st = self.park(nxt)

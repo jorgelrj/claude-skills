@@ -17,6 +17,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 HOOK = PLUGIN / "hooks" / "reorient.py"
 UPDATE = PLUGIN / "hooks" / "check_update.py"
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
+import state_seed  # noqa: E402
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
@@ -29,6 +30,7 @@ class Reorient(unittest.TestCase):
         self.repo = self.tmp / "repo"
         (self.repo / "src").mkdir(parents=True)
         self.cache = self.tmp / "cache"  # an empty session registry: the hook falls back to the checkout
+        state_seed.use(self, self.cache)
 
     def task(self, tid, stage, status="RUNNING", root=None, **extra):
         d = (root or self.repo) / ".tempo" / tid

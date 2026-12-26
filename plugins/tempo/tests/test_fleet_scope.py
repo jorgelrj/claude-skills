@@ -26,6 +26,7 @@ import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 PY, SCRIPTS = test_fleet.PY, test_fleet.SCRIPTS
 FLEET = SCRIPTS / "tempo_fleet.py"
@@ -532,7 +533,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         d = self.task("K-1", tid="T-001")
         (self.other / ".tempo").mkdir()
         d = Path(shutil.move(d, self.other / ".tempo" / "T-001"))
-        s = json.loads((d / "state.json").read_text())
+        s = tempo_state.read(d)
         s.update(status="DROPPED", dropped={"why": "done elsewhere"})
         state_seed.seed_task(d.parent, d.name, s)
         old = time.time() - 20 * 86400

@@ -39,6 +39,7 @@ from test_campaign import hand_session, no_environment, worker_args  # noqa: E40
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 PY = sys.executable
 
@@ -299,6 +300,7 @@ NO_WATCHER = ("NOTIFY: no fleet watcher runs: start it now with the Monitor tool
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-fleet-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.fake = self.tmp / "fake"
         self.bin = self.tmp / "bin"
@@ -567,7 +569,7 @@ class Notify(Base):
 
     def answered(self, d):
         import tempo_notify
-        return tempo_notify.peek(d, json.loads((d / "state.json").read_text())).get("answered")
+        return tempo_notify.peek(d, tempo_state.read(d)).get("answered")
 
     def test_watched_question_sends_nothing(self):
         d, rec = self.held_worker()
@@ -599,7 +601,7 @@ class Notify(Base):
         import tempo_notify
         d, rec = self.held_worker(watched=False)
         self.terminal()
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         with tempo_notify.Ledger(d) as L:  # an emergency was sent
             L.at_seq(st, 1)
             L.data["receipt"] = {"id": "rcQA", "seq": 1, "expire": None}
@@ -632,7 +634,7 @@ class Notify(Base):
             (c / "esc-1.md").write_text("# Escalation\n")
             self.state("wait", c, "esc-1.md")
             kids[name] = {"folder": str(c)}
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st.update(flow="WORKSPACE", children=kids)
         state_seed.seed_task(d.parent, d.name, st)
         tempo_fleet.wake(rec, tempo_notify.SESSION_PICK + "a", by_you=True)
@@ -651,7 +653,7 @@ class Notify(Base):
         import tempo_notify
         d, rec = self.held_worker(watched=False)
         tempo_notify.answered(d, 1)
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         tempo_fleet.stop_for_jorge(rec, st, again=True)
         self.assertIsNone(self.answered(d))
         self.assertEqual(len(self.pushes()), 1)
@@ -662,7 +664,7 @@ class Notify(Base):
         c = self.task("K-1", "T-002")
         (c / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", c, "esc-1.md")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st.update(flow="WORKSPACE", children={"a": {"folder": str(c)}})
         state_seed.seed_task(d.parent, d.name, st)
         tempo_fleet.tell(rec, "WAITING", "the child's question")
@@ -1873,7 +1875,7 @@ class Headless(Base):
         self.state("pr", d, "add", "https://github.com/o/lib/pull/4", "--checkout", lib)
         self.state("pr", d, "merged", "https://github.com/o/lib/pull/4")
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st["prs"].reverse()  # the main PR need not come first (a list another writer ordered)
         self.assertNotEqual(st["prs"][0]["url"], "https://github.com/o/r/pull/7")
         (d / "ci" / "o-lib-3").mkdir(parents=True)
@@ -1905,7 +1907,7 @@ class Headless(Base):
         fake_ci.write_text(f"import time\ntime.sleep({delay}); print('RED: lint failed')\n")
         d = self.task("K-1")
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         rec = self.record(backend="headless", status="CI-WAIT", task="T-001", task_dir=str(d),
                           runs=[{"start": 1, "end": 2}])
         return fake_ci, rec, st
@@ -2279,7 +2281,7 @@ class Queue(Base):
     def parked(self, key="K-1", **fields):
         """A headless worker stopped WAITING, no supervisor, its last run ended, its task DROPPED."""
         d = self.task(key, tid=f"T-{key}")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st.update(status="DROPPED", dropped={"why": "done elsewhere"})
         state_seed.seed_task(d.parent, d.name, st)
         rec = self.record(key=key, backend="headless", status="WAITING", reason="a question", task=d.name, task_dir=str(d),
@@ -2373,7 +2375,7 @@ class Queue(Base):
         tempo_fleet.update("N-1", task_dir=None, task=None)
         d_w = self.parked("W-1")[0]
         tempo_fleet.update("W-1", task_dir=None, task=None)
-        st = json.loads((d_w / "state.json").read_text())
+        st = tempo_state.read(d_w)
         st.pop("dropped")
         st["status"] = "WAITING-ON-JORGE"
         state_seed.seed_task(d_w.parent, d_w.name, st)
@@ -3087,7 +3089,7 @@ class Stop(Base):
         self.assertIn("STOP: PD-7 ABORTED", out)
         self.assertNotIn("t5", self.hc()["terms"])
         self.assertEqual(self.hc()["terms"]["t4"]["state"], "live")  # someone else's terminal
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         self.assertEqual(st["status"], "ABORTED")
         self.assertIn("tempo_fleet stop", st["next"])
         rec = tempo_fleet.load("PD-7")
@@ -3099,7 +3101,7 @@ class Stop(Base):
     def test_finish_dropped_task_records_aborted(self):
         d = self.task("PD-8")
         self.state("set", d, "--status", "RUNNING")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st.update(status="DROPPED", dropped={"why": "gone stale"})
         rec = self.record(key="PD-8", backend="headless", task="T-001", task_dir=str(d))
         self.assertIn("DROPPED", tempo_fleet.TASK_ENDED)
@@ -3132,7 +3134,7 @@ class Stop(Base):
         d = self.task("K-1")
         (d / "esc-1.md").write_text("# Escalation: COSTLY\n")
         self.state("wait", d, "esc-1.md")
-        q = tempo_fleet.asked(json.loads((d / "state.json").read_text()))
+        q = tempo_fleet.asked(tempo_state.read(d))
         self.record(terminal="t1", task="T-001", task_dir=str(d), status="STALLED",
                     reason="usage limit resets at X, past the 6 h cap", answered=q, answer="take option b")
         self.fleet("resume", "K-1")
@@ -3557,7 +3559,7 @@ class Pause(Base):
         return [x[1] for x in self.hc()["sent"]]
 
     def status_of(self, d):
-        return json.loads((d / "state.json").read_text())["status"]
+        return tempo_state.read(d)["status"]
 
     def test_pause_writes_the_record_once_and_a_user_pause_takes_over_a_campaigns(self):
         self.record()
@@ -3722,7 +3724,7 @@ class Pause(Base):
         self.state("init", api, "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
                    "--base-commit", "abc", "--parent", d)
         self.state("child", d, "api", "--folder", api)
-        parent = json.loads((d / "state.json").read_text())  # only a workspace parent asks its child's question
+        parent = tempo_state.read(d)  # only a workspace parent asks its child's question
         state_seed.seed_task(d.parent, d.name, {**parent, "flow": "WORKSPACE"})
         (api / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", api, "esc-1.md")
@@ -4070,7 +4072,7 @@ class Pause(Base):
         self.fleet("pause", "K-1")
         self.state("pause", d)
         stale = tempo_fleet.load("K-1")
-        tempo_fleet.update("K-1", pause=None, woke_pause=json.loads((d / "state.json").read_text())["paused"]["pause"],
+        tempo_fleet.update("K-1", pause=None, woke_pause=tempo_state.read(d)["paused"]["pause"],
                            status="WAITING")
         tempo_fleet.park_or_wake(stale, tempo_fleet.task_state(stale))
         self.assertEqual(self.sent(), [])
@@ -4298,11 +4300,11 @@ class PrStatus(Base):
 class Wiring(Base):
     def test_state_init_records_the_fleet_key(self):
         d = self.task("PD-9")
-        self.assertEqual(json.loads((d / "state.json").read_text())["fleet"], "PD-9")
+        self.assertEqual(tempo_state.read(d)["fleet"], "PD-9")
         d2 = self.repo / ".tempo" / "T-002"
         self.state("init", d2, "--task", "T-002", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
                    "--base-commit", "abc")
-        self.assertNotIn("fleet", json.loads((d2 / "state.json").read_text()))
+        self.assertNotIn("fleet", tempo_state.read(d2))
 
     def test_the_spawn_guard_lets_the_fleet_notifier_run_in_the_background(self):
         task = self.tmp / "other" / ".tempo" / "T-001"
@@ -4950,7 +4952,7 @@ class StateMachine(Base):
 
     def test_a_headless_workspace_parent_at_ci_wait_watches_its_childrens_prs(self):
         ws, p, c = self.workspace()
-        st = json.loads((p / "state.json").read_text())
+        st = tempo_state.read(p)
         self.assertEqual(st["prs"], [])  # the parent has no PR of its own (orchestrator 6.8.1)
         fake_ci = self.tmp / "fake_ci.py"
         fake_ci.write_text("import json, os, sys\nopen(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a')"
@@ -4974,7 +4976,7 @@ class StateMachine(Base):
         self.assertEqual(tempo_fleet.dep_state("WS")[:2], (True, False))
         self.state("set", c, "--stage", "DONE")
         self.state("set", p, "--stage", "DONE")
-        st = json.loads((p / "state.json").read_text())
+        st = tempo_state.read(p)
         st["children"] = {}  # even with no child PR on record, a DONE workspace shipped
         state_seed.seed_task(p.parent, p.name, st)
         self.record(key="WS", status="DONE", repo=str(ws), cwd=str(ws), task="W-1", task_dir=str(p))
@@ -4990,7 +4992,7 @@ class StateMachine(Base):
             fields = {} if minutes is None else {"merge_wait_minutes": minutes}  # a record from before the key: off
             rec = self.record(key="WS", backend="headless", status="CI-WAIT", repo=str(ws), cwd=str(ws), task="W-1",
                               task_dir=str(p), runs=[{"start": 1, "end": 2}], **fields)
-            st = json.loads((p / "state.json").read_text())
+            st = tempo_state.read(p)
             with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), mock.patch.object(tempo_fleet, "wake", lambda *a, **k: None):
                 tempo_fleet.ci_step(rec, st)
             (call,) = [json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines()]
@@ -5018,9 +5020,9 @@ class StateMachine(Base):
 
     def test_a_workspace_parent_whose_child_is_inside_a_round_is_not_parked(self):
         ws, p, c = self.workspace(child_next="CI round 1: fix F-1 in WO-01")
-        self.assertFalse(tempo_fleet.ci_parked(json.loads((p / "state.json").read_text())))
+        self.assertFalse(tempo_fleet.ci_parked(tempo_state.read(p)))
         self.state("set", c, "--next", "CI-WAIT: watch PR 5")
-        self.assertTrue(tempo_fleet.ci_parked(json.loads((p / "state.json").read_text())))
+        self.assertTrue(tempo_fleet.ci_parked(tempo_state.read(p)))
 
     def test_a_headless_run_that_ends_inside_a_ci_round_stalls(self):
         p = tempo_fleet.log_path("K-1", "jsonl")
@@ -5244,7 +5246,7 @@ class StateMachine(Base):
         with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
             tempo_fleet.main(["pause", "K-1"])
         self.state("wait", d, "--clear")
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         st["paused"] = {"pause": tempo_fleet.load("K-1")["pause"]["at"]}  # what `tempo_state.py pause` leaves
         state_seed.seed_task(d.parent, d.name, st)
         self.step()
@@ -5448,10 +5450,10 @@ class StateMachine(Base):
         self.state("wait", c, "--clear")
         self.state("set", c, "--stage", "CI-WAIT", "--pr", "https://github.com/o/lib/pull/5", "--next", "CI-WAIT: watch PR 5")
         self.state("set", p, "--stage", "CI-WAIT", "--next", "CI-WAIT: children watch their PRs (6.8.1)")
-        self.assertTrue(tempo_fleet.ci_parked(json.loads((p / "state.json").read_text())))
+        self.assertTrue(tempo_fleet.ci_parked(tempo_state.read(p)))
         (c / "esc-2.md").write_text("# Escalation: CI-STUCK\n")
         self.state("wait", c, "esc-2.md")
-        self.assertFalse(tempo_fleet.ci_parked(json.loads((p / "state.json").read_text())))
+        self.assertFalse(tempo_fleet.ci_parked(tempo_state.read(p)))
         self.term(key="WS")
         tempo_fleet.tick(self.record(key="WS", terminal="t1", repo=str(ws), cwd=str(ws), task="W-1",
                                      task_dir=str(p), status="CI-WAIT", run_id="run1"))
@@ -5499,7 +5501,7 @@ class StateMachine(Base):
             tempo_fleet.cmd_answer(mock.Mock(key="K-1", text=["take", "b"]))
         self.assertEqual(self.hc()["sent"], [["t1", "/tempo:resume W-1 take b"]])
         # a dropped child hides its whole subtree
-        st = json.loads((p / "state.json").read_text())
+        st = tempo_state.read(p)
         st["children"]["lib"]["dropped"] = True
         self.assertEqual((tempo_fleet.child_states(st), tempo_fleet.asked(st)), ([], None))
 
@@ -5512,7 +5514,7 @@ class StateMachine(Base):
         self.state("set", parent, "--stage", "SLICES", "--next", "Slices S-1 to S-3")
         (piece / "esc-3.md").write_text("# Escalation: REVIEW-LIMIT\n")
         self.state("wait", piece, "esc-3.md")
-        q = tempo_fleet.asked(json.loads((parent / "state.json").read_text()))
+        q = tempo_fleet.asked(tempo_state.read(parent))
         self.record(backend="headless", task="T-001", task_dir=str(parent), runs=[{"start": time.time() - 5}],
                     answered=q, answer="take b", answer_at=time.time(), answer_next="Slices S-1 to S-3")
 
@@ -5523,7 +5525,7 @@ class StateMachine(Base):
 
         self.assertEqual(step()["answered"], q)
         self.assertIn("answer sent", self.fleet("status", "K-1"))
-        state = (parent / "state.json").read_text()
+        state = json.dumps(tempo_state.read(parent))
         (parent / "state.json").write_text("{")  # a state that cannot be read says nothing about the question
         self.assertEqual(step()["answered"], q)
         state_seed.seed_task(parent.parent, parent.name, json.loads(state))

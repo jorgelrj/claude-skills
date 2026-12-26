@@ -676,7 +676,11 @@ def stop(run):
 def status(task):
     """Each run the task's events.jsonl names: the RUNNING line, or the RUN and TREE lines of its summary."""
     import tempo_state  # inside functions: it imports tempo_procs at the top
-    runs = [Path(e["dir"]) for e in tempo_state.events(task) if e.get("ev") == "run" and e.get("dir")]
+    try:
+        history = tempo_state.events(task)
+    except tempo_state.StoreError as e:
+        sys.exit(f"tempo_run: {e}")
+    runs = [Path(e["dir"]) for e in history if e.get("ev") == "run" and e.get("dir")]
     runs = [r for r in runs if (r / "opts.json").exists()]  # the OS may have cleaned old run folders
     for run in runs:
         if (run / "result.txt").exists():
@@ -773,7 +777,11 @@ def main(argv=None):
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")
     owner = tempo_procs.find_owner()
     if task:
-        tempo_procs.register(task, owner)
+        import tempo_state  # inside functions: it imports tempo_procs at the top
+        try:
+            tempo_procs.register(task, owner)
+        except tempo_state.StoreError as e:  # the run is wanted all the same
+            print(f"WARN: this run is not recorded with its task: {e}", file=sys.stderr)
         tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy)
     env = tempo_procs.task_env(task, owner, run=run.name)
     w = tempo_os.spawn([sys.executable, os.path.abspath(__file__), "--worker", str(run)],

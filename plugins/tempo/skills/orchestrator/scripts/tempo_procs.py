@@ -75,7 +75,6 @@ Usage: tempo_procs.py <command> [args]
 Exit 0 ok, 1 something could not be stopped, 2 usage error.
 """
 import argparse
-import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -424,10 +423,7 @@ def session_tasks():
             continue
         held = []
         for d in map(Path, s["dirs"]):
-            try:
-                st = tempo_state.read(d)
-            except tempo_state.BadState:
-                continue
+            st = tempo_state.read(d)
             if st is None or st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
                 continue
             held.append((st, d))
@@ -536,36 +532,16 @@ def claimed(record, items=None):
     return sorted(k for k, e in cards.items() if items is None or e.get("item") in items)
 
 
-def _records():
-    """[(record file, folder)] for each readable registry record, in glob order."""
-    out = []
-    for f in (REGISTRY.glob("*.json") if REGISTRY.exists() else []):
-        try:
-            out.append((f, json.loads(f.read_text(encoding="utf-8"))["dir"]))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return out
-
-
-def prune_registry(records=None):
-    """Unlink each registry record whose folder is gone (deleted, or moved by distill); return those folders.
-    A record it cannot unlink stays and is not returned. `records` is a list _records() gave, to share one read."""
-    pruned = []
-    for f, d in (_records() if records is None else records):
-        if not Path(d).exists():
-            try:
-                f.unlink()
-            except OSError:
-                continue
-            pruned.append(d)
-    return pruned
+def prune_registry():
+    """The task folders of this machine that are gone (deleted, or moved by distill), each given once."""
+    import tempo_state
+    return [str(d) for d in tempo_state.prune()]
 
 
 def registry():
-    """{tag: folder}. Prunes the records of folders that no longer exist (prune_registry); one read of the records."""
-    records = _records()
-    prune_registry(records)
-    return {f.stem: d for f, d in records if Path(d).exists()}
+    """{tag: folder} of this machine's task folders."""
+    import tempo_state
+    return {tag(d): str(d) for d in tempo_state.folders()}
 
 
 def task_env(task_dir, owner=None, **extra):
@@ -587,7 +563,7 @@ def load_ledger(d):
 
 
 def save_ledger(d, rows):
-    """Replace the task's process rows. Takes the ledger's lock itself: never call it under ledger_lock."""
+    """Replace the task's process rows."""
     _change_ledger(d, lambda held: held.__setitem__(slice(None), rows))
 
 
@@ -595,15 +571,6 @@ def _change_ledger(d, fn):
     """fn(rows) edits the task's process rows in one locked step; False writes nothing."""
     import tempo_state
     tempo_state.change_procs(d, fn)
-
-
-@contextlib.contextmanager
-def ledger_lock(d):
-    """The old ledger file's lock, held by change_procs from its read to its write, so parallel starts and teardowns
-    never drop a row."""
-    with open(Path(d) / ".procs.lock", "a+", encoding="utf-8") as f:
-        tempo_os.lock(f)
-        yield
 
 
 # Stop commands that act on whatever answers to a shared name: each needs the scope that names only ours.
@@ -626,7 +593,7 @@ def task_status(d):
     import tempo_state
     try:
         s = tempo_state.read(d)
-    except tempo_state.BadState:
+    except tempo_state.StoreError:  # never gone: nothing of it is stopped for that
         return "UNKNOWN", {}
     if s is None:
         return ("GONE" if not Path(d).exists() else "UNKNOWN"), {}
@@ -1211,9 +1178,16 @@ def session_end():
     pids = [p["pid"] for p in table.values() if marks(p)["owner"] == owner and p["pid"] not in protected(table)]
     stops = []
     import tempo_state
-    dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
+    try:
+        dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
+    except tempo_state.StoreError:  # the hook never fails a session's end: what carries the owner mark is still stopped
+        dirs = []
     for d in dirs:
-        mine = [r for r in load_ledger(d) if not r.get("stopped") and r.get("owner") == owner]
+        try:
+            rows = load_ledger(d)
+        except tempo_state.StoreError:
+            continue
+        mine = [r for r in rows if not r.get("stopped") and r.get("owner") == owner]
         stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
         # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
         if tempo_os.WINDOWS:
@@ -1238,8 +1212,13 @@ def reap_job(path):
     for r in job["stops"]:
         run_stop_cmd(r)
     kill_all(job["pids"])
+    import tempo_state
     for d in job["dirs"]:
-        if load_ledger(d):
+        try:
+            rows = load_ledger(d)
+        except tempo_state.StoreError:
+            continue
+        if rows:
             def mark(rows):
                 for r in rows:
                     if r.get("owner") == job.get("owner"):  # another session's services in the same task still run
@@ -1248,7 +1227,7 @@ def reap_job(path):
                 _change_ledger(d, mark)
                 with open(Path(d) / "procs.log", "a", encoding="utf-8") as f:
                     f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} session ended: stopped {len(job['pids'])} process(es)\n")
-            except OSError:
+            except (OSError, tempo_state.StoreError):
                 pass
     Path(path).unlink(missing_ok=True)
     return 0

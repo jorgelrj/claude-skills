@@ -511,6 +511,7 @@ class _World:
         self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
         self.claim_locks = []
+        self.unread = 0  # places that cannot be listed or asked for: what they hold is not known to be nothing
 
 
 def _names(folder):
@@ -615,7 +616,11 @@ def _scan(checkouts, skip):
     named = []  # (folder, whether a registry record or a session names it)
 
     def unread(path, error):
+        world.unread += 1
         world.lines.append(f"SKIPPED: {_shown(path)}: it cannot be read: {error.strerror or error}")
+
+    def unlisted(*_):
+        world.unread += 1
 
     for path in _listed(tempo_procs.REGISTRY if not scoped else cache / "tasks", unread):
         found = _File(path)
@@ -628,7 +633,7 @@ def _scan(checkouts, skip):
         world.records.append(_Listed(path, value, found))
         named.append((value["dir"], True))
     # one that cannot be listed gives none here: _waits(), which every change asks first, refuses it
-    for path in _listed(tempo_procs.SESSIONS, lambda *_: None):
+    for path in _listed(tempo_procs.SESSIONS, unlisted):
         if not path.stem.isdigit():
             continue
         found = _File(path)
@@ -1634,10 +1639,24 @@ def _store(**limit):
     return tempo_db.open_backend(tempo_db.location(), **limit)
 
 
-def pending(group):
-    """Whether the group was never imported into the active store."""
+def waiting(group):
+    """The number of old files of a group that wait for its import: 0 once the group is marked imported, and for a group
+    this version has no import for. One of them per task folder's file, record and session file, and one per place that
+    cannot be read. A lock file alone is none."""
+    if group not in GROUPS:
+        return 0
     with _store().read() as db:
-        return group not in _imported(db)
+        if group in _imported(db):
+            return 0
+        checkouts = _checkouts(db)
+    world = _scan(checkouts, set())
+    files = sum(len([name for name in task.files if name in DATA]) for task in world.tasks)
+    return files + len(world.records) + len(world.sessions) + world.unread
+
+
+def pending(group):
+    """Whether the group was never imported into the active store and one of its old files is there."""
+    return waiting(group) > 0
 
 
 def old_files(group):

@@ -43,6 +43,7 @@ APP = "cd flutter-client/apps/coach"
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-run-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0",
@@ -62,7 +63,7 @@ class Base(unittest.TestCase):
         return d
 
     def events(self, d, ev="run-end"):
-        rows = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        rows = tempo_state.events(d)
         return [e for e in rows if e["ev"] == ev]
 
 

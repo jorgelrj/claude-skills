@@ -2,17 +2,17 @@
 
 Every function takes `cache`, the TEMPO_CACHE to write to (a test that runs the scripts with its own environment keeps
 it there, not in os.environ); None is the one tempo_procs holds. Where the access functions cannot make what a test
-needs on the old files (a session's list as given, a removed record, rewritten events, a write time), this module does
-it, and it is the one place that changes when a group moves to the store.
+needs (a session's list as given, a removed record, rewritten events, a write time), this module does it, and it is the
+one place that changes when a group moves to the store.
 """
 import contextlib
-import json
 import os
 import sys
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"))
+import tempo_db  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -23,8 +23,27 @@ def _in(cache):
         yield
         return
     cache = Path(cache)
-    with mock.patch.multiple(tempo_procs, HOME_CACHE=cache, REGISTRY=cache / "tasks", SESSIONS=cache / "sessions"):
+    with mock.patch.multiple(tempo_procs, HOME_CACHE=cache, REGISTRY=cache / "tasks", SESSIONS=cache / "sessions"), \
+            mock.patch.dict(os.environ, {"TEMPO_CACHE": str(cache)}):  # the store lies there too
         yield
+
+
+def use(case, cache):
+    """For the length of the test `case`, this process, its seeds and its reads use the TEMPO_CACHE `cache`, as the
+    scripts the test starts do."""
+    patch = _in(cache)
+    patch.__enter__()
+    case.addCleanup(patch.__exit__, None, None, None)
+
+
+def _store():
+    return tempo_state._backend()
+
+
+def _task(db, dir):
+    """The uid of the task in `dir`."""
+    holder, folder, _ = tempo_state._place(dir)
+    return tempo_state._row_at(db, holder, folder)["uid"]
 
 
 def _replace(state):
@@ -39,11 +58,7 @@ def seed_task(root, label, state, events=(), procs=(), cache=None):
     d = Path(root) / label
     with _in(cache):
         if tempo_state.create(d, state) is None:
-            try:
-                tempo_state.change(d, _replace(state))
-            except tempo_state.BadState:  # a file a test broke before
-                (d / "state.json").unlink()
-                tempo_state.create(d, state)
+            tempo_state.change(d, _replace(state))
         for event in events:
             tempo_state.add_event(d, **event)
         if procs:
@@ -52,14 +67,34 @@ def seed_task(root, label, state, events=(), procs=(), cache=None):
 
 
 def seed_session(pid, dirs, start=None, cache=None):
-    """The session `pid` lists exactly the folders `dirs`, spelt as given. The old file holds no start token."""
+    """The session `pid` lists exactly the tasks in `dirs`; a folder that is no task is left out. `start`: its start
+    token, else that of the process `pid` now, else none."""
     with _in(cache):
-        if "tasks" in tempo_state.STORE_GROUPS:
-            for d in dirs:
-                tempo_state.register(d, pid)
-            return
-        tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
-        (tempo_procs.SESSIONS / f"{pid}.json").write_text(json.dumps([str(d) for d in dirs]), encoding="utf-8")
+        if start is None:
+            start = tempo_procs.start_table([pid]).get(pid, {}).get("start")
+        with _store().write() as db:
+            for row in db.all("SELECT uid FROM sessions WHERE pid = ?", (pid,)):
+                tempo_state._delete(db, "session_tasks", {"session_uid": row["uid"]})
+                tempo_state._delete(db, "sessions", {"uid": row["uid"]})
+        for d in dirs:
+            tempo_state.register(d, pid)
+        with _store().write() as db:
+            tempo_state._update(db, "sessions", {"pid": pid}, {"start_token": start})
+
+
+def seed_claim(root, label, owner, start=None, cache=None):
+    """The folder <root>/<label>, claimed and with no state, by the session `owner`. `start`: its start token, else that
+    of the process `owner` now."""
+    d = Path(root) / label
+    with _in(cache):
+        d.mkdir(parents=True, exist_ok=True)
+        tempo_state._claim_task(d, owner)
+        if start is not None:
+            with _store().write() as db:
+                uid = _task(db, d)
+                note = tempo_state._attrs(db, uid)["claim"]
+                tempo_state._set_attr(db, uid, "claim", {**note, "start": start})
+    return d
 
 
 def seed_record(kind, key, rec, cache=None):
@@ -76,14 +111,19 @@ def seed_record(kind, key, rec, cache=None):
 def drop_record(kind, key=None, cache=None):
     """The record is gone, as after an unlink; without `key`, every record of the kind."""
     with _in(cache):
+        spec = tempo_state.KINDS[kind]
+        sides = [spec.group] if spec.group else ["fleet", "campaign"]
+        if sides[0] in tempo_state.STORE_GROUPS:
+            with _store().write() as db:
+                if key is None:
+                    db.run(f"DELETE FROM {spec.table}")
+                else:
+                    tempo_state._delete(db, spec.table, tempo_state._where(kind, key))
+            return
         if kind == "ledger":
             (tempo_procs.HOME_CACHE / "fleet" / "ledger.tsv").unlink(missing_ok=True)
             return
-        if key is not None:
-            keys = [key]
-        else:
-            sides = [kind] if kind != "watcher" else ["fleet", "campaign"]
-            keys = [k for side in sides for k, _ in tempo_state._record_keys(kind, side)]
+        keys = [key] if key is not None else [k for side in sides for k, _ in tempo_state._record_keys(kind, side)]
         for k in keys:
             tempo_state._record_path(kind, k).unlink(missing_ok=True)
 
@@ -91,7 +131,8 @@ def drop_record(kind, key=None, cache=None):
 def set_events(dir, events, cache=None):
     """Replace the task's events with `events`."""
     with _in(cache):
-        (Path(dir) / "events.jsonl").unlink(missing_ok=True)
+        with _store().write() as db:
+            tempo_state._delete(db, "events", {"task_uid": _task(db, dir)})
         for event in events:
             tempo_state.add_event(dir, **event)
 
@@ -103,6 +144,9 @@ def set_status(dir, status, cache=None):
 
 def set_written(dir, at, events=False, cache=None):
     """Set the write time of the state, with `events` also of its events."""
-    for name in ("state.json", "events.jsonl") if events else ("state.json",):
-        if (Path(dir) / name).exists():
-            os.utime(Path(dir) / name, (at, at))
+    with _in(cache):
+        with _store().write() as db:
+            uid = _task(db, dir)
+            db.run("UPDATE tasks SET written_at = ? WHERE uid = ?", (tempo_db.utc_text(at), uid))
+            if events:
+                db.run("UPDATE events SET updated_at = ? WHERE task_uid = ?", (tempo_db.utc_text(at), uid))

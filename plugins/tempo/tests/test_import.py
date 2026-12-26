@@ -262,10 +262,8 @@ class Tasks(Case):
 
     def test_the_write_times_are_those_of_the_files(self):
         self.old(procs=[{"label": "db", "pid": 0}])
-        self.patch(tempo_state, "STORE_GROUPS", set())
-        before = (tempo_state.read(self.task).written, tempo_state.touched(self.task),
-                  tempo_state.touched(self.task, procs=True))
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks"})
+        before = ((self.task / "state.json").stat().st_mtime, (self.task / "events.jsonl").stat().st_mtime,
+                  (self.task / "procs.json").stat().st_mtime)
         self.run_import()
         after = (self.read().written, tempo_state.touched(self.task), tempo_state.touched(self.task, procs=True))
         for a, b in zip(before, after):
@@ -1815,8 +1813,10 @@ class Safe(Case):
         tree = self.tmp / "tree"
         git(self.repo, "worktree", "add", "-q", str(tree))
         own = self.old(tree / ".tempo" / "T-001", registered=False, next="the worktree's")
-        self.assertIsNone(tempo_state.read(own))
-        self.assertIsNone(tempo_state.change(own, lambda s: s.update(next="x")))
+        with self.assertRaises(tempo_state.NotImported):  # its own old files: not the main checkout's task
+            tempo_state.read(own)
+        with self.assertRaises(tempo_state.NotImported):
+            tempo_state.change(own, lambda s: s.update(next="x"))
         self.assertEqual(self.read()["next"], None)
         self.register(own)
         self.assertIn("IMPORTED: 1 task", self.run_import())

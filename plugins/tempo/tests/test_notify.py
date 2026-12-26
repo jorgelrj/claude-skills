@@ -28,6 +28,7 @@ import tempo_notify as N  # noqa: E402
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 STATE = SCRIPTS / "tempo_state.py"
 NOTIFY = SCRIPTS / "tempo_notify.py"
@@ -67,6 +68,7 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-notify-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.cache = self.tmp / "cache"
+        state_seed.use(self, self.cache)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         self.bin, self.stubs, self.log = self.tmp / "bin", self.tmp / "stubs.jsonl", self.tmp / "req.jsonl"
@@ -236,7 +238,7 @@ class Alert(Base):
         d = self.task(fleet="QA-1")
         self.alert(d)
         self.assertEqual(sorted(c for _, c, r in self.via(d) if r == "ok"), ["desktop", "pushover", "slack"])
-        events = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        events = tempo_state.events(d)
         self.assertEqual(len([e for e in events if e.get("ev") == "notified"]), 3)
         log = (self.cache / "fleet" / "logs" / "QA-1.log").read_text().splitlines()
         self.assertEqual(len([l for l in log if "WAITING since 2026-12-18 10:00 (seq 1, question)" in l]), 1)
@@ -935,11 +937,11 @@ class Tick(Base):
         st.pop("waiting_since"), st.pop("wait_kind")  # what an older plugin's `wait` leaves
         state_seed.seed_task(d.parent, d.name, st)
         if events:
-            keep = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines()]
+            keep = tempo_state.events(d)
             state_seed.set_events(d, [e for e in keep if e.get("ev") != "wait"])
 
     def wait_event_time(self, d):
-        e = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines() if '"wait"' in l][-1]
+        e = [json.loads(l) for l in tempo_state.events(d) if '"wait"' in l][-1]
         return dt.datetime.fromisoformat(e["at"]).astimezone().replace(tzinfo=None)
 
     def test_a_wait_without_waiting_since_takes_its_wait_event(self):
@@ -963,7 +965,7 @@ class Tick(Base):
         d = self.task()
         self.drop_since(d)
         old = dt.datetime(2026, 12, 14, 9, 0).astimezone().isoformat()
-        lines = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines()]
+        lines = tempo_state.events(d)
         for e in lines:
             if e.get("ev") == "wait":
                 e["at"] = old

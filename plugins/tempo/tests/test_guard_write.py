@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 
@@ -75,6 +78,7 @@ class Denied(unittest.TestCase):
 class Hook(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-write-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "4242"}
 

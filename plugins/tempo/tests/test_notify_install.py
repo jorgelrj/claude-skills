@@ -24,6 +24,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import state_seed  # noqa: E402
 import tempo_notify as N  # noqa: E402
 import tempo_notify_install as I  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -41,6 +42,7 @@ def script(path, body):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-install-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home, self.cache, self.bin = self.tmp / "home", self.tmp / "cache", self.tmp / "bin"
         self.repo = self.tmp / "repo"

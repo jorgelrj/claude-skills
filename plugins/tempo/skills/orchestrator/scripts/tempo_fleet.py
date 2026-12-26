@@ -463,11 +463,9 @@ def task_dir(rec):
 
 
 def _read_state(d):
-    """The state of the task folder `d` (a Path), with its write time, or None when it cannot be read. Takes no lock."""
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    """The state of the task folder `d` (a Path), with its write time, or None when it is no task. Takes no lock.
+    StoreError when it cannot be read."""
+    return tempo_state.read(d)
 
 
 def unread_state(rec):
@@ -477,8 +475,12 @@ def unread_state(rec):
         return None
     unread = []
     tempo_state.tasks(rec["cwd"], unreadable=unread)
-    for folder, e in unread:
-        if isinstance(e.__cause__, OSError) and (e.written is None or e.written >= rec["created"] - 1):
+    for folder, _ in unread:
+        try:
+            written = max(os.stat(p).st_mtime for p in (folder, folder / "state.json") if os.path.lexists(p))
+        except (OSError, ValueError):
+            written = None
+        if written is None or written >= rec["created"] - 1:
             return folder / "state.json"
     return None
 
@@ -2658,12 +2660,7 @@ def cmd_start(a):
     cwd = Path(a.cwd).expanduser().resolve() if a.cwd else repo
     if not tempo_os.which("claude"):
         sys.exit("tempo_fleet: claude is not on PATH")
-    try:
-        st = tempo_state.read(cwd / ".tempo" / key)
-    except tempo_state.BadState as e:
-        if isinstance(e.__cause__, OSError):  # not known to be ended: nothing starts
-            raise
-        st = None
+    st = tempo_state.read(cwd / ".tempo" / key)  # one that cannot be read is not known to be ended: nothing starts
     if st is not None and st.get("status") not in TASK_ENDED:
         sys.exit(f"tempo_fleet: task {key} in {cwd} is {st.get('status')} at {st.get('stage')}: "
                  f"resume it with /tempo:resume {key} instead")

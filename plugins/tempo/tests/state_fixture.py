@@ -9,7 +9,7 @@
     state_fixture.py make <F> [--home] [--empty]   a git repo <F>/repo with two tasks, and the `export` lines to set.
                                                    --home: <F> is HOME and the store is its ~/.tempo (no TEMPO_CACHE).
                                                    --empty: no task and no store.
-                                                   The two tasks and the calling session are also written as old files
+                                                   The calling session is registered for the two tasks
     state_fixture.py clones <F> [--tasks]          the same kind of fixture with two clones <F>/a and <F>/b of one
                                                    repo, one with an ssh and one with an https remote; --tasks: a
                                                    T-001 in each
@@ -118,19 +118,13 @@ def make_task(folder, title):
     return state
 
 
-def old_files(tasks):
-    """The same tasks and one session, the calling one, as old files: what normal commands read until their group
-    moves to the store. Without a Claude process or TEMPO_OWNER there is no session to register."""
-    import state_seed
+def register_session(folders):
+    """The calling session works on these tasks. Without a Claude process or TEMPO_OWNER there is none to register."""
     import tempo_procs
     import tempo_state
-    tempo_state.STORE_GROUPS.discard("tasks")
-    for folder, state in tasks:
-        state_seed.seed_task(folder.parent, folder.name, state, events=[{"ev": "init"}])
-        tempo_state.register(folder, 0)  # the registry: what lists a task without --root
     owner = tempo_procs.find_owner()
-    if owner:
-        state_seed.seed_session(owner, [folder.resolve() for folder, _ in tasks])
+    for folder in folders if owner else ():
+        tempo_state.register(folder, owner)
 
 
 def cache_folder():
@@ -237,9 +231,11 @@ def setup(a, root):
             old_make(a, root)
         elif not a.empty:
             repo(root / "repo")
-            old_files([(folder, make_task(folder, title)) for folder, title in (
-                (root / "repo" / ".tempo" / "T-001", "Show the saved total"),
-                (root / "repo" / ".tempo" / "T-002", "Keep the chosen sort order"))])
+            tasks = [(root / "repo" / ".tempo" / "T-001", "Show the saved total"),
+                     (root / "repo" / ".tempo" / "T-002", "Keep the chosen sort order")]
+            for folder, title in tasks:
+                make_task(folder, title)
+            register_session([folder for folder, _ in tasks])
     # opening the store recorded the running Python: a fixture starts without that record
     tempo_python.record_file().unlink(missing_ok=True)
 
@@ -374,6 +370,8 @@ def main(argv=None):
     else:
         guard(root)
     tempo_python.switch()  # after the variables: the search then writes its record into the fixture
+    root.mkdir(parents=True, exist_ok=True)
+    os.chdir(root)  # without TEMPO_CACHE the store looks for old files from the working folder up: stay in here
     if a.verb in SETUPS:
         if shutil.which("git") is None:
             sys.exit("state_fixture: git is not on PATH")

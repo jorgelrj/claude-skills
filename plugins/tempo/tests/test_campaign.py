@@ -177,6 +177,7 @@ def edge(a, b, kind="after-pr", source="explicit", reason=None):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-campaign-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.repo = self.tmp / "repo"
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)

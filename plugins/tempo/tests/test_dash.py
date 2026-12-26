@@ -22,6 +22,7 @@ from unittest import mock
 
 import notify_standin
 import state_seed
+import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
@@ -70,6 +71,7 @@ def end_with(case, cache):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-dash-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         reg = tempo_procs.REGISTRY
         tempo_procs.REGISTRY = self.tmp / "cache" / "tasks"  # an empty registry, whatever the environment holds
@@ -139,7 +141,7 @@ class StateEvents(Base):
         state("wait", "esc-1.md")
         self.assertIn("CLEARED: 1 agent(s)", state("set", "--status", "ABORTED").stdout)
 
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        ev = tempo_state.events(d)
         self.assertEqual([e["ev"] for e in ev],
                          ["init", "agent", "agent", "log", "bump", "bump", "bump", "wait", "set"])
         for e in ev:
@@ -158,9 +160,9 @@ class StateEvents(Base):
         self.assertEqual(ev[7]["state"], "TRIAGE/WAITING-ON-JORGE")
         self.assertEqual((ev[8]["closed"], ev[8]["state"]), (["a2"], "TRIAGE/ABORTED"))
 
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 2))  # the HELD bump counts nothing
-        self.assertIn("# Task State: T-001", (d / "state.md").read_text())
+        self.assertIn("# Task State: T-001", tempo_state.render(tempo_state.read(d)))
         self.assertEqual([p.name for p in d.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_the_other_commands_write_events_too(self):
@@ -186,7 +188,7 @@ class StateEvents(Base):
         state("wait", "esc-1.md")
         self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE  STATUS: RUNNING\n")
         state("adopt")
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()][6:]
+        ev = tempo_state.events(d)[6:]
         for e in ev:
             e.pop("at")
             e["state"] = e["state"].split("/")[1]
@@ -214,7 +216,7 @@ class StateEvents(Base):
         r = script("tempo_run.py", "--task", d, "--label", "unit", "--", "true", cache=self.tmp / "cache",
                    TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        e, end = map(json.loads, (d / "events.jsonl").read_text().splitlines())
+        e, end = map(json.loads, tempo_state.events(d))
         self.assertEqual((end["ev"], end["id"], end["exit"]), ("run-end", e["id"], 0))
         self.assertEqual((e["ev"], e["label"], e["heavy"], Path(e["dir"]).name), ("run", "unit", False, e["id"]))
         self.assertTrue(Path(e["dir"]).is_absolute() and e["id"].startswith("tempo-run-"))
@@ -255,7 +257,7 @@ class Api(Base):
         t = got["T-003"]
         self.assertEqual((t["dir"], t["checkout"], t["tag"], t["alive"]),
                          (str(parent), "repo", tempo_procs.tag(parent), None))
-        self.assertEqual(t["state"], json.loads((parent / "state.json").read_text()))
+        self.assertEqual(t["state"], tempo_state.read(parent))
         self.assertEqual(set(self.tasks("?hours=0")), {"T-001", "T-002", "T-003", "S-1"})
 
     def test_details_of_a_task(self):
@@ -1217,7 +1219,7 @@ class Unreadable(Base):
 
     def test_a_file_read_mid_write_is_read_again(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        good = (d / "state.json").read_text()
+        good = json.dumps(tempo_state.read(d))
         (d / "state.json").write_text(good[:10])
         with mock.patch.object(tempo_dash.time, "sleep", lambda s: (d / "state.json").write_text(good)):
             body = tempo_dash.tasks_body([str(self.root)], 0, registered=False)

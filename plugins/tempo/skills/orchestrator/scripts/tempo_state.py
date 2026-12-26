@@ -389,7 +389,7 @@ PAUSE_LINE_AFTER = ("init", "log", "set", "agent", "wo", "bump", "child")  # the
 
 def top_folder(d, st):
     """The folder of the top task above this one, following `parent` (itself with none). A relative `parent` is read
-    as given, else from the child's repo root; a parent whose state cannot be read is the top. None on a loop."""
+    as given, else from the child's repo root; a parent that is no task is the top. None on a loop."""
     cur = Path(d).resolve()
     seen = {cur}
     while st.get("parent"):
@@ -399,10 +399,7 @@ def top_folder(d, st):
         if cur in seen:
             return None
         seen.add(cur)
-        try:
-            st = read(cur)
-        except BadState:
-            break
+        st = read(cur)
         if st is None:
             break
     return cur
@@ -467,10 +464,7 @@ def live_children(st, path="", seen=None):
         if folder in seen:
             continue
         seen.add(folder)
-        try:
-            cs = read(c["folder"])
-        except BadState:
-            cs = None
+        cs = read(c["folder"])
         out.append((path + name, c["folder"], cs))
         if cs:
             out += live_children(cs, f"{path}{name}/", seen)
@@ -566,11 +560,16 @@ def load(d):
 
 
 def save(d, s):
-    d = Path(d)
+    """Replace the task's whole state with `s`."""
     if s.get("status") in ENDED:
         s.pop("paused", None)
-    for name, text in (("state.json", _state_text(s)), ("state.md", render(s))):
-        _replace_file(d / name, text)
+
+    def replace(held):
+        held.clear()
+        held.update(s)
+
+    if change(d, replace) is None:
+        raise StoreError(f"{d}: it holds no task any more")
 
 
 def shown_pr(s):
@@ -782,9 +781,13 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
 
 
 def activity(d, path):
-    """The newest mtime among the agent's output file, the task's events.jsonl and its runs; now while a run is live."""
-    times = [os.path.getmtime(path), touched(d)]
-    for e in events(d):
+    """The newest mtime among the agent's output file, the task's state and events and its runs; now while a run is
+    live, and while the store cannot be read, which says nothing about the agent."""
+    try:
+        times, seen = [os.path.getmtime(path), touched(d)], events(d)
+    except StoreError:
+        return time.time()
+    for e in seen:
         if e.get("ev") != "run" or not e.get("dir"):
             continue
         run = Path(e["dir"])
@@ -805,7 +808,7 @@ def watch(d, items, idle, poll):
     while True:
         try:
             st = read(d)
-        except BadState:
+        except StoreError:
             st = None
         flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
         waits = []
@@ -1237,7 +1240,7 @@ def accept_sources(d, st, extra=()):
             if c.resolve() in seen or not is_task(c):
                 continue
             other = read(c)
-        except (OSError, BadState):
+        except OSError:
             continue
         if other is None:
             continue
@@ -1456,15 +1459,46 @@ LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
 def orphaned(folder):
-    """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
-    Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
+    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131).
+    Owner 0 (no session found) never counts: that start may still be going."""
     if is_task(folder) or (folder / "state.md").exists():
         return False
-    try:
-        owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
-    except (OSError, ValueError, AttributeError):
+    _, row = _locate(folder)
+    if not row:
         return False
-    return owner > 0 and not tempo_procs.alive(owner)
+    with _backend().read() as db:
+        note = _attrs(db, row["uid"]).get("claim") or {}
+    owner = note.get("owner") or 0
+    if owner <= 0:
+        return False
+    return not tempo_procs.alive(owner, note.get("start"), tempo_procs.start_table([owner]))
+
+
+def _claim_task(folder, owner):
+    """The CLAIMED row and Marker of a folder a claim has just made: its note is the attribute `claim`, which `create`
+    drops. A claim that was there is taken over; the row of a task whose folder was deleted is marked replaced."""
+    holder, relative, p = _place(folder)
+    _follow_checkout(holder)
+    key = _key_for(holder)
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start") if owner > 0 else None
+    note = {"claimed": now(), "pid": os.getpid(), "owner": owner, "start": start}
+    with _backend().write() as db:
+        here = _row_at(db, holder, relative)
+        if here and here["status"] != CLAIMED:
+            _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+            here = None
+        if here:
+            uid, checkout = here["uid"], here["checkout_uid"]
+        else:
+            uid, checkout = _uid(), _checkout(db, holder, key)
+            _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": relative, "label": p.name,
+                                  "status": CLAIMED})
+        _set_attr(db, uid, "claim", note)
+        if here:
+            _update(db, "tasks", {"uid": uid}, {})
+        _claim_refs(db, uid, checkout, relative)
+    _write_marker(p, uid)
+    _confirm({"uid": uid, "marked_at": None})
 
 
 def claim(root, key=None, owner=0):
@@ -1474,11 +1508,11 @@ def claim(root, key=None, owner=0):
     mkdir of T-004 succeeds, and the other moves on to T-005. Folders with any T-NNN
     prefix (a T-003-s1 slice, a T-002-wo-01 worktree) count as taken, so no old id comes back.
     """
+    _require_import()
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    note = json.dumps({"claimed": now(), "pid": os.getpid(), "owner": owner}) + "\n"
     if key:
-        # One lock over check, takeover, mkdir and the .claim write: two starts that both see an orphan would
+        # One lock over check, takeover, mkdir and the claim: two starts that both see an orphan would
         # otherwise each move the other's fresh folder aside and both print TASK (#131).
         with open(root / ".claim.lock", "a+", encoding="utf-8") as held:
             tempo_os.lock(held)
@@ -1495,7 +1529,7 @@ def claim(root, key=None, owner=0):
                 except OSError:
                     return key, False
                 shutil.rmtree(aside, ignore_errors=True)
-            (root / key / ".claim").write_text(note, encoding="utf-8")
+            _claim_task(root / key, owner)
         return key, True
     used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]
     n = max(used, default=0)
@@ -1506,7 +1540,7 @@ def claim(root, key=None, owner=0):
             (root / tid).mkdir()
         except FileExistsError:
             continue
-        (root / tid / ".claim").write_text(note, encoding="utf-8")
+        _claim_task(root / tid, owner)
         return tid, True
 
 
@@ -1571,13 +1605,13 @@ def live_session(folders):
 
 # ---------- the store: the access functions ----------
 #
-# Every other script gets control state from these functions and never sees a connection. They use the store for the
-# import groups in STORE_GROUPS, and the old files for any other group; what only its own script reads has no old side
-# and raises there. A path of
+# Every other script gets control state from these functions and never sees a connection. The task functions use the
+# store. A record uses the store when its import group is in STORE_GROUPS, else the old files; what only its own script
+# reads has no old side and raises there. A path of
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
-STORE_GROUPS = set()  # the import groups whose access functions use the store
+STORE_GROUPS = {"tasks"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 MARKER = ".task"
@@ -1696,6 +1730,49 @@ def _delete(db, table, where):
     return db.run(f"DELETE FROM {table} WHERE {found}", tuple(where.values()))
 
 
+# ---------- what is not imported, and what is gone ----------
+
+def _require_import(folder=None):
+    """The one place that raises NotImported for the tasks group: while its old files wait for the import, or, with
+    `folder`, for a folder that holds old files and that the store does not know."""
+    import tempo_import  # inside: it imports this module at the top
+    if folder is None:
+        count = tempo_import.waiting("tasks")
+        where = f"tasks, {count} old files" if count else None
+    else:
+        where = folder if tempo_import.holds_old(folder) else None
+    if where:
+        raise _not_imported(where)
+
+
+def _not_imported(where):
+    import tempo_import
+    return NotImported(f"{where}: run {tempo_import._command()}")
+
+
+def _there(path, folder=True):
+    """Whether something is at `path`, with `folder` a folder. Only "no such file" and "not a directory" mean that it is
+    gone: what cannot be asked for, such as below a folder that may not be entered, is there."""
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return not folder or stat.S_ISDIR(info.st_mode)
+
+
+class _Closed(StoreError):
+    """A task folder that cannot be asked about: a list goes on without it, and nothing of it is moved or marked."""
+
+
+def _same_folder(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError as e:
+        raise _Closed(f"{a}: {e}") from e
+
+
 # ---------- places: checkouts, repos and Markers ----------
 
 def _main_checkout(holder):
@@ -1727,7 +1804,7 @@ def _place(path):
         holder, folder = p.parent, p.name
     p = holder / folder
     main = _main_checkout(holder)
-    if main and not (p / MARKER).exists() and (main / folder / MARKER).exists():
+    if main and not _there(p / MARKER, False) and _there(main / folder / MARKER, False):
         import tempo_import  # inside: it imports this module at the top
         if not tempo_import.holds_old(p):  # a folder with old files of its own is a task of its own
             holder, p = main, main / folder
@@ -1738,7 +1815,7 @@ def _read_marker(folder):
     try:
         text = tempo_os.read_text(folder / MARKER)
     except tempo_os.Unreadable as e:
-        raise StoreError(str(e)) from e
+        raise _Closed(str(e)) from e
     return (text or "").strip() or None
 
 
@@ -1870,7 +1947,7 @@ def _move_checkout(row, holder):
     """When the checkout folder of the task `row` is gone and `holder`, which holds that task now, has no checkout row,
     the row takes this folder, and with it every task and reference of it. False when that does not hold, or `holder`
     is a repo with another remote."""
-    if Path(row["path"]).is_dir():
+    if _there(row["path"]):
         return False
     key = _remote_key(holder)
     with _backend().write() as db:
@@ -1889,7 +1966,7 @@ def _move_checkout(row, holder):
 def _follow_checkout(holder):
     """Find a moved checkout from the Markers under `holder`, while it has no checkout row, before anything else is
     looked up or made there: a new task would otherwise give it a second row, and a second repo."""
-    if not (holder / ".tempo").is_dir():
+    if not _there(holder / ".tempo"):
         return
     with _backend().read() as db:
         if db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder))):
@@ -1969,13 +2046,14 @@ def _locate(path):
     folder are refused."""
     holder, folder, p = _place(path)
     _follow_checkout(holder)
-    if not p.is_dir():
+    if not _there(p):
         return p, None
     with _backend().read() as db:
         here = _row_at(db, holder, folder)
     marker = _read_marker(p)  # after the row: a Marker is recorded as written only once it is there
     if marker is None:
         if not here or here["marked_at"]:
+            _require_import(p)  # old files there are a task the store does not know, not the lack of one
             return p, None  # no task, or a folder that was made again
         _write_marker(p, here["uid"])  # a kill came between the commit and the Marker
         _confirm(here)
@@ -1989,8 +2067,8 @@ def _locate(path):
         raise NotThisFolder(f"{p}: its Marker names task {marker}, which this store does not hold: run `db load <export>` "
                          "with an export that holds it")
     old = _folder_of(marked)
-    there = old.is_dir()
-    if there and os.path.samefile(old, p):
+    there = _there(old)
+    if there and _same_folder(old, p):
         if not marked["replaced_at"]:
             _confirm(marked)
             return p, marked  # the same folder spelt differently
@@ -2009,7 +2087,7 @@ def _move(uid, holder, folder, p):
     with _backend().write() as db:
         row = _row(db, uid)
         gone = None
-        if not Path(row["path"]).is_dir():
+        if not _there(row["path"]):
             old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
             if old["repo_key"].startswith(("local:", "workspace:")):
                 gone = row["repo_uid"]
@@ -2022,8 +2100,12 @@ def _move(uid, holder, folder, p):
             for other in db.all(_TASK_ROW + "WHERE t.checkout_uid = ? AND t.uid <> ? AND t.replaced_at IS NULL",
                                 (row["checkout_uid"], uid)):
                 moved, old = holder / other["folder"], _folder_of(other)
-                if moved.is_dir() and _read_marker(moved) == other["uid"] \
-                        and not (old.is_dir() and _read_marker(old) == other["uid"]):  # else it is a copy
+                try:
+                    comes = _there(moved) and _read_marker(moved) == other["uid"] \
+                        and not (_there(old) and _read_marker(old) == other["uid"])  # else it is a copy
+                except _Closed:
+                    continue  # it cannot be told: the row stays where it is
+                if comes:
                     _take_place(db, other, checkout, holder, other["folder"], {})
                     came.append(other["uid"])
             _carry_refs(db, came, row, checkout)
@@ -2047,7 +2129,7 @@ def _carry_refs(db, uids, old, checkout):
 
     def turn(found):
         folder = json.loads(found.group(1))
-        if (Path(old["path"]) / folder).is_dir() or _row_at(db, old["path"], folder):
+        if _there(Path(old["path"]) / folder) or _row_at(db, old["path"], folder):
             return found.group(0)
         return _json({"$place": [checkout, folder]})
 
@@ -2285,8 +2367,7 @@ def _add_event(db, uid, event):
 
 def read(dir):
     """The state of the task in `dir`, or None when the folder is no task, or is claimed and has no state yet."""
-    if _old("tasks"):
-        return _file_read(dir)
+    _require_import()
     _, row = _locate(dir)
     if not row:
         return None
@@ -2296,16 +2377,12 @@ def read(dir):
 
 
 def is_task(dir):
-    """Whether `dir` has a state, also one that cannot be read."""
-    if _old("tasks"):
-        try:  # never `exists`: a folder that may not be entered is not a folder that is gone
-            os.stat(Path(dir) / "state.json")
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        except OSError:
-            return True
+    """Whether `dir` has a state, also one that cannot be read, such as old files the store does not know."""
+    _require_import()
+    try:
+        _, row = _locate(dir)
+    except NotImported:
         return True
-    _, row = _locate(dir)
     if not row:
         return False
     with _backend().read() as db:
@@ -2315,8 +2392,7 @@ def is_task(dir):
 def create(dir, state, event=None):
     """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
     and nothing written, when the folder holds a task already."""
-    if _old("tasks"):
-        return _file_create(dir, state, event)
+    _require_import()
     p, row = _locate(dir)
     if row and row["status"] != CLAIMED:
         return None
@@ -2325,7 +2401,7 @@ def create(dir, state, event=None):
     with _backend().read() as db:
         old = _row_at(db, holder, folder)
     # the row of a task that is gone from here: its folder deleted, or deleted and made again
-    deleted = old["uid"] if old and (not p.is_dir() or not _holds(old, _read_marker(p))) else None
+    deleted = old["uid"] if old and (not _there(p) or not _holds(old, _read_marker(p))) else None
     try:
         p.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -2360,8 +2436,7 @@ def change(dir, fn, event=None):
     """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
     that differ are written, and `event` is added with them. None, without a call of fn, when the folder is no task or
     is only claimed."""
-    if _old("tasks"):
-        return _file_change(dir, fn, event)
+    _require_import()
     p, row = _locate(dir)
     if not row or row["status"] == CLAIMED:
         return None
@@ -2383,8 +2458,7 @@ def change(dir, fn, event=None):
 
 
 def events(dir):
-    if _old("tasks"):
-        return _file_events(dir)
+    _require_import()
     _, row = _locate(dir)
     if not row:
         return []
@@ -2394,9 +2468,7 @@ def events(dir):
 
 
 def add_event(dir, /, **fields):
-    if _old("tasks"):
-        _file_add_event(dir, fields)
-        return
+    _require_import()
     _, row = _locate(dir)
     if row:
         with _backend().write() as db:
@@ -2405,8 +2477,7 @@ def add_event(dir, /, **fields):
 
 def touched(dir, procs=False):
     """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
-    if _old("tasks"):
-        return _file_touched(dir, procs)
+    _require_import()
     _, row = _locate(dir)
     if not row:
         return 0.0
@@ -2417,10 +2488,15 @@ def touched(dir, procs=False):
     return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
 
 
-def _in_place(row):
-    """Whether the folder recorded for the task `row` is there and still its own."""
+def _standing(row):
+    """Whether the folder recorded for the task `row` is there and still its own; the error when that cannot be told."""
     folder = _folder_of(row)
-    return folder.is_dir() and _holds(row, _read_marker(folder))
+    if not _there(folder):
+        return False
+    try:
+        return _holds(row, _read_marker(folder))
+    except _Closed as e:
+        return e
 
 
 def _rows_in_use(db):
@@ -2434,27 +2510,23 @@ def _find_moved(holder, archive):
     for pattern in ("*/" + MARKER, *(("archive/*/" + MARKER,) if archive else ())):
         for found in sorted((holder / ".tempo").glob(pattern)):
             folder = found.parent
-            marker = _read_marker(folder)
-            if not marker:
-                continue
-            with _backend().read() as db:
-                row = _row(db, marker)
-            if row and not row["replaced_at"] and row["path"] == str(holder) \
-                    and row["folder"] == folder.relative_to(holder).as_posix():
-                continue
             try:
+                marker = _read_marker(folder)
+                if not marker:
+                    continue
+                with _backend().read() as db:
+                    row = _row(db, marker)
+                if row and not row["replaced_at"] and row["path"] == str(holder) \
+                        and row["folder"] == folder.relative_to(holder).as_posix():
+                    continue
                 _locate(folder)
-            except NotThisFolder:
+            except (NotThisFolder, _Closed):
                 pass
 
 
-def tasks(checkout=None, unreadable=None):
-    """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
-    the archived ones left out. A task found moved has its new place recorded first. `unreadable`: a list that gets
-    (folder, error) for each state of an old file that cannot be read; without it those are left out."""
-    if _old("tasks"):
-        return _file_tasks(checkout, unreadable)
-    only = None if checkout is None else str(Path(checkout).expanduser().resolve())
+def _look_for_moved(only):
+    """Record the new place of each task found moved, in the checkout `only` or, None, in every one with a task that is
+    not at its place."""
     if only:
         _follow_checkout(Path(only))
     with _backend().read() as db:
@@ -2462,14 +2534,115 @@ def tasks(checkout=None, unreadable=None):
         known = only and db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), only))
     if only:
         here = [r for r in rows if r["path"] == only]
-        _find_moved(Path(only), not known or not all(map(_in_place, here)))
+        _find_moved(Path(only), not known or not all(_standing(r) is True for r in here))
     else:
-        for path in sorted({r["path"] for r in rows if not _in_place(r)}):
+        for path in sorted({r["path"] for r in rows if _standing(r) is False}):
             _find_moved(Path(path), True)
+
+
+def _listed_rows(db, only):
+    """[(row, standing)] of the rows in use that a list shows: none under .tempo/archive/."""
+    return [(row, _standing(row)) for row in _rows_in_use(db)
+            if only in (None, row["path"]) and not row["folder"].startswith(_ARCHIVE)]
+
+
+def _unknown_old(only):
+    """[(folder, NotImported)] of the folders in .tempo/ that hold old files and that the store does not know: in the
+    checkout `only`, or in every one the store knows or the import skipped a file of."""
+    import tempo_import
     with _backend().read() as db:
-        return [(_folder_of(row), _load(db, row)) for row in _rows_in_use(db)
-                if row["status"] != CLAIMED and only in (None, row["path"]) and not row["folder"].startswith(_ARCHIVE)
-                and _in_place(row)]
+        if only:
+            holders = {Path(only)}
+        else:
+            machine = _machine(db)
+            holders = {Path(r["path"]) for r in db.all("SELECT path FROM checkouts WHERE machine_id = ?", (machine,))}
+            skipped = db.all("SELECT path FROM imported_files WHERE machine_id = ? AND state = 'skipped'", (machine,))
+            holders |= {Path(r["path"]).parents[2] for r in skipped
+                        if Path(r["path"]).name in tempo_import.DATA and Path(r["path"]).parents[1].name == ".tempo"}
+    out = {}
+    for holder in sorted(holders):
+        try:
+            names = sorted(os.listdir(holder / ".tempo"))
+        except OSError:
+            continue
+        for name in names:
+            folder = holder / ".tempo" / name
+            if name == "archive" or not _there(folder) or not tempo_import.holds_old(folder):
+                continue
+            checkout, relative, p = _place(folder)
+            with _backend().read() as db:
+                if _row_at(db, checkout, relative):
+                    continue
+            try:
+                if _read_marker(p):
+                    continue  # it names a task: that one moved here, or this is a copy of its folder
+            except _Closed:
+                pass
+            out[p] = _not_imported(p)
+    return list(out.items())
+
+
+def tasks(checkout=None, unreadable=None):
+    """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
+    the archived ones left out. A task found moved has its new place recorded first. `unreadable`: a list that gets
+    (folder, error) for each folder whose state cannot be read, one with old files the store does not know among
+    them; without it those are left out."""
+    _require_import()
+    only = None if checkout is None else str(Path(checkout).expanduser().resolve())
+    _look_for_moved(only)
+    out, bad = [], []
+    with _backend().read() as db:
+        for row, standing in _listed_rows(db, only):
+            if row["status"] == CLAIMED or standing is False:
+                continue
+            try:
+                if standing is not True:
+                    raise standing
+                out.append((_folder_of(row), _load(db, row)))
+            except StoreError as e:
+                bad.append((_folder_of(row), e))
+    if unreadable is not None:
+        unreadable += bad + _unknown_old(only)
+    return out
+
+
+def folders():
+    """The task folders of this machine that are there, claimed ones too, none under .tempo/archive/."""
+    _require_import()
+    _look_for_moved(None)
+    with _backend().read() as db:
+        return [_folder_of(row) for row, standing in _listed_rows(db, None) if standing is not False]
+
+
+def _is_gone(row):
+    """A task whose folder is gone, in no list today: not one under .tempo/archive/, and not a claim whose folder is
+    still being made."""
+    return bool(row["marked_at"]) and not row["folder"].startswith(_ARCHIVE) and not _there(_folder_of(row))
+
+
+def prune(under=None, write=True):
+    """The task folders that are gone, each given once: its row is marked replaced. With `under` only that folder and
+    those in it; with `write=False` they are only listed."""
+    _require_import()
+    _look_for_moved(None)
+    under = None if under is None else Path(under).expanduser().resolve()
+
+    def asked(row):
+        folder = _folder_of(row)
+        return _is_gone(row) and (under is None or under == folder or under in folder.parents)
+
+    with _backend().read() as db:
+        found = [row for row in _rows_in_use(db) if asked(row)]
+    if not write or not found:
+        return [_folder_of(row) for row in found]
+    out = []
+    with _backend().write() as db:
+        for row in found:
+            row = _row(db, row["uid"])  # another process may have given it since
+            if not row["replaced_at"] and asked(row):
+                _update(db, "tasks", {"uid": row["uid"]}, {"replaced_at": _stamp()})
+                out.append(_folder_of(row))
+    return out
 
 
 # ---------- processes ----------
@@ -2479,9 +2652,8 @@ def _proc_rows(db, uid):
 
 
 def procs(dir):
-    """The process rows of a task, as procs.json holds them and in its order."""
-    if _old("tasks"):
-        return _file_procs(dir)
+    """The process rows of a task, as procs.json held them and in its order."""
+    _require_import()
     _, row = _locate(dir)
     if not row:
         return []
@@ -2493,8 +2665,7 @@ def change_procs(dir, fn):
     """fn(rows) edits the list of process rows and its dicts in place (returning False writes nothing). A row it was
     given that is still in the list is updated, a new dict is inserted, one taken out is deleted. Returns the rows, or
     None when the folder is no task."""
-    if _old("tasks"):
-        return _file_change_procs(dir, fn)
+    _require_import()
     _, task = _locate(dir)
     if not task:
         return None
@@ -2532,8 +2703,7 @@ def change_procs(dir, fn):
 def sessions():
     """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
     with tempo_procs.alive(pid, start, tempo_procs.start_table([pid]))."""
-    if _old("tasks"):
-        return _file_sessions()
+    _require_import()
     out = []
     with _backend().read() as db:
         for s in db.all("SELECT uid, pid, start_token, plugin_version, level FROM sessions "
@@ -2556,13 +2726,9 @@ def _plugin_version():
 def register(dir, owner):
     """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
     new to the store, or the session's row was marked ended."""
-    if _old("tasks"):
-        _file_register(dir, owner)
-        return
-    if not owner or owner <= 0:
-        return
+    _require_import()
     _, task = _locate(dir)
-    if not task:
+    if not task or not owner or owner <= 0:
         return
     start = tempo_procs.start_table([owner]).get(owner, {}).get("start")
 
@@ -2883,10 +3049,10 @@ def forget_record(kind, key):
         return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
 
 
-# ---------- the old files: tasks ----------
+# ---------- the old files: what records and the import share ----------
 #
-# What the functions above do for a group that is not switched. Names and formats are those the scripts have always
-# written. The paths under the cache come from tempo_procs at each call.
+# Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
+# call.
 
 _FILE_KINDS = ("fleet", "campaign", "watcher", "ledger")  # the kinds another script, or a test, reads
 
@@ -2896,7 +3062,7 @@ def _state_text(state):
 
 
 def _replace_file(path, text):
-    """Write through a temporary file: the dashboard reads while a task runs, never a half-written file."""
+    """Write through a temporary file: a reader never sees a half-written one."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     tempo_os.replace(tmp, path)
@@ -2915,183 +3081,6 @@ def _open_within(path, folder):
         os.close(fd)
         raise
     return fd, info.st_mtime
-
-
-def _mtime(path):
-    try:
-        return os.stat(path).st_mtime
-    except OSError:
-        return None
-
-
-def _file_read(dir):
-    folder = Path(dir)
-    path = folder / "state.json"
-    unread = "state.json cannot be read as JSON"
-    written = None
-    try:
-        fd, written = _open_within(path, folder)
-        with open(fd, encoding="utf-8") as f:  # the time and the text come from one open file
-            state = json.loads(f.read())
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as e:
-        raise BadState(path, unread, _mtime(path) if written is None else written) from e
-    except ValueError as e:
-        raise BadState(path, unread, written) from e
-    if not isinstance(state, dict):
-        raise BadState(path, "state.json is not an object", written) from TypeError(type(state).__name__)
-    state = TaskState(state)
-    state.written = written
-    return state
-
-
-def _file_write(folder, state, event):
-    path = folder / "state.json"
-    _replace_file(path, _state_text(state))
-    state.written = _mtime(path)
-    if event is not None:
-        _file_add_event(folder, event)
-    return state
-
-
-def _file_create(dir, state, event):
-    folder = Path(dir)
-    if is_task(folder):
-        return None
-    folder.mkdir(parents=True, exist_ok=True)
-    return _file_write(folder, _plain(state), event)
-
-
-def _file_change(dir, fn, event):
-    folder = Path(dir)
-    if _file_read(folder) is None:  # raises before a lock file is made
-        return None
-    with open(folder / ".state.lock", "w", encoding="utf-8") as lock:
-        tempo_os.lock(lock)
-        old = _file_read(folder)
-        if old is None:
-            return None
-        new = _plain(old)
-        if fn(new) is False:
-            return old
-        return _file_write(folder, _plain(new), event)
-
-
-def _file_events(dir):
-    folder = Path(dir)
-    try:
-        fd, _ = _open_within(folder / "events.jsonl", folder)
-        with open(fd, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return []
-    out = []
-    for line in text.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict):
-            out.append(event)
-    return out
-
-
-def _file_add_event(dir, fields):
-    """Append one line to <task>/events.jsonl. Never raises, never creates the folder."""
-    try:
-        if Path(dir).is_dir():
-            at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-            line = json.dumps({"at": at, **fields}, ensure_ascii=False) + "\n"
-            with open(Path(dir) / "events.jsonl", "a", encoding="utf-8") as f:
-                f.write(line)  # one write: lines from parallel commands never interleave
-    except Exception:
-        pass
-
-
-def _file_touched(dir, procs):
-    names = ("state.json", "events.jsonl", "procs.json") if procs else ("state.json", "events.jsonl")
-    return max((t for t in (_mtime(Path(dir) / name) for name in names) if t is not None), default=0.0)
-
-
-def _registered_folders():
-    out = []
-    for f in sorted(tempo_procs.REGISTRY.glob("*.json")) if tempo_procs.REGISTRY.exists() else []:
-        try:
-            folder = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if not (folder.parent.name == "archive" and folder.parent.parent.name == ".tempo"):
-            out.append(folder)
-    return out
-
-
-def _file_tasks(checkout, unreadable):
-    if checkout is None:
-        folders = _registered_folders()
-    else:
-        folders = sorted((p.parent for p in (Path(checkout) / ".tempo").glob("*/state.json")), key=lambda p: p.name)
-    out = []
-    for folder in folders:
-        try:
-            state = _file_read(folder)
-        except BadState as e:
-            if unreadable is not None:
-                unreadable.append((folder, e))
-            continue
-        if state is not None:
-            out.append((folder, state))
-    return out
-
-
-def _file_procs(dir):
-    try:
-        return json.loads((Path(dir) / "procs.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-
-
-def _file_change_procs(dir, fn):
-    with tempo_procs.ledger_lock(dir):  # raises OSError for a folder that is not there
-        rows = _file_procs(dir)
-        if fn(rows) is False:
-            return _file_procs(dir)
-        tempo_procs._write(Path(dir) / "procs.json", json.dumps(rows, indent=1))
-    return rows
-
-
-def _file_sessions():
-    out = []
-    for f in sorted(tempo_procs.SESSIONS.glob("*.json")) if tempo_procs.SESSIONS.exists() else []:
-        if not f.stem.isdigit():
-            continue
-        try:
-            dirs = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(dirs, list) and all(isinstance(x, str) for x in dirs):
-            out.append({"pid": int(f.stem), "start": None, "version": None, "level": None, "dirs": dirs})
-    return out
-
-
-def _file_register(dir, owner):
-    """Map the tag back to the folder, and the owning session to its tasks. Cheap; called often."""
-    d = Path(dir).resolve()
-    try:
-        tempo_procs.REGISTRY.mkdir(parents=True, exist_ok=True)
-        tempo_procs._write(tempo_procs.REGISTRY / f"{tempo_procs.tag(d)}.json",
-                           json.dumps({"dir": str(d), "task": d.name}))
-        if owner:
-            tempo_procs.SESSIONS.mkdir(parents=True, exist_ok=True)
-            f = tempo_procs.SESSIONS / f"{owner}.json"
-            try:
-                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
-            except ValueError:
-                cur = []  # an older, non-atomic writer left it half written
-            if str(d) not in cur:
-                tempo_procs._write(f, json.dumps(cur + [str(d)]))
-    except OSError:
-        pass
 
 
 # ---------- the old files: records ----------
@@ -3363,6 +3352,9 @@ def db_status(a):
           f"{tempo_db.SCHEMA}")
     print(f"JOURNAL: {found['journal_mode'] or '-'}, WAL size {found['wal_size']} bytes")
     print(f"PYTHON: {found['interpreter']}, SQLite {found['sqlite']}")
+    if found["exists"]:
+        with _backend().read() as db:
+            print(f"GONE: {sum(map(_is_gone, _rows_in_use(db)))} tasks whose folder is gone")
     import tempo_import
     for line in tempo_import.status_lines(None if found["exists"] else os.path.dirname(found["location"])):
         print(line)
@@ -3902,6 +3894,17 @@ def db_command(a):
 
 
 def main(argv=None):
+    try:
+        return _run(argv)
+    except NotImported as e:
+        print(f"NOT IMPORTED: {e}", file=sys.stderr)
+        return 4
+    except StoreError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 5
+
+
+def _run(argv):
     p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
     sp = p.add_subparsers(dest="cmd", required=True)
     cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
@@ -4066,7 +4069,6 @@ def main(argv=None):
     if a.cmd == "init":
         if is_task(d):
             sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
-        d.mkdir(parents=True, exist_ok=True)
         st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
                        a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
         st["next"] = f"Run {st['stage']}"
@@ -4079,7 +4081,10 @@ def main(argv=None):
         if a.draft: st["draft"] = True
         if a.from_task: st["from"] = a.from_task
         if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
-        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}")
+        if create(d, st) is None:
+            sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
+        tempo_procs.register(d, tempo_procs.find_owner())  # the call above came before there was a task to link
+        emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}")
         print_pause_line(d, st)
         return 0
 

@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts" / "tempo_inv.py"
 
@@ -137,7 +138,7 @@ class Inv(unittest.TestCase):
         git(self.repo, "add", "Makefile")
         git(self.repo, "commit", "-q", "-m", "makefile")
         self.base = git(self.repo, "rev-parse", "HEAD")
-        state = json.loads((d / "state.json").read_text())
+        state = tempo_state.read(d)
         state["base_commit"] = self.base
         state_seed.seed_task(d.parent, d.name, state)
         doc = DOC.format(base=self.base).replace(
@@ -176,7 +177,7 @@ class Inv(unittest.TestCase):
 
     def test_a_base_git_cannot_read_is_not_ready(self):
         d = self.inv("INV-AV-12")
-        state = json.loads((d / "state.json").read_text())
+        state = tempo_state.read(d)
         state["base_commit"] = "0" * 40
         state_seed.seed_task(d.parent, d.name, state)
         code, out = self.run_script("check", d, "--repo", self.repo, "--head", self.base)

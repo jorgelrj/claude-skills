@@ -104,14 +104,8 @@ def text(p, root=None, tail=False, cap=512 * 1024):
 
 
 def load_state(d):
-    """The state of the task in `d`, or None when it has none. BadState when there is one that cannot be read."""
-    for again in (True, False):
-        try:
-            return tempo_state.read(d)
-        except tempo_state.BadState as e:
-            if not (again and isinstance(e.__cause__, ValueError)):
-                raise
-            time.sleep(0.05)  # read mid-write: plugin versions before 0.22.0 did not write it atomically
+    """The state of the task in `d`, or None when it has none. StoreError when there is one that cannot be read."""
+    return tempo_state.read(d)
 
 
 HIDDEN = ("procs.json", "procs.log", "procs")  # the ledger, the teardown log, the service logs: all hold command lines
@@ -449,8 +443,8 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
                 continue
             try:
                 st = load_state(d)
-            except tempo_state.BadState as e:
-                bad[str(d)] = e.why
+            except tempo_state.StoreError as e:
+                bad[str(d)] = str(e)
                 continue
             if st is None:
                 continue

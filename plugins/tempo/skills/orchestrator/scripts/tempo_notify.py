@@ -151,10 +151,7 @@ def _int(v, default=0):
 # ---------------------------------------------------------------- state and settings
 
 def read_state(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
 def child_states(st):
@@ -174,10 +171,7 @@ def child_states(st):
             if key in seen:
                 continue
             seen.add(key)
-            try:
-                cs = tempo_state.read(folder)
-            except tempo_state.BadState:
-                continue
+            cs = tempo_state.read(folder)
             if cs is None:
                 continue
             out.append((folder, cs))
@@ -725,7 +719,11 @@ def cmd_hold(d, seq):
         poll = min(HOLD_POLL, float(os.environ.get("TEMPO_NOTIFY_HOLD_POLL") or HOLD_POLL))
         failed = 0  # looks in a row with no settings ever read well
         while True:
-            st = read_state(d)
+            try:
+                st = read_state(d)
+            except tempo_state.StoreError:  # it says nothing about the wait: look again
+                time.sleep(poll)
+                continue
             if not waits_on(st, seq):
                 return 0
             led = peek(d, st)
@@ -758,27 +756,21 @@ def mark_seen(d, st, now):
 
 
 def scan(now, mark=False):
-    """One entry per registered task folder: {"dir", "st", "wait", "why"}; "st" None when the folder or its state.json is gone
-    or unreadable ("why"). `mark` (a tick): note the first sight of a wait that has no waiting_since, and drop the registry
-    record of a gone task."""
-    out, seen = [], set()
-    reg = Path(tempo_procs.HOME_CACHE) / "tasks"
-    for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
-        try:
-            d = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        key = str(d.resolve()) if d.exists() else str(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        st = read_state(d)
-        why = "" if st else ("gone" if not tempo_state.is_task(d) else "unreadable")
-        if mark and why == "gone":
+    """One entry per task folder of this machine: {"dir", "st", "wait", "why"}; "st" None when the folder is gone or its
+    state cannot be read ("why"). `mark` (a tick): note the first sight of a wait that has no waiting_since, and mark a
+    gone task, so that it is reported once."""
+    out, unread = [], []
+    gone = set(tempo_state.prune(write=mark))
+    tempo_state.tasks(unreadable=unread)
+    for d in sorted({*tempo_state.folders(), *gone, *(folder for folder, _ in unread)}, key=str):
+        st, why = None, "gone" if d in gone else ""
+        if not why:
             try:
-                f.unlink()  # reported once: the next tick does not read it again
-            except OSError:
-                pass
+                st = read_state(d)
+            except tempo_state.StoreError:
+                why = "unreadable"
+            if st is None and not why:
+                continue  # a claimed folder with no state yet
         if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
                 and event_start(d, st) is None:
             mark_seen(d, st, now)
@@ -910,10 +902,7 @@ def workspace_prs(st):
     for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
         if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
             continue
-        try:
-            kid = tempo_state.read(c["folder"])
-        except tempo_state.BadState:
-            continue
+        kid = tempo_state.read(c["folder"])
         if kid is not None:
             kids.append(kid)
     parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
