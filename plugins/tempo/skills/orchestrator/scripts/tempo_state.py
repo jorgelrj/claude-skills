@@ -455,10 +455,11 @@ def print_pause_line(d, st):
 
 
 def archived(folder):
-    """Whether `folder` lies in a .tempo/archive/. A walk over a task's children leaves such a child out: it was put
+    """Whether `folder`, as it is given or as it resolves, lies in a .tempo/archive/: a link may lead into one or, as a
+    linked `.tempo` does, out of it. A walk over a task's children leaves such a child out: it was put
     away. Its parent's link follows it there, so `read` still finds it."""
-    parts = Path(folder).resolve().parts
-    return (".tempo", "archive") in zip(parts, parts[1:-1])
+    return any((".tempo", "archive") in zip(parts, parts[1:-1])
+               for parts in (Path(os.path.abspath(folder)).parts, Path(folder).resolve().parts))
 
 
 def live_children(st, path="", seen=None):

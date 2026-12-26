@@ -581,6 +581,22 @@ class ArchiveTest(Base):
         self.assertEqual(self.run_cli("archive", "--task", self.tdir("T-ws-api")).returncode, 0)
         self.assert_one_archive(self.run_cli("archive", "--task", self.tdir("T-ws")))
 
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_nor_where_the_tempo_folder_is_a_link(self):
+        data = self.repo.parent / "tempo-data"
+        (self.repo / ".tempo").rename(data)
+        (self.repo / ".tempo").symlink_to(data)
+        self.drop_stale("T-ws")
+        child = self.repo / ".tempo" / "archive" / "T-ws-api"  # put away as the checkout spells it
+        child.parent.mkdir(exist_ok=True)
+        self.tasks["T-ws-api"].rename(child)
+        self.assertEqual(tempo_state.read(child)["status"], "DROPPED")
+        r = self.run_cli("archive", "--task", self.tdir("T-ws"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x.split(" -> ")[0].rsplit("/", 1)[1] for x in r.stdout.splitlines()
+                          if x.startswith("ARCHIVED ")], ["T-ws"])
+        self.assertTrue(child.is_dir())
+
     def test_a_second_run_after_the_parent_s_move_failed(self):
         self.drop_stale("T-ws")
         r, _ = self.run_driven({"keep": "T-ws"}, "archive", "--task", self.tdir("T-ws"))

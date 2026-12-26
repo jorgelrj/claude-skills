@@ -836,6 +836,22 @@ class ArchivedChildren(Case):
         self.assertNotIn("feat/3", tempo_campaign.node_branch_map({"nodes": {"n": node}}))
 
 
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_link_on_the_way_hides_no_archive_and_makes_none(self):
+        (self.tmp / "data" / "T-002").mkdir(parents=True)
+        (self.tmp / "data" / "archive" / "T-003").mkdir(parents=True)
+        (self.repo / ".tempo").symlink_to(self.tmp / "data")
+        self.assertTrue(tempo_state.archived(self.repo / ".tempo" / "archive" / "T-003"))
+        self.assertFalse(tempo_state.archived(self.repo / ".tempo" / "T-002"))
+        (self.tmp / "shortcut").symlink_to(self.tmp / "data" / "T-002")
+        self.assertFalse(tempo_state.archived(self.tmp / "shortcut"))
+        other = self.tmp / "other" / ".tempo"
+        (self.tmp / "elsewhere" / "T-004").mkdir(parents=True)
+        other.mkdir(parents=True)
+        (other / "archive").symlink_to(self.tmp / "elsewhere")
+        self.assertTrue(tempo_state.archived(other / "archive" / "T-004"))
+
+
 class TaskList(Case):
     def names(self, folders):
         return [p.name for p in folders]

@@ -129,6 +129,12 @@ class ArchivedChildren(Base):
         self.assertEqual([t["task"] for t in found], ["T-001"])
         self.assertNotEqual(found[0]["section"], "needs")
 
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_the_same_where_the_tempo_folder_is_a_link(self):
+        (self.root / "data").mkdir()
+        (self.root / ".tempo").symlink_to(self.root / "data")
+        self.test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent()
+
 
 class StateEvents(Base):
     def test_state_commands_write_events(self):
