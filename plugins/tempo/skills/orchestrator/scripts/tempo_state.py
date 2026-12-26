@@ -2106,7 +2106,19 @@ def _deref(db, value):
         return str(_folder_of(row)) if row else None
     if isinstance(value, dict) and set(value) == {"$place"}:
         checkout, folder = value["$place"]
-        return str(Path(db.one("SELECT path FROM checkouts WHERE uid = ?", (checkout,))["path"]) / folder)
+        row = db.one("SELECT path FROM checkouts WHERE uid = ?", (checkout,))
+        return str(Path(row["path"]) / folder) if row else None  # as a lost task: a partial load can leave it out
+    return value
+
+
+def _as_stored(db, value, stored, name):
+    """`value` to write over the JSON text `stored`. A folder whose task or checkout is not in the store reads as None:
+    what named it stays, unless the folder is given anew."""
+    if isinstance(value, dict) and name in value and value[name] is None:
+        before = _loads(stored)
+        before = before.get(name) if isinstance(before, dict) else None
+        if isinstance(before, dict) and _deref(db, before) is None:
+            return {**value, name: before}
     return value
 
 
@@ -2186,6 +2198,10 @@ def _write_items(db, uid, folder, kind, old, new, at=None):
                 last += 1
                 add(key, last, value)
             elif not _same(before.get(key, _MISSING), value):
+                if kind == "children":
+                    row = db.one("SELECT value FROM task_items WHERE task_uid = ? AND kind = ? AND item_key = ?",
+                                 (uid, kind, key))
+                    value = _as_stored(db, value, row["value"], "folder")
                 _update(db, "task_items", where(key), {"value": stored(value)})
         return
     before = old if isinstance(old, list) else []
@@ -2689,6 +2705,9 @@ def _write_nodes(db, uid, old, new):
     for key, node in after.items():
         if key in rows and _same(old.get(key, _MISSING), node):
             continue
+        if key in rows:
+            row = db.one("SELECT value FROM campaign_nodes WHERE campaign_uid = ? AND node_key = ?", (uid, key))
+            node = _as_stored(db, node, row["value"], "task_dir")
         stored = _with(node, "task_dir", lambda f: _ref(db, f))
         ref = stored.get("task_dir") if isinstance(stored, dict) else None
         status = node.get("status") if isinstance(node, dict) else None

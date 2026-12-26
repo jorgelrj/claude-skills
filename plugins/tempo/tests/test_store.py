@@ -2268,6 +2268,25 @@ class Export(Case):
         self.assertIn("| s1 |", tempo_state.tracker(self.task, tempo_state.read(self.task)) or
                       (self.task / "tracker.md").read_text(encoding="utf-8"))
 
+    def test_a_place_whose_checkout_was_lost_reads_as_none(self):
+        other = self.checkout("other")
+        self.made(parent=str(other / ".tempo" / "T-008"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(other / ".tempo" / "T-009"), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(other / ".tempo" / "T-009")}}})
+        self.saved_and_loaded(f"UPDATE checkouts SET path = CAST(x'ff' AS TEXT) WHERE path = '{other}'")
+        found = tempo_state.read(self.task)
+        self.assertEqual((found["parent"], found["children"]["s1"]["folder"]), (None, None))
+        self.assertIsNone(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"])
+        stored = self.rows("task_items")
+        self.set_next(self.task)
+        self.assertEqual([r["value"] for r in self.rows("task_items")], [r["value"] for r in stored])
+        tempo_state.change(self.task, lambda st: st["children"]["s1"].update(stage="BUILD"))
+        tempo_state.change_record("campaign", "c1", lambda rec: rec["nodes"]["n1"].update(status="RUNNING"))
+        for table in ("task_items", "campaign_nodes"):
+            [row] = self.rows(table)
+            self.assertIn("$place", row["value"], table)
+
     def test_a_load_names_what_was_left_out(self):
         self.with_events(3)
         self.spoil(1)
