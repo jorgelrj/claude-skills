@@ -2114,7 +2114,7 @@ class NotThisFolder(StoreError):
 
 
 _TASK_ROW = ("SELECT t.uid, t.checkout_uid, t.folder, t.flow, t.stage, t.status, t.wait_seq, t.parent_uid, "
-             "t.written_at, t.replaced_at, t.marked_at, c.path, c.repo_uid, c.machine_id AS checkout_machine "
+             "t.written_at, t.revision, t.replaced_at, t.marked_at, c.path, c.repo_uid, c.machine_id AS checkout_machine "
              "FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid ")
 
 
