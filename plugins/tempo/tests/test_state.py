@@ -1786,7 +1786,7 @@ class TicketSync(Base):
         self.assertNotIn("synced", self.json())  # --check records nothing
         out = self.sync("--task", str(self.d))
         self.assertIn("WARN: POD-7 not synced: atlassian-multi is not installed", out)  # it ran: a WARN never stops the task
-        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}/state.json", out)
+        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}\n", out)
         self.assertIn("atlassian-multi is not installed", self.json()["synced"]["start"]["result"])
         self.assertIn("- Ticket sync: start at ", tempo_state.render(tempo_state.read(self.d)))
         self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")

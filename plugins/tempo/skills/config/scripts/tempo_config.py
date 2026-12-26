@@ -191,14 +191,14 @@ Commands:
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
-Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
+Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found,
+4 (sync --task, ticket-news) old task files are not imported into the store: a NOT IMPORTED: line names the command.
 """
 import argparse
 import concurrent.futures
 import copy
 import datetime
 import difflib
-import errno
 import functools
 import hashlib
 import json
@@ -907,15 +907,31 @@ def sync_ticket(cfg, cwd, event, text, check=False):
 STATE_SCRIPT = CONFIG_DIR.parent / "orchestrator" / "scripts" / "tempo_state.py"
 
 
+def state_command(*args):
+    """Run tempo_state.py, which alone opens the store: this script may be on a Python that must not (uv picks it).
+    It never starts the import of old files."""
+    return subprocess.run([sys.executable, str(STATE_SCRIPT), "--no-import", *map(str, args)], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+
+
+def not_imported(r):
+    """The `NOT IMPORTED:` line of a tempo_state.py command that exited 4 because old files wait, else None."""
+    lines = (r.stdout + r.stderr).splitlines() if r.returncode == 4 else []
+    return next((x for x in lines if x.startswith("NOT IMPORTED:")), None)
+
+
 def record_sync(task, event, lines):
     """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
-    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1)."""
-    r = subprocess.run([sys.executable, str(STATE_SCRIPT), "synced", str(task), event, "--result", "; ".join(lines)],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1). Returns (the
+    exit code of the command, the line to print)."""
+    r = state_command("synced", task, event, "--result", "; ".join(lines))
+    waits = not_imported(r)
+    if waits:
+        return 4, waits
     if r.returncode:
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
-        return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
-    return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+        return 0, f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
+    return 0, f"RECORDED: {event} sync in {Path(task).as_posix()}"
 
 
 # ---------- claiming the tickets of a batch, and handing them back (#282) ----------
@@ -1263,14 +1279,14 @@ def ticket_news(cfg, cwd, key, task, start=False, ack=False):
             return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
         since = mem.get("read_at")
         if not since:
-            sys.path.insert(0, str(STATE_SCRIPT.parent))
-            import tempo_state  # only here: nothing else in this script reads a task's state
-            try:
-                state = tempo_state.read(task)
-            except tempo_state.BadState as e:
-                raise e.__cause__
-            if state is None:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(Path(task) / "state.json"))
+            shown = state_command("show", task, "--json")
+            waits = not_imported(shown)
+            if waits:
+                return 4, waits
+            if shown.returncode:
+                why = (shown.stderr or shown.stdout).strip().splitlines() or [f"exit {shown.returncode}"]
+                raise RuntimeError(why[-1])
+            state = json.loads(shown.stdout)
             since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
         before = mem.get("comments")
         mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}
@@ -3601,9 +3617,11 @@ def main(argv=None):
 
         if a.cmd == "sync":
             out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            code = 0
             if a.task and not a.check:
-                out.append(record_sync(a.task, a.event, out))
-            print("\n".join(out)); return 0
+                code, line = record_sync(a.task, a.event, out)
+                out.append(line)
+            print("\n".join(out)); return code
 
         if a.cmd == "claim":
             items = [tuple(i.split("=", 1)) if "=" in i else (i, i) for i in a.item]

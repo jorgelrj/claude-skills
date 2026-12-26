@@ -38,6 +38,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
     tempo_python.switch(required=not tempo_python.helps())
 import tempo_notify_channels as channels  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_python  # noqa: E402
 
 LABEL = "tempo.notify"
 UNIT = "tempo-notify"
@@ -289,10 +290,10 @@ def job_env():
 
 
 def interpreter_problem():
-    """None when the job can run: uv is on PATH, or this python has pyyaml and jsonschema."""
-    if shutil.which("uv"):
-        return None
-    if run([sys.executable, "-c", "import yaml, jsonschema"]).returncode == 0:
+    """None when the job can run: uv is on PATH, or a python that runs tempo_config.py has pyyaml and jsonschema."""
+    how = tempo_procs.config_python()
+    # the interpreter this run was first started with does not count: the job does not know it
+    if how[0] == "uv" or how[0] != tempo_python.first and tempo_procs.has_packages(how[0]):
         return None
     return (f"cannot install: neither uv nor pyyaml and jsonschema for {sys.executable} were found: "
             f"install uv (https://docs.astral.sh/uv/) or run `{sys.executable} -m pip install pyyaml jsonschema`")

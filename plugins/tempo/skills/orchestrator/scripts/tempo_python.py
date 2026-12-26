@@ -14,7 +14,7 @@ from pathlib import Path
 
 MARK = "TEMPO_PYTHON_SWITCH"  # "<starts so far>:<the path last started>", removed as soon as it is read
 FIRST = "TEMPO_PYTHON_FIRST"  # the interpreter the script was first started with, removed as soon as it is read
-first = sys.executable  # that interpreter, also after a start again
+first = None  # that interpreter, once the script has started again on another
 NAMES = ("python3", "python", *(f"python3.{n}" for n in range(9, 20)))
 # the folders, or patterns of folders, that are searched after PATH and uv's Pythons
 FIXED_PLACES = ("/opt/homebrew/bin", "/usr/local/bin", "/Library/Frameworks/Python.framework/Versions/*/bin")
@@ -288,7 +288,7 @@ def _start(target, mark):
     rest = sys.orig_argv[1:] if hasattr(sys, "orig_argv") \
         else [*subprocess._args_from_interpreter_flags(), *sys.argv]
     os.environ[MARK] = mark
-    os.environ[FIRST] = first
+    os.environ[FIRST] = first or sys.executable
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -306,7 +306,7 @@ def switch(search=True, required=True):
     `required` is False. Call it before reading stdin or changing anything."""
     global first
     starts, _, tried = os.environ.pop(MARK, "").partition(":")
-    first = os.environ.pop(FIRST, None) or sys.executable
+    first = os.environ.pop(FIRST, None)
     os.environ.pop("__PYVENV_LAUNCHER__", None)
     if _fixed_here():
         return True

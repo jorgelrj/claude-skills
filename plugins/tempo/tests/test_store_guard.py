@@ -201,7 +201,7 @@ class WithoutSqlite(unittest.TestCase):
         self.assertIn("tempo.db", switched.stdout)
 
 
-# No switch() for these: tempo_config.py never opens the store (AC-59), and it may run in an environment uv made, which
+# No switch() for these: tempo_config.py never opens the store, and it may run in an environment uv made, which
 # another Python would not have. The other two are switched with the records they move.
 NO_SWITCH = {"tempo_config.py"}
 OPEN_UNTIL_THEIR_GROUP = {"tempo_usage.py", "tempo_ticket.py"}
@@ -247,7 +247,7 @@ def switches_first(source):
 
 
 class EveryEntrySwitches(unittest.TestCase):
-    """Every script and hook that can reach the store starts on a fixed Python (AC-58). Found by their imports."""
+    """Every script and hook that can reach the store starts on a fixed Python. Found by their imports."""
 
     def modules(self):
         return {p.stem: p for p in SCRIPTS.glob("tempo_*.py")}

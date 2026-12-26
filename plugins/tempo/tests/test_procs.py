@@ -20,6 +20,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
+import tempo_python  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tempo_state  # noqa: E402
 import state_seed  # noqa: E402
@@ -89,6 +90,54 @@ class Cfg(unittest.TestCase):
             self.assertEqual(run.call_args[0][0], [*how, str(tempo_procs.CONFIG), "--repo", str(Path("/r")), "resolve", "--format", "json"])
             self.assertTrue(run.call_args[1]["check"] and run.call_args[1]["timeout"])
         self.assertTrue(tempo_procs.CONFIG.is_file())
+
+
+class ConfigPython(unittest.TestCase):
+    """The words before tempo_config.py: uv, else the first interpreter that has PyYAML and jsonschema."""
+
+    def words(self, uv=None, has=(), first="/first/python", found="/path/python3"):
+        with mock.patch.object(shutil, "which", return_value=uv), \
+                mock.patch.object(tempo_procs.tempo_os, "which", return_value=found), \
+                mock.patch.object(tempo_python, "first", first), \
+                mock.patch.object(tempo_procs, "has_packages", lambda python: python in has):
+            return tempo_procs.config_python()
+
+    def test_uv_when_it_is_there(self):
+        self.assertEqual(self.words(uv="/bin/uv", has=(sys.executable,)), ["uv", "run", "--quiet"])
+
+    def test_the_first_of_the_three_that_has_the_packages(self):
+        self.assertEqual(self.words(has=(sys.executable, "/first/python", "/path/python3")), [sys.executable])
+        self.assertEqual(self.words(has=("/first/python", "/path/python3")), ["/first/python"])
+        self.assertEqual(self.words(has=("/path/python3",)), ["/path/python3"])
+
+    def test_this_one_when_none_has_them(self):
+        self.assertEqual(self.words(), [sys.executable])
+        self.assertEqual(self.words(first=sys.executable, found=None), [sys.executable])
+
+    @unittest.skipIf(os.name == "nt", "a shell script as the other Python")
+    def test_the_packages_are_asked_for_and_the_working_folder_supplies_none(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lacks = tmp / "python3"
+        lacks.write_text("#!/bin/sh\nexit 1\n")
+        lacks.chmod(0o755)
+        self.assertFalse(tempo_procs.has_packages(str(lacks)))
+        self.assertFalse(tempo_procs.has_packages(str(tmp / "nothing")))
+        (tmp / "yaml.py").write_text(f"open({str(tmp / 'ran')!r}, 'w').close()\n")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)
+        tempo_procs.has_packages(sys.executable)
+        self.assertFalse((tmp / "ran").exists())
+
+    def test_cfg_and_tickets_use_them(self):
+        with mock.patch.object(tempo_procs, "config_python", return_value=["/the/python"]), \
+                mock.patch.object(tempo_procs.subprocess, "run", return_value=mock.Mock(stdout="")) as run, \
+                mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=OSError("no")) as spawn:
+            tempo_procs.cfg(Path("/r"), "resolve")
+            tempo_procs.tickets(Path("/r"), "unclaim", "/r/record.json")
+        self.assertEqual(run.call_args[0][0][:2], ["/the/python", str(tempo_procs.CONFIG)])
+        self.assertEqual(spawn.call_args[0][0][:2], ["/the/python", str(tempo_procs.CONFIG)])
 
 
 def task(d):
@@ -207,6 +256,16 @@ class SessionEnd(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         return case
+
+    def test_without_a_fixed_python_what_carries_the_mark_is_still_stopped(self):
+        case = self.ending()
+        [before] = case.rows()
+        mine = {"pid": 7, "ppid": 1, "pgid": 7, "rss_kb": 0, "uid": 0, "age_s": 0, "start": "x",
+                "command": "sleep 9", "env": "TEMPO_OWNER=4242"}
+        with mock.patch.object(tempo_python, "affected", return_value=True):  # every open of the store is refused
+            spawn = case.ended({7: mine})
+        self.assertEqual(json.loads(Path(spawn.call_args[0][0][-1]).read_text())["pids"], [7])
+        self.assertEqual(case.rows(), [before])
 
     def test_the_row_is_marked_ended_and_stays(self):
         case = self.ending()

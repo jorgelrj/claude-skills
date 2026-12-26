@@ -483,9 +483,31 @@ def event(task_dir, **fields):
         pass
 
 
+def has_packages(python):
+    """Whether the interpreter `python` has PyYAML and jsonschema, which tempo_config.py needs."""
+    try:  # in this folder of ours: `-c` imports from the working folder first
+        return subprocess.run([python, "-c", "import yaml, jsonschema"], stdin=subprocess.DEVNULL, capture_output=True,
+                              cwd=os.path.dirname(os.path.abspath(__file__)), timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def config_python():
+    """The words before the path of tempo_config.py in a command: uv when it is there, else the first of this
+    interpreter, the one this script was first started with and `python3` on PATH that has PyYAML and jsonschema. With
+    none it is this one, whose run says what it lacks."""
+    if shutil.which("uv"):
+        return ["uv", "run", "--quiet"]
+    import tempo_python
+    for python in (sys.executable, tempo_python.first, tempo_os.which("python3")):
+        if python and has_packages(python):
+            return [python]
+    return [sys.executable]
+
+
 def cfg(repo, *args):
     """Run tempo_config.py for `repo` and return what it prints. Raises when it fails or takes over 60 s."""
-    how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+    how = config_python()
     return subprocess.run([*how, str(CONFIG), "--repo", str(repo), *map(str, args)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=60, check=True).stdout
 
@@ -499,7 +521,7 @@ def tickets(repo, verb, record, *items, apart=(), again=""):
     finishes one cut short. Never raises: a tracker that is down never stops a start."""
     if verb == "claim" and os.environ.get("TEMPO_CLAIM") == "0":
         return []
-    how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+    how = config_python()
     try:
         p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", str(record),
                             *[f"--item={i}" for i in items], *[f"--apart={t}" for t in apart]],

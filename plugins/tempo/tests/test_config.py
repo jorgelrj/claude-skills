@@ -12,6 +12,7 @@ installed (uv brings both), else this Python, which then needs both installed. W
 skipped and one line on stderr says so, so `OK (skipped=N)` cannot hide it.
 Each test makes its own git repo in a temp folder.
 """
+import ast
 import json
 import os
 import shutil
@@ -240,6 +241,30 @@ class StateDb(unittest.TestCase):
         self.assertIn(f"{f}: defaults.state.db.location", self.cfg("check", code=1))
         f = self.workspace(entry=bad)
         self.assertIn(f"{f}: repos.app.state.db.location", self.cfg("check", code=1))
+
+
+@unittest.skipIf(SKIP, SKIP)
+class StoreThroughState(unittest.TestCase):
+    """tempo_config.py may run on an affected Python, so it reads and records a task through tempo_state.py."""
+
+    def setUp(self):
+        Config.setUp(self)
+
+    write = lambda self, text: Config.write(self, text)
+
+    def test_it_never_imports_the_store(self):
+        source = (CONFIG / "scripts" / "tempo_config.py").read_text(encoding="utf-8")
+        named = {name for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.Import, ast.ImportFrom))
+                 for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module])}
+        self.assertEqual(named & {"tempo_state", "tempo_db", "sqlite3"}, set())
+
+    def test_the_sync_of_a_task_whose_state_is_not_imported_hands_on_exit_4(self):
+        d = self.repo / ".tempo" / "T-009"
+        d.mkdir()
+        (d / "state.json").write_text('{"task": "T-009"}')
+        out = Config.cfg(self, "sync", "start", "--text", "nothing here", "--task", d, code=4)
+        self.assertRegex(out, r"^SYNC: OFF \(no ticket in the request\)\nNOT IMPORTED: .*db import-files\n$")
+        self.assertTrue((d / "state.json").is_file())
 
 
 @unittest.skipIf(SKIP, SKIP)

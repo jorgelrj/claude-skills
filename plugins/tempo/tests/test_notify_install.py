@@ -78,6 +78,42 @@ class Base(unittest.TestCase):
         return self.cache / "notify" / "tick.py"
 
 
+class FixedPython(Base):
+    """An install that starts on an affected Python leaves the job and runner.json a fixed one."""
+
+    def test_the_job_can_run_with_uv_or_a_python_that_has_the_packages(self):
+        for how, has, ok in ((["uv", "run", "--quiet"], False, True), (["/a/python"], True, True),
+                             (["/a/python"], False, False)):
+            with self.subTest(how=how, has=has), mock.patch.object(tempo_procs, "config_python", return_value=how), \
+                    mock.patch.object(tempo_procs, "has_packages", return_value=has):
+                said = I.interpreter_problem()
+                self.assertEqual(said is None, ok, said)
+        with mock.patch.object(tempo_procs, "config_python", return_value=["/first/python"]), \
+                mock.patch.object(tempo_procs, "has_packages", return_value=True), \
+                mock.patch.object(I.tempo_python, "first", "/first/python"):
+            self.assertIn("cannot install", I.interpreter_problem())
+
+    @unittest.skipIf(os.name == "nt", "a link as the other Python")
+    def test_the_job_and_the_runner_name_the_fixed_python(self):
+        fixed = self.tmp / "fixed" / "python3"
+        fixed.parent.mkdir()
+        fixed.symlink_to(os.path.realpath(sys.executable))
+        site = self.tmp / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            "import sqlite3, sys\n"
+            f"if not sys.executable.startswith({str(fixed.parent)!r}):\n"
+            "    sqlite3.sqlite_version_info, sqlite3.sqlite_version = (3, 51, 0), '3.51.0'\n")
+        machine = self.tmp / "machine"
+        machine.mkdir()
+        (machine / "python.json").write_text(json.dumps({"path": str(fixed), "sqlite": "x"}))
+        r = self.cli("install", "--scheduler", "launchd",
+                     env={"PYTHONPATH": str(site), "TEMPO_MACHINE_FILE": str(machine / "machine.json")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(plistlib.loads(self.plist().read_bytes())["ProgramArguments"], [str(fixed), str(self.shim())])
+        self.assertEqual(json.loads((self.cache / "notify" / "runner.json").read_text())["python"], str(fixed))
+
+
 class Launchd(Base):
     def test_dry_run_plist(self):
         r = self.cli("install", "--scheduler", "launchd", "--dry-run", "--every", "7")
