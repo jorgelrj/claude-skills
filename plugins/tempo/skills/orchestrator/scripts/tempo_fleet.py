@@ -2903,6 +2903,9 @@ def tells(status):
     return status in ENDED or status in NEEDS_YOU or status == "ORPHANED"
 
 
+UNREAD = "|unread"  # ends the signature of a worker whose task could not be read, which was said once
+
+
 def watch_sig(rec, st, status):
     """What the watcher remembers of a worker: its run (a key used again is a new worker), how many times its status
     changed (a worker resumed that ends the same way again moved twice, even when no poll saw it run), its status,
@@ -2931,39 +2934,66 @@ def watch_step(seen, since, mine=None):
     `seen`: its changes go into `mine` (key -> (sig, lines)) for record_mine to print and record. Without `mine` its
     lines are returned with the others and nothing is recorded."""
     lines, live = [], False
-    recs = [settle_dropped(r) for r in records() if allowed(r)]
+    recs = [_settled(r) for r in records() if allowed(r)]
     with Locked("watch"):
         shared = session_file().get("seen") or {}
     others = set()
     tempo_notify._SETTINGS.clear()  # the watcher lives for hours: each poll judges a hold by the settings of now
     for rec in recs:
-        key = rec["key"]
-        st = task_state(rec) if rec.get("cwd") else None
-        status = shown_status(rec)
-        sig = watch_sig(rec, st, status)
-        live = live or status not in ENDED
-        if status not in ENDED and st:
-            for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
-                tempo_notify.ensure_hold(folder)
-        if started_here(rec):
-            if shared.get(key) != sig:
-                got = worker_lines(rec, st, status) if tells(status) else []
-                if mine is None:
-                    lines += got
-                else:
-                    mine[key] = (sig, got)
-            continue
-        others.add(key)
-        prev = seen.get(key)
-        seen[key] = sig
-        if prev == sig or not tells(status):
-            continue
-        if prev is None and status in ENDED and float(rec.get("created") or 0) < since:
-            continue
-        lines += worker_lines(rec, st, status)
+        here = started_here(rec)
+        if not here:
+            others.add(rec["key"])
+        live = live or shown_status(rec) not in ENDED
+        try:
+            lines += _watch_one(rec, here, seen, shared, since, mine)
+        except tempo_state.StoreError as e:  # one task that cannot be read never hides the other workers
+            key = rec["key"]
+            last = (shared if here else seen).get(key) or ""
+            if last.endswith(UNREAD):
+                continue  # named already
+            got = [f"{key}  UNREADABLE  {e}"]
+            if not here:
+                seen[key] = last + UNREAD
+                lines += got
+            elif mine is None:
+                lines += got
+            else:
+                mine[key] = (last + UNREAD, got)
     for key in set(seen) - others:
         del seen[key]
     return lines, live
+
+
+def _settled(rec):
+    try:
+        return settle_dropped(rec)
+    except tempo_state.StoreError:  # `_watch_one` names it
+        return rec
+
+
+def _watch_one(rec, here, seen, shared, since, mine):
+    """The lines one look at one worker adds, as watch_step says."""
+    key = rec["key"]
+    st = task_state(rec) if rec.get("cwd") else None
+    status = shown_status(rec)
+    sig = watch_sig(rec, st, status)
+    if status not in ENDED and st:
+        for folder, _ in tempo_notify.question_waits(rec.get("task_dir")):
+            tempo_notify.ensure_hold(folder)
+    if here:
+        if (shared.get(key) or "").removesuffix(UNREAD) == sig:
+            return []
+        got = worker_lines(rec, st, status) if tells(status) else []
+        if mine is None:
+            return got
+        mine[key] = (sig, got)
+        return []
+    prev = (seen.get(key) or "").removesuffix(UNREAD) or None
+    got = []
+    if prev != sig and tells(status) and not (prev is None and status in ENDED and float(rec.get("created") or 0) < since):
+        got = worker_lines(rec, st, status)
+    seen[key] = sig  # only once its lines are made: a look that cannot read the task keeps the last one
+    return got
 
 
 def record_mine(mine):
@@ -2981,7 +3011,12 @@ def record_mine(mine):
         if seen.get(key) == sig:
             continue
         rec = load(key)
-        if rec is None or watch_sig(rec, task_state(rec) if rec.get("cwd") else None, shown_status(rec)) != sig:
+        try:
+            holds = rec is not None and (sig.endswith(UNREAD) or watch_sig(
+                rec, task_state(rec) if rec.get("cwd") else None, shown_status(rec)) == sig)
+        except tempo_state.StoreError:  # the next look names it
+            holds = False
+        if not holds:
             moved = True
             continue
         seen[key] = sig

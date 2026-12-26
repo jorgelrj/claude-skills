@@ -3336,6 +3336,37 @@ class Watch(Base):
     def set(self, key, **fields):
         tempo_fleet.update(key, **fields)
 
+    def test_one_task_that_cannot_be_read_is_named_once_and_the_others_are_reported(self):
+        for here in (False, True):  # a worker another session started, and one this session started
+            with self.subTest(started_here=here):
+                a = self.worker("A-1", "T-001")
+                self.worker("B-2", "T-002")
+                tempo_fleet.update("A-1", status="STALLED", started_by=tempo_fleet.session_id() if here else "other")
+                tempo_fleet.update("B-2", status="STALLED", reason="first")
+                state_seed.break_state(a)
+                seen, mine = {}, {}
+
+                def poll():
+                    mine.clear()
+                    lines, live = tempo_fleet.watch_step(seen, 0, mine)
+                    with tempo_fleet.Locked("watch"):
+                        own, moved, memory = tempo_fleet.record_mine(mine)
+                    if memory is not None:
+                        tempo_fleet._save_session(memory)
+                    self.assertTrue(live)
+                    return lines + own
+
+                first = "\n".join(poll())
+                self.assertIn("B-2", first)
+                self.assertEqual(first.count("A-1  UNREADABLE"), 1, first)
+                self.assertEqual(poll(), [])
+                tempo_fleet.update("B-2", status="FAILED", ended=time.time())
+                third = "\n".join(poll())
+                self.assertIn("B-2", third)
+                self.assertNotIn("A-1", third)
+                state_seed.mend_state(a)
+                shutil.rmtree(self.repo / ".tempo")
+
     def test_every_change_of_every_worker_is_one_event_and_an_answer_needs_no_rearm(self):
         a = self.worker("A-1", "T-001")
         self.worker("B-2", "T-002")
