@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 """
+import contextlib
 import io
 import json
 import os
@@ -1403,6 +1404,20 @@ class Claim(Base):
         self.assertEqual(r.stdout.strip(), "T-002", r.stderr)
         self.assertEqual([x["label"] for x in self.rows().values()], ["T-002"])
 
+    def test_a_passed_over_number_gives_its_references_back(self):
+        self.init()
+        self.state("child", "S-1", "--folder", self.d.parent / "T-002")
+        code = ("import sys, pathlib\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "root = pathlib.Path(sys.argv[2])\n"
+                "tempo_db._at = lambda p: (root / 'T-002').mkdir() if p == 'claim-row' and not (root / 'T-002').exists() else None\n"
+                "print(tempo_state.claim(root)[0])\n")
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.stdout.strip(), "T-003", r.stderr)
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            value = db.one("SELECT value FROM task_items WHERE kind = 'children'")["value"]
+        self.assertIn("$place", json.loads(value)["folder"])
+
     def test_a_parents_child_folder_follows_its_claim(self):
         self.init()
         child = self.d.parent / "T-002"
@@ -1424,6 +1439,21 @@ class Claim(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotEqual(self.markers()["T-001"], old)
         self.assertIsNone(self.json())
+
+    def test_a_claimed_folder_that_was_deleted_is_free_though_its_session_runs(self):
+        r = self.run_claim("--id", "AV-1", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        shutil.rmtree(self.d.parent / "AV-1")
+        r = self.run_claim("--id", "AV-1", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_folder_an_older_plugin_writes_in_is_no_leftover(self):
+        f = self.left_claim(self.dead_pid())
+        state_seed.mark_imported(self.tmp / "cache")
+        (f / ".claim").write_text('{"owner": 1}')
+        r = self.claim()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertTrue((f / ".claim").exists())
 
     def test_a_claim_whose_session_is_gone_is_taken_over(self):
         f = self.left_claim(self.dead_pid())
@@ -1503,6 +1533,192 @@ class Show(Base):
         self.d.mkdir(parents=True)
         r = subprocess.run(self.cmd("adopt"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+
+class InProcess(Base):
+    """Commands of tempo_state.py in this process, so that a test can put something between two of their steps."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.dict(os.environ, {"TEMPO_NOTIFY": "0", "TEMPO_LOCK_DIR": str(self.tmp / "locks")}),
+                  mock.patch.object(tempo_state.tempo_procs, "find_owner", lambda *a, **k: os.getpid())):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def main(self, *args):
+        """(exit code or message, what it printed) of `<args[0]> <task> <args[1:]>`."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = tempo_state.main([args[0], str(self.d), *map(str, args[1:])])
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def meanwhile(self, *command):
+        """`command` runs once, between what the command under test reads first and its change."""
+        real, ran = tempo_state._changed, []
+
+        def changed(*a, **k):
+            if not ran:
+                ran.append(True)
+                self.state(*command)
+            return real(*a, **k)
+
+        return mock.patch.object(tempo_state, "_changed", changed)
+
+    def slow(self, result, *command):
+        """A slow call that says `result`, and during its first run lets `command` through. Its calls are listed."""
+        calls = []
+
+        def call(*a, **k):
+            calls.append(a)
+            if len(calls) == 1:
+                self.state(*command)
+            return result
+
+        return calls, call
+
+
+class BusyAfterTheCommit(InProcess):
+    """AC-4: a command that exits 5 as busy changed nothing, so nothing it needs is written after its commit."""
+
+    @contextlib.contextmanager
+    def busy_from(self, name, owner=tempo_state):
+        """The store takes no write once `owner.name`, a step after the commit, is reached."""
+        real, write, reached = getattr(owner, name), tempo_db.SqliteBackend.write, []
+
+        def step(*a, **k):
+            reached.append(True)
+            return real(*a, **k)
+
+        def taken(backend):
+            if reached:
+                raise tempo_state.StoreError("the TEMPO database is busy")
+            return write(backend)
+
+        with mock.patch.object(owner, name, step), mock.patch.object(tempo_db.SqliteBackend, "write", taken):
+            yield
+
+    def linked(self, folder):
+        return [s["pid"] for s in tempo_state.sessions() if str(folder) in s["dirs"]]
+
+    def test_a_claim_that_is_made_is_said(self):
+        for n, args in enumerate((["--id", "AV-1"], []), 1):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                with self.busy_from("_write_marker"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = tempo_state.main(["claim", str(self.d.parent), *args])
+                self.assertEqual(code, 0, out.getvalue())
+                folder = self.d.parent / re.search(r"TASK: (\S+)", out.getvalue()).group(1)
+                self.assertEqual(self.linked(folder), [os.getpid()])
+
+    def test_a_task_that_is_made_is_said(self):
+        with self.busy_from("_write_marker"):
+            code, out = self.main("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch",
+                                  "main", "--base-commit", "abc")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.linked(self.d), [os.getpid()])
+
+
+class Children(InProcess):
+    def setUp(self):
+        super().setUp()
+        self.init()
+        self.repo = self.tmp / "other"
+        self.child = self.repo / ".tempo" / "T-002"
+        state_seed.seed_task(self.child.parent, self.child.name, {"stage": "TRIAGE", "status": "RUNNING"})
+        self.state("child", "S-1", "--folder", self.child)
+
+    def test_a_newer_reading_of_a_child_is_never_overwritten(self):
+        real, ran = tempo_state._changed, []
+
+        def changed(*a, **k):  # between the first reads and the change: the child moves, another `tracker` sees it
+            if not ran:
+                ran.append(True)
+                state_seed.set_status(self.child, "WAITING-ON-JORGE")
+                self.state("tracker")
+            return real(*a, **k)
+
+        for command in (("tracker",), ("child", "S-1", "--folder", self.child)):
+            with self.subTest(command[0]):
+                ran.clear()
+                state_seed.set_status(self.child, "RUNNING")
+                with mock.patch.object(tempo_state, "_changed", changed):
+                    code, out = self.main(*command)
+                self.assertEqual(code, 0, out)
+                if command[0] == "tracker":
+                    self.assertEqual(self.json()["children"]["S-1"]["status"], "WAITING-ON-JORGE")
+                    self.assertIn("| WAITING-ON-JORGE |", (self.d / "tracker.md").read_text())
+
+    def test_a_child_whose_checkout_moved_keeps_what_the_parent_has_and_no_git_runs(self):
+        self.state("tracker")
+        state_seed.set_status(self.child, "WAITING-ON-JORGE")
+        self.repo.rename(self.tmp / "moved")
+        real, inside = tempo_state._changed, []
+
+        def changed(*a, **k):
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("a subprocess in the change")):
+                inside.append(True)
+                return real(*a, **k)
+
+        with mock.patch.object(tempo_state, "_changed", changed):
+            code, out = self.main("tracker")
+        self.assertEqual((code, inside), (0, [True]), out)
+        self.assertEqual(self.json()["children"]["S-1"]["status"], "RUNNING")
+
+
+class Meanwhile(InProcess):
+    """What came in while a command read what it needs makes it read again (AC-3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.init()
+
+    def test_prs_are_read_again(self):
+        self.state("pr", "add", "https://github.com/o/r/pull/1")
+        import tempo_ci
+        calls, snapshot = self.slow({"prs": {}}, "wo", "WO-01", "--status", "BUILDING")
+        with mock.patch.object(tempo_ci, "snapshot", snapshot):
+            self.main("pr", "refresh")
+        self.assertEqual(len(calls), 2)
+
+    def test_the_audit_of_an_accept_is_read_again(self):
+        audit = ("FAIL", [], ["a.py"], [], {"a.py": ("BOOKKEEPING", "why")})
+        calls, review_audit = self.slow(audit, "wo", "WO-01", "--status", "BUILDING")
+        with mock.patch.object(tempo_state, "review_audit", review_audit), \
+                mock.patch.object(tempo_state, "autopilot_verdict", return_value="ACCEPTABLE"), \
+                mock.patch.object(tempo_state, "git", return_value="a" * 40), \
+                mock.patch.object(tempo_state, "order_check_on", return_value=False):
+            code, out = self.main("decide", "SMALL-ASK", "--from", tempo_state.AUTO_ACCEPT_FROM, "--accept-audit", "6",
+                                  "--hash", "a" * 40, "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual((code, len(calls)), (0, 2), out)
+
+    def test_a_ticket_sync_that_came_due_is_asked(self):
+        self.state("set", "--stage", "REVIEW")
+        with mock.patch.object(tempo_state.tempo_procs, "cfg", return_value="SYNC: DUE start"), \
+                self.meanwhile("set", "--stage", "HANDOFF"):
+            code, out = self.main("set", "--stage", "BUILD")
+        self.assertIn("the ticket sync `start` has not run", str(code))
+        self.assertEqual(self.json()["stage"], "HANDOFF")
+
+    def test_an_agent_started_meanwhile_stops_a_pause(self):
+        import tempo_fleet
+        self.state("set", "--next", "the next step")
+        with mock.patch.object(tempo_state, "pause_request", return_value=("K-1", {"at": 1.0, "by": "you"}, {})), \
+                mock.patch.object(tempo_fleet, "Locked", lambda key: contextlib.nullcontext()), \
+                mock.patch.object(tempo_fleet, "load", return_value={}), mock.patch.object(tempo_fleet, "_save"), \
+                self.meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
+            code, out = self.main("pause")
+        self.assertEqual(code, 1, out)
+        self.assertIn("agents still in flight: scout", out)
+        self.assertNotIn("paused", self.json())
+
+    def test_a_command_gives_up_after_the_last_try(self):
+        with mock.patch.object(tempo_state, "_changed", side_effect=tempo_state.ChangedMeanwhile("x")) as changed:
+            code, out = self.main("set", "--next", "never")
+        self.assertEqual((code, changed.call_count), (5, tempo_state.TRIES))
+        self.assertIn("the task changed each time this command read what it needs", out)
 
 
 def _config_runs():

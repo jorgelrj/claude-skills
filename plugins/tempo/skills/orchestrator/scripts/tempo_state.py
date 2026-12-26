@@ -715,13 +715,14 @@ def render_decisions(s):
 ACCEPT_HASH = {"3": "tree", "4": "blob", "6": "head"}  # what an accepted AUDIT check's hash names (4: the test source hash the guard compared, or the blob it fell back to)
 
 
-def tracker(d, s, found=None):
-    """Write tracker.md from the children of `s`. `found`: {folder: state} of those read already."""
+def tracker(d, s):
+    """Write tracker.md from the children of `s`, read inside the change of the parent, so that an older reading never
+    overwrites a newer one."""
     rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
         folder = ch["folder"]  # no folder: dropped before it was registered
-        cs = None if not folder else found[folder] if found and folder in found else read(folder)
+        cs = read_stored(folder) if folder else None
         if cs:
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
@@ -1492,6 +1493,7 @@ def _claim_row(db, holder, relative, label, key, note):
                           "status": CLAIMED})
     _set_attr(db, uid, "claim", note)
     _claim_refs(db, uid, checkout, relative)
+    _link(db, note["owner"], note["start"], uid)
     return uid, checkout
 
 
@@ -1509,6 +1511,7 @@ def _unclaim(db, uid, checkout_uid, folder):
     for child in db.all("SELECT uid FROM tasks WHERE parent_uid = ?", (uid,)):
         _set_attr(db, child["uid"], "parent", place)
         _update(db, "tasks", {"uid": child["uid"]}, {"parent_uid": None}, step=0)
+    _delete(db, "session_tasks", {"task_uid": uid})
     _delete(db, "attrs", {"owner_uid": uid})
     _delete(db, "tasks", {"uid": uid})
 
@@ -1516,7 +1519,14 @@ def _unclaim(db, uid, checkout_uid, folder):
 def _mark_claim(folder, uid):
     _write_marker(folder, uid)
     tempo_db._at("claim-marker")
-    _confirm({"uid": uid, "marked_at": None})
+    _confirm_after_commit(uid)
+
+
+def _confirm_after_commit(uid):
+    """`_confirm` once a claim or a task is committed: a busy store never turns what was done into a refusal, and the
+    next read of the folder records it."""
+    with contextlib.suppress(StoreError):
+        _confirm({"uid": uid, "marked_at": None})
 
 
 def _claim_key(root, key, owner):
@@ -1555,6 +1565,7 @@ def _claim_key(root, key, owner):
                 uid = row["uid"]
                 _set_attr(db, uid, "claim", mine)
                 _update(db, "tasks", {"uid": uid}, {"marked_at": None})  # its folder is not made yet
+                _link(db, mine["owner"], mine["start"], uid)
             else:
                 if _there(p):
                     return False
@@ -2469,6 +2480,24 @@ def read(dir):
         return None if row["status"] == CLAIMED else _load(db, row)
 
 
+def read_stored(dir):
+    """`read` from the store and the Marker alone, for a transaction: no `git`, and nothing is recorded. None also for a
+    task found at a place the store has not recorded, which a `read` of its folder records."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return None
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        if not row:
+            _require_import(p)  # old files there are a task the store does not know, not the lack of one
+            return None
+        marker = _read_marker(p)
+        if row["status"] == CLAIMED or not _holds(row, marker):
+            return None
+        return _load(db, row)
+
+
 def is_task(dir):
     """Whether `dir` has a state, also one that cannot be read, such as old files the store does not know."""
     _require_import()
@@ -2482,9 +2511,9 @@ def is_task(dir):
         return _row(db, row["uid"])["status"] != CLAIMED
 
 
-def create(dir, state, event=None):
+def create(dir, state, event=None, owner=0):
     """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
-    and nothing written, when the folder holds a task already."""
+    and nothing written, when the folder holds a task already. `owner`: the session that works on it, linked with it."""
     _require_import()
     p, row = _locate(dir)
     if row and row["status"] != CLAIMED:
@@ -2500,6 +2529,7 @@ def create(dir, state, event=None):
     except OSError as e:
         raise StoreError(f"{p}: {e}") from e
     new = _plain(state)
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start") if owner > 0 else None
     with _backend().write() as db:
         here = _row_at(db, holder, folder)
         if here and here["uid"] == deleted:
@@ -2517,10 +2547,11 @@ def create(dir, state, event=None):
         written = _stamp()
         _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
         _claim_refs(db, uid, checkout, folder)
+        _link(db, owner, start, uid)
         if event is not None:
             _add_event(db, uid, event)
     _write_marker(p, uid)
-    _confirm({"uid": uid, "marked_at": None})
+    _confirm_after_commit(uid)
     new.written = tempo_db.epoch_seconds(written)
     return new
 
@@ -2824,6 +2855,31 @@ def _plugin_version():
         return None
 
 
+def _linked(db, owner, start, task_uid):
+    """(the session row of the process, None for none; whether it is linked to the task)."""
+    found = db.all("SELECT uid, start_token, ended_at FROM sessions WHERE machine_id = ? AND pid = ?",
+                   (_machine(db), owner))
+    row = next((s for s in found if s["start_token"] == start), None)
+    linked = row and db.one("SELECT task_uid FROM session_tasks WHERE session_uid = ? AND task_uid = ?",
+                            (row["uid"], task_uid))
+    return row, linked
+
+
+def _link(db, owner, start, task_uid):
+    """Record that the session with pid `owner` and start token `start` works on the task, inside a write."""
+    if not owner or owner <= 0:
+        return
+    row, linked = _linked(db, owner, start, task_uid)
+    uid = row["uid"] if row else _uid()
+    if not row:
+        _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
+                                 "plugin_version": _plugin_version(), "level": LEVEL})
+    elif row["ended_at"]:
+        _update(db, "sessions", {"uid": uid}, {"ended_at": None})
+    if not linked:
+        _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task_uid})
+
+
 def register(dir, owner, limit=None):
     """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
     new to the store, or the session's row was marked ended. `limit`: the seconds to wait for a busy store."""
@@ -2833,28 +2889,12 @@ def register(dir, owner, limit=None):
         return
     start = tempo_procs.start_table([owner]).get(owner, {}).get("start")
 
-    def known(db):
-        found = db.all("SELECT uid, start_token, ended_at FROM sessions WHERE machine_id = ? AND pid = ?",
-                       (_machine(db), owner))
-        row = next((s for s in found if s["start_token"] == start), None)
-        linked = row and db.one("SELECT task_uid FROM session_tasks WHERE session_uid = ? AND task_uid = ?",
-                                (row["uid"], task["uid"]))
-        return row, linked
-
     with _backend().read() as db:
-        row, linked = known(db)
+        row, linked = _linked(db, owner, start, task["uid"])
     if row and linked and not row["ended_at"]:
         return
     with (_backend() if limit is None else tempo_db.open_backend(tempo_db.location(), limit)).write() as db:
-        row, linked = known(db)
-        uid = row["uid"] if row else _uid()
-        if not row:
-            _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
-                                     "plugin_version": _plugin_version(), "level": LEVEL})
-        elif row["ended_at"]:
-            _update(db, "sessions", {"uid": uid}, {"ended_at": None})
-        if not linked:
-            _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task["uid"]})
+        _link(db, owner, start, task["uid"])
 
 
 # ---------- records ----------
@@ -4054,11 +4094,6 @@ def _prepare(a, d, st):
             sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "
                      f"{result}{', ' + verdict if verdict else ''} (orchestrator 4.5.1 AUDIT). Raise AUDIT and ask Jorge.")
         slow["accept"] = full, unreviewed, classes
-    if a.cmd in ("child", "tracker"):
-        folders = [c["folder"] for c in st["children"].values() if c["folder"]]
-        if a.cmd == "child" and a.folder:
-            folders.append(str(Path(a.folder).resolve()))
-        slow["children"] = {folder: read(folder) for folder in folders}
     return slow
 
 
@@ -4506,7 +4541,7 @@ def _edit(a, d, st, slow, out):
         else:
             st["children"][a.repo] = {"folder": str(Path(a.folder).resolve()), "stage": None, "status": None, "pr": None,
                                       **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
-        tracker(d, st, slow.get("children"))
+        tracker(d, st)
     elif a.cmd == "pr":
         if a.action == "refresh":
             changed = []
@@ -4580,7 +4615,7 @@ def _edit(a, d, st, slow, out):
     elif a.cmd == "synced":
         st.setdefault("synced", {})[a.event] = {"at": now(), "result": a.result}
     elif a.cmd == "tracker":
-        tracker(d, st, slow.get("children")); print(f"TRACKER: {d.as_posix()}/tracker.md")
+        tracker(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md")
         out.emit = False
         return 0
     elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for `show` and the dashboard
@@ -4798,7 +4833,6 @@ def _run(argv):
         tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
         if not created:
             print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
-        tempo_procs.register(d / tid, owner)
         print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
         if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
             print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
@@ -4851,9 +4885,9 @@ def _run(argv):
         if a.from_task: st["from"] = a.from_task
         if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
         if create(d, st, {"ev": "init", **{k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None
-                                           and v is not False}, "state": f"{st['stage']}/{st['status']}"}) is None:
+                                           and v is not False}, "state": f"{st['stage']}/{st['status']}"},
+                  owner=tempo_procs.find_owner()) is None:
             sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
-        tempo_procs.register(d, tempo_procs.find_owner())  # the call above came before there was a task to link
         print(state_line(d, st))
         print_pause_line(d, st)
         return 0
