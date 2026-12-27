@@ -293,6 +293,7 @@ class Tasks(Case):
         self.old(api / ".tempo" / "T-002", registered=False, parent=str(self.task))
         self.old(api / ".tempo" / "T-003", registered=False)
         self.old(self.repo / ".tempo" / "archive" / "T-000", registered=False)
+        os.chdir(api)  # a link alone brings in T-002; T-003 beside it needs a checkout the run scans
         self.assertIn("IMPORTED: 4 tasks", self.run_import())
         self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
                          [".tempo/T-001", ".tempo/T-002", ".tempo/T-003", ".tempo/archive/T-000"])
@@ -328,6 +329,24 @@ class Tasks(Case):
             self.assertTrue((folder / "state.json").is_file(), folder)
             self.assertFalse((folder / ".task").exists(), folder)
             self.assertTrue(any(x.startswith(f"SKIPPED: {entry}: ") and "link" in x for x in lines), lines)
+
+    def test_no_run_takes_what_a_link_did_not_name_from_its_checkout(self):
+        api = self.checkout("api")
+        child = self.old(api / ".tempo" / "T-002", registered=False)
+        unnamed = self.old(api / ".tempo" / "T-003", registered=False)
+        foreign = api / ".tempo" / "cache"
+        self.write(foreign / "state.json", {"name": "not TEMPO's"})
+        self.write(foreign / "events.jsonl", '{"a": 1}\n')
+        self.write(api / ".tempo" / ".claim.lock", "")
+        self.old(children={"a": {"folder": str(child), "stage": "BUILD"}, "b": {"folder": str(foreign)}})
+        os.chdir(self.repo)
+        left = [unnamed, foreign, api / ".tempo" / ".claim.lock"]
+        before = {**self.files(unnamed, foreign), str(left[2]): sha(left[2])}
+        for said in ("IMPORTED: 2 tasks", "IMPORTED: nothing"):
+            lines = self.run_import()
+            self.assertIn(said, lines, lines)
+            self.assertEqual({**self.files(unnamed, foreign), str(left[2]): sha(left[2])}, before, said)
+            self.assertFalse((unnamed / ".task").exists() or (foreign / ".task").exists(), said)
 
     def test_a_checkout_no_record_names_is_found_from_inside_it(self):
         self.old(registered=False)

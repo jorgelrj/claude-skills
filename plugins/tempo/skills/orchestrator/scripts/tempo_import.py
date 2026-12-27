@@ -1180,7 +1180,8 @@ def _scan(checkouts, skip):
             world.gone[folder] = (why, told)
             continue
         holder = tempo_state._place(folder)[0]
-        beside(holder)
+        if not linked:  # a link brings in the folder it names, not the rest of its checkout
+            beside(holder)
         if not holds_old(folder):
             continue
         if not scoped:
@@ -1218,7 +1219,8 @@ def _scan(checkouts, skip):
     for path, (_, why) in sorted(world.bad.items()):
         world.lines.append(f"SKIPPED: {_shown(path)}: {why}")
     if not scoped:
-        for holder in sorted({t.holder for t in world.tasks}):
+        looked = {os.path.realpath(h) for h in scanned}  # not a checkout only a link leads to
+        for holder in sorted({t.holder for t in world.tasks if os.path.realpath(t.holder) in looked}):
             path = holder / ".tempo" / CLAIM_LOCK
             try:
                 if stat.S_ISREG(os.stat(path).st_mode):
@@ -1265,8 +1267,19 @@ def _imported(db):
 
 
 def _checkouts(db):
-    return [r["path"] for r in db.all("SELECT path FROM checkouts WHERE machine_id = ? ORDER BY path",
-                                      (tempo_state._machine(db),))]
+    """The stored checkouts a run looks at: those a session of this machine names a task of, and those a fleet, campaign
+    or wait record of it names. A row that only a task's parent or child link made, or an import through one, is no
+    licence to scan that checkout."""
+    text = [r["value"] for r in db.all("SELECT value FROM attrs WHERE owner_uid NOT IN (SELECT uid FROM tasks) "
+                                       "AND value LIKE ?", ('%{"$%',))]
+    text += [r["value"] for r in db.all("SELECT value FROM campaign_nodes WHERE value LIKE ?", ('%{"$%',))]
+    text = "\n".join(text)
+    named = set(re.findall(r'"\$place": \["([^"]*)"', text))
+    tasks = set(re.findall(r'"\$task": "([^"]*)"', text))
+    tasks.update(r["task_uid"] for r in db.all("SELECT task_uid FROM session_tasks"))
+    named.update(r["checkout_uid"] for r in db.all("SELECT uid, checkout_uid FROM tasks") if r["uid"] in tasks)
+    return [r["path"] for r in db.all("SELECT uid, path FROM checkouts WHERE machine_id = ? ORDER BY path",
+                                      (tempo_state._machine(db),)) if r["uid"] in named]
 
 
 def _seen(db):
