@@ -2942,8 +2942,9 @@ class Unreadable(Base):
         self.campaign(self.plan([node("A")]))
         tc.update("camp-1", lambda r: r.update(state="LIMIT", limit={
             "window": "five_hour", "resets_at": self.clock - 100, "reason": "x", "since": 1, "source": "usage"}))
-        with mock.patch.object(tc.tempo_usage, "readings", side_effect=tempo_state.StoreError("busy")):
-            self.assertEqual(self.tick(), tc.poll_seconds(self.rec()))
+        with mock.patch.object(tc.tempo_usage, "readings", side_effect=tempo_state.StoreError("busy")), \
+                mock.patch.object(tc, "poll_seconds", lambda rec: 30.0):  # longer than the 1 s of the fault
+            self.assertEqual(self.tick(), 30.0)
 
     def test_no_git_runs_inside_the_write_that_takes_a_node(self):
         self.campaign(self.plan([node("A")]))
