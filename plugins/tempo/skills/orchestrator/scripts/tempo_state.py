@@ -1473,8 +1473,27 @@ def print_audit(result, missing, unreviewed, notes, classes=None):
 LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
+# what a start itself leaves in its claimed folder before `init`, beside the Marker (orchestrator 1.3, 1.7.0)
+START_FILES = ("docs.txt", "bases.txt", "dupes-ok.txt", ".state.lock", ".procs.lock", ".claim.lock")
+
+
+def _only_the_claims(p, row):
+    """Whether the folder at `p` is the one the claim `row` made and holds no file but a start's own, so that removing
+    it takes nothing a person put there."""
+    try:
+        if not _holds(row, _read_marker(p)):
+            return False  # made again, or another task's
+        part = re.compile(rf"\.{re.escape(MARKER)}\.\d+\.tmp")  # a Marker a kill left half written
+        with os.scandir(p) as found:
+            return all((e.name == MARKER or e.name in START_FILES or part.fullmatch(e.name))
+                       and e.is_file(follow_symlinks=False) for e in found)
+    except (OSError, StoreError):
+        return False
+
+
 def orphaned(folder):
-    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131)."""
+    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131), and in which there
+    is nothing but what that start wrote."""
     folder = Path(folder)
     if is_task(folder) or (folder / "state.md").exists():
         return False
@@ -1487,6 +1506,8 @@ def orphaned(folder):
     if _there(p):
         import tempo_import  # inside: it imports this module at the top
         if tempo_import.holds_old(p):  # an older plugin writes in it: it is no leftover
+            return False
+        if not _only_the_claims(p, row):
             return False
     return _claim_ended(note)
 

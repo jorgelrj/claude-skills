@@ -1461,6 +1461,20 @@ class Claim(Base):
         self.assertEqual(sorted(p.name for p in f.iterdir()), [tempo_state.MARKER])  # the old start's files went with it
         self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])  # nothing left aside
 
+    def test_a_takeover_removes_nothing_a_person_put_there(self):
+        for case in ("made again", "a file of its own"):
+            with self.subTest(case):
+                f = state_seed.seed_claim(self.d.parent, "AV-1", self.dead_pid())
+                if case == "made again":
+                    shutil.rmtree(f)
+                    f.mkdir()
+                (f / "notes.md").write_text("mine\n")
+                r = self.claim()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("EXISTS", r.stdout)
+                self.assertEqual((f / "notes.md").read_text(), "mine\n")
+                shutil.rmtree(f)
+
     def test_two_starts_on_one_orphan_take_it_once(self):
         self.left_claim(self.dead_pid())
         code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import tempo_state as t; real = t.orphaned\n"
