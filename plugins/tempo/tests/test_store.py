@@ -1982,7 +1982,8 @@ class LeftBehind(Case):
                  ("claims", "campaign:C-1.ab/7"): "campaigns/C-1/claims.ab.json"}
         for (kind, key), name in files.items():
             with self.subTest(kind=kind, key=key):
-                path = self.write(name, {"7": {}})
+                # a digest is judged by the days and channels its file holds
+                path = self.write(name, {"2026-12-23": {"slack:a": {}}} if kind == "digest" else {"7": {}})
                 self.assert_left(lambda: tempo_state.record(kind, key), path)
                 unread = []
                 tempo_state.records(kind, unreadable=unread)
