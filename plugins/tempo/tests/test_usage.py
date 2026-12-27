@@ -11,7 +11,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -88,15 +87,25 @@ class Record(unittest.TestCase):
         other = sqlite3.connect(Path(tempo_db.location()["location"]).expanduser(), isolation_level=None)
         self.addCleanup(other.close)
         other.execute("BEGIN IMMEDIATE")  # another process writes
-        # a longer wait than a hook's: what a slow runner adds stays small beside it, and two waits still show
-        with mock.patch.object(tempo_state, "HOOK_WAIT", 4.0):
-            began = time.monotonic()
+        asked, real = [], tempo_db.SqliteBackend.write
+
+        @contextlib.contextmanager
+        def write(backend):  # the busy limit of each write the held lock turned away
+            try:
+                with real(backend) as db:
+                    yield db
+            except tempo_db.StoreError:
+                asked.append(backend._limit)
+                raise
+
+        with mock.patch.object(tempo_db.SqliteBackend, "write", write):
             code, line = self.record({"session_id": "s1", "cost": {"total_cost_usd": 1},
                                       "rate_limits": {"five_hour": {"used_percentage": 42}}})
-            took = time.monotonic() - began
         other.execute("ROLLBACK")
         self.assertEqual((code, line.startswith("TEMPO K-1")), (0, True))
-        self.assertLess(took, 4.0 * 1.8)
+        # the limits, not the time taken: a slow machine changes the second only towards 0, and two waits ask for 2
+        self.assertTrue(asked)
+        self.assertLess(sum(asked), tempo_state.HOOK_WAIT * 1.5, asked)
 
     def test_ten_status_lines_at_once_keep_the_highest_use(self):
         script = SCRIPTS / "tempo_usage.py"
