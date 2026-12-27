@@ -2947,6 +2947,14 @@ def sleep_until(cid, seconds):
         sleep(min(1.0, max(0.0, end - now())))
 
 
+def ended_unreadable(cid):
+    """Whether the campaign whose record cannot be read is over by its row; then the supervisor says it is done."""
+    if stored_status(cid) not in FINAL_STATES:
+        return False
+    log(cid, "supervisor done")
+    return True
+
+
 def supervise(cid):
     global OWNER
     signal.signal(signal.SIGTERM, _term)
@@ -2963,6 +2971,8 @@ def supervise(cid):
                     return 0
                 break
             except tempo_os.Unreadable as e:
+                if ended_unreadable(cid):
+                    return 0
                 log(cid, f"{e}; trying again")
                 sleep(poll_seconds({"settings": {}}))
         OWNER = owner
@@ -3011,6 +3021,8 @@ def _supervise(cid, owner):
                 return 0
             sleep_until(cid, wait)
         except tempo_os.Unreadable as e:  # never taken as gone: look again at the next poll
+            if ended_unreadable(cid):  # `stop` of a damaged record sets the row's state alone
+                return 0
             log(cid, f"{e}; trying again")
             sleep(poll_seconds(rec or {"settings": {}}))
 

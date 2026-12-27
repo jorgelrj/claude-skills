@@ -587,6 +587,14 @@ class UnrecordedProcess(unittest.TestCase):
                 self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [5000, 5002, 5003])
                 self.assertEqual(sorted(rest.call_args.args[0]), [5002, 5003])
 
+    def test_an_empty_process_table_is_no_listing(self):
+        proc = mock.Mock(pid=5000)  # macOS gives an empty table, and no error, when `ps` is refused
+        proc.poll.return_value = 0
+        with mock.patch.object(tempo_procs, "snapshot", return_value={}), mock.patch.object(tempo_os, "kill"), \
+                mock.patch.object(tempo_procs, "kill_all", return_value=[]):
+            _, listed = tempo_procs._stop_unrecorded(proc, {"stop": None, "started_at": time.time()})
+        self.assertFalse(listed)
+
     def test_processes_that_cannot_be_listed_are_said_to_maybe_run(self):
         def unlisted():
             patch = mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table"))

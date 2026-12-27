@@ -2929,6 +2929,13 @@ class Unreadable(Base):
         self.run_main("start", self.write_plan(self.plan([node("C")], cid="camp-3")))
         self.assertEqual(tc.load("camp-3")["state"], "RUNNING")
 
+    def test_the_supervisor_of_a_stopped_one_ends(self):
+        self.two()
+        self.run_main("stop", "camp-2")
+        with mock.patch.object(tc, "sleep", side_effect=AssertionError("it waits on")):
+            self.assertEqual(tc.supervise("camp-2"), 0)
+            self.assertEqual(tc._supervise("camp-2", "an owner"), 0)
+
     def test_so_is_the_resume_of_a_stopped_one(self):
         self.two(state="STOPPED")
         self.assertIn("camp-2 UNREADABLE", self.run_main("resume", "camp-1", code=1))

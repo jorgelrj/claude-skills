@@ -289,7 +289,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     import tempo_state  # noqa: E402
-    try:
-        sys.exit(main())
-    except tempo_state.StoreError as e:  # the ledger is not written without its lease
-        sys.exit(f"tempo_ticket: {e}")
+    sys.exit(tempo_state.not_imported_exit(main))  # the ledger is not written without its lease

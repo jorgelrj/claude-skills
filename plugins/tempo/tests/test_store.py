@@ -2046,6 +2046,11 @@ class LeftBehind(Case):
         self.assertEqual(self.left("claims", "fleet:K-1.ab/"), ["fleet:K-1.ab"])
         self.assertEqual(self.left("claims", "campaign:"), [])
 
+    def test_a_digest_is_left_behind_by_the_days_its_file_holds(self):
+        tempo_state.change_record("digest", "2026-01-02/pushover", lambda rec: rec.update(state="sent"))
+        self.write("notify/digest.json", {"2026-01-02": {"pushover": {"state": "failed"}}})
+        self.assertIsNone(tempo_state.record("digest", "2026-01-03/pushover"))
+
     def test_a_wait_in_use_is_not_named_by_its_file(self):
         self.made()
         tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
@@ -3994,6 +3999,24 @@ class Broken(Case):
         raw(path, "UPDATE schema_info SET version = 2, min_plugin = 2")
         self.assertIn("update TEMPO", db(self, "new", code=5))
         self.assertEqual(list(Path(path).parent.glob("*broken*")), [])
+
+    def test_every_script_refuses_a_newer_plugins_store_with_one_line(self):
+        self.made()
+        raw(tempo_db.location()["location"], "UPDATE schema_info SET version = 2, min_plugin = 2")
+        root = self.repo / ".tempo"
+        for script, *args in (("tempo_stale", "scan", "--offline", "--root", self.repo), ("tempo_distill", "list"),
+                              ("tempo_branches", "finish", "--repo", self.repo, "--task", self.task),
+                              ("tempo_audit", self.task, "--head", "HEAD", "--base", "HEAD"),
+                              ("tempo_inv", "find", root, "--ticket", "AV-1"), ("tempo_usage", "show"),
+                              ("tempo_procs", "list", "--task", self.task), ("tempo_notify", "list"),
+                              ("tempo_ticket", "init", root, "AV-1", "--title", "T")):
+            with self.subTest(script):
+                folder = PLUGIN / "skills" / "distill" / "scripts" if script == "tempo_distill" else SCRIPTS
+                r = subprocess.run([sys.executable, str(folder / f"{script}.py"), *map(str, args)], cwd=self.repo,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                [line] = r.stderr.splitlines()
+                self.assertIn("update TEMPO", line)
 
 
 KILL_AT = ("import tempo_db\n"

@@ -1882,12 +1882,15 @@ def require_import(*groups):
 
 def not_imported_exit(run):
     """What `run` returns, for a script that never starts the import: records that are not imported end it with their
-    line and exit 4."""
+    line and exit 4, a store that cannot be used with its line and exit 5."""
     try:
         return run()
     except NotImported as e:
         print(f"NOT IMPORTED: {e}", file=sys.stderr)
         return 4
+    except StoreError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 5
 
 
 def _not_imported(where):
@@ -3112,7 +3115,7 @@ def _data_file(kind, key):
     return _record_path(kind, key)
 
 
-_MANY = ("usage", "ledger", "held", "claims")  # a file holds many records: it is left behind for those the store lacks
+_MANY = ("usage", "ledger", "held", "digest", "claims")  # a file holds many records: it is left behind for those the store lacks
 _ONE_FILE = ("usage", "ledger", "held", "digest")  # one file for all keys, named by its own name
 
 
@@ -3201,7 +3204,7 @@ def _left_keys(kind, sides, prefix, rows, broken):
             found = [k for k in _lacking(kind, path, record, rows)
                      if k not in in_use and (kind in _NUMBERED or k == path.name or k.startswith(prefix)
                                              or (k == record and prefix.startswith(record)))]
-        elif key not in in_use and (kind in ("wait", "digest") or key.startswith(prefix)):
+        elif key not in in_use and (kind == "wait" or key.startswith(prefix)):
             found = [key]
         else:
             continue

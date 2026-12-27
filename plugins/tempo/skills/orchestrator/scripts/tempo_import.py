@@ -884,8 +884,9 @@ def records_in(kind, path, record=""):
     if found.data is None:
         return None
     try:
-        if kind in ("usage", "ledger"):
-            return [(key, rec) for _, key, rec in CACHE_GROUPS["fleet"].rows(path, found.data)]
+        if kind in ("usage", "ledger", "digest"):
+            group = "notify" if kind == "digest" else "fleet"
+            return [(key, rec) for _, key, rec in CACHE_GROUPS[group].rows(path, found.data)]
         value = json.loads(found.data.decode("utf-8"))
     except (ValueError, RecursionError):
         return None

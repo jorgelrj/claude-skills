@@ -1062,9 +1062,10 @@ def _stop_unrecorded(proc, row):
         except OSError:
             pass  # the process is stopped all the same
     try:
-        table, listed = snapshot(), True
+        table = snapshot()
     except (OSError, RuntimeError):
-        table, listed = {}, False
+        table = {}
+    listed = os.getpid() in table  # a table without this process is no table: macOS gives an empty one, and no error
     # one that exited is not listed: what it started is no older than the time since it was started
     table.setdefault(proc.pid, {"pid": proc.pid, "ppid": 0, "age_s": time.time() - row["started_at"] + 5})
     children = _children(table)
@@ -1457,4 +1458,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import tempo_state  # noqa: E402  (here: it imports this module at the top)
+    sys.exit(tempo_state.not_imported_exit(main))

@@ -1802,7 +1802,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     write_runner()
     _AT = a.at
-    try:
+    def command():
         if a.cmd == "alert":
             return cmd_alert(a.dir, a.seq, a.source)
         if a.cmd == "close":
@@ -1820,9 +1820,9 @@ def main(argv=None):
         if a.cmd == "hold":
             return cmd_hold(a.dir, a.seq)
         return cmd_dismiss(a.task)
-    except tempo_state.NotImported as e:
-        print(f"NOT IMPORTED: {e}", file=sys.stderr)
-        return 4
+
+    try:
+        return tempo_state.not_imported_exit(command)
     except Exception as e:
         print(f"tempo_notify: {a.cmd}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return 1
