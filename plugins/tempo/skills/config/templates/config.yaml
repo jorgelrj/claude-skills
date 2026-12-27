@@ -163,7 +163,7 @@ task:
 #     pause: {alert: false, ladder: []}
 #   fleet: {remote_statuses: [BLOCKED, STALLED, FAILED]}
 
-# state:                        # where the database for TEMPO's control state lies: one per machine. A location for this
+# state:                        # where TEMPO keeps its control state: one database per machine. A location for this
 #   db:                         # machine belongs in config.local.yaml; here only as a team default
 #     backend: sqlite
 #     location: ~/.tempo/tempo.db   # absolute or ~ path, never with a password, not on a network or cloud folder

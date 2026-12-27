@@ -118,7 +118,6 @@ def repo(folder, remote=None):
 
 def make_task(folder, title):
     import tempo_state
-    tempo_state.STORE_GROUPS.add("tasks")
     state = tempo_state.new_state(folder.name, "FEATURE", title, "develop", "0000000")
     if tempo_state.create(folder, state, event={"ev": "init"}) is None:
         sys.exit(f"state_fixture: {folder} holds a task already")
@@ -341,7 +340,6 @@ def setup(a, root):
 
 def access(a):
     import tempo_state
-    tempo_state.STORE_GROUPS.add("tasks")
     try:
         if a.action == "read":
             state = tempo_state.read(a.folder)

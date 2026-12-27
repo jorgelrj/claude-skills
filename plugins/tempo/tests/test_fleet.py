@@ -1154,11 +1154,11 @@ class Faked(Base):
         self.refused = 0
         real = tempo_state.change_record
 
-        def change(kind, key, fn):
+        def change(kind, key, fn, **more):
             if self.refused and kind == "fleet":
                 self.refused -= 1
                 raise tempo_state.StoreError("REFUSED: the TEMPO database is busy")
-            return real(kind, key, fn)
+            return real(kind, key, fn, **more)
 
         for p in (mock.patch.dict(tempo_fleet.IMPLS, {"hc": FakeBackend}),
                   mock.patch.object(tempo_state, "change_record", change),

@@ -878,6 +878,22 @@ CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fl
                 "run": CacheGroup(_run_files, _run_locks, _run_rows, _run_holders)}
 
 
+def records_in(kind, path, record=""):
+    """[(key, record)] of a file of many records, None when it cannot be read. `record`: a claims file's."""
+    found = _File(path)
+    if found.data is None:
+        return None
+    try:
+        if kind in ("usage", "ledger"):
+            return [(key, rec) for _, key, rec in CACHE_GROUPS["fleet"].rows(path, found.data)]
+        value = json.loads(found.data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if kind == "held":  # its rows have no key
+        return [("", e) for e in value if isinstance(e, dict)] if isinstance(value, list) else None
+    return [(f"{record}/{card}", e) for card, e in value.items()] if isinstance(value, dict) else None
+
+
 def _unimported(imported):
     """The groups of the cache that are not imported yet: an older process of one of them holds the import back."""
     return [g for g in GROUPS if g in CACHE_GROUPS and g not in imported]

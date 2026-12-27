@@ -610,10 +610,6 @@ def task_env(task_dir, owner=None, **extra):
     return {k: v for k, v in env.items() if v != ""}
 
 
-def ledger_path(d):
-    return Path(d) / "procs.json"
-
-
 def load_ledger(d):
     import tempo_state
     return tempo_state.procs(d)

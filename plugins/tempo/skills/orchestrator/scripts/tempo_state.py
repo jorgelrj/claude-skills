@@ -1724,13 +1724,10 @@ def live_session(folders):
 
 # ---------- the store: the access functions ----------
 #
-# Every other script gets control state from these functions and never sees a connection. The task functions use the
-# store. A record uses the store when its import group is in STORE_GROUPS, else the old files; what only its own script
-# reads has no old side and raises there. A path of
-# this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
-# checkout's uid and a relative folder.
+# Every other script gets control state from these functions and never sees a connection. A path of this machine is
+# never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its checkout's uid and
+# a relative folder.
 
-STORE_GROUPS = {"tasks", "fleet", "campaign", "notify", "run"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
@@ -1745,11 +1742,6 @@ class TaskState(dict):
     """A task's state. `written`: when it was last written, epoch seconds, read in the same snapshot as the state, so a
     write in between cannot pair an old status with a new time. An attribute, so it is in no JSON output."""
     written = None
-
-
-class BadRecord(StoreError):
-    """A record that is there and cannot be read or is no object. Only the old files raise it; the original error is
-    `__cause__`."""
 
 
 class Kind(NamedTuple):
@@ -1775,18 +1767,8 @@ KINDS = {
 }
 
 
-def _store(group):
-    if group not in STORE_GROUPS:
-        raise NotImplementedError(f"the access functions of the {group} group do not use the store yet")
-
-
 def _backend(leases=False):
     return tempo_db.open_backend(tempo_db.location(leases))
-
-
-def _old(group):
-    """Whether the group's records are still in its old files."""
-    return group not in STORE_GROUPS
 
 
 def _json(value):
@@ -1842,13 +1824,19 @@ def _delete(db, table, where):
 
 # ---------- what is not imported, and what is gone ----------
 
+def import_command(*more):
+    """`db import-files` as a person can paste it, with the arguments `more`."""
+    import tempo_import  # inside: it imports this module at the top
+    return tempo_import._command(*more)
+
+
 def start_import(where=None):
     """Import the old files that wait, before a command does anything else: `where` is the task folder or checkout the
     command names. An import prints its lines; old files written since are only warned about. A live older process ends
     the command with exit 4, a mismatch with exit 5."""
     import tempo_import  # inside: it imports this module at the top
     try:
-        lines, warning = tempo_import.start(where, [g for g in tempo_import.GROUPS if g in STORE_GROUPS])
+        lines, warning = tempo_import.start(where, tempo_import.GROUPS)
     except tempo_import.Stopped as e:
         print("\n".join(map(tempo_db.shown, e.lines)), file=sys.stderr)
         raise SystemExit(e.code) from e
@@ -1863,8 +1851,6 @@ def start_import(where=None):
 
 def import_waits(group):
     """Whether the group's old files wait for their import."""
-    if group not in STORE_GROUPS:
-        return False
     import tempo_import
     return tempo_import.pending(group)
 
@@ -1887,7 +1873,7 @@ def require_import(*groups):
     for group in groups or ("tasks",):
         if group == "tasks":
             _require_import()
-        elif group in STORE_GROUPS:
+        else:
             import tempo_import  # inside: it imports this module at the top
             count = tempo_import.waiting(group)
             if count:
@@ -3090,13 +3076,6 @@ def _gate(kind, key):
     return spec, group
 
 
-def _use(group):
-    """Before a record of `group` is read or written: raises while the group's old files wait for their import, and for
-    a group whose records are not in the store yet."""
-    require_import(group)  # while its old files wait, no row is read
-    _store(group)
-
-
 def _where(kind, key):
     """The columns of the key `key`, None when it cannot name a row. A wait's is its folder's task."""
     spec = KINDS[kind]
@@ -3186,27 +3165,11 @@ def _data_files(kind, sides):
     return out
 
 
-def _in_file(kind, path, record=""):
-    """[(key, record)] of a file of many records, None when it cannot be read. `record`: a claims file's."""
-    import tempo_import  # inside: it imports this module at the top
-    found = tempo_import._File(path)
-    if found.data is None:
-        return None
-    try:
-        if kind in ("usage", "ledger"):
-            return [(key, rec) for _, key, rec in tempo_import.CACHE_GROUPS["fleet"].rows(path, found.data)]
-        value = json.loads(found.data.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None
-    if kind == "held":  # its rows have no key
-        return [("", e) for e in value if isinstance(e, dict)] if isinstance(value, list) else None
-    return [(f"{record}/{card}", e) for card, e in value.items()] if isinstance(value, dict) else None
-
-
 def _lacking(kind, path, record, rows):
     """The keys of a file of many records that the store lacks, by `rows`, its rows in use; the file's own name, or its
     record, when it cannot be read. A numbered row has no key: it is named by the file and its number in it."""
-    held = _in_file(kind, path, record)
+    import tempo_import  # inside: it imports this module at the top
+    held = tempo_import.records_in(kind, path, record)
     if held is None:
         return [record or path.name]
     if kind not in _NUMBERED:
@@ -3250,11 +3213,12 @@ def _left_behind(kind, key):
     """Records left behind, one rule for every access (spec §4): raise NotImported while the data file of `key` is
     there and the store has no row in use for it, which the caller has found out. A file of many records counts only
     when it holds the key or cannot be read."""
+    import tempo_import  # inside: it imports this module at the top
     path = _data_file(kind, key)
     if not _there(path, False):
         return
     if kind in _MANY:
-        held = _in_file(kind, path, key.split("/", 1)[0])
+        held = tempo_import.records_in(kind, path, key.split("/", 1)[0])
         if held is not None and key not in [k for k, _ in held]:
             return
     raise _not_imported(path)
@@ -3426,7 +3390,7 @@ def records(kind, prefix="", unreadable=None):
     sides = [spec.group] if spec.group else \
         [side for side in ("fleet", "campaign") if side.startswith(prefix) or prefix.startswith(side)]
     for side in sides:
-        _use(side)
+        require_import(side)
     if not sides:
         return {}
     bad = []
@@ -3446,7 +3410,7 @@ def row_status(kind, key):
     """The status column of a fleet or campaign record, readable also when the record is not: None when the store has
     no row for the key."""
     _, group = _gate(kind, key)
-    _use(group)
+    require_import(group)
     where = _where(kind, key)
     if where is None:
         return None
@@ -3458,7 +3422,7 @@ def row_status(kind, key):
 def set_row_status(kind, key, status):
     """Write the status column alone, without reading the record. True when there is a row."""
     _, group = _gate(kind, key)
-    _use(group)
+    require_import(group)
     where = _where(kind, key)
     if where is None:
         return False
@@ -3478,7 +3442,7 @@ def _own_row(db, kind, where):
 
 def record(kind, key):
     _, group = _gate(kind, key)
-    _use(group)
+    require_import(group)
     where = _where(kind, key)
     if where is not None:
         with _backend().read() as db:
@@ -3505,7 +3469,7 @@ def change_record(kind, key, fn, number=None):
     campaign, ledger or held record gives None without a call of fn; any other one is made. `number`, for a `wait`: when
     it is no longer its task's Change number, fn is not called and ChangedMeanwhile is raised."""
     spec, group = _gate(kind, key)
-    _use(group)
+    require_import(group)
     where = _where(kind, key)
     if where is None:
         if kind == "wait" or spec.missing == "none":
@@ -3541,7 +3505,7 @@ def new_record(kind, key, rec):
     if kind not in _OWN_ROWS:
         raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
     new = json.loads(_json(rec))
-    _use(group)
+    require_import(group)
     _count_moves(kind, {}, new)
     with _backend().write() as db:
         rows = _rows_of(db, kind, _where(kind, key))
@@ -3558,7 +3522,7 @@ def add_record(kind, rec):
     spec = _kind(kind)
     if kind not in _NUMBERED:
         raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
-    _use(spec.group)
+    require_import(spec.group)
     with _backend().write() as db:
         last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
         number = 1 if last is None else last + 1
@@ -3571,7 +3535,7 @@ def forget_record(kind, key):
     spec, group = _gate(kind, key)
     if kind in _OWN_ROWS or kind == "ledger":
         raise ValueError(f"a {kind} record is not deleted")
-    _use(group)
+    require_import(group)
     where = _where(kind, key)
     if where is None:
         return False
@@ -3628,17 +3592,12 @@ def _record_path(kind, key):
 # ---------- leases ----------
 
 _LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
-_LEASE_GROUPS = {"heavy": "run", "run": "run", "claims": "run", "ledger": "run", "hold": "notify",
-                 "fleet-slots": "fleet", "fleet-watch": "fleet", "campaign-watch": "campaign",
-                 "campaign-stop": "campaign"}
 
 
 def _lease_backend(name):
     if not _LEASE.fullmatch(name):
         raise ValueError(f"no lease name {name!r}")
-    head = name.split(":", 1)[0]
-    _store(_LEASE_GROUPS[head])
-    return _backend(leases=head in ("heavy", "run"))  # the run leases have a place of their own
+    return _backend(leases=name.split(":", 1)[0] in ("heavy", "run"))  # the run leases have a place of their own
 
 
 def _start_table(pid):
@@ -3772,7 +3731,6 @@ def claims_command(action, record, card):
 
 # ---------- the db group: the store as a whole ----------
 #
-# These commands use the store, whatever STORE_GROUPS says.
 
 EXPORT_FORMAT = "tempo-export"
 
@@ -3819,10 +3777,6 @@ def db_import_files(a):
     import tempo_import
     if not a.dry_run:
         tempo_db.location()  # a plugin checkout is refused before anything is read
-        others = [g for g in tempo_import.GROUPS if g not in STORE_GROUPS]
-        if others and not os.environ.get("TEMPO_CACHE"):
-            raise _Stop(f"REFUSED: the group {others[0]} does not use the store yet, so its old files are not imported "
-                        "or deleted: set TEMPO_CACHE=<scratch folder> to try the import", 5)
     try:
         lines = tempo_import.run(skip=a.skip, dry_run=a.dry_run)
     except OSError as e:
@@ -3873,7 +3827,7 @@ def _refuse_waiting(marked=()):
     as it does after a `db new` for a damaged store."""
     import tempo_import
     try:
-        for group in (g for g in tempo_import.GROUPS if g in STORE_GROUPS and g not in marked):
+        for group in (g for g in tempo_import.GROUPS if g not in marked):
             count = tempo_import.waiting(group)
             if count:
                 raise _not_imported(f"{group}, {count} old files")

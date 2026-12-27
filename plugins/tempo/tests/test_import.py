@@ -90,7 +90,6 @@ class Case(unittest.TestCase):
             if name not in env:
                 os.environ.pop(name, None)
         self.patch(tempo_procs, "HOME_CACHE", self.cache)
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks"})
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(self.tmp)
@@ -801,7 +800,6 @@ class DryRun(Case):
         return rec, self.write(self.cache / "campaigns" / cid / "campaign.json", rec)
 
     def test_a_campaign_is_listed_and_nothing_changes(self):
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
         _, record = self.campaign_record("c-1", state="PAUSED")
         data = [record, self.write(self.cache / "campaigns" / "watcher.state", {"seen": {}}),
                 self.write(self.cache / "campaigns" / "watch.lock", "")]
@@ -812,7 +810,6 @@ class DryRun(Case):
         self.assertEqual((self.backups(), self.store.exists()), ([], False))
 
     def test_a_finished_campaign_delivered_as_a_stack_stays_as_it_is(self):
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
         rec, path = self.campaign_record("s-1", state="DONE", ended=1.0, settings={"delivery": "stack"},
                                          plan={"nodes": []})
         self.assertIn(f"DELETE: {path}", self.run_import(dry_run=True))
@@ -924,19 +921,6 @@ class Isolation(Case):
         self.assertIn(str(self.tmp), err.getvalue())
         self.assertIn("git checkout", err.getvalue())
         self.assertEqual(self.files(), before)
-
-    def test_a_group_not_switched_is_refused(self):
-        self.old()
-        os.environ.pop("TEMPO_CACHE")
-        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
-        self.patch(tempo_state, "STORE_GROUPS", set())
-        before = self.files()
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertEqual(tempo_state.main(["db", "import-files"]), 5)
-        self.assertIn("the group tasks does not use the store yet", err.getvalue())
-        self.assertEqual(self.files(), before)
-        self.assertEqual(self.rows("tasks"), [])
 
 
 class Race(Case):
@@ -1966,7 +1950,6 @@ class Fleet(Case):
 
     def setUp(self):
         super().setUp()
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet"})
 
     def fleet(self):
         cache = self.cache
@@ -1979,7 +1962,6 @@ class Fleet(Case):
 
     def test_the_shipped_lists_hold_the_group(self):
         self.assertEqual(tempo_import.GROUPS[:2], ("tasks", "fleet"))
-        self.assertIn("fleet", tempo_state.STORE_GROUPS)
 
     def test_a_mismatch_leaves_every_task_file(self):
         self.old(next="go")
@@ -2054,7 +2036,6 @@ class Campaign(Case):
 
     def setUp(self):
         super().setUp()
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign"})
         self.campaigns = self.cache / "campaigns"
 
     def record(self, cid="c-1", at=WRITTEN, nodes=None, **more):
@@ -2075,7 +2056,6 @@ class Campaign(Case):
 
     def test_the_shipped_lists_hold_the_group(self):
         self.assertEqual(tempo_import.GROUPS[:3], ("tasks", "fleet", "campaign"))
-        self.assertIn("campaign", tempo_state.STORE_GROUPS)
 
     def test_the_files_are_imported_and_deleted_and_the_rest_stays(self):
         self.old()
@@ -2259,7 +2239,6 @@ class Notify(Case):
 
     def setUp(self):
         super().setUp()
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet", "campaign", "notify"})
         self.notify_dir = self.cache / "notify"
         self.waits = self.notify_dir / "waits"
 
@@ -2458,7 +2437,6 @@ class Run(Case):
 
     def setUp(self):
         super().setUp()
-        self.patch(tempo_state, "STORE_GROUPS", set(tempo_import.GROUPS))
         os.environ["TEMPO_LOCK_DIR"] = str(self.cache / "locks")
 
     def claims(self):
@@ -2492,7 +2470,6 @@ class CacheCase(Case):
     def setUp(self):
         super().setUp()
         self.patch(tempo_import, "GROUPS", ("tasks", "fleet"))
-        self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet"})
         self.fleet_dir = self.cache / "fleet"
 
     def record(self, key="K-1", at=WRITTEN, **more):
@@ -2569,8 +2546,6 @@ class CacheGroups(CacheCase):
         self.assertRegex(str(raised.exception), r"\Afleet, 1 old files: run .* db import-files\Z")
         with self.assertRaisesRegex(tempo_state.NotImported, r"\Atasks, "):
             tempo_state.require_import()
-        with mock.patch.object(tempo_state, "STORE_GROUPS", {"tasks"}):
-            tempo_state.require_import("fleet")
 
     def test_a_file_changed_after_the_comparison(self):
         self.record()
@@ -3153,7 +3128,7 @@ class FirstCommand(CommandLine):
         with contextlib.redirect_stdout(out):
             tempo_state.start_import(self.repo)
         self.assertEqual(out.getvalue(), "")
-        self.assertEqual([r["import_group"] for r in self.rows("imports")], ["tasks"])
+        self.assertEqual(sorted(r["import_group"] for r in self.rows("imports")), sorted(tempo_import.GROUPS))
         with mock.patch.object(tempo_import, "_scan", side_effect=AssertionError("it looked")):
             tempo_state.start_import(folder)
             self.assertIsNone(tempo_state.read(folder))

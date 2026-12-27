@@ -38,7 +38,6 @@ import tempo_python  # noqa: E402
 import tempo_state  # noqa: E402
 import state_seed  # noqa: E402
 
-GROUPS = {"tasks", "fleet", "campaign", "notify", "run"}
 UNSET = ("TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME", "TEMPO_PYTHON_SWITCH", "GIT_DIR", "GIT_COMMON_DIR",
          "GIT_WORK_TREE")
 
@@ -104,14 +103,8 @@ class Case(unittest.TestCase):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(self.tmp)  # without TEMPO_CACHE the store looks for old files from the working folder up
-        self.switch(GROUPS)
         self.repo = self.checkout("repo")
         self.task = self.repo / ".tempo" / "T-001"
-
-    def switch(self, groups):
-        patch = mock.patch.object(tempo_state, "STORE_GROUPS", set(groups))
-        patch.start()
-        self.addCleanup(patch.stop)
 
     def checkout(self, name, remote=None):
         folder = self.tmp / name
@@ -148,7 +141,6 @@ class Case(unittest.TestCase):
         """A process of its own that runs `call` and stops at the step `point` until it is resumed. It says when it
         waits for another maker, so no test has to guess with a sleep."""
         head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'fleet', 'campaign', 'notify', 'run'}\n"
                 "def at(point):\n"
                 "    if point in (sys.argv[2], 'making-waits'):\n"
                 "        print('at ' + point, flush=True)\n"
@@ -188,40 +180,18 @@ class Case(unittest.TestCase):
 
     def child(self, code, *args):
         """Run `code` in a process of its own, with the store switched on."""
-        head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'fleet', 'campaign', 'notify', 'run'}\n")
+        head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n")
         return subprocess.run([sys.executable, "-c", head + code, str(SCRIPTS), *map(str, args)],
                               capture_output=True, text=True, timeout=60)
 
 
 class Gate(Case):
-    def test_a_group_that_is_not_switched_has_no_store_side(self):
-        self.switch(())
-        for call in (lambda: tempo_state.records("usage"), lambda: tempo_state.record("usd", "K-1"),
-                     lambda: tempo_state.records("wait"), lambda: tempo_state.add_record("held", {}),
-                     lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
-                     lambda: tempo_state.change_record("claims", "fleet:K-1.aa/7", lambda rec: None),
-                     lambda: tempo_state.leased("heavy:0"), lambda: tempo_state.lease("hold:x:1").__enter__(),
-                     lambda: tempo_state.records("campaign"), lambda: tempo_state.record("watcher", "campaign")):
-            with self.assertRaises(NotImplementedError):
-                call()
-        self.assertFalse(Path(tempo_db.location()["location"]).exists())
-
-    def test_watchers_of_one_side_need_only_that_group(self):
-        self.switch({"fleet"})
-        self.assertEqual(tempo_state.records("watcher", "fleet"), {})
-        with self.assertRaises(NotImplementedError):  # it would answer for the campaign's side too
-            tempo_state.records("watcher")
-        self.switch({"fleet", "campaign"})
-        tempo_state.change_record("watcher", "fleet:aa", lambda rec: rec.update(pid=1))
-        tempo_state.change_record("watcher", "campaign:c", lambda rec: rec.update(pid=2))
-        found = tempo_state.records("watcher")
-        self.assertEqual({key: rec["pid"] for key, rec in found.items()}, {"campaign:c": 2, "fleet:aa": 1})
+    def test_the_level_is_the_number_of_import_groups(self):
+        self.assertEqual(tempo_state.LEVEL, len(tempo_import.GROUPS))
 
     def test_the_errors_are_the_stores(self):
         self.assertIs(tempo_state.StoreError, tempo_db.StoreError)
         self.assertIs(tempo_state.NotImported, tempo_db.NotImported)
-        self.assertEqual(tempo_state.STORE_GROUPS, GROUPS)
 
 
 class Create(Case):
@@ -1629,8 +1599,7 @@ class Processes(Case):
     @unittest.skipIf(os.name == "nt", "SIGKILL")
     def test_a_holder_in_another_time_zone_and_locale_is_live(self):
         code = ("import time\nwith tempo_state.lease('run:z'):\n    print('held', flush=True)\n    time.sleep(60)\n")
-        head = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                "tempo_state.STORE_GROUPS |= {'run'}\n")
+        head = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n")
         holder = subprocess.Popen([sys.executable, "-c", head + code, str(SCRIPTS)], stdout=subprocess.PIPE, text=True,
                                   env={**os.environ, "TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"})
         self.addCleanup(holder.wait)
@@ -1767,7 +1736,6 @@ class Kinds(Case):
                 for call in (lambda: tempo_state.record(kind, bad), lambda: tempo_state.records(kind)):
                     with self.assertRaises(tempo_state.StoreError) as raised:
                         call()
-                    self.assertNotIsInstance(raised.exception, tempo_state.BadRecord)
                 unread = []
                 self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
                 self.assertEqual([(k, type(e)) for k, e in unread], [(bad, tempo_state.StoreError)])
@@ -1974,7 +1942,6 @@ class LeftBehind(Case):
         self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
         self.assertEqual([r["name"] for r in self.rows("fleets")], ["K-2"])
         campaign = self.write("campaigns/c/campaign.json", b"{")
-        self.switch(("tasks", "fleet", "campaign"))
         self.assert_left(lambda: tempo_state.record("campaign", "c"), campaign)
         self.assert_left(lambda: tempo_state.new_record("campaign", "c", {}), campaign)
 
@@ -2008,7 +1975,6 @@ class LeftBehind(Case):
                 self.assertEqual(tempo_state.record(kind, key), {"n": 1})
 
     def test_the_kinds_of_the_later_groups_are_named_too(self):
-        self.switch(GROUPS)
         self.made()
         files = {("wait", str(self.task)): f"notify/waits/{tempo_procs.tag(self.task)}.json",
                  ("digest", "2026-12-23/slack:a"): "notify/digest.json",
@@ -2068,7 +2034,6 @@ class LeftBehind(Case):
         self.assertEqual(self.left("ledger"), ["ledger.tsv:2"])
 
     def test_claims_and_held_are_left_behind_by_what_they_hold(self):
-        self.switch(GROUPS)
         tempo_state.change_record("claims", "fleet:K-1.ab/7", lambda rec: rec.update(n=1))
         tempo_state.add_record("held", {"n": 1})
         self.write("fleet/claims/K-1.ab.json", {"7": {}, "8": {}})
@@ -2082,7 +2047,6 @@ class LeftBehind(Case):
         self.assertEqual(self.left("claims", "campaign:"), [])
 
     def test_a_wait_in_use_is_not_named_by_its_file(self):
-        self.switch(GROUPS)
         self.made()
         tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
         self.write(f"notify/waits/{tempo_procs.tag(self.task)}.json", {})
@@ -2098,7 +2062,6 @@ class LeftBehind(Case):
 
     def test_a_folder_that_cannot_be_listed_is_named_for_every_prefix(self):
         state_seed.mark_imported(group="fleet")
-        self.switch(GROUPS)
         real = os.listdir
         closed = {self.cache / name for name in ("fleet", "fleet/usd", "fleet/claims", "campaigns", "notify/waits")}
 
@@ -2695,7 +2658,7 @@ class Location(Case):
             if point == "copied":
                 writers.append(subprocess.Popen(
                     [sys.executable, "-c", "import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                     "tempo_state.STORE_GROUPS |= {'tasks'}\nprint('up', flush=True)\n"
+                     "print('up', flush=True)\n"
                      "tempo_state.change(sys.argv[2], lambda st: st.update(next='during'))\n",
                      str(SCRIPTS), str(self.task)], stdout=subprocess.PIPE, text=True))
                 self.assertEqual(writers[0].stdout.readline().strip(), "up")
@@ -5736,7 +5699,6 @@ class Checkout(Case):
 
     def run_copy(self, call, **env):
         code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'run', 'fleet'}\n"
                 "try:\n    " + call + "\n    print('OK')\nexcept tempo_state.StoreError as e:\n    print(e)\n")
         scripts = self.copy / "plugins" / "tempo" / "skills" / "orchestrator" / "scripts"
         r = subprocess.run([sys.executable, "-B", "-c", code, str(scripts), str(self.task)], cwd=str(self.tmp),

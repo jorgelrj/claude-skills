@@ -153,14 +153,9 @@ def mend_state(dir, cache=None):
 
 
 def break_record(kind, key, cache=None):
-    """A record that is there cannot be read, on the side its group uses now: a file with bad text, or a row whose
-    value is no JSON."""
+    """A record that is there cannot be read: a row whose value is no JSON."""
     with _in(cache):
         spec = tempo_state.KINDS[kind]
-        group = spec.group or key.split(":", 1)[0]
-        if group not in tempo_state.STORE_GROUPS:
-            tempo_state._data_file(kind, key).write_bytes(b"\xff{")
-            return
         with _store().write() as db:
             where = tempo_state._where(kind, key)
             [(_, uid, _)] = tempo_state._rows_of(db, kind, where)

@@ -200,7 +200,6 @@ class StateDb(unittest.TestCase):
                 self.assertIn(f"{self.tmp}/other/tempo.db", line)
                 self.assertIn(str(self.tmp / "home" / ".tempo" / "tempo.db"), line)
                 self.assertIn(f"tempo_state.py db use --repo {self.repo}", line)
-                self.assertIn("the control state is still in the files, and only the db commands use the database", line)
         self.assertEqual(self.warnings("state-db"), [])
         self.machine_names(self.tmp / "other" / "tempo.db")
         self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])

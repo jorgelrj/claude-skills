@@ -320,25 +320,19 @@ class PortableSql(unittest.TestCase):
 
 
 # What names an old control file, or the folder of the registry and the session lists.
-OLD = re.compile(r"state\.json|events\.jsonl|procs\.json|SESSIONS|HOME_CACHE|REGISTRY|registry_dir")
+# the names of the old files (spec AC-26); what still is a file under the cache (logs, runner.json, dash.json) is none
+OLD = re.compile(r"(?<![\w-])(?:state\.json|events\.jsonl|procs\.json|usage\.json|usage\.lock|ledger\.tsv|campaign\.json|"
+                 r"digest\.json|held\.json|digest\.lock|waits\b(?=/)|\.claim(?:\.lock)?(?![\w.])|\.state\.lock|"
+                 r"\.procs\.lock|watcher[^ /]*\.state|claims\.[^ ]*json|heavy-[^ ]*\.lock)|"
+                 r"\bSESSIONS\b|\bREGISTRY\b|\bregistry_dir\b")
+IMPORTER = "skills/orchestrator/scripts/tempo_import.py"  # the one file that reads old files: it moves them into the store
 
-# file -> the number of times its code names one. Lower an entry when an access goes; the last slice empties the list.
-OLD_FILE_READS = {
-    "skills/distill/scripts/tempo_distill.py": 0,
-    "skills/orchestrator/scripts/tempo_audit.py": 0,
-    "skills/orchestrator/scripts/tempo_branches.py": 0,
-    "skills/orchestrator/scripts/tempo_campaign.py": 1,
-    "skills/orchestrator/scripts/tempo_dash.py": 3,
-    "skills/orchestrator/scripts/tempo_fleet.py": 2,
-    "skills/orchestrator/scripts/tempo_import.py": 25,  # the one file that may read them: it moves them into the store
-    "skills/orchestrator/scripts/tempo_inv.py": 0,
-    "skills/orchestrator/scripts/tempo_notify.py": 3,
-    "skills/orchestrator/scripts/tempo_procs.py": 3,
-    "skills/orchestrator/scripts/tempo_prompt.py": 0,
-    "skills/orchestrator/scripts/tempo_report.py": 2,  # a snapshot writes these two files; it reads no old one
-    "skills/orchestrator/scripts/tempo_stale.py": 0,
-    "skills/orchestrator/scripts/tempo_state.py": 1,
-    "skills/orchestrator/scripts/tempo_usage.py": 0,
+# file -> how often it names one without reading or writing it
+NAMED_ONLY = {
+    "skills/orchestrator/scripts/tempo_dash.py": 1,  # hides an old procs.json, which holds command lines, from the page
+    "skills/orchestrator/scripts/tempo_fleet.py": 1,  # whether and since when an unknown folder has a state.json
+    "skills/orchestrator/scripts/tempo_report.py": 2,  # a report's snapshot writes copies under these two names
+    "skills/orchestrator/scripts/tempo_state.py": 7,  # whether a record's old file is left; tempo_import reads it
 }
 
 
@@ -368,8 +362,8 @@ def over_the_list(plugin):
             if path.suffix not in (".py", ".ts", ".tsx", ".html") or ".test." in path.name:
                 continue
             name, n = path.relative_to(plugin).as_posix(), old_accesses(path)
-            if n > OLD_FILE_READS.get(name, 0):
-                found.append(f"{name}: {n} old-file accesses, the list has {OLD_FILE_READS.get(name, 0)}")
+            if name != IMPORTER and n > NAMED_ONLY.get(name, 0):
+                found.append(f"{name}: {n} old-file accesses, the list has {NAMED_ONLY.get(name, 0)}")
     return found
 
 
@@ -396,6 +390,31 @@ def deletions(source):
     return found
 
 
+class RealFoldersUntouched(unittest.TestCase):
+    """Under run_tests.py no test reaches the person's own TEMPO folders."""
+
+    @unittest.skipUnless(os.name != "nt" and any(n.startswith("TEMPO_TEST_JOB_") for n in os.environ),
+                         "only a job of run_tests.py has folders of its own")
+    def test_every_folder_of_a_job_is_its_own(self):
+        import pwd
+        import tempo_procs
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        real = [home / ".tempo", home / ".cache" / "tempo", home / ".config" / "tempo"]
+        used = [Path.home() / ".tempo", Path.home() / ".cache" / "tempo", tempo_procs.HOME_CACHE,
+                tempo_procs.machine_file(), Path(tempo_db.location()["location"]),
+                Path(tempo_db.location(leases=True)["location"])]
+        for path in used:
+            path = path.resolve()
+            self.assertFalse([r for r in real if path == r.resolve() or r.resolve() in path.parents], path)
+
+
+class Python39Syntax(unittest.TestCase):
+    def test_every_script_and_hook_is_python_3_9(self):
+        for path in sorted([*PLUGIN.glob("skills/**/*.py"), *PLUGIN.glob("hooks/**/*.py")]):
+            with self.subTest(path.name):
+                ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
+
+
 class BackupsStay(unittest.TestCase):
     """A finished Backup is never deleted, moved or changed."""
 
@@ -418,7 +437,52 @@ class BackupsStay(unittest.TestCase):
         self.assertEqual(deletions(source), [("f", "a"), ("f", "b"), ("f", "c"), ("f", "e")])
 
 
-class OldFileReads(unittest.TestCase):
+def importers(plugin, *modules):
+    """The scripts and hooks that import one of `modules`, at any depth of their code."""
+    found = []
+    for path in sorted([*plugin.glob("skills/**/*.py"), *plugin.glob("hooks/**/*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            if any(n.split(".")[0] in modules for n in names):
+                found.append(path.name)
+                break
+    return found
+
+
+def lock_calls(plugin):
+    """(file, function) of each call of tempo_os.lock in the scripts and hooks."""
+    found = []
+
+    def walk(node, name, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in ("tempo_os.lock", "lock"):
+            found.append((name, function))
+        for child in ast.iter_child_nodes(node):
+            walk(child, name, function)
+
+    for path in sorted([*plugin.glob("skills/**/*.py"), *plugin.glob("hooks/**/*.py")]):
+        if path.name != "tempo_os.py":
+            walk(ast.parse(path.read_text(encoding="utf-8")), path.name, "")
+    return found
+
+
+class OneAccessModule(unittest.TestCase):
+    def test_only_the_backend_opens_a_database(self):
+        # tempo_python imports the module, to read its version; the backend takes it from there
+        self.assertEqual(importers(PLUGIN, "sqlite3"), ["tempo_python.py"])
+        opening = [p.name for p in sorted([*PLUGIN.glob("skills/**/*.py"), *PLUGIN.glob("hooks/**/*.py")])
+                   if calls(ast.parse(p.read_text(encoding="utf-8")), "sqlite3.connect")]
+        self.assertEqual(opening, ["tempo_db.py"])
+
+    def test_only_the_access_module_reaches_the_store_and_the_importer(self):
+        # tempo_import is the importer: it works on the backend itself
+        self.assertEqual(importers(PLUGIN, "tempo_db", "tempo_import"), ["tempo_import.py", "tempo_state.py"])
+
+    def test_no_file_lock_is_left_but_the_one_that_makes_a_store(self):
+        self.assertEqual([c for c in lock_calls(PLUGIN) if c[0] != "tempo_import.py"], [("tempo_db.py", "_making")])
+
     def test_no_file_reads_more_old_files_than_listed(self):
         self.assertEqual(over_the_list(PLUGIN), [])
 

@@ -550,8 +550,8 @@ def state_location_warning(cfg, repo):
     lines = tempo_os.command_lines([python, str(STATE_SCRIPT), "db", "use", "--repo", str(repo)])
     move = lines[0][1] if len(lines) == 1 else " or in ".join(f"{shell}: {line}" for shell, line in lines)
     joint = ", in " if len(lines) > 1 else ": "
-    return (f"state.db.location names {named}, but this machine's database is {machine} (the control state is still in "
-            f"the files, and only the db commands use the database). To move it{joint}{move}")
+    return (f"state.db.location names {named}, but this machine's database is {machine}. To move it"
+            f"{joint}{move}")
 
 
 def state_location_problem(value):

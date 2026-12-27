@@ -269,8 +269,7 @@ def records(unreadable=None):
 
 
 def unreadable_line(key, why):
-    import tempo_import  # only here: the command as a person can paste it
-    return f"{key}  UNREADABLE  {why}; {unreadable_way(why, tempo_import._command())}"
+    return f"{key}  UNREADABLE  {why}; {unreadable_way(why, tempo_state.import_command())}"
 
 
 def unreadable_way(why, command):

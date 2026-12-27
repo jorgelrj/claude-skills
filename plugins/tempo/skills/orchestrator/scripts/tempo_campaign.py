@@ -513,9 +513,8 @@ def stored_status(cid):
 
 
 def unreadable_line(cid, why):
-    import tempo_import  # only here: the command as a person can paste it
     status = stored_status(cid)
-    if tempo_import._command() in str(why):
+    if tempo_state.import_command() in str(why):
         way = "repair the file first, or delete it"
     elif status in FINAL_STATES:
         way = f"the stored record is damaged; it is {status} and holds no key"

@@ -172,7 +172,7 @@ def newest_write(d):
     times = [written] if written else []
     for root, _, files in os.walk(d):
         for f in files:
-            if f in (".task", ".state.lock", ".procs.lock"):
+            if f == ".task" or (f.startswith(".") and f.endswith(".lock")):
                 continue
             try:
                 times.append((Path(root) / f).stat().st_mtime)

@@ -148,7 +148,7 @@ How the campaign uses these four is in [campaign.md](campaign.md#stops-resumes-a
 
 ## State database
 
-The database for TEMPO's control state is one SQLite file per machine. In this version the control state is still in the files, and only the `db` commands use the database. Three keys say where that file is:
+TEMPO keeps its control state in one SQLite database per machine. Three keys say where that file is:
 
 | Key | Default | Sets |
 |---|---|---|
