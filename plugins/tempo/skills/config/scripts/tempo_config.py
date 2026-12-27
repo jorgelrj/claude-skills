@@ -195,6 +195,7 @@ Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tra
 4 (sync --task, ticket-news) old task files are not imported into the store: a NOT IMPORTED: line names the command.
 """
 import argparse
+import atexit
 import concurrent.futures
 import copy
 import datetime
@@ -211,6 +212,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -1027,31 +1029,47 @@ class GithubCard:
 CARDS = {"jira": JiraCard, "github": GithubCard}
 
 
-class ClaimRecord:
-    """The claims file: card key -> what claiming it changed. One claim or unclaim at a time has it (a file lock held
-    until the process ends)."""
+class ClaimsUnreadable(RuntimeError):
+    """The claim records cannot be read or written. `code`: the exit code of the command."""
 
-    def __init__(self, path):
-        sys.path.insert(0, str(STATE_SCRIPT.parent))
-        import tempo_os
-        self.path, self.lock = Path(path), threading.Lock()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.held = open(self.path.with_name(self.path.name + ".lock"), "a+")
-        tempo_os.lock(self.held)
-        try:
-            self.cards = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            self.cards = {}
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def claims_command(*args, held=None, stdin=None):
+    """A private command of tempo_state.py for the claim records, which are in the store. `held`: an exit code that is
+    an answer. Raises ClaimsUnreadable for any other failure."""
+    r = subprocess.run([sys.executable, str(STATE_SCRIPT), *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60, **({"input": stdin} if stdin else {"stdin": subprocess.DEVNULL}))
+    waits = not_imported(r)
+    if waits:
+        raise ClaimsUnreadable(waits, 4)
+    if r.returncode not in (0, held):
+        why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
+        raise ClaimsUnreadable(f"the claim records cannot be read: {why[-1]}")
+    return r
+
+
+class ClaimRecord:
+    """The claims of one worker or campaign: card key -> what claiming it changed. One claim or unclaim at a time has
+    them (a lease held until the process ends; a dead holder's can be taken)."""
+
+    def __init__(self, record):
+        self.record, self.lock = str(record), threading.Lock()
+        lease = [f"claims:{self.record}", "--pid", str(os.getpid())]
+        while claims_command("_lease", "take", *lease, held=1).returncode:
+            time.sleep(0.5)
+        atexit.register(claims_command, "_lease", "release", *lease)
+        self.cards = json.loads(claims_command("_claims", "get", self.record).stdout)
 
     def put(self, key, entry):
         with self.lock:
+            claims_command("_claims", "put", self.record, key, stdin=json.dumps(entry))
             if entry is None:
                 self.cards.pop(key, None)
             else:
                 self.cards[key] = entry
-            tmp = self.path.with_name(f"{self.path.name}.tmp{os.getpid()}")
-            tmp.write_text(json.dumps(self.cards, indent=1, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.path)
 
 
 def in_parallel(fn, items):
@@ -3653,6 +3671,8 @@ def main(argv=None):
             print(json.dumps({"root": info["workspace"], **v}, indent=2, ensure_ascii=False)); return 0
     except ConfigError as e:
         print(str(e)); print("FAIL"); return 1
+    except ClaimsUnreadable as e:
+        print(e, file=sys.stderr); return e.code
     return 1
 
 

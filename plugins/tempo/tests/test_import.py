@@ -1762,14 +1762,6 @@ class AllGroups(Case):
         self.assertEqual(self.run_import(), ["IMPORTED: nothing"])
         self.assertEqual(len(self.rows("tasks")), 1)
 
-    def test_a_group_without_code_is_named(self):
-        self.old()
-        record = self.write(self.cache / "locks" / "heavy-0.lock", "")
-        line = "NOT COMPARED: run: 1 old files, this version does not import them yet"
-        self.assertIn(line, self.run_import(dry_run=True))
-        self.assertIn(line, self.run_import())
-        self.assertTrue(record.is_file())
-
 
 class Safe(Case):
     def test_a_folder_is_one_unit(self):
@@ -1988,7 +1980,6 @@ class Fleet(Case):
     def test_the_shipped_lists_hold_the_group(self):
         self.assertEqual(tempo_import.GROUPS[:2], ("tasks", "fleet"))
         self.assertIn("fleet", tempo_state.STORE_GROUPS)
-        self.assertNotIn("fleet", tempo_import.LATER)
 
     def test_a_mismatch_leaves_every_task_file(self):
         self.old(next="go")
@@ -2085,7 +2076,6 @@ class Campaign(Case):
     def test_the_shipped_lists_hold_the_group(self):
         self.assertEqual(tempo_import.GROUPS[:3], ("tasks", "fleet", "campaign"))
         self.assertIn("campaign", tempo_state.STORE_GROUPS)
-        self.assertNotIn("campaign", tempo_import.LATER)
 
     def test_the_files_are_imported_and_deleted_and_the_rest_stays(self):
         self.old()
@@ -2304,8 +2294,7 @@ class Notify(Case):
         return tempo_state.record("wait", str(folder or self.task))
 
     def test_the_shipped_lists_hold_the_group(self):
-        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet", "campaign", "notify"))
-        self.assertNotIn("notify", tempo_import.LATER)
+        self.assertEqual(tempo_import.GROUPS, ("tasks", "fleet", "campaign", "notify", "run"))
 
     def test_the_files_are_imported_and_deleted_and_the_rest_stays(self):
         self.old()
@@ -2464,13 +2453,45 @@ class Notify(Case):
         self.assertEqual((self.backups(), self.store.exists()), ([], False))
 
 
+class Run(Case):
+    """The `run` group: the claims files of the fleet and the campaigns, and the lock files of an older tempo_run.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(tempo_state, "STORE_GROUPS", set(tempo_import.GROUPS))
+        os.environ["TEMPO_LOCK_DIR"] = str(self.cache / "locks")
+
+    def claims(self):
+        return [self.write(self.cache / "fleet" / "claims" / "K-1.abc.json", {"7": {"item": "K-1"}}),
+                self.write(self.cache / "campaigns" / "c-1" / "claims.def.json", {"9": {"item": "a"}})]
+
+    def test_the_claims_are_imported_and_their_files_and_the_locks_deleted(self):
+        self.old()
+        files = self.claims() + [self.write(self.cache / "locks" / "heavy-0.lock", ""),
+                                 self.write(self.cache / "fleet" / "claims" / "K-1.abc.json.lock", "")]
+        self.assertIn("IMPORTED: 1 task, 2 run records", self.run_import())
+        self.assertEqual([p for p in files if p.exists()], [])
+        self.assertEqual(tempo_state.records("claims"), {"campaign:c-1.def/9": {"item": "a"},
+                                                        "fleet:K-1.abc/7": {"item": "K-1"}})
+
+    def test_a_run_of_an_older_version_holds_the_import_back(self):
+        self.old()
+        files = self.claims()
+        lock = self.write(self.cache / "locks" / "heavy-0.lock", "")
+        with open(lock, "r+") as old:
+            tempo_os.lock(old)
+            stop = self.stopped()
+        self.assertEqual(stop.code, 4)
+        self.assertIn(str(lock), "\n".join(stop.lines))
+        self.assertTrue(all(p.exists() for p in files))
+
+
 class CacheCase(Case):
     """A group that lives only in the cache: `fleet`, its cases with the lists set here."""
 
     def setUp(self):
         super().setUp()
         self.patch(tempo_import, "GROUPS", ("tasks", "fleet"))
-        self.patch(tempo_import, "LATER", {g: p for g, p in tempo_import.LATER.items() if g != "fleet"})
         self.patch(tempo_state, "STORE_GROUPS", {"tasks", "fleet"})
         self.fleet_dir = self.cache / "fleet"
 

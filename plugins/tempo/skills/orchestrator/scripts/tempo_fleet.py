@@ -3258,7 +3258,10 @@ def cmd_start(a):
     tempo_state.new_record("fleet", key, rec)
     log(key, f"start: {backend} ({why}); {request[:200]}")
     if old and old.get("status") == "DONE":  # what the earlier worker finished is not this one's to hand back
-        tempo_procs.forget_claims(claims_path(old), [key])
+        try:
+            tempo_procs.forget_claims(claims_path(old), [key])
+        except tempo_state.StoreError as e:
+            print(f"WARN: the claim records cannot be read, so what {key} claimed before stays listed: {e}")
     claim_ticket(rec)
     try:
         spawn_supervisor(key)
@@ -4133,7 +4136,11 @@ def stop_one(key):
     ledger(rec, "ABORTED")
     log(key, "stopped" + note)
     print(f"STOP: {key} ABORTED{note}")
-    held = tempo_procs.claimed(claims_path(rec))
+    try:
+        held = tempo_procs.claimed(claims_path(rec))
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so no ticket is named to hand back: {e}")
+        held = []
     if held:
         print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {key}")
     return 0

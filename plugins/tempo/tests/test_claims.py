@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,6 +13,9 @@ from unittest import mock
 import test_campaign as tcamp
 import test_config as tconf
 import test_fleet as tfleet
+import state_seed
+import tempo_db
+import tempo_state
 
 # The cards live in a JSON file: key -> {status, cat, who, subs}. `moves` maps a status to its category.
 ATL = r'''
@@ -73,7 +78,7 @@ class ConfigClaims(unittest.TestCase):
 
     def setUp(self):
         tconf.Config.setUp(self)
-        self.db, self.rec = self.tmp / "db.json", self.tmp / "claims" / "c.json"
+        self.db, self.rec = self.tmp / "db.json", "fleet:c.0"  # the record's name in the store
         fake_atl(self.tmp / "claude", self.db)
         self.write(CONFIG)
 
@@ -87,6 +92,20 @@ class ConfigClaims(unittest.TestCase):
 
     def unclaim(self, *labels):
         return self.cfg("unclaim", "--record", str(self.rec), *[f"--item={i}" for i in labels]).splitlines()
+
+    def held(self):
+        """{card: entry} of the record, as the store has it."""
+        with mock.patch.dict(os.environ, self.env):
+            return {k.split("/")[1]: e for k, e in tempo_state.records("claims", f"{self.rec}/").items()}
+
+    def test_a_dead_holder_keeps_no_claim_record(self):
+        self.cards(POD_1=card())
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        with mock.patch.dict(os.environ, self.env), tempo_state.lease("claims:fleet:c.0"):
+            with tempo_db.open_backend(tempo_db.location()).write() as db:
+                db.run("UPDATE leases SET pid = ?", (ended.pid,))
+            self.assertEqual(self.claim("a=POD-1"), ["CLAIMED: POD-1 To Do -> In Progress, assigned to you"])
 
     def test_the_ticket_and_its_open_subtasks_are_claimed_and_handed_back(self):
         self.cards(POD_1=card(subs=["POD-2", "POD-3"]), POD_2=card("Backlog"), POD_3=card("Done", "done"))
@@ -133,9 +152,10 @@ class ConfigClaims(unittest.TestCase):
 
     def test_a_claim_cut_short_before_the_move_is_handed_back(self):
         self.cards(POD_1=card(who="me"))
-        self.rec.parent.mkdir()
-        self.rec.write_text(json.dumps({"POD-1": {"item": "a", "tracker": "jira", "project": None, "from": "To Do",
-                                                  "to": "In Progress", "assigned": True}}))
+        with mock.patch.dict(os.environ, self.env):
+            state_seed.seed_record("claims", f"{self.rec}/POD-1", {"item": "a", "tracker": "jira", "project": None,
+                                                                   "from": "To Do", "to": "In Progress",
+                                                                   "assigned": True})
         self.assertEqual(self.unclaim(), ["UNCLAIMED: POD-1 unassigned"])
         self.assertEqual(self.cards()["POD-1"], card())
 
@@ -144,7 +164,7 @@ class ConfigClaims(unittest.TestCase):
         out = self.cfg("claim", "--record", str(self.rec), "--item=a=POD-1", "--apart=POD-3 plan it")
         self.assertNotIn("POD-3", out)
         self.claim("b=POD-2")  # a node now: its claim follows it
-        self.assertEqual(json.loads(self.rec.read_text())["POD-2"]["item"], "b")
+        self.assertEqual(self.held()["POD-2"]["item"], "b")
 
     def test_a_card_that_moved_on_is_not_taken_back(self):
         self.cards(POD_1=card(), POD_2=card())
@@ -154,7 +174,7 @@ class ConfigClaims(unittest.TestCase):
         self.db.write_text(json.dumps(db))
         self.assertEqual(self.unclaim("a"), ["LEFT: POD-1 is In Review now, not In Progress"])
         self.assertEqual(self.cards()["POD-1"]["status"], "In Review")
-        self.assertEqual(list(json.loads(self.rec.read_text())), ["POD-2"])  # only that item's
+        self.assertEqual(list(self.held()), ["POD-2"])  # only that item's
 
     def test_a_card_that_fails_is_a_warning_and_the_rest_go_on(self):
         self.cards(POD_1={"down": True}, POD_2=card())
@@ -165,13 +185,13 @@ class ConfigClaims(unittest.TestCase):
         db["POD-2"]["down"] = True
         self.db.write_text(json.dumps(db))
         self.assertEqual(self.unclaim(), ["WARN: POD-2 not handed back: atl: POD-2 boom"])
-        self.assertEqual(list(json.loads(self.rec.read_text())), ["POD-2"])  # kept for another try
+        self.assertEqual(list(self.held()), ["POD-2"])  # kept for another try
 
     def test_a_tracker_with_no_sync_is_never_written(self):
         self.write(CONFIG.replace("      sync: {assign: true, start: In Progress}\n", ""))
         self.assertEqual(self.claim("a=POD-1", "b=no ticket"),
                          ["CLAIM: OFF (no ticket whose tracker sets sync.start or sync.assign)"])
-        self.assertFalse(self.rec.exists())
+        self.assertEqual(self.held(), {})
 
     def test_a_github_issue_and_its_sub_issues(self):
         self.write("version: 1\ntask:\n  trackers:\n    - type: github\n      ticket_pattern: \"(?:#|/issues/)(\\\\d+)\"\n"

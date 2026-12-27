@@ -253,6 +253,7 @@ if __name__ == "__main__":  # on a fixed Python, before anything else
 import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_python  # noqa: E402
 import tempo_ticket  # noqa: E402
 from tempo_db import NotImported, StoreError  # noqa: E402,F401  (callers get the errors from here)
 
@@ -1729,7 +1730,7 @@ def live_session(folders):
 # this machine is never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its
 # checkout's uid and a relative folder.
 
-STORE_GROUPS = {"tasks", "fleet", "campaign", "notify"}  # the import groups whose access functions use the store
+STORE_GROUPS = {"tasks", "fleet", "campaign", "notify", "run"}  # the import groups whose access functions use the store
 LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
 CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
 TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
@@ -3663,7 +3664,7 @@ def _runs(pid, start, seen):
 
 
 def _holder(db, name):
-    return db.one("SELECT uid, pid, start_token, updated_at FROM leases WHERE machine_id = ? AND name = ?",
+    return db.one("SELECT uid, pid, start_token, value, updated_at FROM leases WHERE machine_id = ? AND name = ?",
                   (_machine(db), name))
 
 
@@ -3675,18 +3676,31 @@ def _left_over(row, start):
     return row["pid"] == os.getpid() and row["start_token"] == start and row["uid"] not in _HELD
 
 
-def _take(backend, name, start, seen):
-    """The uid of the lease row when `name` is now this process's, else None."""
+def _old_lock(name):
+    """Whether a run of an older version holds the lock file of the run lease `name`. A plugin checkout's own cache
+    has its own slots and names, so it asks no older one."""
+    if name.split(":", 1)[0] not in ("heavy", "run"):
+        return False
+    if not os.environ.get("TEMPO_LOCK_DIR") and tempo_python.checkout(leases=True) is not None:
+        return False
+    import tempo_import  # inside: it imports this module at the top
+    return tempo_import.old_lock_held(name)
+
+
+def _take(backend, name, start, seen, pid, note=None):
+    """The uid of the lease row when `name` is now held by `pid`, whose start token is `start`, else None."""
     with backend.read() as db:
         judged = _holder(db, name)
     if judged and not _left_over(judged, start) and _runs(judged["pid"], judged["start_token"], seen):
+        return None
+    if _old_lock(name):
         return None
     uid = _uid()
     with backend.write() as db:
         row = _holder(db, name)
         if (row and row["uid"]) != (judged and judged["uid"]):
             return None  # it is not the holder that was judged
-        columns = {"uid": uid, "pid": os.getpid(), "start_token": start}
+        columns = {"uid": uid, "pid": pid, "start_token": start, "value": None if note is None else _json(note)}
         if row:
             _update(db, "leases", {"uid": row["uid"]}, columns)
         else:
@@ -3695,14 +3709,16 @@ def _take(backend, name, start, seen):
 
 
 @contextlib.contextmanager
-def lease(name, wait=None):
-    """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it."""
+def lease(name, wait=None, note=None, pid=None):
+    """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it.
+    `note`: a text that `leased` gives back. `pid`: the process of this machine that holds it, default this one."""
     backend = _lease_backend(name)
-    start = _start_table(os.getpid()).get(os.getpid(), {}).get("start")
+    pid = os.getpid() if pid is None else pid
+    start = _start_table(pid).get(pid, {}).get("start")
     end = None if wait is None else time.monotonic() + wait
     seen = {}
     while True:
-        uid = _take(backend, name, start, seen)
+        uid = _take(backend, name, start, seen, pid, note)
         if uid or (end is not None and time.monotonic() >= end):
             break
         time.sleep(0.5 if end is None else min(0.5, max(end - time.monotonic(), 0)))
@@ -3719,13 +3735,39 @@ def lease(name, wait=None):
 
 
 def leased(name):
-    """{"name", "pid", "start", "at"} of the lease's live holder on this machine, else None."""
+    """{"name", "pid", "start", "at", "note"} of the lease's live holder on this machine, else None."""
     with _lease_backend(name).read() as db:
         row = _holder(db, name)
     if not row or not _runs(row["pid"], row["start_token"], {}):
         return None
     return {"name": name, "pid": row["pid"], "start": row["start_token"],
-            "at": tempo_db.epoch_seconds(row["updated_at"])}
+            "at": tempo_db.epoch_seconds(row["updated_at"]), "note": _loads(row["value"]) if row["value"] else None}
+
+
+def lease_command(action, name, pid):
+    """`_lease take|release`: the lease of a process that is not this one and that outlives this command. 0, or 1 when
+    another holds it."""
+    backend = _lease_backend(name)
+    if action == "take":
+        start = _start_table(pid).get(pid, {}).get("start")
+        return 0 if _take(backend, name, start, {}, pid) else 1
+    with backend.write() as db:
+        _delete(db, "leases", {"machine_id": _machine(db), "name": name, "pid": pid})
+    return 0
+
+
+def claims_command(action, record, card):
+    """`_claims get|put`: the claims of one fleet worker or campaign. `put` reads the entry on stdin; null removes it."""
+    if action == "get":
+        found = records("claims", f"{record}/")
+        print(_json({key.split("/", 1)[1]: entry for key, entry in found.items()}))
+        return 0
+    entry, key = json.load(sys.stdin), f"{record}/{card}"
+    if entry is None:
+        forget_record("claims", key)
+    else:
+        change_record("claims", key, lambda held: (held.clear(), held.update(entry)))
+    return 0
 
 
 # ---------- the db group: the store as a whole ----------
@@ -5125,6 +5167,10 @@ def _run(argv, importing):
     rv.add_argument("--record", action="store_true", help="keep the result with the task (review_audit) and as an event")
     rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
                     help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
+    le = sp.add_parser("_lease"); le.add_argument("action", choices=["take", "release"]); le.add_argument("name")
+    le.add_argument("--pid", type=int, required=True)
+    cl = sp.add_parser("_claims"); cl.add_argument("action", choices=["get", "put"]); cl.add_argument("record")
+    cl.add_argument("card", nargs="?")
     dbs = sp.add_parser("db", help="the store: status, import-files, export, load, use and new")
     dbs = dbs.add_subparsers(dest="action", required=True)
     dbs.add_parser("status"); dbs.add_parser("new")
@@ -5138,6 +5184,10 @@ def _run(argv, importing):
     a = p.parse_args(argv)
     if a.cmd == "db":
         return db_command(a)
+    if a.cmd == "_lease":  # these two name no task folder and start no import
+        return lease_command(a.action, a.name, a.pid)
+    if a.cmd == "_claims":
+        return claims_command(a.action, a.record, a.card)
     d = Path(a.dir)
     if importing and a.cmd != "watch":
         start_import(d)

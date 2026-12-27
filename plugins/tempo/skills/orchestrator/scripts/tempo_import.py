@@ -35,11 +35,7 @@ import tempo_procs
 import tempo_state
 from tempo_db import StoreError
 
-GROUPS = ("tasks", "fleet", "campaign", "notify")  # the groups this version imports, in the order of the import
-# the files under the cache of the groups that are not in GROUPS yet: only to name them, never to read or delete them
-LATER = {
-    "run": ("locks/*.lock", "fleet/claims/*", "campaigns/*/claims.*"),
-}
+GROUPS = ("tasks", "fleet", "campaign", "notify", "run")  # the groups this version imports, in the order of the import
 LIMIT = 300.0  # seconds an import waits for the store: a second first run waits for the whole of the first
 TASK = ("state.json", "state.md", ".claim")  # the old files that make a folder a task's: 0.53.1 adopted a state.md
 DATA = (*TASK[:2], "events.jsonl", "procs.json", TASK[2])  # what makes a folder one with old files
@@ -788,9 +784,98 @@ def _notify_holders(cache, table):
     return found
 
 
+# ---------- the run group: the claims files, and the locks of the heavy slots and named locks ----------
+
+def _lock_folder():
+    """Where an older tempo_run.py keeps its locks."""
+    return Path(os.environ.get("TEMPO_LOCK_DIR") or Path.home() / ".cache" / "tempo" / "locks")
+
+
+def _held(path):
+    """Whether a process holds the lock file `path`, tried without waiting."""
+    try:
+        with open(path, "r+", encoding="utf-8") as f:
+            try:
+                tempo_os.lock(f, block=False)
+            except OSError:
+                return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise StoreError(f"{_shown(path)}: {e.strerror or e}") from e
+    return False
+
+
+def old_lock_held(name):
+    """Whether a run of an older version holds the lock file of the lease `name`, `heavy:<i>` or `run:<name>`."""
+    kind, _, rest = name.partition(":")
+    return _held(_lock_folder() / (f"heavy-{rest}.lock" if kind == "heavy" else f"{rest}.lock"))
+
+
+def _claims(cache, suffix):
+    """The claims files of the fleet and of each campaign, or with `.lock` the files beside them."""
+    return [*_visible(cache / "fleet" / "claims", suffix),
+            *(folder / name for folder in _campaign_folders(cache) for name in _names(folder)
+              if name.startswith("claims.") and name.endswith(suffix))]
+
+
+def _run_files(cache):
+    return _claims(cache, ".json")
+
+
+def _run_locks(cache):
+    return [*_visible(cache / "locks", ".lock"), *_claims(cache, ".lock")]
+
+
+def _run_rows(path, data):
+    cards = _object(data)
+    if not all(isinstance(entry, dict) for entry in cards.values()):
+        raise ValueError("it holds a claim that is no object")
+    record = tempo_procs.claims_name(path)
+    return [("claims", f"{record}/{card}", entry) for card, entry in cards.items()]
+
+
+_WORKER = re.compile(r'tempo_run\.py"?\s+"?--worker"?\s+"?(.+?)"?\s*$')
+_SLOT_PID = re.compile(r"\| pid (\d+) \|")
+
+
+def _lock_holder(path, table):
+    """The pid of the older run that holds `path`, or None: a heavy slot's file names it, a named lock's run is found
+    by the options of the workers that run."""
+    if re.fullmatch(r"heavy-\d+\.lock", path.name):
+        found = _File(path)
+        named = _SLOT_PID.search((found.data or b"").decode("utf-8", "replace"))
+        return int(named.group(1)) if named and int(named.group(1)) in table else None
+    for pid, process in sorted(table.items()):
+        worker = _WORKER.search(process["command"])
+        options = worker and _read_object(Path(worker.group(1)) / "opts.json")
+        if options and options.get("lock") == path.stem:
+            return pid
+    return None
+
+
+def _run_holders(cache, table):
+    """The runs of an older tempo_run.py that hold a lock of this cache."""
+    try:
+        locks = _visible(cache / "locks", ".lock")
+    except OSError:  # the import does not run either: the folder is named where it is listed
+        return []
+    found = []
+    for path in locks:
+        if not _held(path):
+            continue
+        pid = _lock_holder(path, table)
+        if pid is None:
+            found.append((None, f"run that holds {_shown(path)}", "wait for it, or end that process"))
+        else:
+            found.append((pid, f"run that holds {_shown(path.name)}", f"wait for it, or `{_kill(pid)}`"))
+    return found
+
+
 CACHE_GROUPS = {"fleet": CacheGroup(_fleet_files, _fleet_locks, _fleet_rows, _fleet_holders),
                 "campaign": CacheGroup(_campaign_files, _campaign_locks, _campaign_rows, _campaign_holders),
-                "notify": CacheGroup(_notify_files, _notify_locks, _notify_rows, _notify_holders)}
+                "notify": CacheGroup(_notify_files, _notify_locks, _notify_rows, _notify_holders),
+                "run": CacheGroup(_run_files, _run_locks, _run_rows, _run_holders)}
 
 
 def _unimported(imported):
@@ -1102,21 +1187,6 @@ def _signature(world):
     return {str(f.path): f.hash for f in files}
 
 
-def _later():
-    """{group: number of old files} of the groups this version has no import for."""
-    cache, seen, out = _cache(), set(), {}
-    for group in ("run", "fleet", "campaign", "notify"):
-        if group in GROUPS:
-            continue
-        found = set()
-        for pattern in LATER.get(group, ()):
-            with contextlib.suppress(OSError):
-                found.update(p for p in cache.glob(pattern) if os.path.isfile(p) or os.path.islink(p))
-        out[group] = len(found - seen)
-        seen |= found
-    return {group: out[group] for group in LATER if out.get(group)}
-
-
 def _counted(world):
     """The lines of a scan as an import says them: the records of task folders that are gone from a checkout that is
     there are counted, not named. A dry run names each."""
@@ -1126,11 +1196,6 @@ def _counted(world):
         what, them = ("record of a task folder that is", "it") if n == 1 else ("records of task folders that are", "them")
         lines.append(f"SKIPPED: {n} {what} gone: db import-files --dry-run and the Backup name {them}")
     return lines
-
-
-def _not_compared():
-    return [f"NOT COMPARED: {group}: {n} old files, this version does not import them yet"
-            for group, n in _later().items()]
 
 
 # ---------- what the store knows ----------
@@ -1218,9 +1283,9 @@ def _waits(world, left=(), groups=()):
     cache, asked = _cache(), []
     for group in groups:
         try:
-            # a hold timer may run with no ledger yet: its .hold file is all there is of it
+            # a hold timer may run with no ledger yet, and an older run with no claim: a lock file is all there is
             if CACHE_GROUPS[group].files(cache) \
-                    or any(p.suffix == ".hold" for p in CACHE_GROUPS[group].locks(cache)):
+                    or any(p.suffix == ".hold" or p.parent.name == "locks" for p in CACHE_GROUPS[group].locks(cache)):
                 asked.append(CACHE_GROUPS[group])
         except OSError:  # the scan names it, and the group is not imported while it cannot be listed
             continue
@@ -2269,7 +2334,7 @@ def _dry_run(groups, skip):
     for result in results:
         lines += [f"DELETE: {_shown(f.path)}" for f in result.files] + result.lines
         mismatches += result.mismatches
-    lines += _mismatch_lines(mismatches) + _not_compared()
+    lines += _mismatch_lines(mismatches)
     if mismatches:
         raise Stopped(lines)
     return lines
@@ -2345,7 +2410,7 @@ def start(where, groups):
         # a checkout no import has seen, with files that no import has skipped as they are
         if not _scoped() and any(os.path.realpath(h) not in seen and _new_old(h, skipped) for h in old):
             found = run(["tasks"], where=where)
-            lines += [] if found == ["IMPORTED: nothing", *_not_compared()] else found
+            lines += [] if found == ["IMPORTED: nothing"] else found
         else:
             scan = True
     if scan or _has_later(groups):
@@ -2417,7 +2482,7 @@ def _import(groups, skip, dry_run):
         if moved and (mismatches or gone):
             continue
         if mismatches:
-            raise Stopped(_counted(seen) + _mismatch_lines(mismatches) + _not_compared())
+            raise Stopped(_counted(seen) + _mismatch_lines(mismatches))
         _at("compared")
         if _signature(_scan(checkouts, skip)) != _signature(seen) and attempt < 3:
             continue
@@ -2443,7 +2508,7 @@ def _import(groups, skip, dry_run):
     named += [x for x in after.lines if x not in named and x not in after.gone_lines]
     lines = named + [x for x in dict.fromkeys(lines) if x not in named]  # what both deletions found is said once
     lines.append(f"IMPORTED: {', '.join(done) if done else 'nothing'}")
-    return lines + _not_compared()
+    return lines
 
 
 # ---------- what db status says ----------

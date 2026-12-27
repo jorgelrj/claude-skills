@@ -4046,12 +4046,25 @@ def cmd_claim(a):
     return 0
 
 
-def show_claimed(rec, nodes):
-    """After a stop, a skip or a replan: the tickets still claimed for work that will not go on."""
-    held = tempo_procs.claimed(claims_path(rec), nodes)
+def show_claimed(rec, nodes=None):
+    """After a stop, a skip or a replan: the tickets still claimed for work that will not go on. `nodes`: of these,
+    else of those that are given up."""
+    try:
+        nodes = given_up(rec) if nodes is None else nodes
+        held = tempo_procs.claimed(claims_path(rec), nodes)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so no ticket is named to hand back: {e}")
+        return
     if held:
         one = f" {nodes[0]}" if len(nodes) == 1 else ""
         print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {rec['id']}{one}")
+
+
+def forget_done(record, items):
+    try:
+        tempo_procs.forget_claims(record, items)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so the tickets of done nodes stay listed: {e}")
 
 
 def given_up(rec):
@@ -4064,17 +4077,18 @@ def given_up(rec):
 
 
 def claim_entries(rec):
-    try:
-        return list(json.loads(claims_path(rec).read_text(encoding="utf-8")).values())
-    except (OSError, ValueError):
-        return []
+    return list(tempo_state.records("claims", f"{tempo_procs.claims_name(claims_path(rec))}/").values())
 
 
 def cmd_unclaim(a):
     rec = must_load(a.id)
-    nodes = given_up(rec)
+    try:
+        nodes, claims = given_up(rec), claim_entries(rec)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so no ticket is handed back: {e}")
+        return 1
     if a.node:
-        if a.node not in nodes and any(e.get("item") == a.node for e in claim_entries(rec)):
+        if a.node not in nodes and any(e.get("item") == a.node for e in claims):
             raise Refused(f"{a.node} is {rec['nodes'][a.node]['status']} and {a.id} is {rec['state']}: skip it or stop "
                           f"the campaign first")
         nodes = [a.node] if a.node in nodes else []
@@ -4142,18 +4156,18 @@ def cmd_start(a):
     tempo_state.new_record("campaign", cid, rec)  # an ended campaign of the same id stays, replaced
     log(cid, f"start: {len(plan['nodes'])} nodes from {p}")
     if old:  # what the earlier campaign of this id finished is not this one's to hand back
-        tempo_procs.forget_claims(claims_path(old), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
+        forget_done(claims_path(old), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
     claim_nodes(rec)  # before the supervisor: a worker's own start sync would hide what its card was
     rec = must_load(cid)
     if rec["state"] in FINAL_STATES:  # `stop` came during the claim
-        show_claimed(rec, given_up(rec))
+        show_claimed(rec)
         raise Refused(f"{cid} is {rec['state']}: {rec.get('reason')}; nothing was started")
     try:
         pid = spawn_supervisor(cid)
     except RuntimeError as e:
         msg = str(e)
         update(cid, lambda r: r.update(state="STOPPED", reason=msg, ended=now()))
-        show_claimed(rec, given_up(load(cid)))
+        show_claimed(load(cid))
         raise Refused(msg)
     nw = max(an["waves"].values(), default=-1) + 1
     print(f"CAMPAIGN: {cid} RUNNING {len(plan['nodes'])} nodes, {nw} waves, supervisor {pid}")
@@ -4479,7 +4493,7 @@ def stop_campaign(a):
     if failed:
         kept = f"; {', '.join(failed)} may still run (fleet stop failed)"
     print(f"CAMPAIGN: {a.id} STOPPED stopped by you{kept}")
-    show_claimed(rec, given_up(load(a.id)))
+    show_claimed(load(a.id))
     return 1 if failed else 0
 
 
@@ -4807,7 +4821,7 @@ def replan_apply(a, new, diff, cnt, changed, edge_to, gone):
     if cnt["+"] or cnt["~"]:
         claim_nodes(must_load(a.id))
     if gone:
-        tempo_procs.forget_claims(claims_path(rec), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
+        forget_done(claims_path(rec), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
         show_claimed(rec, gone)
     return 0
 

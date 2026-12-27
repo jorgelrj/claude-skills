@@ -29,7 +29,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import tempo_os  # noqa: E402
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 
 if sys.platform == "win32":
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -98,11 +100,12 @@ def load(root, key):
 
 
 def change(root, key, fn):
-    """Read, change and write the ledger under one lock, so tasks that run together never lose each other's line."""
+    """Read, change and write the ledger under one lease, so tasks that run together never lose each other's line."""
+    import tempo_procs  # inside functions: tempo_state imports this module at the top
+    import tempo_state
     p = path(root, key)
     p.parent.mkdir(parents=True, exist_ok=True)  # init makes it; a command on a missing ledger leaves only the folder
-    with open(p.parent / ".ledger.lock", "a+", encoding="utf-8") as held:
-        tempo_os.lock(held)
+    with tempo_state.lease(f"ledger:{tempo_procs.tag(p.parent)}"):
         led = parse(p.read_text(encoding="utf-8")) if p.exists() else None
         out = fn(led)
         if out is not None:
@@ -285,4 +288,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import tempo_state  # noqa: E402
+    try:
+        sys.exit(main())
+    except tempo_state.StoreError as e:  # the ledger is not written without its lease
+        sys.exit(f"tempo_ticket: {e}")

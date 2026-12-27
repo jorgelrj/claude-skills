@@ -66,7 +66,7 @@ TEMPO_CACHE=<scratch folder> claude --plugin-dir <claude-skills>/plugins/tempo
 /plugin install tempo@jorgelrj-skills
 ```
 
-Why `TEMPO_CACHE`: a TEMPO that runs from a git checkout does not use this machine's store, so that code you are changing cannot touch your real tasks. Without the variable, every command that would open that store is refused (exit 5). With `TEMPO_CACHE=<scratch folder>` the session keeps its store, `<scratch folder>/tempo.db`, and its records in that folder. It imports only the old files that the folder's records name.
+Why `TEMPO_CACHE`: a TEMPO that runs from a git checkout does not use this machine's store, so that code you are changing cannot touch your real tasks. Without the variable, every command that would open that store is refused (exit 5). With `TEMPO_CACHE=<scratch folder>` the session keeps its store, `<scratch folder>/tempo.db`, and its records in that folder. It imports only the old files that the folder's records name. Heavy runs of such a session do not share the machine's slots: they are counted in that store.
 
 `TEMPO_CHECKOUT_STORE=1` lifts the refusal: the checkout then uses your real store, and its first command imports and deletes the old files of your real tasks ([safety.md](safety.md#switching-from-0531-or-earlier)). Set it only when you mean that.
 

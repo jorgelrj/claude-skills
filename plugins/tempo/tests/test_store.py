@@ -1939,11 +1939,9 @@ class LeftBehind(Case):
 
     def setUp(self):
         super().setUp()
-        for name, value in (("GROUPS", ("tasks", "fleet")),
-                            ("LATER", {g: p for g, p in tempo_import.LATER.items() if g != "fleet"})):
-            patch = mock.patch.object(tempo_import, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
+        patch = mock.patch.object(tempo_import, "GROUPS", ("tasks", "fleet"))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.cache = self.tmp / "cache"
         patch = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
         patch.start()

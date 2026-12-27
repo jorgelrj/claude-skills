@@ -201,10 +201,9 @@ class WithoutSqlite(unittest.TestCase):
         self.assertIn("tempo.db", switched.stdout)
 
 
-# No switch() for these: tempo_config.py never opens the store, and it may run in an environment uv made, which
-# another Python would not have. The other two are switched with the records they move.
+# No switch() for this one: tempo_config.py never opens the store, and it may run in an environment uv made, which
+# another Python would not have.
 NO_SWITCH = {"tempo_config.py"}
-OPEN_UNTIL_THEIR_GROUP = {"tempo_usage.py", "tempo_ticket.py"}
 STORE_MODULES = {"tempo_state", "tempo_db"}
 
 
@@ -259,7 +258,7 @@ class EveryEntrySwitches(unittest.TestCase):
         names = {p.name for p in reaching}
         self.assertLessEqual({"tempo_state.py", "tempo_procs.py", "tempo_run.py", "tempo_distill.py",
                               "tempo_notify_install.py", "tempo_stale.py"}, names)
-        self.assertEqual(sorted(p.name for p in reaching if p.name not in NO_SWITCH | OPEN_UNTIL_THEIR_GROUP
+        self.assertEqual(sorted(p.name for p in reaching if p.name not in NO_SWITCH
                                 and not switches_first(p.read_text(encoding="utf-8"))), [])
 
     def test_a_script_that_needs_no_store_is_not_asked(self):
@@ -339,7 +338,7 @@ OLD_FILE_READS = {
     "skills/orchestrator/scripts/tempo_report.py": 2,  # a snapshot writes these two files; it reads no old one
     "skills/orchestrator/scripts/tempo_stale.py": 0,
     "skills/orchestrator/scripts/tempo_state.py": 1,
-    "skills/orchestrator/scripts/tempo_usage.py": 1,
+    "skills/orchestrator/scripts/tempo_usage.py": 0,
 }
 
 

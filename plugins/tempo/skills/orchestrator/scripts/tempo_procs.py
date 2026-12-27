@@ -528,7 +528,7 @@ def tickets(repo, verb, record, *items, apart=(), again=""):
         return []
     how = config_python()
     try:
-        p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", str(record),
+        p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", claims_name(record),
                             *[f"--item={i}" for i in items], *[f"--apart={t}" for t in apart]],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                            encoding="utf-8", errors="replace")
@@ -546,27 +546,35 @@ def tickets(repo, verb, record, *items, apart=(), again=""):
     return [x for x in out.splitlines() if x and not x.startswith("CLAIM: OFF")]
 
 
+def claims_name(path):
+    """The name in the store of the claims that one file held: `fleet:<KEY>.<repo hash>` for fleet/claims/<the same>.json,
+    `campaign:<ID>.<repo hash>` for campaigns/<ID>/claims.<repo hash>.json."""
+    p = Path(path)
+    fleet = p.parent.name == "claims" and p.parent.parent.name == "fleet"
+    if not fleet and p.name.startswith("claims."):
+        return f"campaign:{p.parent.name}.{p.stem[len('claims.'):]}"
+    return f"fleet:{p.stem}"
+
+
+def _cards(record):
+    """{card: (key, entry)} of the claims of a claims file's name. StoreError when they cannot be read: that is never
+    read as no claims."""
+    import tempo_state
+    found = tempo_state.records("claims", f"{claims_name(record)}/")
+    return {key.split("/", 1)[1]: (key, e) for key, e in found.items()}
+
+
 def forget_claims(record, items):
     """These items are done: their tickets are no longer the claim's to hand back."""
-    path = Path(record)
-    try:
-        cards = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    keep = {k: e for k, e in cards.items() if e.get("item") not in items}
-    if keep != cards:
-        tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
-        tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
-        tempo_os.replace(tmp, path)
+    import tempo_state
+    for key, e in _cards(record).values():
+        if e.get("item") in items:
+            tempo_state.forget_record("claims", key)
 
 
 def claimed(record, items=None):
-    """The cards a claims file still holds, of these items only when given."""
-    try:
-        cards = json.loads(Path(record).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return sorted(k for k, e in cards.items() if items is None or e.get("item") in items)
+    """The cards still claimed, of these items only when given."""
+    return sorted(card for card, (_, e) in _cards(record).items() if items is None or e.get("item") in items)
 
 
 def prune_registry():
