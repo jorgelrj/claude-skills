@@ -1474,18 +1474,18 @@ LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
 # what a start itself leaves in its claimed folder before `init`, beside the Marker (orchestrator 1.3, 1.7.0)
-START_FILES = ("docs.txt", "bases.txt", "dupes-ok.txt", ".state.lock", ".procs.lock", ".claim.lock")
+START_FILES = ("docs.txt", "bases.txt", "dupes-ok.txt")
 
 
-def _only_the_claims(p, row):
+def _only_the_claims(p, row, locks):
     """Whether the folder at `p` is the one the claim `row` made and holds no file but a start's own, so that removing
-    it takes nothing a person put there."""
+    it takes nothing a person put there. `locks`: the lock files of an older TEMPO, which are its own too."""
     try:
         if not _holds(row, _read_marker(p)):
             return False  # made again, or another task's
         part = re.compile(rf"\.{re.escape(MARKER)}\.\d+\.tmp")  # a Marker a kill left half written
         with os.scandir(p) as found:
-            return all((e.name == MARKER or e.name in START_FILES or part.fullmatch(e.name))
+            return all((e.name == MARKER or e.name in (*START_FILES, *locks) or part.fullmatch(e.name))
                        and e.is_file(follow_symlinks=False) for e in found)
     except (OSError, StoreError):
         return False
@@ -1507,7 +1507,7 @@ def orphaned(folder):
         import tempo_import  # inside: it imports this module at the top
         if tempo_import.holds_old(p):  # an older plugin writes in it: it is no leftover
             return False
-        if not _only_the_claims(p, row):
+        if not _only_the_claims(p, row, (*tempo_import.LOCKS, tempo_import.CLAIM_LOCK)):
             return False
     return _claim_ended(note)
 
