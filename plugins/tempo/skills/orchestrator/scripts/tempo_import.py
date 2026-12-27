@@ -952,6 +952,7 @@ class _World:
         self.skip = set()  # the real paths --skip names
         self.gone = {}  # folder -> why it is not there
         self.claim_locks = []
+        self.looked = set()  # the real paths of the checkouts whose whole `.tempo/` was looked at
         self.cache = {}  # group of the cache -> [(file, its records or None, why none)]
         self.locks = {}  # group of the cache -> its lock files
         self.unlisted = set()  # the groups of the cache with a folder that cannot be listed
@@ -1200,6 +1201,7 @@ def _scan(checkouts, skip):
             continue
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
+    world.looked = {os.path.realpath(h) for h in scanned}
     world.lines += [f"SKIPPED: {_shown(folder)}: {why}" for real, (folder, why) in sorted(refused.items())
                     if real not in seen]
     gone = set()  # the real paths of the folders that are not there, which records or sessions name
@@ -1219,8 +1221,8 @@ def _scan(checkouts, skip):
     for path, (_, why) in sorted(world.bad.items()):
         world.lines.append(f"SKIPPED: {_shown(path)}: {why}")
     if not scoped:
-        looked = {os.path.realpath(h) for h in scanned}  # not a checkout only a link leads to
-        for holder in sorted({t.holder for t in world.tasks if os.path.realpath(t.holder) in looked}):
+        # not a checkout only a link leads to
+        for holder in sorted({t.holder for t in world.tasks if os.path.realpath(t.holder) in world.looked}):
             path = holder / ".tempo" / CLAIM_LOCK
             try:
                 if stat.S_ISREG(os.stat(path).st_mode):
@@ -1284,13 +1286,36 @@ def _checkouts(db):
 
 def _seen(db):
     """The checkouts an import has recorded something of: one with a task, or with a file below its `.tempo/` that was
-    taken. A stored link to a folder makes a row in `checkouts` too, so that row alone tells nothing."""
+    taken. A stored link to a folder makes a row in `checkouts` too, so that row alone tells nothing. One that only a
+    link brought tasks in from is left out: the rest of its `.tempo/` was never looked at."""
     machine, below = tempo_state._machine(db), f"{os.sep}.tempo{os.sep}"
     held = db.all("SELECT c.path FROM checkouts c JOIN tasks t ON t.checkout_uid = c.uid WHERE c.machine_id = ?",
                   (machine,))
     files = db.all("SELECT path FROM imported_files WHERE machine_id = ? AND state <> 'skipped'", (machine,))
     return {os.path.realpath(x) for x in [r["path"] for r in held]
-            + [r["path"].rsplit(below, 1)[0] for r in files if below in r["path"]]}
+            + [r["path"].rsplit(below, 1)[0] for r in files if below in r["path"]]} - _linked_only(db)
+
+
+_LINKED = "linked_only"  # an attribute of a checkout's row
+
+
+def _checkout_rows(db):
+    return [(r["uid"], os.path.realpath(r["path"])) for r in
+            db.all("SELECT uid, path FROM checkouts WHERE machine_id = ?", (tempo_state._machine(db),))]
+
+
+def _linked_only(db):
+    """The real paths of the checkouts that only a task link brought tasks in from."""
+    return {path for uid, path in _checkout_rows(db) if tempo_state._attrs(db, uid).get(_LINKED)}
+
+
+def _mark_linked(db, world, made, seen):
+    """Note the checkouts an import took tasks from without looking at the whole of them, and drop the note of those it
+    did look at. `made`: the (task, uid) it inserted. `seen`: what `_seen` gave before."""
+    linked = {os.path.realpath(task.holder) for task, _ in made} - world.looked - seen
+    for uid, path in _checkout_rows(db):
+        if path in linked or path in world.looked:
+            tempo_state._set_attr(db, uid, _LINKED, True if path in linked else tempo_state._MISSING)
 
 
 def _fresh(found, known):
@@ -1545,7 +1570,7 @@ def _task_at(db, folder):
 def _insert_group(db, world, keys, held_changed):
     """Insert what the store does not know yet, rebuild it and compare. Writes rows into `db` and nothing anywhere
     else."""
-    result, known = _Result(), _known(db, "tasks")
+    result, known, seen = _Result(), _known(db, "tasks"), _seen(db)
     held_folders = set()
 
     def hold(task, why):
@@ -1666,6 +1691,8 @@ def _insert_group(db, world, keys, held_changed):
             field = _differs(source, rows[len(rows) - len(source):] if name == "events.jsonl" else rows, base)
             if field and name in task.files and name not in task.left:
                 result.mismatches.append((task.files[name].path, field))
+    if not _scoped():  # under TEMPO_CACHE only the folders that records name are read, and no link is followed
+        _mark_linked(db, world, result.made, seen)
     return result
 
 
@@ -2698,14 +2725,16 @@ def old_files_warning(scan=True, once=False):
     usage.json is warned of one time only."""
     with _store().read() as db:
         tasks = scan and "tasks" in _imported(db)
-        known, checkouts = _known(db, "tasks"), _checkouts(db)
+        known, checkouts, linked = _known(db, "tasks"), _checkouts(db), _linked_only(db)
         changed = {path for path, row in known.items()
                    if row["state"] == "skipped" and tempo_state._attrs(db, row["uid"]).get("why") == CHANGED}
         later = _later_files(db, GROUPS, once)
     world, found = _World(), []
     if tasks:
         world = _scan(checkouts, set())
-        found = [t.files[n].path for t in world.tasks if _tells(t.folder) for n in _fresh_data(t, known)
+        found = [t.files[n].path for t in world.tasks if _tells(t.folder) and not (
+                     os.path.realpath(t.holder) in linked and _gone(t.folder / tempo_state.MARKER))  # never imported
+                 for n in _fresh_data(t, known)
                  if not (known.get(str(t.files[n].path)) or {}).get("state") == "skipped"
                  or str(t.files[n].path) in changed or known[str(t.files[n].path)]["hash"] != t.files[n].hash]
     found += later

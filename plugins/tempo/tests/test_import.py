@@ -348,6 +348,21 @@ class Tasks(Case):
             self.assertEqual({**self.files(unnamed, foreign), str(left[2]): sha(left[2])}, before, said)
             self.assertFalse((unnamed / ".task").exists() or (foreign / ".task").exists(), said)
 
+    def test_a_checkout_a_link_led_to_is_imported_by_the_first_command_in_it(self):
+        api = self.checkout("api")
+        child = self.old(api / ".tempo" / "T-002", registered=False)
+        beside = self.old(api / ".tempo" / "T-003", registered=False)
+        self.old(children={"a": {"folder": str(child), "stage": "BUILD"}})
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: 2 tasks", self.run_import())
+        tempo_state.register(child, os.getpid())  # its checkout is one a warning looks at now
+        self.assertIsNone(tempo_import.old_files_warning())  # T-003 was never imported: not written after the import
+        os.chdir(api)
+        lines, warning = tempo_import.start(child, ["tasks"])
+        self.assertIn("IMPORTED: 1 task", lines, (lines, warning))
+        self.assertIsNone(warning)
+        self.assertEqual(self.read(beside)["task"], "T-003")
+
     def test_a_checkout_no_record_names_is_found_from_inside_it(self):
         self.old(registered=False)
         os.chdir(self.repo)
