@@ -129,6 +129,14 @@ def _checkout_of(path):
     return next((p for p in (here, *here.parents) if p.name != ".tempo" and _there(p / ".tempo")), None)
 
 
+def _links_out(folder):
+    """Whether `folder` is an entry of a `.tempo/` or of its archive that a link leads out of that `.tempo/`, which may
+    itself be a link."""
+    top = Path(folder).parent
+    top = top.parent if top.name == "archive" else top
+    return top.name == ".tempo" and Path(os.path.realpath(top)) not in Path(os.path.realpath(folder)).parents
+
+
 def _old_folders(holder):
     """The folders in the checkout's `.tempo/`, archived ones too, whose old files a command has to look at."""
     for top in (holder / ".tempo", holder / ".tempo" / "archive"):
@@ -137,7 +145,8 @@ def _old_folders(holder):
         except OSError:
             continue
         for name in names:
-            if name != "archive" and _there(top / name) is not False and _tells(top / name):
+            if name != "archive" and _there(top / name) is not False and _tells(top / name) \
+                    and not (_links_out(top / name) and _gone(top / name / tempo_state.MARKER)):  # never taken
                 yield top / name
 
 
@@ -1141,7 +1150,7 @@ def _scan(checkouts, skip):
             _read_group(world, group, CACHE_GROUPS[group], unread)
 
     queue += named
-    refused = {}  # real path -> a folder that a link names and is not followed to
+    refused = {}  # real path -> (a folder a link leads to that is not taken, why)
     while queue:
         linked = len(queue[0]) > 2
         text, told = queue.pop(0)[:2]
@@ -1153,8 +1162,13 @@ def _scan(checkouts, skip):
             continue
         folder = Path(os.path.abspath(folder))  # as it is spelt: a `.tempo` that is a link stays in its checkout
         real = os.path.realpath(folder)
-        if linked and not _why_gone(folder) and holds_old(folder) and not _may_follow(folder):
-            refused[real] = folder  # not `seen`: a record or a checkout may still name it
+        why = None
+        if _links_out(folder) and not told:  # a record or session of this machine that names it vouches for it
+            why = "it is a link that leads out of its .tempo/: nothing there is imported or deleted"
+        elif linked and not _may_follow(folder):
+            why = "a parent or child link names it and is not followed: it is no TEMPO task folder directly in a .tempo/"
+        if why and not _why_gone(folder) and holds_old(folder):
+            refused[real] = (folder, why)  # not `seen`: a record or a checkout may still name its real path
             continue
         if real in seen:
             if told and folder in world.gone:
@@ -1185,8 +1199,8 @@ def _scan(checkouts, skip):
             continue
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
-    world.lines += [f"SKIPPED: {_shown(folder)}: a parent or child link names it and is not followed: it is no TEMPO "
-                    "task folder directly in a .tempo/" for real, folder in sorted(refused.items()) if real not in seen]
+    world.lines += [f"SKIPPED: {_shown(folder)}: {why}" for real, (folder, why) in sorted(refused.items())
+                    if real not in seen]
     gone = set()  # the real paths of the folders that are not there, which records or sessions name
     for folder, (why, told) in sorted(world.gone.items()):
         if told:

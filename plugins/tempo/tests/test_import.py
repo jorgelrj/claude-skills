@@ -315,6 +315,20 @@ class Tasks(Case):
         self.assertEqual([x for x in lines if x.startswith("IMPORTED OUTSIDE")],
                          [f"IMPORTED OUTSIDE: {child}: it is not in the current checkout"])
 
+    def test_an_entry_of_tempo_that_links_outside_it_is_left(self):
+        outside = [self.old(self.tmp / name, registered=False) for name in ("otherapp", "elsewhere/T-009")]
+        self.old(registered=False)
+        entries = [self.repo / ".tempo" / "x", self.repo / ".tempo" / "archive" / "T-009"]
+        os.symlink(outside[0], entries[0])
+        os.symlink(self.tmp / "elsewhere", entries[1].parent)
+        os.chdir(self.repo)
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 1 task", lines, lines)
+        for folder, entry in zip(outside, entries):
+            self.assertTrue((folder / "state.json").is_file(), folder)
+            self.assertFalse((folder / ".task").exists(), folder)
+            self.assertTrue(any(x.startswith(f"SKIPPED: {entry}: ") and "link" in x for x in lines), lines)
+
     def test_a_checkout_no_record_names_is_found_from_inside_it(self):
         self.old(registered=False)
         os.chdir(self.repo)
