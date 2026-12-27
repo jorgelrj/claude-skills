@@ -826,7 +826,7 @@ def watch(d, items, idle, poll):
         except StoreError:
             st = None
         flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
-        waits = []
+        waits, looked = [], time.time()  # one look for all: of items as quiet as each other the first listed stalls
         for item in list(left):
             path, agent = item
             if agent and flight is not None:  # done once the state took the id it saw in flight off the list
@@ -842,7 +842,7 @@ def watch(d, items, idle, poll):
                 print(f"GONE: {path}", flush=True)
                 left.remove(item)
                 continue
-            quiet = time.time() - last
+            quiet = looked - last
             if quiet >= idle:
                 print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
                 rest = [p for p, _ in left if p != path]
@@ -2951,10 +2951,11 @@ def sessions(ended=False):
     return out
 
 
-def end_session(owner, start):
+def end_session(owner, start, limit=1):
     """Set `ended_at` on the row of this machine's session with the pid `owner` and the start token `start`; nothing
-    when there is none or it is ended already. It waits 1 s for a busy store: the session-end hook calls it."""
-    backend = tempo_db.open_backend(tempo_db.location(), 1)
+    when there is none or it is ended already. It waits `limit` seconds for a busy store: the session-end hook
+    calls it."""
+    backend = tempo_db.open_backend(tempo_db.location(), limit)
 
     def running(db):
         rows = db.all("SELECT uid, start_token FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",

@@ -1341,11 +1341,12 @@ def session_end():
     pids = [p["pid"] for p in table.values() if marks(p)["owner"] == owner and p["pid"] not in protected(table)]
     stops = []
     import tempo_state
+    refused = False  # the store did not answer: it is not waited for a second time
     with tempo_state.short_waits():
         try:
             dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
         except tempo_state.StoreError:  # the hook never fails a session's end: what carries the owner mark still stops
-            dirs = []
+            dirs, refused = [], True
         for d in dirs:
             try:
                 rows = load_ledger(d)
@@ -1365,7 +1366,7 @@ def session_end():
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        env=child_env())
     try:  # the row stays: the same process can go on, and its next register opens it again
-        tempo_state.end_session(owner, table.get(owner, {}).get("start"))
+        tempo_state.end_session(owner, table.get(owner, {}).get("start"), 0 if refused else tempo_state.HOOK_WAIT)
     except (tempo_state.StoreError, OSError):
         pass
     return 0
