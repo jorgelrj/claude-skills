@@ -2205,6 +2205,51 @@ class Campaign(Case):
         self.write(self.campaigns / "watcher.state", {"pid": os.getpid(), "beat": 1.0})
         self.assertIn("IMPORTED: 2 campaign records", self.run_import())
 
+    def test_a_supervisor_of_another_id_holds_nothing_back(self):
+        fake = self.tmp / "bin" / "tempo_campaign.py"
+        self.write(fake, "import time\ntime.sleep(60)\n")
+        other = subprocess.Popen([sys.executable, str(fake), "_supervise", "c-10"])
+        try:
+            self.record(supervisor_pid=other.pid)
+            self.assertIn("IMPORTED: 1 campaign record", self.run_import())
+        finally:
+            other.kill()
+            other.wait()
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "needs a folder that is closed")
+    def test_a_folder_that_cannot_be_listed_is_named_and_nothing_of_the_group_is_marked(self):
+        self.record()
+        closed = self.campaigns / "c-9"
+        closed.mkdir(parents=True)
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        lines = self.run_import()
+        self.assertTrue(any(x.startswith("SKIPPED: ") and "c-9" in x for x in lines), lines)
+        self.assertNotIn("campaign", {r["import_group"] for r in self.rows("imports")})
+
+    def test_the_lock_files_of_others_stay(self):
+        self.record()
+        other = self.write(self.campaigns / "other.lock", "")
+        self.run_import()
+        self.assertTrue(other.is_file())
+
+    def test_a_folder_of_a_node_with_a_nul_is_said_to_be_one(self):
+        path = self.write(self.campaigns / "c-3" / "campaign.json", '{"id": "c-3", "nodes": {"A": {"task_dir": "\\u0000"}}}')
+        self.assertIn(f"SKIPPED: {path}: it names a folder with a NUL character", self.run_import())
+
+    def test_a_replanned_campaign_reads_back_as_it_was(self):
+        nodes = {"C": {"status": "PENDING", "moves": 0}, "A": {"status": "DONE", "moves": 4, "usd": 1.5},
+                 "D": {"status": "READY", "moves": 0, "retries": 1}}
+        plan = {"version": 1, "id": "c-1", "nodes": [{"id": "D", "key": "K-4"}, {"id": "A", "key": "K-1"},
+                                                     {"id": "C", "key": "K-3"}],
+                "edges": [{"from": "A", "to": "C", "kind": "stack"}]}
+        record = self.record(nodes=nodes, plan=plan, replans=2, replanning=None, est={"A": 1.0, "C": 2.0, "D": 3.0})
+        before = json.loads(record.read_text(encoding="utf-8"))
+        self.run_import()
+        self.assertEqual(tempo_state.record("campaign", "c-1"), before)
+        import tempo_campaign
+        self.assertEqual(list(tempo_campaign.load("c-1")["nodes"]), ["A", "C", "D"])
+
     def test_a_file_written_later_is_warned_of_and_added_or_conflicts(self):
         self.record()
         self.run_import()

@@ -2532,14 +2532,15 @@ class UnreadableRecords(Base):
         self.two()
         out = self.run_main("status")
         self.assertIn("CAMPAIGN: camp-1", out)
-        self.assertRegex(out, r"CAMPAIGN: camp-2 UNREADABLE  .*; repair the file and run `.*db import-files`, or delete it")
+        self.assertRegex(out, r"CAMPAIGN: camp-2 UNREADABLE  .*; the stored record is damaged: `.*db export --partial <file>`")
         self.assertNotIn("CAMPAIGN: none", out)
         self.assertIn("CAMPAIGN: camp-2 UNREADABLE", self.run_main("status", "camp-2"))
         self.run_main("status", "camp-2", "--json", code=1)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(tc.main(["status", "--json"]), 0)
-        self.assertEqual([c["id"] for c in json.loads(out.getvalue())["campaigns"]], ["camp-1"])
+        self.assertEqual([(c["id"], c["state"] == "UNREADABLE") for c in json.loads(out.getvalue())["campaigns"]],
+                         [("camp-1", False), ("camp-2", True)])
         self.assertIn("CAMPAIGN: camp-2 UNREADABLE", err.getvalue())
 
     def test_status_names_a_file_the_store_has_no_record_for(self):
@@ -2730,6 +2731,325 @@ class UnknownCost(Base):
         self.tick()
         self.assertEqual(self.started(), ["A", "B", "C"])
         self.assertEqual(self.rec()["nodes"]["A"]["usd"], 2.0)
+
+
+class UnknownCostEnds(Base):
+    """The mark of an unknown cost goes once the cost can be read, whatever became of the node."""
+
+    def broken(self, *nodes, **settings):
+        self.campaign(self.plan(list(nodes)), max_weight=4, **settings)
+        state_seed.seed_record("usd", "A", {"sessions": {"s1": 1.5}})
+        self.tick()
+        self.tick()
+        state_seed.break_record("usd", "A")
+
+    def mend(self):
+        state_seed.drop_record("usd", "A")
+        state_seed.seed_record("usd", "A", {"sessions": {"s1": 2.0}})
+
+    def cleared(self):
+        self.mend()
+        self.tick()
+        self.tick()
+        rec = self.rec()
+        self.assertNotIn("usd_unknown", rec["nodes"]["A"])
+        self.assertNotIn("cost unknown", rec["hold"] or "")
+
+    def test_a_plan_node_that_is_done(self):
+        self.broken(node("A", flow="plan"), node("C"), max_usd=100)
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertEqual((self.st("A"), "usd_unknown" in self.rec()["nodes"]["A"]), ("DONE", True))
+        self.cleared()
+        self.assertEqual(self.rec()["nodes"]["A"]["usd"], 2.0)
+
+    def test_a_skipped_node(self):
+        self.broken(node("A"), node("C"), max_usd=100)
+        self.tick()
+        self.run_main("skip", "camp-1", "A", "--stop")
+        self.assertEqual(self.st("A"), "SKIPPED")
+        self.cleared()
+
+    def test_a_node_whose_fleet_record_is_gone(self):
+        self.broken(node("A"), node("C"), max_usd=100)
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.fleet_drop("A")
+        self.tick()
+        self.cleared()
+
+    def test_a_key_that_another_worker_has_now_leaves_the_cost_as_read_last(self):
+        self.broken(node("A"), node("C"), max_usd=100)
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.fleet_set("A", created=self.clock + 500, status="RUNNING")
+        self.tick()
+        rec = self.rec()
+        self.assertEqual((rec["nodes"]["A"].get("usd_unknown"), rec["nodes"]["A"]["usd"]), (None, 1.5))
+
+    def test_a_retry_reads_the_last_cost_and_forgets_the_old_record(self):
+        for closed in (True, False):  # a fresh start at once, and one after fleet refused the resume
+            with self.subTest(closed=closed):
+                cid = "camp-closed" if closed else "camp-refused"
+                key = "K" if closed else "L"
+                self.campaign(self.plan([node(key)], cid=cid), max_usd=100)
+                state_seed.seed_record("usd", key, {"sessions": {"s1": 1.5}})
+                self.tick(cid)
+                self.tick(cid)
+                state_seed.break_record("usd", key)
+                self.fleet_set(key, status="ABORTED", pr_status=[])
+                self.tick(cid)
+                self.assertIn("usd_unknown", self.rec(cid)["nodes"][key])
+                if closed:
+                    tc.update(cid, lambda r: r["nodes"][key].update(
+                        prs=[{"url": "https://example.test/pull/1", "state": "CLOSED", "ci": "?"}]))
+                else:
+                    self.fleet_conf(resume_fails={key: "no"})
+                self.run_main("retry", cid, key, "--now")
+                n = self.rec(cid)["nodes"][key]
+                self.assertEqual((n["status"], n["usd_prior"], n.get("usd_unknown")), ("READY", 1.5, None))
+                self.assertIsNone(tempo_state.record("usd", key))
+
+    def test_the_hold_of_an_unknown_cost_is_never_overridden(self):
+        self.campaign(self.plan([node("A"), node("C", lane="S")], [edge("A", "C")]), max_usd=100, hold_max_minutes=1)
+        state_seed.seed_record("usd", "A", {"sessions": {"s1": 1.5}})
+        self.tick()
+        self.tick()
+        state_seed.break_record("usd", "A")
+        self.fleet_set("A", status="DONE")
+        self.tick()
+        self.assertIn("cost unknown", self.rec()["hold"] or "")
+        self.at(self.clock + 7200)
+        self.tick()
+        self.assertEqual(self.started(), ["A"])
+
+
+class OneSupervisor(Base):
+    """One supervisor per campaign."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["TEMPO_CAMPAIGN_HANDSHAKE"] = "30"
+
+    def supervisors(self):
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True,
+                             errors="replace").stdout
+        mine = str(SCRIPTS / "tempo_campaign.py")
+        return [int(x.split()[0]) for x in out.splitlines() if x.rstrip().endswith(f"{mine} _supervise {self.cid}")]
+
+    def until(self, check, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end and not check():
+            time.sleep(0.1)
+        self.assertTrue(check())
+
+    def campaign_of_its_own(self):
+        self.cid = f"one-{os.getpid()}-{self._testMethodName[-6:].strip('_').replace('_', '-')}"
+        self.campaign(self.plan([node("A")], cid=self.cid))
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in self.supervisors()])
+
+    def test_two_spawns_at_once_leave_one_and_both_are_answered(self):
+        self.campaign_of_its_own()
+        got = []
+
+        def spawn():
+            try:
+                got.append(REAL_SPAWN(self.cid))
+            except RuntimeError as e:
+                got.append(e)
+        threads = [threading.Thread(target=spawn) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertTrue(all(isinstance(x, int) for x in got), got)
+        self.until(lambda: len(self.supervisors()) == 1)
+        self.assertEqual(self.supervisors(), [self.rec(self.cid)["supervisor_pid"]])
+
+    def test_a_spawn_beside_a_living_one_is_answered_with_it(self):
+        self.campaign_of_its_own()
+        first = REAL_SPAWN(self.cid)
+        self.assertEqual(REAL_SPAWN(self.cid), first)
+        self.until(lambda: self.supervisors() == [first])
+
+    def test_a_second_one_claims_nothing_and_a_displaced_one_writes_and_calls_nothing(self):
+        self.campaign(self.plan([node("A")]))
+        other = subprocess.Popen([PY, "-c", "import time; time.sleep(60)", "_supervise", "camp-1"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        tc.update("camp-1", lambda r: r.update(supervisor_pid=other.pid))
+        self.assertIsNone(tc.claim_supervisor("camp-1"))
+        with mock.patch.object(tc, "OWNER", {"cid": "camp-1", "pid": os.getpid(), "start": None}):
+            with self.assertRaises(tc.Deposed):
+                tc.update("camp-1", lambda r: r.update(reason="mine"))
+            with self.assertRaises(tc.Deposed):
+                tc.fleet("pause", "A")
+        self.assertEqual((self.rec()["reason"], self.calls("pause")), ("", []))
+
+    def test_a_supervisor_that_is_gone_is_replaced_whatever_has_its_pid(self):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r.update(supervisor_pid=os.getppid(), supervisor_start="another"))
+        mine = tc.claim_supervisor("camp-1")
+        self.assertEqual((mine["pid"], self.rec()["supervisor_pid"]), (os.getpid(), os.getpid()))
+
+    def test_a_pid_that_cannot_be_judged_is_not_killed_and_counts_as_alive(self):
+        self.campaign(self.plan([node("A")]))
+        rec = {**self.rec(), "supervisor_pid": os.getppid()}
+        with mock.patch.object(tc, "sup_judged", lambda rec: None), \
+                mock.patch.object(tempo_os, "kill", side_effect=AssertionError("killed")):
+            self.assertTrue(tc.sup_alive(rec))
+            tc.kill_supervisor(rec)
+
+
+class Unreadable(Base):
+    """What a command does beside a campaign that cannot be read."""
+
+    def two(self, state="RUNNING"):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r.update(state=state))
+        self.campaign(self.plan([node("B")], cid="camp-2"))
+        state_seed.break_record("campaign", "camp-2")
+
+    def test_a_start_is_refused_while_a_campaign_cannot_be_read(self):
+        self.two(state="DONE")
+        out = self.run_main("start", self.write_plan(self.plan([node("B")], cid="camp-3")), code=1)
+        self.assertIn("camp-2 UNREADABLE", out)
+        self.assertIsNone(tc.load("camp-3"))
+
+    def test_so_is_the_resume_of_a_stopped_one(self):
+        self.two(state="STOPPED")
+        self.assertIn("camp-2 UNREADABLE", self.run_main("resume", "camp-1", code=1))
+        self.assertEqual(self.rec()["state"], "STOPPED")
+
+    def test_the_body_lists_it(self):
+        self.two()
+        bad = []
+        body = tc.status_body(unreadable=bad)
+        self.assertEqual([(c["id"], c["state"]) for c in body["campaigns"]],
+                         [("camp-1", "RUNNING"), ("camp-2", "UNREADABLE")])
+        self.assertEqual(body["campaigns"][1]["unreadable"], str(bad[0][1]))
+        self.assertEqual(body["campaigns"][1]["reason"], str(bad[0][1]))
+        out = self.run_main("status")
+        self.assertEqual(out.count("camp-2"), 1, out)
+
+    def test_a_stored_record_is_not_said_to_be_a_file(self):
+        self.two()
+        out = self.run_main("status", "camp-2")
+        self.assertNotIn("repair the file", out)
+        self.assertRegex(out, r"db export --partial <file>`.*db status`")
+
+    def test_a_passed_reset_is_not_slept_on_while_the_readings_cannot_be_read(self):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r.update(state="LIMIT", limit={
+            "window": "five_hour", "resets_at": self.clock - 100, "reason": "x", "since": 1, "source": "usage"}))
+        with mock.patch.object(tc.tempo_usage, "readings", side_effect=tempo_state.StoreError("busy")):
+            self.assertEqual(self.tick(), tc.poll_seconds(self.rec()))
+
+    def test_no_git_runs_inside_the_write_that_takes_a_node(self):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="READY"))
+        tempo_procs._REPO_IDS.clear()
+        real, inside = tempo_state.change_record, []
+
+        def change(kind, key, fn):
+            def edit(rec):
+                before = set(tempo_procs._REPO_IDS)
+                out = fn(rec)
+                inside.extend(set(tempo_procs._REPO_IDS) - before)
+                return out
+            return real(kind, key, edit)
+        with mock.patch.object(tempo_state, "change_record", change):
+            self.assertTrue(tc.start_node("camp-1", "A", fl=[{"key": "other", "status": "RUNNING",
+                                                              "repo": str(self.tmp)}]))
+        self.assertEqual(inside, [])
+
+
+class Guards(Base):
+    def broken_beside(self):
+        self.campaign(self.plan([node("A")]))
+        self.campaign(self.plan([node("B")], cid="camp-2"))
+        state_seed.break_record("campaign", "camp-2")
+
+    def test_a_start_cut_off_is_not_started_again_while_its_record_cannot_be_read(self):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="STARTING", started_at=self.clock))
+        with self.fleet_locked() as s:
+            s["records"]["A"] = {"key": "A", "status": "UNREADABLE", "unreadable": "bad text"}
+        self.at(self.clock + 600)
+        self.tick()
+        self.assertEqual((self.st("A"), self.started()), ("STARTING", []))
+
+    def test_an_unreadable_campaign_keeps_a_watcher_up_and_is_said_again_after_it_was_read(self):
+        self.broken_beside()
+        tc.update("camp-1", lambda r: r.update(state="DONE", ended=1.0))
+        mem = {}
+        lines, live = tc.watch_step(mem, self.clock)
+        self.assertEqual((len(lines), live), (1, True))
+        self.assertEqual(tc.watch_step(mem, self.clock, only="camp-1"), ([], False))
+        state_seed.drop_record("campaign", "camp-2")
+        self.campaign(self.plan([node("B")], cid="camp-2"))
+        mem = {}
+        tc.watch_step(mem, self.clock)
+        mem["camp-2"]["unread"] = True  # it was said, and the record is read again now
+        tc.watch_step(mem, self.clock)
+        self.assertNotIn("unread", mem["camp-2"])
+
+    def test_the_watcher_goes_on_when_its_memory_cannot_be_read(self):
+        self.campaign(self.plan([node("A")]))
+        real, raised = tc.watch_file, []
+
+        def watch_file(cid=None):
+            if not raised:
+                raised.append(1)
+                raise tempo_state.StoreError("busy")
+            return real(cid)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tc, "watch_file", watch_file), mock.patch.object(tc, "sleep", self.pass_time), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(tc.watch(max_s=3), 0)
+        self.assertIn("busy", err.getvalue())
+        self.assertIn("the watcher ends after 3 s", out.getvalue())
+
+    def test_the_watcher_goes_on_when_its_lease_is_not_released(self):
+        self.campaign(self.plan([node("A")]))
+        real, deletes = tempo_state._delete, []
+
+        def delete(db, table, where):
+            if table == "leases":
+                deletes.append(1)
+                if len(deletes) == 2:
+                    raise tempo_state.StoreError("busy")
+            return real(db, table, where)
+        done = []
+
+        def run():
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                done.append(tc.watch(max_s=3))
+        with mock.patch.object(tempo_state, "_delete", delete), mock.patch.object(tc, "sleep", self.pass_time):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            thread.join(30)
+        self.assertEqual(done, [0])
+        self.assertIsNone(tempo_state.leased("campaign-watch:all"))
+
+    def test_repair_names_one_it_cannot_read(self):
+        self.broken_beside()
+        self.assertIn("camp-2 UNREADABLE", self.run_main("repair"))
+
+    def test_the_resume_of_a_campaign_holds_its_stop_lease(self):
+        self.campaign(self.plan([node("A")]))
+        held = []
+        with mock.patch.object(tc, "resume_campaign",
+                               lambda a: held.append(tempo_state.leased("campaign-stop:camp-1")) or 0):
+            self.run_main("resume", "camp-1")
+        self.assertEqual(held[0]["pid"], os.getpid())
+
+    def test_the_summary_has_a_second_place_that_need_not_be_there(self):
+        self.campaign(self.plan([node("A")]))
+        rec = self.rec()
+        rec["plan_path"] = str(self.tmp / "gone" / "plan.json")
+        shutil.rmtree(tc.rec_dir("camp-1"), ignore_errors=True)
+        self.assertEqual(tc.write_summary(rec), tc.rec_dir("camp-1") / "summary.md")
 
 
 class UnreadableFleetRecord(Base):

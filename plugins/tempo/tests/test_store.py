@@ -536,7 +536,9 @@ class Waiting(Case):
                 json.dumps({"dir": str(folder), "task": folder.name}), encoding="utf-8")
 
 
-class NotImported(Waiting):
+class NotImportedReaders:
+    """The access functions of a group that waits: tests of NotImported."""
+
     def test_every_reader_raises_while_the_group_waits(self):
         self.made()
         root, other = self.repo / ".tempo", self.repo / ".tempo" / "T-002"
@@ -680,7 +682,7 @@ class NotImportedScripts(Waiting):
                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
 
 
-class NotImported(NotImportedScripts):
+class NotImported(NotImportedReaders, NotImportedScripts):
     WAITS = r"(?m)^NOT IMPORTED: tasks, \d+ old files: run .*tempo_state\.py.* db import-files$"
 
     def waiting(self, *calls):
@@ -1702,6 +1704,23 @@ class Processes(Case):
         self.assertEqual(self.session()["dirs"], [str(self.task)])  # not what the ended conversation had
         tempo_state.register(self.task, 0)
         self.assertEqual(len(self.rows("sessions")), 1)
+
+
+class LeaseRelease(Case):
+    def test_a_lease_whose_release_failed_is_taken_again_by_its_own_process(self):
+        real = tempo_state._delete
+
+        def refused(db, table, where):
+            raise tempo_state.StoreError("busy")
+        with self.assertRaises(tempo_state.StoreError), mock.patch.object(tempo_state, "_delete", refused):
+            with tempo_state.lease("campaign-watch:all"):
+                pass
+        self.assertIs(tempo_state._delete, real)
+        with tempo_state.lease("campaign-watch:all", wait=0) as held:
+            self.assertTrue(held)
+            with tempo_state.lease("campaign-watch:all", wait=0) as again:  # held here: not taken from itself
+                self.assertFalse(again)
+        self.assertIsNone(tempo_state.leased("campaign-watch:all"))
 
 
 class Kinds(Case):

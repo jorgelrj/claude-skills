@@ -370,6 +370,8 @@ def fleet(*args, timeout=110, env=None):
     nodes' tickets itself (TEMPO_CLAIM=0). Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
     off half way (its worker would run with no node that knows it)."""
+    if args[0] != "status":  # a supervisor that was replaced starts, stops and types nothing
+        check_owner()
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
@@ -463,13 +465,14 @@ def read_cost(cid, nid, n, r):
     """The node's cost, from its fleet record `r`. One that cannot be read is unknown, never none: the node keeps the
     last one read and says so once in the log."""
     try:
-        n["usd"] = fleet_usd(r)
+        usd = fleet_usd(r)
     except tempo_state.StoreError as e:
         if not n.get("usd_unknown"):
             log(cid, f"{nid}: the cost of {r.get('key')} cannot be read: {e}")
         n["usd_unknown"] = str(e)
     else:
-        n.pop("usd_unknown", None)
+        if n.pop("usd_unknown", None) is None or usd is not None:
+            n["usd"] = usd
 
 
 # ---------------------------------------------------------------- registry
@@ -503,9 +506,8 @@ def records(unreadable=None):
 
 def unreadable_line(cid, why):
     import tempo_import  # only here: the command as a person can paste it
-    command = tempo_import._command()
-    way = "repair the file first" if command in str(why) else f"repair the file and run `{command}`"
-    return f"CAMPAIGN: {cid} UNREADABLE  {why}; {way}, or delete it"
+    import tempo_fleet
+    return f"CAMPAIGN: {cid} UNREADABLE  {why}; {tempo_fleet.unreadable_way(why, tempo_import._command())}"
 
 
 def _save(rec):
@@ -521,17 +523,68 @@ def _save(rec):
         tempo_state.new_record("campaign", rec["id"], new)
 
 
+class Deposed(BaseException):
+    """The record no longer names this process as its supervisor: it writes and calls nothing more, and ends. No
+    `except Exception` holds it back."""
+
+
+OWNER = None  # {"cid", "pid", "start"} of the campaign this process supervises: supervise() sets it
+
+
+def _names(rec, owner):
+    return (rec.get("supervisor_pid"), rec.get("supervisor_start")) == (owner["pid"], owner["start"])
+
+
+def check_owner():
+    """Deposed when this process supervises and the record names another: asked before what no write precedes."""
+    if OWNER:
+        update(OWNER["cid"], lambda rec: False)
+
+
+def claim_supervisor(cid):
+    """Make this process the supervisor of the campaign: {"cid", "pid", "start"}. None when there is no record, or it
+    names a supervisor that lives or cannot be judged. Judged before the transaction, compared again in it."""
+    import tempo_fleet  # one rule with the fleet's workers
+    rec = load(cid)
+    if rec is None:
+        return None
+    me = os.getpid()
+    if rec.get("supervisor_pid") not in (None, me) and sup_judged(rec) is not False:
+        return None
+    judged = (rec.get("supervisor_pid"), rec.get("supervisor_start"))
+    mine = {"cid": cid, "pid": me, "start": tempo_fleet.start_token(me)}
+    taken = []
+
+    def take(cur):
+        if (cur.get("supervisor_pid"), cur.get("supervisor_start")) != judged:
+            return False
+        cur.update(supervisor_pid=me, supervisor_start=mine["start"], supervisor_ready=True)
+        taken.append(True)
+
+    update(cid, take)
+    return mine if taken else None
+
+
 def update(cid, fn):
     """Change the record in one transaction: fn(rec) edits it in place (returning False writes nothing). Returns the
     record, or None when it is gone. Every write goes through here, so a step that read the record earlier never
     overwrites a skip, a stop, a pause or a retry that came in meanwhile: it reads it again in the write. fn calls
-    nothing slow and writes nothing else."""
+    nothing slow and writes nothing else. Every write of a supervisor is judged here, in the transaction: Deposed
+    when the record names another."""
+    owner = OWNER if OWNER and OWNER["cid"] == cid else None
+    deposed = []
+
     def edit(rec):
+        if owner and not _names(rec, owner):
+            deposed.append(True)
+            return False
         if fn(_ordered(rec)) is False:
             return False
         rec["updated"] = now()
 
     rec = tempo_state.change_record("campaign", cid, edit)
+    if deposed:
+        raise Deposed(cid)
     return None if rec is None else _ordered(rec)
 
 
@@ -1387,6 +1440,12 @@ def sync(rec, by_key, t, unknown=()):
     for nid, n in rec["nodes"].items():
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
+        if n.get("usd_unknown") and (r or {}).get("status") != UNREAD_RECORD:
+            # read again whatever became of the node: the mark holds new starts and must not outlive the fault
+            if r is not None and not ours(n, r):
+                n.pop("usd_unknown")  # the key has another worker now: the cost read last stands
+            else:
+                read_cost(rec["id"], nid, n, r or {"key": key})
         if key in unknown or (r or {}).get("task_unreadable") or (r or {}).get("status") == UNREAD_RECORD or (r is not None and n.get("fleet_created")
                               and (float(r.get("created") or 0), int(r.get("moves") or 0))
                               < (float(n["fleet_created"]), int(n.get("fleet_moves") or 0))):
@@ -1563,8 +1622,12 @@ def no_slot(rec, fl, skip=(), started=(), sessions=None):
     return None
 
 
-def session_list():
-    """What no_slot reads of the sessions beside the fleet, read before a transaction: it lists the processes."""
+def session_list(rec, fl):
+    """What no_slot reads of the sessions beside the fleet, read before a transaction: it lists the processes. The
+    repo of the campaign and of each record of `fl` is named here too: naming one runs git, once."""
+    for repo in [rec.get("repo"), *(r.get("repo") for r in fl or [] if not r.get("repo_id"))]:
+        if repo:
+            tempo_procs.repo_id(repo)
     got = tempo_procs.session_tasks() if tempo_procs.machine_cap() else []
     return lambda: got
 
@@ -1606,7 +1669,7 @@ def send_queued(cid, nid, fl):
     if kind == "ours" and int(j.get("moves") or 0) > int(q["moves"]):
         return  # it moved by itself: the next `sync` drops the entry, and its note outlives that read
     claimed = []
-    sessions = session_list()
+    sessions = session_list(rec, fl)
 
     def claim(r):
         m = r["nodes"].get(nid)
@@ -1803,7 +1866,7 @@ def start_node(cid, nid, why="", fl=None):
     Returns True when fleet took it."""
     t = now()
     taken = {}
-    sessions = None if fl is None else session_list()
+    sessions = None if fl is None else session_list(load(cid), fl)
 
     def take(rec):
         n = rec["nodes"].get(nid)
@@ -1925,10 +1988,10 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
         if stale:
             m.update(stale_prs=stale, conflicts=None)
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,
-                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None, usd_unknown=None,
-                 retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
+                 prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None,
+                 usd_unknown=None, retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
 
-    sessions = None if fl is None else session_list()
+    sessions = None if fl is None else session_list(rec, fl)
 
     def claim(rec):
         m = rec["nodes"].get(nid)
@@ -2291,7 +2354,7 @@ def resume_stalled(cid, nid, fl, due):
     seen = n.get("fleet_moves")
     mx = int(rec["settings"].get("limit_max_waits", DEFAULTS["limit_max_waits"]))
     got = {}
-    sessions = session_list()
+    sessions = session_list(rec, fl)
 
     def claim(r):
         m = r["nodes"].get(nid)
@@ -2834,25 +2897,22 @@ def tick(cid):
         log(cid, f"campaign {rec['state']}")
         return None
     lim = rec.get("limit") or {}
-    if rec["state"] == "LIMIT" and lim.get("resets_at"):  # wake at the reset, not a poll later
+    if rec["state"] == "LIMIT" and float(lim.get("resets_at") or 0) > now():  # wake at the reset, not a poll later
         return min(poll_seconds(rec), max(1.0, float(lim["resets_at"]) - now() + 1))
     return poll_seconds(rec)
 
 
 # ---------------------------------------------------------------- supervisor
 
+def sup_judged(rec):
+    """Whether the record's supervisor runs: True, False, or None when that cannot be told. The fleet's rule."""
+    import tempo_fleet
+    return tempo_fleet.sup_judged({**rec, "key": rec["id"]})
+
+
 def sup_alive(rec):
-    pid = rec.get("supervisor_pid")
-    if not pid or not tempo_os.alive(pid):
-        return False
-    if tempo_os.WINDOWS:
-        return True
-    try:
-        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, encoding="utf-8", errors="replace",
-                           timeout=10, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return True
-    return r.returncode == 0 and "_supervise" in r.stdout and rec["id"] in r.stdout
+    """One that cannot be judged counts as alive: no second one starts beside it."""
+    return sup_judged(rec) is not False
 
 
 def shown_state(rec):
@@ -2874,24 +2934,42 @@ def sleep_until(cid, seconds):
 
 
 def supervise(cid):
+    global OWNER
     signal.signal(signal.SIGTERM, _term)
-    me = os.getpid()
+    try:
+        while True:
+            try:
+                owner = claim_supervisor(cid)
+                if owner is None:
+                    rec = load(cid)
+                    if rec is None:
+                        return 1
+                    log(cid, f"supervisor {os.getpid()}: another one (pid {rec.get('supervisor_pid')}) runs; this one "
+                             f"ends")
+                    return 0
+                break
+            except tempo_os.Unreadable as e:
+                log(cid, f"{e}; trying again")
+                sleep(poll_seconds({"settings": {}}))
+        OWNER = owner
+        log(cid, f"supervisor {os.getpid()} up")
+        return _supervise(cid, owner)
+    except Deposed:
+        log(cid, f"supervisor {os.getpid()}: the record names another; this one ends")
+        return 0
+    finally:
+        OWNER = None
+
+
+def _supervise(cid, owner):
     rec = None
     while True:
         try:
-            up = update(cid, lambda r: r.update(supervisor_pid=me, supervisor_ready=True))
-            break
-        except tempo_os.Unreadable as e:
-            log(cid, f"{e}; trying again")
-            sleep(poll_seconds({"settings": {}}))
-    if up is None:
-        return 1
-    log(cid, f"supervisor {me} up")
-    while True:
-        try:
             rec = load(cid)
-            if rec is None or rec.get("stop") or rec.get("supervisor_pid") != me:
+            if rec is None or rec.get("stop"):
                 return 0
+            if not _names(rec, owner):
+                raise Deposed(cid)
             try:
                 wait = tick(cid)
             except Exception as e:  # a bug must not leave the campaign unwatched without a word
@@ -2899,7 +2977,18 @@ def supervise(cid):
                 wait = poll_seconds(rec)
             if wait is None:
                 # a supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED
-                update(cid, lambda r: r.update(supervisor_pid=None) if r.get("supervisor_pid") == me else False)
+                again = []
+
+                def leave(r):
+                    # a node was taken up again while this step ran, and its command saw this supervisor alive
+                    if r.get("wake") and r["state"] not in FINAL_STATES:
+                        r["wake"] = False
+                        again.append(True)
+                        return None
+                    r["supervisor_pid"] = None
+                update(cid, leave)
+                if again:
+                    continue
                 log(cid, "supervisor done")
                 return 0
             sleep_until(cid, wait)
@@ -2909,7 +2998,7 @@ def supervise(cid):
 
 
 def spawn_supervisor(cid):
-    update(cid, lambda r: r.update(supervisor_pid=None, supervisor_ready=False, stop=False))
+    update(cid, lambda r: r.update(supervisor_ready=False, stop=False))  # the claim is the new supervisor's to take
     log_path(cid).parent.mkdir(parents=True, exist_ok=True)
     out = open(log_path(cid), "a", encoding="utf-8")
     try:
@@ -2923,11 +3012,17 @@ def spawn_supervisor(cid):
         if rec.get("supervisor_ready") and rec.get("supervisor_pid") == proc.pid:
             return proc.pid
         if proc.poll() is not None:
+            # it came up and ended on purpose before this look, or it yielded to the one that runs: neither is a
+            # failure
+            rec = load(cid) or {}
+            if proc.poll() == 0 and (rec.get("supervisor_ready") or (rec.get("supervisor_pid") and sup_alive(rec))):
+                return rec.get("supervisor_pid") or proc.pid
             break
         time.sleep(0.05)
     # keep its pid: a dead one shows the campaign ORPHANED (so repair and resume take it), a slow one that comes
     # up later runs as usual. A record with no pid would show RUNNING with nothing running it
-    update(cid, lambda r: r.update(supervisor_pid=proc.pid) if not r.get("supervisor_pid") else False)
+    update(cid, lambda r: r.update(supervisor_pid=proc.pid, supervisor_start=None) if not r.get("supervisor_pid")
+           else False)
     raise RuntimeError(f"the campaign supervisor did not answer (see {log_path(cid)})")
 
 
@@ -2941,7 +3036,7 @@ def ensure_supervisor(cid):
 
 
 def kill_supervisor(rec):
-    if not sup_alive(rec):
+    if sup_judged(rec) is not True:  # never a pid that cannot be told to be it
         return
     pid = rec["supervisor_pid"]
     # the supervisor alone: it ends after the fleet call it runs (a `fleet start` cut off would leave a worker no
@@ -3211,16 +3306,20 @@ def listed(rec, hours, t):
 
 def status_body(cid=None, hours=24, unreadable=None):
     """The status --json envelope (section 5): every live campaign and those ended in the last `hours` (0: every
-    one), or just `cid`. Reads only the registry. A record that cannot be read is left out of the list of every one
-    and goes into `unreadable`."""
+    one), or just `cid`. Reads only the registry. In the list of every one, a record that cannot be read is listed
+    last as {"id", "state": "UNREADABLE", "unreadable", "reason"}, and goes into `unreadable`."""
     t = now()
+    bad = []
     if cid:
         rec = load(cid)
         recs = [rec] if rec else []
     else:
-        recs = [r for r in records(unreadable) if listed(r, hours, t)]
+        recs = [r for r in records(bad) if listed(r, hours, t)]
     recs.sort(key=lambda r: -float(r.get("started") or 0))
-    return {"version": 1, "at": t, "campaigns": [campaign_body(r, t) for r in recs]}
+    if unreadable is not None:
+        unreadable.extend(bad)
+    lost = [{"id": i, "state": UNREAD_RECORD, "unreadable": str(why), "reason": str(why)} for i, why in bad]
+    return {"version": 1, "at": t, "campaigns": [campaign_body(r, t) for r in recs] + lost}
 
 
 def campaign_line(c):
@@ -3295,9 +3394,11 @@ def cmd_status(a):
         for cid, why in bad:  # not listed: the body keeps its shape
             print(unreadable_line(cid, why), file=sys.stderr)
         return 0
-    if not body["campaigns"] and not bad:
+    if not body["campaigns"]:
         print("CAMPAIGN: none")
     for c in body["campaigns"]:
+        if c["state"] == UNREAD_RECORD:  # its line follows the others
+            continue
         print(campaign_line(c))
         if a.id:
             for col in c["waves"]:
@@ -3488,7 +3589,9 @@ def watch(once=False, max_s=None, cid=None):
                 with tempo_state.lease(name):
                     tempo_state.change_record("watcher", watch_key(cid), claim)
                 claimed = True
-            with tempo_state.lease(name):
+            with tempo_state.lease(name, wait=watch_poll()) as held:
+                if not held:  # another watcher is at its step: the next poll looks again
+                    raise tempo_state.StoreError(f"the lease {name} is held")
                 w = watch_file(cid)
                 if w.get("pid") != me:
                     print(f"CAMPAIGN: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
@@ -3964,8 +4067,15 @@ def cmd_unclaim(a):
 
 
 def live_campaign_keys(skip=None):
-    out = {}
-    for r in records():
+    """{key: campaign id} of the campaigns that are not over. Refused while one cannot be read: it may be live, and
+    which keys it holds is not known."""
+    out, bad = {}, []
+    found = records(bad)
+    bad = [(cid, why) for cid, why in bad if cid != skip]
+    if bad:
+        raise Refused("\n".join(["a campaign cannot be read, so the keys it holds are not known; nothing was started",
+                                 *(unreadable_line(cid, why) for cid, why in bad)]))
+    for r in found:
         if r["id"] == skip or r["state"] in FINAL_STATES:
             continue
         for p in r["plan"]["nodes"]:
@@ -4174,7 +4284,7 @@ def node_cmd(cid, nid, verb, words, by=None):
     by_key = {**{r.get("key"): r for r in fl or []}, key: j}
     rows = list(by_key.values())
     got = {}
-    sessions = session_list()
+    sessions = session_list(rec, rows)
     open_waits = tempo_notify.question_waits(j.get("task_dir") or n.get("task_dir")) if pick else []
 
     def claim(r):  # on the record as it is now, so two callers never take the same room

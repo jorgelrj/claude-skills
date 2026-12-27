@@ -3623,11 +3623,19 @@ def _holder(db, name):
                   (_machine(db), name))
 
 
+_HELD = set()  # the uids of the leases this process holds now
+
+
+def _left_over(row, start):
+    """A row of this very process that no block holds any more: its release failed."""
+    return row["pid"] == os.getpid() and row["start_token"] == start and row["uid"] not in _HELD
+
+
 def _take(backend, name, start, seen):
     """The uid of the lease row when `name` is now this process's, else None."""
     with backend.read() as db:
         judged = _holder(db, name)
-    if judged and _runs(judged["pid"], judged["start_token"], seen):
+    if judged and not _left_over(judged, start) and _runs(judged["pid"], judged["start_token"], seen):
         return None
     uid = _uid()
     with backend.write() as db:
@@ -3654,10 +3662,13 @@ def lease(name, wait=None):
         if uid or (end is not None and time.monotonic() >= end):
             break
         time.sleep(0.5 if end is None else min(0.5, max(end - time.monotonic(), 0)))
+    if uid:
+        _HELD.add(uid)
     try:
         yield uid is not None
     finally:
         if uid:
+            _HELD.discard(uid)  # first: a release that fails leaves a row this process can take again
             with backend.write() as db:
                 # nothing when another process has taken it over
                 _delete(db, "leases", {"machine_id": _machine(db), "uid": uid})

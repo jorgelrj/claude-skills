@@ -1018,6 +1018,26 @@ class Campaigns(Base):
         status, body, _ = self.get("/api/campaigns")
         self.assertEqual((status, json.loads(body)["campaigns"]), (200, []))
 
+    def test_records_that_wait_are_an_error_of_the_body_too(self):
+        self.engine(lambda cid=None, hours=24: campaign_body())
+        waits = tempo_state.NotImported("fleet, 1 old files: run x")
+        with mock.patch.object(tempo_state, "require_import", side_effect=waits):
+            body = tempo_dash.campaigns_body()
+        self.assertEqual(body["campaigns"], [])
+        self.assertIn("NotImported: fleet, 1 old files", body["error"])
+
+    def test_the_page_shows_a_campaign_that_cannot_be_read(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        entry = {"id": "av-9", "state": "UNREADABLE", "unreadable": "bad row", "reason": "bad row"}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns({campaigns: [" + json.dumps(entry) + "]}, [])])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        [html] = json.loads(out)
+        for word in ("av-9", "unreadable", "bad row"):
+            self.assertIn(word, html)
+        self.assertNotIn("undefined", html)
+
     def test_the_text_is_what_tempo_campaign_status_prints(self):
         fake = self.tmp / "tempo_campaign.py"
         fake.write_text("import sys\nprint('CAMPAIGN: av-42  RUNNING  args ' + ' '.join(sys.argv[1:]))\n")

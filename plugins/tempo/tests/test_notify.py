@@ -1344,6 +1344,16 @@ class Session(Base):
         self.watcher("campaigns/watcher.camp-1.state")
         self.assertTrue(self.held(d))
 
+    def test_a_campaign_watcher_that_cannot_be_read_counts_as_none(self):
+        d = self.worker()
+        self.campaign(d)
+        self.watcher("campaigns/watcher.camp-1.state", session="S9", repo_id=None)
+        self.watcher("campaigns/watcher.state", session="S9", repo_id=None)
+        state_seed.break_record("watcher", "campaign", cache=self.cache)
+        self.assertTrue(self.held(d))
+        state_seed.break_record("watcher", "campaign:camp-1", cache=self.cache)
+        self.assertFalse(self.held(d))
+
     def test_slice_questions_are_counted_and_held_at_every_level(self):
         self.watcher()
         top = self.worker(wait=False, flow="WORKSPACE")

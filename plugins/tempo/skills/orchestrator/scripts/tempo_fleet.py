@@ -270,9 +270,17 @@ def records(unreadable=None):
 
 def unreadable_line(key, why):
     import tempo_import  # only here: the command as a person can paste it
-    command = tempo_import._command()
-    way = "repair the file first" if command in str(why) else f"repair the file and run `{command}`"
-    return f"{key}  UNREADABLE  {why}; {way}, or delete it"
+    return f"{key}  UNREADABLE  {why}; {unreadable_way(why, tempo_import._command())}"
+
+
+def unreadable_way(why, command):
+    """How to go on from a record that cannot be read. `command`: `db import-files` as a person pastes it, which the
+    error names when an old file is what there is; else the row of the store is damaged, and no file holds it."""
+    if command in str(why):
+        return "repair the file first, or delete it"
+    export = command.replace("import-files", "export --partial <file>")
+    status = command.replace("import-files", "status")
+    return f"the stored record is damaged: `{export}` copies what can be read, and `{status}` names the Backups"
 
 
 def may_run(at):
