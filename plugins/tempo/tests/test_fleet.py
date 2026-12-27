@@ -1879,7 +1879,8 @@ class UnreadableRecords(Base):
         self.broken()
         for out in (self.fleet("status"), self.fleet("status", "K-1")):
             self.assertIn("K-1  UNREADABLE", out)
-            self.assertIn("db import-files", out)
+            self.assertIn("the stored record is damaged", out)
+            self.assertIn("db export --partial <file>", out)
         self.assertIn("K-2  DONE", self.fleet("status"))
         self.assertNotIn("no worker K-1", self.fleet("status", "K-1", "--json", code=1))
         r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), "status", "--json"], capture_output=True, text=True,
