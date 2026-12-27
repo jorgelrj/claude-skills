@@ -3434,6 +3434,40 @@ def records(kind, prefix="", unreadable=None):
     return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
 
 
+def row_status(kind, key):
+    """The status column of a fleet or campaign record, readable also when the record is not: None when the store has
+    no row for the key."""
+    _, group = _gate(kind, key)
+    _use(group)
+    where = _where(kind, key)
+    if where is None:
+        return None
+    with _backend().read() as db:
+        row = _own_row(db, kind, where)
+    return row["status"] if row else None
+
+
+def set_row_status(kind, key, status):
+    """Write the status column alone, without reading the record. True when there is a row."""
+    _, group = _gate(kind, key)
+    _use(group)
+    where = _where(kind, key)
+    if where is None:
+        return False
+    with _backend().write() as db:
+        row = _own_row(db, kind, where)
+        if row:
+            _update(db, KINDS[kind].table, {"uid": row["uid"]}, {"status": status})
+    return bool(row)
+
+
+def _own_row(db, kind, where):
+    wanted = {"machine_id": _machine(db), **where}
+    found = " AND ".join(f"{name} = ?" for name in wanted)
+    return db.one(f"SELECT uid, status FROM {KINDS[kind].table} WHERE {found} AND replaced_at IS NULL",
+                  tuple(wanted.values()))
+
+
 def record(kind, key):
     _, group = _gate(kind, key)
     _use(group)

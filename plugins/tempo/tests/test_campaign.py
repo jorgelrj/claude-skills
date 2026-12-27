@@ -2532,7 +2532,7 @@ class UnreadableRecords(Base):
         self.two()
         out = self.run_main("status")
         self.assertIn("CAMPAIGN: camp-1", out)
-        self.assertRegex(out, r"CAMPAIGN: camp-2 UNREADABLE  .*; the stored record is damaged: `.*db export --partial <file>`")
+        self.assertRegex(out, r"CAMPAIGN: camp-2 UNREADABLE  .*; the stored record is damaged: `.* stop camp-2`")
         self.assertNotIn("CAMPAIGN: none", out)
         self.assertIn("CAMPAIGN: camp-2 UNREADABLE", self.run_main("status", "camp-2"))
         self.run_main("status", "camp-2", "--json", code=1)
@@ -2916,6 +2916,19 @@ class Unreadable(Base):
         self.assertIn("camp-2 UNREADABLE", out)
         self.assertIsNone(tc.load("camp-3"))
 
+    def test_an_ended_one_blocks_nothing_and_stop_ends_a_live_one(self):
+        self.two(state="DONE")
+        self.campaign(self.plan([node("E")], cid="camp-4"))
+        tc.update("camp-4", lambda r: r.update(state="DONE"))
+        state_seed.break_record("campaign", "camp-4")
+        out = self.run_main("start", self.write_plan(self.plan([node("C")], cid="camp-3")), code=1)
+        self.assertNotIn("camp-4", out)  # it is over
+        self.assertIn("stop camp-2", out)
+        self.assertNotIn("db export", out)
+        self.assertIn("workers in the fleet are untouched", self.run_main("stop", "camp-2"))
+        self.run_main("start", self.write_plan(self.plan([node("C")], cid="camp-3")))
+        self.assertEqual(tc.load("camp-3")["state"], "RUNNING")
+
     def test_so_is_the_resume_of_a_stopped_one(self):
         self.two(state="STOPPED")
         self.assertIn("camp-2 UNREADABLE", self.run_main("resume", "camp-1", code=1))
@@ -2930,13 +2943,13 @@ class Unreadable(Base):
         self.assertEqual(body["campaigns"][1]["unreadable"], str(bad[0][1]))
         self.assertEqual(body["campaigns"][1]["reason"], str(bad[0][1]))
         out = self.run_main("status")
-        self.assertEqual(out.count("camp-2"), 1, out)
+        self.assertEqual(out.count("camp-2 UNREADABLE"), 1, out)
 
     def test_a_stored_record_is_not_said_to_be_a_file(self):
         self.two()
         out = self.run_main("status", "camp-2")
         self.assertNotIn("repair the file", out)
-        self.assertRegex(out, r"db export --partial <file>`.*db status`")
+        self.assertRegex(out, r"the stored record is damaged: `.* stop camp-2`")
 
     def test_a_passed_reset_is_not_slept_on_while_the_readings_cannot_be_read(self):
         self.campaign(self.plan([node("A")]))
@@ -3051,6 +3064,20 @@ class Guards(Base):
         rec["plan_path"] = str(self.tmp / "gone" / "plan.json")
         shutil.rmtree(tc.rec_dir("camp-1"), ignore_errors=True)
         self.assertEqual(tc.write_summary(rec), tc.rec_dir("camp-1") / "summary.md")
+
+
+class EndOfSupervision(Base):
+    def test_a_campaign_that_ends_logs_that_its_supervisor_is_done(self):
+        self.campaign(self.plan([node("A")]))
+        tc.update("camp-1", lambda r: r["nodes"]["A"].update(status="SKIPPED"))
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with mock.patch.object(tc, "sleep", lambda s: None):
+            self.assertEqual(tc.supervise("camp-1"), 0)
+        text = tc.log_path("camp-1").read_text()
+        self.assertIn("supervisor done", text)
+        self.assertNotIn("names another", text)
+        self.assertIsNone(self.rec()["supervisor_pid"])
 
 
 class UnreadableFleetRecord(Base):

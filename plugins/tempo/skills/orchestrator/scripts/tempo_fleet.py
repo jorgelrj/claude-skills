@@ -1758,6 +1758,17 @@ def launch_again(rec, mark):
     if st and st.get("status") in TASK_ENDED and not resumed_unseen(rec, st):
         rec = update(rec["key"], launching=None) or rec
         return finish(rec, st)
+    q = asked(st)
+    # the answer to this very question, when the task was not written since the start: it goes on with it
+    unheard = q and rec.get("answered") == q and (rec.get("pending") or "").startswith("/tempo:resume") \
+        and st.written <= float(mark.get("at") or 0)
+    if q and not unheard:  # never resumed bare or with old words while it waits on you
+        rec = update(rec["key"], launching=None, pending=None) or rec
+        if merge_watch(rec, st):
+            park_at_merge(rec, st)
+            return 0
+        stop_for_jorge(rec, st, ended=True, again=rec.get("answered") == q)
+        return None
     if st:  # its task goes on, in the same conversation
         words = rec.get("pending")
         if not (words or "").startswith("/tempo:resume"):
@@ -1959,8 +1970,8 @@ def queue_step(rec):
             ready, failed, why = dep_state(k)
             if failed:
                 rec = update(rec["key"], status="FAILED", reason=f"dependency: {why}", ended=now()) or rec
-                ledger(rec, "FAILED")
                 tell(rec, "FAILED", f"not started: dependency {why}")
+                ledger(rec, "FAILED")  # last: a supervisor may have to repeat it
                 return None
             if not ready:
                 return _queued(rec, why)
@@ -2220,11 +2231,14 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
         # but its first message, so it gets the request again (with the words after it).
         message = words or "continue"
         relaunch = first_message(rec) + (f" {words}" if words else "")
-    closing = []
+    closing, young = [], []
 
     def mark_sending(cur):  # close_parked keeps the session open until the words are in and recorded
         if now() - float(cur.get("closing") or 0) < SENDING_MAX:  # it is being ended: no words go into it
             closing.append(True)
+            return False
+        if now() - float(cur.get("sending") or 0) < SENDING_MAX:  # another sender marked it since it was read
+            young.append(float(cur["sending"]))
             return False
         cur.update(sending=now(), sending_words=words)
 
@@ -2234,6 +2248,8 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             _change(rec["key"], mark_sending)
         except tempo_state.StoreError as e:
             raise Unsent(f"nothing was sent: {e}") from e
+        if young:
+            raise Unsent(f"words sent at {hhmm(young[0])} are not recorded yet: nothing was sent")
     if typing and not closing:
         b = backend_of(rec)
         sent = False
@@ -2630,8 +2646,8 @@ def end_no_folder(rec, began, tail):
     if cur is None:
         return False
     cur = end_run(cur)
-    ledger(cur, "FAILED")
     tell(cur, "FAILED", cur["reason"])
+    ledger(cur, "FAILED")
     return True
 
 

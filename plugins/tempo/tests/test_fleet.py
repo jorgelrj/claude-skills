@@ -1284,6 +1284,36 @@ class Recovery(Faked):
         self.record(status="STARTING", launching=self.mark(age=400), terminal=None, session_id="sid-1")
         return d
 
+    def test_a_task_the_unrecorded_run_left_on_a_question_waits_and_is_not_resumed(self):
+        d = self.unrecorded()
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        tempo_fleet.update("K-1", pending="/tempo:resume T-001 yes, drop the table")  # words for an earlier question
+        _, rec = self.look_at()
+        self.assertEqual((rec["status"], rec["launching"], FakeBackend.launched), ("WAITING", None, []))
+        self.assertIn("esc-1.md", rec["reason"])
+
+    def test_words_that_went_in_after_the_load_stop_a_second_typing(self):
+        rec = self.record(terminal="t1", status="WAITING")
+        real = tempo_fleet.task_state
+
+        def another_types(r):
+            tempo_fleet.update("K-1", sending=time.time(), sending_words="first")
+            return real(r)
+
+        with mock.patch.object(tempo_fleet, "task_state", another_types):
+            with self.assertRaises(tempo_fleet.Unsent):
+                tempo_fleet.wake(rec, "second")
+        self.assertEqual((FakeBackend.sent, tempo_fleet.load("K-1")["sending_words"]), ([], "first"))
+
+    def test_a_failed_worker_is_told_before_its_ledger_row(self):
+        said = []
+        with mock.patch.object(tempo_fleet, "tell", lambda *a, **k: said.append("tell")), \
+                mock.patch.object(tempo_fleet, "ledger", lambda *a: said.append("ledger")):
+            tempo_fleet.tick(self.record(status="QUEUED", after=["GONE"]))
+            tempo_fleet.end_no_folder(self.record(key="B", status="RUNNING"), "RUNNING", "")
+        self.assertEqual(said, ["tell", "ledger", "tell", "ledger"])
+
     def test_a_task_the_unrecorded_run_finished_is_finished_not_built_again(self):
         self.unrecorded(stage="DONE")
         _, rec = self.look_at()

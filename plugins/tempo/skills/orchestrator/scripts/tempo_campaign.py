@@ -504,10 +504,25 @@ def records(unreadable=None):
     return [_ordered(r) for r in found.values()]
 
 
+def stored_status(cid):
+    """The state in the column of the stored row, None when there is no row or it cannot be asked."""
+    try:
+        return tempo_state.row_status("campaign", cid)
+    except tempo_os.Unreadable:
+        return None
+
+
 def unreadable_line(cid, why):
     import tempo_import  # only here: the command as a person can paste it
-    import tempo_fleet
-    return f"CAMPAIGN: {cid} UNREADABLE  {why}; {tempo_fleet.unreadable_way(why, tempo_import._command())}"
+    status = stored_status(cid)
+    if tempo_import._command() in str(why):
+        way = "repair the file first, or delete it"
+    elif status in FINAL_STATES:
+        way = f"the stored record is damaged; it is {status} and holds no key"
+    else:
+        way = (f"the stored record is damaged: `{shlex.join([sys.executable, str(Path(__file__).resolve()), 'stop', cid])}`"
+               f" ends it without reading it, and leaves its workers in the fleet untouched")
+    return f"CAMPAIGN: {cid} UNREADABLE  {why}; {way}"
 
 
 def _save(rec):
@@ -2887,7 +2902,7 @@ def tick(cid):
             return False
         ok = all(n["status"] in ("DONE", "SKIPPED") or stack_ready(r, i) for i, n in r["nodes"].items())
         r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
-                 hold=None, supervisor_pid=None)
+                 hold=None)  # the pid is the supervisor's to clear as it leaves
         kept[:] = [(nid, plan_node(r, nid)["key"]) for nid, n in r["nodes"].items()
                    if plan_done(r, nid) and paused_here(n, cid)]
     rec = close_summarized(cid, end)
@@ -4067,11 +4082,11 @@ def cmd_unclaim(a):
 
 
 def live_campaign_keys(skip=None):
-    """{key: campaign id} of the campaigns that are not over. Refused while one cannot be read: it may be live, and
-    which keys it holds is not known."""
+    """{key: campaign id} of the campaigns that are not over. Refused while one cannot be read that is not known to be
+    over (the state column of its row): it may be live, and which keys it holds is not known."""
     out, bad = {}, []
     found = records(bad)
-    bad = [(cid, why) for cid, why in bad if cid != skip]
+    bad = [(cid, why) for cid, why in bad if cid != skip and stored_status(cid) not in FINAL_STATES]
     if bad:
         raise Refused("\n".join(["a campaign cannot be read, so the keys it holds are not known; nothing was started",
                                  *(unreadable_line(cid, why) for cid, why in bad)]))
@@ -4370,8 +4385,27 @@ def release_pauses(rec, ids):
             print(f"WARN: {nid}: its pause stays ({last_line(got)}): {hint}")
 
 
+def stop_unreadable(cid):
+    """`stop` of a stored record that cannot be read: its row says STOPPED, and nothing else is read or written."""
+    status = stored_status(cid)
+    if status in FINAL_STATES:
+        print(f"CAMPAIGN: {cid} already {status}")
+        return 0
+    tempo_state.set_row_status("campaign", cid, "STOPPED")
+    print(f"CAMPAIGN: {cid} STOPPED; its record cannot be read, so its workers in the fleet are untouched: see them "
+          f"with tempo_fleet.py status, and end one with tempo_fleet.py stop KEY")
+    return 0
+
+
 def cmd_stop(a):
-    must_load(a.id)  # before the lease: a missing id takes none
+    try:
+        must_load(a.id)  # before the lease: a missing id takes none
+    except tempo_state.StoreError:
+        bad = []
+        records(bad)  # a store that is busy or cannot be opened raises here: only a damaged row is stopped blind
+        if a.id not in [cid for cid, _ in bad] or stored_status(a.id) is None:
+            raise
+        return stop_unreadable(a.id)
     with tempo_state.lease(f"campaign-stop:{a.id}"):  # held to the end, so `resume ID` waits for this stop
         return stop_campaign(a)
 
