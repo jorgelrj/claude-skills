@@ -297,6 +297,24 @@ class Tasks(Case):
         self.assertEqual(sorted(r["folder"] for r in self.rows("tasks")),
                          [".tempo/T-001", ".tempo/T-002", ".tempo/T-003", ".tempo/archive/T-000"])
 
+    def test_a_link_is_followed_only_to_a_task_folder_of_tempo(self):
+        api = self.checkout("api")
+        child = self.old(api / ".tempo" / "T-002", registered=False)
+        outside = self.old(self.tmp / "otherapp", registered=False)  # TEMPO's state, but in no .tempo/
+        foreign = self.tmp / "other" / ".tempo" / "cache"
+        self.write(foreign / "state.json", {"name": "not TEMPO's"})
+        links = {"api": str(child), "up": "../otherapp", "other": str(foreign)}
+        self.old(children={k: {"folder": v, "stage": "BUILD"} for k, v in links.items()})
+        os.chdir(self.repo)
+        lines = self.run_import()
+        self.assertIn("IMPORTED: 2 tasks", lines, lines)
+        for folder in (outside, foreign):
+            self.assertTrue((folder / "state.json").is_file(), folder)
+            self.assertFalse((folder / ".task").exists(), folder)
+            self.assertTrue(any(x.startswith(f"SKIPPED: {folder}: ") and "link" in x for x in lines), lines)
+        self.assertEqual([x for x in lines if x.startswith("IMPORTED OUTSIDE")],
+                         [f"IMPORTED OUTSIDE: {child}: it is not in the current checkout"])
+
     def test_a_checkout_no_record_names_is_found_from_inside_it(self):
         self.old(registered=False)
         os.chdir(self.repo)

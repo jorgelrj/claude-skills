@@ -81,6 +81,8 @@ Older TEMPO kept each task's state, and the records of the fleet, of campaigns a
 - under `~/.cache/tempo/`, the notifier's: `notify/waits/` (what was sent for each wait, and its hold timers' locks), `notify/held.json`, `notify/digest.json` and `notify/digest.lock`. So an alert, reminder or digest that went out is not sent again. `notify/runner.json` and `notify/tick.log` stay.
 - under `~/.cache/tempo/`, the claims and locks: `fleet/claims/`, `campaigns/<ID>/claims.*` and `locks/*.lock`, so a ticket claimed before the update can still be handed back.
 
+A task's parent and child links bring another folder into the import only when, links resolved, it lies directly in a `.tempo/` or its archive and its `state.json` is a task's of TEMPO. Any other link is named with `SKIPPED:` and nothing there is touched. Each folder imported from outside the current checkout is named with `IMPORTED OUTSIDE:`.
+
 The import waits while an older fleet or campaign supervisor or watcher, an older hold timer of a held question, or an older run that holds a heavy slot or a named lock, runs, and names each one with how to end it. Until the notifier's files are imported, the scheduled check keeps running the older notifier; a `tick` of this version writes `NOT IMPORTED:` to `notify/tick.log` and sends nothing.
 
 Your documents stay. Each task folder gets a `.task` file that names it in the store.

@@ -981,6 +981,18 @@ def _state_of(folder):
     return [x for x in named if isinstance(x, str) and x and "\0" not in x]
 
 
+def _may_follow(folder):
+    """Whether a `parent` or child link may bring `folder` into the import, which deletes its old files: links resolved
+    it lies directly in a `.tempo/` or in that one's archive, and its state.json is a task's of TEMPO."""
+    top = Path(os.path.realpath(folder)).parent
+    top = top.parent if top.name == "archive" else top
+    if top.name != ".tempo":
+        return False
+    found = _File(folder / "state.json")
+    state, why = _json_file(found, dict, "object") if found.data is not None else (None, "unread")
+    return not why and all(isinstance(state.get(k), str) and state[k] for k in ("task", "flow"))
+
+
 def _campaign_records(cache, unread):
     """Each campaigns/<id>/campaign.json that is there."""
     out, top = [], cache / "campaigns"
@@ -1129,8 +1141,10 @@ def _scan(checkouts, skip):
             _read_group(world, group, CACHE_GROUPS[group], unread)
 
     queue += named
+    refused = {}  # real path -> a folder that a link names and is not followed to
     while queue:
-        text, told = queue.pop(0)
+        linked = len(queue[0]) > 2
+        text, told = queue.pop(0)[:2]
         if told is None:  # a checkout
             beside(Path(text))
             continue
@@ -1139,6 +1153,9 @@ def _scan(checkouts, skip):
             continue
         folder = Path(os.path.abspath(folder))  # as it is spelt: a `.tempo` that is a link stays in its checkout
         real = os.path.realpath(folder)
+        if linked and not _why_gone(folder) and holds_old(folder) and not _may_follow(folder):
+            refused[real] = folder  # not `seen`: a record or a checkout may still name it
+            continue
         if real in seen:
             if told and folder in world.gone:
                 world.gone[folder] = (world.gone[folder][0], True)
@@ -1155,7 +1172,7 @@ def _scan(checkouts, skip):
         if not scoped:
             for other in _state_of(folder):
                 other = Path(other)
-                queue.append((str(other if other.is_absolute() else holder / other), False))
+                queue.append((str(other if other.is_absolute() else holder / other), False, "link"))
         if real in mine:
             world.machines.add(real)
             world.lines.append(f"SKIPPED: {_shown(folder)}: it is a task of this machine's own registry; `db import-files` "
@@ -1168,6 +1185,8 @@ def _scan(checkouts, skip):
             continue
         world.tasks.append(_Task(folder, skip))
     world.tasks.sort(key=lambda t: str(t.folder))
+    world.lines += [f"SKIPPED: {_shown(folder)}: a parent or child link names it and is not followed: it is no TEMPO "
+                    "task folder directly in a .tempo/" for real, folder in sorted(refused.items()) if real not in seen]
     gone = set()  # the real paths of the folders that are not there, which records or sessions name
     for folder, (why, told) in sorted(world.gone.items()):
         if told:
@@ -2468,6 +2487,16 @@ def run(groups=None, skip=(), dry_run=False, where=None):
         return _import(groups, _resolved(skip), dry_run)
 
 
+def _outside(result):
+    """One line for each folder imported from outside the checkout the command runs in or names."""
+    here = list(_NAMED)
+    with contextlib.suppress(OSError):
+        here.append(os.getcwd())
+    current = {os.path.realpath(h) for h in map(_checkout_of, here) if h}
+    return [f"IMPORTED OUTSIDE: {_shown(task.folder)}: it is not in the current checkout"
+            for task, _ in result.made if os.path.realpath(task.holder) not in current]
+
+
 def _import(groups, skip, dry_run):
     groups = [g for g in GROUPS if groups is None or g in groups]
     if dry_run:
@@ -2512,7 +2541,7 @@ def _import(groups, skip, dry_run):
             _at("before-group")
             result = _import_group(store, group, skip, lines, held)
             if result:
-                lines += result.lines
+                lines += result.lines + _outside(result)
                 if result.counts():
                     done.append(result.counts())
                 _finish(store, group, lines)
