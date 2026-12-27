@@ -4063,12 +4063,17 @@ def cmd_resume(a):
 
 
 def close_failed_session(rec):
-    """`stop` of a worker that failed with no task folder: its session is still open, so close it. Nothing of the
-    record changes. Returns what the STOP line adds."""
+    """`stop` of a worker that failed with no task folder: close its session if it is still open, or the space the fleet
+    made for it if only that is left. Nothing of the record changes. Returns what the STOP line adds."""
     b = backend_of(rec)
     try:
         info = b.info(rec, strict=True)
-        if info is None or info.get("state", "live") != "live":
+        if info is None:  # its terminal is gone: the space may still be open, and a new launch would open a second one
+            if not (rec.get("space") and space_holds_only(rec["space"], rec["terminal"])):
+                return ""
+            b.end(rec)
+            return "; closed its space"
+        if info.get("state", "live") != "live":
             return ""
         b.end(rec)
     except NotOurs as e:

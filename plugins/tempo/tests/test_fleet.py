@@ -43,6 +43,14 @@ import tempo_state  # noqa: E402
 
 PY = sys.executable
 
+def put(path, text):
+    """Write a fake's state file in one step. `write_text` empties it first, and a fake that the supervisor runs in that
+    moment fails, which the fleet reads as a session that is gone or not ours."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(text)
+    os.replace(part, path)
+
+
 HC = r'''#!PY
 import json, os, sys
 d = os.environ["FAKE"]
@@ -50,8 +58,10 @@ f = os.path.join(d, "hc.json")
 s = json.load(open(f)) if os.path.exists(f) else {"next": 1, "terms": {}, "sent": [], "down": False}
 a = sys.argv[1:]
 open(os.path.join(d, "hc-calls.txt"), "a").write(json.dumps(a) + "\n")
+def dump(data, path):  # whole or not at all: another fake may read it now
+    json.dump(data, open(path + str(os.getpid()), "w")); os.replace(path + str(os.getpid()), path)
 def save():
-    json.dump(s, open(f, "w"))
+    dump(s, f)
 def term(t):
     if t not in s["terms"]:
         sys.stderr.write(json.dumps({"error": {"kind": "not_found"}})); sys.exit(3)
@@ -107,6 +117,8 @@ import json, os, sys
 d = os.environ["FAKE"]
 f = os.path.join(d, "herdr.json")
 s = json.load(open(f)) if os.path.exists(f) else {"up": False, "spaces": {}, "closed": []}
+def dump(data, path):  # whole or not at all: another fake may read it now
+    json.dump(data, open(path + str(os.getpid()), "w")); os.replace(path + str(os.getpid()), path)
 a = sys.argv[1:]
 open(os.path.join(d, "herdr-calls.txt"), "a").write(json.dumps(a) + "\n")
 if not s.get("up"):
@@ -134,13 +146,13 @@ if a[:2] == ["do", "space.new"]:
     s["spaces"][sp] = {"name": o.get("name"), "terminal": t, "args": o}
     if s.get("ls_down_after_new"):
         s["ls_down"] = True
-    json.dump(h, open(hf, "w")); json.dump(s, open(f, "w"))
+    dump(h, hf); dump(s, f)
     if s.get("new_fails"):
         sys.stderr.write("herdr-app: timed out"); sys.exit(1)
     print(json.dumps({"space": sp, "tab": "tb1", "terminal": t})); sys.exit(0)
 if a[:2] == ["do", "space.close"]:
     o = json.loads(a[2])
-    s["closed"].append(o["id"]); json.dump(s, open(f, "w")); sys.exit(0)
+    s["closed"].append(o["id"]); dump(s, f); sys.exit(0)
 sys.exit(2)
 '''
 
@@ -155,8 +167,10 @@ later = []
 if ";" in a:  # chained commands, as tmux takes them
     first, rest = a.index(";"), []
     a, later = a[:first], a[first:]
+def dump(data, path):  # whole or not at all: another fake may read it now
+    json.dump(data, open(path + str(os.getpid()), "w")); os.replace(path + str(os.getpid()), path)
 def save():
-    json.dump(s, open(f, "w"))
+    dump(s, f)
 def target():
     return a[a.index("-t") + 1].lstrip("=").rstrip(":")
 if s.get("absent"):
@@ -431,12 +445,12 @@ class Base(unittest.TestCase):
         return json.loads((self.fake / "hc.json").read_text())
 
     def herdr_up(self, **fields):
-        (self.fake / "herdr.json").write_text(json.dumps({"up": True, "spaces": {}, "closed": [], **fields}))
+        put(self.fake / "herdr.json", json.dumps({"up": True, "spaces": {}, "closed": [], **fields}))
 
     def set_herdr(self, **fields):
         h = self.herdr()
         h.update(fields)
-        (self.fake / "herdr.json").write_text(json.dumps(h))
+        put(self.fake / "herdr.json", json.dumps(h))
 
     def herdr(self):
         return json.loads((self.fake / "herdr.json").read_text())
@@ -444,7 +458,7 @@ class Base(unittest.TestCase):
     def set_hc(self, t, **fields):
         s = self.hc()
         s["terms"][t].update(fields)
-        (self.fake / "hc.json").write_text(json.dumps(s))
+        put(self.fake / "hc.json", json.dumps(s))
 
     def until(self, key, statuses, timeout=30):
         end = time.time() + timeout
@@ -581,7 +595,7 @@ class Notify(Base):
                                  {"pid": os.getpid(), "beat": time.time(), "session": "S1"})
 
     def terminal(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "down": False, "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "down": False, "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 1, "screen": "> "}}}))
 
@@ -769,9 +783,9 @@ class Notify(Base):
 class Backend(Base):
     def test_auto_prefers_hc_then_tmux_then_headless(self):
         self.assertEqual(tempo_fleet.choose_backend("auto")[0], "hc")
-        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
+        put(self.fake / "hc.json", json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
         self.assertEqual(tempo_fleet.choose_backend("auto")[0], "tmux")
-        (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": True}))
+        put(self.fake / "tmux.json", json.dumps({"sessions": {}, "sent": [], "absent": True}))
         name, why = tempo_fleet.choose_backend("auto")
         self.assertEqual(name, "headless")
         self.assertIn("hc server status failed", why)
@@ -1036,7 +1050,7 @@ class Herdr(Base):
         s = json.loads((self.fake / "hc.json").read_text()) if (self.fake / "hc.json").exists() else \
             {"next": 1, "terms": {}, "sent": []}
         s["label_fails"] = True
-        (self.fake / "hc.json").write_text(json.dumps(s))
+        put(self.fake / "hc.json", json.dumps(s))
         out = self.fleet("start", "PD-8", "--repo", self.repo, "--", "add a thing")
         self.assertIn("PD-8  RUNNING", out)
         self.assertEqual(self.herdr()["closed"], ["sp1"])  # never a worker the fleet cannot recognise
@@ -1058,7 +1072,7 @@ class Herdr(Base):
         self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
         h = self.herdr()
         h["spaces"]["sp1"]["extra"] = ["t9"]  # a shell the user opened beside the worker
-        (self.fake / "herdr.json").write_text(json.dumps(h))
+        put(self.fake / "herdr.json", json.dumps(h))
         t = tempo_fleet.load("PD-7")["terminal"]
         self.fleet("stop", "PD-7")
         self.assertNotIn(t, self.hc()["terms"])  # the worker's terminal ends
@@ -1070,9 +1084,20 @@ class Herdr(Base):
         self.until("PD-6", {"RUNNING"})  # start waits 5 s for the launch: a slow machine records it later
         s = self.hc()
         s["terms"].clear()
-        (self.fake / "hc.json").write_text(json.dumps(s))
+        put(self.fake / "hc.json", json.dumps(s))
         self.fleet("stop", "PD-6")
         self.assertEqual(self.herdr()["closed"], ["sp1"])  # else a relaunch would open a second space of that name
+
+    def test_stop_after_the_fleet_saw_the_terminal_gone_still_closes_its_space(self):
+        self.herdr_up()
+        self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
+        self.until("PD-7", {"RUNNING"})
+        s = self.hc()
+        s["terms"].clear()
+        put(self.fake / "hc.json", json.dumps(s))
+        self.until("PD-7", {"FAILED"})  # the supervisor looks first: no task folder was made, so the worker has failed
+        self.assertIn("closed its space", self.fleet("stop", "PD-7"))
+        self.assertEqual(self.herdr()["closed"], ["sp1"])
 
     def test_a_space_new_that_fails_after_making_the_space_closes_only_that_new_space(self):
         # a space of the same name the user already had is older: it stays
@@ -1096,7 +1121,7 @@ class Herdr(Base):
 
     def test_a_relaunch_that_stalls_forgets_the_space_it_closed(self):
         self.herdr_up(spaces={"sp1": {"name": "K-1", "terminal": "t1", "args": {}}}, new_fails=True, ls_down_after_new=True)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "name": None, "cwd": str(self.repo), "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"},
             "argv": [], "opts": [], "state": "exited", "status": "done", "turn": 1, "screen": ""}}}))
         tempo_fleet.launch(self.record(terminal="t1", space="sp1", status="RELAUNCH"))
@@ -1727,7 +1752,7 @@ class LaunchMark(Faked):
 
 class Looks(Base):
     def terms(self, **terms):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 9, "sent": [], "down": False, "terms": {
+        put(self.fake / "hc.json", json.dumps({"next": 9, "sent": [], "down": False, "terms": {
             t: {"address": t, "labels": labels, "state": "live"} for t, labels in terms.items()}}))
 
     def space(self, *terminals, name="tempo: K-1"):
@@ -1785,7 +1810,7 @@ class Looks(Base):
     def test_tmux_that_cannot_be_asked_or_a_session_without_a_tag_cannot_be_told(self):
         rec = self.record(status="STARTING", run_id="run7", backend="tmux")
         name = tempo_fleet.Tmux.term_name("K-1")
-        (self.fake / "tmux.json").write_text(json.dumps({"sent": [], "absent": False, "sessions": {
+        put(self.fake / "tmux.json", json.dumps({"sent": [], "absent": False, "sessions": {
             name: {"opts": {}, "screen": ""}}}))
         kind, why = tempo_fleet.Tmux().look(rec)
         self.assertEqual((kind, f"tmux kill-session -t ={name}" in why), ("unknown", True), why)
@@ -1830,7 +1855,7 @@ class Looks(Base):
     def test_hc_and_tmux_find_the_run_by_its_tag(self):
         self.herdr_up()
         rec = self.record(status="STARTING", run_id="run7")
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "down": False, "terms": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "down": False, "terms": {
             "t1": {"address": "t1", "labels": {"tempo-fleet-run": "run7"}, "state": "live"}}}))
         self.assertEqual(tempo_fleet.Hc().look(rec), ("found", {"terminal": "t1", "name": "tempo-fleet-" + "k-1-"
                                                               + tempo_fleet.term_name("K-1", True)[-8:],
@@ -1838,10 +1863,10 @@ class Looks(Base):
         self.assertEqual(tempo_fleet.Hc().look({**rec, "run_id": "other"}), ("none", None))
         name = tempo_fleet.Tmux.term_name("K-1")
         self.assertEqual(tempo_fleet.Tmux().look(rec), ("none", None))
-        (self.fake / "tmux.json").write_text(json.dumps({"sent": [], "absent": False, "sessions": {
+        put(self.fake / "tmux.json", json.dumps({"sent": [], "absent": False, "sessions": {
             name: {"opts": {"@tempo-fleet-run": "run7"}, "screen": ""}}}))
         self.assertEqual(tempo_fleet.Tmux().look(rec), ("found", {"terminal": name, "name": name}))
-        (self.fake / "tmux.json").write_text(json.dumps({"sent": [], "absent": True, "sessions": {}}))
+        put(self.fake / "tmux.json", json.dumps({"sent": [], "absent": True, "sessions": {}}))
         self.assertEqual(tempo_fleet.Tmux().look(rec)[0], "unknown")
 
     def test_headless_finds_the_run_by_its_session_id(self):
@@ -1961,7 +1986,7 @@ class OneSupervisor(Base):
 
     def queued(self):
         self.record(status="QUEUED", supervisor_pid=None, session_id=None, run_id=None, terminal=None)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": False}))
+        put(self.fake / "hc.json", json.dumps({"next": 1, "terms": {}, "sent": [], "down": False}))
 
     def test_two_supervisors_on_one_record_start_one_session(self):
         for round_ in range(4):
@@ -2090,7 +2115,7 @@ class Hc(Base):
         self.notifier_on()
         # The resume typed into the session syncs the base before it clears the wait: state.json still shows the
         # question for a while. That must not flip the worker back to WAITING, notify you again or take a second answer.
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "done", "turn": 3, "screen": ""}}}))
         d = self.task("K-1")
@@ -2128,7 +2153,7 @@ class Hc(Base):
 
     def test_a_retry_note_is_no_answer_to_the_open_question(self):
         self.notifier_on()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "done", "turn": 3, "screen": ""}}}))
         d = self.task("K-1")
@@ -2154,7 +2179,7 @@ class Hc(Base):
                             ("ci-verdict: fine", "answer: ci-verdict: fine"), ("dropdown it is", "dropdown it is"),
                             ("retry it", "retry it"), ("build", "build")):
             self.assertEqual(tempo_fleet.as_answer(words), sent)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "done", "turn": 3, "screen": ""}}}))
         d = self.task("K-1")
@@ -2171,7 +2196,7 @@ class Hc(Base):
 
     def test_an_answer_that_starts_a_new_session_is_not_reported_again_either(self):
         self.notifier_on()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {}}))
         d = self.task("K-1")
         (d / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", d, "esc-1.md")
@@ -2186,7 +2211,7 @@ class Hc(Base):
         self.assertNotIn(ASKED, self.notes())
 
     def test_a_terminal_without_this_runs_labels_is_never_typed_into_or_ended(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "someone-else"}, "state": "live",
             "status": "done", "turn": 3, "screen": ""}}}))
         rec = self.record(terminal="t1", status="WAITING")
@@ -2203,7 +2228,7 @@ class Hc(Base):
         self.assertEqual(self.hc()["terms"]["t1"]["state"], "live")
 
     def test_a_usage_limit_on_screen_waits_for_the_reset_then_resumes_in_the_session(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "done", "turn": 4, "screen": "some work\n\nYou've hit your limit · resets 3pm (UTC)\n"}}}))
         d = self.task("K-1")
@@ -2222,7 +2247,7 @@ class Hc(Base):
         self.assertTrue(d.exists())
 
     def test_an_ended_session_that_waits_on_you_is_waiting_even_with_a_limit_on_screen(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "exited",
             "status": "done", "turn": 4, "screen": "some work\n\nYou've hit your limit · resets 3pm (UTC)\n"}}}))
         d = self.task("K-1")
@@ -2238,7 +2263,7 @@ class Hc(Base):
         self.assertEqual(self.hc()["sent"], [])
 
     def test_a_limit_past_the_cap_or_the_retries_stops_for_you(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": "Claude usage limit reached.\n"}}}))
         rec = self.record(terminal="t1", fleet={**tempo_fleet.DEFAULTS, "limit_wait_minutes": 600, "limit_max_hours": 1})
@@ -2253,7 +2278,7 @@ class Hc(Base):
         self.assertIsNone(tempo_fleet.load("K-1")["limit_reset_at"])  # the screen gave no reset time
 
     def test_on_limit_exit_0_resumes_at_once(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": "Claude usage limit reached.\n"}}}))
         mark = self.tmp / "switched"
@@ -2264,7 +2289,7 @@ class Hc(Base):
         self.assertLessEqual(tempo_fleet.load("K-1")["limit_until"], time.time())
 
     def test_a_blocked_session_and_a_quiet_one_are_reported_not_answered(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "blocked", "turn": 1, "screen": "Allow this?"}}}))
         rec = self.record(terminal="t1")
@@ -2281,7 +2306,7 @@ class Hc(Base):
 
     def test_hc_get_gives_status_as_an_object_and_the_fleet_reads_its_state(self):
         # `hc get --json` nests the agent status ({"app": ..., "state": "working"}); `hc ls --json` does not.
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "working", "turn": 4, "screen": "+ // when the limit is hit the window resets at 0\n"}}}))
         got = json.loads(subprocess.run(["hc", "get", "t1", "--json"], capture_output=True, text=True,
@@ -2310,7 +2335,7 @@ class Hc(Base):
         self.assertEqual(self.hc()["sent"], [])
 
     def test_ci_wait_in_a_live_session_holds_no_slot(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "done", "turn": 9, "screen": ""}}}))
         d = self.task("K-1")
@@ -2324,7 +2349,7 @@ class Hc(Base):
     def test_an_idle_ci_wait_session_whose_screen_talks_about_limits_is_no_usage_limit(self):
         screen = ("⏺ CI-WAIT: watching PR 7. Spec D-2: per-user limit, counter resets at 0:00 UTC.\n"
                   "⏺ The export retries when the API rate limit resets.\n> ")
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 9, "screen": screen}}}))
         d = self.task("K-1")
@@ -2353,7 +2378,7 @@ class Hc(Base):
 
 
     def test_a_session_that_ended_before_the_task_folder_existed_starts_again_from_its_request(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "exited",
             "status": "done", "turn": 1, "screen": ""}}}))
         rec = self.record(terminal="t1", runs=[{"start": time.time() - 60}])
@@ -2372,7 +2397,7 @@ class Hc(Base):
         self.assertIn("/tempo:feature --auto --no-explain add a thing use the v2 endpoint", self.hc()["terms"]["t3"]["argv"])
 
     def test_a_live_session_before_the_task_folder_existed_is_nudged_in_place(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 1, "screen": ""}}}))
         rec = self.record(terminal="t1", status="STALLED")
@@ -2381,7 +2406,7 @@ class Hc(Base):
 
     def test_the_same_gate_asked_again_after_an_answer_is_reported_again(self):
         self.notifier_on()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 3, "screen": ""}}}))
         d = self.task("K-1")
@@ -2402,7 +2427,7 @@ class Hc(Base):
         self.eventually(lambda: self.notes().count(ASKED) == 2)
 
     def test_resume_with_words_on_a_limit_sends_the_words(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": ""}}}))
         d = self.task("K-1")
@@ -2416,7 +2441,7 @@ class Hc(Base):
         self.assertNotEqual(rec["status"], "LIMIT")
 
     def live_hc(self, status="idle"):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": status, "turn": 4, "screen": ""}}}))
 
@@ -2757,8 +2782,8 @@ class RunLog(Base):
 class Headless(Base):
     def setUp(self):
         super().setUp()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
-        (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": True}))
+        put(self.fake / "hc.json", json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
+        put(self.fake / "tmux.json", json.dumps({"sessions": {}, "sent": [], "absent": True}))
 
     def scenarios(self, *kinds):
         (self.fake / "claude-scenarios.json").write_text(json.dumps(list(kinds)))
@@ -3058,7 +3083,7 @@ class Queue(Base):
         # #223: three workers fill the cap (3), their supervisors die, their sessions keep running
         terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
                            "state": "live", "status": "working", "turn": 2, "screen": ""} for i in (1, 2, 3)}
-        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": terms}))
+        put(self.fake / "hc.json", json.dumps({"next": 4, "sent": [], "terms": terms}))
         dead = subprocess.Popen([PY, "-c", "pass"])
         dead.wait()
         for i in (1, 2, 3):
@@ -3072,7 +3097,7 @@ class Queue(Base):
     def orphans(self, n=3, hc=None):
         terms = {f"t{i}": {"address": f"t{i}", "labels": {"tempo-fleet": f"K-{i}", "tempo-fleet-run": "run1"},
                            "state": "live", "status": "working", "turn": 2, "screen": ""} for i in range(1, n + 1)}
-        (self.fake / "hc.json").write_text(json.dumps({"next": n + 1, "sent": [], "terms": terms, **(hc or {})}))
+        put(self.fake / "hc.json", json.dumps({"next": n + 1, "sent": [], "terms": terms, **(hc or {})}))
         dead = subprocess.Popen([PY, "-c", "pass"])
         dead.wait()
         for i in range(1, n + 1):
@@ -3082,7 +3107,7 @@ class Queue(Base):
         self.orphans()
         h = self.hc()
         del h["terms"]["t1"]
-        (self.fake / "hc.json").write_text(json.dumps(h))
+        put(self.fake / "hc.json", json.dumps(h))
         self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
         self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
         self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
@@ -3091,7 +3116,7 @@ class Queue(Base):
         self.orphans()
         h = self.hc()
         h["terms"]["t1"]["labels"]["tempo-fleet-run"] = "run0"
-        (self.fake / "hc.json").write_text(json.dumps(h))
+        put(self.fake / "hc.json", json.dumps(h))
         self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
         self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
 
@@ -3122,7 +3147,7 @@ class Queue(Base):
                 self.orphans()
                 h = self.hc()
                 h["terms"]["t1"]["state"] = state
-                (self.fake / "hc.json").write_text(json.dumps(h))
+                put(self.fake / "hc.json", json.dumps(h))
                 self.assertFalse(tempo_fleet.worker_alive(tempo_fleet.load("K-1")))
                 self.assertTrue(tempo_fleet.worker_alive(tempo_fleet.load("K-2")))
                 self.assertIsNone(tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
@@ -3131,7 +3156,7 @@ class Queue(Base):
         sess = {f"tempo-fleet-K-{i}": {"cwd": str(self.repo), "argv": [], "screen": "",
                                        "opts": {"@tempo-fleet": f"K-{i}", "@tempo-fleet-run": "run1"}}
                 for i in (1, 2, 3) if i in live}
-        (self.fake / "tmux.json").write_text(json.dumps({"sessions": sess, "sent": [], "absent": False}))
+        put(self.fake / "tmux.json", json.dumps({"sessions": sess, "sent": [], "absent": False}))
         dead = subprocess.Popen([PY, "-c", "pass"])
         dead.wait()
         for i in (1, 2, 3):
@@ -3155,7 +3180,7 @@ class Queue(Base):
     def test_an_orphaned_relaunch_record_keeps_its_slot_whatever_its_terminal_does(self):
         # a RELAUNCH worker comes back by design (its old session may be gone): it still fills the cap
         self.orphans()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 4, "sent": [], "terms": {}}))
+        put(self.fake / "hc.json", json.dumps({"next": 4, "sent": [], "terms": {}}))
         for i in (1, 2, 3):
             self.record(key=f"K-{i}", terminal=f"t{i}", status="RELAUNCH", supervisor_pid=tempo_fleet.load("K-1")["supervisor_pid"])
         self.assertIn("slot: 3 of 3 tasks running", tempo_fleet.slot_wait(self.record(key="Q-1", status="QUEUED")))
@@ -3233,7 +3258,7 @@ class Queue(Base):
         self.orphans(n=2)
         h = self.hc()
         del h["terms"]["t2"]
-        (self.fake / "hc.json").write_text(json.dumps(h))
+        put(self.fake / "hc.json", json.dumps(h))
         self.record(key="R-1", status="DONE")  # ended: not orphaned
         got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
         self.assertIs(got["K-1"]["worker_alive"], True)
@@ -3400,7 +3425,7 @@ class NoTaskFolderStates(Base):
     R = "run ended with no task folder"
 
     def session(self, **terminal):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 1, "screen": "> ", **terminal}}}))
 
@@ -3415,7 +3440,7 @@ class NoTaskFolderStates(Base):
         t0 = time.time() - (7200 if quiet else 5)
         opts = {"@tempo-fleet": "K-1", "@tempo-fleet-run": "run1"}
         sessions = {"K-1": {"cwd": str(self.repo), "argv": [], "opts": opts, "screen": screen}} if live else {}
-        (self.fake / "tmux.json").write_text(json.dumps({"sessions": sessions, "sent": [], "absent": False}))
+        put(self.fake / "tmux.json", json.dumps({"sessions": sessions, "sent": [], "absent": False}))
         return self.record(terminal="K-1", backend="tmux", created=t0, launched=t0, **fields)
 
     def look(self):
@@ -3499,7 +3524,7 @@ class NoTaskFolderStates(Base):
         self.worker()
         h = self.hc()
         h["flaky"] = True
-        (self.fake / "hc.json").write_text(json.dumps(h))
+        put(self.fake / "hc.json", json.dumps(h))
         self.assertEqual(self.look()[1]["status"], "STALLED")
         self.worker(labels={})
         self.assertEqual(self.look()[1]["status"], "STALLED")
@@ -3549,7 +3574,7 @@ class NoTaskFolderStates(Base):
                 state_seed.drop_record("ledger")
                 if backend == "hc":
                     self.worker(quiet=False)
-                    (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+                    put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {}}))
                 else:
                     self.tmux_worker(live=False, quiet=False)
                 got, rec = self.look()
@@ -3783,9 +3808,9 @@ class NoTaskFolderStates(Base):
                 self.assertEqual(tempo_fleet.load("K-1")["status"], "FAILED")
                 if backend == "hc":
                     self.assertEqual(list(self.hc()["terms"]), ["t1"])
-                    (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+                    put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {}}))
                 else:
-                    (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": False}))
+                    put(self.fake / "tmux.json", json.dumps({"sessions": {}, "sent": [], "absent": False}))
                 self.cli("resume", "K-1")
                 self.assertEqual(tempo_fleet.load("K-1")["status"], "RELAUNCH")
 
@@ -4063,10 +4088,10 @@ class StoreBusy(Base):
             with self.subTest(backend):
                 state_seed.drop_record("ledger")
                 if backend == "hc":
-                    (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {}}))
+                    put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {}}))
                     terminal = "t1"
                 else:
-                    (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": False}))
+                    put(self.fake / "tmux.json", json.dumps({"sessions": {}, "sent": [], "absent": False}))
                     terminal = "K-1"
                 self.record(backend=backend, terminal=terminal, created=t0, launched=t0, status="RUNNING",
                             task="T-001", task_dir=str(d), supervisor_pid=None, pid=None,
@@ -4082,7 +4107,7 @@ class StoreBusy(Base):
 
 class Stop(Base):
     def test_stop_ends_only_its_session_and_marks_the_task_aborted(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 5, "sent": [], "terms": {"t4": {
+        put(self.fake / "hc.json", json.dumps({"next": 5, "sent": [], "terms": {"t4": {
             "address": "t4", "labels": {}, "state": "live", "status": "working", "turn": 2, "screen": ""}}}))
         self.fleet("start", "PD-7", "--repo", self.repo, "--", "add a thing")
         d = self.task("PD-7")
@@ -4128,7 +4153,7 @@ class Stop(Base):
         self.assertNotIn("DROPPED", "\n".join(self.ledger_lines()))
 
     def test_an_orphan_shows_and_repair_takes_it_over(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "working", "turn": 2, "screen": ""}}}))
         dead = subprocess.Popen([PY, "-c", "pass"])
@@ -4143,7 +4168,7 @@ class Stop(Base):
 
     def test_a_bare_resume_of_a_task_waiting_on_you_resends_your_answer_or_refuses(self):
         # The answer went in, then a usage limit past the cap stalled the worker before the session recorded it.
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": ""}}}))
         d = self.task("K-1")
@@ -4195,7 +4220,7 @@ class SessionEdges(Base):
     def test_a_bare_resume_of_a_done_task_in_a_live_session_is_done_again(self):
         # resume 5.3: the session says the task is done, writes nothing and sits idle; it never stalls
         d = self.done_task()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": "T-001 is DONE"}}}))
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), resumed_from="DONE", resumed_at=time.time() - 10,
@@ -4207,7 +4232,7 @@ class SessionEdges(Base):
 
     def test_a_typed_resume_gets_a_grace_before_its_turn_starts(self):
         d = self.done_task()
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": ""}}}))
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), resumed_from="DONE", resumed_at=time.time() - 1,
@@ -4217,7 +4242,7 @@ class SessionEdges(Base):
 
     def test_an_hc_server_that_fails_for_a_moment_is_not_the_sessions_end(self):
         d = self.task("K-1")
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "working", "turn": 4, "screen": ""}}}))
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": time.time() - 60}])
@@ -4233,7 +4258,7 @@ class SessionEdges(Base):
         self.assertIn("hc attach t1", out)
         s = self.hc()
         s["flaky"] = False
-        (self.fake / "hc.json").write_text(json.dumps(s))
+        put(self.fake / "hc.json", json.dumps(s))
         self.assertIsNone(tempo_fleet.Hc().info({"terminal": "t9", "key": "K-1", "run_id": "run1"}))  # not_found: gone
 
     def test_an_hc_server_that_stays_down_still_stalls_the_worker_and_tells_you(self):
@@ -4241,7 +4266,7 @@ class SessionEdges(Base):
         d = self.task("K-1")
         old = time.time() - 4 * 3600
         state_seed.set_written(d, old, events=True)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
         rec = self.record(terminal="t1", task="T-001", task_dir=str(d), runs=[{"start": old}], last_working=old,
                           launched=old)
         for _ in range(3):
@@ -4253,7 +4278,7 @@ class SessionEdges(Base):
         self.assertFalse(rec["runs"][-1].get("end"))  # not read as the session's end
         self.assertEqual(self.notes().count("does not answer"), 1)  # told once, not on every poll
         # the server answers again and the session works: the worker runs again
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "working", "turn": 4, "screen": ""}}}))
         tempo_fleet.tick(tempo_fleet.load("K-1"))
@@ -4263,7 +4288,7 @@ class SessionEdges(Base):
     def _backend_down_for_hours(self, d):
         old = time.time() - 4 * 3600
         state_seed.set_written(d, old, events=True)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "flaky": True, "terms": {}}))
         return old
 
     def test_an_hc_server_that_stays_down_leaves_a_worker_stopped_for_you_waiting(self):
@@ -4587,7 +4612,7 @@ class Watch(Base):
 
 class Tmux(Base):
     def test_tmux_session_is_labelled_answered_and_ended(self):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
+        put(self.fake / "hc.json", json.dumps({"next": 1, "terms": {}, "sent": [], "down": True}))
         self.fleet("start", "PD-8", "--repo", self.repo, "--lane", "L", "--", "add a thing")
         s = json.loads((self.fake / "tmux.json").read_text())["sessions"]["tempo-fleet-PD-8"]
         self.assertEqual(s["opts"]["@tempo-fleet"], "PD-8")
@@ -4609,15 +4634,15 @@ class Pause(Base):
 
     def only(self, backend):
         down = backend != "hc"
-        (self.fake / "hc.json").write_text(json.dumps({"next": 1, "terms": {}, "sent": [], "down": down}))
-        (self.fake / "tmux.json").write_text(json.dumps({"sessions": {}, "sent": [], "absent": backend != "tmux"}))
+        put(self.fake / "hc.json", json.dumps({"next": 1, "terms": {}, "sent": [], "down": down}))
+        put(self.fake / "tmux.json", json.dumps({"sessions": {}, "sent": [], "absent": backend != "tmux"}))
 
     def rec_of(self, key="K-1"):
         return tempo_fleet.load(key)
 
     def session(self, status="done", state="live", **fields):
         """A record on a live hc session of its own, its task running with a next step."""
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": state,
             "status": status, "turn": 3, "screen": ""}}}))
         d = self.task("K-1")
@@ -4672,7 +4697,7 @@ class Pause(Base):
         else:
             s = json.loads((self.fake / "tmux.json").read_text())
             next(iter(s["sessions"].values()))["screen"] = ""
-            (self.fake / "tmux.json").write_text(json.dumps(s))
+            put(self.fake / "tmux.json", json.dumps(s))
         self.until("K-1", {"PAUSED"})
         out = self.fleet("status", "K-1")
         self.assertIn("K-1  PAUSED", out)
@@ -5031,7 +5056,7 @@ class Pause(Base):
         tempo_fleet.update("K-1", status="PAUSED", pause={"at": 1.0, "by": "you"})
         s = self.hc()
         s["flaky"] = True
-        (self.fake / "hc.json").write_text(json.dumps(s))
+        put(self.fake / "hc.json", json.dumps(s))
         self.fleet("resume", "K-1", code=1)
         self.assertEqual((self.rec_of()["status"], self.rec_of()["pause"]["by"]), ("PAUSED", "you"))
 
@@ -5575,7 +5600,7 @@ class NotStarted(Base):
         t0 = time.time() - launched_ago
         self.record(terminal="t1", created=t0, launched=t0,
                     runs=[{"start": t0, "backend": "hc", "terminal": "t1", "session_id": "sid", "turns": 0}])
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": turn, "screen": screen}}}))
         tempo_fleet.session_step(tempo_fleet.load("K-1"))
@@ -5705,7 +5730,7 @@ class UnreadableAfterAnAction(Base):
     def live(self, **fields):
         """K-1 with a live hc session at claude's prompt."""
         self.record(terminal="t1", **fields)
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
             "status": "idle", "turn": 4, "screen": "> "}}}))
 
@@ -5987,7 +6012,7 @@ class StateMachine(Base):
     """Status x command x backend edges of the worker state machine."""
 
     def term(self, status="idle", screen="", state="live", key="K-1"):
-        (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+        put(self.fake / "hc.json", json.dumps({"next": 2, "sent": [], "terms": {"t1": {
             "address": "t1", "labels": {"tempo-fleet": key, "tempo-fleet-run": "run1"}, "state": state,
             "status": status, "turn": 4, "screen": screen}}}))
 
