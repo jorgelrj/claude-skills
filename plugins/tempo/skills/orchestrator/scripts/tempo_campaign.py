@@ -2902,7 +2902,7 @@ def tick(cid):
             return False
         ok = all(n["status"] in ("DONE", "SKIPPED") or stack_ready(r, i) for i, n in r["nodes"].items())
         r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
-                 hold=None)  # the pid is the supervisor's to clear as it leaves
+                 hold=None, supervisor_pid=None)
         kept[:] = [(nid, plan_node(r, nid)["key"]) for nid, n in r["nodes"].items()
                    if plan_done(r, nid) and paused_here(n, cid)]
     rec = close_summarized(cid, end)
@@ -2991,6 +2991,10 @@ def _supervise(cid, owner):
                 log(cid, f"supervisor error: {type(e).__name__}: {e}")
                 wait = poll_seconds(rec)
             if wait is None:
+                ended = load(cid)  # the write that ended the campaign took the pid off: nothing replaced this one
+                if ended and ended["state"] in FINAL_STATES and not ended.get("supervisor_pid"):
+                    log(cid, "supervisor done")
+                    return 0
                 # a supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED
                 again = []
 
