@@ -1067,6 +1067,7 @@ class Herdr(Base):
     def test_a_worker_whose_terminal_is_gone_still_has_its_space_closed(self):
         self.herdr_up()
         self.fleet("start", "PD-6", "--repo", self.repo, "--", "add a thing")
+        self.until("PD-6", {"RUNNING"})  # start waits 5 s for the launch: a slow machine records it later
         s = self.hc()
         s["terms"].clear()
         (self.fake / "hc.json").write_text(json.dumps(s))
@@ -4661,6 +4662,7 @@ class Pause(Base):
     def interactive(self, backend):
         self.only(backend)
         self.fleet("start", "K-1", "--repo", self.repo, "--", "add a thing")
+        self.until("K-1", {"RUNNING"})  # the launch is recorded: the fake's file is no longer written beside us
         d = self.task("K-1")
         self.state("set", d, "--next", "build")
         self.assertIn("pause pending", self.fleet("pause", "K-1"))

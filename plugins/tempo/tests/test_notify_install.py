@@ -240,6 +240,7 @@ class Launchd(Base):
 
     def test_refuses_without_uv_or_yaml(self):
         (self.bin / "uv").unlink()
+        script(self.bin / "python3", 'exit 1\n')  # first on PATH: a python3 of this machine may have the packages
         broken = self.tmp / "py"
         script(broken, 'exit 1\n')
         with mock.patch.object(sys, "executable", str(broken)), mock.patch.dict(os.environ, self.env, clear=True), \

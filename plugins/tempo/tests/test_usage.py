@@ -88,13 +88,15 @@ class Record(unittest.TestCase):
         other = sqlite3.connect(Path(tempo_db.location()["location"]).expanduser(), isolation_level=None)
         self.addCleanup(other.close)
         other.execute("BEGIN IMMEDIATE")  # another process writes
-        began = time.monotonic()
-        code, line = self.record({"session_id": "s1", "cost": {"total_cost_usd": 1},
-                                  "rate_limits": {"five_hour": {"used_percentage": 42}}})
-        took = time.monotonic() - began
+        # a longer wait than a hook's: what a slow runner adds stays small beside it, and two waits still show
+        with mock.patch.object(tempo_state, "HOOK_WAIT", 4.0):
+            began = time.monotonic()
+            code, line = self.record({"session_id": "s1", "cost": {"total_cost_usd": 1},
+                                      "rate_limits": {"five_hour": {"used_percentage": 42}}})
+            took = time.monotonic() - began
         other.execute("ROLLBACK")
         self.assertEqual((code, line.startswith("TEMPO K-1")), (0, True))
-        self.assertLess(took, tempo_state.HOOK_WAIT * 1.8)
+        self.assertLess(took, 4.0 * 1.8)
 
     def test_ten_status_lines_at_once_keep_the_highest_use(self):
         script = SCRIPTS / "tempo_usage.py"
