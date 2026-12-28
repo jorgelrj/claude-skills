@@ -25,6 +25,7 @@ import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 from test_campaign import hand_session  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import session_owner  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -2806,6 +2807,12 @@ class Costly(Base):
 
 class DropTest(Base):
     """DROPPED: written only by `drop`, ends the task, and `set --status RUNNING` revives it."""
+
+    def setUp(self):
+        super().setUp()
+        owners = sorted(o for o in session_owner.owners(self.env) if o.isdigit() and int(o))
+        if owners:
+            self.env["TEMPO_OWNER"] = owners[0]
 
     def waiting_task(self):
         self.init()

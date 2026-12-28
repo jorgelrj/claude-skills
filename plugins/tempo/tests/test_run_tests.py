@@ -19,28 +19,49 @@ import run_tests  # noqa: E402
 class Pick(unittest.TestCase):
     def picked(self, paths):
         with mock.patch.object(run_tests, "changed_paths", return_value=paths):
-            return run_tests.pick("origin/develop")[0]
+            return run_tests.pick("origin/develop")
 
     def test_prompt_and_doc_changes_pick_the_fast_tests(self):
         for path in ("plugins/tempo/agents/builder.md", "plugins/tempo/commands/fleet.md", "plugins/tempo/README.md",
                      "plugins/tempo/docs/install.md", "plugins/tempo/skills/orchestrator/SKILL.md",
                      "plugins/tempo/CHANGELOG.md"):
-            self.assertEqual(self.picked([path]), run_tests.FAST, path)
+            chosen, fast, _ = self.picked([path])
+            self.assertEqual((chosen, fast), (run_tests.FAST, True), path)
+
+    def test_a_script_change_picks_only_matching_tests(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/hooks/reorient.py"])
+        self.assertFalse(fast)
+        self.assertIsNotNone(chosen)
+        self.assertIn("test_reorient", chosen)
+        self.assertNotIn("test_stack", chosen)
+
+    def test_a_test_file_change_picks_that_test_file(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/tests/test_stack.py"])
+        self.assertEqual((chosen, fast), (["test_stack"], False))
+
+    def test_a_script_and_doc_change_picks_matching_tests_and_fast_modules(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/skills/orchestrator/scripts/tempo_stack.py",
+                                       "plugins/tempo/docs/install.md"])
+        self.assertFalse(fast)
+        self.assertIsNotNone(chosen)
+        self.assertIn("test_stack", chosen)
+        self.assertIn("test_agents", chosen)
 
     def test_anything_else_picks_every_test(self):
         doc = "plugins/tempo/docs/install.md"
-        for path in ("plugins/tempo/tests/run_tests.py", "plugins/tempo/hooks/reorient.py",
+        for path in ("plugins/tempo/tests/run_tests.py", "plugins/tempo/tests/state_seed.py",
                      "plugins/tempo/hooks/hooks.json", "plugins/tempo/hooks/notes.md", "plugins/tempo/tests/x.md",
                      "plugins/tempo/.claude-plugin/plugin.json", "plugins/tempo/skills/config/schema/a.json",
                      "plugins/tempo/skills/artifact-templates/templates/repro.md",
                      "plugins/tempo/skills/docs/templates/adr.md", "plugins/tempo/docs/diagram.svg",
                      "plugins/tempo/new.md", "plugins/other/docs/a.md", ".github/workflows/x.yml", "README.md",
                      "plugins/tempo/docs/../hooks/a.md"):
-            self.assertIsNone(self.picked([doc, path]), path)
+            chosen, fast, _ = self.picked([doc, path])
+            self.assertEqual((chosen, fast), (None, False), path)
 
     def test_no_change_or_no_answer_from_git_picks_every_test(self):
-        self.assertIsNone(self.picked([]))
-        self.assertIsNone(self.picked(None))
+        self.assertEqual(self.picked([])[:2], (None, False))
+        self.assertEqual(self.picked(None)[:2], (None, False))
 
     def test_a_base_git_does_not_know_picks_every_test(self):
         self.assertIsNone(run_tests.changed_paths("no-such-ref"))
@@ -132,6 +153,25 @@ class Run(Runner):
         self.assertIn("arrow ? here", out)
         self.assertIn("Ran 1 tests", out)
         self.assertIn("FAILED (1 problems)", out)
+
+    def test_timings_show_summed_slow_all_and_write_json(self):
+        out_json = self.root / "timings.json"
+        code, out = self.run_on("--slow", "1", "--timings-json", str(out_json),
+                                test_a="time.sleep(0.05)", test_b="pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("summed):", out)
+        self.assertIn("Slowest 1 tests:", out)
+        self.assertIn("test_a.T.test_x", out)
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertIn("wall", data)
+        self.assertIn("summed", data)
+        self.assertEqual(data["tests"][0][0], "test_a.T.test_x")
+        self.assertEqual(len(data["tests"]), 2)
+        code, out = self.run_on("--timings", test_a="pass", test_b="pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("All tests:", out)
+        self.assertIn("test_a.T.test_x", out)
+        self.assertIn("test_b.T.test_x", out)
 
 
 class Affected(Runner):

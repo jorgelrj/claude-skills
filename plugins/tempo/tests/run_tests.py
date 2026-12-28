@@ -2,8 +2,7 @@
 """Run TEMPO's tests in parallel, with the standard library only (macOS, Linux, Windows).
 
     python3 plugins/tempo/tests/run_tests.py                 every test
-    python3 plugins/tempo/tests/run_tests.py --changed       the prompt and doc tests if only prompt or doc files
-                                                             changed since origin/develop, else every test
+    python3 plugins/tempo/tests/run_tests.py --changed       the tests that match what changed since origin/develop
     python3 plugins/tempo/tests/run_tests.py test_state ...  these files only
     python3 plugins/tempo/tests/run_tests.py --part 2/3      the second of three parts; each file is in exactly one
                                                              part
@@ -16,6 +15,7 @@ stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130. On a Python whose
 cannot be tested: it starts no job, prints the command that runs the tests and exits 2.
 """
 import argparse
+import ast
 import collections
 import concurrent.futures
 import importlib.util
@@ -119,17 +119,162 @@ def changed_paths(base):
     return sorted({p for p in out.split("\0") if p})
 
 
+def _script_files():
+    """Map script stem -> Path for every TEMPO Python script outside tests/."""
+    return {p.stem: p for p in sorted(PLUGIN.rglob("*.py")) if "tests" not in p.relative_to(PLUGIN).parts}
+
+
+def _top_imports(path, script_names):
+    """Module stems imported at top level (including module-level if/try blocks, not inside def/class)."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    deps = set()
+
+    def walk_body(stmts):
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    n = a.name.split(".")[0]
+                    if n in script_names:
+                        deps.add(n)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                n = node.module.split(".")[0]
+                if n in script_names:
+                    deps.add(n)
+            elif isinstance(node, (ast.If, ast.Try)):
+                for attr in ("body", "orelse", "finalbody"):
+                    if hasattr(node, attr):
+                        walk_body(getattr(node, attr))
+                for h in getattr(node, "handlers", ()):
+                    walk_body(h.body)
+
+    walk_body(tree.body)
+    deps.discard(path.stem)
+    return deps
+
+
+def _script_refs(path, script_names):
+    """All TEMPO script stems imported by `path` or named as `<stem>.py` in a string constant in `path`."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    deps = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                n = a.name.split(".")[0]
+                if n in script_names:
+                    deps.add(n)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            n = node.module.split(".")[0]
+            if n in script_names:
+                deps.add(n)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for name in script_names:
+                if f"{name}.py" in node.value:
+                    deps.add(name)
+    return deps
+
+
+def _helper_imports(path):
+    """Local helper module stems in TESTS/ imported by `path`."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    helpers = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [a.name.split(".")[0] for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module.split(".")[0]]
+        else:
+            continue
+        for n in names:
+            h = TESTS / f"{n}.py"
+            if h.exists() and h != path:
+                helpers.add(n)
+    return helpers
+
+
+def script_tests(script_stems):
+    """Test module stems affected by changing `script_stems`, or None if any changed script matches no test file."""
+    scripts = _script_files()
+    script_names = set(scripts)
+    if not script_stems:
+        return []
+    unknown = set(script_stems) - script_names
+    if unknown:
+        return None
+    s_deps = {name: _top_imports(path, script_names) for name, path in scripts.items()}
+    test_files = sorted(TESTS.glob("test*.py"))
+    helper_cache = {}
+    t_refs = {}
+    for t in test_files:
+        refs = _script_refs(t, script_names)
+        for hname in _helper_imports(t):
+            if hname not in helper_cache:
+                helper_cache[hname] = _script_refs(TESTS / f"{hname}.py", script_names)
+            refs |= helper_cache[hname]
+        t_refs[t.stem] = refs
+
+    selected = set()
+    for stem in script_stems:
+        affected = {stem}
+        changed = True
+        while changed:
+            changed = False
+            for s, deps in s_deps.items():
+                if s not in affected and (deps & affected):
+                    affected.add(s)
+                    changed = True
+        matched = {t for t, refs in t_refs.items() if refs & affected}
+        if not matched:
+            return None
+        selected |= matched
+    return sorted(selected)
+
+
 def pick(base):
-    """The tests to run for the changes since `base` (None: all of them), and the line that says why."""
+    """The tests to run for the changes since `base`: `(selectors, fast_mode, reason)`.
+    `selectors` is None for every test; with `fast_mode` True it holds `FAST` selectors; with `fast_mode` False it
+    holds full test module stems to run."""
     paths = changed_paths(base)
     if paths is None:
-        return None, f"every test: git cannot list the changes against {base}"
+        return None, False, f"every test: git cannot list the changes against {base}"
     if not paths:
-        return None, f"every test: nothing changed against {base}"
-    other = [p for p in paths if not prompt_only(p)]
-    if other:
-        return None, f"every test: {other[0]} is not a prompt or doc file ({len(other)} of {len(paths)} paths)"
-    return FAST, f"the prompt and doc tests only: all {len(paths)} changed paths are prompt or doc files"
+        return None, False, f"every test: nothing changed against {base}"
+    if all(prompt_only(p) for p in paths):
+        return FAST, True, f"the prompt and doc tests only: all {len(paths)} changed paths are prompt or doc files"
+
+    need_fast = False
+    selected_modules = set()
+    changed_scripts = set()
+    for p in paths:
+        if prompt_only(p):
+            need_fast = True
+            continue
+        parts = p.split("/")
+        if len(parts) == 4 and parts[:3] == ["plugins", "tempo", "tests"] and parts[3].startswith("test") and parts[3].endswith(".py"):
+            selected_modules.add(Path(parts[3]).stem)
+            continue
+        if parts[:2] == ["plugins", "tempo"] and p.endswith(".py") and ".." not in parts and "tests" not in parts[2:]:
+            changed_scripts.add(Path(p).stem)
+            continue
+        return None, False, f"every test: {p} is not a prompt, doc, script or test file"
+
+    if changed_scripts:
+        matched = script_tests(sorted(changed_scripts))
+        if matched is None:
+            return None, False, f"every test: a changed script ({', '.join(sorted(changed_scripts))}) has no matching test file"
+        selected_modules.update(matched)
+    if need_fast:
+        selected_modules.update(s.split(".")[0] for s in FAST)
+    modules = sorted(selected_modules)
+    return modules, False, f"{len(modules)} matching test file(s) for {len(paths)} changed path(s)"
 
 
 def flatten(suite):
@@ -172,9 +317,21 @@ def worker(module, index, count, out, fast):
     current, unlisted = [module], set()
 
     class Result(unittest.TextTestResult):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.times = []
+            self._started = None
+
         def startTest(self, test):
             current[0] = test.id()
+            self._started = time.monotonic()
             super().startTest(test)
+
+        def stopTest(self, test):
+            if self._started is not None:
+                self.times.append([test.id(), time.monotonic() - self._started])
+                self._started = None
+            super().stopTest(test)
 
     watch_reads(current, unlisted)
     tests = list(flatten(unittest.defaultTestLoader.discover(str(TESTS), pattern=f"{module}.py")))
@@ -192,7 +349,8 @@ def worker(module, index, count, out, fast):
     bad += [("FAST", s, "names no test: fix FAST in run_tests.py") for s in unmatched]
     bad += [("FAST", s, "a prompt or doc change can break it: add it to FAST in run_tests.py") for s in sorted(unlisted)]
     Path(out).write_text(json.dumps({"loaded": len(tests), "selected": len(mine), "run": result.testsRun,
-                                     "skipped": [why for _, why in result.skipped], "bad": bad}), encoding="utf-8")
+                                     "skipped": [why for _, why in result.skipped], "bad": bad,
+                                     "times": result.times}), encoding="utf-8")
     return 1 if bad else 0
 
 
@@ -388,6 +546,9 @@ def main(argv=None):
     ap.add_argument("--part", metavar="K/N", help="run part K of N of the files; not with --changed")
     ap.add_argument("-j", "--jobs", type=int, default=max(2, min(8, os.cpu_count() or 2)), help="processes at once")
     ap.add_argument("--timeout", type=int, default=900, help="seconds one job may take")
+    ap.add_argument("--slow", type=int, default=10, metavar="N", help="show the N slowest tests (default 10; 0 hides)")
+    ap.add_argument("--timings", action="store_true", help="print seconds for every test, slowest first")
+    ap.add_argument("--timings-json", metavar="PATH", help="write per-test timings JSON to PATH")
     ap.add_argument("--list", action="store_true", help="say which files would run, and run nothing")
     a = ap.parse_args(argv)
     if affected(sqlite3.sqlite_version_info):
@@ -415,10 +576,9 @@ def main(argv=None):
         if a.changed:
             ap.error("give --part or --changed, not both")
     if a.changed:
-        chosen, why = pick(a.changed)
+        chosen, fast, why = pick(a.changed)
         print(f"run_tests: {why}", flush=True)
-        fast = chosen is not None
-        names = [s.split(".")[0] for s in chosen] if fast else every
+        names = [s.split(".")[0] for s in chosen] if chosen is not None else every
     names = sorted(set(names)) or every
     order = list(SLICES)
 
@@ -479,10 +639,12 @@ def main(argv=None):
 
     total = failed = 0
     loaded, selected = {}, {}
+    all_times = []
     for r in sorted(done, key=lambda r: r["job"]):
         module, res = r["job"][0], r["result"]
         if res:
             total += res["run"]
+            all_times.extend(res.get("times", []))
             loaded.setdefault(module, set()).add(res["loaded"])
             selected[module] = selected.get(module, 0) + res["selected"]
             for kind, test, trace in res["bad"]:
@@ -509,7 +671,18 @@ def main(argv=None):
         failed += 1
         print(f"\nMISSING DEPENDENCY: {missing} tests did not run for want of a Python package; the skip reasons above say "
               "why. They need PyYAML and jsonschema: uv fetches both, or `pip install pyyaml jsonschema`.")
-    print(f"\nRan {total} tests in {time.monotonic() - started:.1f}s: "
+    all_times.sort(key=lambda item: (-item[1], item[0]))
+    summed = sum(s for _, s in all_times)
+    wall = time.monotonic() - started
+    if a.timings_json:
+        Path(a.timings_json).write_text(json.dumps({"wall": wall, "summed": summed, "tests": all_times}, indent=2),
+                                        encoding="utf-8")
+    if all_times and (a.timings or a.slow > 0):
+        shown = all_times if a.timings else all_times[:a.slow]
+        print(f"\n{'All' if a.timings else f'Slowest {len(shown)}'} tests:")
+        for tid, secs in shown:
+            print(f"  {secs:6.2f}s  {tid}")
+    print(f"\nRan {total} tests in {wall:.1f}s ({summed:.1f}s summed): "
           f"{f'FAILED ({failed} problems)' if failed else 'OK'}, {skipped} skipped")
     if failed:
         print(f"logs: {root}")
