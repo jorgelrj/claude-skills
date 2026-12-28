@@ -24,6 +24,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import _inproc  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 import tempo_notify as N  # noqa: E402
@@ -66,8 +67,9 @@ class Base(unittest.TestCase):
                          "TMPDIR": str(self.tmp), "PATH": f"{self.bin}{os.pathsep}{base}"})
 
     def cli(self, *args, env=None):
-        return subprocess.run([sys.executable, str(NOTIFY), *args], capture_output=True, text=True, cwd=self.repo,
-                              env={**self.env, **(env or {})})
+        e = {**self.env, **(env or {})}
+        return _inproc.run_main(N.main, [*args], env=e, cwd=self.repo,
+                                patches=((tempo_procs, "HOME_CACHE", Path(e["TEMPO_CACHE"])),))
 
     def called(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
@@ -119,8 +121,9 @@ class FixedPython(Base):
         machine = self.tmp / "machine"
         machine.mkdir()
         (machine / "python.json").write_text(json.dumps({"path": str(fixed), "sqlite": "x"}))
-        r = self.cli("install", "--scheduler", "launchd",
-                     env={"PYTHONPATH": str(site), "TEMPO_MACHINE_FILE": str(machine / "machine.json")})
+        r = subprocess.run([sys.executable, str(NOTIFY), "install", "--scheduler", "launchd"],
+                           capture_output=True, text=True, cwd=self.repo,
+                           env={**self.env, "PYTHONPATH": str(site), "TEMPO_MACHINE_FILE": str(machine / "machine.json")})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(plistlib.loads(self.plist().read_bytes())["ProgramArguments"], [str(fixed), str(self.shim())])
         self.assertEqual(json.loads((self.cache / "notify" / "runner.json").read_text())["python"], str(fixed))

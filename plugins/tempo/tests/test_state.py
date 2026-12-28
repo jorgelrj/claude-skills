@@ -73,9 +73,28 @@ class Base(unittest.TestCase):
         return [sys.executable, str(SCRIPTS / "tempo_state.py"), args[0], str(self.d), *map(str, args[1:])]
 
     def state(self, *args, code=0):
-        r = subprocess.run(self.cmd(*args), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-        return r.stdout
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        rc = 0
+        subagents = self.env.get("TEMPO_SUBAGENTS") or str(
+            Path(self.env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
+        tempo_state.known_agent.__defaults__[0].clear()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(tempo_state.tempo_procs, "HOME_CACHE", Path(self.env["TEMPO_CACHE"])), \
+                mock.patch.object(tempo_state, "SUBAGENTS", subagents), \
+                contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                rc = tempo_state.main([args[0], str(self.d), *map(str, args[1:])])
+                rc = 0 if rc is None else int(rc)
+            except SystemExit as ex:
+                if ex.code is None or ex.code == 0:
+                    rc = 0
+                elif isinstance(ex.code, int):
+                    rc = ex.code
+                else:
+                    buf_err.write(str(ex.code) + "\n")
+                    rc = 1
+        self.assertEqual(rc, code, buf_out.getvalue() + buf_err.getvalue())
+        return buf_out.getvalue()
 
     def init(self, *extra):
         self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",

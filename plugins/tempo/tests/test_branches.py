@@ -17,6 +17,10 @@ import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import _inproc  # noqa: E402
+import tempo_branches  # noqa: E402
+import tempo_procs  # noqa: E402
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 p = pathlib.Path(os.environ["STUB"]) / "pr.json"
@@ -60,27 +64,44 @@ class SweepSlices(unittest.TestCase):
 
 
 class Shipped(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-branches-shipped-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._work = cls._cls_tmp / "work"
+        cls._snap = cls._cls_tmp / "snap"
+        cls._work.mkdir()
+        (cls._work / "bin").mkdir()
+        (cls._work / "bin" / "gh").write_text(GH)
+        (cls._work / "bin" / "gh").chmod(0o755)
+        repo, origin = cls._work / "repo", cls._work / "origin.git"
+        cls._git_cmd(cls._work, "init", "-q", "--bare", str(origin))
+        cls._git_cmd(cls._work, "init", "-q", "-b", "main", str(repo))
+        cls._git_cmd(repo, "commit", "-q", "--allow-empty", "-m", "base")
+        cls._git_cmd(repo, "remote", "add", "origin", str(origin))
+        cls._git_cmd(repo, "push", "-q", "origin", "main")
+        cls._git_cmd(repo, "switch", "-q", "-c", "feat/PD-1")
+        cls._git_cmd(repo, "commit", "-q", "--allow-empty", "-m", "work")
+        cls._head = cls._git_cmd(repo, "rev-parse", "HEAD")
+        cls._git_cmd(repo, "push", "-q", "-u", "origin", "feat/PD-1")
+        cls._git_cmd(repo, "switch", "-q", "main")
+        cls._git_cmd(repo, "push", "-q", "origin", "--delete", "feat/PD-1")
+        cls._git_cmd(repo, "fetch", "-q", "--prune", "origin")
+        (cls._work / "pr.json").write_text(json.dumps({"state": "MERGED", "headRefOid": cls._head, "headRefName": "feat/PD-1"}))
+        shutil.copytree(cls._work, cls._snap, symlinks=True)
+
+    @staticmethod
+    def _git_cmd(cwd, *a):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        (self.tmp / "bin").mkdir()
-        (self.tmp / "bin" / "gh").write_text(GH)
-        (self.tmp / "bin" / "gh").chmod(0o755)
+        shutil.rmtree(self._work, ignore_errors=True)
+        shutil.copytree(self._snap, self._work, symlinks=True)
+        self.tmp = self._work
         self.env = {**os.environ, "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
-        self.repo, origin = self.tmp / "repo", self.tmp / "origin.git"
-        self.git(self.tmp, "init", "-q", "--bare", str(origin))
-        self.git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
-        self.commit("base")
-        self.git(self.repo, "remote", "add", "origin", str(origin))
-        self.git(self.repo, "push", "-q", "origin", "main")
-        self.git(self.repo, "switch", "-q", "-c", "feat/PD-1")
-        self.head = self.commit("work")
-        self.git(self.repo, "push", "-q", "-u", "origin", "feat/PD-1")
-        self.git(self.repo, "switch", "-q", "main")
-        # squash merge on the server, then the server deletes the branch
-        self.git(self.repo, "push", "-q", "origin", "--delete", "feat/PD-1")
-        self.git(self.repo, "fetch", "-q", "--prune", "origin")
-        self.pr("MERGED")
+        self.repo = self.tmp / "repo"
+        self.head = self._head
 
     def git(self, cwd, *a):
         return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
@@ -94,8 +115,9 @@ class Shipped(unittest.TestCase):
         (self.tmp / "pr.json").write_text(json.dumps({"state": state, "headRefOid": head or self.head, "headRefName": "feat/PD-1"}))
 
     def run_shipped(self, *extra):
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "shipped", "--repo", str(self.repo),
-                            "--branch", "feat/PD-1", "--pr", "7", *extra], capture_output=True, text=True, env=self.env)
+        r = _inproc.run_main(tempo_branches.main, ["shipped", "--repo", str(self.repo),
+                                                   "--branch", "feat/PD-1", "--pr", "7", *extra],
+                             env=self.env, use_sys_argv=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
@@ -157,63 +179,94 @@ class Finish(unittest.TestCase):
     """A split task (T-001, slices T-001-s1 and T-001-s2) whose slice PRs closed and whose parent shipped as one
     squash merge into main, the slice branches still on origin (#134)."""
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp()).resolve()  # git prints /private/var on macOS
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        (self.tmp / "bin").mkdir()
-        (self.tmp / "bin" / "gh").write_text(GH_PRS)
-        (self.tmp / "bin" / "gh").chmod(0o755)
-        self.env = {**os.environ, "STUB": str(self.tmp), "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
-        self.repo, self.origin = self.tmp / "repo", self.tmp / "origin.git"
-        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
-        self.commit("base.txt", "base")
-        self.git(self.repo, "remote", "add", "origin", str(self.origin))
-        self.git(self.repo, "push", "-q", "origin", "main")
-        (self.repo / ".git" / "info" / "exclude").write_text(".tempo/\nnode_modules\n")
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-branches-finish-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._work = cls._cls_tmp / "work"
+        cls._snap = cls._cls_tmp / "snap"
+        cls._work.mkdir()
+        (cls._work / "bin").mkdir()
+        (cls._work / "bin" / "gh").write_text(GH_PRS)
+        (cls._work / "bin" / "gh").chmod(0o755)
+        repo, origin = cls._work / "repo", cls._work / "origin.git"
+        cls._git_cmd(cls._work, "init", "-q", "--bare", str(origin))
+        cls._git_cmd(cls._work, "init", "-q", "-b", "main", str(repo))
+        cls._commit_cmd(repo, "base.txt", "base")
+        cls._git_cmd(repo, "remote", "add", "origin", str(origin))
+        cls._git_cmd(repo, "push", "-q", "origin", "main")
+        (repo / ".git" / "info" / "exclude").write_text(".tempo/\nnode_modules\n")
         # slice 1: one work order, fast-forwarded into its task branch
-        self.git(self.repo, "switch", "-q", "-c", "feat/PD-1-s1")
-        self.git(self.repo, "switch", "-q", "-c", "tempo/PD-1-s1-wo-01")
-        self.commit("a.txt", "a1")
-        self.git(self.repo, "switch", "-q", "feat/PD-1-s1")
-        self.git(self.repo, "merge", "-q", "--ff-only", "tempo/PD-1-s1-wo-01")
+        cls._git_cmd(repo, "switch", "-q", "-c", "feat/PD-1-s1")
+        cls._git_cmd(repo, "switch", "-q", "-c", "tempo/PD-1-s1-wo-01")
+        cls._commit_cmd(repo, "a.txt", "a1")
+        cls._git_cmd(repo, "switch", "-q", "feat/PD-1-s1")
+        cls._git_cmd(repo, "merge", "-q", "--ff-only", "tempo/PD-1-s1-wo-01")
         # slice 2 from slice 1, rewriting what slice 1 added, so slice 1 alone does not merge cleanly into main
-        self.git(self.repo, "switch", "-q", "-c", "feat/PD-1-s2")
-        self.commit("a.txt", "a2")
-        self.commit("b.txt", "b")
-        self.git(self.repo, "branch", "feat/PD-1")  # the parent fast-forwarded to the last slice (9.6)
-        self.git(self.repo, "push", "-q", "origin", "feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")
-        heads = {b: self.git(self.repo, "rev-parse", b) for b in ("feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")}
+        cls._git_cmd(repo, "switch", "-q", "-c", "feat/PD-1-s2")
+        cls._commit_cmd(repo, "a.txt", "a2")
+        cls._commit_cmd(repo, "b.txt", "b")
+        cls._git_cmd(repo, "branch", "feat/PD-1")  # the parent fast-forwarded to the last slice (9.6)
+        cls._git_cmd(repo, "push", "-q", "origin", "feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")
+        heads = {b: cls._git_cmd(repo, "rev-parse", b) for b in ("feat/PD-1-s1", "feat/PD-1-s2", "feat/PD-1")}
         # the parent's PR squash-merged on the server, which then deleted the parent branch
-        self.git(self.repo, "switch", "-q", "main")
-        self.git(self.repo, "merge", "-q", "--squash", "feat/PD-1")
-        self.git(self.repo, "commit", "-q", "-m", "PD-1 (#20)")
-        self.git(self.repo, "push", "-q", "origin", "main", ":refs/heads/feat/PD-1")
-        self.git(self.repo, "reset", "-q", "--hard", "HEAD~1")  # the main checkout is behind: finish reads origin/main
-        self.heads = heads
-        self.prs = [{"url": "https://x/pull/15", "state": "CLOSED", "headRefName": "feat/PD-1-s1", "headRefOid": heads["feat/PD-1-s1"]},
+        cls._git_cmd(repo, "switch", "-q", "main")
+        cls._git_cmd(repo, "merge", "-q", "--squash", "feat/PD-1")
+        cls._git_cmd(repo, "commit", "-q", "-m", "PD-1 (#20)")
+        cls._git_cmd(repo, "push", "-q", "origin", "main", ":refs/heads/feat/PD-1")
+        cls._git_cmd(repo, "reset", "-q", "--hard", "HEAD~1")  # the main checkout is behind: finish reads origin/main
+        cls._heads = heads
+        cls._prs = [{"url": "https://x/pull/15", "state": "CLOSED", "headRefName": "feat/PD-1-s1", "headRefOid": heads["feat/PD-1-s1"]},
                     {"url": "https://x/pull/16", "state": "CLOSED", "headRefName": "feat/PD-1-s2", "headRefOid": heads["feat/PD-1-s2"]},
                     {"url": "https://x/pull/20", "state": "MERGED", "headRefName": "feat/PD-1", "headRefOid": heads["feat/PD-1"]}]
-        for p in self.prs:
+        for p in cls._prs:
             p["baseRefName"] = "main"
-        self.write_prs()
-        tempo = self.repo / ".tempo"
-        for name, st in (("T-001", {"stage": "DONE", "task_branch": "feat/PD-1", "base_branch": "main", "pr": "https://x/pull/20",
-                                    "children": {"S-1": {"folder": str(tempo / "T-001-s1")}, "S-2": {"folder": str(tempo / "T-001-s2")}}}),
-                         ("T-001-s1", {"stage": "DONE", "task_branch": "feat/PD-1-s1", "base_branch": "main",
-                                       "work_orders": {"WO-01": {"branch": "tempo/PD-1-s1-wo-01"}}}),
-                         ("T-001-s2", {"stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}),
-                         ("T-001-2", {"stage": "BUILD", "task_branch": "feat/PD-2", "base_branch": "main"})):
-            (tempo / name).mkdir(parents=True)
-            state_seed.seed_task(tempo, name, st)
+        (cls._work / "prs.json").write_text(json.dumps(cls._prs))
+        tempo = repo / ".tempo"
+        cache = cls._work / "cache"
+        with state_seed._in(cache):
+            for name, st in (("T-001", {"stage": "DONE", "task_branch": "feat/PD-1", "base_branch": "main", "pr": "https://x/pull/20",
+                                        "children": {"S-1": {"folder": str(tempo / "T-001-s1")}, "S-2": {"folder": str(tempo / "T-001-s2")}}}),
+                             ("T-001-s1", {"stage": "DONE", "task_branch": "feat/PD-1-s1", "base_branch": "main",
+                                           "work_orders": {"WO-01": {"branch": "tempo/PD-1-s1-wo-01"}}}),
+                             ("T-001-s2", {"stage": "DONE", "task_branch": "feat/PD-1-s2", "base_branch": "main"}),
+                             ("T-001-2", {"stage": "BUILD", "task_branch": "feat/PD-2", "base_branch": "main"})):
+                (tempo / name).mkdir(parents=True)
+                state_seed.seed_task(tempo, name, st)
         wt = tempo / "worktrees"
         # another task (T-001-2) shares T-001's prefix: its worktree is never touched
-        self.wt = {"wo": wt / "T-001-s1-wo-01", "int": wt / "T-001-int", "other": wt / "T-001-2-wo-01"}
-        self.git(self.repo, "worktree", "add", "-q", str(self.wt["wo"]), "tempo/PD-1-s1-wo-01")
-        self.git(self.repo, "worktree", "add", "-q", str(self.wt["int"]), "feat/PD-1")
-        self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/PD-2-wo-01", str(self.wt["other"]), "main")
-        (self.wt["int"] / "node_modules").mkdir()  # an ignored link or copy setup made
-        (self.wt["int"] / "node_modules" / "x.js").write_text("x")
+        cls._wt = {"wo": wt / "T-001-s1-wo-01", "int": wt / "T-001-int", "other": wt / "T-001-2-wo-01"}
+        cls._git_cmd(repo, "worktree", "add", "-q", str(cls._wt["wo"]), "tempo/PD-1-s1-wo-01")
+        cls._git_cmd(repo, "worktree", "add", "-q", str(cls._wt["int"]), "feat/PD-1")
+        cls._git_cmd(repo, "worktree", "add", "-q", "-b", "tempo/PD-2-wo-01", str(cls._wt["other"]), "main")
+        (cls._wt["int"] / "node_modules").mkdir()  # an ignored link or copy setup made
+        (cls._wt["int"] / "node_modules" / "x.js").write_text("x")
+        shutil.copytree(cls._work, cls._snap, symlinks=True)
+
+    @staticmethod
+    def _git_cmd(cwd, *a):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    @classmethod
+    def _commit_cmd(cls, cwd, name, text):
+        (cwd / name).write_text(text)
+        cls._git_cmd(cwd, "add", name)
+        cls._git_cmd(cwd, "commit", "-q", "-m", text)
+        return cls._git_cmd(cwd, "rev-parse", "HEAD")
+
+    def setUp(self):
+        shutil.rmtree(self._work, ignore_errors=True)
+        shutil.copytree(self._snap, self._work, symlinks=True)
+        self.tmp = self._work
+        self.repo, self.origin = self.tmp / "repo", self.tmp / "origin.git"
+        cache = self.tmp / "cache"
+        state_seed.use(self, cache)
+        self.env = {**os.environ, "TEMPO_CACHE": str(cache), "STUB": str(self.tmp),
+                    "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        self.heads = dict(self._heads)
+        self.prs = [dict(p) for p in self._prs]
+        self.wt = dict(self._wt)
 
     def git(self, cwd, *a):
         return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
@@ -230,9 +283,10 @@ class Finish(unittest.TestCase):
         (self.tmp / "prs.json").write_text(json.dumps(self.prs))
 
     def finish(self, *extra, repo=None, task=None, code=0):
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "finish", "--repo", str(repo or self.repo),
-                            "--task", str(task or self.repo / ".tempo" / "T-001"), *extra], capture_output=True, text=True,
-                           env=self.env)
+        r = _inproc.run_main(tempo_branches.main, ["finish", "--repo", str(repo or self.repo),
+                                                   "--task", str(task or self.repo / ".tempo" / "T-001"), *extra],
+                             env=self.env, patches=((tempo_procs, "HOME_CACHE", Path(self.env["TEMPO_CACHE"])),),
+                             use_sys_argv=True)
         self.assertEqual(r.returncode, code, r.stderr)
         return r.stdout + r.stderr
 

@@ -20,9 +20,12 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 DOCS = HERE.parent / "skills" / "docs" / "scripts" / "tempo_docs.py"
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(SCRIPTS))
+import _inproc  # noqa: E402
 import stale_fixture  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_procs  # noqa: E402
+import tempo_stale  # noqa: E402
 import tempo_state  # noqa: E402
 
 STALE = SCRIPTS / "tempo_stale.py"
@@ -84,21 +87,43 @@ def git(repo, *a):
 
 
 class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._class_tmp = Path(tempfile.mkdtemp(prefix="tempo-stale-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._class_tmp, True)
+        cls._fx_root = cls._class_tmp / "fx"
+        cls._fx_snap = cls._class_tmp / "snap"
+        cls._fx_template = stale_fixture.build(cls._fx_root)
+        cls.addClassCleanup(stale_fixture.stop, cls._fx_root)
+        shutil.copytree(cls._fx_root, cls._fx_snap, symlinks=True)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.root = self.tmp / "fx"
-        self.fx = stale_fixture.build(self.root)
-        self.addCleanup(stale_fixture.stop, self.root)
+        self.root = self._fx_root
+        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.copytree(self._fx_snap, self.root, symlinks=True)
+        self.fx = {
+            **self._fx_template,
+            "env": dict(self._fx_template["env"]),
+            "tasks": dict(self._fx_template["tasks"]),
+        }
         state_seed.use(self, self.fx["cache"])
         self.repo = self.fx["repo"]
         self.env = {**os.environ, **self.fx["env"]}
         self.tasks = self.fx["tasks"]
 
     # ----- helpers -----
+    def _call_state_inproc(self, args):
+        r = _inproc.run_main(tempo_state.main, args, env=self.env,
+                             patches=((tempo_procs, "HOME_CACHE", Path(self.fx["cache"])),))
+        return subprocess.CompletedProcess([sys.executable, str(STATE), *map(str, args)], r.returncode, r.stdout, r.stderr)
+
     def run_cli(self, *args, env=None):
-        return subprocess.run([sys.executable, str(STALE), *map(str, args)], capture_output=True, text=True,
-                              env={**self.env, **(env or {})})
+        e = {**self.env, **(env or {})}
+        return _inproc.run_main(tempo_stale.main, args, env=e,
+                                patches=((tempo_procs, "HOME_CACHE", Path(self.fx["cache"])),
+                                         (tempo_stale, "call_state", lambda a: self._call_state_inproc(a))))
 
     def run_driven(self, hook, *args):
         (self.tmp / "driver.py").write_text(DRIVER, encoding="utf-8")
@@ -108,7 +133,8 @@ class Base(unittest.TestCase):
         return r, json.loads(log.read_text()) if log.exists() else []
 
     def state_cli(self, *args):
-        return sh(sys.executable, STATE, *args, env=self.env)
+        return _inproc.run_main(tempo_state.main, args, env=self.env,
+                                patches=((tempo_procs, "HOME_CACHE", Path(self.fx["cache"])),))
 
     def state(self, tid):
         return tempo_state.read(self.tasks[tid])

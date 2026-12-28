@@ -17,6 +17,8 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _inproc  # noqa: E402
 import tempo_ci  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
@@ -161,8 +163,7 @@ class StubBase(unittest.TestCase):
         (self.tmp / name).write_text(data if isinstance(data, str) else json.dumps(data))
 
     def ci(self, *args, code=0):
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), *map(str, args), "--pr", "7", "--repo", str(self.tmp)],
-                           capture_output=True, text=True, env=self.env, timeout=60)
+        r = _inproc.run_main(tempo_ci.main, [*map(str, args), "--pr", "7", "--repo", str(self.tmp)], env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 

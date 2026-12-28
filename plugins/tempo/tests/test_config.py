@@ -24,6 +24,13 @@ from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
 STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(CONFIG / "scripts"))
+import _inproc  # noqa: E402
+try:
+    import tempo_config as _TC  # noqa: E402
+except ImportError:
+    _TC = None
 
 
 def _runner():
@@ -100,8 +107,12 @@ class StateDb(unittest.TestCase):
         self.env.pop("TEMPO_TEST_STATE_VAR", None)
 
     def cfg(self, *args, code=0, repo=None):
-        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo or self.repo),
-                            *map(str, args)], capture_output=True, text=True, env=self.env)
+        argv = ["--repo", str(repo or self.repo), *map(str, args)]
+        if _TC is not None:
+            r = _inproc.run_main(_TC.main, argv, env=self.env)
+        else:
+            r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                               capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         self.assertNotIn("hunter2", r.stdout + r.stderr)
         return r.stdout
@@ -288,8 +299,12 @@ class Config(unittest.TestCase):
         (self.repo / ".tempo" / "config.yaml").write_text(text)
 
     def cfg(self, *args, code=0):
-        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo),
-                            *map(str, args)], capture_output=True, text=True, env=self.env)
+        argv = ["--repo", str(self.repo), *map(str, args)]
+        if _TC is not None:
+            r = _inproc.run_main(_TC.main, argv, env=self.env)
+        else:
+            r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                               capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
@@ -1656,11 +1671,15 @@ class Notify(unittest.TestCase):
         (self.repo / ".tempo" / name).write_text(text)
 
     def run_cfg(self, *args, env=None, repo=True, cwd=None):
-        cmd = [*RUN, str(CONFIG / "scripts" / "tempo_config.py")]
+        argv = []
         if repo:
-            cmd += ["--repo", str(self.repo)]
-        return subprocess.run([*cmd, *map(str, args)], capture_output=True, text=True,
-                              env={**self.env, **(env or {})}, cwd=cwd)
+            argv += ["--repo", str(self.repo)]
+        argv += [*map(str, args)]
+        e = {**self.env, **(env or {})}
+        if _TC is not None:
+            return _inproc.run_main(_TC.main, argv, env=e, cwd=cwd)
+        return subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                              capture_output=True, text=True, env=e, cwd=cwd)
 
     def ok(self, *args, **kw):
         r = self.run_cfg(*args, **kw)

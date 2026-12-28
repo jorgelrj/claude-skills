@@ -18,6 +18,10 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "docs" / "scripts" / "tempo_docs.py"
 TEMPLATES = SCRIPT.parents[1] / "templates"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SCRIPT.parent))
+import _inproc  # noqa: E402
+import tempo_docs  # noqa: E402
 
 
 class Repo(unittest.TestCase):
@@ -54,8 +58,8 @@ class Repo(unittest.TestCase):
         return (self.repo / path).read_text(encoding="utf-8")
 
     def run_docs(self, *args, code=0, env=None):
-        r = subprocess.run([sys.executable, str(SCRIPT), *args, "--repo", str(self.repo)], capture_output=True,
-                           text=True, encoding="utf-8", env={**os.environ, **(env or {})})
+        e = {**os.environ, **(env or {})}
+        r = _inproc.run_main(tempo_docs.main, [*args, "--repo", str(self.repo)], env=e)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 

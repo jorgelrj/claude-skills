@@ -36,6 +36,7 @@ import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_state  # noqa: E402
+import _inproc  # noqa: E402
 import state_seed  # noqa: E402
 
 UNSET = ("TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME", "TEMPO_PYTHON_SWITCH", "GIT_DIR", "GIT_COMMON_DIR",
@@ -71,10 +72,11 @@ def listing(folder):
 
 def db(case, *args, code=0):
     """`tempo_state.py db ...` as a person runs it; what it prints."""
-    r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "db", *map(str, args)], cwd=str(case.tmp),
-                       capture_output=True, text=True, timeout=120)
-    case.assertEqual(r.returncode, code, r.stdout + r.stderr)
-    return r.stdout + r.stderr
+    patches = ((tempo_procs, "HOME_CACHE", Path(os.environ["TEMPO_CACHE"])),) if "TEMPO_CACHE" in os.environ else ()
+    r = _inproc.run_main(tempo_state.main, ["db", *map(str, args)], cwd=case.tmp, patches=patches)
+    out = r.stdout + r.stderr
+    case.assertEqual(r.returncode, code, out)
+    return out
 
 
 @contextlib.contextmanager
@@ -89,6 +91,14 @@ def other_process(*words):
 
 
 class Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-store-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._git_tpl = cls._cls_tmp / "repo-tpl"
+        cls._git_tpl.mkdir()
+        git(cls._git_tpl, "init", "-q")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-store-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -108,8 +118,7 @@ class Case(unittest.TestCase):
 
     def checkout(self, name, remote=None):
         folder = self.tmp / name
-        folder.mkdir(parents=True)
-        git(folder, "init", "-q")
+        shutil.copytree(self._git_tpl, folder)
         if remote:
             git(folder, "remote", "add", "origin", remote)
         return folder

@@ -1,6 +1,7 @@
 """Tests for tempo_integrate.py: the simple integrate runs what the agent would, and hands over everything else."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,25 +29,58 @@ else:
 
 
 class Integrate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-integrate-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._work = cls._cls_tmp / "work"
+        cls._snap = cls._cls_tmp / "snap"
+        cls._work.mkdir()
+        repo = cls._work / "repo"
+        repo.mkdir()
+        d = repo / ".tempo" / "T-1"
+        with state_seed._in(cls._work / "cache"):
+            state_seed.seed_task(d.parent, d.name, {})
+        (cls._work / "cfg.py").write_text(CFG)
+        (cls._work / "cfg.json").write_text(json.dumps({
+            "commands": {"test_one": "grep -rq ok {pattern}", "build": "test -f src/a.txt", "lint": "true",
+                         "test": "grep -rq ok tests"},
+            "bars": "BARS: NARROW  WHY: routine change"}))
+        cls._git_cmd(repo, "init", "-q", "-b", "main")
+        cls._git_cmd(repo, "config", "user.email", "t@example.test")
+        cls._git_cmd(repo, "config", "user.name", "t")
+        (repo / ".git/info/exclude").write_text(".tempo/\n")
+        cls._base = cls._commit_cmd(repo, {"package.json": "{}", "src/a.txt": "1", "tests/a.test.txt": "ok", "tests/b.test.txt": "ok"})
+        cls._git_cmd(repo, "checkout", "-q", "-b", "wo-1")
+        cls._tip = cls._commit_cmd(repo, {"src/a.txt": "2"})
+        cls._git_cmd(repo, "checkout", "-q", "main")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "wo-01.md").write_text("# Work Order\n\n## 5 Verification\n- `grep -rq ok tests/a.test.txt` passes.\n- LIVE AC-1: CLI x\n\n## 6 Stop conditions\n- x\n")
+        shutil.copytree(cls._work, cls._snap, symlinks=True)
+
+    @staticmethod
+    def _git_cmd(repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    @classmethod
+    def _commit_cmd(cls, repo, files):
+        for name, text in files.items():
+            p = repo / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+            cls._git_cmd(repo, "add", name)
+        cls._git_cmd(repo, "commit", "-q", "-m", "x")
+        return cls._git_cmd(repo, "rev-parse", "HEAD")
+
     def setUp(self):
-        t = tempfile.TemporaryDirectory()
-        self.addCleanup(t.cleanup)
-        self.tmp = Path(t.name).resolve()
+        shutil.rmtree(self._work, ignore_errors=True)
+        shutil.copytree(self._snap, self._work, symlinks=True)
+        self.tmp = self._work
         self.repo, self.wt = self.tmp / "repo", self.tmp / "T-1-int"
         self.d = self.repo / ".tempo" / "T-1"
         state_seed.use(self, self.tmp / "cache")
-        state_seed.seed_task(self.d.parent, self.d.name, {})
-        (self.tmp / "cfg.py").write_text(CFG)
-        self.config(bars="BARS: NARROW  WHY: routine change")
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@example.test")
-        self.git("config", "user.name", "t")
-        (self.repo / ".git/info/exclude").write_text(".tempo/\n")
-        self.base = self.commit({"package.json": "{}", "src/a.txt": "1", "tests/a.test.txt": "ok", "tests/b.test.txt": "ok"})
-        self.git("checkout", "-q", "-b", "wo-1")
-        self.tip = self.commit({"src/a.txt": "2"})
-        self.git("checkout", "-q", "main")
-        self.order(1, "- `grep -rq ok tests/a.test.txt` passes.", "- LIVE AC-1: CLI x")
+        self.base = self._base
+        self.tip = self._tip
 
     def config(self, commands=None, **printed):
         base = {"test_one": "grep -rq ok {pattern}", "build": "test -f src/a.txt", "lint": "true", "test": "grep -rq ok tests"}

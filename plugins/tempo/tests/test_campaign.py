@@ -180,14 +180,23 @@ def edge(a, b, kind="after-pr", source="explicit", reason=None):
 
 
 class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-campaign-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._git_tpl = cls._cls_tmp / "repo-tpl"
+        cls._git_tpl.mkdir()
+        subprocess.run(["git", "init", "-q", str(cls._git_tpl)], check=True)
+        cls._fake_py = cls._cls_tmp / "fake_fleet.py"
+        cls._fake_py.write_text(FAKE_FLEET.replace("#!PY", "#!" + PY, 1).replace("@SCRIPTS@", repr(str(SCRIPTS)), 1))
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-campaign-test-")).resolve()
         state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.repo = self.tmp / "repo"
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
-        self.fake_py = self.tmp / "fake_fleet.py"
-        self.fake_py.write_text(FAKE_FLEET.replace("#!PY", "#!" + PY, 1).replace("@SCRIPTS@", repr(str(SCRIPTS)), 1))
+        shutil.copytree(self._git_tpl, self.repo)
+        self.fake_py = self._fake_py
         self.state_file = self.tmp / "fleet-state.json"
         self.machine_file = self.tmp / "machine.json"
         self.set_machine()

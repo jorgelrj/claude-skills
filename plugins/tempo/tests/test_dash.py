@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _inproc  # noqa: E402
 import notify_standin
 import state_seed
 import tempo_state  # noqa: E402
@@ -41,9 +42,13 @@ def tearDownModule():
 
 
 def script(name, *args, cache, **env):
-    """Run one of the scripts as a subprocess, on a temp cache and with no owning session."""
+    """Run one of the scripts on a temp cache and with no owning session."""
+    e = {**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env}
+    if name == "tempo_state.py":
+        return _inproc.run_main(tempo_state.main, [*map(str, args)], env=e,
+                                patches=((tempo_procs, "HOME_CACHE", Path(cache)),))
     return subprocess.run([sys.executable, str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True,
-                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env})
+                          env=e)
 
 
 def make_task(d, status="RUNNING", **extra):

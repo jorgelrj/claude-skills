@@ -25,6 +25,7 @@ import test_fleet  # noqa: E402
 import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _inproc  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -57,7 +58,7 @@ class FleetScope(test_fleet.Base):
     # ---- helpers
     def git_repo(self, name):
         d = self.tmp / name
-        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        shutil.copytree(self._git_tpl, d)
         return d
 
     def git(self, repo, *args):
@@ -71,8 +72,13 @@ class FleetScope(test_fleet.Base):
         return e
 
     def run_from(self, folder, script, *args, sid="X", code=0, **env):
-        r = subprocess.run([PY, str(script), *map(str, args)], capture_output=True, text=True, cwd=folder,
-                           timeout=120, env=self.session_env(sid, **env))
+        e = self.session_env(sid, **env)
+        if script == FLEET and "PYTHONPATH" not in env:
+            r = _inproc.run_main(tempo_fleet.main, [*map(str, args)], env=e, cwd=folder,
+                                 patches=((test_fleet.tempo_procs, "HOME_CACHE", Path(e["TEMPO_CACHE"])),))
+        else:
+            r = subprocess.run([PY, str(script), *map(str, args)], capture_output=True, text=True, cwd=folder,
+                               timeout=120, env=e)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r
 

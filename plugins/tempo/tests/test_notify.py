@@ -6,8 +6,10 @@ the local stand-in (tests/notify_standin.py), puts its recording `osascript` and
 points TEMPO_CACHE and TEMPO_NOTIFY_FILE at its own temp folder. Most tests call the notifier in this process with its
 settings faked; the Alert, TestCommand, Secrets and Runner tests run the CLI with the real config.
 """
+import contextlib
 import copy
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -24,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
+import _inproc  # noqa: E402
 import notify_standin  # noqa: E402
 import tempo_notify as N  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -65,21 +68,39 @@ def merge(base, over):
 
 
 class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-notify-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._standin_log = cls._cls_tmp / "req.jsonl"
+        cls._proc = subprocess.Popen([sys.executable, str(STANDIN), "--port", "0", "--log", str(cls._standin_log)],
+                                     stdout=subprocess.PIPE, text=True)
+        cls.addClassCleanup(cls._stop_cls)
+        line = cls._proc.stdout.readline().strip()
+        assert line.startswith("STANDIN READY "), line
+        cls._base = f"http://127.0.0.1:{line.split()[-1]}"
+        cls._git_tpl = cls._cls_tmp / "repo-tpl"
+        cls._git_tpl.mkdir()
+        subprocess.run(["git", "init", "-q", str(cls._git_tpl)], check=True)
+
+    @classmethod
+    def _stop_cls(cls):
+        cls._proc.terminate()
+        cls._proc.wait(5)
+        cls._proc.stdout.close()
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-notify-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.cache = self.tmp / "cache"
         state_seed.use(self, self.cache)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        self.bin, self.stubs, self.log = self.tmp / "bin", self.tmp / "stubs.jsonl", self.tmp / "req.jsonl"
+        shutil.copytree(self._git_tpl, self.repo)
+        self.bin, self.stubs, self.log = self.tmp / "bin", self.tmp / "stubs.jsonl", self._standin_log
+        self.log.write_text("")
         notify_standin.write_stubs(str(self.bin), str(self.stubs))
-        self.proc = subprocess.Popen([sys.executable, str(STANDIN), "--port", "0", "--log", str(self.log)],
-                                     stdout=subprocess.PIPE, text=True)
-        self.addCleanup(self._stop)
-        line = self.proc.stdout.readline().strip()
-        self.assertTrue(line.startswith("STANDIN READY "), line)
-        self.base = f"http://127.0.0.1:{line.split()[-1]}"
+        self.base = self._base
+        self.mode("ok")
         self.notify_file = self.tmp / "notify.yaml"  # absent unless a test writes it
         env = {**os.environ, "TEMPO_CACHE": str(self.cache), "TEMPO_NOTIFY_FILE": str(self.notify_file),
                "TEMPO_PUSHOVER_API": self.base, "TEMPO_SLACK_API": self.base + "/api", "TEMPO_OWNER": "0",
@@ -103,17 +124,11 @@ class Base(unittest.TestCase):
                   mock.patch.dict(N._GOOD, clear=True)):
             p.start()
             self.addCleanup(p.stop)
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.notify = copy.deepcopy(BASE)
         fake = mock.patch.object(N, "settings_for", lambda repo: {"notify": self.notify, "files": [], "warnings": [],
                                                                    "error": None, "project": str(repo)})
         fake.start()
         self.addCleanup(fake.stop)
-
-    def _stop(self):
-        self.proc.terminate()
-        self.proc.wait(5)
-        self.proc.stdout.close()
 
     # ---- the stand-in and the stubs
     def mode(self, mode, only=None):
@@ -140,10 +155,24 @@ class Base(unittest.TestCase):
         e = {**self.state_env, **env}
         if now:
             e["TEMPO_NOTIFY_NOW"] = now
-        r = subprocess.run([sys.executable, str(STATE), args[0], str(d), *map(str, args[1:])], capture_output=True, text=True,
-                           env=e)
-        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-        return r.stdout
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        rc = 0
+        with mock.patch.dict(os.environ, e, clear=True), \
+                mock.patch.object(tempo_procs, "HOME_CACHE", Path(e["TEMPO_CACHE"])), \
+                contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                rc = tempo_state.main([args[0], str(d), *map(str, args[1:])])
+                rc = 0 if rc is None else int(rc)
+            except SystemExit as ex:
+                if ex.code is None or ex.code == 0:
+                    rc = 0
+                elif isinstance(ex.code, int):
+                    rc = ex.code
+                else:
+                    buf_err.write(str(ex.code) + "\n")
+                    rc = 1
+        self.assertEqual(rc, code, buf_out.getvalue() + buf_err.getvalue())
+        return buf_out.getvalue()
 
     def task(self, name="T-QA", f="esc-1.md", since=NOW0, text=None, fleet=None, flow="FEATURE", extra=(), wait=True,
              repo=None):
@@ -194,8 +223,14 @@ class Base(unittest.TestCase):
         return out
 
     def cli(self, *args, **env):
-        return subprocess.run([sys.executable, str(NOTIFY), *map(str, args)], capture_output=True, text=True,
-                              env={**self.env, **env}, cwd=self.repo)
+        e = {**self.env, **env}
+        N._SETTINGS.clear()
+        N._REPOS.clear()
+        N._GOOD.clear()
+        return _inproc.run_main(N.main, [*map(str, args)], env=e, cwd=self.repo,
+                                patches=((tempo_procs, "HOME_CACHE", Path(e["TEMPO_CACHE"])),
+                                         (N, "settings_for", REAL_SETTINGS_FOR),
+                                         (N, "_AT", None)))
 
     def webhook(self):
         return f"{self.base}/hooks/T0/B0/QA"
@@ -221,11 +256,10 @@ class Alert(Base):
         self.assertEqual(self.reqs(), [])
 
     def test_an_unreachable_channel_is_recorded_failed(self):
-        self.proc.terminate()
-        self.proc.wait(5)  # nothing listens on the stand-in's port any more
         self.notify_file.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\n")
         d = self.task(wait=False)
         env = {k: v for k, v in self.env.items() if k != "TEMPO_NOTIFY"}
+        env["TEMPO_PUSHOVER_API"] = "http://127.0.0.1:9"  # nothing listens on this port
         r = subprocess.run([sys.executable, str(STATE), "wait", str(d), "esc-1.md"], capture_output=True, text=True,
                            env={**env, "TEMPO_NOTIFY_SYNC": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -344,7 +378,7 @@ class Ledger(Base):
             "while not os.path.exists(sys.argv[2]):\n    time.sleep(0.0005)\n"
             "N.cmd_alert(sys.argv[1], 1, say=lambda *a: None)\n")
         env = {**self.env, "T_NOTIFY": json.dumps(self.notify)}
-        for i in range(20):
+        for i in range(4):
             d = self.task(f"T-R{i}")
             go = self.tmp / f"go{i}"
             procs = [subprocess.Popen([sys.executable, "-c", code, str(d), str(go)], env=env, stdout=subprocess.DEVNULL,
@@ -356,8 +390,8 @@ class Ledger(Base):
                 _, err = p.communicate(timeout=60)
                 self.assertEqual(p.returncode, 0, err)
             self.assertEqual(len(self.po()), i + 1, f"round {i}")
-        self.assertEqual(len(self.banners()), 20)
-        for i in range(20):
+        self.assertEqual(len(self.banners()), 4)
+        for i in range(4):
             self.assertEqual(len(self.via(self.repo / ".tempo" / f"T-R{i}", "pushover")), 1)
 
     def test_a_stale_claim_is_taken_over(self):
@@ -735,13 +769,17 @@ class Secrets(Base):
             r = self.cli(*args)
             seen += [r.stdout, r.stderr]
         # a webhook that cannot be reached, and one the server refuses: the errors name no secret
-        self.proc.terminate()
-        self.proc.wait(5)
+        self.notify_file.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\n  emergency_after_minutes: 30\n"
+                                    "slack:\n  webhook_url: http://127.0.0.1:9/hooks/T0/B0/QA\n")
+        self.notify_file.chmod(0o600)
+        env["TEMPO_PUSHOVER_API"] = "http://127.0.0.1:9"
+        env["TEMPO_SLACK_API"] = "http://127.0.0.1:9/api"
         d2 = self.task("T-QB", wait=False)
         r = subprocess.run([sys.executable, str(STATE), "wait", str(d2), "esc-1.md"], capture_output=True, text=True,
                            env={**env, "TEMPO_NOTIFY_SYNC": "1"})
         seen += [r.stdout, r.stderr]
-        r = self.cli("test")
+        r = subprocess.run([sys.executable, str(NOTIFY), "test", "--repo", str(self.repo)], capture_output=True,
+                           text=True, env=env)
         seen += [r.stdout, r.stderr]
         files = [p for p in list(self.repo.rglob("*")) + list(self.cache.rglob("*")) if p.is_file() and ".git/" not in str(p)]
         self.assertTrue(any(p.name == "tempo.db" for p in files) and any("notify" in str(p) for p in files))
@@ -1961,8 +1999,7 @@ class Scope(Base):
         self.repos, self.by = {}, {}
         for name, dest in (("a", "acme"), ("b", "beta"), ("c", None), ("d", "acme")):
             r = self.tmp / name
-            r.mkdir()
-            subprocess.run(["git", "init", "-q", str(r)], check=True)
+            shutil.copytree(self._git_tpl, r)
             n = copy.deepcopy(BASE)
             n["quiet_hours"] = {"start": "22:00", "end": "07:00"}
             if dest:

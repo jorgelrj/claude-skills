@@ -38,6 +38,7 @@ import tempo_procs  # noqa: E402
 from test_campaign import hand_session, no_environment, worker_args  # noqa: E402
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _inproc  # noqa: E402
 import state_seed  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -325,36 +326,49 @@ NO_WATCHER = ("NOTIFY: no fleet watcher runs: start it now with the Monitor tool
 
 
 class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._cls_tmp = Path(tempfile.mkdtemp(prefix="tempo-fleet-cls-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls._cls_tmp, True)
+        cls._git_tpl = cls._cls_tmp / "repo-tpl"
+        cls._git_tpl.mkdir()
+        subprocess.run(["git", "init", "-q", str(cls._git_tpl)], check=True)
+        cls._bin = cls._cls_tmp / "bin"
+        cls._bin.mkdir()
+        for name, body in (("hc", HC), ("herdr-app", HERDR), ("tmux", TMUX), ("claude", CLAUDE), ("gh", GH),
+                           ("osascript", NOTIFY), ("notify-send", NOTIFY)):
+            p = cls._bin / name
+            p.write_text(body.replace("#!PY", "#!" + PY, 1))
+            p.chmod(0o755)
+        # a guard behind the recording stubs: it records a banner call that got past them and never displays one
+        cls._guard = cls._cls_tmp / "guard"
+        cls._guard.mkdir()
+        for name in ("osascript", "notify-send"):
+            g = cls._guard / name
+            g.write_text("#!" + PY + "\nimport json, os, sys\n"
+                         f"open(os.environ['TEMPO_GUARD_LOG'], 'a').write(json.dumps([{name!r}] + sys.argv[1:]) + '\\n')\n")
+            g.chmod(0o755)
+
     def setUp(self):
+        if not hasattr(type(self), "_bin"):
+            type(self).setUpClass()
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-fleet-test-")).resolve()
         state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.fake = self.tmp / "fake"
-        self.bin = self.tmp / "bin"
+        self.bin = self._bin
         self.fake.mkdir()
-        self.bin.mkdir()
-        for name, body in (("hc", HC), ("herdr-app", HERDR), ("tmux", TMUX), ("claude", CLAUDE), ("gh", GH),
-                           ("osascript", NOTIFY), ("notify-send", NOTIFY)):
-            p = self.bin / name
-            p.write_text(body.replace("#!PY", "#!" + PY, 1))
-            p.chmod(0o755)
         self.repo = self.tmp / "repo"
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        shutil.copytree(self._git_tpl, self.repo)
         # no folder holding a real hc or herdr-app is on the tests' PATH: no test can reach a real terminal or window
         real = [x for x in os.environ["PATH"].split(os.pathsep)
                 if x and not any(os.path.exists(os.path.join(x, n)) for n in ("hc", "herdr-app"))]
-        # a guard behind the recording stubs: it records a banner call that got past them and never displays one
-        self.guard = self.tmp / "guard"
-        self.guard.mkdir()
-        for name in ("osascript", "notify-send"):
-            g = self.guard / name
-            g.write_text("#!" + PY + "\nimport json, os, sys\n"
-                         f"open({str(self.tmp / 'guard.txt')!r}, 'a').write(json.dumps([{name!r}] + sys.argv[1:]) + '\\n')\n")
-            g.chmod(0o755)
+        self.guard = self._guard
         path = os.pathsep.join([str(self.bin), str(self.guard), *real])
         for n in ("hc", "herdr-app"):
             self.assertEqual(shutil.which(n, path=path), str(self.bin / n))
         self.env = {**os.environ, "PATH": path, "FAKE": str(self.fake),
+                    "TEMPO_GUARD_LOG": str(self.tmp / "guard.txt"),
                     "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", "TEMPO_CLAIM": "0",
                     "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
                     "TEMPO_NOTIFY_FILE": str(self.tmp / "notify.yaml"), "TEMPO_PUSHOVER_API": "http://127.0.0.1:9",
@@ -420,19 +434,38 @@ class Base(unittest.TestCase):
                     pass
 
     def fleet(self, *args, code=0):
-        r = subprocess.run([PY, str(SCRIPTS / "tempo_fleet.py"), *map(str, args)], capture_output=True, text=True,
-                           env=self.env, timeout=120)
-        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-        return r.stdout + r.stderr
+        r = _inproc.run_main(tempo_fleet.main, [*map(str, args)], env=self.env,
+                             patches=((tempo_procs, "HOME_CACHE", Path(self.env["TEMPO_CACHE"])),))
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, code, out)
+        return out
 
     def state(self, *args, fleet=None):
         env = {**self.env, "TEMPO_NOTIFY": "0"}  # the worker's `wait` starts no notifier of its own
         if fleet:
             env["TEMPO_FLEET"] = fleet
-        r = subprocess.run([PY, str(SCRIPTS / "tempo_state.py"), *map(str, args)], capture_output=True, text=True,
-                           env=env, cwd=self.repo)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return r.stdout
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        rc = 0
+        old_cwd = os.getcwd()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(tempo_procs, "HOME_CACHE", Path(env["TEMPO_CACHE"])), \
+                contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                os.chdir(self.repo)
+                rc = tempo_state.main([*map(str, args)])
+                rc = 0 if rc is None else int(rc)
+            except SystemExit as ex:
+                if ex.code is None or ex.code == 0:
+                    rc = 0
+                elif isinstance(ex.code, int):
+                    rc = ex.code
+                else:
+                    buf_err.write(str(ex.code) + "\n")
+                    rc = 1
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc, 0, buf_out.getvalue() + buf_err.getvalue())
+        return buf_out.getvalue()
 
     def task(self, key, tid="T-001"):
         """Act as the worker's session: claim and init a task folder the way the orchestrator does."""
