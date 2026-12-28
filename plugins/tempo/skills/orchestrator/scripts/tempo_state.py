@@ -1008,6 +1008,55 @@ SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
     Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
 
 
+# A guard process that Claude Code ended at its time limit: the call ran with no check, and only the transcript says so
+# (an entry whose attachment has the type hook_cancelled, timedOut and the hook's command).
+GUARD_COMMAND = re.compile(r"hooks[/\\]guard_(?:bash|write|push|spawn)\.py")
+
+
+def unchecked_calls(session):
+    """How many tool calls of the Claude Code session `session` ran with a TEMPO guard cancelled for taking too long, by
+    its transcript and those of its subagents. What cannot be read, or has another form, counts as none."""
+    projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    calls = set()
+    for path in (*projects.glob(f"*/{session}.jsonl"), *projects.glob(f"*/{session}/subagents/**/*.jsonl")):
+        try:
+            with open(path, "rb") as f:
+                for line in f:
+                    if b'"hook_cancelled"' not in line:  # a transcript holds tens of MB: parse only what may count
+                        continue
+                    try:
+                        a = json.loads(line)["attachment"]
+                        if a["type"] == "hook_cancelled" and a["timedOut"] is True and GUARD_COMMAND.search(a["command"]):
+                            calls.add(a["toolUseID"])
+                    except (ValueError, KeyError, TypeError):
+                        pass
+        except OSError:
+            pass
+    return len(calls)
+
+
+def say_guards_off():
+    """Once per session, one line on stderr when commands or edits of it ran unchecked. It never fails the command it
+    follows."""
+    try:
+        session = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            return
+        mark = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo") / "guards-off" / session
+        if mark.exists():
+            return
+        count = unchecked_calls(session)
+        if not count:
+            return
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        print(f"GUARDS OFF: {count} {'command or edit' if count == 1 else 'commands or edits'} of this session ran "
+              "unchecked, because a TEMPO guard took longer than its time limit and Claude Code ran the call without it.",
+              file=sys.stderr)
+    except Exception:
+        pass
+
+
 def section(text, n):
     """The body of the `## <n> ...` section of a document, or ''."""
     m = re.search(rf"^##\s+{n}\s+.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
@@ -3139,10 +3188,10 @@ def short_waits(until=None):
         tempo_db.open_backend.__defaults__ = before
 
 
-def hook_dirs(owner, raw):
+def hook_dirs(owner, raw, limit=None):
     """For a hook, at the point where it needs the store: the task folders of the session with pid `owner`, or None when
     no store was ever made, so there is nothing to read; that needs no SQLite. On a Python that may not open the store
-    the hook runs again on the recorded one, with its input `raw`, and Reran is raised. Raises StoreError when what the
+    the hook runs again on the recorded one, with its input `raw` and `limit` seconds (None: tempo_python.HOOK_S), and Reran is raised. Raises StoreError when what the
     session has cannot be told. It imports nothing and writes no task row."""
     path = Path(tempo_db.location()["location"]).expanduser()
     if not os.path.lexists(path) and not tempo_db._is_named(path):
@@ -3152,7 +3201,7 @@ def hook_dirs(owner, raw):
         return None
     import tempo_python
     if not tempo_python.fixed():
-        code = tempo_python.rerun_hook(raw)
+        code = tempo_python.rerun_hook(raw, limit)
         if code is None:
             raise StoreError(f"{sys.executable} may not open the store, and no fixed Python that answers is recorded")
         raise Reran(code)
@@ -5385,13 +5434,18 @@ def _run(argv, importing):
             sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
         print(state_line(d, st))
         print_pause_line(d, st)
+        if importing:
+            say_guards_off()
         return 0
 
     for _ in range(TRIES):
         try:
-            return _command(a, d)
+            code = _command(a, d)
         except ChangedMeanwhile:
-            pass
+            continue
+        if importing and (a.cmd == "set" and a.stage or a.cmd == "log" and a.to):
+            say_guards_off()
+        return code
     print(f"REFUSED: {d.as_posix()}: the task changed each time this command read what it needs, {TRIES} times; run it "
           "again", file=sys.stderr)
     return 5

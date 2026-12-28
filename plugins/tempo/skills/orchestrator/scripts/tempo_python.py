@@ -328,14 +328,23 @@ def switch(search=True, required=True):
     return False
 
 
-def rerun_hook(raw):
+_no_rerun = set()  # the runs again that failed in this process: a second check of one hook does not pay for one twice
+
+
+def rerun_hook(raw, limit=None):
     """Run this hook's own file again on the recorded Python, with `raw` as its stdin, and print what it printed.
-    Returns its exit code, or None when no recorded Python works. It never searches and takes 2.5 s at most."""
+    Returns its exit code, or None when no recorded Python works. It never searches and takes `limit` seconds at most
+    (HOOK_S by default)."""
     known = record()
     if os.environ.get(MARK) or not known or not os.path.isfile(known["path"]):
         return None
-    end = time.monotonic() + HOOK_S
-    if not _is_fixed(_ask(known["path"], HOOK_S)):
+    limit = limit or HOOK_S
+    tried = (known["path"], os.path.abspath(sys.argv[0]), raw)
+    if tried in _no_rerun:
+        return None
+    end = time.monotonic() + limit
+    if not _is_fixed(_ask(known["path"], min(limit, PROBE_S))):
+        _no_rerun.add(tried)
         return None
     env = {**os.environ, MARK: "2:"}
     env.pop("__PYVENV_LAUNCHER__", None)
@@ -344,6 +353,7 @@ def rerun_hook(raw):
                            text=True, encoding="utf-8", errors="replace", env=env,
                            timeout=max(end - time.monotonic(), 0.1))
     except (OSError, subprocess.SubprocessError):
+        _no_rerun.add(tried)
         return None
     sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
