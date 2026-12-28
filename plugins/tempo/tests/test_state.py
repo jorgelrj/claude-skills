@@ -512,7 +512,8 @@ class Critical(Base):
 
 class Watch(Base):
     def watch(self, out, idle, *extra, **kw):
-        return subprocess.Popen(self.cmd("watch", "--file", out, "--idle", idle, "--poll", "0.2", *extra), stdout=subprocess.PIPE,
+        return subprocess.Popen(self.cmd("watch", "--file", out, "--idle", idle, "--poll", "0.2", "--grace", "0.5",
+                                         *extra), stdout=subprocess.PIPE,
                                 text=True, env=self.env, **kw)
 
     def test_done_when_the_agent_is_off_the_in_flight_list(self):
@@ -567,6 +568,56 @@ class Watch(Base):
             out.write_text(out.read_text() + "x")
             self.assertIsNone(p.poll())
         self.assertIn("STALL:", p.communicate(timeout=10)[0])  # then it goes quiet
+
+    def test_it_neither_speaks_nor_ends_while_a_question_is_open(self):
+        """#345: the watcher's end woke the session, whose next words wrote over the open question."""
+        self.init()
+        a, b = self.tmp / "a.output", self.tmp / "b.output"
+        a.write_text("x")
+        b.write_text("x")
+        (self.d / "esc-1.md").write_text("# Escalation\n")
+        self.state("agent", "start", "a1", "--label", "scout-A", "--output", "a.md")
+        done = self.watch(a, 30, "--agent", "a1", "--grace", "2")
+        stall, gone = self.watch(a, 1), self.watch(b, 30)
+        for p in (done, stall, gone):
+            self.addCleanup(p.communicate)
+            self.addCleanup(p.kill)
+        time.sleep(0.6)
+        self.state("agent", "done", "a1")
+        time.sleep(0.6)
+        self.state("wait", "esc-1.md")  # inside the grace of the DONE
+        b.unlink()
+        time.sleep(3)
+        self.assertEqual([p.poll() for p in (done, stall, gone)], [None] * 3)
+        self.state("wait", "--clear")
+        self.assertEqual(done.communicate(timeout=10)[0], f"DONE: {a}\n")
+        self.assertEqual(gone.communicate(timeout=10)[0], f"GONE: {b}\n")
+        self.assertIn("STALL:", stall.communicate(timeout=10)[0])
+
+    def test_it_ends_without_a_word_with_its_claude_process_or_its_task(self):
+        self.init()
+        out = self.tmp / "agent.output"
+        out.write_text("x")
+        claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(claude.wait)
+        self.addCleanup(claude.kill)
+        self.state("wait", "esc-1.md")  # a wait alone would keep it for days
+
+        def crash():
+            claude.kill()
+            claude.wait()
+
+        for pid, change in ((claude.pid, crash), (os.getpid(), lambda: self.state("set", "--status", "ABORTED"))):
+            with self.subTest(pid):
+                steps = [change]
+                clock = mock.Mock(wraps=time)
+                clock.sleep.side_effect = lambda _s: steps.pop()()  # an empty list: it did not end at the next look
+                said = io.StringIO()
+                with mock.patch.object(tempo_state, "time", clock), contextlib.redirect_stdout(said), \
+                        mock.patch.object(tempo_state.tempo_procs, "find_owner", lambda: pid):
+                    self.assertEqual(tempo_state.watch(self.d, [(str(out), None)], 900, 30), 0)
+                self.assertEqual((said.getvalue(), steps), ("", []))
+
 
 class Ship(Base):
     def test_pr_on_an_empty_log_and_after_a_logged_ship(self):
@@ -702,6 +753,17 @@ class Waiting(Base):
         subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, check=True,
                        env={**self.env, "TEMPO_NOTIFY_NOW": "2026-12-18 23:10"})
         self.assertEqual(self.json()["waiting_since"], "2026-12-18 23:10")
+
+    def test_a_refused_answer_asks_the_same_question_again(self):
+        self.init()
+        self.state("wait", "esc-1.md", "--kind", "external")
+        self.state("wait", "esc-1.md", "--refused", "only \x1b\x07your\n own word counts")
+        st = self.json()
+        self.assertEqual((st["wait_seq"], st["wait_kind"], st["refused"], st["waiting"]),
+                         (2, "external", "only your own word counts", "esc-1.md"))
+        self.state("wait", "--refused", "why", code=1)  # names no question
+        self.state("wait", "--clear")
+        self.assertNotIn("refused", self.json())
 
     def test_autopilot_never_accepts_an_ask(self):
         self.init("--autopilot")

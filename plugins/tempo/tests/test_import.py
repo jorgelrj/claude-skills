@@ -438,6 +438,29 @@ class Tasks(Case):
         self.session(self.ended_pid(), [data / "T-001"])
         return data
 
+    def test_an_import_outside_a_linked_tempo_is_finished_in_its_checkout(self):
+        data = self.data_checkout()
+
+        def kill():
+            raise Kill()
+
+        with self.at("committed", kill), self.assertRaises(Kill):
+            self.run_import()
+        os.chdir(self.repo)
+        self.assertIn("IMPORTED: nothing", self.run_import())
+        self.assertEqual(sorted(r["label"] for r in self.rows("tasks")), ["T-001", "T-002"])
+        self.assertEqual({p.name for x in ("T-001", "T-002") for p in (data / x).iterdir()}, {".task"})
+
+    def test_the_rest_of_a_linked_tempo_is_imported_after_a_list(self):
+        data = self.data_checkout()
+        self.assertIn("IMPORTED: 2 tasks, 1 session", self.run_import())
+        self.old(data / "T-009", registered=False)
+        os.chdir(self.repo)
+        tempo_state.tasks(self.repo)
+        lines, _ = tempo_import.start(None, ["tasks"])
+        self.assertIn("IMPORTED: 1 task", lines)
+        self.assertEqual(self.read(self.repo / ".tempo" / "T-009")["task"], "T-009")
+
     def test_nothing_is_written_through_a_link_at_a_temporary_name(self):
         self.old()
         victim = self.write(self.tmp / "victim.txt", "precious")
@@ -1644,6 +1667,17 @@ class Safe(Case):
         self.assertIn("IMPORTED: 1 task", self.run_import())
         self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/T-001"])
         self.assertEqual(self.read()["task"], "T-001")
+
+    def test_a_file_that_links_to_another_old_file(self):
+        self.old()
+        self.old(self.repo / ".tempo" / "T-002")
+        (self.task / "state.md").unlink()
+        os.symlink("state.json", self.task / "state.md")
+        before = self.files()
+        del before[str(self.task / "state.md")]  # the Backup has it once, as state.json
+        self.assertIn("IMPORTED: 2 tasks", self.run_import())
+        self.assert_gone(before)
+        self.assertEqual([p.name for p in self.task.iterdir()], [".task"])
 
     def test_a_store_that_cannot_take_the_rows_changes_nothing(self):
         self.old()

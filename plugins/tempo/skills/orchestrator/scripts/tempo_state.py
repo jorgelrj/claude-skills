@@ -85,11 +85,14 @@ Usage: tempo_state.py <command> <task-dir> [args]
   synced    <dir> start|pr|merged [--result TEXT]
                                                  (record that the ticket sync for the event ran, with what it
                                                   printed. tempo_config.py sync --task runs it; shown by `show` in §1)
-  watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
+  watch     <dir> --file F [--agent ID] [--idle S] [--poll S] [--grace S]
                                                  (wait on a background agent: prints STALL when F, the task's events and
                                                   every tempo_run run of the task were quiet --idle seconds (default
                                                   900), GONE when F is deleted, DONE when `agent done` took ID off the
-                                                  in-flight list; then exits 0. Never stops anything)
+                                                  in-flight list; exits 0 at a STALL, and --grace seconds (default 60) after the
+                                                  last DONE or GONE. While the task waits on Jorge it holds these lines and
+                                                  its exit. It exits without a word once the task has ended or the Claude
+                                                  process that started it is gone. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
             [--instead-of OTHER --if-wrong COST]
                                                  (record a decision autopilot accepted; writes decisions.md.
@@ -194,7 +197,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>).
                                                  A new wait sets waiting_since and wait_kind (--kind question|external|pause;
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
-                                                 alert, detached; --clear removes them and notified_via, and starts close
+                                                 alert, detached; --clear removes them and notified_via, and starts close.
+                                                 --refused WHY: the answer does not count: the same question is asked again
+                                                 as a new wait of the same kind, and WHY goes to Jorge with it
   notified  <dir> --seq N --step S --channel C --result R
                                                  (tempo_notify.py's record of one send: notified_via and an event; prints
                                                  `stale` and records nothing when the task no longer waits on seq N)
@@ -822,14 +827,24 @@ def activity(d, path):
     return max(times)
 
 
-def watch(d, items, idle, poll):
-    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended."""
-    start, seen, left = time.time(), set(), list(items)
+def watch(d, items, idle, poll, grace=60):
+    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended, then `grace`
+    seconds more. While the task waits on Jorge it prints nothing and does not end: its exit wakes the session, which
+    would write over the question. It ends without a word once the task has ended or its Claude process is gone."""
+    start, seen, left, held, ended = time.time(), set(), list(items), [], 0
+    owner = tempo_procs.find_owner()
+    owner = owner if tempo_os.alive(owner) else 0  # an inherited mark can name a process that ended long ago
     while True:
+        if owner and not tempo_os.alive(owner):
+            return 0
         try:
-            st = read(d)
+            st, asked = read(d), False
         except StoreError:
-            st = None
+            st, asked = None, True  # a question may be open
+        if st is not None:
+            if st.get("status") in ENDED:
+                return 0
+            asked = st.get("status") == "WAITING-ON-JORGE"
         flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
         waits, looked = [], time.time()  # one look for all: of items as quiet as each other the first listed stalls
         for item in list(left):
@@ -838,25 +853,37 @@ def watch(d, items, idle, poll):
                 if agent in flight:
                     seen.add(agent)
                 elif agent in seen:
-                    print(f"DONE: {path}", flush=True)
+                    held.append(f"DONE: {path}")
                     left.remove(item)
+                    ended = looked
                     continue
             try:
                 last = max(activity(d, path), start)
             except FileNotFoundError:  # only the output file's getmtime raises it
-                print(f"GONE: {path}", flush=True)
+                held.append(f"GONE: {path}")
                 left.remove(item)
+                ended = looked
                 continue
             quiet = looked - last
+            if quiet >= idle and asked:
+                waits.append(poll)
+                continue
             if quiet >= idle:
+                if held:
+                    print("\n".join(held))
                 print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
                 rest = [p for p, _ in left if p != path]
                 if rest:
                     print(f"UNWATCHED: {' '.join(rest)}  (start a new watcher for them)")
                 return 0
             waits.append(idle - quiet)
+        if held and not asked:
+            print("\n".join(held), flush=True)
+            held = []
         if not left:
-            return 0
+            if not asked and looked - ended >= grace:
+                return 0
+            waits.append(poll if asked else grace - (looked - ended))
         time.sleep(min(poll, max(0.1, min(waits))))
 
 
@@ -2463,7 +2490,11 @@ def _move(uid, holder, folder, p):
             old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
             if old["repo_key"].startswith(("local:", "workspace:")):
                 gone = row["repo_uid"]
+        known = db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder)))
         checkout = _checkout(db, holder, key, gone)
+        if not known and folder.startswith(".tempo/") and not row["folder"].startswith(".tempo/"):
+            import tempo_import  # inside: it imports this module at the top
+            _set_attr(db, checkout, tempo_import._LINKED, _stamp())  # no import looked at the rest of its `.tempo`
         _take_place(db, row, checkout, holder, folder, {"label": p.name, "replaced_at": None,
                                                         "machine_id": _machine(db),
                                                         "marked_at": row["marked_at"] or _stamp()})
@@ -2907,6 +2938,22 @@ def touched(dir, procs=False):
         for table in ("events", "procs") if procs else ("events",):
             times.append(db.one(f"SELECT MAX(updated_at) AS t FROM {table} WHERE task_uid = ?", (row["uid"],))["t"])
     return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
+
+
+def last_end(dir):
+    """Epoch seconds of the last command that ended the task; 0.0 when none did. Only `set` and `drop` end one
+    (`_edit`), and each adds its event in the same transaction."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        rows = db.all("SELECT value, updated_at FROM events WHERE task_uid = ? ORDER BY position DESC", (row["uid"],))
+    for r in rows:
+        e = _loads(r["value"])
+        if e.get("ev") == "drop" or e.get("ev") == "set" and (e.get("status") in ENDED or e.get("stage") == "DONE"):
+            return tempo_db.epoch_seconds(r["updated_at"])
+    return 0.0
 
 
 def _standing(row):
@@ -4956,17 +5003,21 @@ def _edit(a, d, st, slow, out):
         if a.clear:
             if st.get("waiting") and int(st.get("wait_seq") or 0):
                 out.notify_job = ("close", int(st["wait_seq"]))
-            for k in ("waiting_since", "wait_kind", "notified_via"):
+            for k in ("waiting_since", "wait_kind", "notified_via", "refused"):
                 st.pop(k, None)
             st["waiting"], st["status"] = None, "RUNNING"
         elif a.file:
-            if st.get("status") != "WAITING-ON-JORGE" or st.get("waiting") != a.file:
+            same = st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") == a.file
+            if not same or a.refused:
                 # a new question (or the same file asked again after an answer): the fleet tells them apart by it
                 st["wait_seq"] = int(st.get("wait_seq") or 0) + 1
                 at = os.environ.get("TEMPO_NOTIFY_NOW", "")  # the notifier's test clock stamps the wait too
                 st["waiting_since"] = at if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at) else now()
-                st["wait_kind"] = a.kind or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
+                st["wait_kind"] = a.kind or (same and st.get("wait_kind")) or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
                 st.pop("notified_via", None)  # the history of an earlier question is not this one's
+                st.pop("refused", None)
+                if a.refused:
+                    st["refused"] = a.refused
                 out.notify_job = ("alert", st["wait_seq"])
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
@@ -5294,6 +5345,7 @@ def _run(argv, importing):
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
+    wa.add_argument("--grace", type=float, default=60, help="seconds it stays after the last DONE or GONE")
     wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
     dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
     for x in ("--question", "--choice", "--why"):
@@ -5320,6 +5372,7 @@ def _run(argv, importing):
     ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
     wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
     wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
+    wt.add_argument("--refused", metavar="WHY", help="the answer does not count, and why: ask the same question again")
     nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
     nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
     nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
@@ -5390,7 +5443,7 @@ def _run(argv, importing):
         ids = a.agent or [None] * len(a.file)
         if len(ids) != len(a.file):
             sys.exit("tempo_state: watch needs one --agent per --file")
-        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
     reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
              or (a.cmd == "wait" and a.file is None and not a.clear))
     try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
@@ -5410,6 +5463,10 @@ def _run(argv, importing):
         else:
             sys.stdout.write(render(st))
         return 0
+    if a.cmd == "wait" and a.refused is not None:
+        a.refused = " ".join("".join(c if c.isprintable() else " " for c in a.refused).split())  # it is printed raw
+        if not a.refused or not a.file or a.clear:
+            sys.exit("tempo_state: wait --refused needs the file of the question and why its answer does not count")
     if a.cmd == "wait" and a.file == "state.md":  # no such file is written: the task's words are in task.md
         a.file = "task.md"
 

@@ -1938,7 +1938,8 @@ class SupervisorUnreadable(Base):
     def test_the_watcher_skips_a_poll_it_cannot_read(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
-        self.tick()  # A is RUNNING: the watcher has a line to print
+        self.fleet_set("A", status="STALLED", reason="quiet")
+        self.tick()  # the watcher has a line to print
         real, raised = tc.records, []
 
         def records(unreadable=None):
@@ -1951,7 +1952,7 @@ class SupervisorUnreadable(Base):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tc.watch(once=True), 0)
         self.assertEqual(raised, [1])
-        self.assertIn("NODE: camp-1/A RUNNING", out.getvalue())
+        self.assertIn("NODE: camp-1/A STALLED", out.getvalue())
 
 
 class UnreadableRecords(Base):
@@ -2036,6 +2037,19 @@ class UnreadableRecords(Base):
         self.assertTrue(live)
         self.assertEqual(tc.watch_step(mem, 0)[0], [])
         self.assertEqual({k: v for k, v in mem["camp-2"].items() if k != "unread"}, reported)
+
+    def test_a_wait_on_a_damaged_record_stays_up_until_it_is_stopped(self):
+        self.two()
+        with mock.patch.object(tc, "sleep", self.pass_time):
+            self.assertIn("CAMPAIGN: camp-2 UNREADABLE", self.run_main("status", "camp-2", "--wait", "--max", "3"))
+            out = self.run_main("status", "camp-2", "--wait", "--max", "3")
+            self.assertNotIn("UNREADABLE", out)
+            self.assertIn("the watcher ends after 3 s", out)
+            self.run_main("stop", "camp-2")
+            self.assertIn("CAMPAIGN: camp-2 is not live; the watcher ends",
+                          self.run_main("status", "camp-2", "--wait", "--max", "3"))
+        with mock.patch.object(tc, "stored_status", return_value=None):  # the store itself cannot be asked
+            self.run_main("status", "camp-2", "--wait", "--max", "3", code=1)
 
     def test_a_watcher_memory_that_cannot_be_read_is_not_an_empty_one(self):
         self.campaign(self.plan([node("A")]))
@@ -2308,8 +2322,11 @@ class Unreadable(Base):
         self.assertEqual(tc.load("camp-3")["state"], "RUNNING")
 
     def test_the_supervisor_of_a_stopped_one_ends(self):
-        self.two()
+        self.two(state="DONE")
+        self.assertTrue(tc.watch_step({}, 0)[1])
         self.run_main("stop", "camp-2")
+        lines, live = tc.watch_step({}, 0)
+        self.assertEqual((sum("camp-2 UNREADABLE" in x for x in lines), live), (1, False))  # said, and not waited on
         with mock.patch.object(tc, "sleep", side_effect=AssertionError("it waits on")):
             self.assertEqual(tc.supervise("camp-2"), 0)
             self.assertEqual(tc._supervise("camp-2", "an owner"), 0)
@@ -3999,10 +4016,52 @@ class Watcher(Base):
     def test_wait_that_printed_still_covers(self):
         self.campaign(self.plan([node("A")]))
         self.tick()
+        self.fleet_set("A", status="STALLED", reason="quiet")
         self.tick()
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "S1"}), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(tc.watch(once=True), 0)
         self.assertEqual(tc.watch_file()["handed"], self.clock)
+
+    def test_a_quiet_hour_prints_nothing_until_a_node_stalls(self):
+        """#351: holds, starts, CI-WAIT, a skip and RUNNING again woke the session, and `--wait` ended at each one."""
+        self.campaign(self.plan([node("A"), node("B"), node("C")]))
+        pr = {"url": "https://example.test/pull/1", "number": 1, "state": "OPEN", "ci": "pending"}
+
+        def change(hold=None, state="RUNNING", reason=None, **nodes):
+            def write(r):
+                r.update(hold=hold, state=state, reason=reason)
+                for nid, fields in nodes.items():
+                    r["nodes"][nid].update(fields)
+            tc.update("camp-1", write)
+
+        def run_wait(*steps):
+            steps, out, found = list(steps), io.StringIO(), []
+            real = tc.watch_step
+
+            def look(*a):
+                lines, live = real(*a)
+                found.extend(lines)
+                return lines, live
+
+            with mock.patch.object(tc, "watch_step", look), contextlib.redirect_stdout(out), \
+                    mock.patch.object(tc, "sleep", lambda _s: change(**steps.pop(0))):
+                self.assertEqual(tc.watch(once=True, cid="camp-1"), 0)
+            self.assertEqual(steps, [])  # it did not end before the last change
+            return out.getvalue(), found
+
+        change(state="PAUSED", reason="paused by you")
+        self.assertEqual(run_wait()[0], "CAMPAIGN: camp-1 PAUSED 0/3 paused by you\n")
+        change(reason="resumed: by you")
+        said, found = run_wait(
+            {"A": {"status": "RUNNING", "started_at": self.clock}},
+            {"A": {"status": "CI-WAIT", "prs": [pr]}, "C": {"status": "SKIPPED"}},
+            *[{"hold": hold} for _ in range(5) for hold in ("memory: 5% free (min 10)", None)],
+            {"B": {"status": "STALLED", "reason": "quiet for 45 min"}})
+        self.assertEqual(said, "NODE: camp-1/B STALLED B quiet for 45 min\n")
+        self.assertEqual([" ".join(x.split()[:3]) for x in found if "HOLD" not in x][:-1],
+                         ["CAMPAIGN: camp-1 RUNNING", "NODE: camp-1/A RUNNING", "NODE: camp-1/A CI-WAIT",
+                          "PR: https://example.test/pull/1 state", "NODE: camp-1/C SKIPPED"])
+        self.assertEqual(len([x for x in found if x.startswith("HOLD: ")]), 10)
 
     def queued_pick(self, before=None, by=("--by", "session")):
         """A draft PR's wait answered while its node has no room by weight; `before(d, st)` runs ahead of the answer."""
@@ -4061,6 +4120,30 @@ class Watcher(Base):
 
     def step(self, mem, since=0):
         return tc.watch_step(mem, since)[0]
+
+    def test_an_answer_that_was_not_taken_is_told_once_with_the_question(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.wait_as("A", "question")
+        mem = {}
+        self.tick()
+        self.step(mem)
+        self.fleet_set("A", status="RUNNING")
+        self.wait_as("A", "question")  # answered and refused between two polls
+        self.fleet_set("A", not_taken="answer not taken: only your own word counts")
+        self.at(self.clock + 121)
+        self.tick()
+        got = [x for x in self.step(mem) if x.startswith("NEEDS YOU")]
+        self.assertEqual(len(got), 1)
+        self.assertRegex(got[0], r"^NEEDS YOU: camp-1 1 new: A \S+/esc-1\.md "
+                                 r"\(answer not taken: only your own word counts\)$")
+        self.tick()
+        self.assertEqual(self.step(mem), [])
+        self.fleet_set("A", not_taken="answer not taken: say which one")  # the node stayed WAITING
+        self.at(self.clock + 121)
+        self.tick()
+        self.assertEqual([x.split(" (")[1] for x in self.step(mem)], ["answer not taken: say which one)"])
+        self.assertEqual(self.step(mem), [])
 
     def test_the_pr_line_shows_a_conflict_and_a_changes_request(self):
         # #239: step 12 forbids the session its own gh look, so the `  PR:` line must carry what blocks the merge.
@@ -4328,7 +4411,7 @@ class Guard(Base):
             return subprocess.run([PY, str(PLUGIN / "hooks" / "guard_spawn.py")], capture_output=True, text=True,
                                   input=json.dumps({"tool_input": {"command": cmd, "run_in_background": True}}),
                                   env=env).stdout
-        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_campaign.py status --wait"), "")
+        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_campaign.py status camp-1 --wait"), "")
         self.assertEqual(hook(f"python3 '{SCRIPTS}/tempo_campaign.py' status --watch"), "")
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py status --wait; sleep 999"))
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py _supervise camp-1"))
@@ -4422,6 +4505,18 @@ class ResumeStopped(Base):
         tc.update("camp-1", lambda r: r.update(state="STOPPED"))
         self.campaign(self.plan([node("A")], cid="camp-2"))
         self.refused_unchanged("A (camp-2)")
+
+    def test_release_says_what_the_stop_of_a_parked_worker_left_open(self):
+        self.running("A")
+        tc.update("camp-1", lambda r: r.update(state="DONE"))
+        u, line = "https://github.com/o/r/pull/", "STOP: A ABORTED; could not end the session, it may still run"
+        head = {"dir": "/nowhere/.tempo/A", "branch": "feat/A", "base": "main", "url": u + "1"}
+        with mock.patch.multiple(tc, stack_ready=lambda *a: True, node_branches=lambda *a: ([head], []),
+                                 not_delivered=lambda *a: None, end_task=lambda *a: None,
+                                 stop_own=lambda *a: (("ABORTED", "x"), line)):
+            out = self.run_main("release", "camp-1", "--pr", u + "9")
+        self.assertEqual(out.splitlines(), [line, f"CLOSE: {u}1"])
+        self.assertEqual(self.st("A"), "DONE")
 
 class NotUtf8(Base):
     def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):

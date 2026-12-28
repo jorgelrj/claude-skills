@@ -27,7 +27,7 @@ Usage: tempo_campaign.py <command> ...
                        `campaign.*` and `limits.max_parallel_tasks` from the repo's config now (a later config edit
                        reaches the campaign at `resume ID`). --repo overrides the plan's repo. Prints
                        `CAMPAIGN: <ID> RUNNING <n> nodes, <w> waves, supervisor <pid>` and the WATCH: command
-                       (`status <ID> --watch`). First it claims the tickets: where a tracker's `sync:` is set,
+                       (`status <ID> --wait`). First it claims the tickets: where a tracker's `sync:` is set,
                        each node's ticket and its sub-tasks still to do are assigned to you and moved to
                        `sync.start` now, not when the node's turn comes (CLAIMED:/LEFT:/WARN: lines; a `plan` node's
                        and one assigned to someone else are left). `resume ID` of a STOPPED campaign and a `replan`
@@ -53,11 +53,14 @@ Usage: tempo_campaign.py <command> ...
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
                        no fleet call), so it is cheap to poll.
-                       --watch is the campaign watcher: run it with Claude Code's Monitor tool. With ID it watches that
+                       --wait is the campaign watcher: run it as a background Bash command (run_in_background), as the
+                       whole command, and again each time it returns; it exits after the first poll that printed
+                       something. With ID it watches that
                        campaign only (the /tempo:campaign session's way: each session watches its own campaign);
-                       without, every campaign. Each poll it prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
-                       `  PR:` lines) when a node starts, or turns BLOCKED, STALLED, ORPHANED, CI-WAIT, DONE, FAILED,
-                       ABORTED, BLOCKED-BY or SKIPPED; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       without, every campaign. A poll prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
+                       `  PR:` lines) when a node turns BLOCKED, STALLED, ORPHANED, DONE, FAILED,
+                       ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
                        BEHIND base or changes request) whose node finished and waits on your merge, or whose
                        RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
@@ -66,17 +69,19 @@ Usage: tempo_campaign.py <command> ...
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
                        node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
                        a re-review raises it while its PR shows the blocker, or says `<node> waits on a re-review; its PR
-                       status could not be read` when no PR state was read; once the request ended it gets the merge need); `HOLD:
-                       <ID> new starts held: <why>` and `HOLD: <ID> released` (while RUNNING); and `CAMPAIGN: <ID>
-                       <STATE> <done>/<total> <reason>` when the campaign's state changes: into and out of LIMIT (the
-                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED, and RUNNING
-                       again (`resumed: ...`); `summary: <path>` at the end.
+                       status could not be read` when no PR state was read; once the request ended it gets the merge need); and `CAMPAIGN: <ID>
+                       <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
+                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
+                       `summary: <path>` at the end.
+                       It prints nothing for what needs nobody: a hold on new starts, however long, a node that
+                       started, reached CI-WAIT, was SKIPPED or was paused with `fleet pause`, and a campaign RUNNING
+                       again. `status <ID>` shows them.
                        It exits when no campaign is live (`CAMPAIGN: <ID> is not live; the watcher ends` with ID),
                        after --max S, or when a newer watcher of the same scope took over (do not start it again
                        then: the newer one prints). What it reported is kept in watcher.state (watcher.<ID>.state
                        with ID): started again, it prints nothing twice.
-                       --wait is the same watcher, but it exits after the first poll that printed something (for a
-                       caller with no Monitor tool: a background command, run again each time it returns).
+                       --watch is the same watcher, but it goes on after a change (for Claude Code's Monitor tool,
+                       in a session with no background Bash).
   stack ID [--branch B]
                        stacked delivery (`campaign.delivery: stack`, the default): once the campaign is DONE or
                        PARTIAL, merge every node's open PR branch, in dependency order, onto one branch per repo
@@ -1543,6 +1548,7 @@ def sync(rec, by_key, t, unknown=()):
         n["status"] = st
         n["reason"] = r.get("reason") or ""
         n["fleet_reason"] = r.get("reason") or ""
+        n["not_taken"] = r.get("not_taken")
         if n["pause"] and st != "PAUSED":
             n["reason"] = "pause pending" + (f" · {n['reason']}" if n["reason"] else "")
         if planned:
@@ -3404,7 +3410,13 @@ def cmd_status(a):
     if a.watch or a.wait:
         if a.json:
             raise Refused("--watch and --wait print lines: no --json")
-        if a.id and load(a.id) is None:
+        try:
+            missing = bool(a.id) and load(a.id) is None
+        except tempo_os.Unreadable:  # a damaged record is the watcher's to name; a store that cannot be asked is not
+            if stored_status(a.id) is None:
+                raise
+            missing = False
+        if missing:
             raise Missing(f"no campaign {a.id}")
         return watch(once=not a.watch, max_s=a.max, cid=a.id)
     if a.id:
@@ -3516,9 +3528,11 @@ def watch_step(mem, since, only=None):
         qs, merges, closed, stalls, sigs, blocked_prs = [], [], [], [], [], []
         for nd in c["needs_you"]:
             if nd["kind"] in ("question", "gate-pr"):
-                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}"
+                why = rec["nodes"][nd["node"]].get("not_taken")  # it can change while the node stays WAITING
+                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}" + \
+                    (f"|{why}" if why else "")
                 if sig not in m["needs"]:
-                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}")
+                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
                 if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
@@ -3580,8 +3594,8 @@ def watch_step(mem, since, only=None):
                     why = "resumed: a new supervisor took over"
                 lines.append(f"CAMPAIGN: {cid} {state} {k['done']}/{k['total']} {why}".rstrip())
             m["state"] = state
-    for cid, why in bad:  # said once; it is not known to have ended
-        live = True
+    for cid, why in bad:  # said once; live unless its row says that it ended
+        live = live or stored_status(cid) not in FINAL_STATES
         m = mem.setdefault(cid, {})
         if not m.get("unread"):
             m["unread"] = True
@@ -3589,6 +3603,21 @@ def watch_step(mem, since, only=None):
     for cid in set(mem) - {r["id"] for r in recs} - {cid for cid, _ in bad}:
         del mem[cid]
     return lines, live
+
+
+# routine lines, which `status` shows too: a printed one would wake the session that watches (#351)
+QUIET_LINE = re.compile(r"HOLD: |NODE: \S+ (?:RUNNING|CI-WAIT|SKIPPED) |CAMPAIGN: \S+ RUNNING ")
+
+
+def waking(lines):
+    """The lines worth waking a session for: without the routine ones and the `  PR:` lines under them."""
+    out, quiet = [], False
+    for x in lines:
+        if not x.startswith("  PR: "):
+            quiet = bool(QUIET_LINE.match(x))
+        if not quiet:
+            out.append(x)
+    return out
 
 
 def watch_poll():
@@ -3632,6 +3661,7 @@ def watch(once=False, max_s=None, cid=None):
                 except tempo_os.Unreadable as e:  # skip this poll; what was reported is kept
                     print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
                     lines, live = [], True
+                lines = waking(lines)
                 if lines:
                     print("\n".join(lines), flush=True)
                 w.update(seen=seen, beat=now())
@@ -3988,6 +4018,8 @@ def cmd_release(a):
             if not why and parked:
                 end, text = stop_own(n, plan_node(rec, nid)["key"], "delivered in the stacked PR")
                 why = None if end else text
+                if end:
+                    print(text)  # it names what the stop left open
             if not why and parked:
                 update(a.id, lambda r: r["nodes"][nid].update(status="DONE", reason="delivered in the stacked PR",
                                                               wait_kind=None, ended_at=now()))
@@ -4182,7 +4214,7 @@ def cmd_start(a):
         raise Refused(msg)
     nw = max(an["waves"].values(), default=-1) + 1
     print(f"CAMPAIGN: {cid} RUNNING {len(plan['nodes'])} nodes, {nw} waves, supervisor {pid}")
-    print(f"WATCH: {watch_cmd(cid, '--watch')}")
+    print(f"WATCH: {watch_cmd(cid, '--wait')}")
     return 0
 
 

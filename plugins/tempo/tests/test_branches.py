@@ -331,6 +331,74 @@ class Finish(unittest.TestCase):
         self.assertIn(f"WARN {self.repo / '.tempo' / 'near'}: its .tempo/ is a link that leads outside", r.stderr)
         self.assertTrue((data / "near" / "state.md").is_file())
 
+    def link_tempo(self, to="data"):
+        """Make .tempo a link to a data folder, its worktrees moved along."""
+        data = self.tmp / to
+        data.parent.mkdir(exist_ok=True)
+        shutil.move(str(self.repo / ".tempo"), str(data))
+        (self.repo / ".tempo").symlink_to(data)
+        self.git(self.repo, "worktree", "repair", *(str(data / "worktrees" / p.name) for p in self.wt.values()))
+        return data
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_finish_where_tempo_is_a_link(self):
+        data = self.link_tempo()
+        self.assertIn("WOULD-REMOVE", self.finish("--dry-run"))
+        self.finish()
+        self.assertEqual(sorted(p.name for p in (data / "worktrees").iterdir()), ["T-001-2-wo-01"])
+        self.assertEqual((self.local(), self.remote()), (["main", "tempo/PD-2-wo-01"], ["main"]))
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_finish_where_tempo_links_to_a_folder_of_that_name(self):
+        data = self.link_tempo("store/.tempo")
+        self.finish()
+        self.assertEqual(sorted(p.name for p in (data / "worktrees").iterdir()), ["T-001-2-wo-01"])
+        self.assertEqual((self.local(), self.remote()), (["main", "tempo/PD-2-wo-01"], ["main"]))
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_finish_keeps_the_worktrees_of_a_checkout_that_shares_its_tempo(self):
+        data = self.link_tempo()
+        other = self.tmp / "other"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(other), "main")
+        (other / ".tempo").symlink_to(data)
+        state_seed.seed_task(other / ".tempo", "T-001-4", {"stage": "BUILD", "base_branch": "main"})
+        (data / "T-001-5").mkdir()  # an older TEMPO's task: nothing in the store says whose it is
+        (data / "T-001-5" / "state.md").write_text("TASK STATE  T-001-5\n")
+        trees = [data / "worktrees" / f"{t}-base-read" for t in ("T-001", "T-001-4", "T-001-5")]
+        for t in trees:
+            self.git(self.repo, "worktree", "add", "-q", "--detach", str(t), "main")
+        self.finish()
+        self.assertEqual([t.is_dir() for t in trees], [False, True, True])
+
+    def test_finish_removes_the_worktrees_that_are_kept_beside_the_tasks(self):
+        tree = self.repo / ".tempo" / "T-001-qa"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(tree), "main")
+        self.finish("--worktree-root", ".tempo")
+        self.assertFalse(tree.exists())
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_repo_that_links_to_the_tasks_of_another_keeps_its_branches(self):
+        data = self.link_tempo()
+        other = self.tmp / "other"
+        self.git(self.tmp, "init", "-q", "-b", "main", str(other))
+        self.commit("a.txt", "a", cwd=other)
+        self.git(other, "branch", "feat/PD-1")
+        (other / ".tempo").symlink_to(data)
+        o = self.finish(repo=other, task=other / ".tempo" / "T-001", code=1)
+        self.assertIn(f"is a task of {self.repo}: name it by its path there", o)
+        self.assertIn("feat/PD-1", self.git(other, "branch"))
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_link_out_of_tempo_is_refused(self):
+        stray = self.tmp / "stray" / "T-001"
+        shutil.move(str(self.repo / ".tempo" / "T-001"), str(stray))
+        (self.repo / ".tempo" / "T-001").symlink_to(stray)
+        for linked in (False, True):
+            if linked:
+                self.link_tempo()
+            self.assertIn("is not a task folder <checkout>/.tempo/<task-id>", self.finish(code=1))
+            self.assertIn("feat/PD-1", self.local())
+
     def wrap_git(self, body):
         """A git on PATH that runs `body` (sh) first, then the real git."""
         real = shutil.which("git")
