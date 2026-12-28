@@ -17,7 +17,7 @@ commands:                       # null = not available; unset = detect from the 
   typecheck: npm run typecheck
   lint: npm run lint
   # test_related: npm test -- --passWithNoTests --findRelatedTests {files}   # the runner finds the related tests itself
-  # build_scoped: cd {package} && npm run build   # one package; NARROW and LOCAL integrates run it per touched package
+  # build_scoped: cd {package} && npm run build   # one package; an integrate that builds runs it per touched package
   # lint_scoped: cd {package} && npm run lint     # as build_scoped, for lint
   run_app: null                 # older form of one qa surface; prefer qa: below
 

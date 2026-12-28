@@ -150,7 +150,7 @@ class Overlap(unittest.TestCase):
         self.assertIn("run <ID>", self.step("3. "))
 
     def test_the_script_rule_names_the_second_call(self):
-        self.assertIn("the full call after its `--merge-only`", self.skill)
+        self.assertIn("An integrate a REVIEW follows takes two calls (3.9.1)", self.skill)
         self.assertIn("INTEGRATE: AGENT", self.step("3. "))
 
     def test_a_reviewer_is_told_the_integrate_shares_its_tree(self):

@@ -545,7 +545,7 @@ class Integrate:
         if last and last.head == self.head:  # what passed on this very commit is not run again
             self.lines = list(last.lines)
             self.done = {re.match(r"- (`+)(.+?)\1: exit", x).group(2): 0 for x in last.lines}
-        bars = "NONE" if ta.no_code(self.config, paths or whole) and not (last and last.failed) else "AFFECTED"
+        bars = "NONE" if ta.no_code(self.config, (paths or whole) if a.kind == "FIX" else whole) and not (last and last.failed) else "AFFECTED"
         targets = self.targets(paths, last) if bars != "NONE" else []
         if a.merge_only:  # the review starts on this head; the same call without the flag runs the rest
             print(f"INTEGRATE: MERGED  HEAD: {self.head}  BARS: {bars}  TARGETS: {', '.join(n for n, c in targets if not c.startswith('#')) or 'NIL'}")
@@ -561,6 +561,8 @@ class Integrate:
             if bars != "NONE":
                 self.run_tests(last, a.extra if a.kind == "LAST" else [])
                 self.checks(paths)
+                if not self.lines and not self.returned:  # nothing new to test: this head still gets its checks
+                    self.checks(whole)
                 for name, line in targets:
                     if line.startswith("#"):
                         self.notes.append(f"{name}: {line}")

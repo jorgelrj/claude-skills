@@ -165,6 +165,14 @@ class Affected(Bench):
         self.assertIn("NOTE: NO-TEST: tool.py", out)
         self.assertNotIn("discover", " ".join(self.ran))
 
+    def test_a_last_wave_of_docs_keeps_a_code_report(self):
+        self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
+        self.go("WAVE")
+        self.commit("wo-2", {"notes.md": "x"})
+        self.assertIn("BARS: AFFECTED", self.go("LAST", orders=(1, 2)))
+        self.assertEqual(self.ran, ["true"])  # typecheck and lint, no test
+        self.assertIn(f"TREE {self.git('rev-parse', 'feat/x')} clean", self.report())
+
     def test_a_slow_file_runs_whole_once_at_last(self):
         self.config["tests"] = {"slow": ["test_m1.py"]}
         self.commit("wo-1", {"m1.py": "VALUE = 1  # a\n"})
