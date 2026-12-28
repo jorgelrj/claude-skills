@@ -88,6 +88,7 @@ Exit: the command's exit code (128 + n when signal n ended it); 75 while it stil
 2 on a usage error, a missing --in folder or a WRONG TREE.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -95,14 +96,17 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 
-LOCK_DIR = Path(os.environ.get("TEMPO_LOCK_DIR") or Path.home() / ".cache" / "tempo" / "locks")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 FAILURE = re.compile(
     r"\[E\]|\bFAIL(ED|URE)?\b|\bfailed\b|Some tests failed|\bError:|error •|\bERROR\b|Exception|✗|✘|"
@@ -328,26 +332,54 @@ def clock(seconds):
     return f"{s // 60}:{s % 60:02d}"
 
 
-def take_slot(slots, label):
-    """Hold one of `slots` lock files; return (file, seconds waited, who held it when we started waiting)."""
-    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+def note_of(label):
+    """What the wait line of a run that waits says about the holder."""
+    return f"{' '.join(label.split())} | pid {os.getpid()} | {os.getcwd()} | since {time.strftime('%H:%M:%S')}"
+
+
+def holder_of(name):
+    import tempo_state  # inside functions: it imports tempo_procs at the top
+    held = tempo_state.leased(name)
+    return (held or {}).get("note") or "another run"
+
+
+def take_slot(slots, label, on_wait=None):
+    """Hold one of `slots` heavy leases; return (the lease, seconds waited, who held it when we started waiting)."""
+    import tempo_state
     start, holder = time.monotonic(), None
     while True:
         for i in range(slots):
-            f = open(LOCK_DIR / f"heavy-{i}.lock", "a+", encoding="utf-8")
-            try:
-                tempo_os.lock(f, block=False)
-            except OSError:
-                if holder is None:
-                    f.seek(0)
-                    holder = f.read().strip() or "another run"
-                f.close()
-                continue
-            f.seek(0); f.truncate()
-            f.write(f"{label} | pid {os.getpid()} | {os.getcwd()} | since {time.strftime('%H:%M:%S')}\n")
-            f.flush()
-            return f, time.monotonic() - start, holder
+            held = tempo_state.lease(f"heavy:{i}", wait=0, note=note_of(label))
+            if held.__enter__():
+                return held, time.monotonic() - start, holder
+            held.__exit__(None, None, None)
+            if holder is None:
+                holder = holder_of(f"heavy:{i}")
+                if on_wait:
+                    on_wait(holder)
         time.sleep(2)
+
+
+def take_lock(name, label, on_wait=None):
+    """Hold the named lock `name`; return (the lease, who held it when we started waiting)."""
+    import tempo_state
+    held = tempo_state.lease(f"run:{name}", wait=0, note=note_of(label))
+    if held.__enter__():
+        return held, None
+    held.__exit__(None, None, None)
+    holder = holder_of(f"run:{name}")
+    if on_wait:
+        on_wait(holder)
+    held = tempo_state.lease(f"run:{name}", note=note_of(label))
+    held.__enter__()
+    return held, holder
+
+
+def release(held):
+    """Give a lease back. One that cannot be given back is free anyway once this process ends."""
+    import tempo_state
+    with contextlib.suppress(tempo_state.StoreError):
+        held.__exit__(None, None, None)
 
 
 def clean(line):
@@ -464,16 +496,23 @@ def worker(run, opts, cmd):
     """Runs in its own session: takes the slot, runs the command, writes result.txt, then exit."""
     (run / "state").write_text("waiting for a slot" if opts["heavy"] else "running", encoding="utf-8")
     lock, waited, holder, load_wait, why, capped = None, 0.0, None, 0.0, None, False
-    named, t0 = None, time.monotonic()
-    if opts.get("lock"):
-        (run / "state").write_text(f"waiting for lock {opts['lock']}", encoding="utf-8")
-        LOCK_DIR.mkdir(parents=True, exist_ok=True)
-        named = open(LOCK_DIR / f"{opts['lock']}.lock", "a+", encoding="utf-8")
-        tempo_os.lock(named)  # released when the worker closes it, or dies
-    named_wait = time.monotonic() - t0
-    if opts["heavy"]:
-        (run / "state").write_text("waiting for a slot", encoding="utf-8")
-        lock, waited, holder = take_slot(max(1, opts["slots"]), opts["label"])
+    named, named_holder, t0, unheld = None, None, time.monotonic(), None
+    import tempo_state  # inside functions: it imports tempo_procs at the top
+
+    def waits_for(what):
+        return lambda who: (run / "state").write_text(f"waiting for {what}: {who}", encoding="utf-8")
+
+    try:
+        if opts.get("lock"):
+            (run / "state").write_text(f"waiting for lock {opts['lock']}", encoding="utf-8")
+            named, named_holder = take_lock(opts["lock"], opts["label"], waits_for(f"lock {opts['lock']}"))
+        named_wait = time.monotonic() - t0
+        if opts["heavy"]:
+            (run / "state").write_text("waiting for a slot", encoding="utf-8")
+            lock, waited, holder = take_slot(max(1, opts["slots"]), opts["label"], waits_for("a slot"))
+    except tempo_state.StoreError as e:  # no run without the slot or name it needs
+        named_wait, unheld = time.monotonic() - t0, f"CANNOT START: {e}"[:300]
+    if lock:
         try:  # holding the slot, so the runs queued behind it do not all start the moment load drops
             load_wait, why, capped = wait_for_room(opts.get("room") or {"max_load": 0},
                                                    lambda w: (run / "state").write_text(f"waiting for {w}", encoding="utf-8"))
@@ -487,9 +526,14 @@ def worker(run, opts, cmd):
         with open(log, "w", encoding="utf-8") as out:
             args = tempo_os.command(cmd)
             try:
-                proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=opts["cwd"])
+                if unheld:
+                    cannot = unheld
+                else:
+                    proc = tempo_os.spawn(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                          cwd=opts["cwd"])
             except OSError as e:  # no such program, or one Windows cannot start: a result, not a dead worker
                 cannot = f"CANNOT START: {args[0]}: {e.strerror or e}"[:300]
+            if cannot:
                 out.write(f"tempo_run: {cannot}\n")
                 code, proc = 127, None
             job = proc and tempo_os.hold_job(proc.pid)  # Windows: keeps the command's job reachable after the command exits
@@ -508,9 +552,9 @@ def worker(run, opts, cmd):
                 code = 124
     finally:
         if lock:
-            lock.seek(0); lock.truncate(); lock.close()
+            release(lock)
         if named:
-            named.close()
+            release(named)
     took = time.monotonic() - start
     if tempo_os.WINDOWS and code > 255 and not code & 0xFF:
         code = -(code >> 8)  # Git Bash exits with signal n << 8 when a signal kills it
@@ -527,7 +571,7 @@ def worker(run, opts, cmd):
         rows.insert(0, killed_line(code - 128))
     rows += [cannot] if cannot else []
     rows += opts.get("before") or []
-    reasons = [holder] if waited >= 1 and holder else []
+    reasons = [x for x, t in ((named_holder, named_wait), (holder, waited - named_wait)) if x and t >= 1]
     if load_wait >= 1 and why:
         cap = (opts.get("room") or {}).get("wait_minutes", ROOM["wait_minutes"]) * 60
         reasons.append(why + (f", started at the {clock(cap)} cap" if capped else ""))
@@ -676,7 +720,11 @@ def stop(run):
 def status(task):
     """Each run the task's events.jsonl names: the RUNNING line, or the RUN and TREE lines of its summary."""
     import tempo_state  # inside functions: it imports tempo_procs at the top
-    runs = [Path(e["dir"]) for e in tempo_state.events(task) if e.get("ev") == "run" and e.get("dir")]
+    try:
+        history = tempo_state.events(task)
+    except tempo_state.StoreError as e:
+        sys.exit(f"tempo_run: {e}")
+    runs = [Path(e["dir"]) for e in history if e.get("ev") == "run" and e.get("dir")]
     runs = [r for r in runs if (r / "opts.json").exists()]  # the OS may have cleaned old run folders
     for run in runs:
         if (run / "result.txt").exists():
@@ -773,12 +821,18 @@ def main(argv=None):
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")
     owner = tempo_procs.find_owner()
     if task:
-        tempo_procs.register(task, owner)
+        import tempo_state  # inside functions: it imports tempo_procs at the top
+        try:
+            tempo_procs.register(task, owner)
+        except tempo_state.StoreError:  # the run is wanted all the same, as when its event cannot be added
+            pass
         tempo_procs.event(task, ev="run", id=run.name, dir=str(run), label=label, heavy=heavy)
     env = tempo_procs.task_env(task, owner, run=run.name)
     w = tempo_os.spawn([sys.executable, os.path.abspath(__file__), "--worker", str(run)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,
                        stderr=open(run / "worker.err", "w", encoding="utf-8"))
+    # reaped as soon as it ends: a killed worker left as a zombie would still be seen as the holder of its leases
+    threading.Thread(target=w.wait, daemon=True).start()
     opts["pid"] = w.pid
     (run / "opts.json").write_text(json.dumps(opts), encoding="utf-8")
     return wait(run, a.max)

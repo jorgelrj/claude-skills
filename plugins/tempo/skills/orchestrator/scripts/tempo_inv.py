@@ -29,6 +29,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_state  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -43,19 +46,24 @@ SECTION = re.compile(r"^##\s+(\d+)\s+(.+?)\s*$")
 
 
 def state(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
-def find(root, key):
+def find(root, key, skipped=None):
+    """The investigations of `key` under `root`. `skipped`, a list, gets the NotImported of each folder whose old files
+    the store does not know."""
+    tempo_state.require_import()
     root = Path(root)
     hits = []
     for d in root.glob(f"INV-{key}*"):
         if not (d.name == f"INV-{key}" or re.fullmatch(rf"INV-{re.escape(key)}-\d+", d.name)):
             continue
-        st = state(d)
+        try:
+            st = state(d)
+        except tempo_state.NotImported as e:
+            if skipped is not None:
+                skipped.append(e)
+            continue
         if st and st.get("flow") == "INV":
             hits.append((st.get("started") or "", d, st))
     hits.sort(key=lambda h: h[0], reverse=True)
@@ -98,7 +106,7 @@ def check(d, repo, head):
     st = state(d)
     tid = (st or {}).get("task") or d.name
     if not st or st.get("flow") != "INV":
-        return 3, [f"FROM: {tid} NOT-READY not an investigation task (no state.json with flow INV)"]
+        return 3, [f"FROM: {tid} NOT-READY not an investigation task (no task state with flow INV)"]
     if st.get("status") != "DONE":
         return 3, [f"FROM: {tid} NOT-READY status {st.get('status')}: finish it first (/tempo:resume {tid})"]
     doc = d / "investigation.md"
@@ -128,15 +136,22 @@ def check(d, repo, head):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     ap = argparse.ArgumentParser(prog="tempo_inv.py", description="TEMPO investigations as input to a later task")
     sp = ap.add_subparsers(dest="cmd", required=True)
     f = sp.add_parser("find"); f.add_argument("root"); f.add_argument("--ticket", required=True)
     c = sp.add_parser("check"); c.add_argument("dir"); c.add_argument("--repo", required=True); c.add_argument("--head", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "find":
-        hits = find(a.root, a.ticket)
+        skipped = []
+        hits = find(a.root, a.ticket, skipped)
         for d, st in hits:
             print(f"INV: {st.get('task') or d.name} {st.get('status')} {(st.get('base_commit') or 'NIL')[:10]} {d.as_posix()}")
+        for e in skipped:
+            print(f"NOT IMPORTED: {e}")
         if not hits:
             print("INV: NIL")
         return 0

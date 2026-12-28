@@ -39,7 +39,8 @@ option. The session lookup runs only once a push is found, and a failed lookup r
 session, so the tempo/ rule still holds. `gh api` calls and `remote.<name>.push` mappings are not read.
 
 Fail-open, by choice: any other error inside the hook (a crash while reading the command) lets the command through,
-so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md).
+so a broken hook never blocks every Bash command. Forge branch protection is the backstop (docs/safety.md). When the
+store cannot be read, the rules of a TEMPO session are off and the hook says so, with why, in a systemMessage.
 """
 import functools
 import json
@@ -358,26 +359,36 @@ def strip_prefixes(words, here):
     return words, env, here, appended, xargs
 
 
-def tempo_bases():
-    """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session."""
+def tempo_bases(raw="", unreadable=None):
+    """The base branches of the open TEMPO tasks this session runs; None outside a TEMPO session. `raw`: the hook's
+    input, for a run again on a fixed Python. `unreadable`: a list that gets the error of each task whose state cannot
+    be read."""
     sys.path.insert(0, SCRIPTS)
     import tempo_procs
     import tempo_state
     owner = tempo_procs.find_owner()
-    mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), None) if owner else None
-    if mine is None:
+    if not owner:
         return None
-    states = [s for st, s in map(tempo_procs.task_status, mine)
-              if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
+    with tempo_state.short_waits():
+        mine = tempo_state.hook_dirs(owner, raw) or []
+        read = [tempo_procs.task_status(d, stored=True, unreadable=unreadable) for d in mine]
+    states = [s for st, s in read if st not in tempo_procs.ENDED | {"GONE", "UNKNOWN"}]
     return {s.get("base_branch") for s in states} - {None, "NIL"} if states else None
 
 
-def session_bases():
-    """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs."""
+def session_bases(raw="", off=None):
+    """tempo_bases(), or None when the lookup fails: the always-on tempo/ rule still runs. When the store cannot be
+    read, or the state of a task, what the guard says of that goes into the list `off`, with whether another task's
+    rules are on all the same."""
+    unreadable, bases = [], None
     try:
-        return tempo_bases()
-    except Exception:
-        return None
+        bases = tempo_bases(raw, unreadable)
+    except Exception as e:
+        unreadable.append(e)
+    tempo_state = sys.modules.get("tempo_state")
+    if off is not None and unreadable and tempo_state and isinstance(unreadable[0], tempo_state.StoreError):
+        off.append((tempo_state.hook_off(unreadable[0]), bases is not None))
+    return bases
 
 
 def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
@@ -520,17 +531,27 @@ def bad_pushes(command, cwd, depth=0, gd=None, bases=None, dyn=False):
 
 
 def main():
+    off = []  # what to say when the store cannot be read
     try:
-        data = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        data = json.loads(raw)
         command = (data.get("tool_input") or {}).get("command") or ""
         if not re.search(r"\b(push|merge)\b", command):
             return 0
         cwd = os.path.realpath(data.get("cwd") or os.getcwd())
-        bad = bad_pushes(command, cwd, bases=functools.cache(session_bases))
+        bad = bad_pushes(command, cwd, bases=functools.cache(functools.partial(session_bases, raw, off)))
     except Exception:
         return 0
+    except BaseException as again:
+        tempo_state = sys.modules.get("tempo_state")
+        if not (tempo_state and isinstance(again, tempo_state.Reran)):
+            raise
+        return again.code
+    said, guarded = off[0] if off else ({}, False)
+    if bad and guarded:  # another task's rules deny it: nothing to add
+        said = {}
     if bad:
-        print(json.dumps({"hookSpecificOutput": {
+        print(json.dumps({**said, "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
@@ -544,6 +565,8 @@ def main():
                 "else here, raise HARD-TO-UNDO with the exact command for Jorge to run. Never work around this hook."
             ),
         }}))
+    elif said:
+        print(json.dumps(said))
     return 0
 
 

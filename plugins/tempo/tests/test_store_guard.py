@@ -155,9 +155,14 @@ class WithoutSqlite(unittest.TestCase):
                        "session_id": "s", **({"agent_type": agent} if agent else {})}
             return (PLUGIN / "hooks" / name,), json.dumps(payload)
 
+        for args in ((SCRIPTS / "tempo_state.py", "show", task), (SCRIPTS / "tempo_dash.py", "list")):
+            with self.subTest(args[0].name):  # they read the store, so they say in one line that they cannot
+                got = self.run_python(self.without, *args, cwd=repo)
+                self.assertEqual(got.returncode, 5, got.stdout + got.stderr)
+                [line] = (got.stdout + got.stderr).strip().splitlines()
+                self.assertIn("REFUSED: ", line)
+                self.assertIn("has no sqlite3 module", line)
         calls = {
-            "show": ((SCRIPTS / "tempo_state.py", "show", task), ""),
-            "list": ((SCRIPTS / "tempo_dash.py", "list"), ""),
             "guard_write": hook("guard_write.py", "Write", {"file_path": str(repo / "src" / "a.py"), "content": "x"},
                                 "tempo:reviewer"),
             "guard_push": hook("guard_push.py", "Bash", {"command": "git push origin develop"}),
@@ -166,12 +171,16 @@ class WithoutSqlite(unittest.TestCase):
         }
         for name, (args, stdin) in calls.items():
             with self.subTest(name):
-                answers = []
-                for env in (self.env, self.without):
-                    got = self.run_python(env, *args, stdin=stdin, cwd=repo)
-                    answers.append((got.returncode, re.sub(r"\b\d+ ?[smhd]\b", "N", got.stdout), got.stderr))
-                self.assertTrue(answers[0][1].strip() or answers[0][2].strip(), "nothing to compare")
-                self.assertEqual(answers[1], answers[0])
+                got = self.run_python(self.without, *args, stdin=stdin, cwd=repo)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)  # the call is allowed
+                self.assertNotIn("Traceback", got.stderr)
+                self.assertNotIn('"deny"', got.stdout)
+                if name == "reorient":  # no guard: it has nothing to allow, and adds no note
+                    self.assertEqual(got.stdout, "")
+                else:
+                    said = json.loads(got.stdout)["systemMessage"]
+                    self.assertIn("guard is off", said)
+                    self.assertIn("tempo_state.py db status", said)
 
     @unittest.skipIf(os.name == "nt", "needs a shell script as the other Python")
     def test_db_status_switches_or_refuses_with_one_line(self):
@@ -190,6 +199,89 @@ class WithoutSqlite(unittest.TestCase):
         switched = self.run_python(self.without, *status)
         self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
         self.assertIn("tempo.db", switched.stdout)
+
+
+# No switch() for this one: tempo_config.py never opens the store, and it may run in an environment uv made, which
+# another Python would not have.
+NO_SWITCH = {"tempo_config.py"}
+STORE_MODULES = {"tempo_state", "tempo_db"}
+
+
+def imported(source):
+    """The TEMPO modules a file imports, at any depth."""
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+            [node.module] if isinstance(node, ast.ImportFrom) else []
+        found.update(n for n in names if n and n.startswith("tempo_"))
+    return found
+
+
+def reaches_the_store(path, modules):
+    seen, todo = set(), imported(path.read_text(encoding="utf-8"))
+    while todo:
+        name = todo.pop()
+        if name not in seen and name in modules:
+            seen.add(name)
+            todo |= imported(modules[name].read_text(encoding="utf-8"))
+    return bool((seen | {path.stem}) & STORE_MODULES)
+
+
+def is_main_block(node):
+    return isinstance(node, ast.If) and "__name__ == '__main__'" in ast.unparse(node.test)
+
+
+def calls(node, name):
+    return any(isinstance(n, ast.Call) and ast.unparse(n.func) == name for n in ast.walk(node))
+
+
+def switches_first(source):
+    """Whether a `__main__` block that stands before the first other TEMPO import calls tempo_python.switch()."""
+    for node in ast.parse(source).body:
+        if is_main_block(node) and calls(node, "tempo_python.switch"):
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and imported(ast.unparse(node)) - {"tempo_python"}:
+            return False
+    return False
+
+
+class EveryEntrySwitches(unittest.TestCase):
+    """Every script and hook that can reach the store starts on a fixed Python. Found by their imports."""
+
+    def modules(self):
+        return {p.stem: p for p in SCRIPTS.glob("tempo_*.py")}
+
+    def test_every_script_that_reaches_the_store_switches_first(self):
+        modules = self.modules()
+        reaching = [p for p in ENTRIES if p.parent.name != "hooks" and reaches_the_store(p, modules)
+                    and any(is_main_block(n) for n in ast.parse(p.read_text(encoding="utf-8")).body)]
+        names = {p.name for p in reaching}
+        self.assertLessEqual({"tempo_state.py", "tempo_procs.py", "tempo_run.py", "tempo_distill.py",
+                              "tempo_notify_install.py", "tempo_stale.py"}, names)
+        self.assertEqual(sorted(p.name for p in reaching if p.name not in NO_SWITCH
+                                and not switches_first(p.read_text(encoding="utf-8"))), [])
+
+    def test_a_script_that_needs_no_store_is_not_asked(self):
+        modules = self.modules()
+        for name in ("tempo_ci.py", "tempo_stack.py", "tempo_notify_channels.py"):
+            with self.subTest(name):
+                self.assertFalse(reaches_the_store(SCRIPTS / name, modules))
+
+    def test_the_hooks_that_reach_the_store_run_again_at_that_point(self):
+        modules = self.modules()
+        hooks = [p for p in ENTRIES if p.parent.name == "hooks" and reaches_the_store(p, modules)]
+        self.assertEqual({p.name for p in hooks}, {"guard_push.py", "guard_spawn.py", "guard_write.py", "reorient.py"})
+        for path in hooks:
+            with self.subTest(path.name):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                self.assertTrue(calls(tree, "tempo_state.hook_dirs"))
+                self.assertFalse(calls(tree, "tempo_python.switch"))
+
+    def test_the_scan_finds_a_script_that_does_not_switch(self):
+        good = "if __name__ == '__main__':\n    import tempo_python\n    tempo_python.switch()\nimport tempo_state\n"
+        self.assertTrue(switches_first(good))
+        self.assertFalse(switches_first("import tempo_state\n" + good))
+        self.assertFalse(switches_first("import tempo_state\n"))
 
 
 class PortableSql(unittest.TestCase):
@@ -228,25 +320,19 @@ class PortableSql(unittest.TestCase):
 
 
 # What names an old control file, or the folder of the registry and the session lists.
-OLD = re.compile(r"state\.json|events\.jsonl|procs\.json|SESSIONS|HOME_CACHE|REGISTRY|registry_dir")
+# the names of the old files (spec AC-26); what still is a file under the cache (logs, runner.json, dash.json) is none
+OLD = re.compile(r"(?<![\w-])(?:state\.json|events\.jsonl|procs\.json|usage\.json|usage\.lock|ledger\.tsv|campaign\.json|"
+                 r"digest\.json|held\.json|digest\.lock|waits\b(?=/)|\.claim(?:\.lock)?(?![\w.])|\.state\.lock|"
+                 r"\.procs\.lock|watcher[^ /]*\.state|claims\.[^ ]*json|heavy-[^ ]*\.lock)|"
+                 r"\bSESSIONS\b|\bREGISTRY\b|\bregistry_dir\b")
+IMPORTER = "skills/orchestrator/scripts/tempo_import.py"  # the one file that reads old files: it moves them into the store
 
-# file -> the number of times its code names one. Lower an entry when an access goes; the last slice empties the list.
-OLD_FILE_READS = {
-    "skills/config/scripts/tempo_config.py": 2,
-    "skills/distill/scripts/tempo_distill.py": 4,
-    "skills/orchestrator/scripts/tempo_audit.py": 3,
-    "skills/orchestrator/scripts/tempo_branches.py": 3,
-    "skills/orchestrator/scripts/tempo_campaign.py": 1,
-    "skills/orchestrator/scripts/tempo_dash.py": 3,
-    "skills/orchestrator/scripts/tempo_fleet.py": 3,
-    "skills/orchestrator/scripts/tempo_inv.py": 1,
-    "skills/orchestrator/scripts/tempo_notify.py": 5,
-    "skills/orchestrator/scripts/tempo_notify_install.py": 1,
-    "skills/orchestrator/scripts/tempo_procs.py": 10,
-    "skills/orchestrator/scripts/tempo_prompt.py": 1,
-    "skills/orchestrator/scripts/tempo_stale.py": 1,
-    "skills/orchestrator/scripts/tempo_state.py": 33,
-    "skills/orchestrator/scripts/tempo_usage.py": 1,
+# file -> how often it names one without reading or writing it
+NAMED_ONLY = {
+    "skills/orchestrator/scripts/tempo_dash.py": 1,  # hides an old procs.json, which holds command lines, from the page
+    "skills/orchestrator/scripts/tempo_fleet.py": 1,  # whether and since when an unknown folder has a state.json
+    "skills/orchestrator/scripts/tempo_report.py": 2,  # a report's snapshot writes copies under these two names
+    "skills/orchestrator/scripts/tempo_state.py": 7,  # whether a record's old file is left; tempo_import reads it
 }
 
 
@@ -276,12 +362,127 @@ def over_the_list(plugin):
             if path.suffix not in (".py", ".ts", ".tsx", ".html") or ".test." in path.name:
                 continue
             name, n = path.relative_to(plugin).as_posix(), old_accesses(path)
-            if n > OLD_FILE_READS.get(name, 0):
-                found.append(f"{name}: {n} old-file accesses, the list has {OLD_FILE_READS.get(name, 0)}")
+            if name != IMPORTER and n > NAMED_ONLY.get(name, 0):
+                found.append(f"{name}: {n} old-file accesses, the list has {NAMED_ONLY.get(name, 0)}")
     return found
 
 
-class OldFileReads(unittest.TestCase):
+DELETES = {"remove", "unlink", "rmdir", "rmtree", "rename", "replace", "move"}  # calls that take a file away
+
+
+def deletions(source):
+    """(function, the text of what is taken away) of each call in `source` that deletes or renames a file."""
+    found = []
+
+    def walk(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DELETES:
+            owner = ast.unparse(node.func.value)
+            if owner in ("os", "shutil", "tempo_os"):
+                found.append((function, ast.unparse(node.args[0])))
+            elif node.func.attr != "replace" or len(node.args) == 1:  # str.replace takes two
+                found.append((function, owner))
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(ast.parse(source), "")
+    return found
+
+
+class RealFoldersUntouched(unittest.TestCase):
+    """Under run_tests.py no test reaches the person's own TEMPO folders."""
+
+    @unittest.skipUnless(os.name != "nt" and any(n.startswith("TEMPO_TEST_JOB_") for n in os.environ),
+                         "only a job of run_tests.py has folders of its own")
+    def test_every_folder_of_a_job_is_its_own(self):
+        import pwd
+        import tempo_procs
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        real = [home / ".tempo", home / ".cache" / "tempo", home / ".config" / "tempo"]
+        used = [Path.home() / ".tempo", Path.home() / ".cache" / "tempo", tempo_procs.HOME_CACHE,
+                tempo_procs.machine_file(), Path(tempo_db.location()["location"]),
+                Path(tempo_db.location(leases=True)["location"])]
+        for path in used:
+            path = path.resolve()
+            self.assertFalse([r for r in real if path == r.resolve() or r.resolve() in path.parents], path)
+
+
+class Python39Syntax(unittest.TestCase):
+    def test_every_script_and_hook_is_python_3_9(self):
+        for path in sorted([*PLUGIN.glob("skills/**/*.py"), *PLUGIN.glob("hooks/**/*.py")]):
+            with self.subTest(path.name):
+                ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
+
+
+class BackupsStay(unittest.TestCase):
+    """A finished Backup is never deleted, moved or changed."""
+
+    def test_only_the_part_file_of_a_backup_is_deleted_or_renamed(self):
+        found = deletions((SCRIPTS / "tempo_import.py").read_text(encoding="utf-8"))
+        old_files = {("_unlink_old", "path"),  # the recorded old files
+                     ("_delete_rows", "path"),  # a lock file this call made
+                     ("_finish", "folder"),  # an empty folder of the cache
+                     ("_scratch", "folder")}  # the temporary store
+        self.assertEqual({(f, what) for f, what in found if what != "part"}, old_files)
+        self.assertIn(("_write_backup", "part"), found)
+
+    def test_no_other_script_names_one(self):
+        named = [p.name for folder in ("skills", "hooks") for p in sorted((PLUGIN / folder).rglob("*.py"))
+                 if any("tempo.db.import" in text for _, text in strings(p.read_text(encoding="utf-8")))]
+        self.assertEqual(named, ["tempo_import.py"])
+
+    def test_the_scan_finds_each_form(self):
+        source = "def f():\n    os.remove(a)\n    b.unlink()\n    shutil.move(c, d)\n    e.rename(g)\n    s.replace('x', 'y')\n"
+        self.assertEqual(deletions(source), [("f", "a"), ("f", "b"), ("f", "c"), ("f", "e")])
+
+
+def importers(plugin, *modules):
+    """The scripts and hooks that import one of `modules`, at any depth of their code."""
+    found = []
+    for path in sorted([*plugin.glob("skills/**/*.py"), *plugin.glob("hooks/**/*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            if any(n.split(".")[0] in modules for n in names):
+                found.append(path.name)
+                break
+    return found
+
+
+def lock_calls(plugin):
+    """(file, function) of each call of tempo_os.lock in the scripts and hooks."""
+    found = []
+
+    def walk(node, name, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in ("tempo_os.lock", "lock"):
+            found.append((name, function))
+        for child in ast.iter_child_nodes(node):
+            walk(child, name, function)
+
+    for path in sorted([*plugin.glob("skills/**/*.py"), *plugin.glob("hooks/**/*.py")]):
+        if path.name != "tempo_os.py":
+            walk(ast.parse(path.read_text(encoding="utf-8")), path.name, "")
+    return found
+
+
+class OneAccessModule(unittest.TestCase):
+    def test_only_the_backend_opens_a_database(self):
+        # tempo_python imports the module, to read its version; the backend takes it from there
+        self.assertEqual(importers(PLUGIN, "sqlite3"), ["tempo_python.py"])
+        opening = [p.name for p in sorted([*PLUGIN.glob("skills/**/*.py"), *PLUGIN.glob("hooks/**/*.py")])
+                   if calls(ast.parse(p.read_text(encoding="utf-8")), "sqlite3.connect")]
+        self.assertEqual(opening, ["tempo_db.py"])
+
+    def test_only_the_access_module_reaches_the_store_and_the_importer(self):
+        # tempo_import is the importer: it works on the backend itself
+        self.assertEqual(importers(PLUGIN, "tempo_db", "tempo_import"), ["tempo_import.py", "tempo_state.py"])
+
+    def test_no_file_lock_is_left_but_the_one_that_makes_a_store(self):
+        self.assertEqual([c for c in lock_calls(PLUGIN) if c[0] != "tempo_import.py"], [("tempo_db.py", "_making")])
+
     def test_no_file_reads_more_old_files_than_listed(self):
         self.assertEqual(over_the_list(PLUGIN), [])
 

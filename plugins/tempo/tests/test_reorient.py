@@ -17,6 +17,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 HOOK = PLUGIN / "hooks" / "reorient.py"
 UPDATE = PLUGIN / "hooks" / "check_update.py"
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
+import state_seed  # noqa: E402
 import tempo_procs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
@@ -29,12 +30,12 @@ class Reorient(unittest.TestCase):
         self.repo = self.tmp / "repo"
         (self.repo / "src").mkdir(parents=True)
         self.cache = self.tmp / "cache"  # an empty session registry: the hook falls back to the checkout
+        state_seed.use(self, self.cache)
 
     def task(self, tid, stage, status="RUNNING", root=None, **extra):
         d = (root or self.repo) / ".tempo" / tid
-        d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": tid, "stage": stage, "status": status, "mode": "FULL",
-                                                  "next": None, "waiting": None, **extra}))
+        state_seed.seed_task(d.parent, d.name, {"task": tid, "stage": stage, "status": status, "mode": "FULL",
+                                                  "next": None, "waiting": None, **extra})
         return d
 
     def run_hook(self, cwd=None, source="compact", cache=None):
@@ -50,6 +51,19 @@ class Reorient(unittest.TestCase):
         self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
         return data["hookSpecificOutput"]["additionalContext"]
 
+    def test_a_folder_that_cannot_be_read_is_left_out_beside_a_good_one(self):
+        bad = self.task("T-001", "BUILD")
+        self.task("T-002", "QA")
+        state_seed.break_state(bad)
+        text = self.context(self.run_hook())
+        self.assertNotIn("T-001", text)
+        self.assertIn("- T-002 (", text)
+
+    def test_a_store_that_cannot_be_read_adds_no_note(self):
+        self.task("T-001", "BUILD")
+        (self.cache / "tempo.db").write_bytes(b"not a database\n" * 300)
+        self.assertEqual(self.run_hook(), "")
+
     def test_no_task_is_silent(self):
         self.assertEqual(self.run_hook(), "")
         (self.repo / ".tempo").mkdir()
@@ -62,7 +76,8 @@ class Reorient(unittest.TestCase):
         self.assertIn("stage REVIEW", text)
         self.assertIn("§3.10", text)
         self.assertIn("§2 and §4", text)
-        self.assertIn(str((d / "state.md").as_posix()), text)
+        self.assertIn(f"tempo_state.py show {d.as_posix()}", text)
+        self.assertNotIn("state.md", text)
         self.assertIn("Next action: REVIEW round 2", text)
         self.assertIn("skills/orchestrator/SKILL.md", text)
 
@@ -179,9 +194,9 @@ class BesideCheckUpdate(unittest.TestCase):
     def test_outputs_combine_without_clashing(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
         d = tmp / ".tempo" / "T-001"
-        d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": "T-001", "stage": "QA", "status": "RUNNING"}))
+        state_seed.seed_task(d.parent, d.name, {"task": "T-001", "stage": "QA", "status": "RUNNING"})
         env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache")}
         payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "cwd": str(tmp)})
         ours = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env).stdout
@@ -200,6 +215,20 @@ class BesideCheckUpdate(unittest.TestCase):
         self.assertNotIn("continue", a)
         self.assertNotIn("decision", a)
 
+
+class HomeFolder(unittest.TestCase):
+    def test_a_folder_that_holds_only_the_store_names_no_task(self):
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, plain = tmp / "home", tmp / "home" / "plain"
+        plain.mkdir(parents=True)
+        (home / ".tempo").mkdir()
+        (home / ".tempo" / "tempo.db").write_bytes(b"")
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TEMPO_CACHE": str(tmp / "cache"),
+               "TEMPO_NOTIFY": "0"}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "cwd": str(plain)})
+        r = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
 if __name__ == "__main__":
     unittest.main()

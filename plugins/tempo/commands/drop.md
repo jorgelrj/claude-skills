@@ -10,4 +10,4 @@ Drop TEMPO task: $ARGUMENTS
 3. Run `<stale> drop --task <dir> --why "<reason>"`. With a reason, the task needs no evidence; a guard still refuses it.
 4. IF it prints a `REFUSED <project>/<id>: guard: ...` line, THEN show me the guards (a running session, an open or unreadable PR, unpushed or uncommitted work, or a child with one) and ask whether to drop anyway. Only on my yes, run `<stale> drop --guarded <dir> --why "<reason>"`. IF it prints any other `REFUSED` line, THEN show it and stop.
 5. On `DROPPED`, tell me in one line: the folder stays where it is until `/tempo:stale` or `/tempo:distill` archives it, and `/tempo:resume <task> revive` brings it back. Worktrees and branches stay until `/tempo:cleanup` or `/tempo:stale` finishes them.
-6. Never write `state.json`, remove a worktree or branch, or move a folder by hand. The drop goes only through `<stale> drop`.
+6. Never change the task state, remove a worktree or branch, or move a folder by hand. The drop goes only through `<stale> drop`.

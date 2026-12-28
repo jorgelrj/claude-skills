@@ -18,7 +18,6 @@ Prints `CHECK <n>: PASS | <what>` or `CHECK <n>: UNCLEAR | <why>` per check, the
 It never prints FAIL: only the verifier fails an audit, so a slip in a document's format cannot stop a run.
 """
 import argparse
-import errno
 import json
 import os
 import re
@@ -31,6 +30,9 @@ sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
 import check_doc  # noqa: E402
 
 sys.path.insert(0, str(HERE))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -189,7 +191,7 @@ def check_docs(d, repo, a):
 
 
 def check_reviews(d, repo, a):
-    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "reviews", str(d), "--head", a.head, "--repo", str(repo),
+    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "reviews", str(d), "--head", a.head, "--repo", str(repo),
                         *(["--order-check"] if a.order_check else [])], capture_output=True, text=True)
     lines = r.stdout.strip().splitlines()
     if r.returncode or not lines or lines[-1] != "REVIEWS: OK":
@@ -199,13 +201,9 @@ def check_reviews(d, repo, a):
 
 
 def state(d):
-    try:
-        found = tempo_state.read(d)
-    except tempo_state.BadState as e:
-        raise Unclear(f"state.json: {e.__cause__}")
+    found = tempo_state.read(d)
     if found is None:
-        missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(d / "state.json"))
-        raise Unclear(f"state.json: {missing}")
+        raise Unclear(f"task state: {d} holds no task")
     return found
 
 
@@ -227,6 +225,10 @@ def to_judge(d):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
     p.add_argument("--head", required=True)

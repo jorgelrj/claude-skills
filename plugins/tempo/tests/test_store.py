@@ -29,13 +29,15 @@ from unittest import mock
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(PLUGIN / "tests"))
 import tempo_db  # noqa: E402
+import tempo_import  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_python  # noqa: E402
 import tempo_state  # noqa: E402
+import state_seed  # noqa: E402
 
-GROUPS = {"tasks", "fleet", "campaign", "notify", "run"}
 UNSET = ("TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME", "TEMPO_PYTHON_SWITCH", "GIT_DIR", "GIT_COMMON_DIR",
          "GIT_WORK_TREE")
 
@@ -98,14 +100,11 @@ class Case(unittest.TestCase):
         self.addCleanup(patch.stop)
         for name in UNSET:
             os.environ.pop(name, None)
-        self.switch(GROUPS)
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.tmp)  # without TEMPO_CACHE the store looks for old files from the working folder up
         self.repo = self.checkout("repo")
         self.task = self.repo / ".tempo" / "T-001"
-
-    def switch(self, groups):
-        patch = mock.patch.object(tempo_state, "STORE_GROUPS", set(groups))
-        patch.start()
-        self.addCleanup(patch.stop)
 
     def checkout(self, name, remote=None):
         folder = self.tmp / name
@@ -142,7 +141,6 @@ class Case(unittest.TestCase):
         """A process of its own that runs `call` and stops at the step `point` until it is resumed. It says when it
         waits for another maker, so no test has to guess with a sleep."""
         head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'fleet', 'campaign', 'notify', 'run'}\n"
                 "def at(point):\n"
                 "    if point in (sys.argv[2], 'making-waits'):\n"
                 "        print('at ' + point, flush=True)\n"
@@ -182,48 +180,18 @@ class Case(unittest.TestCase):
 
     def child(self, code, *args):
         """Run `code` in a process of its own, with the store switched on."""
-        head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'fleet', 'campaign', 'notify', 'run'}\n")
+        head = ("import os, signal, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n")
         return subprocess.run([sys.executable, "-c", head + code, str(SCRIPTS), *map(str, args)],
                               capture_output=True, text=True, timeout=60)
 
 
 class Gate(Case):
-    def test_a_group_that_is_not_switched_has_no_store_side(self):
-        self.switch(())
-        for call in (lambda: tempo_state.records("usage"), lambda: tempo_state.record("usd", "K-1"),
-                     lambda: tempo_state.records("wait"), lambda: tempo_state.add_record("held", {}),
-                     lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
-                     lambda: tempo_state.change_record("claims", "fleet:K-1.aa/7", lambda rec: None),
-                     lambda: tempo_state.leased("heavy:0"), lambda: tempo_state.lease("hold:x:1").__enter__()):
-            with self.assertRaises(NotImplementedError):
-                call()
-        # the others answer from the old files
-        self.assertIsNone(tempo_state.read(self.task))
-        self.assertEqual(tempo_state.sessions(), [])
-        self.assertEqual(tempo_state.records("fleet"), {})
-        self.assertIsNone(tempo_state.record("watcher", "campaign"))
-        self.assertFalse(self.task.exists())
-        self.assertIsNotNone(tempo_state.create(self.task, state()))
-        self.assertEqual([p.name for p in self.task.iterdir()], ["state.json"])
-        self.assertFalse(Path(tempo_db.location()["location"]).exists())
-
-    def test_watchers_of_one_side_need_only_that_group(self):
-        self.switch({"fleet"})
-        self.assertEqual(tempo_state.records("watcher", "fleet"), {})
-        self.assertEqual(tempo_state.records("watcher"), {})
-        tempo_state.change_record("watcher", "fleet:aa", lambda rec: rec.update(pid=1))
-        old = self.tmp / "cache" / "campaigns"
-        old.mkdir(parents=True)
-        (old / "watcher.c.state").write_text('{"pid": 2}', encoding="utf-8")
-        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp / "cache"):
-            found = tempo_state.records("watcher")
-        self.assertEqual({key: rec["pid"] for key, rec in found.items()}, {"campaign:c": 2, "fleet:aa": 1})
+    def test_the_level_is_the_number_of_import_groups(self):
+        self.assertEqual(tempo_state.LEVEL, len(tempo_import.GROUPS))
 
     def test_the_errors_are_the_stores(self):
         self.assertIs(tempo_state.StoreError, tempo_db.StoreError)
         self.assertIs(tempo_state.NotImported, tempo_db.NotImported)
-        self.assertEqual(tempo_state.STORE_GROUPS, GROUPS)
 
 
 class Create(Case):
@@ -488,109 +456,719 @@ class Read(Case):
         self.assertEqual([p for p, _ in tempo_state.tasks(other)], [other / ".tempo" / "T-007"])
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_only_no_such_file_is_no_task(self):
-        self.switch(())
-        self.task.parent.mkdir(parents=True)
-        self.assertFalse(tempo_state.is_task(self.task))  # no folder
-        self.task.write_text("x", encoding="utf-8")
-        self.assertFalse(tempo_state.is_task(self.task))  # a file as the folder
-        self.task.unlink()
-        self.task.mkdir()
-        file = self.task / "state.json"
-        file.write_text("{}", encoding="utf-8")
-        for closed, mode in ((self.task, 0o700), (file, 0o600)):
-            with self.subTest(closed=closed.name):
-                closed.chmod(0)
-                try:
-                    self.assertTrue(tempo_state.is_task(self.task))
-                    self.assertIsNone(tempo_state.create(self.task, state()))
-                    with self.assertRaises(tempo_state.BadState):
-                        tempo_state.change(self.task, lambda st: self.fail("not read"))
-                finally:
-                    closed.chmod(mode)  # before the cleanup of the folder, also when a check fails
-                self.assertEqual([p.name for p in self.task.iterdir()], ["state.json"])
-                self.assertEqual(file.read_text(encoding="utf-8"), "{}")
-
-    def test_events_skip_what_is_no_object(self):
-        self.switch(())  # the old events.jsonl
-        self.assertEqual(tempo_state.events(self.task), [])
-        self.task.mkdir(parents=True)
-        self.assertEqual(tempo_state.events(self.task), [])  # no file
-        log = self.task / "events.jsonl"
-        log.write_bytes(b'{"ev": "a", "note": "\xff"}\n[1]\n"x"\nnull\n{broken\n\n{"ev": "b"}\n')
-        self.assertEqual(tempo_state.events(self.task), [{"ev": "a", "note": "\ufffd"}, {"ev": "b"}])
-        if os.name != "nt":  # symlinks
-            other = self.tmp / "other.jsonl"
-            other.write_text('{"ev": "c"}\n', encoding="utf-8")
-            log.unlink()
-            log.symlink_to(other)
-            self.assertEqual(tempo_state.events(self.task), [])  # a link out of the folder
-
-
-class OldRead(Case):
-    """read and its neighbours while `tasks` is not switched: the old state.json."""
-
-    def setUp(self):
-        super().setUp()
-        self.switch(())
-        self.task.mkdir(parents=True)
-        self.file = self.task / "state.json"
-
-    def bad(self, why, cause):
-        with self.assertRaises(tempo_state.BadState) as caught:
-            tempo_state.read(self.task)
-        self.assertEqual(caught.exception.why, why)
-        self.assertIsInstance(caught.exception.__cause__, cause)
+    def test_a_value_that_cannot_be_read_is_never_no_task(self):
+        self.made()
+        self.run_sql("UPDATE attrs SET value = '{' WHERE name = 'title'")
+        for call in (lambda: tempo_state.read(self.task),
+                     lambda: tempo_state.change(self.task, lambda st: self.fail("not read"))):
+            with self.assertRaisesRegex(tempo_state.StoreError, "cannot be read"):
+                call()
         self.assertTrue(tempo_state.is_task(self.task))
         self.assertIsNone(tempo_state.create(self.task, state()))  # nothing overwrites it
         unread = []
         self.assertEqual(tempo_state.tasks(self.repo, unreadable=unread), [])
         self.assertEqual([p for p, _ in unread], [self.task])
-        self.assertEqual(tempo_state.tasks(self.repo), [])
-        return caught.exception
 
-    def test_no_state_is_no_task(self):
+    def test_only_no_such_file_is_no_task(self):
+        self.task.parent.mkdir(parents=True)
+        self.assertFalse(tempo_state.is_task(self.task))  # no folder
+        self.task.write_text("x", encoding="utf-8")
+        self.assertFalse(tempo_state.is_task(self.task))  # a file as the folder
+        self.task.unlink()
+        self.made()
+        if os.name != "nt" and not (hasattr(os, "getuid") and os.getuid() == 0):
+            self.task.chmod(0)
+            try:
+                for call in (lambda: tempo_state.is_task(self.task), lambda: tempo_state.create(self.task, state()),
+                             lambda: tempo_state.change(self.task, lambda st: self.fail("not read"))):
+                    with self.assertRaises(tempo_state.StoreError):
+                        call()
+            finally:
+                self.task.chmod(0o700)  # before the cleanup of the folder, also when a check fails
+
+class Waiting(Case):
+    """A cache of its own for the importer, which reads the old files tempo_procs points at."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.tmp / "cache"
+        patch = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def old(self, folder, record=True):
+        """The state.json an older TEMPO wrote in `folder`, and with `record` its line in that TEMPO's task list."""
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state.json").write_text(json.dumps(state(folder.name)), encoding="utf-8")
+        if record:
+            (self.cache / "tasks").mkdir(parents=True, exist_ok=True)
+            (self.cache / "tasks" / f"{tempo_procs.tag(folder)}.json").write_text(
+                json.dumps({"dir": str(folder), "task": folder.name}), encoding="utf-8")
+
+
+class NotImportedReaders:
+    """The access functions of a group that waits: tests of NotImported."""
+
+    def test_every_reader_raises_while_the_group_waits(self):
+        self.made()
+        root, other = self.repo / ".tempo", self.repo / ".tempo" / "T-002"
+        self.old(other)
+        calls = {
+            "read": lambda: tempo_state.read(self.task),
+            "is_task": lambda: tempo_state.is_task(self.task),
+            "create": lambda: tempo_state.create(root / "T-009", state("T-009")),
+            "claim": lambda: tempo_state.claim(root),
+            "change": lambda: tempo_state.change(self.task, lambda st: self.fail("called")),
+            "events": lambda: tempo_state.events(self.task),
+            "add_event": lambda: tempo_state.add_event(self.task, ev="x"),
+            "touched": lambda: tempo_state.touched(self.task),
+            "tasks": lambda: tempo_state.tasks(),
+            "tasks of a checkout": lambda: tempo_state.tasks(self.repo, unreadable=[]),
+            "folders": lambda: tempo_state.folders(),
+            "prune": lambda: tempo_state.prune(),
+            "procs": lambda: tempo_state.procs(self.task),
+            "change_procs": lambda: tempo_state.change_procs(self.task, lambda rows: self.fail("called")),
+            "sessions": lambda: tempo_state.sessions(),
+            "register": lambda: tempo_state.register(self.task, 0),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Atasks, 2 old files: run .*tempo_state\.py.* db import-files\Z")
+        self.assertFalse((root / "T-009").exists())
+        self.assertEqual([p.name for p in root.iterdir() if p.name.startswith("T-")].count("T-003"), 0)
+
+    def test_one_folder_raises_and_the_list_goes_on(self):
+        imported = self.repo / ".tempo" / "T-002"
+        self.old(imported)
+        tempo_import.run()
+        self.made()
+        late = self.repo / ".tempo" / "T-003"
+        self.old(late, record=False)
+        copy = self.repo / ".tempo" / "T-004"
+        shutil.copytree(self.task, copy)
+        (copy / "state.json").write_text("{}", encoding="utf-8")
+        calls = {
+            "read": lambda: tempo_state.read(late),
+            "create": lambda: tempo_state.create(late, state("T-003")),
+            "change": lambda: tempo_state.change(late, lambda st: self.fail("called")),
+            "events": lambda: tempo_state.events(late),
+            "add_event": lambda: tempo_state.add_event(late, ev="x"),
+            "touched": lambda: tempo_state.touched(late),
+            "procs": lambda: tempo_state.procs(late),
+            "change_procs": lambda: tempo_state.change_procs(late, lambda rows: self.fail("called")),
+            "register": lambda: tempo_state.register(late, 0),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertTrue(str(caught.exception).startswith(f"{late}: run "), caught.exception)
+        self.assertTrue(tempo_state.is_task(late))
+        for checkout in (self.repo, None):
+            with self.subTest(checkout=checkout):
+                unread = []
+                found = tempo_state.tasks(checkout, unreadable=unread)
+                self.assertEqual([p.name for p, _ in found], ["T-001", "T-002"])
+                self.assertEqual([(p, type(e)) for p, e in unread], [(late, tempo_state.NotImported)])
+                self.assertEqual([p.name for p, _ in tempo_state.tasks(checkout)], ["T-001", "T-002"])
+        self.assertEqual([p.name for p in tempo_state.folders()], ["T-001", "T-002"])
+        self.assertEqual(tempo_state.prune(), [])
+        self.assertEqual(tempo_state.sessions(), [])
+
+    def test_lock_files_alone_wait_for_nothing(self):
+        bare = self.repo / ".tempo" / "T-002"
+        bare.mkdir(parents=True)
+        self.made()
+        for path in (self.task / ".state.lock", bare / ".procs.lock", self.repo / ".tempo" / ".claim.lock",
+                     self.cache / "usage.lock", self.cache / "fleet" / "K-1.lock"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+        self.assertIsNone(tempo_state.read(bare))
+        self.assertFalse(tempo_state.is_task(bare))
+        self.assertEqual([p.name for p, _ in tempo_state.tasks(self.repo)], ["T-001"])
+        self.assertEqual(tempo_state.sessions(), [])
+
+    def old_fleet(self):
+        (self.cache / "fleet").mkdir(parents=True, exist_ok=True)
+        (self.cache / "fleet" / "K-1.json").write_text(json.dumps({"key": "K-1", "status": "DONE"}), encoding="utf-8")
+
+    def test_the_records_of_fleet_raise_while_it_waits(self):
+        self.old_fleet()
+        calls = {
+            "records": lambda: tempo_state.records("fleet"),
+            "records with a list": lambda: tempo_state.records("ledger", unreadable=[]),
+            "record": lambda: tempo_state.record("usage", "/x"),
+            "change_record": lambda: tempo_state.change_record("usd", "K-1", lambda r: self.fail("called")),
+            "new_record": lambda: tempo_state.new_record("fleet", "K-2", {}),
+            "add_record": lambda: tempo_state.add_record("ledger", {}),
+            "forget_record": lambda: tempo_state.forget_record("usd", "K-1"),
+            "a watcher": lambda: tempo_state.record("watcher", "fleet"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Afleet, 1 old files: run .* db import-files\Z")
+
+    def old_campaign(self):
+        (self.cache / "campaigns" / "c-1").mkdir(parents=True, exist_ok=True)
+        (self.cache / "campaigns" / "c-1" / "campaign.json").write_text(json.dumps({"id": "c-1", "nodes": {}}),
+                                                                        encoding="utf-8")
+
+    def test_the_records_of_campaign_raise_while_it_waits(self):
+        self.old_campaign()
+        calls = {
+            "records": lambda: tempo_state.records("campaign"),
+            "records with a list": lambda: tempo_state.records("campaign", unreadable=[]),
+            "record": lambda: tempo_state.record("campaign", "c-2"),
+            "change_record": lambda: tempo_state.change_record("campaign", "c-1", lambda r: self.fail("called")),
+            "new_record": lambda: tempo_state.new_record("campaign", "c-2", {}),
+            "a watcher": lambda: tempo_state.record("watcher", "campaign"),
+            "a change of a watcher": lambda: tempo_state.change_record("watcher", "campaign:c-1", lambda r: None),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Acampaign, 1 old files: run .* db import-files\Z")
+
+    def test_dash_campaigns_exits_4_while_a_group_waits(self):
+        self.made()
+        self.old_campaign()
+        for more in ((), ("--json",)):
+            with self.subTest(more=more):
+                script = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_dash.py"
+                r = subprocess.run([sys.executable, str(script), "campaigns", *more], cwd=str(self.tmp),
+                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+                self.assertEqual((r.returncode, r.stdout), (4, ""), r.stderr)
+                self.assertRegex(r.stderr, r"(?m)^NOT IMPORTED: campaign, 1 old files: run .* db import-files$")
+
+
+class NotImportedScripts(Waiting):
+    """What NotImported.test_<script> shares."""
+
+    def cli(self, script, *args):
+        folder = PLUGIN / "skills" / ("distill" if script == "tempo_distill.py" else
+                                      "config" if script == "tempo_config.py" else "orchestrator") / "scripts"
+        return subprocess.run([sys.executable, str(folder / script), *map(str, args)], cwd=str(self.tmp),
+                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+
+
+class NotImported(NotImportedReaders, NotImportedScripts):
+    WAITS = r"(?m)^NOT IMPORTED: tasks, \d+ old files: run .*tempo_state\.py.* db import-files$"
+
+    def waiting(self, *calls):
+        """While the group waits, each command exits 4 with the line, prints no list and leaves the old files."""
+        self.old(self.task)
+        for script, *args in calls:
+            with self.subTest(script=script, args=args[:2]):
+                r = self.cli(script, *args)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertRegex(r.stderr, self.WAITS)
+                self.assertNotRegex(r.stdout, "(?i)none|nil|total|no open")
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def late_folder(self):
+        """Once imported: T-001 is in the store, and T-003 holds old files the store does not know."""
+        tempo_import.run()
+        if tempo_state.change(self.task, lambda st: st.update(stage="DONE", status="DONE")) is None:
+            self.made(stage="DONE", status="DONE")
+        late = self.repo / ".tempo" / "T-003"
+        self.old(late, record=False)
+        return late
+
+    def given(self, late, script, *args):
+        r = self.cli(script, *args)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"NOT IMPORTED: {late}: run ", r.stderr)
+
+    def listed(self, late, script, *args):
+        r = self.cli(script, *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((r.stdout + r.stderr).count(f"NOT IMPORTED: {late}: run "), 1, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_stale(self):
+        self.waiting(("tempo_stale.py", "scan", "--root", self.repo, "--offline"),
+                     ("tempo_stale.py", "drop", "--task", self.task, "--why", "x", "--offline"),
+                     ("tempo_stale.py", "archive", "--task", self.task, "--offline"),
+                     ("tempo_stale.py", "revive", "--task", self.task))
+        late = self.late_folder()
+        self.assertIn("1 read", self.listed(late, "tempo_stale.py", "scan", "--root", self.repo, "--offline"))
+        for verb, more in (("drop", ["--why", "x", "--offline"]), ("archive", ["--offline"]), ("revive", [])):
+            self.given(late, "tempo_stale.py", verb, "--task", late, *more)
+
+    def test_stale_checks_every_named_folder_before_it_changes_one(self):
+        late = self.late_folder()
+        tempo_state.change(self.task, lambda st: st.update(status="DROPPED"))
+        self.given(late, "tempo_stale.py", "archive", "--task", self.task, "--task", late, "--offline")
+        self.assertTrue(self.task.is_dir())
+
+    def test_stale_revives_nothing_beside_a_child_that_is_not_imported(self):
+        late = self.late_folder()
+        other = self.made(self.repo / ".tempo" / "T-002", status="DROPPED")
+        tempo_state.change(self.task, lambda st: st.update(
+            status="DROPPED", dropped={"why": "x", "children": [str(late), str(other)]}))
+        self.given(late, "tempo_stale.py", "revive", "--task", self.task)
+        self.assertEqual([tempo_state.read(d)["status"] for d in (self.task, other)], ["DROPPED", "DROPPED"])
+
+    def test_stale_and_distill_ask_for_fleet_before_they_move_anything(self):
+        self.made(stage="DONE", status="DONE")
+        (self.cache / "fleet").mkdir(parents=True, exist_ok=True)
+        (self.cache / "fleet" / "K-1.json").write_text('{"key": "K-1"}', encoding="utf-8")
+        for script, *args in (("tempo_stale.py", "archive", "--task", self.task, "--offline"),
+                              ("tempo_distill.py", "apply", "--task", "T-001", "--archive", "--repo", self.repo),
+                              ("tempo_distill.py", "archive", "--days", "30", "--repo", self.repo)):
+            with self.subTest(script=script, args=args[:2]):
+                r = self.cli(script, *args)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("NOT IMPORTED: fleet, 1 old files: run ", r.stderr)
+        self.assertTrue(self.task.is_dir())
+
+    def test_distill(self):
+        self.waiting(("tempo_distill.py", "list", "--repo", self.repo),
+                     ("tempo_distill.py", "list", "--json", "--repo", self.repo),
+                     ("tempo_distill.py", "apply", "--task", "T-001", "--delete", "--repo", self.repo),
+                     ("tempo_distill.py", "due", "--threshold", "1", "--repo", self.repo),
+                     ("tempo_distill.py", "archive", "--days", "30", "--repo", self.repo),
+                     ("tempo_distill.py", "archive", "--days", "30", "--delete", "T-002", "--repo", self.repo))
+        late = self.late_folder()
+        self.assertIn("T-001", self.listed(late, "tempo_distill.py", "list", "--repo", self.repo))
+        out = self.listed(late, "tempo_distill.py", "list", "--json", "--repo", self.repo)
+        self.assertEqual([x["id"] for x in json.loads(out)], ["T-001"])
+        self.given(late, "tempo_distill.py", "apply", "--task", "T-003", "--delete", "--repo", self.repo)
+        self.assertTrue((late / "state.json").is_file())
+        archived = self.repo / ".tempo" / "archive" / "T-004"
+        self.old(archived, record=False)
+        r = self.cli("tempo_distill.py", "archive", "--days", "1", "--repo", self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"NOT IMPORTED: {archived}: run ", r.stdout)
+        self.given(archived, "tempo_distill.py", "archive", "--days", "1", "--delete", "T-004", "--repo", self.repo)
+        self.assertTrue(archived.is_dir())
+
+    def test_branches(self):
+        self.waiting(("tempo_branches.py", "finish", "--repo", self.repo, "--task", self.task),
+                     ("tempo_branches.py", "sweep", "--repo", self.repo))
+        late = self.late_folder()
+        self.given(late, "tempo_branches.py", "finish", "--repo", self.repo, "--task", late)
+        self.given(late, "tempo_branches.py", "sweep", "--repo", self.repo)  # it deletes branches: nothing goes
+
+    def test_report(self):
+        body = self.tmp / "body.md"
+        body.write_text("x", encoding="utf-8")
+        filing = ("tempo_report.py", "file", "--title", "t", "--body-file", body, "--dry-run", "--target", "a/b",
+                  "--repo", self.repo, "--snapshot")
+        self.waiting(("tempo_report.py", "context", "--repo", self.repo), (*filing, self.task))
+        late = self.late_folder()
+        out = self.listed(late, "tempo_report.py", "context", "--full-context", "--repo", self.repo)
+        self.assertIn("T-001", out)
+        out = self.cli("tempo_report.py", "context", "--repo", self.repo).stdout
+        self.assertIn("NOT IMPORTED: <repo>/.tempo/T-003: run ", out)
+        self.assertNotIn(str(self.tmp), out)
+        self.given(late, "tempo_report.py", "context", "--task", "T-003", "--repo", self.repo)
+        self.given(late, *filing, late)
+
+    def test_audit(self):
+        self.waiting(("tempo_audit.py", self.task, "--head", "x", "--base", "y"))
+        late = self.late_folder()
+        self.given(late, "tempo_audit.py", late, "--head", "x", "--base", "y")
+
+    def test_inv(self):
+        root = self.repo / ".tempo"
+        self.waiting(("tempo_inv.py", "find", root, "--ticket", "K-1"),
+                     ("tempo_inv.py", "check", self.task, "--repo", self.repo, "--head", "abc"))
+        late = self.late_folder()
+        self.made(root / "INV-K-1", flow="INV", status="DONE")
+        other = root / "INV-K-1-2"
+        self.old(other, record=False)
+        out = self.listed(other, "tempo_inv.py", "find", root, "--ticket", "K-1")
+        self.assertIn("INV: INV-K-1 DONE", out)
+        self.given(late, "tempo_inv.py", "check", late, "--repo", self.repo, "--head", "abc")
+
+    def test_evidence(self):
+        args = lambda d: ("tempo_evidence.py", "render", "--task", d, "--report", self.tmp / "qa.md", "--out",
+                          d / "qa" / "c.md", "--task-branch", "feat/x")
+        self.waiting(args(self.task))
+        late = self.late_folder()
+        self.given(late, *args(late))
+
+    def test_prompt(self):
+        self.waiting(("tempo_prompt.py", "common", self.task))
+        late = self.late_folder()
+        self.given(late, "tempo_prompt.py", "common", late)
+        self.assertFalse((late / "prompts").exists())
+
+    def test_integrate(self):
+        args = lambda d: ("tempo_integrate.py", d, "--cfg", "c", "--repo", self.repo, "--worktree", self.repo,
+                          "--task-branch", "t", "--base", "b", "--base-branch", "main", "--kind", "WAVE")
+        self.waiting(args(self.task))
+        late = self.late_folder()
+        self.given(late, *args(late))
+
+    def test_config(self):
+        args = lambda d: ("tempo_config.py", "sync", "start", "--repo", self.repo, "--text", "nothing", "--task", d)
+        if subprocess.run([sys.executable, "-c", "import yaml, jsonschema"], capture_output=True).returncode:
+            self.skipTest("pyyaml and jsonschema cannot be imported")
+        (self.repo / ".tempo").mkdir(exist_ok=True)
+        (self.repo / ".tempo" / "config.yaml").write_text("version: 1\n", encoding="utf-8")
+        self.old(self.task)
+        r = self.cli(*args(self.task))
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("NOT IMPORTED: tasks, 2 old files: run ", r.stdout + r.stderr)
+
+    def test_dash(self):
+        roots = ["--root", self.repo]
+        self.waiting(("tempo_dash.py", "list", *roots), ("tempo_dash.py", "list", "--only-roots", *roots),
+                     ("tempo_dash.py", "list", "--json"), ("tempo_dash.py", "prs", *roots))
+        late = self.late_folder()
+        for more in ([], ["--only-roots"]):
+            self.assertIn("T-001", self.listed(late, "tempo_dash.py", "list", "--hours", "0", *more, *roots))
+        body = json.loads(self.cli("tempo_dash.py", "list", "--json", "--hours", "0", *roots).stdout)
+        self.assertEqual([t["task"] for t in body["tasks"]], ["T-001"])
+        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
+        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body["unreadable"])
+        self.listed(late, "tempo_dash.py", "prs", "--hours", "0", *roots)
+
+    def test_the_records_of_notify_raise_while_it_waits(self):
+        self.made()
+        (self.cache / "notify").mkdir(parents=True, exist_ok=True)
+        (self.cache / "notify" / "held.json").write_text("[]", encoding="utf-8")
+        calls = {
+            "records": lambda: tempo_state.records("wait"),
+            "records with a list": lambda: tempo_state.records("held", unreadable=[]),
+            "record": lambda: tempo_state.record("digest", "2026-01-02/pushover"),
+            "record of a wait": lambda: tempo_state.record("wait", str(self.task)),
+            "change_record": lambda: tempo_state.change_record("wait", str(self.task), lambda r: self.fail("called")),
+            "add_record": lambda: tempo_state.add_record("held", {}),
+            "forget_record": lambda: tempo_state.forget_record("digest", "2026-01-02/pushover"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
+                call()
+            self.assertRegex(str(caught.exception), r"\Anotify, 1 old files: run .* db import-files\Z")
+
+    def test_notify_list(self):
+        self.waiting(("tempo_notify.py", "list"), ("tempo_notify.py", "list", "--json"),
+                     ("tempo_notify.py", "preview", self.task))
+        late = self.late_folder()
+        self.listed(late, "tempo_notify.py", "list")
+        body = json.loads(self.cli("tempo_notify.py", "list", "--json").stdout)
+        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
+        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body)
+        self.given(late, "tempo_notify.py", "preview", late)
+        self.given(late, "tempo_notify.py", "dismiss", late)
+
+    def test_the_commands_that_stale_and_audit_start_start_no_import(self):
+        import tempo_audit
+        import tempo_stale
+        done = subprocess.CompletedProcess([], 0, "REVIEWS: OK\n", "")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            tempo_stale.call_state(["set", self.task])
+            tempo_audit.check_reviews(self.task, self.repo, types.SimpleNamespace(head="x", order_check=False))
+        for call in run.call_args_list:
+            words = call.args[0]
+            self.assertEqual(words[words.index(str(SCRIPTS / "tempo_state.py")) + 1], "--no-import", words)
+
+
+class ArchivedChildren(Case):
+    """Every walk over a task's children leaves out one in .tempo/archive/, where the store's link follows it."""
+
+    def test_each_walk_leaves_it_out(self):
+        import tempo_campaign
+        import tempo_notify
+        here, away = self.repo / ".tempo" / "T-002", self.repo / ".tempo" / "archive" / "T-003"
+        url = "https://x/pull/{}".format
+        for folder, n in ((here, 2), (away, 3)):
+            self.made(folder, task_branch=f"feat/{n}", status="RUNNING",
+                      prs=[{"url": url(n), "state": "OPEN"}], pr=url(n))
+        self.made(children={"a": {"folder": str(here)}, "b": {"folder": str(away)}}, stage="CI-WAIT")
+        st = tempo_state.read(self.task)
+        self.assertEqual([f.name for f, _ in tempo_notify.child_states(st)], ["T-002"])
+        self.assertEqual(tempo_notify.workspace_prs(st), url(2))
+        self.assertEqual([Path(f).name for f in tempo_procs.children_of(self.task)], ["T-002"])
+        self.assertEqual([name for name, _, _ in tempo_state.live_children(st)], ["a"])
+        node = {"task_dir": str(self.task), "prs": [{"url": url(n), "state": "OPEN"} for n in (2, 3)]}
+        heads, left = tempo_campaign.node_branches({"nodes": {"n": node}}, "n")
+        self.assertEqual(([h["branch"] for h in heads], left), (["feat/2"], [url(3)]))
+        self.assertNotIn("feat/3", tempo_campaign.node_branch_map({"nodes": {"n": node}}))
+
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_a_link_on_the_way_hides_no_archive_and_makes_none(self):
+        (self.tmp / "data" / "T-002").mkdir(parents=True)
+        (self.tmp / "data" / "archive" / "T-003").mkdir(parents=True)
+        (self.repo / ".tempo").symlink_to(self.tmp / "data")
+        self.assertTrue(tempo_state.archived(self.repo / ".tempo" / "archive" / "T-003"))
+        self.assertFalse(tempo_state.archived(self.repo / ".tempo" / "T-002"))
+        (self.tmp / "shortcut").symlink_to(self.tmp / "data" / "T-002")
+        self.assertFalse(tempo_state.archived(self.tmp / "shortcut"))
+        other = self.tmp / "other" / ".tempo"
+        (self.tmp / "elsewhere" / "T-004").mkdir(parents=True)
+        other.mkdir(parents=True)
+        (other / "archive").symlink_to(self.tmp / "elsewhere")
+        self.assertTrue(tempo_state.archived(other / "archive" / "T-004"))
+
+
+class TaskList(Case):
+    def names(self, folders):
+        return [p.name for p in folders]
+
+    def row(self, label="T-001"):
+        return next(r for r in self.rows("tasks") if r["label"] == label)
+
+    def test_a_gone_folder_is_given_once(self):
+        self.made()
+        other = self.made(self.repo / ".tempo" / "T-002")
+        self.assertEqual(self.names(tempo_state.folders()), ["T-001", "T-002"])
+        shutil.rmtree(other)
+        self.assertEqual(self.names(tempo_state.folders()), ["T-001"])
+        self.assertEqual(tempo_state.prune(write=False), [other])
+        self.assertEqual(tempo_state.prune(under=self.task, write=False), [])
+        self.assertIsNone(self.row("T-002")["replaced_at"])
+        self.assertEqual(tempo_state.prune(under=self.repo), [other])
+        self.assertIsNotNone(self.row("T-002")["replaced_at"])
+        self.assertEqual(tempo_state.prune(), [])
+
+    def test_a_claim_being_made_is_not_pruned(self):
+        tid, created = tempo_state.claim(self.repo / ".tempo")
+        self.assertTrue(created)
+        folder = self.repo / ".tempo" / tid
+        self.assertEqual(tempo_state.folders(), [folder])
+        self.assertEqual(tempo_state.tasks(), [])
+        self.assertIsNone(tempo_state.read(folder))
+        self.assertFalse(tempo_state.is_task(folder))
+        self.assertEqual([p.name for p in folder.iterdir()], [tempo_state.MARKER])
+        self.run_sql("UPDATE tasks SET marked_at = NULL")
+        shutil.rmtree(folder)
+        self.assertEqual(tempo_state.prune(), [])
+        self.assertIsNone(self.row(tid)["replaced_at"])
+
+    def test_a_pruned_task_comes_back_with_its_marker(self):
+        self.made()
+        away = self.tmp / "away"
+        self.task.rename(away)
+        self.assertEqual(tempo_state.prune(), [self.task])
         self.assertIsNone(tempo_state.read(self.task))
-        self.assertIsNone(tempo_state.read(self.task / "none"))
-        (self.task / "note").write_text("x", encoding="utf-8")
-        self.assertIsNone(tempo_state.read(self.task / "note"))  # a path that is no folder
-        self.assertFalse(tempo_state.is_task(self.task))
-        self.assertIsNone(tempo_state.change(self.task, lambda st: self.fail("no task")))
-        self.assertEqual(tempo_state.touched(self.task), 0.0)
+        away.rename(self.task)
+        self.assertEqual(self.names(p for p, _ in tempo_state.tasks(self.repo)), ["T-001"])
+        self.assertIsNone(self.row()["replaced_at"])
+        self.assertEqual(tempo_state.folders(), [self.task])
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
 
-    def test_no_json(self):
-        self.file.write_text("{", encoding="utf-8")
-        e = self.bad("state.json cannot be read as JSON", ValueError)
-        self.assertEqual(e.written, self.file.stat().st_mtime)
-
-    def test_no_object(self):
-        self.file.write_text("[1]", encoding="utf-8")
-        self.bad("state.json is not an object", TypeError)
+    def test_archived_tasks_are_in_no_list(self):
+        self.made()
+        archived = self.repo / ".tempo" / "archive" / "T-001"
+        archived.parent.mkdir()
+        self.task.rename(archived)
+        self.assertEqual(tempo_state.tasks(), [])
+        self.assertEqual(tempo_state.tasks(self.repo), [])
+        self.assertEqual(tempo_state.folders(), [])
+        self.assertEqual(tempo_state.prune(), [])
+        self.assertEqual(tempo_state.read(archived)["task"], "T-001")
+        shutil.rmtree(archived)
+        self.assertEqual(tempo_state.prune(), [])
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_no_permission(self):
-        self.file.write_text("{}", encoding="utf-8")
-        self.file.chmod(0)
-        self.addCleanup(self.file.chmod, 0o600)
-        self.bad("state.json cannot be read as JSON", OSError)
+    def test_a_folder_that_may_not_be_entered_is_not_gone(self):
+        self.made()
+        other = self.made(self.checkout("second") / ".tempo" / "T-002")
+        before = dict(self.row())
+        for closed in (self.task, self.repo):
+            with self.subTest(closed=closed.name):
+                closed.chmod(0)
+                try:
+                    self.assertEqual(tempo_state.prune(), [])
+                    unread = []
+                    self.assertEqual([p for p, _ in tempo_state.tasks(unreadable=unread)], [other])
+                    self.assertEqual([p for p, _ in unread], [self.task])
+                    self.assertIsInstance(unread[0][1], tempo_state.StoreError)
+                    self.assertEqual(tempo_state.folders(), [self.task, other])
+                    with self.assertRaises(tempo_state.StoreError):
+                        tempo_state.read(self.task)
+                finally:
+                    closed.chmod(0o700)
+                self.assertEqual(self.row(), before)
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFO")
-    def test_a_fifo_is_not_waited_on(self):
-        os.mkfifo(self.file)
-        self.bad("state.json cannot be read as JSON", OSError)
 
-    @unittest.skipIf(os.name == "nt", "symlinks")
-    def test_a_link_out_of_the_folder(self):
-        other = self.tmp / "other.json"
-        other.write_text("{}", encoding="utf-8")
-        self.file.symlink_to(other)
-        self.bad("state.json cannot be read as JSON", OSError)
+class Commands(Case):
+    """Commands of tempo_state.py as processes of their own, on the store of this test."""
 
-    def test_an_old_state_is_given_as_it_is(self):
-        self.file.write_text('{"pr": "https://github.com/o/r/pull/1"}', encoding="utf-8")
-        found = tempo_state.read(self.task)
-        self.assertEqual(found, {"pr": "https://github.com/o/r/pull/1"})
-        self.assertEqual(found.written, self.file.stat().st_mtime)
+    def setUp(self):
+        super().setUp()
+        self.made()
+
+    def command(self, verb, *args, task=None):
+        return [sys.executable, str(SCRIPTS / "tempo_state.py"), verb, str(task or self.task), *map(str, args)]
+
+    def run_command(self, verb, *args, task=None, code=0, timeout=60):
+        r = subprocess.run(self.command(verb, *args, task=task), capture_output=True, text=True, timeout=timeout)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+
+class Concurrent(Commands):
+    def test_ten_writers_and_a_reader(self):
+        names = [f"WO-{n:02d}" for n in range(1, 11)]
+        writers = [subprocess.Popen(self.command("wo", name, "--status", "BUILDING"), stdout=subprocess.DEVNULL)
+                   for name in names]
+        self.addCleanup(lambda: [p.kill() for p in writers if p.poll() is None])
+        while any(p.poll() is None for p in writers):
+            st = tempo_state.read(self.task)
+            self.assertEqual((st["task"], st["status"]), ("T-001", "RUNNING"))
+            self.assertTrue(all(w["status"] == "BUILDING" for w in st["work_orders"].values()), st["work_orders"])
+        self.assertEqual([p.wait() for p in writers], [0] * 10)
+        self.assertEqual(sorted(tempo_state.read(self.task)["work_orders"]), names)
+        self.assertEqual(sorted(e["wo"] for e in tempo_state.events(self.task) if e["ev"] == "wo"), names)
+
+
+class SlowWork(Commands):
+    """AC-3: what waits for another process waits outside the transaction. Each command runs with the slow call held
+    until `release` is there, and says each time it gets to it."""
+
+    HELD = ("import os, sys, time\nsys.path.insert(0, sys.argv[1])\nimport tempo_state as t, tempo_procs as p\n"
+            "release = sys.argv[2]\n"
+            "def held(real):\n"
+            "    def call(*a, **k):\n"
+            "        print('at slow', file=sys.__stderr__, flush=True)\n"
+            "        while not os.path.exists(release):\n"
+            "            time.sleep(0.02)\n"
+            "        return real(*a, **k)\n"
+            "    return call\n")
+    # what is slow, and a command that waits on it
+    CASES = {"git": ("t.review_audit = held(t.review_audit)", ("reviews", "--head", "HEAD", "--record"), 1),
+             "ps": ("t.live_session = held(t.live_session)", ("drop", "--why", "no longer wanted"), 0),
+             "config": ("p.cfg = held(lambda *a: '')", ("set", "--stage", "BUILD"), 0)}
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "first")
+
+    def held_command(self, name):
+        patch, command, code = self.CASES[name]
+        release = self.tmp / f"release-{name}"
+        verb, *args = command
+        proc = subprocess.Popen(
+            [sys.executable, "-c", self.HELD + patch + "\nsys.exit(t.main(sys.argv[3:]))", str(SCRIPTS), str(release),
+             verb, str(self.task), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.ended, proc)
+        late = threading.Timer(30, proc.kill)  # one that never gets to its slow call fails the test, not hangs it
+        late.start()
+        try:
+            self.assertEqual(proc.stderr.readline().strip(), "at slow")
+        finally:
+            late.cancel()
+        return proc, release, code
+
+    def finish(self, proc, release, code):
+        release.write_text("")
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, code, out + err)
+        return out, err.count("at slow")
+
+    def ended(self, proc):
+        """A held command that a failed case left is ended: nothing waits on it."""
+        proc.kill()
+        proc.communicate(timeout=30)
+
+    def again(self):
+        shutil.rmtree(self.task)
+        self.made()
+
+    def test_a_slow_command_blocks_no_other_writer(self):
+        other = self.made(self.repo / ".tempo" / "T-002")
+        for name in self.CASES:
+            with self.subTest(name):
+                proc, release, code = self.held_command(name)
+                try:
+                    self.run_command("wo", "WO-01", "--status", "BUILDING", task=other, timeout=20)
+                    self.assertIsNone(proc.poll())
+                    self.finish(proc, release, code)
+                finally:
+                    proc.kill()
+                self.again()
+
+    def changed_meanwhile(self, verb, *args):
+        for name in self.CASES:
+            with self.subTest(name):
+                proc, release, code = self.held_command(name)
+                try:
+                    self.run_command(verb, *args, timeout=20)
+                    number = tempo_state.read(self.task).number
+                    _, ran = self.finish(proc, release, code)
+                finally:
+                    proc.kill()
+                self.assertEqual(ran, 1)  # one more, after the first line that held_command read
+                st = tempo_state.read(self.task)
+                self.assertGreater(st.number, number)
+                yield st
+                self.again()
+
+    def test_a_change_during_slow_work_is_read_again(self):
+        for st in self.changed_meanwhile("wo", "WO-01", "--status", "BUILDING"):
+            self.assertEqual(list(st["work_orders"]), ["WO-01"])
+
+    def test_an_agent_only_change_is_seen(self):
+        for st in self.changed_meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
+            self.assertIn(st["status"], ("RUNNING", "DROPPED"))
+            self.assertEqual(bool(st["agents"]), st["status"] == "RUNNING")  # a drop ends the agent it then sees
+
+
+class Busy(Commands):
+    def test_reads_pass_and_a_write_gives_up(self):
+        with tempo_db.open_backend(tempo_db.location()).write():
+            began = time.monotonic()
+            self.assertIn("# Task State: T-001", self.run_command("show"))
+            self.assertLess(time.monotonic() - began, 10)
+            said = self.run_command("set", "--next", "never", code=5, timeout=90)
+        self.assertEqual(said.strip(), f"REFUSED: the TEMPO database {tempo_db.location()['location']} is busy")
+        self.assertIsNone(tempo_state.read(self.task)["next"])
+
+
+class Guards(Case):
+    """What a list or a look does when one thing cannot be read or another process came first."""
+
+    def test_a_folder_given_by_another_process_is_not_given_again(self):
+        self.made()
+        shutil.rmtree(self.task)
+        real = tempo_state._row
+
+        def taken(db, uid):
+            return {**real(db, uid), "replaced_at": "2026-01-01T00:00:00Z"}
+
+        with mock.patch.object(tempo_state, "_row", taken):
+            self.assertEqual(tempo_state.prune(), [])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_moved_task_comes_although_its_neighbour_cannot_be_read(self):
+        first, second = self.made(), self.made(self.repo / ".tempo" / "T-002")
+        there = self.checkout("other")
+        self.made(there / ".tempo" / "T-009")
+        for folder in (first, second):
+            folder.rename(there / ".tempo" / folder.name)
+        marker = there / ".tempo" / "T-002" / tempo_state.MARKER
+        marker.chmod(0)
+        self.addCleanup(marker.chmod, 0o600)
+        self.assertEqual(tempo_state.read(there / ".tempo" / "T-001")["task"], "T-001")
+
+    def test_a_folder_that_cannot_be_told_still_has_the_archive_looked_at(self):
+        self.made()
+        archived = self.repo / ".tempo" / "archive" / "T-001"
+        archived.parent.mkdir()
+        self.task.rename(archived)
+        real, told = tempo_state._standing, []
+
+        def standing(row):  # the first look cannot tell, as for a folder that may not be read just then
+            if not told:
+                told.append(row)
+                return tempo_state.StoreError("cannot be told")
+            return real(row)
+
+        with mock.patch.object(tempo_state, "_standing", standing):
+            tempo_state.tasks(self.repo)
+        self.assertEqual([r["folder"] for r in self.rows("tasks")], [".tempo/archive/T-001"])
+
+    def test_activity_is_now_while_the_store_cannot_be_read(self):
+        with mock.patch.object(tempo_state, "touched", side_effect=tempo_state.StoreError("busy")):
+            os.utime(self.tmp, (0, 0))  # the output file is old: only "now" is close to now
+            self.assertAlmostEqual(tempo_state.activity(self.task, self.tmp), time.time(), delta=60)
 
 
 class Procs(Case):
@@ -1021,8 +1599,7 @@ class Processes(Case):
     @unittest.skipIf(os.name == "nt", "SIGKILL")
     def test_a_holder_in_another_time_zone_and_locale_is_live(self):
         code = ("import time\nwith tempo_state.lease('run:z'):\n    print('held', flush=True)\n    time.sleep(60)\n")
-        head = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                "tempo_state.STORE_GROUPS |= {'run'}\n")
+        head = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n")
         holder = subprocess.Popen([sys.executable, "-c", head + code, str(SCRIPTS)], stdout=subprocess.PIPE, text=True,
                                   env={**os.environ, "TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"})
         self.addCleanup(holder.wait)
@@ -1111,40 +1688,94 @@ class Processes(Case):
         self.run_sql("UPDATE sessions SET ended_at = ?", (tempo_db.utc_text(0),))
         self.assertEqual(tempo_state.sessions(), [])
         tempo_state.register(self.task, os.getpid())
-        self.assertEqual(len(self.session()["dirs"]), 2)
+        self.assertEqual(self.session()["dirs"], [str(self.task)])  # not what the ended conversation had
         tempo_state.register(self.task, 0)
         self.assertEqual(len(self.rows("sessions")), 1)
 
 
+class LeaseRelease(Case):
+    def test_a_lease_whose_release_failed_is_taken_again_by_its_own_process(self):
+        real = tempo_state._delete
+
+        def refused(db, table, where):
+            raise tempo_state.StoreError("busy")
+        with self.assertRaises(tempo_state.StoreError), mock.patch.object(tempo_state, "_delete", refused):
+            with tempo_state.lease("campaign-watch:all"):
+                pass
+        self.assertIs(tempo_state._delete, real)
+        with tempo_state.lease("campaign-watch:all", wait=0) as held:
+            self.assertTrue(held)
+            with tempo_state.lease("campaign-watch:all", wait=0) as again:  # held here: not taken from itself
+                self.assertFalse(again)
+        self.assertIsNone(tempo_state.leased("campaign-watch:all"))
+
+
 class Kinds(Case):
     def test_an_unreadable_record_raises_or_is_named(self):
-        self.switch(())
-        cache = self.tmp / "cache"
-        patch = mock.patch.object(tempo_procs, "HOME_CACHE", cache)
-        patch.start()
-        self.addCleanup(patch.stop)
-        files = {"fleet": ("K-1", cache / "fleet" / "K-1.json"),
-                 "campaign": ("c", cache / "campaigns" / "c" / "campaign.json"),
-                 "watcher": ("fleet:aa", cache / "fleet" / "watcher.aa.state")}
-        root = hasattr(os, "getuid") and os.getuid() == 0
-        for kind, (key, path) in files.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            for text, cause in (("{", ValueError), ("[1]", TypeError), (None, OSError)):
-                if text is None and (os.name == "nt" or root):
-                    continue
-                with self.subTest(kind=kind, text=text):
-                    path.write_text(text or "{}", encoding="utf-8")
-                    path.chmod(0o600 if text else 0)
-                    for call in (lambda: tempo_state.record(kind, key), lambda: tempo_state.records(kind)):
-                        with self.assertRaises(tempo_state.BadRecord) as caught:
-                            call()
-                        self.assertIsInstance(caught.exception.__cause__, cause)
-                    unread = []
-                    self.assertEqual(tempo_state.records(kind, unreadable=unread), {})
-                    self.assertEqual([k for k, _ in unread], [key])
-            path.chmod(0o600)
-            path.unlink()
-            self.assertIsNone(tempo_state.record(kind, key))
+        for kind, key in (("campaign", "c"), ("watcher", "campaign:aa")):
+            with self.subTest(kind=kind):
+                state_seed.seed_record(kind, key, {"n": 1})
+                state_seed.break_record(kind, key)
+                for call in (lambda: tempo_state.record(kind, key), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError):
+                        call()
+                unread = []
+                self.assertEqual(tempo_state.records(kind, unreadable=unread), {})
+                self.assertEqual([k for k, _ in unread], [key])
+                state_seed.drop_record(kind, key)
+                self.assertIsNone(tempo_state.record(kind, key))
+
+    def test_unreadable_rows_are_named(self):
+        cases = {"fleet": ("K-1", "K-2"), "campaign": ("c-1", "c-2"), "usage": ("/a", "/b"), "usd": ("K-1", "K-2"), "ledger": ("1", "2"),
+                 "watcher": ("fleet", "fleet:aa")}
+        for kind, (bad, good) in cases.items():
+            with self.subTest(kind):
+                for key in (bad, good):
+                    state_seed.seed_record(kind, key, {"n": key})
+                state_seed.break_record(kind, bad)
+                for call in (lambda: tempo_state.record(kind, bad), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError) as raised:
+                        call()
+                unread = []
+                self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
+                self.assertEqual([(k, type(e)) for k, e in unread], [(bad, tempo_state.StoreError)])
+
+    def test_unreadable_rows_of_notify_are_named(self):
+        first, second = str(self.made()), str(self.made(self.repo / ".tempo" / "T-002"))
+        for key in (first, second):
+            tempo_state.change_record("wait", key, lambda rec: rec.update(seq=1))
+        for key in ("2026-01-02/a", "2026-01-02/b"):
+            state_seed.seed_record("digest", key, {"n": 1})
+        for _ in (1, 2):
+            tempo_state.add_record("held", {"n": 1})
+        for kind, bad, good in (("wait", first, second), ("digest", "2026-01-02/a", "2026-01-02/b"),
+                                ("held", "1", "2")):
+            with self.subTest(kind):
+                state_seed.break_record(kind, bad)
+                for call in (lambda: tempo_state.record(kind, bad), lambda: tempo_state.records(kind)):
+                    with self.assertRaises(tempo_state.StoreError):
+                        call()
+                unread = []
+                self.assertEqual(list(tempo_state.records(kind, unreadable=unread)), [good])
+                self.assertEqual([k for k, _ in unread], [bad])
+
+    def test_a_wait_changes_only_while_the_task_is_the_one_read(self):
+        self.made()
+        number = tempo_state.read(self.task).number
+        tempo_state.change(self.task, lambda st: st.update(next="on"))
+        with self.assertRaises(tempo_state.ChangedMeanwhile):
+            tempo_state.change_record("wait", str(self.task), lambda rec: self.fail("called"), number=number)
+        number = tempo_state.read(self.task).number
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1), number=number)
+        self.assertEqual(tempo_state.record("wait", str(self.task))["seq"], 1)
+
+    def test_a_folder_that_may_not_be_entered_keeps_its_wait(self):
+        self.made()
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        with mock.patch.object(tempo_state, "_read_marker", side_effect=tempo_state._Closed("closed")):
+            unread = []
+            self.assertEqual(tempo_state.records("wait", unreadable=unread), {})
+        self.assertEqual([k for k, _ in unread], [str(self.task)])
 
     def test_a_new_kind_needs_only_a_table_and_an_entry(self):
         table = tempo_db.Migration(2, (tempo_db._table("notes", "uid TEXT PRIMARY KEY", "name TEXT NOT NULL",
@@ -1271,6 +1902,212 @@ class Kinds(Case):
         self.assertEqual(sorted(r["wait_seq"] for r in self.rows("waits")), [1, 3])
 
 
+class LeftBehind(Case):
+    """A data file of the cache that the store has no record in use for (spec §4 Records left behind)."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(tempo_import, "GROUPS", ("tasks", "fleet"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.cache = self.tmp / "cache"
+        patch = mock.patch.object(tempo_procs, "HOME_CACHE", self.cache)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, name, content):
+        path = self.cache / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+        return path
+
+    def assert_left(self, call, path):
+        with self.assertRaises(tempo_state.NotImported) as raised:
+            call()
+        self.assertRegex(str(raised.exception), re.escape(str(path)) + r": run .* db import-files\Z")
+
+    def test_a_skipped_record_raises_and_is_named(self):
+        broken = self.write("fleet/K-1.json", b"{")
+        self.write("fleet/K-2.json", {"key": "K-2"})
+        tempo_import.run()
+        self.assertTrue(broken.is_file())
+        for call in (lambda: tempo_state.record("fleet", "K-1"),
+                     lambda: tempo_state.change_record("fleet", "K-1", lambda rec: self.fail("called")),
+                     lambda: tempo_state.new_record("fleet", "K-1", {}),
+                     lambda: tempo_state.records("fleet")):
+            self.assert_left(call, broken)
+        unread = []
+        self.assertEqual(list(tempo_state.records("fleet", unreadable=unread)), ["K-2"])
+        self.assertEqual([(k, type(e)) for k, e in unread], [("K-1", tempo_state.NotImported)])
+        self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
+        self.assertEqual([r["name"] for r in self.rows("fleets")], ["K-2"])
+        campaign = self.write("campaigns/c/campaign.json", b"{")
+        self.assert_left(lambda: tempo_state.record("campaign", "c"), campaign)
+        self.assert_left(lambda: tempo_state.new_record("campaign", "c", {}), campaign)
+
+    def test_a_row_in_use_wins(self):
+        state_seed.mark_imported(group="fleet")
+        tempo_state.new_record("fleet", "K-1", {"n": 1})
+        tempo_state.change_record("usd", "K-1", lambda rec: rec.update(n=1))
+        self.write("fleet/K-1.json", b"{")
+        self.write("fleet/usd/K-1.json", b"{")
+        self.assertEqual(tempo_state.record("fleet", "K-1")["n"], 1)
+        self.assertEqual(tempo_state.record("usd", "K-1"), {"n": 1})
+        tempo_state.change_record("fleet", "K-1", lambda rec: rec.update(n=2))
+        tempo_state.new_record("fleet", "K-1", {"n": 3})
+        unread = []
+        self.assertEqual(tempo_state.records("fleet", unreadable=unread)["K-1"]["n"], 3)
+        self.assertEqual(unread, [])
+
+    def test_a_status_line_and_a_watcher_go_on(self):
+        state_seed.mark_imported(group="fleet")
+        files = {("usage", "/x/.claude"): ("usage.json", {"dirs": {"/x/.claude": {}}}),
+                 ("usd", "K-1"): ("fleet/usd/K-1.json", {}), ("watcher", "fleet"): ("fleet/watcher.state", {}),
+                 ("watcher", "fleet:aa"): ("fleet/watcher.aa.state", {})}
+        for (kind, key), (name, content) in files.items():
+            with self.subTest(kind=kind, key=key):
+                path = self.write(name, content)
+                self.assert_left(lambda: tempo_state.record(kind, key), path)
+                self.assert_left(lambda: tempo_state.records(kind), path)
+                seen = []
+                tempo_state.change_record(kind, key, lambda rec: seen.append(dict(rec)) or rec.update(n=1))
+                self.assertEqual(seen, [{}])
+                self.assertEqual(tempo_state.record(kind, key), {"n": 1})
+
+    def test_the_kinds_of_the_later_groups_are_named_too(self):
+        self.made()
+        files = {("wait", str(self.task)): f"notify/waits/{tempo_procs.tag(self.task)}.json",
+                 ("digest", "2026-12-23/slack:a"): "notify/digest.json",
+                 ("claims", "fleet:K-1.ab/7"): "fleet/claims/K-1.ab.json",
+                 ("claims", "campaign:C-1.ab/7"): "campaigns/C-1/claims.ab.json"}
+        for (kind, key), name in files.items():
+            with self.subTest(kind=kind, key=key):
+                # a digest is judged by the days and channels its file holds
+                path = self.write(name, {"2026-12-23": {"slack:a": {}}} if kind == "digest" else {"7": {}})
+                self.assert_left(lambda: tempo_state.record(kind, key), path)
+                unread = []
+                tempo_state.records(kind, unreadable=unread)
+                self.assertEqual([type(e) for _, e in unread], [tempo_state.NotImported])
+                path.unlink()
+        held = self.write("notify/held.json", [{"at": "x"}])
+        unread = []
+        self.assertEqual(tempo_state.records("held", unreadable=unread), {})
+        self.assertEqual([k for k, _ in unread], ["held.json:1"])
+        self.assertEqual(tempo_state.add_record("held", {}), "1")
+        self.assert_left(lambda: tempo_state.records("held"), held)
+
+    def test_a_ledger_that_was_skipped_is_named(self):
+        ledger = self.write("fleet/ledger.tsv", b"\xff\n")
+        tempo_import.run()
+        self.assertTrue(ledger.is_file())
+        unread = []
+        self.assertEqual(tempo_state.records("ledger", unreadable=unread), {})
+        self.assertEqual([(k, type(e)) for k, e in unread], [("ledger.tsv", tempo_state.NotImported)])
+        self.assert_left(lambda: tempo_state.records("ledger"), ledger)
+        self.assertEqual(tempo_state.add_record("ledger", {"key": "K-1"}), "1")
+        self.assertEqual(tempo_state.record("ledger", "1"), {"key": "K-1"})
+
+    def left(self, kind, prefix=""):
+        unread = []
+        tempo_state.records(kind, prefix, unreadable=unread)
+        return [k for k, _ in unread]
+
+    def test_a_usage_file_is_left_behind_only_for_what_the_store_lacks(self):
+        state_seed.mark_imported(group="fleet")
+        tempo_state.change_record("usage", "/x/.claude", lambda rec: rec.update(n=1))
+        path = self.write("usage.json", {"dirs": {"/x/.claude": {}}})
+        self.assertEqual(list(tempo_state.records("usage")), ["/x/.claude"])
+        self.assertIsNone(tempo_state.record("usage", "/y/.claude"))
+        self.write("usage.json", {"dirs": {"/x/.claude": {}, "/y/.claude": {}}})
+        self.assertEqual(self.left("usage"), ["/y/.claude"])
+        self.assertEqual(self.left("usage", "/x"), [])
+        self.assert_left(lambda: tempo_state.record("usage", "/y/.claude"), path)
+        path.write_bytes(b"{")
+        self.assertEqual(self.left("usage", "/x"), ["usage.json"])
+        self.assertEqual(tempo_state.record("usage", "/x/.claude"), {"n": 1})
+
+    def test_a_ledger_is_left_behind_only_for_the_rows_the_store_lacks(self):
+        state_seed.mark_imported(group="fleet")
+        tempo_state.add_record("ledger", {"key": "K-1"})
+        path = self.write("fleet/ledger.tsv", b"key\nK-1\n")
+        self.assertEqual(list(tempo_state.records("ledger")), ["1"])
+        path.write_bytes(b"key\nK-1\nK-1\n")
+        self.assertEqual(self.left("ledger"), ["ledger.tsv:2"])
+
+    def test_claims_and_held_are_left_behind_by_what_they_hold(self):
+        tempo_state.change_record("claims", "fleet:K-1.ab/7", lambda rec: rec.update(n=1))
+        tempo_state.add_record("held", {"n": 1})
+        self.write("fleet/claims/K-1.ab.json", {"7": {}, "8": {}})
+        self.write("notify/held.json", [{"n": 1}, {"n": 2}])
+        self.assertEqual(self.left("claims"), ["fleet:K-1.ab/8"])
+        self.assertEqual(self.left("claims", "fleet:K-1.ab/"), ["fleet:K-1.ab/8"])
+        self.assertEqual(self.left("claims", "fleet:K-2"), [])
+        self.assertEqual(self.left("held"), ["held.json:2"])
+        self.write("fleet/claims/K-1.ab.json", [])
+        self.assertEqual(self.left("claims", "fleet:K-1.ab/"), ["fleet:K-1.ab"])
+        self.assertEqual(self.left("claims", "campaign:"), [])
+
+    def test_a_digest_is_left_behind_by_the_days_its_file_holds(self):
+        tempo_state.change_record("digest", "2026-01-02/pushover", lambda rec: rec.update(state="sent"))
+        self.write("notify/digest.json", {"2026-01-02": {"pushover": {"state": "failed"}}})
+        self.assertIsNone(tempo_state.record("digest", "2026-01-03/pushover"))
+
+    def test_a_wait_in_use_is_not_named_by_its_file(self):
+        self.made()
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        self.write(f"notify/waits/{tempo_procs.tag(self.task)}.json", {})
+        self.assertEqual(self.left("wait"), [])
+        self.write("notify/waits/ffff.json", {})
+        self.assertEqual(self.left("wait"), ["ffff.json"])
+
+    def test_an_unreadable_row_outside_the_prefix_is_left_out(self):
+        for key in ("K-1", "K-2"):
+            tempo_state.new_record("fleet", key, {"n": 1})
+        state_seed.break_record("fleet", "K-1")
+        self.assertEqual(list(tempo_state.records("fleet", "K-2")), ["K-2"])
+
+    def test_a_folder_that_cannot_be_listed_is_named_for_every_prefix(self):
+        state_seed.mark_imported(group="fleet")
+        real = os.listdir
+        closed = {self.cache / name for name in ("fleet", "fleet/usd", "fleet/claims", "campaigns", "notify/waits")}
+
+        def listdir(path="."):
+            if Path(path) in closed:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        with mock.patch.object(os, "listdir", listdir):
+            for kind, name in (("fleet", "fleet"), ("usd", "usd"), ("watcher", "fleet"), ("campaign", "campaigns"),
+                               ("claims", "campaigns"), ("claims", "claims"), ("wait", "waits")):
+                with self.subTest(kind=kind, folder=name):
+                    self.assertIn(name, self.left(kind, "" if kind == "watcher" else "zz"))
+
+    def test_nothing_left_behind_costs_one_look(self):
+        state_seed.mark_imported(group="fleet")
+        tempo_state.new_record("fleet", "K-1", {})
+        looks = []
+        for name in ("lstat", "stat", "listdir", "scandir"):
+            real = getattr(os, name)
+
+            def counted(path=".", *a, real=real, name=name, **k):
+                if str(path).startswith(str(self.cache / "fleet")):
+                    looks.append(name)
+                return real(path, *a, **k)
+
+            patch = mock.patch.object(os, name, counted)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for call, expected in ((lambda: tempo_state.record("fleet", "K-1"), 0),
+                               (lambda: tempo_state.record("fleet", "K-2"), 1),
+                               (lambda: tempo_state.change_record("fleet", "K-1", lambda rec: False), 0),
+                               (lambda: tempo_state.records("fleet"), 1),
+                               (lambda: tempo_state.records("ledger"), 1),
+                               (lambda: tempo_state.records("usd"), 1)):
+            looks.clear()
+            call()
+            self.assertEqual(len(looks), expected, looks)
+
+
 class Location(Case):
     def test_the_order_of_the_places(self):
         self.assertEqual(tempo_db.location(), {"backend": "sqlite", "location": str(self.tmp / "cache" / "tempo.db"),
@@ -1356,6 +2193,35 @@ class Location(Case):
         (self.tmp / "machine" / "machine.json").write_text(machine, encoding="utf-8")
         self.write_next("after")
         self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
+
+    def test_use_says_what_it_kept(self):
+        self.home_store()
+        part = Path(f"{self.second}.part")
+        part.parent.mkdir(parents=True)
+        part.write_text("notes", encoding="utf-8")
+        self.second.write_bytes(b"")
+        Path(f"{self.second}-journal").write_text("a journal", encoding="utf-8")
+        self.names(self.second)
+        said = self.use()
+        kept = {p.read_bytes(): p for p in self.second.parent.iterdir() if ".broken-" in p.name}
+        for data in (b"notes", b"a journal"):
+            self.assertIn(data, kept)
+            self.assertIn(f"KEPT ASIDE: {kept[data]}", said)
+        self.assertEqual(len(self.rows("tasks", self.second)), 1)
+
+    def test_use_from_a_store_never_made_keeps_the_journal_of_an_empty_target(self):
+        os.environ.pop("TEMPO_CACHE")
+        os.environ["TEMPO_CHECKOUT_STORE"] = "1"
+        target = self.tmp / "other" / "tempo.db"
+        target.parent.mkdir()
+        target.write_bytes(b"")
+        Path(f"{target}-journal").write_text("a journal", encoding="utf-8")
+        self.names(target)
+        said = self.use()
+        [kept] = target.parent.glob("tempo.db.broken-*-journal")
+        self.assertEqual(kept.read_text(encoding="utf-8"), "a journal")
+        self.assertIn(f"KEPT ASIDE: {kept}", said)
+        self.assertEqual(self.rows("tasks", target), [])
 
     def test_no_location_moves_nothing(self):
         self.home_store()
@@ -1798,7 +2664,7 @@ class Location(Case):
             if point == "copied":
                 writers.append(subprocess.Popen(
                     [sys.executable, "-c", "import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state\n"
-                     "tempo_state.STORE_GROUPS |= {'tasks'}\nprint('up', flush=True)\n"
+                     "print('up', flush=True)\n"
                      "tempo_state.change(sys.argv[2], lambda st: st.update(next='during'))\n",
                      str(SCRIPTS), str(self.task)], stdout=subprocess.PIPE, text=True))
                 self.assertEqual(writers[0].stdout.readline().strip(), "up")
@@ -2077,6 +2943,241 @@ class Export(Case):
             self.assertIn(said, out)
 
 
+    # ---- a store that cannot be read whole ----
+
+    def spoil(self, *positions):
+        """One event's text is no UTF-8, for each position; the store in one file."""
+        path = tempo_db.location()["location"]
+        for position in positions:
+            raw(path, "UPDATE events SET value = CAST(x'ff' AS TEXT) WHERE position = ?", (position,))
+        with contextlib.closing(sqlite3.connect(path)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return Path(path)
+
+    def unfit_index(self):
+        store = self.spoil()
+        with contextlib.closing(sqlite3.connect(store)) as con, con:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute("UPDATE sqlite_master SET sql = 'CREATE INDEX tasks_label ON tasks (folder)' "
+                        "WHERE name = 'tasks_label'")
+
+    def with_events(self, count):
+        self.made()
+        for n in range(count):
+            tempo_state.add_event(self.task, ev="set", next=str(n))
+
+    def header(self, path):
+        return json.loads(self.lines(path)[0])
+
+    def test_a_partial_export_saves_the_rest(self):
+        self.with_events(3)
+        store = self.spoil(1)
+        before, out = store.read_bytes(), self.tmp / "a.jsonl"
+        said = db(self, "export", out, code=5)
+        self.assertIn("db export --partial", said)
+        self.assertFalse(out.exists())
+        said = db(self, "export", "--partial", out, code=1)
+        [uid] = [row[0] for row in raw(store, "SELECT uid FROM tasks")]
+        self.assertIn(f"INCOMPLETE: left out: 1 row: events {uid}/1\n", said)
+        self.assertEqual(store.read_bytes(), before)
+        header = self.header(out)
+        self.assertEqual((header["partial"], header["rows"]["events"]), (True, 2))
+        self.assertEqual([(g["table"], g["key"]) for g in header["left_out"]], [("events", f"{uid}/1")])
+        self.assertEqual(header["machine_id"], raw(store, "SELECT machine_id FROM schema_info")[0][0])
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+
+    def test_a_partial_export_names_ten_rows_and_keeps_them_all(self):
+        self.with_events(1000)
+        self.spoil(*range(900))
+        out = self.tmp / "a.jsonl"
+        said = db(self, "export", "--partial", out, code=1)
+        [line] = [one for one in said.splitlines() if one.startswith("INCOMPLETE:")]
+        self.assertIn("900 rows", line)
+        self.assertIn("and 890 more", line)
+        self.assertEqual(line.count("events "), 10)
+        self.assertEqual(len(self.header(out)["left_out"]), 900)
+        self.assertGreater(len(self.lines(out)[0]), 65536)
+        db(self, "export", "--partial", out, code=1)  # an earlier export is replaced, however long its first line is
+
+    def test_a_partial_export_of_a_sound_store_and_of_none(self):
+        out = self.tmp / "a.jsonl"
+        self.assertIn("no store", db(self, "export", "--partial", out, code=1))
+        self.assertFalse(out.exists())
+        self.with_events(2)
+        said = db(self, "export", "--partial", out)
+        self.assertNotRegex(said, "INCOMPLETE:|WARN:")
+        self.assertEqual((self.header(out)["partial"], self.header(out)["left_out"]), (True, []))
+
+    def test_a_partial_export_is_refused_as_before(self):
+        self.with_events(1)
+        store = Path(tempo_db.location()["location"])
+        out = self.tmp / "a.jsonl"
+        raw(store, "UPDATE schema_info SET version = 2")
+        self.assertIn("update TEMPO", db(self, "export", "--partial", out, code=5))
+        for suffix in ("-wal", "-shm"):
+            Path(f"{store}{suffix}").unlink(missing_ok=True)
+        store.write_bytes(b"not a database\n" * 300)
+        for args in (("export", out), ("export", "--partial", out)):
+            self.assertNotIn("--partial", db(self, *args, code=5))
+        self.assertFalse(out.exists())
+
+    def test_a_damaged_index_costs_no_row(self):
+        self.with_events(3)
+        self.unfit_index()
+        out = self.tmp / "a.jsonl"
+        self.assertIn("db export --partial", db(self, "export", out, code=5))
+        said = db(self, "export", "--partial", out)
+        self.assertIn("WARN:", said)
+        self.assertIn("damaged", said)
+        self.assertNotIn("INCOMPLETE:", said)
+        self.assertEqual((self.header(out)["left_out"], self.header(out)["rows"]["events"]), ([], 3))
+
+    def test_rows_a_page_no_longer_counts_are_no_whole_export(self):
+        self.with_events(3)
+        store = self.spoil()
+        data = bytearray(store.read_bytes())
+        [(root,)] = raw(store, "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'events'")
+        count = (root - 1) * int.from_bytes(data[16:18], "big") + 3
+        data[count:count + 2] = (2).to_bytes(2, "big")
+        store.write_bytes(bytes(data))
+        out = self.tmp / "a.jsonl"
+        said = db(self, "export", "--partial", out, code=1)
+        self.assertIn("INCOMPLETE: left out: an unknown number of rows: events (an unknown number of rows)", said)
+        self.assertNotIn("WARN:", said)
+        header = self.header(out)
+        self.assertEqual(header["rows"]["events"], 2)
+        self.assertEqual([(g["table"], g["key"]) for g in header["left_out"]], [("events", None)])
+
+    def linked(self):
+        """A task with a child, a fleet and a campaign, and a row of each kind that names a task."""
+        self.made()
+        tempo_state.new_record("fleet", "f1", {"status": "RUNNING"})
+        child = self.made(self.repo / ".tempo" / "T-001-s1", parent=str(self.task))
+        tempo_state.change(child, lambda st: st.update(fleet="f1", next="one"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(child), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(self.task)}}})
+        tempo_state.change_record("wait", str(self.task), lambda rec: rec.update(seq=1))
+        tempo_state.change_procs(self.task, lambda rows: rows.append({"label": "web", "pid": 1}))
+        tempo_state.register(self.task, os.getpid())
+        return child
+
+    def saved_and_loaded(self, sql):
+        """Spoil the store with `sql`, save what can be read, and load it into an empty store."""
+        path = tempo_db.location()["location"]
+        raw(path, sql)
+        out = self.tmp / "a.jsonl"
+        db(self, "export", "--partial", out, code=1)
+        self.empty_cache()
+        self.assertIn("LOADED:", db(self, "load", out))
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+
+    def set_next(self, folder):
+        """What `set --next` changes, through the access function of the store."""
+        tempo_state.change(folder, lambda st: st.update(next="two"), event={"ev": "set"})
+        self.assertEqual(tempo_state.read(folder)["next"], "two")
+
+    def test_a_row_that_names_a_lost_task_or_fleet_is_kept_and_works(self):
+        child = self.linked()
+        [fleet] = self.rows("fleets")
+        self.saved_and_loaded("UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001'")
+        raw(tempo_db.location()["location"], "DELETE FROM fleets")  # as when its row is lost
+        [row] = self.rows("tasks")
+        self.assertTrue(row["parent_uid"])
+        self.assertEqual(row["fleet_uid"], fleet["uid"])
+        for table in ("waits", "procs", "session_tasks", "campaign_nodes"):
+            with self.subTest(table):
+                [kept] = self.rows(table)
+                self.assertNotIn(kept["task_uid"], (None, row["uid"]))
+        found = tempo_state.read(child)
+        self.assertIsNone(found["parent"])
+        self.assertEqual(found["fleet"], "f1")
+        self.set_next(child)
+        self.assertEqual(tempo_state.records("wait"), {})
+        self.assertIsNone(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"])
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[]])
+
+    def test_a_task_whose_child_was_lost_works(self):
+        child = self.linked()
+        self.saved_and_loaded("UPDATE tasks SET label = CAST(x'ff' AS TEXT) WHERE folder = '.tempo/T-001-s1'")
+        self.assertIsNone(tempo_state.read(self.task)["children"]["s1"]["folder"])
+        self.set_next(self.task)
+        self.assertIn("| s1 |", tempo_state.tracker(self.task, tempo_state.read(self.task)) or
+                      (self.task / "tracker.md").read_text(encoding="utf-8"))
+
+    def test_a_place_whose_checkout_was_lost_reads_as_none(self):
+        other = self.checkout("other")
+        self.made(parent=str(other / ".tempo" / "T-008"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(other / ".tempo" / "T-009"), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(other / ".tempo" / "T-009")}}})
+        self.saved_and_loaded(f"UPDATE checkouts SET path = CAST(x'ff' AS TEXT) WHERE path = '{other}'")
+        found = tempo_state.read(self.task)
+        self.assertEqual((found["parent"], found["children"]["s1"]["folder"]), (None, None))
+        self.assertIsNone(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"])
+        stored = self.rows("task_items")
+        self.set_next(self.task)
+        self.assertEqual([r["value"] for r in self.rows("task_items")], [r["value"] for r in stored])
+        tempo_state.change(self.task, lambda st: st["children"]["s1"].update(stage="BUILD"))
+        tempo_state.change_record("campaign", "c1", lambda rec: rec["nodes"]["n1"].update(status="RUNNING"))
+        for table in ("task_items", "campaign_nodes"):
+            [row] = self.rows(table)
+            self.assertIn("$place", row["value"], table)
+
+    def test_a_load_ties_folders_to_the_checkout_the_store_has(self):
+        other = self.checkout("other")
+        place = other / ".tempo" / "T-009"
+        self.made(parent=str(other / ".tempo" / "T-008"))
+        tempo_state.change(self.task, lambda st: st["children"].update(
+            s1={"folder": str(place), "stage": None, "status": None, "pr": None}))
+        tempo_state.new_record("campaign", "c1", {"nodes": {"n1": {"task_dir": str(place)}}})
+        tempo_state.new_record("fleet", "f1", {"task_dir": str(place)})
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        self.empty_cache()
+        self.made(self.repo / ".tempo" / "T-002")
+        self.made(other / ".tempo" / "T-007")  # both repos have a checkout row of their own here
+        db(self, "load", out)
+        found = tempo_state.read(self.task)
+        self.assertEqual((found["parent"], found["children"]["s1"]["folder"]),
+                         (str(other / ".tempo" / "T-008"), str(place)))
+        self.assertEqual(tempo_state.records("campaign")["c1"]["nodes"]["n1"]["task_dir"], str(place))
+        self.assertEqual(tempo_state.records("fleet")["f1"]["task_dir"], str(place))
+        self.assertEqual(sorted(r["path"] for r in self.rows("checkouts")), sorted([str(self.repo), str(other)]))
+        rows = self.everything()
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+        self.assertEqual(self.everything(), rows)
+
+    def test_a_load_over_the_same_folder_of_another_task_changes_nothing(self):
+        self.made()
+        out = self.tmp / "a.jsonl"
+        db(self, "export", out)
+        self.empty_cache()
+        shutil.rmtree(self.task)
+        self.made()
+        rows = self.everything()
+        self.assertIn("another row with the same folder", db(self, "load", out, code=1))
+        self.assertEqual(self.everything(), rows)
+
+    def test_a_load_names_what_was_left_out(self):
+        self.with_events(3)
+        self.spoil(1)
+        out = self.tmp / "a.jsonl"
+        db(self, "export", "--partial", out, code=1)
+        self.empty_cache()
+        said = db(self, "load", out)
+        self.assertRegex(said, r"(?s)INCOMPLETE: left out: 1 row: events \w+/1\n.*LOADED:")
+        self.assertEqual(len(tempo_state.events(self.task)), 2)
+        self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
+        self.assertIn("LOADED: 0 rows", db(self, "load", out))
+        lines = self.lines(out)
+        out.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+        self.assertIn("cut short", db(self, "load", out, code=1))
+        header = {**json.loads(lines[0]), "left_out": "nothing"}
+        out.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n", encoding="utf-8")
+        self.assertIn("not an export", db(self, "load", out, code=1))
+
+
 class Broken(Case):
     def home_store(self):
         os.environ.pop("TEMPO_CACHE", None)
@@ -2125,6 +3226,38 @@ class Broken(Case):
         return {suffix: (os.stat(f"{store}{suffix}").st_ino, Path(f"{store}{suffix}").read_bytes())
                 for suffix in ("", "-wal") if os.path.lexists(f"{store}{suffix}")} \
             | {"-shm": os.stat(f"{store}-shm").st_ino}
+
+    def test_a_folder_at_a_sidecar_name(self):
+        self.home_store()
+        with contextlib.closing(sqlite3.connect(self.store)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        sound = self.store.read_bytes()
+        kept = self.tmp / "kept"
+        kept.write_text("kept", encoding="utf-8")
+        for data in (sound, b"not a database\n" * 300):
+            for suffix in ("-wal", "-shm", "-journal"):
+                for what in ("a folder", "a link"):
+                    if what == "a link" and os.name == "nt":
+                        continue
+                    with self.subTest(suffix=suffix, what=what, damaged=data != sound):
+                        for name in ("-wal", "-shm", "-journal"):
+                            beside = Path(f"{self.store}{name}")
+                            if beside.is_dir() and not beside.is_symlink():
+                                shutil.rmtree(beside)
+                            else:
+                                beside.unlink(missing_ok=True)
+                        self.store.write_bytes(data)
+                        beside = Path(f"{self.store}{suffix}")
+                        if what == "a folder":
+                            beside.mkdir()
+                        else:
+                            beside.symlink_to(kept)
+                        for args in (("status",), ("export", self.tmp / "b.jsonl"), ("new",), ("load", self.out)):
+                            said = db(self, *args, code=5)
+                            self.assertIn(f"{beside} is a folder or a link, and SQLite needs that name", said)
+                        self.assertEqual(self.store.read_bytes(), data)
+                        self.assertTrue(os.path.lexists(beside))
+                        self.assertEqual(kept.read_text(encoding="utf-8"), "kept")
 
     def test_make_beside_a_store_made_meanwhile(self):
         self.made()
@@ -2868,6 +4001,24 @@ class Broken(Case):
         self.assertIn("update TEMPO", db(self, "new", code=5))
         self.assertEqual(list(Path(path).parent.glob("*broken*")), [])
 
+    def test_every_script_refuses_a_newer_plugins_store_with_one_line(self):
+        self.made()
+        raw(tempo_db.location()["location"], "UPDATE schema_info SET version = 2, min_plugin = 2")
+        root = self.repo / ".tempo"
+        for script, *args in (("tempo_stale", "scan", "--offline", "--root", self.repo), ("tempo_distill", "list"),
+                              ("tempo_branches", "finish", "--repo", self.repo, "--task", self.task),
+                              ("tempo_audit", self.task, "--head", "HEAD", "--base", "HEAD"),
+                              ("tempo_inv", "find", root, "--ticket", "AV-1"), ("tempo_usage", "show"),
+                              ("tempo_procs", "list", "--task", self.task), ("tempo_notify", "list"),
+                              ("tempo_ticket", "init", root, "AV-1", "--title", "T")):
+            with self.subTest(script):
+                folder = PLUGIN / "skills" / "distill" / "scripts" if script == "tempo_distill" else SCRIPTS
+                r = subprocess.run([sys.executable, str(folder / f"{script}.py"), *map(str, args)], cwd=self.repo,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                [line] = r.stderr.splitlines()
+                self.assertIn("update TEMPO", line)
+
 
 KILL_AT = ("import tempo_db\n"
            "def at(point):\n"
@@ -3269,6 +4420,9 @@ class WaysOn(Case):
                     code, said = self.command("status")
                     if code:
                         self.assertIn("`db new`", said)
+                    if "by hand" in said:  # its folder is not there: no store is made there without that
+                        self.assertEqual(self.command("new")[0], 5)
+                        place.parent.mkdir(parents=True)
                     if code or "no store yet" in said:
                         code, said = self.command("new")
                         self.assertEqual(code, 0, said)
@@ -3319,6 +4473,160 @@ class WaysOn(Case):
                             status = self.command("status")
                             self.assertEqual(status[0], 0, status)
                             self.assertIn(f"STORE: {wanted['at']}", status[1])
+
+    # ---- a disk that is away, and other places that need a way that works ----
+
+    def moved_to_a_disk(self):
+        """The store in use, moved with `db use` to a disk in a folder that may be written; the disk's folder."""
+        wanted = self.config_names()
+        disk = self.tmp / "other" / "disk"
+        wanted["at"] = disk / "tempo.db"
+        self.assertEqual(self.command("use", "--repo", self.repo)[0], 0)
+        self.assertEqual(self.command("export", self.export)[0], 0)
+        self.close(wanted["at"])
+        return disk
+
+    def no_export(self):
+        path = self.tmp / "no-export"
+        path.write_text("notes", encoding="utf-8")
+        return path
+
+    def test_a_missing_disk_gets_no_new_store(self):
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        disk, away = self.moved_to_a_disk(), self.tmp / "other" / "away"
+        no_export = self.no_export()
+        os.rename(disk, away)
+        for command in (("status",), ("new",), ("load", self.export), ("load", no_export)):
+            with self.subTest(command):
+                code, said = self.command(*command)
+                self.assertEqual(code, 5, said)
+                for text in (str(disk), "bring that back", "by hand", f"take state_db out of {self.machine}"):
+                    self.assertIn(text, said)
+                self.assertFalse(os.path.lexists(disk))
+        os.rename(away, disk)
+        self.assertEqual(self.command("status")[0], 0)
+        os.rename(disk, away)
+        disk.mkdir()  # by hand: the disk is gone for good
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(len(self.rows("tasks", disk / "tempo.db")), 1)
+        (disk / "tempo.db").unlink()
+        code, said = self.command("new")
+        self.assertEqual(code, 0, said)
+
+    def test_a_load_after_the_disk_is_given_up(self):
+        self.fresh(True)
+        self.store.write_bytes(self.good)
+        disk = self.moved_to_a_disk()
+        os.rename(disk, self.tmp / "other" / "away")
+        no_export = self.no_export()
+        left = self.store.read_bytes()
+        tempo_db._write_machine_file({})
+        code, said = self.command("load", no_export)
+        self.assertEqual(code, 1, said)
+        self.assertEqual(self.store.read_bytes(), left)
+        self.assertEqual(self.kept_aside(self.store), [])
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"(?s)MOVED ASIDE: .*LOADED:")
+        [aside] = self.kept_aside(self.store)
+        self.assertEqual(aside.read_bytes(), left)
+        self.assertEqual(len(self.rows("tasks", self.store)), 1)
+        self.assertFalse(os.path.lexists(disk))
+
+    def test_a_load_that_fails_after_the_move_names_the_file(self):
+        self.fresh(False)
+        self.store.write_bytes(self.bytes_of_a_store("moved nowhere"))
+        lines = self.export.read_text(encoding="utf-8").splitlines()
+        header = json.loads(lines[0])
+        twin = json.loads(next(line for line in lines[1:] if json.loads(line)["table"] == "repos"))
+        twin["row"]["uid"] = "another"
+        header["rows"]["repos"] += 1
+        clash = self.tmp / "clash.jsonl"
+        clash.write_text("\n".join([json.dumps(header), *lines[1:], json.dumps(twin)]) + "\n", encoding="utf-8")
+        code, said = self.command("load", clash)
+        self.assertEqual(code, 1, said)
+        [aside] = self.kept_aside(self.store)
+        self.assertIn(f"MOVED ASIDE: {aside}", said)
+        code, said = self.command("load", self.export)
+        self.assertEqual(code, 0, said)
+
+    def test_a_load_leaves_a_damaged_store_that_did_not_move(self):
+        for named, kind in ((False, "a damaged row"), (True, "moved nowhere")):
+            with self.subTest(kind, named=named):
+                self.fresh(named)
+                data = self.bytes_of_a_store(kind)
+                self.store.write_bytes(data)
+                code, said = self.command("load", self.export)
+                self.assertEqual(code, 5, said)
+                self.assertEqual(self.store.read_bytes(), data)
+                self.assertEqual(self.kept_aside(self.store), [])
+
+    def test_an_empty_mount_folder(self):
+        self.can_make("a folder that may not be written")
+        self.fresh(False)
+        mount = self.other / "mount"
+        mount.mkdir()
+        tempo_db._name_store(mount / "tempo.db")
+        os.chmod(mount, 0o500)
+        self.addCleanup(os.chmod, mount, 0o700)
+        for command in (("status",), ("load", self.export), ("new",)):
+            with self.subTest(command[0]):
+                code, said = self.command(*command)
+                self.assertEqual(code, 5, said)
+                self.assertIn("a disk that is not connected", said)
+                self.assertIn(f"give read and write access to {mount}", said)
+                self.assertEqual(list(mount.iterdir()), [])
+
+    def test_a_link_gone_while_read(self):
+        self.can_make("a link")
+        self.fresh(False)
+
+        def gone(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+
+        real = os.readlink
+        # a link that leads nowhere is read a second time, for the text of the refusal
+        for name, target, reads in (("to nowhere", self.other / "none" / "tempo.db", 1),
+                                    ("to a folder", self.tmp / "elsewhere", 0)):
+            with self.subTest(name):
+                link = self.other / name
+                link.symlink_to(target)
+                left = [real] * reads
+                with mock.patch.object(tempo_db.os, "readlink", lambda path: left.pop()(path) if left else gone(path)), \
+                        self.assertRaisesRegex(tempo_db.StoreError, "run the command again"):
+                    tempo_db._check_place(link / "tempo.db")
+
+    def test_a_file_for_the_home_folder(self):
+        self.fresh(False)
+        self.store.parent.rmdir()
+        self.store.parent.write_text("a file", encoding="utf-8")
+        code, said = self.command("status")
+        self.assertEqual(code, 5, said)
+        self.assertNotIn("no store yet", said)
+        self.assertIn(f"{self.store.parent} is no folder but a file", said)
+        self.assertIn(f"move {self.store.parent} away", said)
+        self.assertEqual(self.store.parent.read_text(encoding="utf-8"), "a file")
+        self.assertFalse(self.machine.exists())
+        self.assertEqual(tempo_state.tasks(), [])  # no store was ever made: lists and hooks say nothing
+        self.assertIsNone(tempo_state.read(self.repo / ".tempo" / "none"))
+
+    def test_a_machine_file_below_a_store(self):
+        for what in ("a store", "a text file"):
+            with self.subTest(what):
+                self.fresh(False)
+                below = self.other / "below.db"
+                below.write_bytes(self.good if what == "a store" else b"notes")
+                was = below.read_bytes()
+                tempo_db._name_store(below / "sub" / "tempo.db")
+                for command in (("status",), ("load", self.export), ("new",)):
+                    code, said = self.command(*command)
+                    self.assertEqual(code, 5, said)
+                    self.assertIn(f"{below} is no folder", said)
+                    self.assertIn(f"correct state_db in {self.machine}", said)
+                    self.assertNotRegex(said, r"(?i)\bmove\b")
+                self.assertEqual(below.read_bytes(), was)
 
     ODD = "a b\u00a0c\u3000d \U0001F469\u200d\U0001F4BB \u202ee's"
 
@@ -3448,6 +4756,10 @@ class WaysOn(Case):
         tempo_db._name_store(first / "tempo.db")
         named, code, said = self.follow(("status",), True)
         self.assertEqual(named, [second, first], said)
+        code, said = self.command("new")
+        self.assertEqual(code, 5, said)  # the folder of the named store is not there
+        self.assertIn("by hand", said)
+        first.mkdir()
         self.assertEqual(self.command("new")[0], 0)
 
     def test_a_target_below_the_store_in_use(self):
@@ -4411,7 +5723,6 @@ class Checkout(Case):
 
     def run_copy(self, call, **env):
         code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
-                "tempo_state.STORE_GROUPS |= {'tasks', 'run', 'fleet'}\n"
                 "try:\n    " + call + "\n    print('OK')\nexcept tempo_state.StoreError as e:\n    print(e)\n")
         scripts = self.copy / "plugins" / "tempo" / "skills" / "orchestrator" / "scripts"
         r = subprocess.run([sys.executable, "-B", "-c", code, str(scripts), str(self.task)], cwd=str(self.tmp),

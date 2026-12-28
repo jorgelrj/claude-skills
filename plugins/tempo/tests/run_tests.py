@@ -317,21 +317,31 @@ def build_uv_scripts(root, shared):
             print(f"run_tests: uv did not build the environment of {script.name}, the tests go on: {why}", flush=True)
 
 
+def under_tempo(folder):
+    """The folder at or above `folder` that holds a `.tempo/`, None for none. TEMPO's import climbs from the working
+    folder to the nearest one and deletes the old files it finds, so no job may start below one."""
+    folder = Path(folder).resolve()
+    return next((p for p in (folder, *folder.parents) if (p / ".tempo").is_dir()), None)
+
+
 def run_job(job, root, shared, timeout, running, stopping, fast):
     module, index, count = job
     d = root / f"{module[5:]}-{index}"
-    for sub in ("home", "cache", "tmp", "locks"):
+    for sub in ("home", "cache", "tmp", "locks", "cwd"):
         (d / sub).mkdir(parents=True)
     env = {**os.environ, **shared, **dict([job_mark(d)]), "HOME": str(d / "home"), "USERPROFILE": str(d / "home"),
-           "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"),
+           "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"), "TEMPO_NOTIFY": "0",
+           "TEMPO_MACHINE_FILE": str(d / "home" / ".config" / "tempo" / "machine.json"),
            "TMPDIR": str(d / "tmp"), "TEMP": str(d / "tmp"), "TMP": str(d / "tmp")}
+    for name in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE"):  # the caller's own would lead a job to its real files
+        env.pop(name, None)
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     started, timed_out = time.monotonic(), False
     if stopping.is_set():
         return None
     with open(d / "log.txt", "wb") as log:  # a file, not a pipe: a process a test leaves behind cannot hold us open
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", module, str(index),
-                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(PLUGIN), env=env,
+                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(d / "cwd"), env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **group)
         running.add(proc)
         try:
@@ -429,6 +439,11 @@ def main(argv=None):
     stop_on_signals()
     running, stopping, done, futures, root, pool = set(), threading.Event(), [], [], None, None
     try:
+        holder = under_tempo(tempfile.gettempdir())
+        if holder:
+            print(f"run_tests: the temp folder lies below {holder}, which holds a .tempo folder that the tests could "
+                  "reach: set TMPDIR to a folder outside it", flush=True)
+            return 2
         root = Path(tempfile.mkdtemp(prefix="tt-")).resolve()
         shared = from_home()
         started = time.monotonic()

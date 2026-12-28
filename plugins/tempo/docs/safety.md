@@ -27,10 +27,12 @@ Protect the base branch on the forge too (no direct pushes, no force pushes, PRs
 | `guard_spawn.py` | before Bash | In a TEMPO session: denies detached starts (`nohup`, `setsid`, `disown`, a trailing `&`, `run_in_background`) and names the `tempo_procs.py start` line instead (TEMPO's own watchers, such as `tempo_ci.py watch` and the fleet's `tempo_fleet.py status --wait` or `--watch`, may run in the background when one is the whole command); denies `pkill`, `killall` and kills fed by `pgrep`, which hit other tasks on the same machine; denies an `rm` through an unguarded shell variable, or through one the same command set (`:?` or not), and says to write the literal absolute path (create a scratch folder in one call, remove it in a later one, or leave it); denies zsh expansion flags (`${(f)VAR}`) and nested expansions (`${${VAR}%/}`), which Claude Code cannot read, and says to split lines with `while read -r`; denies a `sh -c` script that holds one, or a quote inside a quoted `${...}`, in a command that names `rm` anywhere, and says to run the script from a file; all of this from the claim of a task, before it has a state; denies a `cat` or `tee` with nothing feeding it and a bare `read`, which wait on input nobody types. Denies running a shell variable the same command set to several words (`C="uv run ..."; $C check`), which zsh does not split, and says to write the command out in full: in every session when the value names a TEMPO script (`tempo_*.py`), which covers the first config call before a task registers, otherwise only in a TEMPO session. |
 | `guard_write.py` | before Write and Edit | In a TEMPO session: the reviewer writes only under `review/`, the verifier only `findings*`, QA only `qa*`, the investigator only `hypotheses.md` and `investigation.md` (it has no Edit tool either), and the scout only `explore/*`. Builders, the architect, the other agents and the main session are not limited. A file written through Bash is not caught. |
 | `check_update.py` | session start | Fetches TEMPO's `plugin.json` from GitHub main (2-second cap) and says when a newer version is out, with the update commands. Offline or on any error it prints nothing. |
-| `reorient.py` | session start, after a compaction (matcher `compact`) | Adds one note per open TEMPO task of this session (else of `.tempo/` in the working folder and the folders above it): its stage and status, the orchestrator sections to re-read (the stage's own, plus §2 and §4), its `state.md` and its next action. Writes nothing; it sets `additionalContext`, while `check_update.py` sets `systemMessage`, so the two never clash. |
+| `reorient.py` | session start, after a compaction (matcher `compact`) | Adds one note per open TEMPO task of this session (else of `.tempo/` in the working folder and the folders above it): its stage and status, the orchestrator sections to re-read (the stage's own, plus §2 and §4), the `<state> show <dir>` command that prints its state, and its next action. Writes nothing; it sets `additionalContext`, while `check_update.py` sets `systemMessage`, so the two never clash. |
 | `tempo_procs.py session-end` | session end | Stops what the closed session's tasks started. |
 
 `hooks.json` also loads the TEMPO panel (`"modules": ["./panel/register.tsx"]`), in interactive sessions only. It reads tasks through `tempo_dash.py list` and `prs`, or the dashboard's `/api/tasks`; its actions only fill the prompt or copy a path ([dashboard.md](dashboard.md#tempo-panel)). The guard hooks are unchanged by it.
+
+The hooks read the store with a 1 s limit. They never import and never write a task. A guard that cannot read the store (damaged, too new, not imported yet, or a `python3` with an affected SQLite and no fixed Python recorded) lets the call through and says so: `TEMPO guard is off, so this call was not checked: <why>`, with the `db status` command to run. `reorient.py` then adds no note, and `session-end` still stops the session's processes. The rule against pushing a `tempo/` branch needs no store.
 
 The guards fail open by choice: an error inside a hook lets the command through, so a broken hook never blocks every Bash command. `kill <pid>` stays allowed. When you want one blocked command through, add `TEMPO_ALLOW_KILL=1`, `TEMPO_ALLOW_RM=1` or `TEMPO_ALLOW_DETACH=1` to it.
 
@@ -44,7 +46,7 @@ The guards fail open by choice: an error inside a hook lets the command through,
 
 ## Processes and teardown
 
-A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py` (tests, builds, targets) or `tempo_procs.py start` (dev servers, the app for QA, emulators, watchers, docker stacks), is marked with the task and the session in its environment, so its children are found too. `tempo_state.py` tears the task down by itself: services stop when the task waits on you, and everything stops when the task is DONE, FAILED, ABORTED or DROPPED. When a run's command ends, anything it left running is stopped and named in its summary. Only marked processes and the ones recorded in `procs.json` are ever stopped.
+A task cleans up after itself. Every process TEMPO starts, through `tempo_run.py` (tests, builds, targets) or `tempo_procs.py start` (dev servers, the app for QA, emulators, watchers, docker stacks), is marked with the task and the session in its environment, so its children are found too. `tempo_state.py` tears the task down by itself: services stop when the task waits on you, and everything stops when the task is DONE, FAILED, ABORTED or DROPPED. When a run's command ends, anything it left running is stopped and named in its summary. Only marked processes and the ones recorded in the task's process ledger, in the store, are ever stopped.
 
 `/tempo:stale` drops a task only on evidence that nobody will resume it (its work shipped, its PR closed, or it sat idle). It never drops a task with a guard (a running session, an open or unreadable PR, unpushed or uncommitted work) unless you name that task, and a parent counts as guarded while a live session works on one of its children. A yes past a running session covers only the task or child it was given for: a session that starts on another one after the list still stops the drop. `--yes` never covers a guarded task. A dropped task's folder is archived, never deleted, and its worktrees and branches go only through `finish`, which keeps anything unshipped.
 
@@ -62,5 +64,64 @@ Each builder works in its own git worktree under `git.worktree_root` (default `.
 - **gh.** Sign in with `gh auth login` on every machine that runs TEMPO. Without it there is no PR, no CI-WAIT, no QA comment and no duplicate check.
 - **Draft PRs.** PRs open as draft by default (`pr.draft: true`). Keep that on a repo that auto-merges a ready PR once its checks pass, or a PR could merge before you read it.
 - **Cost.** Each task runs many agents, several on Opus (architect, reviewers, verifier, QA). An L task can take an hour or more of agent time.
-- **Local data.** Everything a task writes stays in `.tempo/` in your repo and in `~/.cache/tempo/`.
+- **Local data.** A task's documents stay in `.tempo/` in your repo. Its state is in the store, one SQLite file for the whole machine: `~/.tempo/tempo.db` (on Windows `%USERPROFILE%\.tempo\tempo.db`), for your user alone, with a `.gitignore` beside it. The records of the fleet, its ledger, the usage readings, the records of campaigns those of alerts and the ticket claims are in the store too. Records of test runs are still files in `~/.cache/tempo/`.
+- **The store's place.** Keep it on a local disk, never on a network share or a cloud-synced folder: SQLite's write-ahead log is not safe there.
+- **Other tools.** Do not open the live store with another SQLite tool: one with an affected SQLite can damage it. Write a copy with `db export` ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and read that.
 - **Fleet workers skip permission prompts.** `/tempo:fleet` starts each worker with `--permission-mode bypassPermissions` by default, so a worker can run any tool and command a session could, in its checkout and outside it, with nobody watching. The guard hooks above still apply, and the task still never merges, pushes only its task branch and opens a draft PR by default. Set `fleet.permission_mode: acceptEdits` or `default` to keep the prompts ([fleet.md](fleet.md#permission-mode)).
+
+### Switching from 0.53.1 or earlier
+
+Older TEMPO kept each task's state, and the records of the fleet, of campaigns and of alerts, in files. The first task, fleet or campaign command of this version imports them into the store. Then it **deletes** them:
+
+- imported from each task folder, archived ones too: `state.json`, `state.md`, `events.jsonl`, `procs.json`, `.claim`, `.state.lock` and `.procs.lock`;
+- `.tempo/.claim.lock`;
+- under `~/.cache/tempo/`: the records in `tasks/` and `sessions/`;
+- under `~/.cache/tempo/`, the fleet's: `fleet/*.json`, `fleet/*.lock`, `fleet/ledger.tsv`, `fleet/usd/`, `fleet/watcher*.state`, `usage.json` and `usage.lock`. The fleet's logs stay.
+- under `~/.cache/tempo/`, the campaigns': `campaigns/<ID>/campaign.json`, `campaigns/<ID>/*.lock`, `campaigns/watch*.lock` and `campaigns/watcher*.state`. The supervisor logs and summaries stay.
+- under `~/.cache/tempo/`, the notifier's: `notify/waits/` (what was sent for each wait, and its hold timers' locks), `notify/held.json`, `notify/digest.json` and `notify/digest.lock`. So an alert, reminder or digest that went out is not sent again. `notify/runner.json` and `notify/tick.log` stay.
+- under `~/.cache/tempo/`, the claims and locks: `fleet/claims/`, `campaigns/<ID>/claims.*` and `locks/*.lock`, so a ticket claimed before the update can still be handed back.
+
+A task's parent and child links bring another folder into the import only when, links resolved, it lies directly in a `.tempo/` or its archive and its `state.json` is a task's of TEMPO. Any other link is named with `SKIPPED:` and nothing there is touched. A link brings in only the folder it names: no run, first or later, imports or deletes anything else in that checkout, unless it is a checkout the run scans anyway (the current one, or one this machine's records or sessions name). An entry of `.tempo/` or of its archive that is itself a link leading out of that `.tempo/` is also named with `SKIPPED:` and left, unless a registry record or session of this machine names it; to import such a task, put the folder itself in `.tempo/`. A `.tempo/` that is a link works as before. However a folder is found, nothing in it is imported, written to or deleted unless its `state.json` has TEMPO's `task` and `flow` (with no `state.json`, its `.claim` or `state.md` is TEMPO's); where `.tempo/` or its archive is a link that leads outside the checkout, the folder must also be called after its `task` (in the archive, with the number a second folder of a name gets). Each refused folder is named with `SKIPPED:`. The `WARN: OLD FILES:` line names the folder to run `db import-files` in when the command would not reach a checkout from elsewhere. Each folder imported from outside the current checkout is named with `IMPORTED OUTSIDE:`.
+
+The import waits while an older fleet or campaign supervisor or watcher, an older hold timer of a held question, or an older run that holds a heavy slot or a named lock, runs, and names each one with how to end it. Until the notifier's files are imported, the scheduled check keeps running the older notifier; a `tick` of this version writes `NOT IMPORTED:` to `notify/tick.log` and sends nothing.
+
+Your documents stay. Each task folder gets a `.task` file that names it in the store.
+
+**The Backup.** Before it deletes anything, the import saves those files, and `notify/runner.json` as it was, in `tempo.db.import-tasks-<YYYYMMDD>-<digest>.tar.gz` in the store's folder (the fleet's files in one of their own, `tempo.db.import-fleet-<YYYYMMDD>-<digest>.tar.gz`, the campaigns' in `tempo.db.import-campaign-<YYYYMMDD>-<digest>.tar.gz`, the notifier's in `tempo.db.import-notify-<YYYYMMDD>-<digest>.tar.gz`, and the claims' in `tempo.db.import-run-<YYYYMMDD>-<digest>.tar.gz`), and checks it. When the Backup cannot be written and checked, nothing is imported or deleted. A Backup holds your requests, decisions and command lines: it is private data. TEMPO never deletes, moves or changes one; deleting it is yours to do. `db status` names each one.
+
+A `state.json`, `events.jsonl` or `procs.json` that cannot be read or parsed is not deleted: nothing of its folder is imported, the import names it with `SKIPPED:` and `db status` lists it. A line of `events.jsonl` that is not an event is different: the import names it with `SKIPPED:` and imports the rest, the file is deleted, and the line stays in the Backup.
+
+A record of a task folder that is gone from a checkout that is there is not imported; the Backup holds it. The import prints one line for all of them: `SKIPPED: <n> records of task folders that are gone: db import-files --dry-run and the Backup name them`. A checkout or disk that is not there is named, and its tasks are imported by the first TEMPO command run in it once it is back.
+
+**Do this in order.** The first two steps are done with the old version, before you update.
+
+1. Finish or stop campaigns and fleets, from a session still on the old version (`/tempo:campaign stop <ID>`, `/tempo:fleet stop --all`; a stopped fleet task is marked ABORTED, and `/tempo:resume` continues it). A finished campaign needs nothing: its record stays as it is.
+2. Close every session of the older TEMPO.
+3. Update: `claude plugin marketplace update jorgelrj-skills && claude plugin update tempo@jorgelrj-skills`. Run no other TEMPO command before step 6.
+4. `<state> db import-files --dry-run` on your real records. It changes nothing and lists what would be deleted (`DELETE:`), what would be skipped (`SKIPPED:`, each record of a folder that is gone by its name) and what waits (`IMPORT WAITS:`).
+5. Check that a fixed Python is there ([install.md](install.md#the-fixed-python)): `uv python install 3.12` gets one. With none, step 4 exits 5 and names the command to run; run it, then step 4 again.
+6. `<state> db import-files`.
+7. Compare `<state> db status` with the dry run: the Backup holds the files listed as `DELETE:`, and `runner.json` when the import changed it.
+8. Keep the Backups.
+
+`<state>` is `python3 <plugin>/skills/orchestrator/scripts/tempo_state.py`, run in a terminal. `<plugin>` is the folder of the version you updated to: `~/.claude/plugins/cache/jorgelrj-skills/tempo/<version>` (under `$CLAUDE_CONFIG_DIR` in place of `~/.claude` when you set it). `claude plugin list --json` prints it as `installPath`.
+
+**If the update came first.** The new version changes nothing while an older session runs: every task, fleet and campaign command exits 4 with `IMPORT WAITS: session pid <pid> (<task folders>): close it`. End the campaign or fleet from a session that still runs the old version, or close its sessions. Then go on from step 4.
+
+**There is no command to go back.** An older TEMPO cannot read the store. To return to 0.53.1:
+
+1. Close all sessions.
+2. Copy aside what is newer than the Backups. Extracting overwrites the files with what the Backups hold. That is right the first time you go back. If you went back before, worked with 0.53.1 and updated again, the state files written then are newer and are in no Backup. `<state> db import-files --dry-run` names with `CONFLICT: <folder>` each task folder that still holds state files of a task the store has, changed or not (`db status` warns with `WARN: OLD FILES:` and names the first file). Copy every folder it names somewhere else first.
+3. Extract every Backup, the oldest first: `tar -xzpf <Backup> -C /` (Windows: extract to an empty folder, then copy the files back to their paths). `<state> db status` names them.
+4. Install 0.53.1 from its release tag, `tempo-v0.53.1`, and keep that folder: TEMPO runs from it. Removing the marketplace also removes the other plugins you installed from it; install them again.
+
+   ```bash
+   git clone --branch tempo-v0.53.1 https://github.com/jorgelrj/claude-skills <folder>
+   claude plugin marketplace remove jorgelrj-skills
+   claude plugin marketplace add <folder>
+   claude plugin install tempo@jorgelrj-skills
+   ```
+
+To update again later, the update commands above are not enough, since the marketplace is now your folder. Close every session, then run `claude plugin marketplace remove jorgelrj-skills`, `claude plugin marketplace add jorgelrj/claude-skills` and `claude plugin install tempo@jorgelrj-skills`.
+
+The files show each task as it was at the import. Nothing done since is in them, and 0.53.1 does not see the store. If you update again, the store is still the source: TEMPO warns about the files (`WARN: OLD FILES:`), and `db import-files` answers `CONFLICT:` for a task the store already has.

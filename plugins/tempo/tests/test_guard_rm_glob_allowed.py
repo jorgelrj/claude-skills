@@ -13,6 +13,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 
@@ -26,6 +29,7 @@ ISSUE = "cd /tmp/x/T-003 && mkdir -p r && cd r && rm -rf * && git init -q ."
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-guard-rm-glob-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0"}
@@ -42,8 +46,7 @@ class Base(unittest.TestCase):
 
     def session(self):
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 
 

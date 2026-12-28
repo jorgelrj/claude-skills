@@ -12,11 +12,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 SCRIPT = SCRIPTS / "tempo_report.py"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_report  # noqa: E402
+import tempo_state  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 
@@ -41,10 +43,10 @@ class ReportBase(unittest.TestCase):
         task = self.repo / ".tempo" / "T-001"
         task.mkdir(parents=True)
         state_seed.seed_task(task.parent, task.name, {
-            "flow": "FEATURE", "lane": "M", "stage": "BUILD", "status": "RUNNING",
+            **tempo_state.new_state("T-001", "FEATURE", "build the Globex invoice export", "main", "abc1234"),
+            "lane": "M", "stage": "BUILD", "status": "RUNNING",
             "task_branch": "feature/ACME-77", "pr": "https://github.com/acmecorp/acme-billing/pull/9",
             "next": "ask about Globex"})
-        (task / "state.md").write_text("Request: build the Globex invoice export\n")
         (task / "secret-domain-notes.md").write_text("x")
         (self.repo / ".tempo" / "config.yaml").write_text('task:\n  ticket_pattern: "\\\\b(ACME-\\\\d+)\\\\b"\n')
 
@@ -235,6 +237,104 @@ esac
         p = self.file("## Context (collected by /tempo:report)\n- x", "--no-review")
         self.assertEqual(p.returncode, 1)
         self.assertFalse(self.created())
+
+
+class Snapshot(ReportBase):
+    def test_it_holds_the_state_and_events_as_files_and_no_marker(self):
+        task = self.repo / ".tempo" / "T-001"
+        tempo_state.add_event(task, ev="note")
+        with mock.patch.object(tempo_report, "REPORTS", self.tmp / "reports"):
+            dest, copied = tempo_report.snapshot(task, "stamp")
+        self.assertEqual(json.loads((dest / "state.json").read_text(encoding="utf-8")), tempo_state.read(task))
+        events = [json.loads(x) for x in (dest / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(events, tempo_state.events(task))
+        self.assertEqual(events[-1]["ev"], "note")
+        self.assertFalse((dest / ".task").exists())
+        self.assertEqual(copied, len([p for p in dest.rglob("*") if p.is_file()]))
+
+    def test_the_context_renders_the_state_and_lists_no_marker(self):
+        task = self.repo / ".tempo" / "T-002"
+        state_seed.seed_task(task.parent, task.name,
+                             tempo_state.new_state("T-002", "FULL", "Globex export", "main", "abc1234"))
+        out = self.context("--full-context", "--task", "T-002")
+        self.assertIn("<summary>task state</summary>", out)
+        self.assertIn("# Task State: T-002", out)
+        self.assertNotIn(".task", out)
+        out = self.context("--task", "T-002")
+        self.assertIn("The task state is left out", out)
+        self.assertNotIn("Globex", out)
+
+
+class UnreadableState(ReportBase):
+    """A task whose state the store cannot give is the one to report: its files go, and the report says what is left out."""
+
+    def file(self, task, *extra):
+        body = self.tmp / "body.md"
+        body.write_text("x", encoding="utf-8")
+        home = self.tmp / "home"
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}  # the snapshot lands in the cache under HOME
+        return subprocess.run([sys.executable, str(SCRIPT), "file", "--title", "t", "--body-file", str(body), "--repo",
+                               str(self.repo), "--target", "a/b", "--snapshot", str(task), "--review", *extra],
+                              capture_output=True, text=True, env=env)
+
+    def check(self, task, why):
+        r = self.file(task)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)  # it went as far as the review of the body
+        self.assertRegex(r.stdout, r"(?m)^SNAPSHOT: state and events left out: .*" + why)
+        self.assertIn("state and events left out: ", r.stdout.split("REVIEW:", 1)[1])
+        self.assertNotIn(str(self.tmp), r.stdout.split("REVIEW:", 1)[1])
+        dest = Path(r.stdout.split("SNAPSHOT: ", 2)[2].split(" (")[0])
+        self.assertTrue((dest / "task.md").is_file())
+        self.assertFalse((dest / "state.json").exists() or (dest / "events.jsonl").exists())
+
+    def test_a_copy_of_a_task_folder(self):
+        task = self.repo / ".tempo" / "T-001"
+        (task / "task.md").write_text("x", encoding="utf-8")
+        copy = self.repo / ".tempo" / "T-005"
+        shutil.copytree(task, copy)
+        self.check(copy, "copy")
+
+    def test_a_stored_value_that_cannot_be_read(self):
+        task = self.repo / ".tempo" / "T-001"
+        (task / "task.md").write_text("x", encoding="utf-8")
+        state_seed.break_state(task)
+        self.check(task, "cannot be read")
+
+
+class HomeFolder(unittest.TestCase):
+    """~/.tempo holds the store: it is a task root only when it holds a task or a config too."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.plain = self.home / "plain"
+        self.plain.mkdir(parents=True)
+        (self.home / ".tempo").mkdir()
+        (self.home / ".tempo" / "tempo.db").write_bytes(b"")
+
+    def test_a_folder_below_finds_no_task_root(self):
+        self.assertIsNone(tempo_report.find_tempo_root(self.plain))
+        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "TEMPO_CHECKOUT_STORE": "1",
+               "TEMPO_NOTIFY": "0"}
+        env.pop("TEMPO_CACHE", None)
+        r = subprocess.run([sys.executable, str(SCRIPT), "context"], cwd=self.plain, env=env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("No `.tempo/` folder found", r.stdout)
+
+    def test_a_folder_that_cannot_be_listed_counts_as_one(self):
+        with mock.patch.object(Path, "iterdir", side_effect=OSError("no access")):
+            self.assertEqual(tempo_report.find_tempo_root(self.plain), self.home / ".tempo")
+
+    def test_a_home_with_a_task_or_a_config_is_one(self):
+        for name in ("T-001/", "config.yaml", "workspace.yaml"):
+            with self.subTest(name):
+                there = self.home / ".tempo" / name.rstrip("/")
+                there.mkdir() if name.endswith("/") else there.write_text("", encoding="utf-8")
+                self.assertEqual(tempo_report.find_tempo_root(self.plain), self.home / ".tempo")
+                there.rmdir() if name.endswith("/") else there.unlink()
 
 
 if __name__ == "__main__":

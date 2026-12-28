@@ -46,6 +46,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -411,6 +414,10 @@ class Integrate:
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
     for name in ("--cfg", "--repo", "--worktree", "--task-branch", "--base", "--base-branch"):
@@ -428,6 +435,7 @@ def main(argv=None):
         p.error("--order takes WO-NN=<branch>")
     if not tempo_state.is_task(a.dir):
         p.error(f"{a.dir} is not a task folder")
+    tempo_state.read(a.dir)  # is_task is true for a folder that is not imported: reading it ends the command
     try:
         return Integrate(a).go()
     except Agent as e:

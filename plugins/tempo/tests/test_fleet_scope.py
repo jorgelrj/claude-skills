@@ -26,6 +26,7 @@ import test_fleet_scope_repro as repro  # noqa: E402
 import tempo_fleet  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 PY, SCRIPTS = test_fleet.PY, test_fleet.SCRIPTS
 FLEET = SCRIPTS / "tempo_fleet.py"
@@ -46,6 +47,7 @@ class FleetScope(test_fleet.Base):
     def setUp(self):
         super().setUp()
         self.other = self.git_repo("other-project")
+        state_seed.mark_imported()  # an imported machine: no look for old files in every checkout
         # nothing of the session that runs the tests may make two sides look like one session
         for k in list(self.env):
             if k.startswith(("CLAUDE", "HC_", "GIT_")) and k != "CLAUDE_CONFIG_DIR":
@@ -115,12 +117,14 @@ class FleetScope(test_fleet.Base):
         self.addCleanup(self.end, p)
 
         def ready():
-            for f in (self.tmp / "cache" / "fleet").glob("watcher*.state"):
-                if json.loads(f.read_text()).get("pid") == p.pid:
-                    return True
-            return p.poll() is not None
+            return self.remembered(p.pid) or p.poll() is not None
         self.eventually(ready)
         return p, log
+
+    def remembered(self, pid):
+        """Whether the watcher `pid` wrote its memory."""
+        kept = state_seed.read_records("watcher", cache=self.tmp / "cache")
+        return any(m.get("pid") == pid for m in kept.values())
 
     def end(self, p):
         if p.poll() is None:
@@ -242,9 +246,7 @@ class FleetScope(test_fleet.Base):
             p = subprocess.Popen([PY, str(FLEET), "status", "--watch"], cwd=self.repo, env=self.session_env("X"),
                                  stdout=subprocess.PIPE, stderr=out)
         self.addCleanup(self.end, p)
-        fleet = self.tmp / "cache" / "fleet"
-        self.eventually(lambda: any(json.loads(f.read_text()).get("pid") == p.pid
-                                    for f in fleet.glob("watcher*.state")))
+        self.eventually(lambda: self.remembered(p.pid))
         p.stdout.close()  # nobody reads the watcher any more
         self.waiting(self.repo, "K-1", "T-001", started_by="X")
         self.assertNotEqual(p.wait(30), 0, err.read_text())
@@ -375,15 +377,17 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         out, opened = self.audited(self.repo, self.other, "status", "--json")
         self.assertEqual([r["key"] for r in json.loads(out)], ["MINE-1"])
         self.assertEqual(opened, [])
-        (self.tmp / "cache" / "fleet" / "MINE-1.json").unlink()
+        state_seed.drop_record("fleet", "MINE-1", cache=self.tmp / "cache")
         self.assertEqual(self.fleet_from(self.repo, "status").strip(), "FLEET: no workers")
         self.assertEqual(json.loads(self.fleet_from(self.repo, "status", "--json")), [])
 
     def test_control_words_refuse_another_projects_worker(self):
         self.real_worker(self.other, "THEIR-1", "T-901", sid="Y")
         self.stop_supervisor("THEIR-1")
-        rec = self.tmp / "cache" / "fleet" / "THEIR-1.json"
-        before, sent = rec.read_bytes(), self.hc()["sent"]
+        def rec():
+            return state_seed.read_record("fleet", "THEIR-1", cache=self.tmp / "cache")
+
+        before, sent = rec(), self.hc()["sent"]
         for args in (("status", "THEIR-1"), ("status", "THEIR-1", "--json"), ("status", "--wait", "THEIR-1"),
                      ("answer", "THEIR-1", "--", "go"), ("resume", "THEIR-1"), ("resume", "THEIR-1", "--", "go"),
                      ("answer", "THEIR-1")):
@@ -391,7 +395,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
             self.assertEqual(out.strip(), "tempo_fleet: THEIR-1 belongs to another project: run this from "
                              f"{self.other}", args)
             self.assertEqual(opened, [], args)
-        self.assertEqual(rec.read_bytes(), before)
+        self.assertEqual(rec(), before)
         self.assertEqual(self.hc()["sent"], sent)
 
     def test_control_words_work_on_a_worker_in_scope(self):
@@ -532,7 +536,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         d = self.task("K-1", tid="T-001")
         (self.other / ".tempo").mkdir()
         d = Path(shutil.move(d, self.other / ".tempo" / "T-001"))
-        s = json.loads((d / "state.json").read_text())
+        s = tempo_state.read(d)
         s.update(status="DROPPED", dropped={"why": "done elsewhere"})
         state_seed.seed_task(d.parent, d.name, s)
         old = time.time() - 20 * 86400
@@ -544,7 +548,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
         r = self.run_from(self.repo, DISTILL, "apply", "--repo", self.other, "--abandoned", "T-001",
                           "--abandoned-after", "1", "--archive", TEMPO_FLEET_NOTIFY="0")
         self.assertIn("ARCHIVED T-001 -> ", r.stdout)
-        rec = json.loads((self.tmp / "cache" / "fleet" / "K-1.json").read_text())
+        rec = state_seed.read_record("fleet", "K-1", cache=self.tmp / "cache")
         self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: done elsewhere"))
 
     def test_a_campaign_reaches_its_nodes_from_any_folder(self):
@@ -563,7 +567,7 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
             return f
 
         def campaign_rec():
-            return json.loads((self.tmp / "cache" / "campaigns" / "camp-1" / "campaign.json").read_text())
+            return state_seed.read_record("campaign", "camp-1", cache=self.tmp / "cache")
 
         def end_campaign():
             pid = campaign_rec().get("supervisor_pid")

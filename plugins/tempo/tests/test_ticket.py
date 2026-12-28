@@ -11,17 +11,22 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 CHECK = PLUGIN / "skills" / "document-standard" / "scripts" / "check_doc.py"
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-ticket-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / ".tempo"
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
@@ -68,6 +73,19 @@ class Ledger(Base):
         self.assertIn("LEFT: L-02 CRITERION OPEN [AV-2]", out)
         data = json.loads(self.tk("show", "--json"))
         self.assertEqual(data["items"][0]["by"], "AV-1 https://x.test/pull/1")
+
+    def test_the_ledger_is_written_only_by_the_holder_of_its_lease(self):
+        self.tk("init", "--title", "T")
+        folder = self.root / "tickets" / "AV-1"
+        args = [sys.executable, str(SCRIPTS / "tempo_ticket.py"), "add", str(self.root), "AV-1", "--kind", "STEP",
+                "--text", "after"]
+        with mock.patch.dict(os.environ, self.env), tempo_state.lease(f"ledger:{tempo_procs.tag(folder)}"):
+            add = subprocess.Popen(args, env=self.env, stdout=subprocess.DEVNULL)
+            self.addCleanup(add.kill)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                add.wait(timeout=2)
+        self.assertEqual(add.wait(timeout=60), 0)
+        self.assertIn("after", (folder / "ledger.md").read_text())
 
     def test_show_without_a_ledger_is_nil(self):
         self.assertIn("NIL", self.tk("show", code=3))
@@ -191,7 +209,7 @@ class Claim(Base):
         self.assertIn("TASK: AV-1-2 ", self.claim("--more"))
         self.finish("AV-1-2")
         self.assertIn("TASK: AV-1-3 ", self.claim("--more"))
-        self.assertTrue((self.root / "AV-1-3" / ".claim").exists())
+        self.assertTrue((self.root / "AV-1-3" / ".task").exists())
 
     def test_more_does_not_take_a_folder_another_session_is_starting(self):
         self.claim("--more")  # AV-1 claimed, no state yet: a live start

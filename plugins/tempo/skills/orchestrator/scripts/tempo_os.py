@@ -314,6 +314,18 @@ def read_text(path):
             time.sleep(0.05)
 
 
+def flush(fd):
+    """Empty the file's buffers to the disk. On macOS os.fsync leaves the drive's own cache, so F_FULLFSYNC is used
+    there, and os.fsync where the file system refuses it."""
+    if sys.platform == "darwin":
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
 def uid():
     return os.getuid() if hasattr(os, "getuid") else -1
 

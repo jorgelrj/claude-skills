@@ -50,6 +50,76 @@ class RefusedWriteTest(unittest.TestCase):
         self.assertIn("document-standard §7", rule)
 
 
+STATE_FILE = re.compile(r"(?<![\w-])(state\.md|state\.json|events\.jsonl)")
+
+
+class NoStateFiles(unittest.TestCase):
+    """The state is in the store: a prompt or a doc names the old state files only where it describes the import."""
+
+    def pages(self):
+        for folder in ("agents", "commands", "skills", "docs"):
+            yield from sorted((PLUGIN / folder).rglob("*.md"))
+        yield PLUGIN / "README.md"
+
+    def test_the_old_files_are_named_only_beside_the_import(self):
+        found = [f"{p.relative_to(PLUGIN)}:{n}: {line[:80]}"
+                 for p in self.pages()
+                 for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+                 if STATE_FILE.search(line) and not re.search(r"import|Backup", line)]
+        self.assertEqual(found, [])
+
+    def test_the_fleet_page_names_no_file_of_the_fleets_records(self):
+        files = re.compile(r"usage\.json|ledger\.tsv|fleet/usd|fleet/<KEY>\.json")
+        text = (PLUGIN / "docs" / "fleet.md").read_text(encoding="utf-8")
+        self.assertEqual([x[:80] for x in text.splitlines() if files.search(x) and "import" not in x], [])
+
+    def test_the_campaign_page_names_no_file_of_the_campaigns_records(self):
+        files = re.compile(r"campaign\.json|usage\.json|watcher[^ ]*\.state")
+        text = (PLUGIN / "docs" / "campaign.md").read_text(encoding="utf-8")
+        self.assertEqual([x[:80] for x in text.splitlines() if files.search(x) and "import" not in x], [])
+
+    def test_what_read_the_files_asks_the_state_script(self):
+        for rel in ("skills/orchestrator/SKILL.md", "commands/resume.md", "agents/verifier.md",
+                    "skills/artifact-templates/SKILL.md", "skills/artifact-templates/templates/pr-summary.md",
+                    "README.md", "docs/commands.md"):
+            self.assertIn("<state> show", (PLUGIN / rel).read_text(encoding="utf-8"), rel)
+        templates = PLUGIN / "skills" / "artifact-templates" / "templates"
+        self.assertFalse((templates / "state.md").exists())
+        self.assertIn("<state> show <dir>", (templates / "task-state.md").read_text(encoding="utf-8"))
+
+    def test_a_resume_shows_the_line_of_an_import_that_waits(self):
+        resume = (PLUGIN / "commands" / "resume.md").read_text(encoding="utf-8")
+        step = next(l for l in resume.splitlines() if l.startswith("4. "))
+        self.assertIn("IMPORT WAITS: session pid <pid>", step)
+        self.assertNotIn("adopt", resume)
+
+
+class ManyTasks(unittest.TestCase):
+    """`show` registers the session on the task it reads, so a step that reads many tasks reads the list."""
+
+    def line(self, rel, start):
+        return next(x for x in (PLUGIN / rel).read_text(encoding="utf-8").splitlines() if x.lstrip("- ").startswith(start))
+
+    def test_a_step_over_many_tasks_reads_the_list(self):
+        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 "),
+                           ("commands/cleanup.md", "3. "), ("commands/cleanup.md", "3.2.2 ")):
+            line = self.line(rel, start)
+            self.assertRegex(line, r"list --json|step 3's list", f"{rel} {start}")
+            self.assertNotIn("`<state> show <dir> --json`)", line, f"{rel} {start}")
+        self.assertNotIn("show <dir>` of each", self.line("commands/resume.md", "3. "))
+
+    def test_the_claim_step_stops_on_a_folder_that_is_not_imported(self):
+        step = self.line("skills/orchestrator/SKILL.md", "1.6.0 ")
+        for words in ("exits 4", "NOT IMPORTED:", "show Jorge", "stop"):
+            self.assertIn(words, step)
+
+
+    def test_the_claim_step_reads_a_taken_task_from_the_list(self):
+        step = self.line("skills/orchestrator/SKILL.md", "1.6.0 ")
+        self.assertIn("tempo_dash.py list --json --hours 0 --only-roots --root <repo>", step)
+        self.assertNotIn("`<state> show <dir>` exits 0", step)
+
+
 class Overlap(unittest.TestCase):
     """The rules for review and QA beside a running integrate (orchestrator 3.9.1)."""
 
@@ -276,10 +346,10 @@ class ReviewDisciplineTest(unittest.TestCase):
         # here is the session's folder, where step 4 reads `.tempo/<id>`, not git's top folder
         self.assertNotIn("show-toplevel", step)
         self.assertNotIn("repo folder name", step)  # the old match by name
-        self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Read `.tempo/<task-id>/state.md`"))
+        self.assertLess(resume.index("2.0 Which repo."), resume.index("\n4. Run `<state> show .tempo/<task-id>`"))
 
     def test_a_resume_passes_the_investigation_on(self):
-        """state.json keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
+        """The state keeps only `From: <inv-id>`: a resumed run checks the investigation again and passes it on."""
         resume = self.read("commands/resume.md")
         step = next(l for l in resume.splitlines() if l.startswith("4.0.1.1 From an investigation."))
         self.assertIn("`From: <inv-id>`", step)
@@ -290,7 +360,7 @@ class ReviewDisciplineTest(unittest.TestCase):
         orch = self.read("skills/orchestrator/SKILL.md")
         for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
             line = next(l for l in orch.splitlines() if needle in l)
-            self.assertIn("the PR base in `state.md` §1 when the run set `--base`", line, needle)
+            self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line, needle)
 
     def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
         """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again

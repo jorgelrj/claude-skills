@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,9 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "guard_push.py"
 spec = importlib.util.spec_from_file_location("guard_push", HOOK)
@@ -363,17 +367,37 @@ class TempoSession(unittest.TestCase):
             guard.main()
         self.assertIn('"deny"', out[0])
 
+    def test_a_store_that_cannot_be_read_keeps_the_tempo_rule_and_says_it_is_off(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "tempo.db").write_bytes(b"not a database\n" * 300)
+        env = {**os.environ, "TEMPO_CACHE": str(d), "TEMPO_OWNER": "4242"}
+
+        def hook(command):
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo})
+            r = subprocess.run([sys.executable, guard.__file__], input=payload, capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout or "{}")
+
+        allowed = hook("git push origin develop")
+        self.assertEqual(set(allowed), {"systemMessage"})
+        self.assertIn("guard is off", allowed["systemMessage"])
+        denied = hook("git push origin HEAD:tempo/y")
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("guard is off", denied["systemMessage"])
+        self.assertEqual(hook("git status"), {})
+
     def test_dropped_task_not_live(self):
         sys.path.insert(0, guard.SCRIPTS)
         import tempo_procs
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
+        state_seed.use(self, d / "cache")
         for name, st in (("T-1", {"status": "RUNNING", "base_branch": "develop"}),
                          ("T-2", {"status": "DROPPED", "base_branch": "old", "dropped": {"why": "x"}})):
-            (d / name).mkdir()
-            (d / name / "state.json").write_text(json.dumps(st))
-        (d / "7.json").write_text(json.dumps([str(d / "T-1"), str(d / "T-2")]))
-        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=7):
+            state_seed.seed_task((d / name).parent, (d / name).name, st)
+        state_seed.seed_session(7, [d / "T-1", d / "T-2"])
+        with mock.patch.object(tempo_procs, "find_owner", return_value=7):
             self.assertEqual(guard.tempo_bases(), {"develop"})
 
     def test_session(self):
@@ -382,13 +406,13 @@ class TempoSession(unittest.TestCase):
         import tempo_procs
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
+        state_seed.use(self, d / "cache")
         for name, st in (("T-1", {"status": "RUNNING", "base_branch": "develop"}), ("T-2", {"status": "DONE", "base_branch": "old"})):
-            (d / name).mkdir()
-            (d / name / "state.json").write_text(json.dumps(st))
-        (d / "7.json").write_text(json.dumps([str(d / "T-1"), str(d / "T-2")]))
-        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=7):
+            state_seed.seed_task((d / name).parent, (d / name).name, st)
+        state_seed.seed_session(7, [d / "T-1", d / "T-2"])
+        with mock.patch.object(tempo_procs, "find_owner", return_value=7):
             self.assertEqual(guard.tempo_bases(), {"develop"})
-        with mock.patch.object(tempo_procs, "SESSIONS", d), mock.patch.object(tempo_procs, "find_owner", return_value=8):
+        with mock.patch.object(tempo_procs, "find_owner", return_value=8):
             self.assertIsNone(guard.tempo_bases())
 
 

@@ -256,6 +256,31 @@ sys.exit(7 if answer else 3)
             self.assertTrue(tempo_python.switch())
         self.assertNotIn("TEMPO_PYTHON_SWITCH", os.environ)
 
+    def test_the_first_interpreter_is_kept_and_not_inherited(self):
+        with mock.patch.object(tempo_python.sqlite3, "sqlite_version_info", (3, 53, 0)):
+            os.environ["TEMPO_PYTHON_FIRST"] = "/first/python"
+            self.assertTrue(tempo_python.switch())
+        self.assertEqual(tempo_python.first, "/first/python")
+        self.assertNotIn("TEMPO_PYTHON_FIRST", os.environ)
+
+    def test_a_start_again_names_the_interpreter_it_came_from(self):
+        self.write_record(self.fixed)
+        seen = []
+        with mock.patch.object(tempo_python.sqlite3, "sqlite_version_info", (3, 51, 0)), \
+                mock.patch.object(tempo_python.sqlite3, "sqlite_version", "3.51.0"), \
+                mock.patch.object(os, "execv", side_effect=lambda *a: seen.append(os.environ["TEMPO_PYTHON_FIRST"])
+                                  or sys.exit(0)), self.assertRaises(SystemExit):
+            tempo_python.switch()
+        self.assertEqual(seen, [sys.executable])
+        for name in ("TEMPO_PYTHON_SWITCH", "TEMPO_PYTHON_FIRST"):
+            os.environ.pop(name, None)
+
+    def test_only_words_before_a_command_ask_for_help(self):
+        for words, asks in ((["--help"], True), (["show", "-h"], True), (["show", "T-001"], False),
+                            (["--task", "d", "--", "git", "--help"], False)):
+            with self.subTest(words=words), mock.patch.object(sys, "argv", ["x.py", *words]):
+                self.assertEqual(tempo_python.helps(), asks)
+
     def test_it_starts_again_with_the_same_process_arguments_folder_stdin_and_exit_code(self):
         self.write_record(self.fixed)
         p, out, err = self.drive("one", "two words", stdin="input\n")

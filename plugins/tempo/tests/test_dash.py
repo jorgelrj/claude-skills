@@ -22,6 +22,7 @@ from unittest import mock
 
 import notify_standin
 import state_seed
+import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
@@ -46,10 +47,9 @@ def script(name, *args, cache, **env):
 
 
 def make_task(d, status="RUNNING", **extra):
-    d.mkdir(parents=True)
     state = {"version": 1, "task": d.name, "stage": "BUILD", "status": status, "waiting": None,
              "agents": {}, "children": {}, **extra}
-    (d / "state.json").write_text(json.dumps(state))
+    state_seed.seed_task(d.parent, d.name, state)
     return d
 
 
@@ -70,12 +70,8 @@ def end_with(case, cache):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-dash-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        reg = tempo_procs.REGISTRY
-        tempo_procs.REGISTRY = self.tmp / "cache" / "tasks"  # an empty registry, whatever the environment holds
-        self.addCleanup(setattr, tempo_procs, "REGISTRY", reg)
-        self.addCleanup(setattr, tempo_procs, "SESSIONS", tempo_procs.SESSIONS)
-        tempo_procs.SESSIONS = self.tmp / "cache" / "sessions"
         tempo_dash.OWNED[0] = 0.0
         self.root = self.tmp / "root"
         self.root.mkdir()
@@ -114,6 +110,32 @@ class Base(unittest.TestCase):
         return {t["task"]: t for t in json.loads(body)["tasks"]}
 
 
+class HomeFolder(Base):
+    def test_a_folder_that_holds_only_the_store_lists_nothing(self):
+        home = self.tmp / "home"
+        (home / ".tempo").mkdir(parents=True)
+        (home / ".tempo" / "tempo.db").write_bytes(b"")
+        bad = []
+        self.assertEqual(tempo_dash.tasks([str(home)], 0, unreadable=bad, registered=False), [])
+        self.assertEqual(bad, [])
+
+
+class ArchivedChildren(Base):
+    def test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent(self):
+        child = self.root / ".tempo" / "archive" / "T-002"
+        parent = make_task(self.root / ".tempo" / "T-001", children={"api": {"folder": str(child)}})
+        make_task(child, status="WAITING-ON-JORGE", waiting="esc-1.md", parent=str(parent))
+        found = tempo_dash.tasks([str(self.root)], 0, registered=False)
+        self.assertEqual([t["task"] for t in found], ["T-001"])
+        self.assertNotEqual(found[0]["section"], "needs")
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_the_same_where_the_tempo_folder_is_a_link(self):
+        (self.root / "data").mkdir()
+        (self.root / ".tempo").symlink_to(self.root / "data")
+        self.test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent()
+
+
 class StateEvents(Base):
     def test_state_commands_write_events(self):
         d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"
@@ -139,7 +161,7 @@ class StateEvents(Base):
         state("wait", "esc-1.md")
         self.assertIn("CLEARED: 1 agent(s)", state("set", "--status", "ABORTED").stdout)
 
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        ev = tempo_state.events(d)
         self.assertEqual([e["ev"] for e in ev],
                          ["init", "agent", "agent", "log", "bump", "bump", "bump", "wait", "set"])
         for e in ev:
@@ -158,9 +180,9 @@ class StateEvents(Base):
         self.assertEqual(ev[7]["state"], "TRIAGE/WAITING-ON-JORGE")
         self.assertEqual((ev[8]["closed"], ev[8]["state"]), (["a2"], "TRIAGE/ABORTED"))
 
-        st = json.loads((d / "state.json").read_text())
+        st = tempo_state.read(d)
         self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 2))  # the HELD bump counts nothing
-        self.assertIn("# Task State: T-001", (d / "state.md").read_text())
+        self.assertIn("# Task State: T-001", tempo_state.render(tempo_state.read(d)))
         self.assertEqual([p.name for p in d.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_the_other_commands_write_events_too(self):
@@ -175,18 +197,15 @@ class StateEvents(Base):
         for aid, out in (("s1", "explore/A.md"), ("s2", "explore/B.md"), ("r1", "review/correctness-r1.md"),
                          ("r2", "review/security-r2.md"), ("b1", "report-01.md")):
             state("agent", "start", aid, "--label", "x-" + aid, "--output", out)
-        inode = (d / "state.json").stat().st_ino
         state("agent", "done", "b1")
-        self.assertNotEqual((d / "state.json").stat().st_ino, inode)  # replaced, never written in place
         state("log", "EXPLORE", "context.md", "PASS")
         state("log", "REVIEW", "findings-r1.md", "PASS")
         state("wo", "WO-01", "--status", "BUILDING")
         state("child", "api", "--folder", self.tmp / "child")
         state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
         state("wait", "esc-1.md")
-        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE  STATUS: RUNNING\n")
-        state("adopt")
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()][6:]
+        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}  STAGE: TRIAGE  STATUS: RUNNING\n")
+        ev = tempo_state.events(d)[6:]
         for e in ev:
             e.pop("at")
             e["state"] = e["state"].split("/")[1]
@@ -214,7 +233,7 @@ class StateEvents(Base):
         r = script("tempo_run.py", "--task", d, "--label", "unit", "--", "true", cache=self.tmp / "cache",
                    TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        e, end = map(json.loads, (d / "events.jsonl").read_text().splitlines())
+        e, end = tempo_state.events(d)
         self.assertEqual((end["ev"], end["id"], end["exit"]), ("run-end", e["id"], 0))
         self.assertEqual((e["ev"], e["label"], e["heavy"], Path(e["dir"]).name), ("run", "unit", False, e["id"]))
         self.assertTrue(Path(e["dir"]).is_absolute() and e["id"].startswith("tempo-run-"))
@@ -235,10 +254,9 @@ class Api(Base):
         child = make_task(self.tmp / "elsewhere" / "S-1", status="DONE")
         old = make_task(self.root / "repo" / ".tempo" / "T-002", status="DONE")
         parent = make_task(self.root / "repo" / ".tempo" / "T-003", children={"s1": {"folder": str(child)}})
-        (self.root / "repo" / ".tempo" / "broken").mkdir()
-        (self.root / "repo" / ".tempo" / "broken" / "state.json").write_text("{not json")
+        state_seed.break_state(make_task(self.root / "repo" / ".tempo" / "broken"))
         for p in (old, child):
-            os.utime(p / "state.json", (time.time() - 3 * 86400,) * 2)
+            state_seed.set_written(p, time.time() - 3 * 86400)
         self.serve()
 
         status, body, r = self.get("/api/tasks")
@@ -246,8 +264,9 @@ class Api(Base):
         self.assertEqual((status, r.getheader("Content-Type"), r.getheader("Cache-Control")),
                          (200, "application/json", "no-store"))
         self.assertEqual(set(data), {"now", "host", "tasks", "unreadable"})
-        self.assertEqual(data["unreadable"], [{"dir": str(self.root / "repo" / ".tempo" / "broken"),
-                                               "why": "state.json cannot be read as JSON"}])
+        [broken] = data["unreadable"]
+        self.assertEqual(broken["dir"], str(self.root / "repo" / ".tempo" / "broken"))
+        self.assertIn("a stored value cannot be read", broken["why"])
         got = {t["task"]: t for t in data["tasks"]}
         self.assertEqual(set(got), {"T-001", "T-003", "S-1"})  # the old DONE task is out, the child is always in
         for t in got.values():
@@ -255,15 +274,14 @@ class Api(Base):
         t = got["T-003"]
         self.assertEqual((t["dir"], t["checkout"], t["tag"], t["alive"]),
                          (str(parent), "repo", tempo_procs.tag(parent), None))
-        self.assertEqual(t["state"], json.loads((parent / "state.json").read_text()))
+        self.assertEqual(t["state"], tempo_state.read(parent))
         self.assertEqual(set(self.tasks("?hours=0")), {"T-001", "T-002", "T-003", "S-1"})
 
     def test_details_of_a_task(self):
         d = make_task(self.root / ".tempo" / "T-001", waiting="esc-1.md")
         gone = make_task(self.root / ".tempo" / "T-002")
-        (gone / ".claim").write_text(json.dumps({"owner": 1}))  # claimed by a session that is not registered any more
-        tempo_procs.SESSIONS.mkdir(parents=True)
-        (tempo_procs.SESSIONS / f"{os.getpid()}.json").write_text(json.dumps([str(d)]))  # the session that resumed it
+        state_seed.seed_session(999999999, [gone])  # the session that worked on it does not run any more
+        state_seed.seed_session(os.getpid(), [d])  # the session that resumed it
         claude = mock.patch.object(tempo_procs, "is_claude", lambda pid, table: pid == os.getpid())
         claude.start()
         self.addCleanup(claude.stop)
@@ -290,14 +308,14 @@ class Api(Base):
         self.assertEqual(t["results"], {"qa-r1.md": "FAIL", "findings-r1.md": "PASS", "report-01.md": "BLOCKED",
                                         "repro.md": "NOT REPRODUCED"})
         self.assertEqual(t["files"], sorted(["a/b/ok.txt", "esc-1.md", "findings-r1.md", "qa-r1.md", "qa/progress.md",
-                                             "report-01.md", "repro.md", "state.json", "task.md"]))
+                                             "report-01.md", "repro.md", "task.md"]))
 
     def test_procs_never_carry_the_command(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "procs.json").write_text(json.dumps([
+        tempo_procs.save_ledger(d, [
             {"label": "db", "pid": os.getpid(), "pgid": 1, "started_at": 5.0, "log": "/x/db.log", "cwd": "/x",
              "command": "psql postgres://app:hunter2@db/prod", "stop": "docker compose down --secret hunter2"},
-            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}]))
+            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}])
         self.serve()
         status, body, _ = self.get("/api/tasks")
         self.assertNotIn("hunter2", body)
@@ -359,13 +377,13 @@ class Api(Base):
              "started": "2026-11-11 10:00", "ended": None, "model": None}])
 
         at = "2026-11-11T10:0%d:00-03:00"
-        (d / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+        state_seed.set_events(d, [
             {"at": at % 1, "ev": "agent", "action": "start", "id": "n1", "label": "builder", "output": "report-01.md"},
             {"at": at % 2, "ev": "agent", "action": "start", "id": "n2", "label": "rev", "output": "review/c-r1.md"},
             {"at": at % 3, "ev": "agent", "action": "start", "id": "n3", "label": "qa", "output": "qa-r1.md"},
             {"at": at % 4, "ev": "agent", "action": "done", "id": "n1", "state": "BUILD/RUNNING"},
             {"at": at % 5, "ev": "log", "stage": "REVIEW", "artifact": "findings-r1.md", "closed": ["n2"]},
-        ]) + '{"at": "half a li')
+        ])
         got = self.tasks()["T-001"]["agents"]
         self.assertEqual([(a["id"], a["ended"]) for a in got],
                          [("old1", None), ("n1", at % 4), ("n2", at % 5), ("n3", None)])
@@ -378,8 +396,8 @@ class Api(Base):
         meta.mkdir(parents=True)
         (meta / "agent-n1.meta.json").write_text(json.dumps({"model": "sonnet"}))
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "events.jsonl").write_text(json.dumps(
-            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}) + "\n")
+        state_seed.set_events(d, [
+            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}])
         self.serve()
         self.assertEqual([a["model"] for a in self.tasks()["T-001"]["agents"] if a["id"] == "n1"], ["sonnet"])
 
@@ -388,7 +406,8 @@ class Api(Base):
         (d / "spec.md").write_bytes("# Spec ✓\n".encode())  # bytes: no CRLF on Windows
         (d / "qa").mkdir()
         (d / "qa" / "progress.md").write_bytes(b"ok\n")
-        (d / "procs.json").write_text('[{"command": "hunter2"}]')
+        tempo_procs.save_ledger(d, [{"command": "hunter2"}])
+        (d / "procs.json").write_text('[{"command": "hunter2"}]')  # an old file beside the rows is never served
         (d / "secret.env").write_text("hunter2")
         outside = self.tmp / "outside.md"
         outside.write_text("hunter2")
@@ -467,7 +486,7 @@ URL = "https://github.com/o/app/pull/{}"
 
 
 def old(path):
-    os.utime(path / "state.json", (time.time() - 3 * 86400,) * 2)
+    state_seed.set_written(path, time.time() - 3 * 86400)
     return path
 
 
@@ -632,8 +651,6 @@ class Visibility(Base):
         other = make_task(self.tmp / "elsewhere" / ".tempo" / "T-1", status="WAITING-ON-JORGE", waiting="esc-1.md",
                           title="there")
         cache = self.tmp / "cache"
-        (cache / "tasks").mkdir(parents=True)
-        (cache / "tasks" / "other.json").write_text(json.dumps({"dir": str(other), "task": "T-1"}))
         dirs = lambda *a: [t["dir"] for t in json.loads(script("tempo_dash.py", "list", "--json", "--hours", "0", *a,
                                                                  "--root", self.root, cache=cache).stdout)["tasks"]]
         self.assertEqual(sorted(dirs()), sorted([str(other), str(self.root / ".tempo" / "T-1")]))
@@ -1001,6 +1018,26 @@ class Campaigns(Base):
         status, body, _ = self.get("/api/campaigns")
         self.assertEqual((status, json.loads(body)["campaigns"]), (200, []))
 
+    def test_records_that_wait_are_an_error_of_the_body_too(self):
+        self.engine(lambda cid=None, hours=24: campaign_body())
+        waits = tempo_state.NotImported("fleet, 1 old files: run x")
+        with mock.patch.object(tempo_state, "require_import", side_effect=waits):
+            body = tempo_dash.campaigns_body()
+        self.assertEqual(body["campaigns"], [])
+        self.assertIn("NotImported: fleet, 1 old files", body["error"])
+
+    def test_the_page_shows_a_campaign_that_cannot_be_read(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        entry = {"id": "av-9", "state": "UNREADABLE", "unreadable": "bad row", "reason": "bad row"}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns({campaigns: [" + json.dumps(entry) + "]}, [])])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        [html] = json.loads(out)
+        for word in ("av-9", "unreadable", "bad row"):
+            self.assertIn(word, html)
+        self.assertNotIn("undefined", html)
+
     def test_the_text_is_what_tempo_campaign_status_prints(self):
         fake = self.tmp / "tempo_campaign.py"
         fake.write_text("import sys\nprint('CAMPAIGN: av-42  RUNNING  args ' + ' '.join(sys.argv[1:]))\n")
@@ -1161,7 +1198,9 @@ class Owners(Base):
         state_seed.seed_session(parent, [d])
         state_seed.seed_session(plain, [d, nobody])  # runs, but is no Claude session
         state_seed.seed_session(ended, [nobody])
-        (tempo_procs.SESSIONS / "4242.json").write_text("{not a list")
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / "4242.json").write_text("{not a list")  # an older TEMPO's, broken: nothing waits for it
         self.claude(mine, parent, ended)
         self.serve()
         got = self.tasks()
@@ -1176,6 +1215,16 @@ class Owners(Base):
         self.assertEqual(self.tasks()["T-001"]["owners"], [])
         state_seed.seed_session(os.getpid(), [d])
         self.assertEqual(self.tasks()["T-001"]["owners"], [os.getpid()])
+
+    def test_a_task_whose_session_ended_is_said_to_have_none(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        state_seed.seed_session(os.getpid(), [d])
+        start = tempo_state.sessions()[0]["start"]
+        tempo_state.end_session(os.getpid(), start)
+        self.claude(os.getpid())
+        self.serve()
+        t = self.tasks()["T-001"]
+        self.assertEqual((t["owners"], t["alive"]), ([], False))
 
     def test_no_session_gives_an_empty_list(self):
         make_task(self.root / ".tempo" / "T-001")
@@ -1195,31 +1244,54 @@ class Owners(Base):
         self.assertEqual(json.loads(r.stdout)["tasks"][0]["owners"], [session.pid])
 
 
+class StoreEnv(Base):
+    def test_the_server_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        with mock.patch.dict(os.environ, {**kept, "TEMPO_TAG": "abc", "TEMPO_OWNER": "4"}), \
+                mock.patch.object(tempo_dash, "RECORD", self.tmp / "cache" / "dash.json"), \
+                mock.patch.object(tempo_dash, "answers", return_value=False), \
+                mock.patch.object(tempo_dash.tempo_os, "spawn") as spawn, \
+                contextlib.redirect_stderr(io.StringIO()):
+            spawn.return_value.poll.return_value = 1
+            self.assertEqual(tempo_dash.start(4399, []), 1)
+        args, env = spawn.call_args[0][0], spawn.call_args[1]["env"]
+        self.assertEqual(args[0], sys.executable)
+        self.assertEqual({k: env.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
+
+    def test_the_campaign_lines_start_no_import(self):
+        with mock.patch.object(tempo_dash.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            tempo_dash.campaigns_text(0)
+        self.assertEqual(run.call_args[1]["env"]["TEMPO_NO_IMPORT"], "1")
+
+
 class Unreadable(Base):
-    def test_a_state_that_is_no_object_is_named(self):
+    def test_a_state_that_cannot_be_read_is_named(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "state.json").write_text("[1]")
+        state_seed.break_state(d)
         self.serve()
         data = json.loads(self.get("/api/tasks")[1])
-        self.assertEqual((data["tasks"], data["unreadable"]), ([], [{"dir": str(d), "why": "state.json is not an object"}]))
+        self.assertEqual((data["tasks"], [u["dir"] for u in data["unreadable"]]), ([], [str(d)]))
+        self.assertIn("a stored value cannot be read", data["unreadable"][0]["why"])
 
     def test_a_failed_process_listing_leaves_the_list_readable(self):
         good = make_task(self.root / ".tempo" / "T-001")
         broken = make_task(self.root / ".tempo" / "T-002")
-        (broken / "state.json").write_text("[1]")
+        state_seed.break_state(broken)
         out = io.StringIO()
         with mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table")), \
                 contextlib.redirect_stdout(out):
             code = tempo_dash.main(["list", "--root", str(self.root), "--only-roots"])
         self.assertEqual(code, 0)
         self.assertIn(f"UNREADABLE: {good}  (RuntimeError: no process table)", out.getvalue())
-        self.assertIn(f"UNREADABLE: {broken}  (state.json is not an object)", out.getvalue())
+        self.assertIn(f"UNREADABLE: {broken}  (a stored value cannot be read", out.getvalue())
 
-    def test_a_file_read_mid_write_is_read_again(self):
-        d = make_task(self.root / ".tempo" / "T-001")
-        good = (d / "state.json").read_text()
-        (d / "state.json").write_text(good[:10])
-        with mock.patch.object(tempo_dash.time, "sleep", lambda s: (d / "state.json").write_text(good)):
+    def test_a_task_is_read_while_another_process_writes(self):
+        make_task(self.root / ".tempo" / "T-001")
+        with tempo_state._backend().write():
             body = tempo_dash.tasks_body([str(self.root)], 0, registered=False)
         self.assertEqual(([t["task"] for t in body["tasks"]], body["unreadable"]), (["T-001"], []))
 

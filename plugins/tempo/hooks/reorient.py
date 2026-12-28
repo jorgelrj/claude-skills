@@ -4,14 +4,15 @@
 Compaction keeps a summary of the conversation, not the orchestrator skill's rules for the stage a task is in. A run
 that goes on from the summary alone can skip a check the stage owes. This hook adds one context note per open task:
 its stage and status, the orchestrator SKILL.md sections that stage runs under (plus §2, after every stage, and §4,
-gates and escalations), its state.md and its next action.
+gates and escalations), the command that shows its state and its next action.
 
 Which tasks: the open ones this session registered (tempo_procs.py's session registry); when it has none, the open
 ones under the .tempo/ folders of the working directory and the folders above it. An ended task (DONE, FAILED,
 ABORTED) gets no note. No open task: prints nothing.
 
-It reads only task states and the session registry, through tempo_state.py, and writes nothing. Any error prints nothing, so the session
-goes on. hooks.json runs it with the matcher `compact`, beside the matcher-less check_update.py entry, which also
+It reads only task states and the session registry, through tempo_state.py, and writes nothing. On a Python that may not
+open the store it runs again on the recorded one. A folder whose state cannot be read is left out. Any other error, a
+store that cannot be read too, prints nothing, so the session goes on: the guards say that they are off. hooks.json runs it with the matcher `compact`, beside the matcher-less check_update.py entry, which also
 fires on compact: that one prints a top-level systemMessage, this one hookSpecificOutput.additionalContext, so the two
 never set the same key.
 """
@@ -45,33 +46,45 @@ def access():
 
 
 def load(d):
+    """The state of the task in `d`; None for no task, and for one whose state cannot be read."""
     tempo_state = access()
     try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
+        return tempo_state.read_stored(d) or tempo_state.read_by_marker(d)  # the second: a task that was moved
+    except tempo_state.StoreError:
         return None
 
 
-def session_tasks():
-    """The task folders this session registered (tempo_procs.py), or [] when it registered none."""
-    try:
-        tempo_state = access()
-        import tempo_procs
-        owner = tempo_procs.find_owner()
-        mine = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), []) if owner else []
-        return [Path(d) for d in mine]
-    except Exception:
-        return []
-
-
 def checkout_tasks(cwd):
-    """Task folders under .tempo/ in cwd and every folder above it, nearest first."""
+    """The folders under .tempo/ in cwd and every folder above it, nearest first."""
     out = []
     for p in [cwd, *cwd.parents]:
         root = p / ".tempo"
         if root.is_dir():
-            out += sorted(c for c in root.iterdir() if access().is_task(c))
+            out += sorted(c for c in root.iterdir() if c.is_dir())
     return out
+
+
+def open_tasks(cwd, raw):
+    """[(folder, state)] of the open tasks to name: the session's, else those of the checkouts above `cwd`."""
+    tempo_state = access()
+    import tempo_procs
+    with tempo_state.short_waits():
+        mine = tempo_state.hook_dirs(tempo_procs.find_owner(), raw)
+        if mine is None:
+            return []
+        seen, out = set(), []
+        for d in [Path(d) for d in mine] or checkout_tasks(cwd):
+            key = os.path.realpath(d)
+            if key in seen:
+                continue
+            seen.add(key)
+            s = load(d)
+            if not s or (s.get("status") or "RUNNING") in ENDED or s.get("stage") == "DONE":
+                continue
+            out.append((d, s))
+            if len(out) == MAX_TASKS:
+                break
+        return out
 
 
 def sections(s):
@@ -91,7 +104,8 @@ def note(d, s):
     secs = sections(s)
     where = ", ".join(f"§{x}" for x in secs) + (" and " if secs else "")
     line = (f"- {s.get('task') or d.name} ({d.as_posix()}): stage {s.get('stage')}, status {s.get('status')}. "
-            f"Re-read {where}§2 and §4, and {(d / 'state.md').as_posix()}, before the next step.")
+            f"Re-read {where}§2 and §4, and run `python3 {(SCRIPTS / 'tempo_state.py').as_posix()} show {d.as_posix()}`, "
+            "before the next step.")
     if s.get("status") == "WAITING-ON-JORGE" and s.get("waiting"):
         line += f" It waits on Jorge: {(d / s['waiting']).as_posix()}; ask again only as §4.2 says."
     elif s.get("next"):
@@ -100,25 +114,19 @@ def note(d, s):
 
 
 def main():
+    raw = sys.stdin.read()
     try:
-        data = json.loads(sys.stdin.read() or "{}")
+        data = json.loads(raw or "{}")
     except ValueError:
         data = {}
     if data.get("source", "compact") != "compact":
         return
     cwd = Path(data.get("cwd") or os.getcwd())
-    seen, lines = set(), []
-    for d in session_tasks() or checkout_tasks(cwd):
-        key = os.path.realpath(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        s = load(d)
-        if not s or (s.get("status") or "RUNNING") in ENDED or s.get("stage") == "DONE":
-            continue
-        lines.append(note(Path(d), s))
-        if len(lines) == MAX_TASKS:
-            break
+    tempo_state = access()
+    try:
+        lines = [note(d, s) for d, s in open_tasks(cwd, raw)]
+    except tempo_state.Reran:
+        return
     if not lines:
         return
     text = ("TEMPO: the conversation was compacted while these TEMPO tasks are open. The summary does not carry the "

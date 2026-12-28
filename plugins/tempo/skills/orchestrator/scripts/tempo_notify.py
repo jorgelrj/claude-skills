@@ -30,8 +30,10 @@ time limit or a watcher that stopped ends the hold. A wait the session answered 
 Kill switches: TEMPO_NOTIFY=0 (no notifier runs), notify.enabled: false, TEMPO_FLEET_NOTIFY=0 (fleet sends only).
 Test aids: TEMPO_NOTIFY_NOW="YYYY-MM-DD HH:MM" is the clock (--at wins); TEMPO_PUSHOVER_API and TEMPO_SLACK_API move the
 channels to a stand-in server.
-Files under <cache> (TEMPO_CACHE or ~/.cache/tempo): notify/waits/<tag>.json (the wait ledger, one per task, lock <tag>.lock),
-notify/waits/<tag>.<seq>.hold (the lock of the wait's hold timer), notify/digest.json, notify/runner.json (this script and its python, rewritten by every run), notify/tick.log.
+In the store (tempo_state): the wait ledger of each task, the held events, the digest claims, and the lease
+`hold:<tag>:<seq>` of a wait's hold timer. Files under <cache> (TEMPO_CACHE or ~/.cache/tempo): notify/runner.json (this
+script and its python, rewritten by every run), notify/tick.log. A record that cannot be read or is not imported is never
+taken for one that is not there: nothing is sent on it.
 No secret is written to any file or printed: reasons pass through channels.redact().
 """
 import argparse
@@ -45,6 +47,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_notify_channels as channels  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -63,6 +68,9 @@ DEFAULT_KINDS = {"question": {"alert": True, "ladder": [15, 60, 240]}, "external
 SESSION_PICK = "[session pick, not from Jorge] "
 WATCHER_STALE = 300    # seconds: a watcher whose heartbeat is older is gone
 HOLD_POLL = 15.0       # seconds between two looks of a hold timer
+REPEAT_FOR = 60.0      # seconds a refused write is tried again after something went out
+REPEAT_PAUSE = 1.0
+READS = ("tasks", "fleet", "campaign", "notify")  # the import groups the notifier reads
 CAMPAIGN_FINAL = ("DONE", "PARTIAL", "STOPPED")
 FALLBACK = {"enabled": True, "session_hold_minutes": 10, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
             "desktop": {"enabled": True}, "pushover": {"enabled": False}, "slack": {"enabled": False},
@@ -126,19 +134,39 @@ def write_json(path, data):
     tempo_os.replace(tmp, path)
 
 
-def read_json(path, default):
-    try:
-        v = json.loads(Path(path).read_text(encoding="utf-8"))
-        return v if isinstance(v, type(default)) else default
-    except (OSError, ValueError):
-        return default
-
-
 def write_runner():
+    runner = ndir() / "runner.json"
     try:
-        write_json(ndir() / "runner.json", {"script": os.path.abspath(__file__), "python": sys.executable})
+        # until all it reads is imported the scheduled job keeps running the older notifier, which reads the old files
+        if runner.exists() and any(tempo_state.import_waits(group) for group in READS):
+            return
+        write_json(runner, {"script": os.path.abspath(__file__), "python": sys.executable})
+    except (OSError, tempo_state.StoreError):
+        pass
+
+
+def log(line):
+    """One line in notify/tick.log."""
+    try:
+        ndir().mkdir(parents=True, exist_ok=True)
+        with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now().strftime(FMT)} {line}\n")
     except OSError:
         pass
+
+
+def repeated(write, what):
+    """`write()` for what records something that went out already: a refused one is tried again for REPEAT_FOR seconds,
+    then logged, and None is returned."""
+    end = time.monotonic() + REPEAT_FOR
+    while True:
+        try:
+            return write()
+        except tempo_state.StoreError as e:
+            if time.monotonic() >= end:
+                log(f"notify: {what} is not recorded: {e}")
+                return None
+            time.sleep(REPEAT_PAUSE)
 
 
 def _int(v, default=0):
@@ -151,33 +179,35 @@ def _int(v, default=0):
 # ---------------------------------------------------------------- state and settings
 
 def read_state(d):
+    return tempo_state.read(d)
+
+
+def _child(folder):
+    """The state of a child's folder, None for one with none or that cannot be read: its siblings go on."""
     try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
+        return tempo_state.read(folder)
+    except tempo_state.StoreError:
         return None
 
 
 def child_states(st):
     """(folder, state) of each child at every level (a workspace task's child, a split task's slice, a split workspace
-    child's slice) that is not dropped, nor under a dropped one, and whose state.json reads: a parent before its own
-    children, each folder once. A workspace parent has no PR of its own: its children carry them (orchestrator
-    6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
+    child's slice) that is not dropped or archived, nor under a dropped one, and whose state reads: a parent before
+    its own children, each folder once. A workspace parent has no PR of its own: its children carry them
+    (orchestrator 6.8.1). A slice has none (orchestrator 9.3): the split parent holds it."""
     out, seen = [], set()
 
     def walk(parent):
         children = parent.get("children") if isinstance(parent, dict) else None
         for c in children.values() if isinstance(children, dict) else []:
-            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+            if not isinstance(c, dict) or c.get("dropped") or not c.get("folder") or tempo_state.archived(c["folder"]):
                 continue
             folder = Path(c["folder"])
             key = folder.resolve()
             if key in seen:
                 continue
             seen.add(key)
-            try:
-                cs = tempo_state.read(folder)
-            except tempo_state.BadState:
-                continue
+            cs = _child(folder)
             if cs is None:
                 continue
             out.append((folder, cs))
@@ -257,28 +287,12 @@ def kind_policy(notify, kind):
 # ---------------------------------------------------------------- the wait ledger
 
 class Ledger:
-    """<cache>/notify/waits/<tag>.json under <tag>.lock. Held for a read-modify-write only, never across a network call."""
+    """The wait ledger of a task inside one change of it (`update_ledger`)."""
 
-    def __init__(self, task_dir):
-        self.dir = Path(task_dir).resolve()
-        tag = tempo_procs.tag(self.dir)
-        self.path = ndir() / "waits" / f"{tag}.json"
-        self.lockpath = ndir() / "waits" / f"{tag}.lock"
-
-    def __enter__(self):
-        self.lockpath.parent.mkdir(parents=True, exist_ok=True)
-        self.f = open(self.lockpath, "a+", encoding="utf-8")
-        tempo_os.lock(self.f)
-        self.data = read_json(self.path, {})
+    def __init__(self, task_dir, data):
+        self.dir, self.data = task_dir, data
         for k, v in (("seq", 0), ("steps", {}), ("dismissed", False), ("receipt", None), ("cancels", []), ("logged", False)):
-            self.data.setdefault(k, v)
-        return self
-
-    def __exit__(self, *exc):
-        self.f.close()
-
-    def save(self):
-        write_json(self.path, self.data)
+            data.setdefault(k, v)
 
     def _park_receipt(self):
         r = self.data.get("receipt")
@@ -311,12 +325,9 @@ class Ledger:
 
     def at_seq(self, st, seq):
         """Move the ledger to wait `seq` of the task `st`; False when it is past it."""
-        changed = self.sync(st)
+        self.sync(st)
         if self.data["seq"] < seq:
             self.reset(seq, st.get("task"))
-            changed = True
-        if changed:
-            self.save()
         return self.data["seq"] == seq
 
     def settle(self, st):
@@ -331,9 +342,34 @@ def owner_of(st):
     return {"task": st.get("task"), "started": st.get("started")}
 
 
+def read_ledger(d):
+    """The wait record of the task in `d`, {} when there is none. Raises StoreError when it cannot be told: one that
+    cannot be read, or an old file that is not imported."""
+    return tempo_state.record("wait", str(Path(d).resolve())) or {}
+
+
+def update_ledger(d, fn, number=None):
+    """Change the wait ledger of the task in `d` in one transaction, so no network call, process or other write may be in
+    it: fn(L) edits L.data, and what it returns is returned. Nothing is written when L.data is as it was. None, without a
+    call of fn, for a folder that is no task. With a `number` that is no longer the task's Change number:
+    ChangedMeanwhile."""
+    d = Path(d).resolve()
+    read_ledger(d)  # one that is left behind is never taken for a new one
+    out = [None]
+
+    def apply(rec):
+        ledger = Ledger(d, rec)
+        before = json.dumps(rec, sort_keys=True)
+        out[0] = fn(ledger)
+        return json.dumps(rec, sort_keys=True) != before
+
+    tempo_state.change_record("wait", str(d), apply, number=number)
+    return out[0]
+
+
 def peek(d, st):
-    """The task's ledger as a reader sees it, without the lock: {} when it belongs to another task that had the folder."""
-    D = read_json(Ledger(d).path, {})
+    """The task's ledger as a reader sees it: {} when it belongs to another task that had the folder."""
+    D = read_ledger(d)
     own = D.get("owner")
     return D if (own == owner_of(st) if own is not None else _int(D.get("seq")) <= _int(st.get("wait_seq"))) else {}
 
@@ -351,53 +387,64 @@ def _live(entry, ts):
 
 def claim(d, seq, task, step, channel, hold=False):
     """(how, why): "go" (marked sending), "held" (marked held, quiet hours), or "gone" / "done" / "skip" with the reason."""
-    with Ledger(d) as L:
-        st = read_state(d)
-        if not waits_on(st, seq):
-            return "gone", f"{task} no longer waits on seq {seq}"
-        D = L.data
-        if L.sync(st):
-            L.save()
-        if D["seq"] > seq:
-            return "gone", f"{task} is past seq {seq} (ledger at {D['seq']})"
-        if D["seq"] < seq:
-            L.reset(seq, task)
-        if D["dismissed"]:
-            return "skip", f"{task} seq {seq} is dismissed"
-        ts = time.time()
-        per = D["steps"].setdefault(step, {})
-        e = per.get(channel)
-        if e:
-            if e["state"] == "sent":
-                return "done", f"{channel} already sent for seq {seq}"
-            if e["state"] == "held":
-                return "done", f"{channel} already held for seq {seq}"
-            if e["state"] == "final":
-                return "done", f"{channel} failed for good for seq {seq}"
-            if e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM:
-                return "done", f"{channel} already claimed for seq {seq}"
-            if e.get("attempts", 0) >= MAX_ATTEMPTS:
-                return "done", f"{channel} gave up after {MAX_ATTEMPTS} attempts for seq {seq}"
-        k = ordkey(step)
-        if k is not None:
-            later = [ordkey(s2) for s2, p2 in D["steps"].items() if s2 != step and ordkey(s2) is not None
-                     and p2.get(channel) and _live(p2[channel], ts)]
-            if later and k <= max(later):
-                return "done", f"{channel} step {step} is passed (step {max(later)} came first)"
-        attempts = (e or {}).get("attempts", 0)
-        if hold:
-            per[channel] = {"state": "held", "at": ts, "attempts": attempts}
-            L.save()
-            return "held", ""
-        per[channel] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": attempts}
-        L.save()
-        return "go", ""
+    def cannot(why):
+        log(f"notify: {task} seq {seq} {channel} {step}: {why}")
+        return "skip", why
+
+    for _ in range(tempo_state.TRIES):
+        try:
+            st = read_state(d)
+            if not waits_on(st, seq):
+                return "gone", f"{task} no longer waits on seq {seq}"
+            got = update_ledger(d, lambda L: _claim(L, st, seq, task, step, channel, hold), number=st.number)
+        except tempo_state.ChangedMeanwhile:
+            continue
+        except tempo_state.StoreError as e:
+            return cannot(f"cannot tell whether it was sent, so it is not: {e}")
+        return got or ("gone", f"{task} no longer waits on seq {seq}")
+    return cannot("cannot tell whether it was sent, so it is not: the task changes each time it is read")
+
+
+def _claim(L, st, seq, task, step, channel, hold):
+    D = L.data
+    L.sync(st)
+    if D["seq"] > seq:
+        return "gone", f"{task} is past seq {seq} (ledger at {D['seq']})"
+    if D["seq"] < seq:
+        L.reset(seq, task)
+    if D["dismissed"]:
+        return "skip", f"{task} seq {seq} is dismissed"
+    ts = time.time()
+    per = D["steps"].get(step, {})
+    e = per.get(channel)
+    if e:
+        if e["state"] == "sent":
+            return "done", f"{channel} already sent for seq {seq}"
+        if e["state"] == "held":
+            return "done", f"{channel} already held for seq {seq}"
+        if e["state"] == "final":
+            return "done", f"{channel} failed for good for seq {seq}"
+        if e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM:
+            return "done", f"{channel} already claimed for seq {seq}"
+        if e.get("attempts", 0) >= MAX_ATTEMPTS:
+            return "done", f"{channel} gave up after {MAX_ATTEMPTS} attempts for seq {seq}"
+    k = ordkey(step)
+    if k is not None:
+        later = [ordkey(s2) for s2, p2 in D["steps"].items() if s2 != step and ordkey(s2) is not None
+                 and p2.get(channel) and _live(p2[channel], ts)]
+        if later and k <= max(later):
+            return "done", f"{channel} step {step} is passed (step {max(later)} came first)"
+    attempts = (e or {}).get("attempts", 0)
+    D["steps"].setdefault(step, {})[channel] = \
+        {"state": "held", "at": ts, "attempts": attempts} if hold else \
+        {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": attempts}
+    return ("held" if hold else "go"), ""
 
 
 def finish(d, seq, step, channel, res, fleet=False, expire_in=None):
-    """Record a send's end in the ledger. Returns None when the ledger moved on, else {"first": bool}: the first record of
-    this wait for a fleet task (its log gets the WAITING since line once)."""
-    with Ledger(d) as L:
+    """Record a send's end in the ledger. Returns None when the ledger moved on or the write is refused for good, else
+    {"first": bool}: the first record of this wait for a fleet task (its log gets the WAITING since line once)."""
+    def end(L):
         D = L.data
         if D["seq"] != seq:
             return None
@@ -413,15 +460,16 @@ def finish(d, seq, step, channel, res, fleet=False, expire_in=None):
         first = fleet and not D["logged"]
         if fleet:
             D["logged"] = True
-        L.save()
         return {"first": first}
+
+    return repeated(lambda: update_ledger(d, end), f"the end of {channel} {step} of seq {seq} at {d}")
 
 
 def process_cancels(d, notify, only_seq=None):
     """Cancel every pending receipt of the task's ledger (only seq N's when given). A refused cancel (4xx) is final; no network,
     timeout, 5xx and 429 stay pending for the next tick; an expired receipt needs none. Returns the lines to show."""
-    with Ledger(d) as L:
-        todo = [dict(c) for c in L.data["cancels"] if c["state"] == "pending" and (only_seq is None or c["seq"] == only_seq)]
+    todo = [dict(c) for c in read_ledger(d).get("cancels", [])
+            if c["state"] == "pending" and (only_seq is None or c["seq"] == only_seq)]
     out = []
     for c in todo:
         if c.get("expire") and time.time() > c["expire"]:
@@ -434,28 +482,28 @@ def process_cancels(d, notify, only_seq=None):
                 new = {"state": "failed", "reason": res["reason"]}
             else:
                 new = {"state": "pending", "reason": res["reason"], "attempts": c.get("attempts", 0) + 1}
-        with Ledger(d) as L:
+        def ended(L, c=c, new=new):
             for x in L.data["cancels"]:
                 if x["receipt"] == c["receipt"] and x["seq"] == c["seq"] and x["state"] == "pending":
                     x.update(new)
-            L.save()
+
+        update_ledger(d, ended)
         out.append(f"cancel seq {c['seq']}: {new['state']}" + (f" ({new['reason']})" if new["reason"] else ""))
     return out
 
 
 def failed_cancels():
-    """`<task-id> seq <N>: cancel failed: <errors> — acknowledge it in the Pushover app` for every refused cancel."""
-    out = []
+    """`<task-id> seq <N>: cancel failed: <errors> — acknowledge it in the Pushover app` for every refused cancel, and
+    one line for each wait record that cannot be read."""
+    bad = []
     try:
-        for f in sorted((ndir() / "waits").glob("*.json")):
-            D = read_json(f, {})
-            for c in D.get("cancels", []):
-                if c.get("state") == "failed":
-                    out.append(f"{D.get('task', f.stem)} seq {c.get('seq')}: cancel failed: {c.get('reason')} "
-                               "— acknowledge it in the Pushover app")
-    except OSError:
-        pass
-    return out
+        found = tempo_state.records("wait", unreadable=bad)
+    except tempo_state.StoreError as e:
+        return [f"cancel status unknown: {e}"]
+    out = [f"{D.get('task', Path(key).name)} seq {c.get('seq')}: cancel failed: {c.get('reason')} "
+           "— acknowledge it in the Pushover app"
+           for key, D in found.items() for c in D.get("cancels", []) if c.get("state") == "failed"]
+    return out + [f"cancel status unknown: {key}: {e}" for key, e in bad]
 
 
 # ---------------------------------------------------------------- the hold of a worker's question
@@ -538,12 +586,8 @@ def watched(d, st, limit, campaigns):
         rec = None
     ids = _nodes_of(campaigns, d, st, rec)
     if ids:
-        def memory(key):
-            try:
-                return tempo_state.record("watcher", key)
-            except tempo_state.BadRecord:  # one that cannot be read counts as none
-                return None
-        return any(_alive(memory(k), limit) for k in ["campaign", *(f"campaign:{i}" for i in ids)])
+        memories = tempo_state.records("watcher", "campaign", unreadable=[])  # one that cannot be read counts as none
+        return any(_alive(memories.get(k), limit) for k in ["campaign", *(f"campaign:{i}" for i in ids)])
     if not rec:
         return False
     theirs = rec.get("repo_id") or (_common_dir(rec["repo"]) if rec.get("repo") else None)
@@ -617,12 +661,18 @@ def all_held(waits):
 
 
 def _mark(d, seq, key):
-    st = read_state(d)
-    if waits_on(st, seq):
-        with Ledger(d) as L:
+    try:
+        st = read_state(d)
+        if not waits_on(st, seq):
+            return
+
+        def mark(L):
             if L.at_seq(st, seq):
                 L.data[key] = seq
-                L.save()
+
+        update_ledger(d, mark)
+    except tempo_state.StoreError as e:
+        log(f"notify: {d} seq {seq} is not marked {key}: {e}")
 
 
 def cancel_emergency(d, seq):
@@ -631,12 +681,15 @@ def cancel_emergency(d, seq):
     if _off():
         return
     try:
-        with Ledger(d) as L:
+        def park(L):
             r = L.data.get("receipt")
             if not r or _int(r.get("seq", L.data["seq"])) != seq:
-                return
+                return False
             L._park_receipt()
-            L.save()
+            return True
+
+        if not update_ledger(d, park):
+            return
         s = settings_for(repo_of(d))
         if not s["error"]:  # else it stays pending: the next tick cancels it
             process_cancels(d, s["notify"], only_seq=seq)
@@ -654,9 +707,13 @@ def answered(d, seq, cancel=True):
 
 def unsilence(d):
     """The question is asked again: the pick that silenced it no longer does."""
-    with Ledger(d) as L:
-        if L.data.pop("answered", None) is not None:
-            L.save()
+    def forget(L):
+        L.data.pop("answered", None)
+
+    try:
+        update_ledger(d, forget)
+    except tempo_state.StoreError as e:
+        log(f"notify: {d} stays silenced: {e}")
 
 
 def allowed(notify, kind):
@@ -664,27 +721,9 @@ def allowed(notify, kind):
     return notify.get("enabled") is not False and kind_policy(notify, kind)["alert"] and bool(channels.active(notify))
 
 
-def hold_path(d, seq):
-    return ndir() / "waits" / f"{tempo_procs.tag(Path(d).resolve())}.{seq}.hold"
-
-
-def take_lock(path):
-    """The open, locked file, or None when another process holds it."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    f = open(path, "a+", encoding="utf-8")
-    try:
-        tempo_os.lock(f, block=False)
-    except OSError:
-        f.close()
-        return None
-    return f
-
-
-def lock_free(path):
-    f = take_lock(path)
-    if f:
-        f.close()
-    return bool(f)
+def hold_name(d, seq):
+    """The lease of the hold timer of wait `seq` of the task in `d`."""
+    return f"hold:{tempo_procs.tag(Path(d).resolve())}:{seq}"
 
 
 def ensure_hold(d):
@@ -702,12 +741,15 @@ def ensure_hold(d):
         led = led if led.get("seq") == seq else {}
         if led.get("steps", {}).get("alert") or led.get("dismissed") or silenced(d, st, led, _campaigns()):
             return True
-        if not allowed(settings_for(repo_of(d))["notify"], "question") or not lock_free(hold_path(d, seq)):
+        if not allowed(settings_for(repo_of(d))["notify"], "question") or tempo_state.leased(hold_name(d, seq)):
             return True
         env = {k: v for k, v in os.environ.items() if k not in ("TEMPO_TAG", "TEMPO_SVC", "TEMPO_RUN")}
         tempo_os.spawn([sys.executable, str(Path(__file__).resolve()), "hold", str(d), "--seq", str(seq)],
                        cwd=str(tempo_procs.HOME_CACHE), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
+        return True
+    except tempo_state.StoreError as e:  # it cannot be told what the wait needs, so nothing is started or sent for it
+        log(f"notify: no hold timer for {d}: {e}")
         return True
     except Exception:
         return False
@@ -718,29 +760,32 @@ def cmd_hold(d, seq):
     if _off():
         return 0
     d = Path(d).resolve()
-    lock = take_lock(hold_path(d, seq))
-    if not lock:
-        return 0
-    try:
+    with tempo_state.lease(hold_name(d, seq), wait=0) as mine:
+        if not mine:
+            return 0
         poll = min(HOLD_POLL, float(os.environ.get("TEMPO_NOTIFY_HOLD_POLL") or HOLD_POLL))
         failed = 0  # looks in a row with no settings ever read well
+        said = None
         while True:
-            st = read_state(d)
-            if not waits_on(st, seq):
-                return 0
-            led = peek(d, st)
-            if led.get("seq") == seq and (led.get("dismissed") or led.get("steps", {}).get("alert")):
-                return 0
-            _SETTINGS.clear()  # each look judges by the settings as they are now
-            s = settings_for(repo_of(d))
-            failed = failed + 1 if s["error"] else 0
-            if (not s["error"] or failed >= NO_GOOD_LOOKS) and not held(d, st, s["notify"], clock()):
-                cmd_alert(d, seq, say=lambda *_: None)
-                if not held(d, st, s["notify"], clock()):  # else the watcher came back and the send held it again
+            try:
+                st = read_state(d)
+                if not waits_on(st, seq):
                     return 0
+                led = peek(d, st)
+                if led.get("seq") == seq and (led.get("dismissed") or led.get("steps", {}).get("alert")):
+                    return 0
+                _SETTINGS.clear()  # each look judges by the settings as they are now
+                s = settings_for(repo_of(d))
+                failed = failed + 1 if s["error"] else 0
+                if (not s["error"] or failed >= NO_GOOD_LOOKS) and not held(d, st, s["notify"], clock()):
+                    # 1: it could not tell what was sent. Held again: the watcher came back
+                    if cmd_alert(d, seq, say=lambda *_: None) != 1 and not held(d, st, s["notify"], clock()):
+                        return 0
+            except tempo_state.StoreError as e:  # it says nothing about the wait: look again
+                if str(e) != said:
+                    said = str(e)
+                    log(f"notify: the hold of {d} looks again: {e}")
             time.sleep(poll)
-    finally:
-        lock.close()
 
 
 # ---------------------------------------------------------------- the registry and the queue
@@ -748,44 +793,45 @@ def cmd_hold(d, seq):
 def mark_seen(d, st, now):
     """A wait with no waiting_since (its `wait` ran under an older plugin): the ledger keeps when a tick first saw its seq."""
     seq = _int(st.get("wait_seq"))
-    with Ledger(d) as L:
-        changed = L.sync(st)
+
+    def seen(L):
+        L.sync(st)
         if (L.data.get("seen") or {}).get("seq") != seq:
             L.data["seen"] = {"seq": seq, "at": now.strftime(FMT)}
-            changed = True
-        if changed:
-            L.save()
+
+    update_ledger(d, seen)
 
 
 def scan(now, mark=False):
-    """One entry per registered task folder: {"dir", "st", "wait", "why"}; "st" None when the folder or its state.json is gone
-    or unreadable ("why"). `mark` (a tick): note the first sight of a wait that has no waiting_since, and drop the registry
-    record of a gone task."""
-    out, seen = [], set()
-    reg = Path(tempo_procs.HOME_CACHE) / "tasks"
-    for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
-        try:
-            d = Path(json.loads(f.read_text(encoding="utf-8"))["dir"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        key = str(d.resolve()) if d.exists() else str(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        st = read_state(d)
-        why = "" if st else ("gone" if not tempo_state.is_task(d) else "unreadable")
-        if mark and why == "gone":
+    """One entry per task folder of this machine: {"dir", "st", "wait", "why", "not_imported"}; "st" None when the folder
+    is gone or its state cannot be read ("why"). A wait record that cannot be read gives "why" too, and no wait. `mark` (a tick): note the first sight of a wait that has no waiting_since, and mark a
+    gone task, so that it is reported once."""
+    out, unread = [], []
+    gone = set(tempo_state.prune(write=mark))
+    tempo_state.tasks(unreadable=unread)
+    for d in sorted({*tempo_state.folders(), *gone, *(folder for folder, _ in unread)}, key=str):
+        st, why, skipped = None, "gone" if d in gone else "", None
+        if not why:
             try:
-                f.unlink()  # reported once: the next tick does not read it again
-            except OSError:
-                pass
-        if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") and parse_ts(st.get("waiting_since")) is None \
-                and event_start(d, st) is None:
-            mark_seen(d, st, now)
-        w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
-        if w:
-            w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
-        out.append({"dir": d, "st": st, "why": why, "wait": w})
+                st = read_state(d)
+            except tempo_state.NotImported as e:
+                why, skipped = "unreadable", f"NOT IMPORTED: {e}"
+            except tempo_state.StoreError:
+                why = "unreadable"
+            if st is None and not why:
+                continue  # a claimed folder with no state yet
+        w = None
+        try:
+            if mark and st and st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") \
+                    and parse_ts(st.get("waiting_since")) is None and event_start(d, st) is None:
+                mark_seen(d, st, now)
+            w = wait_info(d, st, now) if st and not stacked_merge_wait(d, st) else None
+            if w:
+                w["held"] = held(d, st, settings_for(repo_of(d))["notify"], now)
+        except tempo_state.StoreError as e:  # one task that cannot be read never ends the scan of the others
+            w, why = None, f"unreadable: {e}"
+            skipped = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else f"UNREADABLE: {d}: {e}"
+        out.append({"dir": d, "st": st, "why": why, "wait": w, "not_imported": skipped})
     ids = [(e["st"].get("task") or e["dir"].name) for e in out if e["st"]]
     for e in out:  # a task id several registered folders share (ids restart per repo) is named by its folder
         if e["wait"]:
@@ -908,12 +954,9 @@ def workspace_prs(st):
     (or have no state), else its `pr`. The parent has no PR of its own, and its first child's may have merged."""
     kids = []
     for c in (st.get("children") or {}).values() if isinstance(st.get("children"), dict) else []:
-        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder"):
+        if not isinstance(c, dict) or c.get("dropped") or not c.get("folder") or tempo_state.archived(c["folder"]):
             continue
-        try:
-            kid = tempo_state.read(c["folder"])
-        except tempo_state.BadState:
-            continue
+        kid = _child(c["folder"])
         if kid is not None:
             kids.append(kid)
     parked = [c for c in kids if c.get("status") == "WAITING-ON-JORGE" and c.get("stage") == "CI-WAIT"
@@ -1037,7 +1080,8 @@ def result_text(res, notify):
 def record(c, step, channel, result, fin):
     """tempo_state.py notified (state.json and events.jsonl), and for a fleet task its log."""
     try:
-        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), "notified", str(c["dir"]),
+        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("tempo_state.py")), "--no-import",
+                        "notified", str(c["dir"]),
                         "--seq", str(c["seq"]), "--step", step, "--channel", channel, "--result", result],
                        capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                        env={**os.environ, "TEMPO_NOTIFY": "0"})
@@ -1074,6 +1118,7 @@ def deliver(c, step, channel, msg, quiet, emergency=None, hold=False):
         return "skip", why
     how, why = claim(c["dir"], c["seq"], c["task"], step, channel)
     if how != "go":
+        c["unknown"] = c.get("unknown") or why.startswith("cannot tell")
         return "skip", why
     if channel == "config":
         res = {"ok": False, "final": True, "reason": c["error"], "receipt": None}
@@ -1181,12 +1226,20 @@ def cmd_alert(d, seq=None, source="wait", say=print):
     d = Path(d).resolve()
     st = read_state(d)
     if not st:
-        say(f"alert: {d} has no state.json")
+        say(f"alert: {d} holds no task")
         return 1
     seq = _int(seq if seq is not None else st.get("wait_seq"))
     if not waits_on(st, seq):
         say(f"alert: {st.get('task')} no longer waits on seq {seq}")
         return 0
+    try:
+        read_ledger(d)
+    except tempo_state.StoreError as e:
+        log(f"notify: no alert for {d} seq {seq}: cannot tell whether it was sent: {e}")
+        if isinstance(e, tempo_state.NotImported):
+            raise
+        say(f"alert: cannot tell whether seq {seq} was sent, so nothing is: {e}")
+        return 1
     now = clock()
     c = context(d, st, now, seq)
     if stacked_merge_wait(d, st):
@@ -1199,8 +1252,10 @@ def cmd_alert(d, seq=None, source="wait", say=print):
         say("alert: notify.enabled is false")
         return 0
     if held(d, st, c["notify"], now):
-        with Ledger(d) as L:  # an older wait's receipt goes to the cancels list; nothing is claimed
+        def move(L):  # an older wait's receipt goes to the cancels list; nothing is claimed
             L.at_seq(st, seq)
+
+        update_ledger(d, move)
         cancel_parked(c, say)
         if ensure_hold(d):
             say(f"alert: seq {seq} is held: a session watches this worker")
@@ -1215,7 +1270,7 @@ def cmd_alert(d, seq=None, source="wait", say=print):
     if w and st.get("fleet") and c["kind"] == "question" and hold_limit(c["notify"]):  # a hold can make it late
         cover(c, w["age"], out, note=False)
     cancel_parked(c, say)
-    return 0
+    return 1 if c.get("unknown") else 0
 
 
 def cancel_parked(c, say):
@@ -1270,13 +1325,15 @@ def cmd_close(d, seq, say=print):
     if waits_on(st, seq):
         say(f"close: seq {seq} still waits")
         return 0
-    with Ledger(d) as L:
+    def close(L):
         if st:
             L.sync(st)  # another task's ledger at a reused folder is reset, its receipt parked
-        ledger_seq = L.data["seq"]
-        if ledger_seq <= seq:  # this wait's receipt (or an older one's) goes to the cancels list; a newer seq's stays
+        at = L.data["seq"]
+        if at <= seq:  # this wait's receipt (or an older one's) goes to the cancels list; a newer seq's stays
             L._park_receipt()
-            L.save()
+        return at
+
+    ledger_seq = update_ledger(d, close) or 0
     if ledger_seq > seq:
         say(f"close: seq {seq} is past (ledger at {ledger_seq})")
     s = settings_for(repo_of(d))
@@ -1286,39 +1343,59 @@ def cmd_close(d, seq, say=print):
     return 0
 
 
+def _tick_task(e, waits, now, say):
+    """What a tick does for one task: how many notifications it sent."""
+    d = e["dir"]
+    st, w = e["st"], e["wait"]
+    led = peek(d, st)
+    if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
+        return 0  # most registered tasks wait on nothing and have no receipt: they cost one file read
+    c = context(d, st, now)
+
+    def settle(L):  # a wait that ended or was dismissed: its receipt goes to the cancels list
+        L.sync(st)
+        if L.data["seq"]:
+            L.settle(st)
+
+    update_ledger(d, settle)
+    if not c["error"]:
+        for line in process_cancels(d, c["notify"]):
+            say(f"tick: {c['task']} {line}")
+    if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
+        return 0
+    return tick_wait(c, w, waits, say)
+
+
 def cmd_tick(say=print):
     if _off():
+        return 0
+    try:
+        tempo_state.require_import(*READS)  # a scheduled tick never imports
+    except tempo_state.NotImported as e:
+        log(f"tick: NOT IMPORTED: {e}")
+        say(f"tick: NOT IMPORTED: {e}")
         return 0
     now = clock()
     entries = scan(now, mark=True)
     waits = open_waits(entries)
     sent = 0
+    unread = set()  # one task that cannot be read never stops the alerts and digests of the others
     for e in entries:
         d = e["dir"]
-        if e["st"] is None:
+        if e["st"] is None or e["why"]:
             say(f"skip {d}: {e['why']}")
             continue
-        st, w = e["st"], e["wait"]
-        led = peek(d, st)
-        if not w and not (led.get("receipt") or any(x.get("state") == "pending" for x in led.get("cancels", []))):
-            continue  # most registered tasks wait on nothing and have no receipt: they cost one file read
-        c = context(d, st, now)
-        with Ledger(d) as L:  # a wait that ended or was dismissed: its receipt goes to the cancels list
-            if (L.sync(st) | bool(L.data["seq"] and L.settle(st))):
-                L.save()
-        if not c["error"]:
-            for line in process_cancels(d, c["notify"]):
-                say(f"tick: {c['task']} {line}")
-        if not w or c["notify"].get("enabled") is False or w["dismissed"] or w["stale"]:
-            continue
-        sent += tick_wait(c, w, waits, say)
-    sent += tick_digest(waits, now, say)
+        try:
+            sent += _tick_task(e, waits, now, say)
+        except tempo_state.StoreError as error:
+            unread.add(d)
+            say(f"skip {d}: {error}")
     try:
-        ndir().mkdir(parents=True, exist_ok=True)
-        with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
-            f.write(f"{dt.datetime.now().strftime(FMT)} tick: {len(waits)} waits, {sent} sent\n")
-    except OSError:
-        pass
+        sent += tick_digest([w for w in waits if w["dir"] not in unread], now, say)
+    except tempo_state.StoreError as error:
+        log(f"notify: no digest: {error}")
+        say(f"skip the digest: {error}")
+    log(f"tick: {len(waits)} waits, {sent} sent")
     say(f"tick: {len(waits)} waits, {sent} sent")
     return 0
 
@@ -1367,16 +1444,16 @@ def tick_wait(c, w, waits, say):
 
 def retries(c, waits, age, quiet, say):
     """Steps that failed on a retryable class (at most 3 attempts), or whose claim is older than 2 minutes."""
-    with Ledger(c["dir"]) as L:
-        D = L.data
-        if L.sync(c["st"]):
-            L.save()
-        if D["seq"] != c["seq"]:
-            return 0
+    def due(L):
+        L.sync(c["st"])
+        if L.data["seq"] != c["seq"]:
+            return []
         ts = time.time()
-        todo = [(s2, ch) for s2, per in D["steps"].items() for ch, e in per.items()
+        return [(s2, ch) for s2, per in L.data["steps"].items() for ch, e in per.items()
                 if (e["state"] == "failed" and e.get("attempts", 0) < MAX_ATTEMPTS)
                 or (e["state"] == "sending" and ts - e.get("at", 0) >= STALE_CLAIM)]
+
+    todo = update_ledger(c["dir"], due) or []
     sent = 0
     active = active_channels(c)
     for step, ch in sorted(todo, key=lambda x: (ordkey(x[0]) is None, ordkey(x[0]) or 0)):
@@ -1394,9 +1471,17 @@ def digest_pending(now, notify, slack_key=None):
     t = _quiet_times(notify.get("quiet_hours"))
     if not t or in_quiet(now, notify["quiet_hours"]) or now.hour * 60 + now.minute < t[1]:
         return ()
-    day = read_json(ndir() / "digest.json", {}).get(now.strftime("%Y-%m-%d"), {})
+    bad = []
+    try:
+        day = tempo_state.records("digest", f"{now.strftime('%Y-%m-%d')}/", unreadable=bad)
+    except tempo_state.StoreError as e:
+        day, bad = {}, [("", e)]
+    taken = [*day, *(key for key, _ in bad)]
+    if any("/" not in key for key in taken):  # it cannot be told which went out, so no step is held for one
+        return ()
+    taken = {key.split("/", 1)[1] for key in taken}
     keys = {"pushover": "pushover", "slack": slack_key}
-    return tuple(ch for ch in channels.active(notify) if ch in REMOTE and keys[ch] and keys[ch] not in day)
+    return tuple(ch for ch in channels.active(notify) if ch in REMOTE and keys[ch] and keys[ch] not in taken)
 
 
 def tick_digest(waits, now, say):
@@ -1428,80 +1513,78 @@ def tick_digest(waits, now, say):
     return sent
 
 
-def _held_lock():
-    ndir().mkdir(parents=True, exist_ok=True)
-    f = open(ndir() / "digest.lock", "a+", encoding="utf-8")
-    tempo_os.lock(f)
-    return f
+def _held(now):
+    """(the held events newer than 7 days, the numbers of the older ones). Each event has its number as `n`. One that
+    cannot be read is logged and left out."""
+    bad = []
+    found = tempo_state.records("held", unreadable=bad)
+    for key, e in bad:
+        log(f"notify: the held event {key} cannot be read, so it is in no digest: {e}")
+    keep = now - dt.timedelta(days=7)
+    new = [{**e, "n": n} for n, e in found.items() if (parse_ts(e.get("at")) or now) >= keep]
+    return new, [n for n in found if n not in {e["n"] for e in new}]
 
 
 def held_events(now):
-    """The fleet events held in quiet hours, newer than 7 days (<cache>/notify/held.json)."""
-    keep = now - dt.timedelta(days=7)
-    return [e for e in read_json(ndir() / "held.json", []) if isinstance(e, dict) and (parse_ts(e.get("at")) or now) >= keep]
+    """The fleet events held in quiet hours, newer than 7 days."""
+    return _held(now)[0]
 
 
 def hold_event(now, key, status, text, repo):
-    f = _held_lock()
-    try:
-        data = held_events(now) + [{"at": now.strftime(FMT), "key": key, "status": status, "text": str(text), "repo": repo,
-                                    "listed": []}]
-        write_json(ndir() / "held.json", data)
-    finally:
-        f.close()
+    tempo_state.add_record("held", {"at": now.strftime(FMT), "key": key, "status": status, "text": str(text),
+                                    "repo": repo, "listed": []})
+    for number in _held(now)[1]:
+        tempo_state.forget_record("held", number)
 
 
-def mark_listed(now, key, events):
-    f = _held_lock()
-    try:
-        ids = {(e["at"], e["key"], e["status"], e["text"]) for e in events}
-        data = held_events(now)
-        for e in data:
-            if (e.get("at"), e.get("key"), e.get("status"), e.get("text")) in ids and key not in e.setdefault("listed", []):
-                e["listed"].append(key)
-        write_json(ndir() / "held.json", data)
-    finally:
-        f.close()
+def mark_listed(key, events):
+    def listed(rec):
+        if key in rec.setdefault("listed", []):
+            return False
+        rec["listed"].append(key)
+
+    for e in events:
+        repeated(lambda: tempo_state.change_record("held", e["n"], listed),
+                 f"that the digest {key} listed the held event {e['n']}")
 
 
 def digest_claim(date, key):
-    path = ndir() / "digest.json"
-    ndir().mkdir(parents=True, exist_ok=True)
-    lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
-    try:
-        tempo_os.lock(lock)
-        data = read_json(path, {})
-        for k in [k for k in data if k < (dt.datetime.strptime(date, "%Y-%m-%d") - dt.timedelta(days=7)).strftime("%Y-%m-%d")]:
-            del data[k]
-        e = data.setdefault(date, {}).get(key)
+    name, taken = f"{date}/{key}", []
+
+    def take(e):
         ts = time.time()
-        if e:
-            if e["state"] in ("sent", "final") or (e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM) \
-                    or e.get("attempts", 0) >= MAX_ATTEMPTS:
-                return False
-        data[date][key] = {"state": "sending", "at": ts, "pid": os.getpid(), "attempts": (e or {}).get("attempts", 0),
-                               "reason": ""}
-        write_json(path, data)
-        return True
-    finally:
-        lock.close()
+        if e and (e["state"] in ("sent", "final") or (e["state"] == "sending" and ts - e.get("at", 0) < STALE_CLAIM)
+                  or e.get("attempts", 0) >= MAX_ATTEMPTS):
+            return False
+        e.update({"state": "sending", "at": ts, "pid": os.getpid(), "attempts": e.get("attempts", 0), "reason": ""})
+        taken.append(True)
+
+    try:
+        tempo_state.record("digest", name)  # one that is left behind is never taken for a new one
+        tempo_state.change_record("digest", name, take)
+    except tempo_state.StoreError as e:
+        log(f"notify: no digest {key}: cannot tell whether it was sent: {e}")
+        return False
+    if taken:
+        keep = (dt.datetime.strptime(date, "%Y-%m-%d") - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+        try:
+            for old in tempo_state.records("digest", unreadable=[]):
+                if old.split("/", 1)[0] < keep:
+                    tempo_state.forget_record("digest", old)
+        except tempo_state.StoreError:
+            pass  # the next day's claim forgets them
+    return bool(taken)
 
 
 def digest_finish(date, key, res):
-    lock = open(ndir() / "digest.lock", "a+", encoding="utf-8")
-    try:
-        tempo_os.lock(lock)
-        path = ndir() / "digest.json"
-        data = read_json(path, {})
-        e = data.setdefault(date, {}).setdefault(key, {"attempts": 0})
+    def end(e):
         e["attempts"] = e.get("attempts", 0) + 1
         e["at"] = time.time()
         e.pop("pid", None)
         e["state"] = "sent" if res["ok"] else ("final" if res["final"] else "failed")
         e["reason"] = res["reason"]
-        write_json(path, data)
-    finally:
-        lock.close()
+
+    repeated(lambda: tempo_state.change_record("digest", f"{date}/{key}", end), f"the end of the digest {key} of {date}")
 
 
 def send_digest(waits, notify, channel, now, say, key=None, events=None):
@@ -1520,14 +1603,10 @@ def send_digest(waits, notify, channel, now, say, key=None, events=None):
     res = channels.send(channel, notify, base_msg(notify, channel, title, text))
     digest_finish(date, key, res)
     if res["ok"] and events:
-        mark_listed(now, key, events)
+        mark_listed(key, events)
     say(f"tick: digest {key} {result_text(res, notify)}")
     if not res["ok"] and res["final"]:
-        try:
-            with open(ndir() / "tick.log", "a", encoding="utf-8") as f:
-                f.write(f"{dt.datetime.now().strftime(FMT)} digest {key}: {result_text(res, notify)}\n")
-        except OSError:
-            pass
+        log(f"digest {key}: {result_text(res, notify)}")
     return 1 if res["ok"] else 0
 
 
@@ -1587,6 +1666,7 @@ def refuse_several(arg, dirs, say):
 
 
 def cmd_preview(arg, say=print):
+    tempo_state.require_import(*READS)
     now = clock()
     dirs = find_tasks(arg, now)
     if len(dirs) > 1:
@@ -1613,26 +1693,33 @@ def dest_name(key):
 
 
 def cmd_list(as_json, say=print):
+    tempo_state.require_import(*READS)
     now = clock()
-    ws = open_waits(scan(now))
+    found = scan(now)
+    ws = open_waits(found)
+    skipped = [{"dir": str(e["dir"]), "why": e["not_imported"]} for e in found if e["not_imported"]]
     rows = [{"task": w["task"], "label": w.get("label", w["task"]), "kind": w["kind"], "age": fmt_age(w["age"]), "file": w["file"], "seq": w["seq"],
              "mark": "dismissed" if w["dismissed"] else ("stale" if w["stale"] else ""), "slack": dest_name(wait_key(w))}
             for w in ws]
     fails = failed_cancels()
     if as_json:
-        say(json.dumps({"waits": rows, "cancel_failed": fails}, indent=1))
+        say(json.dumps({"waits": rows, "cancel_failed": fails,
+                        **({"unreadable": skipped} if skipped else {})}, indent=1))
         return 0
-    if not rows:
+    if not rows and not any(u["why"].startswith("UNREADABLE") for u in skipped):
         say("list: no open waits")
     for r in rows:
         say("  ".join(x for x in (r["label"], r["kind"], r["age"], r["file"], r["mark"],
                               f"slack:{r['slack']}" if r["slack"] else "") if x))
     for line in fails:
         say(line)
+    for u in skipped:
+        say(u["why"])
     return 0
 
 
 def cmd_dismiss(arg, say=print):
+    tempo_state.require_import(*READS)
     now = clock()
     dirs = find_tasks(arg, now)
     if len(dirs) > 1:
@@ -1646,14 +1733,15 @@ def cmd_dismiss(arg, say=print):
         say(f"dismiss: {st.get('task')} waits on nothing")
         return 1
     seq = _int(st.get("wait_seq"))
-    with Ledger(d) as L:
+    def dismiss(L):
         L.sync(st)
         if L.data["seq"] < seq:
             L.reset(seq, st.get("task"))
         L.data["task"] = st.get("task")
         L.data["dismissed"] = True
         L._park_receipt()
-        L.save()
+
+    update_ledger(d, dismiss)
     s = settings_for(repo_of(d))
     if not s["error"]:
         process_cancels(d, s["notify"])
@@ -1676,7 +1764,10 @@ def event(rec, status, text, title=None):
         quiet = in_quiet(now, n.get("quiet_hours"))
         remote = str(status).upper() in [str(x).upper() for x in (n.get("fleet") or {}).get("remote_statuses", [])]
         if remote and quiet and any(ch in REMOTE for ch in channels.active(n)):  # held for the next digest, not sent
-            hold_event(now, rec["key"], str(status).upper(), text, repo_of(rec.get("cwd") or os.getcwd()))
+            try:
+                hold_event(now, rec["key"], str(status).upper(), text, repo_of(rec.get("cwd") or os.getcwd()))
+            except Exception as e:  # the banner still goes out
+                log(f"notify: the event of {rec['key']} is in no digest: {e}")
         for ch in channels.active(n):
             if ch in REMOTE and (not remote or quiet):
                 continue
@@ -1711,7 +1802,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     write_runner()
     _AT = a.at
-    try:
+    def command():
         if a.cmd == "alert":
             return cmd_alert(a.dir, a.seq, a.source)
         if a.cmd == "close":
@@ -1729,6 +1820,9 @@ def main(argv=None):
         if a.cmd == "hold":
             return cmd_hold(a.dir, a.seq)
         return cmd_dismiss(a.task)
+
+    try:
+        return tempo_state.not_imported_exit(command)
     except Exception as e:
         print(f"tempo_notify: {a.cmd}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return 1

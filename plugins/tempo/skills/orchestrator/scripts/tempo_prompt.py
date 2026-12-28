@@ -26,6 +26,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_state  # noqa: E402
 
@@ -201,6 +204,10 @@ def make(d, a):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     c = sp.add_parser("common")
@@ -228,7 +235,8 @@ def main(argv=None):
         return 0
     d = Path(a.dir).resolve()
     if not tempo_state.is_task(d):
-        fail(f"{d} is not a task folder (no state.json)")
+        fail(f"{d} is not a task folder (no task state)")
+    tempo_state.read(d)  # is_task is true for a folder that is not imported: reading it ends the command
     if a.cmd == "make":
         return make(d, a)
     known = {"language", "limits"} | {f for facts, _, _ in ROLES.values() for f in facts}

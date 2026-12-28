@@ -35,6 +35,7 @@ class TicketNews(unittest.TestCase):
 
     def setUp(self):
         tc.Config.setUp(self)
+        state_seed.use(self, self.tmp / "cache")  # the store the commands of this test use
         (self.tmp / "bin").mkdir()
         (self.tmp / "bin" / "gh").write_text(GH)
         (self.tmp / "bin" / "gh").chmod(0o755)
@@ -80,6 +81,17 @@ class TicketNews(unittest.TestCase):
         out = self.news()
         self.assertIn("old one", out)
         self.assertIn("DESCRIPTION: not compared", out)
+
+    def test_a_task_whose_state_is_not_imported_is_said_and_nothing_is_imported(self):
+        (self.task / "state.json").write_text('{"started": "2019-12-31 10:00"}')
+        self.assertRegex(self.news(code=4), r"^NOT IMPORTED: .*db import-files\n$")
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def test_a_folder_that_is_no_task_is_named_and_no_state_file(self):
+        out = self.news(code=2)
+        self.assertIn("TICKET-NEWS: FAILED 215: ", out)
+        self.assertIn(f"{self.task} is not a task", out)
+        self.assertNotIn("state.json", out)
 
     def test_an_unreadable_tracker_is_said_and_never_reads_as_no_news(self):
         self.news("--start")

@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s <plugin>/tests -v
 Everything happens in temp folders, with TEMPO_CACHE pointed at one.
 """
+import contextlib
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # notify_standin.py
+import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 from test_campaign import hand_session  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,6 +66,7 @@ class Base(unittest.TestCase):
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"),
                     "TEMPO_NOTIFY": "0"}  # `wait` starts no notifier here: no test sends a banner (tests below turn it on)
         self.d = self.tmp / "repo" / ".tempo" / "T-001"
+        state_seed.use(self, self.tmp / "cache")
 
     def cmd(self, *args):
         return [sys.executable, str(SCRIPTS / "tempo_state.py"), args[0], str(self.d), *map(str, args[1:])]
@@ -78,7 +81,7 @@ class Base(unittest.TestCase):
                    "--base-commit", "abc", *extra)
 
     def json(self):
-        return json.loads((self.d / "state.json").read_text())
+        return tempo_state.read(self.d)
 
     def review_round(self):
         """A review round as 3.10 runs it: the bump, then its first reviewer starts. A round that never
@@ -92,13 +95,12 @@ class Base(unittest.TestCase):
 class Lock(Base):
     def test_two_concurrent_wo_updates_both_persist(self):
         self.init()
-        with open(self.d / ".state.lock", "w") as held:
-            tempo_os.lock(held)
+        with tempo_db.open_backend(tempo_db.location()).write():
             procs = [subprocess.Popen(self.cmd("wo", wo, "--status", "BUILDING"), env=self.env, stdout=subprocess.DEVNULL)
                      for wo in ("WO-01", "WO-02")]
             self.addCleanup(lambda: [p.kill() for p in procs if p.poll() is None])
             time.sleep(1)
-            self.assertEqual([p.poll() for p in procs], [None, None])  # both wait for the lock: no read yet
+            self.assertEqual([p.poll() for p in procs], [None, None])  # both wait for the store's lock
             self.assertEqual(self.json()["work_orders"], {})
         self.assertEqual([p.wait(20) for p in procs], [0, 0])
         self.assertEqual(sorted(self.json()["work_orders"]), ["WO-01", "WO-02"])
@@ -108,7 +110,7 @@ class Lock(Base):
                  for wo in names]
         self.assertEqual([p.wait(30) for p in procs], [0] * len(names))
         self.assertEqual(sorted(self.json()["work_orders"]), ["WO-01", "WO-02", *names])
-        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        events = tempo_state.events(self.d)
         self.assertEqual(sorted(e["wo"] for e in events if e["ev"] == "wo"), ["WO-01", "WO-02", *names])
 
     def test_the_lock_is_free_during_the_teardown(self):
@@ -116,29 +118,28 @@ class Lock(Base):
         tempo_state.change_procs(self.d, lambda rows: rows.append({"label": "slow", "stop": "sleep 3"}))
         p = subprocess.Popen(self.cmd("set", "--status", "ABORTED"), env=self.env, stdout=subprocess.DEVNULL)
         self.addCleanup(p.wait)
-        events = self.d / "events.jsonl"
-        for _ in range(100):  # the event is the last thing written under the lock
-            if '"ev": "set"' in events.read_text():
+        for _ in range(100):  # the event is committed with the change
+            if any(e["ev"] == "set" for e in tempo_state.events(self.d)):
                 break
             time.sleep(0.1)
         time.sleep(0.5)
-        with open(self.d / ".state.lock", "w") as f:
-            tempo_os.lock(f, block=False)  # raises when the command still holds it
+        with tempo_db.open_backend(tempo_db.location(), limit=1).write():  # raises when the command still holds it
+            pass
         self.assertIsNone(p.poll())  # the stop command is still running
         self.assertEqual(p.wait(30), 0)
 
     def test_no_folder_and_the_dashboard_list(self):
         r = subprocess.run(self.cmd("show"), capture_output=True, text=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("state.json not found. Run `init`", r.stderr)
+        self.assertIn("is not a task", r.stderr)
         self.assertFalse(self.d.exists())
         self.init()
         self.state("set", "--lane", "M")
-        self.assertTrue((self.d / ".state.lock").exists())
+        self.assertEqual([p.name for p in self.d.iterdir()], [".task"])
         r = subprocess.run([sys.executable, "-c", "import sys, tempo_dash, pathlib; "
                             "print('\\n'.join(tempo_dash.files(pathlib.Path(sys.argv[1]))))", str(self.d)],
                            capture_output=True, text=True, env={**self.env, "PYTHONPATH": str(SCRIPTS)})
-        self.assertEqual(r.stdout.split(), ["events.jsonl", "state.json", "state.md"], r.stderr)
+        self.assertEqual(r.stdout.split(), [], r.stderr)  # the state is in the store: no file of it is in the folder
 
 
 class Counters(Base):
@@ -148,7 +149,7 @@ class Counters(Base):
         out = self.state("log", "QA", "qa-r1.md", "FAIL")
         self.assertEqual((self.json()["counters"]["qa"], out.count("\n")), (1, 1), out)
         out = self.state("log", "QA", "qa-r2.md", "FAIL")  # a FAIL at the limit: said, and still exit 0 (3.11)
-        self.assertEqual(out.splitlines(), [f"STATE: {self.d.as_posix()}/state.md  STAGE: QA  STATUS: RUNNING",
+        self.assertEqual(out.splitlines(), [f"STATE: {self.d.as_posix()}  STAGE: QA  STATUS: RUNNING",
                                             "LIMIT: qa rounds 2 of 2; raise LOOP-LIMIT"])
         out = self.state("log", "QA", ".tempo/T-001/qa-r3.md", "FAIL")
         self.assertEqual(out.splitlines()[1], "LIMIT: qa rounds 3 of 2; raise LOOP-LIMIT")
@@ -180,7 +181,7 @@ class Counters(Base):
         self.init()
         self.state("bump", "review", "--hold")  # an integrate FAIL counts round 1 before its fix
         self.state("bump", "review", "--hold")  # a second FAIL counts round 2
-        self.assertIn("Round counted, not yet reviewed", (self.d / "state.md").read_text())
+        self.assertIn("Round counted, not yet reviewed", tempo_state.render(tempo_state.read(self.d)))
         self.assertEqual(self.review_round(), "HELD: review round 2 was counted already; review it\n")
         self.assertEqual(self.json()["counters"]["review"], 2)
         self.review_round()  # nothing held: round 3 counts
@@ -247,14 +248,14 @@ class Counters(Base):
         self.assertEqual(self.state("bump", "review", code=1),
                          "LIMIT: review rounds 4 of 3 (1 failed only on fix-introduced findings); raise LOOP-LIMIT\n")
         self.assertIn("- Review rounds: 4 of 3 (1 failed only on fix-introduced findings). Extensions: 1",
-                      (self.d / "state.md").read_text())
+                      tempo_state.render(tempo_state.read(self.d)))
         self.review_round()  # the extension round still counts the fix-introduced round
         self.state("log", "REVIEW", "findings-r4.md", "PASS")
         self.assertEqual(self.json()["counters"]["review_fix_only"], [3])
         (self.d / "findings-r3.md").write_text(self.findings(("HIGH", "an original defect. NIL")))
         self.state("log", "REVIEW", "findings-r3.md", "FAIL")  # the round logged again after its findings changed
         self.assertNotIn("review_fix_only", self.json()["counters"])
-        self.assertIn("- Review rounds: 4 of 3. Extensions: 1", (self.d / "state.md").read_text())
+        self.assertIn("- Review rounds: 4 of 3. Extensions: 1", tempo_state.render(tempo_state.read(self.d)))
 
     def test_log_sets_the_next_stage_and_step_in_the_same_write(self):
         self.init()
@@ -263,7 +264,7 @@ class Counters(Base):
         st = self.json()
         self.assertEqual((st["stage"], st["next"], st["log"][-1][2:]),
                          ("BUILD", "Fix WO-01 from findings-r1.md", ["REVIEW", "findings-r1.md", "FAIL"]))
-        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        events = tempo_state.events(self.d)
         self.assertEqual((events[-1]["ev"], events[-1]["state"]), ("log", "BUILD/RUNNING"))
         self.state("log", "BUILD", "report-01.md", "PASS")
         self.assertIsNone(self.json()["next"])  # without --next a log still clears it
@@ -301,7 +302,7 @@ class Overlap(Base):
     def test_nothing_moves_on_until_the_integrate_passed(self):
         self.start()
         self.round_ran()
-        self.assertIn("Integrate running on " + "a" * 40, (self.d / "state.md").read_text())
+        self.assertIn("Integrate running on " + "a" * 40, tempo_state.render(tempo_state.read(self.d)))
         for args in (("log", "REVIEW", "findings-r1.md", "PASS"), ("log", "QA", "qa-r1.md", "PASS"),
                      ("log", "INTEGRATE", "integration.md", "BLOCKED", "--to", "QA"), ("set", "--stage", "SHIP"),
                      ("set", "--status", "DONE"), ("bump", "review", "--hold"),
@@ -388,7 +389,7 @@ class Overlap(Base):
         self.refused("set", "--stage", "BUILD")
         self.refused("log", "BUILD", "report-01.md", "PASS", "--to", "BUILD")
         self.refused("set", "--pr", "https://example.test/o/r/pull/1")
-        self.assertNotIn("SHIP", (self.d / "state.md").read_text())
+        self.assertNotIn("SHIP", tempo_state.render(tempo_state.read(self.d)))
 
 
 class Critical(Base):
@@ -399,7 +400,7 @@ class Critical(Base):
         self.state("child", "api", "--drop")
         self.assertEqual({k: v.get("dropped", False) for k, v in self.json()["children"].items()}, {"api": True, "web": False})
         self.assertIn("| api | DROPPED |", (self.d / "tracker.md").read_text())
-        self.assertRegex((self.d / "state.md").read_text(), r"- api \| \S+ \| DROPPED \|")
+        self.assertRegex(tempo_state.render(tempo_state.read(self.d)), r"- api \| \S+ \| DROPPED \|")
         self.state("child", "api", "--folder", self.tmp / "api")  # registering it again keeps it dropped
         self.assertTrue(self.json()["children"]["api"]["dropped"])
         self.state("child", "db", "--drop")  # a dependent never registered
@@ -497,9 +498,9 @@ class Critical(Base):
         st = self.json()
         self.assertTrue(st["critical"])
         self.assertEqual([(g["stage"], g["answer"]) for g in st["gates"]], [("BUILD", "yes, run the web suite")])
-        ev = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        ev = tempo_state.events(self.d)
         self.assertEqual(ev[-1]["gate"], "yes, run the web suite")
-        self.assertIn("| BUILD | GATE critical on | Jorge: yes, run the web suite", (self.d / "state.md").read_text())
+        self.assertIn("| BUILD | GATE critical on | Jorge: yes, run the web suite", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--critical", "on")  # already on: no change, no gate
         r = subprocess.run(self.cmd("set", "--critical", "off"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -509,7 +510,7 @@ class Critical(Base):
         st = self.json()
         self.assertFalse(st["critical"])
         self.assertEqual(st["gates"][-1]["gate"], "critical off")
-        self.assertIn("| BUILD | GATE critical off | Jorge: no, drop it", (self.d / "state.md").read_text())
+        self.assertIn("| BUILD | GATE critical off | Jorge: no, drop it", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--stage", "TRIAGE")  # moving back does not reopen the ungated call
         r = subprocess.run(self.cmd("set", "--critical", "on"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -557,12 +558,12 @@ class Watch(Base):
             (self.d / "prompts" / f"{x}.json").write_text(json.dumps(
                 {"label": x, "output": f"{self.d}/explore/{x[-1]}.md", "prompt": f"{self.d}/prompts/{x}.md"}))
         self.state("agent", "start", "scout-A=a1", "scout-B=b2")
-        st = json.loads((self.d / "state.json").read_text())
+        st = tempo_state.read(self.d)
         self.assertEqual({k: v["label"] for k, v in st["agents"].items()}, {"a1": "scout-A", "b2": "scout-B"})
-        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        events = tempo_state.events(self.d)
         self.assertEqual([(e["id"], e["label"]) for e in events if e["ev"] == "agent"], [("a1", "scout-A"), ("b2", "scout-B")])
         self.state("agent", "done", "a1", "b2")
-        self.assertEqual(json.loads((self.d / "state.json").read_text())["agents"], {})
+        self.assertEqual(tempo_state.read(self.d)["agents"], {})
         for bad in (["scout-C=c3"], ["c3", "d4", "--label", "x", "--output", "y.md"]):
             r = subprocess.run(self.cmd("agent", "start", *bad), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, r.stdout)
@@ -572,7 +573,7 @@ class Watch(Base):
         self.state("agent", "start", "a1", "--label", "builder-WO-01", "--output", ".tempo/T-001/report-01.md")
         self.state("agent", "start", "a2", "--label", "builder-WO-02", "--output", ".tempo/T-001/report-02.md")
         self.state("wo", "WO-01", "--status", "DONE")
-        self.assertEqual(list(json.loads((self.d / "state.json").read_text())["agents"]), ["a2"])
+        self.assertEqual(list(tempo_state.read(self.d)["agents"]), ["a2"])
 
     def test_stall_gone_and_a_busy_file(self):
         self.init()
@@ -622,7 +623,7 @@ class Ship(Base):
                          ("https://example.test/pull/1", "DONE", "DONE", "Jorge merges"))
         self.state("set", "--pr", "https://example.test/pull/2")
         self.assertEqual(len(self.json()["log"]), 2)
-        self.assertIn("| SHIP | pr.md | PASS", (self.d / "state.md").read_text())
+        self.assertIn("| SHIP | pr.md | PASS", tempo_state.render(tempo_state.read(self.d)))
 
     def test_pr_on_an_empty_log_and_after_a_logged_ship(self):
         self.init()
@@ -641,7 +642,7 @@ class Ship(Base):
         self.assertEqual(self.json()["next"], "Open the PR")  # only DONE clears it
         self.state("set", "--stage", "DONE")
         self.assertIsNone(self.json()["next"])
-        self.assertIn("## 7 Next action\n- NIL", (self.d / "state.md").read_text())
+        self.assertIn("## 7 Next action\n- NIL", tempo_state.render(tempo_state.read(self.d)))
 
 
     def test_an_ended_task_moves_stage_only_when_reopened(self):
@@ -735,9 +736,9 @@ class Waiting(Base):
         out = self.state("wait", "esc-1.md").splitlines()
         self.assertEqual(out[-1], line)
         self.assertEqual((self.json()["status"], self.json()["waiting"]), ("WAITING-ON-JORGE", "esc-1.md"))
-        events = (self.d / "events.jsonl").read_text().splitlines()
+        events = tempo_state.events(self.d)
         self.assertEqual(self.state("wait"), line + "\n")  # the reminder changes nothing
-        self.assertEqual((self.d / "events.jsonl").read_text().splitlines(), events)
+        self.assertEqual(tempo_state.events(self.d), events)
         self.state("wait", "--clear")
         r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
@@ -886,7 +887,7 @@ class Notified(Base):
         self.assertEqual([(v["seq"], v["step"], v["channel"], v["result"]) for v in via],
                          [(1, "alert", "pushover", "ok"), (1, "15", "slack", "failed: server error 500")])
         self.assertRegex(via[0]["at"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
-        events = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        events = tempo_state.events(self.d)
         notified = [e for e in events if e["ev"] == "notified"]
         self.assertEqual([(e["seq"], e["step"], e["channel"], e["result"]) for e in notified],
                          [(1, "alert", "pushover", "ok"), (1, "15", "slack", "failed: server error 500")])
@@ -896,7 +897,7 @@ class Notified(Base):
         self.state("wait", "esc-2.md")  # seq 2: the record of seq 1 arrives late
         self.assertEqual(self.record(1).strip(), "stale")
         self.assertEqual(self.json().get("notified_via", []), [])
-        self.assertEqual(len([e for e in (json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines())
+        self.assertEqual(len([e for e in tempo_state.events(self.d)
                               if e["ev"] == "notified"]), 2)
 
     def test_a_result_that_starts_with_a_dash_or_holds_a_colon_is_kept_whole(self):
@@ -912,7 +913,7 @@ class Explain(Base):
     def test_pending_shows_and_blocks_the_build(self):
         self.init("--explain")
         self.assertTrue(self.json()["explain"])
-        self.assertIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.assertIn("Explain: PENDING", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--stage", "BUILD", code=1)
         self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD", code=1)
         self.state("set", "--stage", "HANDOFF")  # HANDOFF is not a build stage: PLAN-ONLY reaches it before GATE-PLAN
@@ -923,7 +924,7 @@ class Explain(Base):
         self.assertIn("explain.md", self.state("wait"))
         self.state("wait", "--clear")
         self.state("set", "--explain", "off")
-        self.assertNotIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.assertNotIn("Explain: PENDING", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--stage", "BUILD")
 
     def test_plan_build_clears_it_in_the_same_call(self):
@@ -941,7 +942,7 @@ class Explain(Base):
     def test_workspace_remembers_it(self):
         self.state("init", "--task", "T-001", "--flow", "WORKSPACE", "--title", "T", "--base-branch", "main",
                    "--base-commit", "NIL", "--autopilot", "--explain")
-        self.assertIn("Explain: PENDING", (self.d / "state.md").read_text())
+        self.assertIn("Explain: PENDING", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--mode", "FULL", "--stage", "REPOS", code=1)
         self.state("set", "--mode", "FULL", "--stage", "REPOS", "--explain", "off")
 
@@ -967,17 +968,15 @@ class PauseRequests(Base):
         super().setUp()
         self.env["TEMPO_FLEET"] = self.KEY
         self.repo = self.tmp / "repo"
-        self.rec = self.tmp / "cache" / "fleet" / f"{self.KEY}.json"
-        self.rec.parent.mkdir(parents=True)
 
     def fleet_rec(self, pause=True, **fields):
         rec = {"key": self.KEY, "status": "RUNNING", "cwd": str(self.repo), "moves": 0, **fields}
         if pause:
             rec["pause"] = pause if isinstance(pause, dict) else {"at": 100.5, "by": "you"}
-        self.rec.write_text(json.dumps(rec))
+        state_seed.seed_record("fleet", self.KEY, rec, cache=self.tmp / "cache")
 
     def record(self):
-        return json.loads(self.rec.read_text())
+        return state_seed.read_record("fleet", self.KEY, cache=self.tmp / "cache")
 
     def pause(self, *extra, code=0):
         return self.state("pause", *extra, code=code)
@@ -1016,17 +1015,17 @@ class PauseRequests(Base):
         self.assertIn("PAUSE:", self.state("set", "--next", "go"))
         self.fleet_rec(pause=False)
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        self.rec.write_text("{not json")
+        state_seed.break_record("fleet", self.KEY, cache=self.tmp / "cache")
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
-        self.rec.unlink()
+        state_seed.drop_record("fleet", self.KEY, cache=self.tmp / "cache")
         self.assertNotIn("PAUSE:", self.state("set", "--next", "go"))
 
     def refused(self, why):
-        before = (self.d / "state.json").read_text()
+        before = json.dumps(tempo_state.read(self.d))
         r = subprocess.run(self.cmd("pause"), capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(why, r.stderr)
-        self.assertEqual((self.d / "state.json").read_text(), before)
+        self.assertEqual(json.dumps(tempo_state.read(self.d)), before)
 
     def test_refused_with_an_agent_in_flight_or_no_next_action(self):
         self.fleet_rec()
@@ -1077,13 +1076,13 @@ class PauseRequests(Base):
         last = out.strip().splitlines()[-1]
         self.assertTrue(last.startswith("PAUSE: "), out)
         self.assertIn(f"`pause {self.d.resolve().as_posix()}`", last)
-        before = (cd / "state.json").read_text()
+        before = json.dumps(tempo_state.read(cd))
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "pause", str(cd)], capture_output=True,
                            text=True, env=self.env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"`pause {self.d.resolve().as_posix()}`", r.stderr)
         self.assertNotIn("PAUSED:", r.stdout)
-        self.assertEqual((cd / "state.json").read_text(), before)
+        self.assertEqual(json.dumps(tempo_state.read(cd)), before)
         self.assertIn("PAUSED:", self.pause())
 
     def folder(self, repo, *args, parent=None):
@@ -1159,7 +1158,7 @@ class PauseRequests(Base):
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "start", "--task", str(d), "--label", "svc",
                             "--", "sleep 60"], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        row = json.loads((d / "procs.json").read_text())
+        row = tempo_state.procs(d)
         pid = (row if isinstance(row, list) else row["procs"])[0]["pid"]
         self.addCleanup(lambda: tempo_os.alive(pid) and tempo_os.kill(pid, force=True, group=True))
         return pid
@@ -1189,7 +1188,7 @@ class PauseRequests(Base):
         self.assertTrue(tree.is_dir())
         st = self.json()
         self.assertEqual((st["status"], st["paused"]["pause"], st["paused"]["by"]), ("RUNNING", 100.5, "you"))
-        self.assertIn("Paused:", (self.d / "state.md").read_text())
+        self.assertIn("Paused:", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--status", "ABORTED")
         self.assertNotIn("paused", self.json())
 
@@ -1330,7 +1329,7 @@ class MachineCapFull(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.d = self.d.parent / "AV-1"
         self.init()
-        self.assertTrue((self.d / "state.json").is_file())
+        self.assertIsNotNone(tempo_state.read(self.d))
 
 
 class Claim(Base):
@@ -1342,9 +1341,7 @@ class Claim(Base):
                               capture_output=True, text=True, env=env)
 
     def left_claim(self, owner):
-        f = self.d.parent / "AV-1"
-        f.mkdir(parents=True)
-        (f / ".claim").write_text(json.dumps({"claimed": "2026-11-30 09:00", "pid": 1, "owner": owner}) + "\n")
+        f = state_seed.seed_claim(self.d.parent, "AV-1", owner)
         (f / "dupes-ok.txt").write_text("feat/AV-1-old\n")
         return f
 
@@ -1352,13 +1349,131 @@ class Claim(Base):
         p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
         return p.pid
 
+    def run_claim(self, *args, owner=None, die_at=None):
+        code = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db, tempo_procs\n"
+                # the test itself may run under a Claude session, which would be the owner of every claim
+                "tempo_procs.find_owner = lambda table=None, pid=None: int(os.environ['TEMPO_OWNER'])\n"
+                "tempo_db._at = lambda point: os._exit(9) if point == sys.argv[2] else None\n"
+                "sys.exit(tempo_state.main(['claim', *sys.argv[3:]]))\n")
+        env = {**self.env, **({"TEMPO_OWNER": str(owner)} if owner is not None else {})}
+        return subprocess.run([sys.executable, "-c", code, str(SCRIPTS), die_at or "", str(self.d.parent), *args],
+                              capture_output=True, text=True, env=env)
+
+    def markers(self):
+        return {p.parent.name: p.read_text().strip() for p in self.d.parent.glob("*/.task")}
+
+    def rows(self):
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            return {r["uid"]: r for r in db.all("SELECT * FROM tasks WHERE replaced_at IS NULL")}
+
+    def test_killed_at_each_step(self):
+        """AC-52: the claim of a session that is gone, killed after its row, its folder or its Marker."""
+        for n, point in enumerate(("claim-row", "claim-folder", "claim-marker"), 1):
+            with self.subTest(point):
+                gone = self.dead_pid()
+                r = self.run_claim("--id", f"AV-{n}", owner=gone, die_at=point)
+                self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+                r = self.run_claim("--id", f"AV-{n}", owner=os.getpid())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"TASK: AV-{n}", r.stdout)
+                before = {p.name for p in self.d.parent.iterdir()}
+                r = self.run_claim(owner=gone, die_at=point)
+                self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+                r = self.run_claim(owner=os.getpid())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                free = re.search(r"TASK: (T-\d+)", r.stdout).group(1)
+                self.assertNotIn(free, before)
+                rows = self.rows()
+                for label, uid in self.markers().items():
+                    self.assertEqual(rows[uid]["label"], label)
+                for label in (f"AV-{n}", free):  # the claims that ran to their end
+                    self.assertTrue(rows[self.markers()[label]]["marked_at"], label)
+
+    def test_a_folder_made_between_the_row_and_the_folder_is_passed_over(self):
+        code = ("import sys, pathlib\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "root = pathlib.Path(sys.argv[2])\n"
+                "def at(point):\n"
+                "    if point == 'claim-row' and not (root / 'T-001').exists():\n"
+                "        (root / 'T-001').mkdir()\n"
+                "tempo_db._at = at\n"
+                "print(tempo_state.claim(root)[0])\n")
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.stdout.strip(), "T-002", r.stderr)
+        self.assertEqual([x["label"] for x in self.rows().values()], ["T-002"])
+
+    def test_a_passed_over_number_gives_its_references_back(self):
+        self.init()
+        self.state("child", "S-1", "--folder", self.d.parent / "T-002")
+        code = ("import sys, pathlib\nsys.path.insert(0, sys.argv[1])\nimport tempo_state, tempo_db\n"
+                "root = pathlib.Path(sys.argv[2])\n"
+                "tempo_db._at = lambda p: (root / 'T-002').mkdir() if p == 'claim-row' and not (root / 'T-002').exists() else None\n"
+                "print(tempo_state.claim(root)[0])\n")
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.stdout.strip(), "T-003", r.stderr)
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            value = db.one("SELECT value FROM task_items WHERE kind = 'children'")["value"]
+        self.assertIn("$place", json.loads(value)["folder"])
+
+    def test_a_parents_child_folder_follows_its_claim(self):
+        self.init()
+        child = self.d.parent / "T-002"
+        self.state("child", "S-1", "--folder", child)
+        r = self.run_claim()
+        self.assertIn("TASK: T-002", r.stdout, r.stderr)
+        uid = self.markers()["T-002"]
+        with tempo_db.open_backend(tempo_db.location()).read() as db:
+            value = db.one("SELECT value FROM task_items WHERE kind = 'children'")["value"]
+        self.assertEqual(json.loads(value)["folder"], {"$task": uid})
+
+    def test_a_deleted_folder_can_be_claimed_again(self):
+        r = self.run_claim("--id", "T-001", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.init()
+        old = self.markers()["T-001"]
+        shutil.rmtree(self.d)
+        r = self.run_claim("--id", "T-001", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotEqual(self.markers()["T-001"], old)
+        self.assertIsNone(self.json())
+
+    def test_a_claimed_folder_that_was_deleted_is_free_though_its_session_runs(self):
+        r = self.run_claim("--id", "AV-1", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        shutil.rmtree(self.d.parent / "AV-1")
+        r = self.run_claim("--id", "AV-1", owner=os.getpid())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_folder_an_older_plugin_writes_in_is_no_leftover(self):
+        f = self.left_claim(self.dead_pid())
+        state_seed.mark_imported(self.tmp / "cache")
+        (f / ".claim").write_text('{"owner": 1}')
+        r = self.claim()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertTrue((f / ".claim").exists())
+
     def test_a_claim_whose_session_is_gone_is_taken_over(self):
         f = self.left_claim(self.dead_pid())
         r = self.claim()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("TASK: AV-1", r.stdout)
-        self.assertEqual(sorted(p.name for p in f.iterdir()) , [".claim"])  # the old start's files went with it
-        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])  # nothing left aside
+        self.assertEqual(sorted(p.name for p in f.iterdir()), [tempo_state.MARKER])  # the old start's files went with it
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])  # nothing left aside
+
+    def test_a_takeover_removes_nothing_a_person_put_there(self):
+        for case in ("made again", "a file of its own"):
+            with self.subTest(case):
+                f = state_seed.seed_claim(self.d.parent, "AV-1", self.dead_pid())
+                if case == "made again":
+                    shutil.rmtree(f)
+                    f.mkdir()
+                (f / "notes.md").write_text("mine\n")
+                r = self.claim()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("EXISTS", r.stdout)
+                self.assertEqual((f / "notes.md").read_text(), "mine\n")
+                shutil.rmtree(f)
 
     def test_two_starts_on_one_orphan_take_it_once(self):
         self.left_claim(self.dead_pid())
@@ -1370,7 +1485,7 @@ class Claim(Base):
                 for pause, owner in (("0.5", str(os.getpid())), ("1.0", str(os.getpid())))]  # live owners, as real ones are
         took = sorted(r.communicate()[0].strip() for r in runs)
         self.assertEqual(took, ["False", "True"])
-        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), [".claim.lock", "AV-1"])
+        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])
 
     def test_a_live_unknown_or_started_claim_still_says_exists(self):
         for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):
@@ -1383,6 +1498,237 @@ class Claim(Base):
                 self.assertIn("EXISTS", r.stdout)
                 self.assertTrue((f / "dupes-ok.txt").exists())
                 shutil.rmtree(f)
+
+
+class Show(Base):
+    """AC-31: `show` is how a task is read, and no command writes a state file."""
+
+    def test_no_command_writes_a_state_file(self):
+        root = self.d.parent
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(root)], capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = f"STATE: {self.d.as_posix()}  STAGE: {{}}  STATUS: {{}}"
+        out = self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
+                         "--base-commit", "abc")
+        self.assertEqual(out.splitlines()[0], line.format("TRIAGE", "RUNNING"))
+        self.assertEqual(self.state("set", "--stage", "SPEC").splitlines()[0], line.format("SPEC", "RUNNING"))
+        self.state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual(self.state("wait", "esc-1.md").splitlines()[0], line.format("SPEC", "WAITING-ON-JORGE"))
+        self.state("wait", "--clear")
+        for command in (("log", "SPEC", "spec.md", "PASS"), ("wo", "WO-01", "--status", "BUILDING"), ("tracker",)):
+            self.assertNotRegex(self.state(*command), r"state\.(md|json)|events\.jsonl")
+        shown = self.state("show")
+        for section in ("1 Task", "2 Stage", "3 Stage log", "4 Loop counters", "5 Work orders",
+                        "6 Waiting on Jorge", "7 Next action", "8 Agents in flight", "9 Child tasks"):
+            self.assertIn(f"## {section}", shown)
+        self.assertIn("Current: SPEC", shown)
+        self.assertNotRegex(shown, r"state\.(md|json)")
+        self.assertEqual(json.loads(self.state("show", "--json"))["stage"], "SPEC")
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), [".task", "decisions.md", "tracker.md"])
+        for name in ("decisions.md", "tracker.md"):
+            self.assertNotRegex((self.d / name).read_text(), r"state\.(md|json)")
+
+    def test_a_folder_with_no_task_is_said_so(self):
+        self.d.mkdir(parents=True)
+        r = subprocess.run(self.cmd("show"), capture_output=True, text=True, env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr.strip(), f"tempo_state: {self.d} is not a task")
+        self.assertEqual(list(self.d.iterdir()), [])
+
+    def test_a_wait_on_state_md_is_one_on_task_md(self):
+        self.init()
+        self.state("wait", "state.md")
+        self.assertEqual(self.json()["waiting"], "task.md")
+
+    def test_adopt_is_gone(self):
+        self.d.mkdir(parents=True)
+        r = subprocess.run(self.cmd("adopt"), capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+
+class InProcess(Base):
+    """Commands of tempo_state.py in this process, so that a test can put something between two of their steps."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.dict(os.environ, {"TEMPO_NOTIFY": "0", "TEMPO_LOCK_DIR": str(self.tmp / "locks")}),
+                  mock.patch.object(tempo_state.tempo_procs, "find_owner", lambda *a, **k: os.getpid())):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def main(self, *args):
+        """(exit code or message, what it printed) of `<args[0]> <task> <args[1:]>`."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = tempo_state.main([args[0], str(self.d), *map(str, args[1:])])
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def meanwhile(self, *command):
+        """`command` runs once, between what the command under test reads first and its change."""
+        real, ran = tempo_state._changed, []
+
+        def changed(*a, **k):
+            if not ran:
+                ran.append(True)
+                self.state(*command)
+            return real(*a, **k)
+
+        return mock.patch.object(tempo_state, "_changed", changed)
+
+    def slow(self, result, *command):
+        """A slow call that says `result`, and during its first run lets `command` through. Its calls are listed."""
+        calls = []
+
+        def call(*a, **k):
+            calls.append(a)
+            if len(calls) == 1:
+                self.state(*command)
+            return result
+
+        return calls, call
+
+
+class BusyAfterTheCommit(InProcess):
+    """AC-4: a command that exits 5 as busy changed nothing, so nothing it needs is written after its commit."""
+
+    @contextlib.contextmanager
+    def busy_from(self, name, owner=tempo_state):
+        """The store takes no write once `owner.name`, a step after the commit, is reached."""
+        real, write, reached = getattr(owner, name), tempo_db.SqliteBackend.write, []
+
+        def step(*a, **k):
+            reached.append(True)
+            return real(*a, **k)
+
+        def taken(backend):
+            if reached:
+                raise tempo_state.StoreError("the TEMPO database is busy")
+            return write(backend)
+
+        with mock.patch.object(owner, name, step), mock.patch.object(tempo_db.SqliteBackend, "write", taken):
+            yield
+
+    def linked(self, folder):
+        return [s["pid"] for s in tempo_state.sessions() if str(folder) in s["dirs"]]
+
+    def test_a_claim_that_is_made_is_said(self):
+        for n, args in enumerate((["--id", "AV-1"], []), 1):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                with self.busy_from("_write_marker"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = tempo_state.main(["claim", str(self.d.parent), *args])
+                self.assertEqual(code, 0, out.getvalue())
+                folder = self.d.parent / re.search(r"TASK: (\S+)", out.getvalue()).group(1)
+                self.assertEqual(self.linked(folder), [os.getpid()])
+
+    def test_a_task_that_is_made_is_said(self):
+        with self.busy_from("_write_marker"):
+            code, out = self.main("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch",
+                                  "main", "--base-commit", "abc")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.linked(self.d), [os.getpid()])
+
+
+class Children(InProcess):
+    def setUp(self):
+        super().setUp()
+        self.init()
+        self.repo = self.tmp / "other"
+        self.child = self.repo / ".tempo" / "T-002"
+        state_seed.seed_task(self.child.parent, self.child.name, {"stage": "TRIAGE", "status": "RUNNING"})
+        self.state("child", "S-1", "--folder", self.child)
+
+    def test_a_newer_reading_of_a_child_is_never_overwritten(self):
+        real, ran = tempo_state._changed, []
+
+        def changed(*a, **k):  # between the first reads and the change: the child moves, another `tracker` sees it
+            if not ran:
+                ran.append(True)
+                state_seed.set_status(self.child, "WAITING-ON-JORGE")
+                self.state("tracker")
+            return real(*a, **k)
+
+        for command in (("tracker",), ("child", "S-1", "--folder", self.child)):
+            with self.subTest(command[0]):
+                ran.clear()
+                state_seed.set_status(self.child, "RUNNING")
+                with mock.patch.object(tempo_state, "_changed", changed):
+                    code, out = self.main(*command)
+                self.assertEqual(code, 0, out)
+                if command[0] == "tracker":
+                    self.assertEqual(self.json()["children"]["S-1"]["status"], "WAITING-ON-JORGE")
+                    self.assertIn("| WAITING-ON-JORGE |", (self.d / "tracker.md").read_text())
+
+    def test_a_child_whose_checkout_moved_keeps_what_the_parent_has_and_no_git_runs(self):
+        self.state("tracker")
+        state_seed.set_status(self.child, "WAITING-ON-JORGE")
+        self.repo.rename(self.tmp / "moved")
+        real, inside = tempo_state._changed, []
+
+        def changed(*a, **k):
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("a subprocess in the change")):
+                inside.append(True)
+                return real(*a, **k)
+
+        with mock.patch.object(tempo_state, "_changed", changed):
+            code, out = self.main("tracker")
+        self.assertEqual((code, inside), (0, [True]), out)
+        self.assertEqual(self.json()["children"]["S-1"]["status"], "RUNNING")
+
+
+class Meanwhile(InProcess):
+    """What came in while a command read what it needs makes it read again (AC-3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.init()
+
+    def test_prs_are_read_again(self):
+        self.state("pr", "add", "https://github.com/o/r/pull/1")
+        import tempo_ci
+        calls, snapshot = self.slow({"prs": {}}, "wo", "WO-01", "--status", "BUILDING")
+        with mock.patch.object(tempo_ci, "snapshot", snapshot):
+            self.main("pr", "refresh")
+        self.assertEqual(len(calls), 2)
+
+    def test_the_audit_of_an_accept_is_read_again(self):
+        audit = ("FAIL", [], ["a.py"], [], {"a.py": ("BOOKKEEPING", "why")})
+        calls, review_audit = self.slow(audit, "wo", "WO-01", "--status", "BUILDING")
+        with mock.patch.object(tempo_state, "review_audit", review_audit), \
+                mock.patch.object(tempo_state, "autopilot_verdict", return_value="ACCEPTABLE"), \
+                mock.patch.object(tempo_state, "git", return_value="a" * 40), \
+                mock.patch.object(tempo_state, "order_check_on", return_value=False):
+            code, out = self.main("decide", "SMALL-ASK", "--from", tempo_state.AUTO_ACCEPT_FROM, "--accept-audit", "6",
+                                  "--hash", "a" * 40, "--question", "q", "--choice", "c", "--why", "w")
+        self.assertEqual((code, len(calls)), (0, 2), out)
+
+    def test_a_ticket_sync_that_came_due_is_asked(self):
+        self.state("set", "--stage", "REVIEW")
+        with mock.patch.object(tempo_state.tempo_procs, "cfg", return_value="SYNC: DUE start"), \
+                self.meanwhile("set", "--stage", "HANDOFF"):
+            code, out = self.main("set", "--stage", "BUILD")
+        self.assertIn("the ticket sync `start` has not run", str(code))
+        self.assertEqual(self.json()["stage"], "HANDOFF")
+
+    def test_an_agent_started_meanwhile_stops_a_pause(self):
+        import tempo_fleet
+        self.state("set", "--next", "the next step")
+        with mock.patch.object(tempo_state, "pause_request", return_value=("K-1", {"at": 1.0, "by": "you"}, {})), \
+                self.meanwhile("agent", "start", "a1", "--label", "scout", "--output", "explore/a.md"):
+            code, out = self.main("pause")
+        self.assertEqual(code, 1, out)
+        self.assertIn("agents still in flight: scout", out)
+        self.assertNotIn("paused", self.json())
+
+    def test_a_command_gives_up_after_the_last_try(self):
+        with mock.patch.object(tempo_state, "_changed", side_effect=tempo_state.ChangedMeanwhile("x")) as changed:
+            code, out = self.main("set", "--next", "never")
+        self.assertEqual((code, changed.call_count), (5, tempo_state.TRIES))
+        self.assertIn("the task changed each time this command read what it needs", out)
 
 
 def _config_runs():
@@ -1450,9 +1796,9 @@ class TicketSync(Base):
         self.assertNotIn("synced", self.json())  # --check records nothing
         out = self.sync("--task", str(self.d))
         self.assertIn("WARN: POD-7 not synced: atlassian-multi is not installed", out)  # it ran: a WARN never stops the task
-        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}/state.json", out)
+        self.assertIn(f"RECORDED: start sync in {self.d.as_posix()}\n", out)
         self.assertIn("atlassian-multi is not installed", self.json()["synced"]["start"]["result"])
-        self.assertIn("- Ticket sync: start at ", (self.d / "state.md").read_text())
+        self.assertIn("- Ticket sync: start at ", tempo_state.render(tempo_state.read(self.d)))
         self.state("log", "HANDOFF", "wo-01.md", "PASS", "--to", "BUILD")
         self.assertEqual(self.json()["stage"], "BUILD")
 
@@ -1509,7 +1855,7 @@ class SeveralPrs(Base):
         self.assertEqual(s["pr"], self.MAIN)
         self.assertEqual([(e["url"], e["repo"], e["number"], e["base"], e["state"]) for e in s["prs"]],
                          [(self.MAIN, "o/app", 7, "main", "OPEN")])
-        self.assertIn(f"Pull request: {self.MAIN}", (self.d / "state.md").read_text())
+        self.assertIn(f"Pull request: {self.MAIN}", tempo_state.render(tempo_state.read(self.d)))
         self.state("set", "--pr", self.MAIN)  # again: no second entry
         self.assertEqual(len(self.json()["prs"]), 1)
         new = "https://github.com/o/app/pull/9"  # a renamed branch: the new PR replaces the main one
@@ -1528,7 +1874,7 @@ class SeveralPrs(Base):
         lib = s["prs"][1]
         self.assertEqual((lib["repo"], lib["number"], lib["base"], lib["checkout"], lib["key"]), ("o/lib", 3, "release", "/work/lib", "o-lib-3"))
         self.assertEqual(s["prs"][2]["depends_on"], [self.LIB])
-        md = (self.d / "state.md").read_text()
+        md = tempo_state.render(tempo_state.read(self.d))
         self.assertIn(f"Pull request (also): {self.LIB} | repo o/lib | base release | OPEN", md)
         self.assertIn(f"Follow-up F-1 [OPEN] after {self.LIB} merges: move the lib pin", md)
         listed = self.state("pr", "list")
@@ -1555,18 +1901,18 @@ class SeveralPrs(Base):
         self.state("pr", "add", "https://github.com/o/app/pull/8")
         self.state("pr", "closed", "https://github.com/o/app/pull/8")
         (stub / "view-3.json").write_text(json.dumps({"state": "MERGED", "url": self.LIB}))
-        events = len((self.d / "events.jsonl").read_text().splitlines())
+        events = len(tempo_state.events(self.d))
         out = self.state("pr", "refresh")
         self.assertIn(f"UNVERIFIED: {self.MAIN}: gh pr view: HTTP 502: bad gateway", out)
         self.assertIn(f"REFRESH: {self.LIB} OPEN -> MERGED", out)
         self.assertIn("READY: F-1 after " + self.LIB + " merges: move the pin", out)
         self.assertEqual([e["state"] for e in self.json()["prs"]], ["OPEN", "MERGED", "CLOSED"])
         self.assertNotIn("pull/8", (stub / "calls.txt").read_text())  # a PR recorded closed is never asked about
-        self.assertEqual(len((self.d / "events.jsonl").read_text().splitlines()), events + 1)
+        self.assertEqual(len(tempo_state.events(self.d)), events + 1)
         (stub / "view-7.json").write_text(json.dumps({"state": "OPEN", "url": self.MAIN}))
-        before = (self.d / "state.json").read_text()
+        before = json.dumps(tempo_state.read(self.d))
         self.assertIn(f"REFRESH: {self.MAIN} OPEN (unchanged)", self.state("pr", "refresh"))
-        self.assertEqual((self.d / "state.json").read_text(), before)  # nothing changed: nothing written
+        self.assertEqual(json.dumps(tempo_state.read(self.d)), before)  # nothing changed: nothing written
 
     def test_the_main_pr_is_flagged_so_the_order_of_set_and_add_never_matters(self):
         # issue 170 review: `pr add` on an empty list, then `set --pr`, renamed the extra PR into the main one
@@ -1577,8 +1923,8 @@ class SeveralPrs(Base):
         self.assertEqual(s["pr"], self.MAIN)
         self.assertEqual(sorted((e["url"], e["main"]) for e in s["prs"]), sorted([(self.MAIN, True), (self.LIB, False)]))
         self.assertEqual([e["base"] for e in s["prs"] if e["url"] == self.LIB], ["release"])
-        self.assertIn(f"Pull request: {self.MAIN}", (self.d / "state.md").read_text())
-        self.assertIn(f"Pull request (also): {self.LIB}", (self.d / "state.md").read_text())
+        self.assertIn(f"Pull request: {self.MAIN}", tempo_state.render(tempo_state.read(self.d)))
+        self.assertIn(f"Pull request (also): {self.LIB}", tempo_state.render(tempo_state.read(self.d)))
         self.assertTrue(self.state("pr", "list").splitlines()[0].startswith(f"PR: {self.MAIN}  MAIN: yes"))
         self.state("set", "--pr", "7")  # a bare number or #7 names the same main PR: no rename, no second entry
         self.state("set", "--pr", "#7")
@@ -1593,8 +1939,8 @@ class SeveralPrs(Base):
     def test_a_pr_added_before_any_set_pr_still_counts_as_the_tasks_pr(self):
         self.init()
         self.state("pr", "add", self.LIB)
-        self.assertIn(f"Pull request: {self.LIB}", (self.d / "state.md").read_text())
-        self.assertNotIn("Pull request (also)", (self.d / "state.md").read_text())
+        self.assertIn(f"Pull request: {self.LIB}", tempo_state.render(tempo_state.read(self.d)))
+        self.assertNotIn("Pull request (also)", tempo_state.render(tempo_state.read(self.d)))
 
     def test_a_followup_is_ready_once_its_pr_merged_and_blocks_done_until_then(self):
         self.init()
@@ -1625,7 +1971,7 @@ class SeveralPrs(Base):
         self.state("set", "--stage", "DONE", "--leave-open")
         self.assertEqual(self.json()["followups"][0]["status"], "OPEN")  # the task ended with it named
         self.state("followup", "drop", "F-1", "--why", "Jorge moved the pin by hand")
-        self.assertIn("(dropped: Jorge moved the pin by hand)", (self.d / "state.md").read_text())
+        self.assertIn("(dropped: Jorge moved the pin by hand)", tempo_state.render(tempo_state.read(self.d)))
 
     def test_a_state_from_before_several_prs_reads_as_a_one_entry_list(self):
         self.d.mkdir(parents=True)
@@ -1803,7 +2149,7 @@ Inputs: review files · Issued by: {by}
         self.assertIn("REVIEWS: OK", self.audit())
         self.reviewer("r1", "spec", aid="made-up", known=False)  # an id never seen is still unknown
         self.assertIn("REVIEWS: OK", self.audit())  # any one writer seen is enough, as before
-        st = json.loads((self.d / "state.json").read_text())
+        st = tempo_state.read(self.d)
         self.assertEqual(st["agents_seen"], ["acorrectnessr1", "aspecr1"])
 
     def test_a_reviewer_start_needs_its_review_file_as_output(self):
@@ -1969,16 +2315,16 @@ Inputs: review files · Issued by: {by}
 
     def test_record_keeps_the_audit_for_the_dashboard_and_an_accept_passes_that_head_only(self):
         self.full_round(1, lenses=("correctness",))
-        before = (self.d / "state.json").read_text()
+        before = json.dumps(tempo_state.read(self.d))
         self.audit(code=1)
-        self.assertEqual((self.d / "state.json").read_text(), before)  # read-only without --record
+        self.assertEqual(json.dumps(tempo_state.read(self.d)), before)  # read-only without --record
         out = self.audit("--record", code=1)
         self.assertIn("STATE:", out)
         a = self.json()["review_audit"]
         self.assertEqual((a["result"], a["missing"], a["head"]), ("FAIL", ["r1 spec (no review file)"], self.head))
-        ev = [json.loads(x) for x in (self.d / "events.jsonl").read_text().splitlines()]
+        ev = tempo_state.events(self.d)
         self.assertEqual([(e["result"], e["missing"]) for e in ev if e["ev"] == "reviews"], [("FAIL", ["r1 spec (no review file)"])])
-        self.assertIn("- Review audit: FAIL at", (self.d / "state.md").read_text())
+        self.assertIn("- Review audit: FAIL at", tempo_state.render(tempo_state.read(self.d)))
         self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted: ship without the spec lens")
         self.assertIn(f"| check 6 | head {self.head} |", (self.d / "decisions.md").read_text())
         out = self.audit()
@@ -2337,7 +2683,7 @@ class DropTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0], f"DROPPED: {self.d.as_posix()}  WHY: done in PR #9")
-        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}/state.md"), lines)
+        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}  STAGE: "), lines)
         s = self.json()
         self.assertEqual((s["status"], s["stage"]), ("DROPPED", "SPEC"))
         self.assertEqual(before["stage"], "SPEC")
@@ -2353,9 +2699,9 @@ class DropTest(Base):
         f1, f2 = s["followups"]
         self.assertEqual((f1["status"], f1["why"]), ("DROPPED", "task dropped: done in PR #9"))
         self.assertEqual(f2["status"], "DONE")
-        last = json.loads((self.d / "events.jsonl").read_text().splitlines()[-1])
+        last = tempo_state.events(self.d)[-1]
         self.assertEqual((last["ev"], last["why"], last["state"]), ("drop", "done in PR #9", "SPEC/DROPPED"))
-        md = (self.d / "state.md").read_text()
+        md = tempo_state.render(tempo_state.read(self.d))
         self.assertIn("- Status: DROPPED\n- Dropped: done in PR #9", md)
         self.state("show")  # renders
 
@@ -2366,7 +2712,7 @@ class DropTest(Base):
 
     def test_drop_refusals(self):
         self.init()
-        raw = lambda: (self.d / "state.json").read_bytes()
+        raw = lambda: json.dumps(tempo_state.read(self.d))
         before = raw()
         for args, why in ((("--why", ""), "no --why"), ((), "no --why"),
                           (("--why", "x", "--expect", "WAITING-ON-JORGE"), "status changed to RUNNING")):
@@ -2402,20 +2748,20 @@ class DropTest(Base):
         self.assertEqual(f1["status"], "OPEN")
         self.assertNotIn("why", f1)
         self.assertEqual(f2["status"], "DONE")
-        last = json.loads((self.d / "events.jsonl").read_text().splitlines()[-1])
+        last = tempo_state.events(self.d)[-1]
         self.assertEqual((last["ev"], last["why"]), ("revive", "gone"))
-        self.assertNotIn("Dropped:", (self.d / "state.md").read_text())
+        self.assertNotIn("Dropped:", tempo_state.render(tempo_state.read(self.d)))
 
     def test_set_on_a_dropped_task_needs_the_revive(self):
         self.waiting_task()
         self.run_drop("--why", "gone")
         for args in (("--stage", "DONE"), ("--status", "DONE"), ("--status", "FAILED"), ("--status", "ABORTED"),
                      ("--status", "WAITING-ON-JORGE"), ("--next", "x")):
-            before = (self.d / "state.json").read_bytes()
+            before = json.dumps(tempo_state.read(self.d))
             r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("set --status RUNNING", r.stderr)
-            self.assertEqual((self.d / "state.json").read_bytes(), before)
+            self.assertEqual(json.dumps(tempo_state.read(self.d)), before)
         self.assertEqual(self.json()["status"], "DROPPED")
 
     def test_revive_keeps_a_followup_done_meanwhile(self):
@@ -2429,8 +2775,7 @@ class DropTest(Base):
         import tempo_state
         with mock.patch.object(tempo_state, "start_notifier") as notifier, \
                 mock.patch.object(tempo_state, "teardown") as teardown, \
-                mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(tempo_state.tempo_procs, "SESSIONS", self.tmp / "cache" / "sessions"):
+                mock.patch.dict(os.environ, self.env):
             code = tempo_state.main(["drop", str(self.d), *args])
         return code, notifier, teardown
 
@@ -2483,7 +2828,7 @@ class DropTest(Base):
         self.addCleanup(stub.wait)  # cleanups run last first: kill, then wait
         self.addCleanup(stub.kill)
         self.session_file(stub.pid, self.d)
-        raw = (self.d / "state.json").read_bytes()
+        raw = json.dumps(tempo_state.read(self.d))
         tp = tempo_state.tempo_procs
 
         def is_claude(pid, table):
@@ -2492,7 +2837,7 @@ class DropTest(Base):
         with mock.patch.object(tp, "is_claude", is_claude), mock.patch.object(tp, "find_owner", return_value=0):
             code, _, _ = self.run_main("--why", "x")
             self.assertEqual(code, 1)  # a live session lists the folder
-            self.assertEqual((self.d / "state.json").read_bytes(), raw)
+            self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
             with mock.patch.object(tp, "find_owner", return_value=stub.pid):
                 code, _, _ = self.run_main("--why", "x")  # the caller's own session
             self.assertEqual(code, 0)
@@ -2502,13 +2847,13 @@ class DropTest(Base):
         import tempo_state
         self.waiting_task()
         self.assertEqual(self.run_drop("--why", "gone").returncode, 0)
-        raw = (self.d / "state.json").read_bytes()
+        raw = json.dumps(tempo_state.read(self.d))
         for args in (("spec.md",), ("--clear",)):
             with mock.patch.object(tempo_state, "start_notifier") as notifier:
                 r = subprocess.run(self.cmd("wait", *args), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("set --status RUNNING", r.stderr)
-            self.assertEqual((self.d / "state.json").read_bytes(), raw)
+            self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
             notifier.assert_not_called()
         for args in (("spec.md",), ("--clear",)):  # in process too: the notifier is the one patched here
             with mock.patch.object(tempo_state, "start_notifier") as notifier, mock.patch.dict(os.environ, self.env):
@@ -2516,7 +2861,7 @@ class DropTest(Base):
                     tempo_state.main(["wait", str(self.d), *args])
             self.assertIn("set --status RUNNING", str(e.exception.code))
             notifier.assert_not_called()
-        self.assertEqual((self.d / "state.json").read_bytes(), raw)
+        self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
         self.state("set", "--status", "RUNNING")
         s = self.json()
         self.assertNotIn("dropped", s)
@@ -2548,7 +2893,7 @@ class DropTest(Base):
         child = kids["api"]
         stub = self.live_stub(child)  # lists only the child
         tp = tempo_state.tempo_procs
-        files = lambda: ((self.d / "state.json").read_bytes(), (child / "state.json").read_bytes())
+        files = lambda: (json.dumps(tempo_state.read(self.d)), json.dumps(tempo_state.read(child)))
         before = files()
         with mock.patch.object(tp, "is_claude", lambda pid, table: pid == stub.pid), mock.patch.object(tp, "find_owner", return_value=0):
             for guards in ((), ("session running",), ("session running (pid 1)",), ("child nosuch: session running",)):
@@ -2570,11 +2915,11 @@ class DropTest(Base):
             stub_api = self.live_stub(kids["api"])
             stub_other = self.live_stub(*others)
             live = {stub_api.pid, stub_other.pid}
-            raw = (self.d / "state.json").read_bytes()
+            raw = json.dumps(tempo_state.read(self.d))
             with mock.patch.object(tp, "is_claude", lambda pid, table: pid in live), mock.patch.object(tp, "find_owner", return_value=0):
                 code, _, teardown = self.run_main("--why", "x", "--guard", "child api: session running")
                 self.assertEqual(code, 1, others)  # the second live folder has no guard of its own
-                self.assertEqual((self.d / "state.json").read_bytes(), raw)
+                self.assertEqual(json.dumps(tempo_state.read(self.d)), raw)
                 teardown.assert_not_called()
                 code, _, teardown = self.run_main("--why", "x", *[x for g in guards for x in ("--guard", g)])
                 self.assertEqual(code, 0, guards)
@@ -2658,7 +3003,7 @@ class ReportFlows(Base):
         self.state("set", "--stage", "SPEC", code=1)
         self.state("log", "INVESTIGATE", "investigation.md", "PASS")
         self.state("set", "--stage", "DONE")
-        self.assertIn("Flow: INV", (self.d / "state.md").read_text())
+        self.assertIn("Flow: INV", tempo_state.render(tempo_state.read(self.d)))
 
     def test_inv_keeps_the_base_commit_it_was_read_at(self):
         self.init_flow("INV")
@@ -2676,7 +3021,7 @@ class ReportFlows(Base):
             r = subprocess.run(self.cmd("init", "--task", "Q", "--flow", "QA", "--title", "t", "--base-branch", "main",
                                         "--base-commit", "abc", *extra), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, extra)
-            self.assertFalse((self.d / "state.json").exists())
+            self.assertIsNone(tempo_state.read(self.d))
 
 
 class RunOptions(Base):
@@ -2687,13 +3032,13 @@ class RunOptions(Base):
                    "--base-commit", "abc", "--pr-base", "feat/AV-1", "--draft", "--from", "INV-AV-1")
         s = self.json()
         self.assertEqual((s["base_branch"], s["pr_base"], s["draft"], s["from"]), ("feat/AV-1", "feat/AV-1", True, "INV-AV-1"))
-        md = (self.d / "state.md").read_text()
+        md = tempo_state.render(tempo_state.read(self.d))
         for line in ("- Base branch: feat/AV-1 at abc", "- PR base: feat/AV-1", "- Draft PR: yes", "- From: INV-AV-1"):
             self.assertIn(line, md)
 
     def test_a_plain_task_shows_none_of_them(self):
         self.init()
-        s, md = self.json(), (self.d / "state.md").read_text()
+        s, md = self.json(), tempo_state.render(tempo_state.read(self.d))
         self.assertFalse({"pr_base", "draft", "from"} & set(s))
         self.assertNotIn("PR base:", md)
         self.assertNotIn("Draft PR:", md)
@@ -2747,7 +3092,7 @@ class RunOptions(Base):
                                         "--base-commit", "abc", "--draft", *extra), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, extra)
             self.assertIn("not for a workspace task", r.stderr)
-            self.assertFalse((self.d / "state.json").exists())
+            self.assertIsNone(tempo_state.read(self.d))
         self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "t", "--base-branch", "main",
                    "--base-commit", "abc", "--parent", "../W-1")
         self.state("set", "--draft", "on", code=1)
@@ -2756,4 +3101,4 @@ class RunOptions(Base):
     def test_set_records_an_investigation_taken_later(self):
         self.init()
         self.state("set", "--from", "INV-AV-1")
-        self.assertIn("- From: INV-AV-1", (self.d / "state.md").read_text())
+        self.assertIn("- From: INV-AV-1", tempo_state.render(tempo_state.read(self.d)))

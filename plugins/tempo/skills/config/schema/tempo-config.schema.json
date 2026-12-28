@@ -896,7 +896,7 @@
         "db": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Where the database for TEMPO's control state lies: one per machine.",
+          "description": "Where TEMPO keeps its control state: one database per machine.",
           "properties": {
             "backend": {
               "enum": ["sqlite"],

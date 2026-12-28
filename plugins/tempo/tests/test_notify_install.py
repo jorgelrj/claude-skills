@@ -24,6 +24,8 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_notify as N  # noqa: E402
 import tempo_notify_install as I  # noqa: E402
 import tempo_procs  # noqa: E402
@@ -41,6 +43,7 @@ def script(path, body):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-install-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home, self.cache, self.bin = self.tmp / "home", self.tmp / "cache", self.tmp / "bin"
         self.repo = self.tmp / "repo"
@@ -74,6 +77,53 @@ class Base(unittest.TestCase):
 
     def shim(self):
         return self.cache / "notify" / "tick.py"
+
+
+class FixedPython(Base):
+    """An install that starts on an affected Python leaves the job and runner.json a fixed one."""
+
+    def test_the_job_can_run_with_uv_or_a_python_that_has_the_packages(self):
+        for how, has, ok in ((["uv", "run", "--quiet"], False, True), (["/a/python"], True, True),
+                             (["/a/python"], False, False)):
+            with self.subTest(how=how, has=has), mock.patch.object(tempo_procs, "config_python", return_value=how), \
+                    mock.patch.object(tempo_procs, "has_packages", return_value=has):
+                said = I.interpreter_problem()
+                self.assertEqual(said is None, ok, said)
+
+    @unittest.skipIf(os.name == "nt", "shell scripts as interpreters")
+    def test_the_job_s_own_path_decides(self):
+        """The job puts the folder of its interpreter before the installer's PATH, but for its first entry."""
+        self.uv.unlink()
+        first, good, own = (self.tmp / n for n in ("first", "good", "own"))
+        for folder in (first, good, own):
+            folder.mkdir()
+        script(good / "python3", "exit 0\n")
+        script(own / "python3", "exit 1\n")
+        script(own / "py", "exit 1\n")
+        env = {**self.env, "PATH": os.pathsep.join([str(first), str(good), "/usr/bin", "/bin"])}
+        with mock.patch.object(sys, "executable", str(own / "py")), mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(tempo_procs.config_python(), [str(good / "python3")])  # the installer would have it
+            self.assertIn("cannot install", I.interpreter_problem() or "")
+
+    @unittest.skipIf(os.name == "nt", "a link as the other Python")
+    def test_the_job_and_the_runner_name_the_fixed_python(self):
+        fixed = self.tmp / "fixed" / "python3"
+        fixed.parent.mkdir()
+        fixed.symlink_to(os.path.realpath(sys.executable))
+        site = self.tmp / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            "import sqlite3, sys\n"
+            f"if not sys.executable.startswith({str(fixed.parent)!r}):\n"
+            "    sqlite3.sqlite_version_info, sqlite3.sqlite_version = (3, 51, 0), '3.51.0'\n")
+        machine = self.tmp / "machine"
+        machine.mkdir()
+        (machine / "python.json").write_text(json.dumps({"path": str(fixed), "sqlite": "x"}))
+        r = self.cli("install", "--scheduler", "launchd",
+                     env={"PYTHONPATH": str(site), "TEMPO_MACHINE_FILE": str(machine / "machine.json")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(plistlib.loads(self.plist().read_bytes())["ProgramArguments"], [str(fixed), str(self.shim())])
+        self.assertEqual(json.loads((self.cache / "notify" / "runner.json").read_text())["python"], str(fixed))
 
 
 class Launchd(Base):
@@ -190,6 +240,7 @@ class Launchd(Base):
 
     def test_refuses_without_uv_or_yaml(self):
         (self.bin / "uv").unlink()
+        script(self.bin / "python3", 'exit 1\n')  # first on PATH: a python3 of this machine may have the packages
         broken = self.tmp / "py"
         script(broken, 'exit 1\n')
         with mock.patch.object(sys, "executable", str(broken)), mock.patch.dict(os.environ, self.env, clear=True), \
@@ -241,6 +292,17 @@ class Launchd(Base):
         self.assertNotIn("WARN: notify.", r.stdout)
 
 
+class BakedEnv(Base):
+    def test_the_job_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.cache), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        r = self.cli("install", "--scheduler", "launchd", env=kept)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = plistlib.loads(self.plist().read_bytes())["EnvironmentVariables"]
+        self.assertEqual({k: e.get(k) for k in kept}, kept)
+
+
 class Destinations(Base):
     def project(self, name, dest=None):
         d = self.tmp / name
@@ -251,8 +313,8 @@ class Destinations(Base):
         return d
 
     def register(self, key, folder):
-        (self.cache / "tasks").mkdir(parents=True, exist_ok=True)
-        (self.cache / "tasks" / f"{key}.json").write_text(json.dumps({"dir": str(folder)}))
+        """A task `key` inside `folder`, so that the project of `folder` is one TEMPO knows."""
+        state_seed.seed_task(folder, key, {"status": "RUNNING"}, cache=self.cache)
 
     def write(self, text):
         self.notify_file.write_text(text)
@@ -722,6 +784,40 @@ class Shim(Base):
         self.assertRegex(log, r"^\d{4}-\d\d-\d\d \d\d:\d\d runner: \S+ missing$")
 
 
+class Waiting(Base):
+    """While old files of a group the tick reads wait, the scheduled job stays with the older notifier."""
+
+    def old_wait(self):
+        path = self.cache / "notify" / "waits" / "abc.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    def runner(self):
+        return self.cache / "notify" / "runner.json"
+
+    def test_a_tick_writes_one_line_imports_nothing_and_exits_0(self):
+        self.old_wait()
+        r = self.cli("tick")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (line,) = (self.cache / "notify" / "tick.log").read_text().splitlines()
+        self.assertRegex(line, r"^\d{4}-\d\d-\d\d \d\d:\d\d tick: NOT IMPORTED: notify, 1 old files: run .* db import-files$")
+        self.assertTrue((self.cache / "notify" / "waits" / "abc.json").is_file())
+
+    def test_the_runner_record_stays_with_the_older_notifier(self):
+        self.old_wait()
+        self.runner().write_text(json.dumps({"script": "/old/v1/tempo_notify.py", "python": "/old/python"}))
+        self.cli("tick")
+        self.assertEqual(json.loads(self.runner().read_text())["script"], "/old/v1/tempo_notify.py")
+
+    def test_list_preview_and_dismiss_exit_4(self):
+        self.old_wait()
+        for args in (("list",), ("list", "--json"), ("preview", "T-QA"), ("dismiss", "T-QA")):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual((r.returncode, r.stdout), (4, ""), r.stderr)
+                self.assertIn("NOT IMPORTED: notify, 1 old files", r.stderr)
+
+
 class Secrets(Base):
     def test_no_secret_in_job_files_or_output(self):
         self.notify_file.write_text("pushover:\n  user_key: uQA\n  app_token: aQA\nslack:\n  webhook_url: https://hooks.example/B0/QA\n")
@@ -759,10 +855,9 @@ class Secrets(Base):
 
 class Status(Base):
     def test_status_shows_failed_cancels(self):
-        w = self.cache / "notify" / "waits"
-        w.mkdir(parents=True)
-        (w / "t.json").write_text(json.dumps({"task": "T-QA", "cancels": [
-            {"seq": 2, "state": "failed", "reason": "HTTP 500"}, {"seq": 3, "state": "done"}]}))
+        d = state_seed.seed_task(self.repo / ".tempo", "T-QA", tempo_state.new_state("T-QA", "FEATURE", "t", "main", "abc"))
+        state_seed.seed_record("wait", str(d), {"task": "T-QA", "dir": str(d), "cancels": [
+            {"seq": 2, "state": "failed", "reason": "HTTP 500"}, {"seq": 3, "state": "done"}]})
         r = self.cli("status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("T-QA seq 2: cancel failed: HTTP 500 — acknowledge it in the Pushover app", r.stdout)

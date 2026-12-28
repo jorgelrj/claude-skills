@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 
@@ -75,6 +78,7 @@ class Denied(unittest.TestCase):
 class Hook(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-write-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "4242"}
 
@@ -90,8 +94,7 @@ class Hook(unittest.TestCase):
         src = self.tmp / "repo" / "src" / "app.py"
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], self.env)
         out = json.loads(self.hook("tempo:reviewer", src))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
@@ -100,17 +103,28 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.hook("tempo:reviewer", task / "review" / "security-r1.md"), "")
         self.assertEqual(self.hook("tempo:builder", src), "")
         self.assertEqual(self.hook(None, src), "")  # the main session
-        (task / "state.json").write_text(json.dumps({"status": "DONE"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "DONE"})
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # the session's task ended
+
+    def test_a_store_that_cannot_be_read_allows_the_write_and_says_so(self):
+        src = self.tmp / "repo" / "src" / "app.py"
+        task = self.tmp / "repo" / ".tempo" / "T-001"
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], self.env)
+        (self.tmp / "cache" / "tempo.db").write_bytes(b"not a database\n" * 300)
+        out = json.loads(self.hook("tempo:reviewer", src))
+        self.assertEqual(set(out), {"systemMessage"})
+        self.assertIn("guard is off", out["systemMessage"])
+        self.assertIn("damaged", out["systemMessage"])
+        self.assertEqual(self.hook("tempo:builder", src), "")  # a role with no rule needs no store
 
     def test_dropped_task_not_live(self):
         src = self.tmp / "repo" / "src" / "app.py"
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], self.env)
         self.assertTrue(self.hook("tempo:reviewer", src))  # running: denied
-        (task / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        state_seed.seed_task(task.parent, task.name, {"status": "DROPPED", "dropped": {"why": "x"}})
         self.assertEqual(self.hook("tempo:reviewer", src), "")  # dropped: not live
 
 

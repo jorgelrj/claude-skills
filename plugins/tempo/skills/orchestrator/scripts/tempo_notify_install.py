@@ -18,8 +18,8 @@ answers, else cron; anywhere else `install` refuses, writes nothing and prints `
 
 The job runs `<python> <cache>/notify/tick.py`. The shim reads <cache>/notify/runner.json (rewritten by every notifier run), so
 a plugin update does not break the job; it falls back to the path baked at install and logs `runner: <path> missing`.
-The job env holds PATH, HOME and, when set at install, TEMPO_CACHE, TEMPO_NOTIFY_FILE, TEMPO_PUSHOVER_API, TEMPO_SLACK_API and
-TEMPO_NOTIFY_NOW and XDG_CONFIG_HOME. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
+The job env holds PATH, HOME and, when set at install, TEMPO_CACHE, TEMPO_MACHINE_FILE, TEMPO_LOCK_DIR,
+TEMPO_CHECKOUT_STORE, XDG_CONFIG_HOME, TEMPO_NOTIFY_FILE, TEMPO_PUSHOVER_API, TEMPO_SLACK_API and TEMPO_NOTIFY_NOW. Secrets are never copied into it: they must sit in the user notify file (status and install warn otherwise).
 """
 import argparse
 import datetime as dt
@@ -33,6 +33,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_notify_channels as channels  # noqa: E402
 import tempo_procs  # noqa: E402
 
@@ -40,8 +43,8 @@ LABEL = "tempo.notify"
 UNIT = "tempo-notify"
 CRON_MARK = "# tempo-notify"
 SCHEDULERS = ("launchd", "systemd", "cron")
-BAKED_ENV = ("TEMPO_CACHE", "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW",
-             "XDG_CONFIG_HOME")
+BAKED_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME",
+             "TEMPO_NOTIFY_FILE", "TEMPO_PUSHOVER_API", "TEMPO_SLACK_API", "TEMPO_NOTIFY_NOW")
 SECRET_VARS = ("TEMPO_PUSHOVER_USER_KEY", "TEMPO_PUSHOVER_APP_TOKEN", "TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN")
 NO_CRONTAB_CMD = "(exit 127)"
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tempo_notify.py")
@@ -186,13 +189,10 @@ def known_projects():
     """The settings of each project TEMPO knows: the current repo and the project of each registered task folder
     (deduplicated; a folder that is gone is skipped). Returns (settings list, sorted roots of the folders whose settings could not be read)."""
     out, unread, seen_dirs, seen_projects = [], [], set(), set()
-    reg = Path(tempo_procs.HOME_CACHE) / "tasks"
-    dirs = [repo_here()]
-    for f in sorted(reg.glob("*.json")) if reg.is_dir() else []:
-        try:
-            dirs.append(json.loads(f.read_text(encoding="utf-8"))["dir"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
+    import tempo_state  # inside: only this command reads the task list
+    unreadable = []
+    tempo_state.tasks(unreadable=unreadable)  # a task that cannot be read still has a project
+    dirs = [repo_here(), *tempo_state.folders(), *(folder for folder, _ in unreadable)]
     for d in dirs:
         if not Path(d).exists():
             continue
@@ -289,10 +289,11 @@ def job_env():
 
 
 def interpreter_problem():
-    """None when the job can run: uv is on PATH, or this python has pyyaml and jsonschema."""
-    if shutil.which("uv"):
-        return None
-    if run([sys.executable, "-c", "import yaml, jsonschema"]).returncode == 0:
+    """None when the job can run: in its environment uv is on PATH, or a python that runs tempo_config.py has pyyaml
+    and jsonschema."""
+    env = job_env()
+    how = tempo_procs.config_python(env)
+    if how[0] == "uv" or tempo_procs.has_packages(how[0], env):
         return None
     return (f"cannot install: neither uv nor pyyaml and jsonschema for {sys.executable} were found: "
             f"install uv (https://docs.astral.sh/uv/) or run `{sys.executable} -m pip install pyyaml jsonschema`")

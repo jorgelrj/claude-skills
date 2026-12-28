@@ -16,7 +16,7 @@ Usage: tempo_evidence.py <command> --repo DIR ...
                     read the QA report (qa-rN.md or qa-joint-rN.md; it must be PASS) and the evidence files its
                     criteria cite under <task>/qa/, and write the comment body to FILE, which must be in <task>/qa/. --criteria takes the files
                     that hold the criteria text (spec.md, repro.md, wo-01.md, plan.md, task.md for DW-n). The task
-                    branch names the comment: --task-branch, else `task_branch` in <task>/state.json; in a joint
+                    branch names the comment: --task-branch, else the task's `task_branch`; in a joint
                     report it also picks the repo's own §1 line. --head is the pushed head: when it is not the QA
                     head, the two must have the same tree (FOLD), else ERROR; but <task>/stamp-moves.txt (one
                     `<FROM> <HEAD>` line per stamp-only update or doc-only move before one, 3.12.1) may lead from the QA head to it, and
@@ -75,6 +75,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_state  # noqa: E402
 
 if sys.platform == "win32":
@@ -395,10 +398,7 @@ def task_branch(args):
     """--task-branch, else the task's state.json; the main checkout stays on the base, so HEAD is not it."""
     if args.task_branch:
         return args.task_branch
-    try:
-        return (tempo_state.read(args.task) or {}).get("task_branch") or ""
-    except tempo_state.BadState:
-        return ""
+    return (tempo_state.read(args.task) or {}).get("task_branch") or ""
 
 
 # ---------- render ----------
@@ -431,6 +431,10 @@ def collect(task, results):
 
 
 def render(args):
+    try:
+        tempo_state.read(args.task)  # a task that is not imported ends the render, also when nothing more is read of it
+    except tempo_state.NotThisFolder:  # a copy of a task's folder: its documents still render
+        pass
     report = Path(args.report)
     tbranch = task_branch(args)
     rep = parse_report(report.read_text(encoding="utf-8", errors="replace"), tbranch)
@@ -740,6 +744,10 @@ def post(args):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(prog="tempo_evidence.py", description="TEMPO QA evidence on the PR")
     sp = p.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("render")

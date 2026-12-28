@@ -109,8 +109,11 @@ Load a plugin straight from the working tree, with no install:
 
 ```sh
 claude --plugin-dir plugins/atlassian-multi
-claude --plugin-dir plugins/tempo
+TEMPO_CACHE=<scratch folder> claude --plugin-dir plugins/tempo
 ```
+
+TEMPO needs `TEMPO_CACHE` here: a checkout is refused this machine's store
+([why](plugins/tempo/docs/install.md#load-from-a-checkout)).
 
 Unreleased work is tested this way, from a checkout of `develop` (or of a
 branch off it); nothing publishes `develop` to installed copies.
@@ -122,6 +125,12 @@ next session start or after `/reload-plugins`:
 claude plugin marketplace add ./
 claude plugin install atlassian-multi@jorgelrj-skills
 ```
+
+For tempo, a checkout registered as a local marketplace runs from the checkout
+folder, so it is refused this machine's store. Start Claude Code with
+`TEMPO_CACHE=<scratch folder>`, or with `TEMPO_CHECKOUT_STORE=1` to use your
+real records. The second one lets unreleased code import your real old state
+files and then delete them.
 
 Run a plugin's tests:
 

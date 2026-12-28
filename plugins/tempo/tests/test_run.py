@@ -22,6 +22,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tempo_run  # noqa: E402  (in this process: its pure functions, and wait() on a run folder made by hand)
+import tempo_os  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
 from session_owner import register  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,6 +44,7 @@ APP = "cd flutter-client/apps/coach"
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-run-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "0", "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0",
@@ -55,15 +57,23 @@ class Base(unittest.TestCase):
 
     def task(self, config=None):
         d = self.tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         if config:
             (d.parent / "config.yaml").write_text(config)
             subprocess.run(["git", "init", "-q", str(self.tmp / "repo")], check=True)  # tempo_config.py reads a git repo's config
         return d
 
     def events(self, d, ev="run-end"):
-        rows = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        rows = tempo_state.events(d)
         return [e for e in rows if e["ev"] == ev]
+
+
+class NotRecorded(Base):
+    def test_a_run_goes_on_when_its_task_cannot_be_recorded(self):
+        d = self.task()
+        (d / ".task").write_text("a task this store does not know\n")
+        r = self.run_py(SCRIPTS / "tempo_run.py", "--task", d, "--label", "x", "--", "true")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class Heavy(Base):
@@ -170,7 +180,7 @@ class BeforeRun(Base):
             except ImportError:
                 self.skipTest("tempo_config.py needs uv, or PyYAML and jsonschema")
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run:\n    - rm -f stray\n    - exit 4\n")
         (wt / "stray").write_text("x")
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
@@ -182,7 +192,7 @@ class BeforeRun(Base):
     def test_a_task_run_names_a_config_it_cannot_resolve(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run: [touch ran]\nnot_a_key: 1\n")
         r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), "--max", "0", "--",
                             "test ! -e ran"], cwd=wt, capture_output=True, text=True, env=self.env)
@@ -255,7 +265,7 @@ class Env(BeforeRun):
     def test_a_task_run_gets_the_config_env_and_the_tree_s_tools(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         (d.parent / "config.yaml").write_text(
             "version: 1\nenv:\n  PATH: ${env:HOME}/tempo-test-bin:${env:PATH}\n  TEMPO_T: from config\n"
             "worktree:\n  env:\n    TEMPO_W: wt\n  before_run:\n    - test \"$TEMPO_W\" = wt\n")
@@ -282,7 +292,7 @@ class Tree(BeforeRun):
     def test_a_task_run_in_the_main_checkout_with_task_worktrees_is_refused(self):
         main, wt = self.repo()
         d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         run = lambda cwd, *a: subprocess.run([sys.executable, str(SCRIPTS / "tempo_run.py"), "--task", str(d), *a,
                                               "--max", "0", "--", "pwd"], cwd=cwd, capture_output=True, text=True, env=self.env)
         self.assertEqual(run(main).returncode, 0)  # no worktree of this task yet
@@ -313,7 +323,116 @@ class Lock(Base):
         res = [r.communicate(timeout=60) for r in runs]
         self.assertEqual([r.returncode for r in runs], [0] * 3, res)
         self.assertEqual(out.read_text().split(), ["in", "out"] * 3)
-        self.assertTrue((self.tmp / "locks" / "qa-tools.lock").exists())
+        self.assertIsNone(tempo_state.leased("run:qa-tools"))
+        self.assertFalse((self.tmp / "locks" / "qa-tools.lock").exists())
+
+
+class Leases(Base):
+    """Heavy slots are leases in the store: one slot here, so a second heavy run waits."""
+
+    def start(self, label, command, scripts=SCRIPTS, **env):
+        out = tempfile.TemporaryFile("w+", dir=self.tmp)
+        env = {k: v for k, v in {**self.env, **env}.items() if v is not None}
+        proc = subprocess.Popen([sys.executable, str(scripts / "tempo_run.py"), "--heavy", "--slots", "1", "--label", label,
+                                 "--max", "0", "--", command], env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                stderr=subprocess.STDOUT, cwd=self.tmp)
+
+        def said():
+            out.seek(0)
+            return out.read()
+
+        def end():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            out.close()
+
+        self.addCleanup(end)
+        return proc, said
+
+    def until(self, check, seconds=30):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail("it did not happen")
+
+    def holding(self, name="first", **env):
+        """A heavy run that holds the slot until the file `go` is there."""
+        up = self.tmp / f"up-{name}"
+        run = self.start(name, f"touch {up}; while [ ! -e {self.tmp}/go ]; do sleep 0.1; done", **env)
+        self.until(up.exists)
+        return run
+
+    def states(self):
+        return [p.read_text(encoding="utf-8") for p in self.tmp.glob("tempo-run-*/state")]
+
+    def waiting(self, holder):
+        self.until(lambda: any(s.startswith("waiting for a slot: " + holder) for s in self.states()))
+
+    def test_a_second_run_waits_and_names_the_holder(self):
+        first, _ = self.holding()
+        second, said = self.start("second", "echo ran")
+        self.waiting("first | pid ")
+        self.assertIsNone(second.poll())
+        (self.tmp / "go").touch()
+        self.assertEqual((first.wait(timeout=60), second.wait(timeout=60)), (0, 0), said())
+        self.assertIn("WAITED FOR: first | pid ", said())
+
+    def test_a_killed_isolated_holder_frees_the_slot(self):
+        first, _ = self.holding(TEMPO_CACHE=str(self.tmp / "isolated"))
+        second, said = self.start("second", f"touch {self.tmp}/ran")
+        self.waiting("first | pid ")
+        with mock.patch.dict(os.environ, self.env):
+            holder = tempo_state.leased("heavy:0")["pid"]
+        killed = time.monotonic()
+        os.kill(holder, 9)
+        self.until((self.tmp / "ran").exists, 30)
+        self.assertLess(time.monotonic() - killed, 5)
+        (self.tmp / "go").touch()  # the command the dead worker left
+        self.assertEqual(second.wait(timeout=60), 0, said())
+
+    def test_an_old_lock_file_counts(self):
+        (self.tmp / "locks").mkdir()
+        with open(self.tmp / "locks" / "heavy-0.lock", "a+") as old:  # as a run of an older version holds it
+            tempo_os.lock(old)
+            run, said = self.start("new", f"touch {self.tmp}/ran")
+            self.waiting("another run")
+            self.assertFalse((self.tmp / "ran").exists())
+        self.assertEqual(run.wait(timeout=60), 0, said())
+        self.assertTrue((self.tmp / "ran").exists())
+
+    def test_a_checkout_with_a_cache_has_its_own_slots(self):
+        copies = {}
+        for name in ("installed", "checkout"):
+            for part in (".claude-plugin", "skills/orchestrator/scripts"):
+                shutil.copytree(PLUGIN / part, self.tmp / name / "plugins" / "tempo" / part,
+                                ignore=shutil.ignore_patterns("__pycache__"))
+            copies[name] = self.tmp / name / "plugins" / "tempo" / "skills" / "orchestrator" / "scripts"
+        (self.tmp / "checkout" / ".git").mkdir()
+        home = {"HOME": str(self.tmp / "home"), "USERPROFILE": str(self.tmp / "home"), "TEMPO_LOCK_DIR": None,
+                "TEMPO_CHECKOUT_STORE": None, "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json")}
+        first, _ = self.holding(scripts=copies["installed"], **{**home, "TEMPO_CACHE": None})
+        store = self.tmp / "home" / ".tempo" / "tempo.db"
+        files = lambda: [(p.name, p.read_bytes()) for p in sorted(store.parent.glob("tempo.db*")) if p.suffix != ".db-shm"]
+        before = files()
+        second, said = self.start("second", "echo ran", scripts=copies["checkout"],
+                                  **{**home, "TEMPO_CACHE": str(self.tmp / "scratch")})
+        self.assertEqual(second.wait(timeout=60), 0, said())
+        self.assertIsNone(first.poll())
+        self.assertEqual(files(), before)
+        self.assertTrue((self.tmp / "scratch" / "tempo.db").is_file())
+        (self.tmp / "go").touch()
+        first.wait(timeout=60)
+
+    def test_a_lease_store_that_cannot_be_read_ends_the_run(self):
+        (self.tmp / "locks").mkdir()
+        (self.tmp / "locks" / "tempo.db").write_bytes(b"no store" * 100)
+        run, said = self.start("x", f"touch {self.tmp}/ran")
+        self.assertEqual(run.wait(timeout=60), 127, said())
+        self.assertIn("CANNOT START: ", said())
+        self.assertFalse((self.tmp / "ran").exists())
 
 
 class Killed(Base):
@@ -438,7 +557,7 @@ class Load(Base):
         opts = {"label": "suite", "log": str(run / "out.log"), "heavy": heavy, "slots": 1, "tail": 5, "timeout": None,
                 "cmd": ["true"], "cwd": str(self.tmp), "started": 0, "task": str(d), "room": room}
         with mock.patch.dict(os.environ, {"TEMPO_CACHE": self.env["TEMPO_CACHE"], "TEMPO_OWNER": "0"}), \
-                mock.patch.object(tempo_run, "LOCK_DIR", self.tmp / "locks"), \
+                mock.patch.dict(os.environ, {"TEMPO_LOCK_DIR": str(self.tmp / "locks")}), \
                 mock.patch.object(tempo_run, "POLL", 1.1), \
                 mock.patch.object(tempo_run, "cpus", return_value=10), \
                 mock.patch.object(tempo_run, "load1", side_effect=loads), \
@@ -487,7 +606,7 @@ class Summary(Base):
         git("init", "-q"); (repo / "a.txt").write_text("a"); git("add", "."); git("commit", "-qm", "a")
         head = git("rev-parse", "HEAD")
         d = repo / ".tempo" / "T-001"  # the task folder inside the repo, not ignored: TEMPO's own files never dirty it
-        d.mkdir(parents=True)
+        state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
         r = self.run_in(repo, "exit 0", "--task", d)
         at = f"  AT: {repo.as_posix()}"
         self.assertEqual(r.stdout.splitlines()[1], f"TREE: {head} clean{at}", r.stdout)
@@ -832,7 +951,7 @@ class Guard(Base):
     def test_kill_by_name_is_denied_only_in_a_tempo_session(self):
         self.assertEqual(self.hook('pkill -f "flutter_tester"'), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         for cmd in ('cd x && sed -n 1p f; pkill -f "flutter_tester" -n; pkill -f "tempo-run-abc"', "killall node",
@@ -864,7 +983,7 @@ class Guard(Base):
         qa = 'R="python3 /p/tempo_run.py --task /t"; F=/w/.tempo/T-001/examples/fixture; rm -f $F/*.pdf; ls $F'
         self.assertEqual(self.hook(qa), "")  # no TEMPO session: the hook does nothing
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
         deny = (qa, "bash -c 'F=/x; Q=/q; rm -f $F/*.pdf; { echo hi; } > $Q/a.txt'", "rm -rf ${D}/build",
@@ -937,7 +1056,7 @@ class Guard(Base):
 
     def session(self):
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
         register(self.tmp / "cache", [task], {**self.env, "TEMPO_OWNER": "4242"})
 

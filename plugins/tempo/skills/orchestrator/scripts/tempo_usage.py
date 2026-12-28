@@ -7,10 +7,9 @@ after the session's first reply). Fleet gives each worker `tempo_usage.py record
 worker keeps the reading fresh (chained behind the user's own status line when they have one). A headless run has no status line: fleet records the `rate_limit_event`s of its
 stream-json log here too (`record_events`).
 
-The readings go to <cache>/usage.json (<cache> = $TEMPO_CACHE or ~/.cache/tempo), keyed by the account's config
-dir ($CLAUDE_CONFIG_DIR, else ~/.claude), one entry per window with the time it was read:
-  {"version": 1, "dirs": {"<config dir>": {"five_hour": {"used_pct": 42.0, "resets_at": 1765000000.0,
-                                                         "at": 1764990000.0, "source": "statusline"}}}}
+The readings go to the TEMPO database, one `usage` record per account config dir ($CLAUDE_CONFIG_DIR, else
+~/.claude), one entry per window with the time it was read:
+  {"five_hour": {"used_pct": 42.0, "resets_at": 1765000000.0, "at": 1764990000.0, "source": "statusline"}}
 `readings()` also reads <config dir>/statusline-rate-limits.json (a status line's own cache of `rate_limits`, read
 only, its age the file's time). Per window the newest window wins, and within one window the highest use (use only
 grows until the reset), so an old event read late never lowers a newer reading.
@@ -20,10 +19,10 @@ Usage: tempo_usage.py <command>
                        (`TEMPO <worker>  5h 42% @15:00 · 7d 59%`). With --chain, run <cmd> (the user's own status
                        line) through a shell with the same input and print its output unchanged instead; if it
                        fails, prints nothing or runs past a few seconds, print the TEMPO line. With
-                       TEMPO_FLEET=<KEY> it also keeps the session's cost (`cost.total_cost_usd`) in
-                       <cache>/fleet/usd/<KEY>.json as {"sessions": {"<session_id>": <usd>}}: the campaign shows its
-                       sum as the node's cost when the fleet has no run cost. Never fails: a bad input prints the
-                       line anyway.
+                       TEMPO_FLEET=<KEY> it also keeps the session's cost (`cost.total_cost_usd`) in the
+                       worker's `usd` record as {"sessions": {"<session_id>": <usd>}}: the campaign shows its
+                       sum as the node's cost when the fleet has no run cost. Never fails: a bad input, or a store
+                       that cannot be used, prints the line anyway.
   show [--json]        the readings for this config dir: one `USAGE: <window> <pct>% resets <time> age <s> s
                        (<source>)` line per window, or `USAGE: none`. --json prints them as an object.
 Exit 0 always for record; show exits 0.
@@ -37,20 +36,17 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import tempo_os  # noqa: E402
+if __name__ == "__main__":  # on a fixed Python, before anything else; a status line prints without one too
+    import tempo_python  # noqa: E402
+    if sys.argv[1:2] == ["record"]:
+        tempo_python.switch(search=False, required=False)
+    else:
+        tempo_python.switch(required=not tempo_python.helps())
 
 WINDOWS = ("five_hour", "seven_day")
 SAME_WINDOW_S = 600  # two readings whose resets are this close are of the same window
 CHAIN_TIMEOUT_S = 3  # a chained status line slower than this is dropped for the TEMPO line
 LABELS = {"five_hour": "5h", "seven_day": "7d"}
-
-
-def cache():
-    """The TEMPO cache: tempo_procs.HOME_CACHE when the caller loaded it (tests patch it), else from the env."""
-    mod = sys.modules.get("tempo_procs")
-    if mod is not None:
-        return Path(mod.HOME_CACHE)
-    return Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
 
 
 def config_dir():
@@ -61,10 +57,6 @@ def dir_key(d=None):
     return os.path.realpath(str(d or config_dir()))
 
 
-def usage_path():
-    return cache() / "usage.json"
-
-
 def _num(v):
     try:
         return float(v)
@@ -72,34 +64,24 @@ def _num(v):
         return None
 
 
-def _load():
-    try:
-        d = json.loads(usage_path().read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+def _store_access():
+    import tempo_state  # inside: a status line must print also when the store's modules do not load
+    return tempo_state
 
 
 def store(values, at, source, d=None):
-    """Keep {window: {"used_pct", "resets_at"}} for the config dir, each merged with the one kept (`merge`).
-    Written atomically under <cache>/usage.lock."""
+    """Keep {window: {"used_pct", "resets_at"}} for the config dir, each merged with the one kept (`merge`), in one
+    transaction of the store."""
     values = {w: v for w, v in (values or {}).items() if w in WINDOWS and v.get("used_pct") is not None}
     if not values:
         return False
-    p = usage_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p.with_suffix(".lock"), "a+", encoding="utf-8") as lk:
-        tempo_os.lock(lk)
-        data = _load()
-        data["version"] = 1
-        dirs = data.setdefault("dirs", {})
-        mine = dirs.setdefault(dir_key(d), {})
+
+    def put(mine):
         for w, v in values.items():
             mine[w] = merge(mine.get(w), {"used_pct": float(v["used_pct"]), "resets_at": _num(v.get("resets_at")),
                                           "at": float(at), "source": source})
-        tmp = p.with_suffix(f".tmp{os.getpid()}")
-        tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-        tempo_os.replace(tmp, p)
+
+    _store_access().change_record("usage", dir_key(d), put)
     return True
 
 
@@ -153,10 +135,10 @@ def record_events(infos, at, d=None):
 
 
 def readings(d=None):
-    """{window: {"used_pct", "resets_at", "at", "source"}}: the freshest per window of usage.json and the status
+    """{window: {"used_pct", "resets_at", "at", "source"}}: the freshest per window of the kept readings and the status
     line's own cache (<config dir>/statusline-rate-limits.json, its time the file's)."""
     got = {}
-    mine = ((_load().get("dirs") or {}).get(dir_key(d)) or {})
+    mine = _store_access().record("usage", dir_key(d)) or {}  # a store that cannot be read raises
     for w in WINDOWS:
         x = mine.get(w)
         if isinstance(x, dict) and _num(x.get("used_pct")) is not None and _num(x.get("at")) is not None:
@@ -190,17 +172,9 @@ def line(values):
     return head + ("  " + " · ".join(parts) if parts else "")
 
 
-def worker_usd_path(key):
-    return cache() / "fleet" / "usd" / f"{key}.json"
-
-
 def _worker_sessions(key):
-    try:
-        d = json.loads(worker_usd_path(key).read_text(encoding="utf-8"))
-        s = d.get("sessions") if isinstance(d, dict) else None
-        return s if isinstance(s, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    s = (_store_access().record("usd", key) or {}).get("sessions")
+    return s if isinstance(s, dict) else {}
 
 
 def note_worker_usd(data):
@@ -211,19 +185,18 @@ def note_worker_usd(data):
         usd = (data.get("cost") or {}).get("total_cost_usd")
         if not key or not isinstance(sid, str) or not sid or isinstance(usd, bool) or not isinstance(usd, (int, float)):
             return
-        sessions = _worker_sessions(key)
-        sessions[sid] = float(usd)
-        p = worker_usd_path(key)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(f".tmp{os.getpid()}")
-        tmp.write_text(json.dumps({"sessions": sessions}, sort_keys=True), encoding="utf-8")
-        tempo_os.replace(tmp, p)
+
+        def put(rec):
+            sessions = rec.get("sessions")
+            rec["sessions"] = {**(sessions if isinstance(sessions, dict) else {}), sid: float(usd)}
+
+        _store_access().change_record("usd", key, put)
     except Exception:
         pass
 
 
 def worker_usd(key):
-    """The worker's cost, the sum of its sessions rounded to cents; None with no file or no number."""
+    """The worker's cost, the sum of its sessions rounded to cents; None with no record or no number."""
     if not key:
         return None
     vals = [v for v in _worker_sessions(key).values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
@@ -231,14 +204,12 @@ def worker_usd(key):
 
 
 def forget_worker_usd(key):
-    try:
-        worker_usd_path(key).unlink()
-    except OSError:
-        pass
+    _store_access().forget_record("usd", key)
 
 
 def cmd_record(chain=None):
     values = {}
+    until = None
     raw = ""
     try:
         raw = sys.stdin.read()
@@ -247,13 +218,19 @@ def cmd_record(chain=None):
     try:
         data = json.loads(raw or "{}")
         values = from_rate_limits(data.get("rate_limits") if isinstance(data, dict) else None)
-        store(values, time.time(), "statusline")
-        note_worker_usd(data)
-    except Exception:  # a status line must print, whatever came in
+        until = time.monotonic() + _store_access().HOOK_WAIT  # one wait for all `record` does
+        try:
+            with _store_access().short_waits(until):  # an import holds the store for minutes: a status line does not wait
+                store(values, time.time(), "statusline")
+        finally:
+            with _store_access().short_waits(until):  # what is left of it
+                note_worker_usd(data)
+    except Exception:  # a status line must print, whatever came in and whatever the store does
         pass
     if not values:
         try:
-            values = readings()
+            with _store_access().short_waits(until):
+                values = readings()
         except Exception:
             values = {}
     if chain:  # the user's own status line: same input, its output unchanged; any failure falls back to ours
@@ -288,7 +265,7 @@ def main(argv=None):
         chain = argv[argv.index("--chain") + 1] if "--chain" in argv[:-1] else None
         return cmd_record(chain)
     if argv[:1] == ["show"]:
-        return cmd_show("--json" in argv[1:])
+        return _store_access().not_imported_exit(lambda: cmd_show("--json" in argv[1:]))
     print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)
     return 2
 

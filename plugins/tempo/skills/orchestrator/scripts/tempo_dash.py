@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """TEMPO dashboard: a local, read-only web page of the TEMPO tasks on this machine.
 
-It reads each task folder: state.json, events.jsonl (the history tempo_state.py and
-tempo_run.py append), procs.json and the documents. It writes nothing there. A task from
-before 0.22.0 has no events.jsonl and shows only the agents still in flight. The server
+It reads each task's state, events (the history tempo_state.py and tempo_run.py add) and
+process rows from the store, and the documents of its folder. It writes nothing there. A task from
+before 0.22.0 has no events and shows only the agents still in flight. The server
 listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs or `prs`
 asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
@@ -11,7 +11,7 @@ line (it can hold passwords), and the files that repeat it (procs.json, procs.lo
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
   list     [--json] [--hours N] [--lite] [--only-roots]
            the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
-           workspace's children under their parent, then one UNREADABLE line per task folder whose state.json cannot
+           workspace's children under their parent, then one UNREADABLE line per task folder whose state cannot
            be read. --json prints the body of /api/tasks. --lite leaves out what costs a scan (agent models, files,
            processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
            --only-roots lists only the --root folders' tasks (and their children), not every registered one.
@@ -33,7 +33,7 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
 Endpoints:
   /                          dashboard.html, the file next to this script
   /api/tasks[?hours=N]       tasks RUNNING or WAITING-ON-JORGE, or with a PR not recorded MERGED or CLOSED, or changed in
-                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state.json could not be
+                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state could not be
                              read. Each task carries `section` (needs, running, done), `reason`, `issues`, `criteria`
                              (met x of y in the latest QA report's §3) and `pr_live` (the cached GitHub look, never a new one)
   /api/prs                   the open PRs in merge order with their live state: gh runs only for this request, only for
@@ -62,6 +62,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
@@ -104,14 +107,8 @@ def text(p, root=None, tail=False, cap=512 * 1024):
 
 
 def load_state(d):
-    """The state of the task in `d`, or None when it has none. BadState when there is one that cannot be read."""
-    for again in (True, False):
-        try:
-            return tempo_state.read(d)
-        except tempo_state.BadState as e:
-            if not (again and isinstance(e.__cause__, ValueError)):
-                raise
-            time.sleep(0.05)  # read mid-write: plugin versions before 0.22.0 did not write it atomically
+    """The state of the task in `d`, or None when it has none. StoreError when there is one that cannot be read."""
+    return tempo_state.read(d)
 
 
 HIDDEN = ("procs.json", "procs.log", "procs")  # the ledger, the teardown log, the service logs: all hold command lines
@@ -146,17 +143,18 @@ def inside(d, rel):
 
 def owned():
     """({task folder: the pids of the live Claude sessions that registered it}, the folders any session registered).
-    A resumed task has a new session, so the pid in .claim says nothing. The sessions are read at each call; the
+    A resumed task has a new session, so the one that claimed it says nothing. The sessions are read at each call; the
     processes are listed once every 10 s, and again for a session that registered since."""
-    sessions = tempo_state.sessions()
-    seen = {(x["pid"], x["start"]) for x in sessions}
+    sessions = tempo_state.sessions(ended=True)  # an ended one still says that its task had a session
+    seen = {(x["pid"], x["start"]) for x in sessions if not x["ended"]}
     if time.time() - OWNED[0] > 10 or not seen <= OWNED[2]:
         OWNED[:] = [time.time(), tempo_procs.snapshot(), seen]
     table, live, known = OWNED[1], {}, set()
     for session in sessions:
         dirs, pid = set(session["dirs"]), session["pid"]
         known |= dirs
-        if tempo_procs.is_claude(pid, table) and tempo_procs.alive(pid, session["start"], table):
+        if not session["ended"] and tempo_procs.is_claude(pid, table) \
+                and tempo_procs.alive(pid, session["start"], table):
             for d in dirs:
                 live.setdefault(d, set()).add(pid)
     return live, known
@@ -415,7 +413,7 @@ def task(d, st, mtime, lite=False, cache=None, owned_=None):
         qa = []
     live_, known = owned() if owned_ is None else owned_
     owners = sorted(live_.get(str(d), ()))
-    alive = True if owners else False if str(d) in known or (d / ".claim").exists() else None
+    alive = True if owners else False if str(d) in known else None
     cache = live_cache() if cache is None else cache
     looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
     crit = criteria(d)
@@ -437,6 +435,7 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     """The tasks to show. A folder whose state exists but cannot be read goes to `unreadable` (a list the caller
     passes) as {dir, why}, never into the list and never breaking it. registered=False leaves out the machine's
     registry: only the roots' tasks (and their children)."""
+    tempo_state.require_import()  # before any folder: its error would else count as that folder's
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
@@ -449,8 +448,8 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
                 continue
             try:
                 st = load_state(d)
-            except tempo_state.BadState as e:
-                bad[str(d)] = e.why
+            except tempo_state.StoreError as e:
+                bad[str(d)] = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else str(e)
                 continue
             if st is None:
                 continue
@@ -458,7 +457,8 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
                 sessions = sessions or owned()  # asked here, so a failed process listing is this task's error
                 out[str(d)] = task(d, st, mtime, lite, cache, sessions)
-                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
+                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values()
+                          if isinstance(ch, dict) and ch.get("folder") and not tempo_state.archived(ch["folder"])]
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
             continue
@@ -519,7 +519,8 @@ def merge_order(found, cache=None):
 
 def prs_body(roots, hours=24):
     """The body of /api/prs and `prs --json`: the open PRs in merge order, each with its look (gh at most every 120 s)."""
-    rows = merge_order(tasks(roots, hours, lite=True))
+    bad = []
+    rows = merge_order(tasks(roots, hours, lite=True, unreadable=bad))
     looks, now = live([(r["url"], r["checkout"] if r["checkout"] else None) for r in rows]), time.time()
     for r in rows:
         look = looks.get(r["url"]) or {}
@@ -527,7 +528,9 @@ def prs_body(roots, hours=24):
         r["unverified"], r["trouble"] = unverified(look, now), pr_trouble(look)
     asked = len(rows)
     answered = sum(1 for r in rows if r["live"] and not r["live"].get("error"))
-    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
+    skipped = [u for u in bad if u["why"].startswith("NOT IMPORTED: ")]
+    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered,
+            "prs": rows, **({"unreadable": skipped} if skipped else {})}
 
 
 def tasks_body(roots, hours, lite=False, registered=True):
@@ -543,8 +546,10 @@ CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
 
 def campaigns_body(hours=24):
     """The body of /api/campaigns and `campaigns --json`: tempo_campaign.status_body, which reads only its registry.
-    A missing or broken tempo_campaign gives no campaign and the reason, never an exception."""
+    A missing or broken tempo_campaign gives no campaign and the reason, never an exception; records that are not
+    imported are such a reason, never an empty list."""
     try:
+        tempo_state.require_import("tasks", "fleet", "campaign")
         import tempo_campaign
         return tempo_campaign.status_body(hours=hours)
     except Exception as e:  # noqa: BLE001 - the page and the panel must keep their task view
@@ -556,6 +561,7 @@ def campaigns_text(hours=24):
     if not CAMPAIGN_SCRIPT.is_file():
         return "CAMPAIGN: none (tempo_campaign.py is missing)", 0
     r = subprocess.run([sys.executable, str(CAMPAIGN_SCRIPT), "status", "--hours", f"{hours:g}"], capture_output=True,
+                       env={**os.environ, "TEMPO_NO_IMPORT": "1"},
                        text=True, stdin=subprocess.DEVNULL)
     return (r.stdout + r.stderr).rstrip("\n"), r.returncode
 
@@ -602,7 +608,8 @@ def list_lines(body):
                 out += line(t, "  ")
     if not found:
         out.append("TASKS: none")
-    out += [f"UNREADABLE: {u['dir']}  ({u['why']})" for u in body.get("unreadable") or []]
+    out += [u["why"] if u["why"].startswith("NOT IMPORTED: ") else f"UNREADABLE: {u['dir']}  ({u['why']})"
+            for u in body.get("unreadable") or []]
     return out
 
 
@@ -617,6 +624,7 @@ def prs_lines(body):
                    + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
                    + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
                    + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
+    out += [u["why"] for u in body.get("unreadable") or []]
     return out + [f"PRS: {body['asked']} open, {body['answered']} answered by GitHub"]
 
 
@@ -756,8 +764,8 @@ def start(port, roots, hosts=()):
         return 1
     RECORD.parent.mkdir(parents=True, exist_ok=True)
     # No TEMPO_TAG, TEMPO_OWNER, TEMPO_SVC or TEMPO_RUN: the server is no task's process, so no teardown or
-    # SessionEnd hook stops it. TEMPO_CACHE stays, so it reads the registry this command wrote its record to.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_") or k == "TEMPO_CACHE"}
+    # SessionEnd hook stops it. The variables of the store stay, so it reads the store this command reads.
+    env = tempo_procs.child_env()
     roots = [str(Path(r).resolve()) for r in roots]
     args = [sys.executable, os.path.abspath(__file__), "serve", "--port", str(port)] + (["--root"] + roots if roots else []) + \
         [x for h in hosts for x in ("--allow-host", h)]
@@ -796,15 +804,25 @@ def main(argv=None):
     if a.only_roots and not a.root:
         sys.exit("tempo_dash: --only-roots needs --root")
     if a.cmd == "campaigns":
-        if a.json:
-            print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
-            return 0
-        out, code = campaigns_text(a.hours)
-        print(out)
-        return code
+        def show():
+            tempo_state.require_import("tasks", "fleet", "campaign")  # before any line: exit 4, never an empty list
+            if a.json:
+                print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
+                return 0
+            out, code = campaigns_text(a.hours)
+            print(out)
+            return code
+        return tempo_state.not_imported_exit(show)
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
-        body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        try:
+            body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        except tempo_state.NotImported as e:
+            print(f"NOT IMPORTED: {e}", file=sys.stderr)
+            return 4
+        except tempo_state.StoreError as e:  # never an empty list
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
         print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(list_lines(body) if a.cmd == "list" else prs_lines(body)))
         return 0
     if a.cmd == "start":

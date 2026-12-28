@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 GH = """#!/usr/bin/env python3
@@ -235,6 +236,15 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stderr)
         return r.stdout + r.stderr
 
+    def test_a_sweep_beside_a_state_that_cannot_be_read_names_no_file(self):
+        state_seed.use(self, Path(os.environ["TEMPO_CACHE"]))
+        state_seed.break_state(self.repo / ".tempo" / "T-001-2")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_branches.py"), "sweep", "--repo", str(self.repo)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"ERROR {self.repo / '.tempo' / 'T-001-2'}: the task's state cannot be read: ", r.stderr)
+        self.assertNotIn("state.json", r.stderr)
+
     def wrap_git(self, body):
         """A git on PATH that runs `body` (sh) first, then the real git."""
         real = shutil.which("git")
@@ -381,8 +391,7 @@ class Finish(unittest.TestCase):
 
     def test_same_task_id_in_another_checkout_is_untouched(self):
         side = self.tmp / "side"
-        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
-        (side / ".tempo" / "T-001").mkdir(parents=True)
+        self.git(self.tmp, "init", "-q", str(side))  # another checkout: a worktree shares the task of this label
         state_seed.seed_task(side / ".tempo", "T-001", {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"})
         theirs = side / ".tempo" / "worktrees" / "T-001-wo-01"
         self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
@@ -394,8 +403,7 @@ class Finish(unittest.TestCase):
     def test_shared_absolute_root_keeps_another_checkouts_worktree(self):
         shared = self.tmp / "shared-root"  # an absolute git.worktree_root two checkouts both use
         side = self.tmp / "side"
-        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/OTHER", str(side), "main")
-        (side / ".tempo" / "T-001").mkdir(parents=True)
+        self.git(self.tmp, "init", "-q", str(side))  # another checkout: a worktree shares the task of this label
         state_seed.seed_task(side / ".tempo", "T-001", {"stage": "BUILD", "task_branch": "feat/OTHER", "base_branch": "main"})
         theirs = shared / "T-001-wo-01"
         self.git(self.repo, "worktree", "add", "-q", "-b", "tempo/OTHER-wo-01", str(theirs), "main")
@@ -433,7 +441,7 @@ class Finish(unittest.TestCase):
     def test_a_task_folder_outside_dot_tempo_is_refused(self):
         stray = self.tmp / "stray" / "T-001"
         stray.mkdir(parents=True)
-        shutil.copy(self.repo / ".tempo" / "T-001" / "state.json", stray / "state.json")
+        state_seed.seed_task(stray.parent, stray.name, tempo_state.read(self.repo / ".tempo" / "T-001"))
         o = self.finish(task=stray, code=1)
         self.assertIn("is not a task folder <checkout>/.tempo/<task-id>", o)
         self.assertTrue(self.wt["int"].is_dir())

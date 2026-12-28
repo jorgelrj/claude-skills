@@ -191,14 +191,15 @@ Commands:
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
-Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
+Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found,
+4 (sync --task, ticket-news) old task files are not imported into the store: a NOT IMPORTED: line names the command.
 """
 import argparse
+import atexit
 import concurrent.futures
 import copy
 import datetime
 import difflib
-import errno
 import functools
 import hashlib
 import json
@@ -211,6 +212,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -548,8 +550,8 @@ def state_location_warning(cfg, repo):
     lines = tempo_os.command_lines([python, str(STATE_SCRIPT), "db", "use", "--repo", str(repo)])
     move = lines[0][1] if len(lines) == 1 else " or in ".join(f"{shell}: {line}" for shell, line in lines)
     joint = ", in " if len(lines) > 1 else ": "
-    return (f"state.db.location names {named}, but this machine's database is {machine} (the control state is still in "
-            f"the files, and only the db commands use the database). To move it{joint}{move}")
+    return (f"state.db.location names {named}, but this machine's database is {machine}. To move it"
+            f"{joint}{move}")
 
 
 def state_location_problem(value):
@@ -907,15 +909,31 @@ def sync_ticket(cfg, cwd, event, text, check=False):
 STATE_SCRIPT = CONFIG_DIR.parent / "orchestrator" / "scripts" / "tempo_state.py"
 
 
+def state_command(*args):
+    """Run tempo_state.py, which alone opens the store: this script may be on a Python that must not (uv picks it).
+    It never starts the import of old files."""
+    return subprocess.run([sys.executable, str(STATE_SCRIPT), "--no-import", *map(str, args)], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+
+
+def not_imported(r):
+    """The `NOT IMPORTED:` line of a tempo_state.py command that exited 4 because old files wait, else None."""
+    lines = (r.stdout + r.stderr).splitlines() if r.returncode == 4 else []
+    return next((x for x in lines if x.startswith("NOT IMPORTED:")), None)
+
+
 def record_sync(task, event, lines):
     """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
-    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1)."""
-    r = subprocess.run([sys.executable, str(STATE_SCRIPT), "synced", str(task), event, "--result", "; ".join(lines)],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1). Returns (the
+    exit code of the command, the line to print)."""
+    r = state_command("synced", task, event, "--result", "; ".join(lines))
+    waits = not_imported(r)
+    if waits:
+        return 4, waits
     if r.returncode:
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
-        return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
-    return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+        return 0, f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
+    return 0, f"RECORDED: {event} sync in {Path(task).as_posix()}"
 
 
 # ---------- claiming the tickets of a batch, and handing them back (#282) ----------
@@ -1011,31 +1029,47 @@ class GithubCard:
 CARDS = {"jira": JiraCard, "github": GithubCard}
 
 
-class ClaimRecord:
-    """The claims file: card key -> what claiming it changed. One claim or unclaim at a time has it (a file lock held
-    until the process ends)."""
+class ClaimsUnreadable(RuntimeError):
+    """The claim records cannot be read or written. `code`: the exit code of the command."""
 
-    def __init__(self, path):
-        sys.path.insert(0, str(STATE_SCRIPT.parent))
-        import tempo_os
-        self.path, self.lock = Path(path), threading.Lock()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.held = open(self.path.with_name(self.path.name + ".lock"), "a+")
-        tempo_os.lock(self.held)
-        try:
-            self.cards = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            self.cards = {}
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def claims_command(*args, held=None, stdin=None):
+    """A private command of tempo_state.py for the claim records, which are in the store. `held`: an exit code that is
+    an answer. Raises ClaimsUnreadable for any other failure."""
+    r = subprocess.run([sys.executable, str(STATE_SCRIPT), *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60, **({"input": stdin} if stdin else {"stdin": subprocess.DEVNULL}))
+    waits = not_imported(r)
+    if waits:
+        raise ClaimsUnreadable(waits, 4)
+    if r.returncode not in (0, held):
+        why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
+        raise ClaimsUnreadable(f"the claim records cannot be read: {why[-1]}")
+    return r
+
+
+class ClaimRecord:
+    """The claims of one worker or campaign: card key -> what claiming it changed. One claim or unclaim at a time has
+    them (a lease held until the process ends; a dead holder's can be taken)."""
+
+    def __init__(self, record):
+        self.record, self.lock = str(record), threading.Lock()
+        lease = [f"claims:{self.record}", "--pid", str(os.getpid())]
+        while claims_command("_lease", "take", *lease, held=1).returncode:
+            time.sleep(0.5)
+        atexit.register(claims_command, "_lease", "release", *lease)
+        self.cards = json.loads(claims_command("_claims", "get", self.record).stdout)
 
     def put(self, key, entry):
         with self.lock:
+            claims_command("_claims", "put", self.record, key, stdin=json.dumps(entry))
             if entry is None:
                 self.cards.pop(key, None)
             else:
                 self.cards[key] = entry
-            tmp = self.path.with_name(f"{self.path.name}.tmp{os.getpid()}")
-            tmp.write_text(json.dumps(self.cards, indent=1, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.path)
 
 
 def in_parallel(fn, items):
@@ -1263,14 +1297,14 @@ def ticket_news(cfg, cwd, key, task, start=False, ack=False):
             return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
         since = mem.get("read_at")
         if not since:
-            sys.path.insert(0, str(STATE_SCRIPT.parent))
-            import tempo_state  # only here: nothing else in this script reads a task's state
-            try:
-                state = tempo_state.read(task)
-            except tempo_state.BadState as e:
-                raise e.__cause__
-            if state is None:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(Path(task) / "state.json"))
+            shown = state_command("show", task, "--json")
+            waits = not_imported(shown)
+            if waits:
+                return 4, waits
+            if shown.returncode:
+                why = (shown.stderr or shown.stdout).strip().splitlines() or [f"exit {shown.returncode}"]
+                raise RuntimeError(why[-1])
+            state = json.loads(shown.stdout)
             since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
         before = mem.get("comments")
         mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}
@@ -3601,9 +3635,11 @@ def main(argv=None):
 
         if a.cmd == "sync":
             out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            code = 0
             if a.task and not a.check:
-                out.append(record_sync(a.task, a.event, out))
-            print("\n".join(out)); return 0
+                code, line = record_sync(a.task, a.event, out)
+                out.append(line)
+            print("\n".join(out)); return code
 
         if a.cmd == "claim":
             items = [tuple(i.split("=", 1)) if "=" in i else (i, i) for i in a.item]
@@ -3635,6 +3671,8 @@ def main(argv=None):
             print(json.dumps({"root": info["workspace"], **v}, indent=2, ensure_ascii=False)); return 0
     except ConfigError as e:
         print(str(e)); print("FAIL"); return 1
+    except ClaimsUnreadable as e:
+        print(e, file=sys.stderr); return e.code
     return 1
 
 

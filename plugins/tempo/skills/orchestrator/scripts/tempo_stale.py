@@ -29,7 +29,7 @@ Usage: tempo_stale.py <command> [args]
 tracker nor the remote: each such read is an UNVERIFIED line and counts for nothing.
 
 Lines, one per line, in this order of kinds. <project> is the checkout's folder name, <child> the child folder's name.
-  PRUNED: <dir>                                        a registry record whose folder is gone, now unlinked
+  PRUNED: <dir>                                        a task whose folder is gone, now out of the list
   WARN fetch <checkout>: <why>                         git fetch failed; git evidence reads the last fetch
   PROJECT: <checkout> (<n> stale, <n> guarded)
   STALE <project>/<id> <STATUS>/<STAGE> | <evidence>; ...
@@ -55,8 +55,8 @@ uncommitted <worktree>.
 Exit: scan 0; drop 0 when every named task dropped, else 1; archive 0 when every named task archived, else 1; revive 0
 when every named task revived, else 1; 2 on a bad command line.
 
-Writes: scan writes nothing but the unlinked registry records. drop and revive write only through tempo_state.py (a
-subprocess: it stays the only writer of state.json, events.jsonl and the ledger); archive moves folders through
+Writes: scan writes nothing but the store's note of a task that is gone or moved. drop and revive write only through tempo_state.py (a
+subprocess: it stays the only writer of a task's state, events and the ledger); archive moves folders through
 tempo_distill.archive_folder and, for the fleet worker record that names a folder it archives, calls
 tempo_fleet.settle_dropped. It never deletes a task folder, a worktree or a branch.
 """
@@ -71,6 +71,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 sys.path.insert(0, str(HERE.parents[1] / "distill" / "scripts"))
 import tempo_branches  # noqa: E402
 import tempo_ci  # noqa: E402
@@ -97,7 +100,7 @@ DAY = 86400
 
 def call_state(args):
     """Every tempo_state.py call of this script. A test wraps it to let another writer act between two calls."""
-    return subprocess.run([sys.executable, str(STATE), *map(str, args)], stdin=subprocess.DEVNULL,
+    return subprocess.run([sys.executable, str(STATE), "--no-import", *map(str, args)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True)
 
 
@@ -112,10 +115,7 @@ def refusal(r):
 
 
 def load(d):
-    try:
-        return tempo_state.read(d)
-    except tempo_state.BadState:
-        return None
+    return tempo_state.read(d)
 
 
 def checkout(d):
@@ -149,20 +149,8 @@ def reached_build(st):
 
 
 def last_write(d):
-    """Seconds since the epoch of the newest file write in folder d (the folder itself when it holds no file).
-    tempo_distill.newest_write also counts the folder's own mtime, which moves when anything is created, renamed or
-    removed in it, so a folder whose files are all old still reads as written now. `.state.lock`, which every
-    tempo_state.py call (a `show` too) leaves empty in the folder, is no write."""
-    times = []
-    for root, _, files in os.walk(d):
-        for f in files:
-            if f == ".state.lock":
-                continue
-            try:
-                times.append((Path(root) / f).stat().st_mtime)
-            except OSError:
-                continue
-    return max(times) if times else Path(d).stat().st_mtime
+    """Seconds since the epoch of the last activity of task folder d, as distill's idle rule counts it."""
+    return tempo_distill.newest_write(Path(d))
 
 
 def live_folders():
@@ -424,6 +412,9 @@ def print_scan(s):
         print(f"PRUNED: {p}")
     for w in s.warns:
         print(w)
+    for u in s.bad:
+        if u["why"].startswith("NOT IMPORTED: "):
+            print(u["why"])
     by = {}
     for r in s.rows:
         by.setdefault(r["project"], []).append(r)
@@ -466,6 +457,8 @@ def cmd_drop(a):
             seen.add(d)
             names.append((d, g))
     only = {str(d) for d, _ in names}
+    for d, _ in names:
+        load(d)  # a folder that is not imported ends the command before anything changes
     s = Scan(sorted({str(checkout(d)) for d, _ in names}), a.days, a.offline, only=only, registered=False)
     rows = {str(r["dir"]): r for r in s.rows}
     refused = []
@@ -557,7 +550,8 @@ def folder_problem(d, st, offline, own=True, seen=None):
 
 def child_folders(st):
     for c in (st.get("children") or {}).values():
-        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists():
+        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists() \
+                and not tempo_state.archived(c["folder"]):
             yield Path(c["folder"]).resolve()
 
 
@@ -567,7 +561,7 @@ def fleet_block(d, st):
     import tempo_os
     try:
         keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
-        for rec in tempo_fleet.records():
+        for rec in tempo_fleet.records(unreadable=[]):  # one of `keys` that cannot be read raises below
             try:
                 if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
                     keys.append(rec["key"])
@@ -606,7 +600,7 @@ def archive_one(d, offline, seen=None):
     st = load(d)
     pre = f"{pname(d)}/{d.name}"
     if st is None:
-        print(f"NOT-ARCHIVED {pre}: no readable state.json")
+        print(f"NOT-ARCHIVED {pre}: no readable task state")
         return False
     seen = {} if seen is None else seen
     why = folder_problem(d, st, offline, seen=seen)
@@ -645,8 +639,12 @@ def archive_one(d, offline, seen=None):
 
 
 def cmd_archive(a):
+    tempo_state.require_import("tasks", "fleet")  # before anything is listed, archived or moved
     seen = {}
-    ok = [archive_one(d, a.offline, seen) for d in dict.fromkeys(Path(x).resolve() for x in a.task)]
+    named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
+    for d in named:
+        load(d)  # a folder that is not imported ends the command before anything changes
+    ok = [archive_one(d, a.offline, seen) for d in named]
     return 0 if all(ok) else 1
 
 
@@ -654,7 +652,13 @@ def cmd_archive(a):
 
 def cmd_revive(a):
     rc = 0
-    for d in dict.fromkeys(Path(x).resolve() for x in a.task):
+    named = list(dict.fromkeys(Path(x).resolve() for x in a.task))
+    for d in named:
+        st = load(d) or {}  # a folder that is not imported ends the command before anything changes
+        if st.get("status") == "DROPPED":
+            for k in (st.get("dropped") or {}).get("children") or []:
+                load(Path(k).resolve())
+    for d in named:
         st = load(d)
         pre = f"{pname(d)}/{d.name}"
         if st is None or st.get("status") != "DROPPED":
@@ -699,7 +703,8 @@ def main(argv=None):
     rv = sp.add_parser("revive")
     rv.add_argument("--task", action="append", required=True)
     a = p.parse_args(argv)
-    return {"scan": cmd_scan, "drop": cmd_drop, "archive": cmd_archive, "revive": cmd_revive}[a.cmd](a)
+    run = {"scan": cmd_scan, "drop": cmd_drop, "archive": cmd_archive, "revive": cmd_revive}[a.cmd]
+    return tempo_state.not_imported_exit(lambda: run(a))
 
 
 if __name__ == "__main__":

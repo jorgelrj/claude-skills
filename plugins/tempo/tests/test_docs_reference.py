@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s <plugin>/tests -v
 """
 import os
 import re
+import ast
 import unittest
 from pathlib import Path
 
@@ -130,6 +131,105 @@ class DiagramsTest(unittest.TestCase):
         shown = " ".join(p.read_text(encoding="utf-8") for p in [PLUGIN / "README.md", *DOCS.glob("*.md")])
         for p in (DOCS / "assets").glob("*.svg"):
             self.assertIn(f"assets/{p.name}", shown, p.name)
+
+
+class StoreDocsTest(unittest.TestCase):
+    """The docs say what the store is, what the import does and deletes, and how to get the old files back."""
+
+    def holds(self, path, *words):
+        text = path.read_text(encoding="utf-8")
+        for word in words:
+            self.assertIn(word, text, f"{path.name}: {word}")
+
+    def test_the_store_and_the_import_are_described(self):
+        self.holds(PLUGIN / "README.md", "~/.tempo/tempo.db", "tempo.db.import-")
+        self.holds(DOCS / "internals.md", "tempo.db", "tempo_db.py", "tempo_import.py", "tempo_python.py",
+                   "state_seed.py", "lease")
+        self.holds(DOCS / "safety.md", "tempo.db.import-", "tar -xzpf", "IMPORT WAITS:", "db import-files --dry-run",
+                   "uv python install 3.12", "cloud")
+        self.holds(DOCS / "commands.md", "db status", "db import-files", "--dry-run", "--skip", "db export",
+                   "--partial", "db load", "db use", "db new")
+        self.holds(DOCS / "install.md", "3.51.3", "db status", "uv python install 3.12", "TEMPO_CHECKOUT_STORE=1")
+
+    def test_a_checkout_is_run_with_a_cache_of_its_own(self):
+        for path in (REPO / "CLAUDE.md", REPO / "README.md", DOCS / "install.md"):
+            self.holds(path, "TEMPO_CACHE=<scratch folder> claude --plugin-dir")
+
+    def test_a_local_marketplace_is_said_to_be_refused_the_store(self):
+        for path in (REPO / "README.md", DOCS / "install.md"):
+            text = path.read_text(encoding="utf-8")
+            said = next((p for p in (" ".join(x.split()) for x in text.split("\n\n"))
+                         if "local marketplace" in p and "real records" in p), "")
+            for word in ("checkout folder", "refused this machine's store", "TEMPO_CACHE=<scratch folder>",
+                         "TEMPO_CHECKOUT_STORE=1", "unreleased code", "delete"):
+                self.assertIn(word, said, f"{path.name}: {word}")
+        self.assertNotIn("and reinstall", (DOCS / "install.md").read_text(encoding="utf-8"))
+        self.holds(DOCS / "internals.md", "`orchestrator/scripts/tempo_stack.py`")
+
+    def switching(self):
+        return (DOCS / "safety.md").read_text(encoding="utf-8").split("### Switching from 0.53.1 or earlier", 1)[1]
+
+    def in_order(self, text, *words):
+        at = [text.find(w) for w in words]
+        self.assertNotIn(-1, at, [w for w, i in zip(words, at) if i < 0])
+        self.assertEqual(at, sorted(at), words)
+
+    def test_the_old_version_is_stopped_before_the_update(self):
+        self.in_order(self.switching().split("**Do this in order.**", 1)[1], "Finish or stop campaigns and fleets", "Close every session of the older",
+                      "claude plugin update tempo@jorgelrj-skills", "db import-files --dry-run", "**If the update came first.**")
+        unreleased = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1]
+        self.in_order(unreleased, "finish or stop campaigns and fleets", "close every session of the older", "Then update",
+                      "db import-files --dry-run")
+
+    def test_the_way_back_warns_before_it_overwrites(self):
+        back = self.switching().split("**There is no command to go back.**", 1)[1]
+        self.in_order(back, "overwrites", "CONFLICT:", "tar -xzpf", "git clone --branch tempo-v0.53.1",
+                      "claude plugin marketplace add")
+        self.in_order(back, "each task folder that still holds state files", "To update again",
+                      "claude plugin marketplace add jorgelrj/claude-skills")
+
+    def test_the_plugin_folder_and_the_import_s_lines_are_said(self):
+        self.holds(DOCS / "safety.md", "~/.claude/plugins/cache/jorgelrj-skills/tempo/<version>",
+                   "records of task folders that are gone", "line of `events.jsonl`")
+        row = next(x for x in (DOCS / "commands.md").read_text(encoding="utf-8").splitlines()
+                   if x.startswith("| `<state> db import-files"))
+        self.assertIn("`--dry-run` exits 0", row)
+
+    def test_the_one_line_for_gone_folders_is_told_from_a_checkout_that_is_away(self):
+        for name in ("safety.md", "commands.md"):
+            self.holds(DOCS / name, "gone from a checkout that is there",
+                       "A checkout or disk that is not there is named")
+        skill = (PLUGIN / "skills" / "distill" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn(": To read the states", skill)
+
+    def test_the_changelog_says_what_a_person_has_to_do(self):
+        text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
+        unreleased = text.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
+        for word in ("#273", "state.md", "db import-files --dry-run", "db import-files", "tempo.db.import-",
+                     "uv python install 3.12", "no command to go back"):
+            self.assertIn(word, unreleased)
+        self.assertNotIn("Task state is still in the old files", unreleased)
+
+
+class NoStateFileTest(unittest.TestCase):
+    """Nobody writes state.json or state.md: what is printed or documented names the task's state."""
+
+    def test_the_fleet_and_campaign_guides(self):
+        for name, word in (("fleet.md", "state.json"), ("campaign.md", "state.json")):
+            self.assertNotIn(word, (DOCS / name).read_text(encoding="utf-8"), name)
+
+    def test_the_help_and_the_messages_of_the_scripts(self):
+        for path in [*(PLUGIN / "skills").glob("*/scripts/*.py")]:
+            if path.name in ("tempo_state.py", "tempo_import.py"):  # they say which old files are imported
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            docs = {id(n.body[0].value) for n in ast.walk(tree)
+                    if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(n) is not None}
+            said = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and id(n) not in docs and ("state.json" in n.value or "state.md" in n.value)]
+            # a file the report's snapshot writes, and the old file the fleet names when one is there
+            said = [x for x in said if x != "state.json" and x != "state.md"]
+            self.assertEqual(said, [], path.name)
 
 
 class ChangelogTest(unittest.TestCase):
