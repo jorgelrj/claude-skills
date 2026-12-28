@@ -1099,6 +1099,48 @@ class Recovery(Faked):
         self.assertEqual((rec["status"], rec["launching"], FakeBackend.launched), ("WAITING", None, []))
         self.assertIn("esc-1.md", rec["reason"])
 
+    def answered_and_unrecorded(self):
+        """The run that was to take the answer to the open question left no session, and the task is as it was."""
+        d = self.unrecorded()
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        state_seed.set_written(d, time.time() - 500)
+        rec = tempo_fleet.update("K-1", task="T-001", task_dir=str(d), answer="take a",
+                                 pending="/tempo:resume T-001 take a")
+        tempo_fleet.update("K-1", answered=tempo_fleet.asked(tempo_fleet.task_state(rec)))
+
+    def test_an_answer_no_session_heard_starts_a_new_one(self):
+        self.answered_and_unrecorded()
+        seen = []
+        with mock.patch.object(FakeBackend, "launch", lambda self, rec, argv, env: seen.append(argv) or
+                               {"terminal": "t9", "name": "n"}):
+            _, rec = self.look_at()
+        argv = seen[0]
+        self.assertEqual((argv[1], "--resume" in argv, argv[argv.index("--session-id") + 1]),
+                         ("/tempo:resume T-001 take a", False, rec["session_id"]))
+        self.assertNotEqual(rec["session_id"], "sid-1")
+
+    def test_words_given_during_the_look_are_kept_and_start_the_next_run(self):
+        for found in ("none", "unknown"):
+            with self.subTest(found):
+                FakeBackend.reset()
+                self.answered_and_unrecorded()
+                tempo_fleet.update("K-1", status="STALLED", answered=None, answer=None, pending=None)
+
+                def look(backend, rec):
+                    if tempo_fleet.load("K-1")["status"] == "STALLED":
+                        self.assertEqual(self.resume("take", "b")[0], 0)
+                    return found, "no answer"
+
+                with mock.patch.object(FakeBackend, "look", look):
+                    got, rec = self.look_at()
+                self.assertEqual((got, rec["status"], rec["pending"]), (0, "RELAUNCH", "/tempo:resume T-001 take b"))
+                self.look_at()
+                _, rec = self.look_at()
+                self.assertEqual((rec["status"], len(FakeBackend.launched)), ("RUNNING", 1))
+                self.assertIn("take b", rec["runs"][-1]["message"])
+                shutil.rmtree(self.repo / ".tempo" / "T-001")
+
     def test_words_that_went_in_after_the_load_stop_a_second_typing(self):
         rec = self.record(terminal="t1", status="WAITING")
         real = tempo_fleet.task_state

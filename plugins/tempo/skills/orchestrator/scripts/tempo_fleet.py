@@ -1719,6 +1719,21 @@ def followed(rec, got, message):
     return written(rec["key"], done) or rec
 
 
+def update_looked(rec, **fields):
+    """update() after a look for the session of an unrecorded run, only while the record has the status and the mark it
+    had before that slow look: words given meanwhile (`resume KEY <words>`) stay. The record, or None if left."""
+    left = []
+
+    def edit(cur):
+        if (cur.get("status"), cur.get("launching")) != (rec.get("status"), rec.get("launching")):
+            left.append(True)
+            return False
+        cur.update(fields)
+
+    new = _change(rec["key"], edit)
+    return None if left else new or rec
+
+
 def launching_step(rec):
     """A launch another supervisor, or an earlier step, left unrecorded."""
     mark = rec["launching"]
@@ -1742,7 +1757,9 @@ def launching_step(rec):
         why = not_known(rec, b, got)
         if mark.get("failed"):
             why = f"{mark['failed']}; {why}"
-        rec = update(rec["key"], status="STALLED", reason=why) or rec
+        rec = update_looked(rec, status="STALLED", reason=why)
+        if rec is None:
+            return 0
         tell(rec, "STALLED", why)
         return None
     if mark.get("failed"):
@@ -1752,23 +1769,29 @@ def launching_step(rec):
 
 
 def launch_again(rec, mark):
-    """No session of the unrecorded run runs. It may have run and ended: the task it left says so."""
+    """No session of the unrecorded run runs. It may have run and ended: the task it left says so. What came into the
+    record during the look comes first: the next tick reads it."""
     st = task_state(rec)
     if st and st.get("status") in TASK_ENDED and not resumed_unseen(rec, st):
-        rec = update(rec["key"], launching=None) or rec
-        return finish(rec, st)
+        rec = update_looked(rec, launching=None)
+        return finish(rec, st) if rec else 0
     q = asked(st)
-    # the answer to this very question, when the task was not written since the start: it goes on with it
+    # the answer to this very question, when the task was not written since the start: a new session takes it
     unheard = q and rec.get("answered") == q and (rec.get("pending") or "").startswith("/tempo:resume") \
         and st.written <= float(mark.get("at") or 0)
     if q and not unheard:  # never resumed bare or with old words while it waits on you
-        rec = update(rec["key"], launching=None, pending=None) or rec
+        rec = update_looked(rec, launching=None, pending=None)
+        if rec is None:
+            return 0
         if merge_watch(rec, st):
             park_at_merge(rec, st)
             return 0
         stop_for_jorge(rec, st, ended=True, again=rec.get("answered") == q)
         return None
-    if st:  # its task goes on, in the same conversation
+    if unheard:  # the run may never have begun: there may be no conversation to go on with
+        log(rec["key"], f"the run of {rec['task']} did not take the answer: a new session gets it")
+        launch(rec, rec["pending"])
+    elif st:  # its task goes on, in the same conversation
         words = rec.get("pending")
         if not (words or "").startswith("/tempo:resume"):
             words = None
@@ -1777,7 +1800,9 @@ def launch_again(rec, mark):
     elif rec["backend"] == "headless" and run_began(rec):
         why = (f"the run started at {hhmm(mark['at'])} was not recorded and left no task folder: read its log "
                f"{log_path(rec['key'], 'jsonl')}; `resume {rec['key']}` starts a new one")
-        rec = update(rec["key"], status="STALLED", reason=why, launching=None) or rec
+        rec = update_looked(rec, status="STALLED", reason=why, launching=None)
+        if rec is None:
+            return 0
         tell(rec, "STALLED", why)
         return None
     else:

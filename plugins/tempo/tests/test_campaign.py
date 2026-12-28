@@ -2308,8 +2308,11 @@ class Unreadable(Base):
         self.assertEqual(tc.load("camp-3")["state"], "RUNNING")
 
     def test_the_supervisor_of_a_stopped_one_ends(self):
-        self.two()
+        self.two(state="DONE")
+        self.assertTrue(tc.watch_step({}, 0)[1])
         self.run_main("stop", "camp-2")
+        lines, live = tc.watch_step({}, 0)
+        self.assertEqual((sum("camp-2 UNREADABLE" in x for x in lines), live), (1, False))  # said, and not waited on
         with mock.patch.object(tc, "sleep", side_effect=AssertionError("it waits on")):
             self.assertEqual(tc.supervise("camp-2"), 0)
             self.assertEqual(tc._supervise("camp-2", "an owner"), 0)

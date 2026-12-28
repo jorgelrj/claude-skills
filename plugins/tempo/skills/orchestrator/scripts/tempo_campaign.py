@@ -3580,8 +3580,8 @@ def watch_step(mem, since, only=None):
                     why = "resumed: a new supervisor took over"
                 lines.append(f"CAMPAIGN: {cid} {state} {k['done']}/{k['total']} {why}".rstrip())
             m["state"] = state
-    for cid, why in bad:  # said once; it is not known to have ended
-        live = True
+    for cid, why in bad:  # said once; live unless its row says that it ended
+        live = live or stored_status(cid) not in FINAL_STATES
         m = mem.setdefault(cid, {})
         if not m.get("unread"):
             m["unread"] = True
