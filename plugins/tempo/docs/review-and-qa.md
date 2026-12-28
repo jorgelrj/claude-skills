@@ -53,7 +53,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 - Explore reads how called services behave on repeats, timeouts and failures, not just their DTOs.
 - For retries, callbacks, scheduled jobs and idempotency keys, the Spec has a §8 state model with every state and event pair; the spec pre-check fails a missing pair.
-- Every fix starts with an interaction check: each criterion that reads the same state is re-checked and gets a regression test.
+- Every fix starts with an interaction check: each criterion that reads the same state is re-checked, and one whose result the fix changes gets a regression test.
 - The verifier tags findings introduced by the last fix. Two such rounds in a row in one area, or 2 or more in one round, raise FIX-CHAIN, which recommends re-specifying that area rather than another patch.
 - A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness plus the lenses that raised findings, on the fix diff only.
 - Before the PR, fixes are `fixup!` commits squashed into the commit they correct (`git.fold_fixes`). After the PR is open, fixes are plain commits.
@@ -98,7 +98,8 @@ A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it f
 - **Clean data.** QA resets the data between criteria that need a clean state.
 - **Mocks are named.** Mocked services are listed in the report's §2. A criterion whose outcome is the mocked exchange itself is `BLOCKED MOCKED`: a mock cannot prove it.
 - **Known limits.** `qa.limitations` in config lists what QA on this machine cannot reach (a payment provider, a device). The architect writes a criterion that needs one as `Live: NONE (external: <limit>)`. A LIVE criterion that hits one is `BLOCKED KNOWN-LIMIT` and goes back to the architect, not to you.
-- **Error paths.** Each LIVE outcome that can fail for its user gets an error-path criterion (triage-rubric 3.11.5).
+- **Error paths.** A failure gets its own criterion when the request, the ticket or a project rule asks for it, or when the change is sensitive (triage-rubric 3.11.5). TEMPO does not add one for every call that can fail.
+- **Only the tests that are needed.** A test has a criterion, a bug's reproduction or a sensitive change behind it (triage-rubric 3.12). Reviewers do not ask for others; they still report wrong behaviour that no criterion covers.
 
 ### Standalone QA
 

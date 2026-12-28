@@ -50,7 +50,7 @@ description: How TEMPO finds and applies a project's rules files (CLAUDE.md, REV
 - Logic errors, wrong conditions, off-by-one, null and empty cases.
 - Error paths: what happens when the call fails, times out or returns empty.
 - Concurrency and state: races, stale state, missing awaits.
-- Tests: does a test exist for each changed branch, and does it assert the right thing.
+- Tests: each criterion has a test that would turn red if it broke (3.5), and so has a bug's reproduction and each path where a sensitive change can do harm (sensitive, triage-rubric 3.12.1: it deletes or overwrites user files or rows; touches sign-in, permissions, secrets, money or data migration; builds a command from input; or kills processes). Any other missing test is not a finding, unless a project rule asks for it. Wrong behaviour is a finding, with or without a criterion or a test.
 - Criteria and READING at QUICK and SLICE depth (2.4).
 - Tests that never run. For each test file the diff adds or changes, check that a configured command runs it: the test command, a platform target whose paths cover it, or, under `gates.full_bars: ci`, a CI check of the repo (`.github/workflows/`, or the CI config the repo uses) whose run covers it. A test that only CI runs is not a test that never runs. A test the test command skips (`@TestOn('browser')`, a tag the command excludes, a folder outside its globs, an e2e suite) with no target or script that runs it proves nothing: MEDIUM, naming the missing run.
 
@@ -79,7 +79,7 @@ Report only issues with a concrete exploit path. Skip theoretical issues.
 
 ### 3.4 ORDER (one Work Order, before it integrates)
 - Depth STANDARD on the order's own diff `<start>..<branch>`. Run it on `sonnet`.
-- Correctness: the §3.1 list, with the edge inputs builder step 4.1 names.
+- Correctness: the §3.1 list.
 - Criteria: each criterion in the order's §2 is met as worded, in every view or path it names, by the criteria check (3.5).
 - Rules: the order's §3 RULES lines, and the rules files for the touched directories.
 - Deviations: each line of the report's §5 that is not MECHANICAL or SCOPE is a finding.
