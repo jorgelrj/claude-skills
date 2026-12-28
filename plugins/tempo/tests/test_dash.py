@@ -975,7 +975,7 @@ class Waiting(Base):
             "key": key, "repo": str(self.root), "cwd": str(self.root), "request": "x", "flow": "feature", "backend": "headless",
             "status": "WAITING", "reason": "", "created": 1.0, "runs": [], "task_dir": str(d), "task": d.name, **rec})
 
-    def campaign(self, d):
+    def campaign(self, d, state="RUNNING", **node):
         import tempo_campaign as c
         plan = {"version": 1, "id": "camp-1", "title": "Demo", "repo": str(self.root), "source": {"kind": "pasted", "ref": None},
                 "backend": None, "edges": [],
@@ -983,9 +983,9 @@ class Waiting(Base):
                            "heavy": False, "request": "x", "decided": [], "questions": []}]}
         settings = c.merge_settings({})
         rec = c.new_record(plan, str(self.root / "plan.json"), str(self.root), settings, 3, c.analyze(plan, settings))
-        rec["state"] = "RUNNING"
-        rec["nodes"]["A"].update(status="WAITING", wait_kind="question", stage="SPEC", question=str(d / "esc-1.md"),
-                                 task="DEMO-1", task_dir=str(d))
+        rec["state"] = state
+        rec["nodes"]["A"].update({"status": "WAITING", "wait_kind": "question", "stage": "SPEC", "question": str(d / "esc-1.md"),
+                                  "task": "DEMO-1", "task_dir": str(d), **node})
         c._save(rec)
 
     def test_nothing_waits(self):
@@ -1010,6 +1010,21 @@ class Waiting(Base):
         self.assertIn("Which export format?", "\n".join(lines))
         self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
         self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
+
+    def test_what_the_campaign_moves_on_by_itself_or_you_stopped_does_not_wait(self):
+        import tempo_campaign as c
+        d = make_task(self.root / ".tempo" / "DEMO-1", fleet="DEMO-1")
+        self.worker("DEMO-1", d, status="STALLED", reason="usage limit: five_hour")
+        self.campaign(d, status="STALLED", reason="usage limit: five_hour")
+        self.assertEqual(len(self.lines()[1]), 1)
+        with mock.patch.object(c, "campaign_resumes", return_value=True):
+            self.assertEqual(self.lines()[1], ["WAITS: nothing waits on you"])
+        self.campaign(d, "STOPPED", status="FAILED", reason="boom", ended_at=time.time())
+        self.assertNotIn("campaign camp-1", " ".join(self.lines()[1]))
+
+    def test_a_question_cannot_send_codes_to_the_terminal(self):
+        self.ask("T-4", "Keep \x1b[2J it?")
+        self.assertIn("Keep ?[2J it?", self.lines()[1][0])
 
     def test_what_cannot_be_read_never_reads_as_nothing(self):
         self.worker("DEMO-2", make_task(self.root / ".tempo" / "DEMO-2"))

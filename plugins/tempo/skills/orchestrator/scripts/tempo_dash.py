@@ -71,6 +71,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if __name__ == "__main__":  # on a fixed Python, before anything else
     import tempo_python  # noqa: E402
     tempo_python.switch(required=not tempo_python.helps())
+import tempo_db  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
@@ -592,7 +593,7 @@ def waiting_body(found, unread=()):
                 bad.append({"where": d, "why": str(e)})
 
     def add(kind, where, what, answer, folder, who="you", file=None, since=None):
-        items.append({"kind": kind, "where": where, "what": what, "from": who, "file": file, "since": since,
+        items.append({"kind": kind, "where": where, "what": tempo_db.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
                       "answer": answer, "in": folder})
 
     def campaigns():
@@ -616,7 +617,8 @@ def waiting_body(found, unread=()):
             if nd["not_taken"] and "not taken" not in what:
                 what += f" ({nd['not_taken']})"
             add(nd["kind"], f"campaign {nd['campaign']}" + (f"/{nd['node']}" if nd["node"] else ""), what,
-                fill.strip() + (" <answer>" if " answer " in fill else ""), nd["repo"], who, file, since)
+                (fill.strip().replace("--max-usd  --max-hours", "--max-usd <usd> --max-hours <h>")
+                 + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since)
             if d:
                 done.add(d)
             if nd["key"]:
@@ -658,7 +660,7 @@ def waiting_body(found, unread=()):
                         what += f" ({rec['not_taken']})"
                     verb = "answer" if status in ("WAITING", "RUNNING") and who == "you" else "resume"
                     add("question" if who == "you" else "merge", f"fleet {key}", what,
-                        f"/tempo:fleet {verb} {key}" + (" <answer>" if verb == "answer" else ""), rec["repo"], who, file, since)
+                        f"/tempo:fleet {verb} {key}" + (" <answer>" if who == "you" and not rec.get("paused_from") else ""), rec["repo"], who, file, since)
                 if status == "WAITING" and not open_:
                     add("question", f"fleet {key}", rec.get("reason") or "a question", f"/tempo:fleet answer {key} <answer>",
                         rec["repo"], since=quiet)
@@ -675,7 +677,9 @@ def waiting_body(found, unread=()):
         waits = {t["dir"] for t in found if t["state"].get("status") == "WAITING-ON-JORGE"}
         for t in found:
             d, st, top, above = t["dir"], t["state"], t["dir"], set()
-            while top in up and up[top] in by_dir and up[top] not in above:  # a child is answered through its parent
+            # a child is answered through its parent, but not through a dropped one
+            while (top in up and up[top] in by_dir and up[top] not in above
+                   and by_dir[up[top]]["state"].get("status") != "DROPPED"):
                 top = up[top]
                 above.add(top)
             if d in done or above & done or d not in gone | waits or above & (waits if d in waits else waits | gone):

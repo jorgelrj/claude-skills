@@ -274,7 +274,8 @@ def cmd_show(as_json):
 
 TOKENS = {"input_tokens": "input_tokens", "output_tokens": "output_tokens", "cache_read_tokens": "cache_read_input_tokens",
           "cache_write_tokens": "cache_creation_input_tokens"}  # our column: the name in a transcript
-FOLDER = re.compile(r"(?:[^\s\"'`(<=]*/)?\.tempo/(?!worktrees/)[\w.-]+(?=/)")
+# only from the start of a word: tried from each character of a long unbroken text, the search is quadratic
+FOLDER = re.compile(r"(?<![^\s\"'`(<=])(?:[^\s\"'`(<=]*/)?\.tempo/(?!worktrees/)[\w.-]+(?=/)")
 
 
 def _epoch(text):
