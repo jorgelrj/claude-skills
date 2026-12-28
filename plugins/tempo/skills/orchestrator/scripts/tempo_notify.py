@@ -9,7 +9,9 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
   alert    <task-dir> [--seq N] [--source wait|fleet]   the first message of a wait: one per active channel, once per seq
   close    <task-dir> --seq N                           the wait ended: cancel the Pushover receipt held for seq N only
   tick                                                  reminders (ladder), the emergency step, retries, receipt cancels,
-                                                        the daily digest after quiet hours; one line in tick.log
+                                                        the daily digest after quiet hours; one line in tick.log. Then
+                                                        `tempo_land.py run --scheduled`, which finishes the tasks whose PR
+                                                        merged, with notifications off too
   test     [--repo R]                                   send one test message per active channel; exit 1 when one failed
   preview  <task-dir>                                   print the alert text of the task's open wait
   list     [--json]                                     one row per open wait, and the receipts that could not be cancelled
@@ -18,8 +20,8 @@ Usage: tempo_notify.py <command> [args] [--at "YYYY-MM-DD HH:MM"]
                                                         alert now and end its hold
   hold     <task-dir> --seq N                           the hold timer (started detached): sends the alert of a held
                                                         wait when the hold ends
-  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron] [--dry-run]   schedule `tick` (tempo_notify_install.py)
-  uninstall [--label L] [--scheduler launchd|systemd|cron]                           remove the scheduled job
+  install [--label L] [--every MIN] [--scheduler launchd|systemd|cron|schtasks] [--dry-run]   schedule `tick` (tempo_notify_install.py)
+  uninstall [--label L] [--scheduler launchd|systemd|cron|schtasks]                           remove the scheduled job
   status [--label L]                                    installed or not, last tick, secrets the job cannot see, failed cancels
 Python API (tempo_fleet.py): alert(task_dir, seq=None, source="wait"), event(rec, status, text), failed_cancels().
 
@@ -70,6 +72,7 @@ WATCHER_STALE = 300    # seconds: a watcher whose heartbeat is older is gone
 HOLD_POLL = 15.0       # seconds between two looks of a hold timer
 REPEAT_FOR = 60.0      # seconds a refused write is tried again after something went out
 REPEAT_PAUSE = 1.0
+LAND_MAX = 240         # seconds one landing may take, less than a tick: the next one goes on, with the tasks it did not reach first
 READS = ("tasks", "fleet", "campaign", "notify")  # the import groups the notifier reads
 CAMPAIGN_FINAL = ("DONE", "PARTIAL", "STOPPED")
 FALLBACK = {"enabled": True, "session_hold_minutes": 10, "tick_minutes": 5, "quiet_hours": None, "stale_after_days": 3,
@@ -1414,6 +1417,29 @@ def cmd_tick(say=print):
     return 0
 
 
+def land(say=print):
+    """Finish the tasks whose PR merged, in a process of its own and after the reminders went out: what goes wrong there
+    delays the next ones by LAND_MAX at most."""
+    try:
+        import tempo_notify_install
+        tempo_notify_install.answer_probe()
+        p = tempo_os.spawn([sys.executable, str(Path(__file__).resolve().with_name("tempo_land.py")), "run", "--scheduled"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace")
+    except OSError as e:
+        return log(f"land: {e}")
+    try:
+        out = p.communicate(timeout=LAND_MAX)[0]
+    except subprocess.TimeoutExpired:
+        tempo_os.kill(p.pid, force=True, group=True)  # the next tick goes on where it was
+        p.communicate()
+        return log(f"land: stopped after {LAND_MAX} s; the next tick goes on")
+    for line in out.splitlines():
+        say(line)
+        if not line.startswith(("OPEN:", "CLOSED:", "HOLD:", "LAND: 0 landed")):
+            log(f"land: {line}")
+
+
 def said(say, c, step, outcome, text, prefix=""):
     """A tick line for what was sent, held or failed; a step already sent or passed is not worth a line."""
     if outcome != "skip":
@@ -1822,7 +1848,9 @@ def main(argv=None):
         if a.cmd == "close":
             return cmd_close(a.dir, a.seq)
         if a.cmd == "tick":
-            return cmd_tick()
+            code = cmd_tick()
+            land()
+            return code
         if a.cmd == "test":
             return cmd_test(a.repo)
         if a.cmd == "preview":

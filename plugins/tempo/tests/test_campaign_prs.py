@@ -161,13 +161,12 @@ class Prs(T.Base):
         self.assertNotIn("B", self.started())
 
     def test_a_parked_parent_raises_the_merge_need_for_the_open_child_pr(self):
-        for status, actions in (("CI-WAIT", []), ("WAITING", ["Resume"])):
+        for status in ("CI-WAIT", "WAITING"):
             with self.subTest(status):
                 self.setUp()
                 self.parked(status)
-                self.assertEqual(self.needs(), [("merge", "A", B2, actions)])
-                tail = " (resume it once merged)" if actions else ""
-                self.assertIn(f"NEEDS YOU: camp-1 merge: A {B2}{tail}", tc.watch_step({}, 0)[0])
+                self.assertEqual(self.needs(), [("merge", "A", B2, [])])
+                self.assertIn(f"NEEDS YOU: camp-1 merge: A {B2}", tc.watch_step({}, 0)[0])
 
     def test_a_running_pr_with_a_changes_request_raises_no_merge_need(self):
         for words in ({"review": "changes-requested"}, {"merge": "conflicts"}, {"merge": "behind"}):

@@ -63,8 +63,7 @@ Usage: tempo_campaign.py <command> ...
                        (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
                        BEHIND base or changes request) whose node finished and waits on your merge, or whose
-                       RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
-                       parked at WAITING and needs `resume ID NODE`); `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
+                       RUNNING worker waits on it in its own session (every unmerged PR open and green); `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
                        PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
                        node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
@@ -3245,11 +3244,9 @@ def needs_of(rec, nodes, state):
                 need(kind, x, f"{x['id']} waits on a re-review; its PR status could not be read",  # no PR state to judge by
                      actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
             elif kind == "merge" and x["id"] in merges:
-                # only a WAITING worker (hc, tmux) needs a resume once you merged. A DONE node needs none (the
-                # supervisor reads its PRs again and sees the merge), nor a CI-WAIT one (fleet watches its PR)
+                # nothing to run once you merged: the supervisor reads the PRs again, tempo_land.py ends a parked task
                 dep, text, url = merges[x["id"]]
-                need(kind, dep, text, pr=url, actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")]
-                     if dep["status"] == "WAITING" else [])
+                need(kind, dep, text, pr=url)
             elif kind == "blocked-by" and st == "BLOCKED-BY":
                 need(kind, x, f"{x['id']} waits on {x['blocked_by']}, which did not finish",
                      actions=retry_skip(x["id"]))
@@ -3555,9 +3552,8 @@ def watch_step(mem, since, only=None):
                     qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
-                if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
-                    merges.append(f"{nd['node']} {nd['pr'] or '-'}" + (" (resume it once merged)" if nd["actions"]
-                                                                        else ""))
+                if sig not in m["needs"]:
+                    merges.append(f"{nd['node']} {nd['pr'] or '-'}")
             elif nd["kind"] == "blocked-pr":
                 sig = f"b|{nd['node']}|{nd['text']}"
                 if sig not in m["needs"]:

@@ -174,11 +174,14 @@ class StoreDocsTest(unittest.TestCase):
         self.assertNotIn(-1, at, [w for w, i in zip(words, at) if i < 0])
         self.assertEqual(at, sorted(at), words)
 
+    def store_release(self):
+        """The changelog's entry of 0.54.0, the release that moved the state into the store."""
+        return next(x for x in (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ") if "(0.54.0)" in x.split("\n")[0])
+
     def test_the_old_version_is_stopped_before_the_update(self):
         self.in_order(self.switching().split("**Do this in order.**", 1)[1], "Finish or stop campaigns and fleets", "Close every session of the older",
                       "claude plugin update tempo@jorgelrj-skills", "db import-files --dry-run", "**If the update came first.**")
-        release = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8").split("(0.54.0)\n", 1)[1].split("\n## ", 1)[0]
-        self.in_order(release, "finish or stop campaigns and fleets", "close every session of the older", "Then update",
+        self.in_order(self.store_release(), "finish or stop campaigns and fleets", "close every session of the older", "Then update",
                       "db import-files --dry-run")
 
     def test_the_way_back_warns_before_it_overwrites(self):
@@ -203,12 +206,11 @@ class StoreDocsTest(unittest.TestCase):
         self.assertNotIn(": To read the states", skill)
 
     def test_the_changelog_says_what_a_person_has_to_do(self):
-        text = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
-        release = text.split("(0.54.0)\n", 1)[1].split("\n## ", 1)[0]
+        entry = self.store_release()
         for word in ("#273", "state.md", "db import-files --dry-run", "db import-files", "tempo.db.import-",
                      "uv python install 3.12", "no command to go back"):
-            self.assertIn(word, release)
-        self.assertNotIn("Task state is still in the old files", release)
+            self.assertIn(word, entry)
+        self.assertNotIn("Task state is still in the old files", entry)
 
 
 class NoStateFileTest(unittest.TestCase):

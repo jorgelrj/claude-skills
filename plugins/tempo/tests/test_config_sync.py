@@ -56,6 +56,16 @@ class ConfigSync(unittest.TestCase):
         self.assertEqual(self.cfg("sync", "pr", "--text", "#215"), "SYNC: OK (already in In review)\n")
         self.assertNotIn("item-edit", log.read_text())
 
+    def test_forward_moves_only_from_a_status_tempo_gave(self):  # #354
+        self.write(tc.OLD.split("task:")[0] + tc.TRACKERS.replace(
+            "sync: {assign: true, start: In Progress}", "sync: {start: In Progress, pr: In Review, merged: In QA}"))
+        for get, said in (("In Review", "MOVED: POD-3 -> In QA"), ("In QA", "SYNC: OK (already in In QA)"),
+                          ("Released", "SYNC: LEFT (POD-3 is in Released, not where TEMPO put it)")):
+            self.fake_atl(f"    print(json.dumps({{'fields': {{'status': {{'name': '{get}'}}}}}}))\n    sys.exit(0)")
+            self.assertEqual(self.cfg("sync", "merged", "--forward", "--text", "POD-3"), said + "\n")
+        self.fake_atl("    sys.exit('atl: boom')")
+        self.assertIn("WARN: POD-3 not moved", self.cfg("sync", "merged", "--forward", "--text", "POD-3"))
+
 
 if __name__ == "__main__":
     unittest.main()

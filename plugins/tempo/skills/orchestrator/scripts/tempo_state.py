@@ -390,6 +390,14 @@ def find_pr(s, url):
     return hit[0] if len(hit) == 1 else None
 
 
+def record_pr(s, e, state):
+    """Record that the PR entry merged or closed. A new merge is pending until tempo_land.py landed it, so the scheduled
+    run finishes what a session that died after this left."""
+    if state == "MERGED" and e.get("state") != "MERGED":
+        s["landing"] = {**{k: v for k, v in (s.get("landing") or {}).items() if k != "done"}, "pending": True}
+    e["state"] = state
+
+
 def followup_ready(s, f):
     return f["status"] == "OPEN" and all((find_pr(s, u) or {}).get("state") == "MERGED" for u in f.get("after", []))
 
@@ -611,6 +619,14 @@ def pr_after(f):
     return f" after {', '.join(f['after'])} merge{'s' if len(f['after']) == 1 else ''}" if f.get("after") else ""
 
 
+def landing_lines(s):
+    """What tempo_land.py finished after the merge, for `show`."""
+    here = s.get("landing") or {}
+    if not here.get("done"):
+        return []
+    return [f"Landed: {here['done']}"] + [f"Left after the merge: {x}" for x in here.get("left") or []]
+
+
 def render(s):
     L = [f"# Task State: {s['task']}",
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
@@ -635,7 +651,8 @@ def render(s):
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
-      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
+      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else [])
+      + landing_lines(s))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
             + ([f"Integrate running on {s['overlap']['head']}: its review and QA count only once it passes"]
                if s.get("overlap") else [])
@@ -3911,7 +3928,7 @@ def _record_path(kind, key):
 
 # ---------- leases ----------
 
-_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots|landing")
 
 
 def _lease_backend(name):
@@ -5195,7 +5212,7 @@ def _edit(a, d, st, slow, out):
                 if got.get("error"):
                     print(f"UNVERIFIED: {e['url']}: {got['error']}")
                 elif got.get("state") in ("MERGED", "CLOSED") and got["state"] != old_state:
-                    e["state"] = got["state"]
+                    record_pr(st, e, got["state"])
                     changed.append(e["url"])
                     print(f"REFRESH: {e['url']} {old_state} -> {e['state']}")
                 else:
@@ -5229,7 +5246,7 @@ def _edit(a, d, st, slow, out):
         else:
             if not e:
                 sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")
-            e["state"] = "MERGED" if a.action == "merged" else "CLOSED"
+            record_pr(st, e, "MERGED" if a.action == "merged" else "CLOSED")
         print(f"PR: {e['url']}  STATE: {e['state']}  PRS: {len(st['prs'])}")
         for f in st["followups"]:
             if followup_ready(st, f):

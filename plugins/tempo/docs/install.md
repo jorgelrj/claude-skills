@@ -13,6 +13,7 @@ Read this to install TEMPO, update it, load it from a checkout while you change 
 - The GitHub CLI, signed in: `gh auth login`. TEMPO opens PRs, reads checks and posts the QA comment through it.
 - For Jira tickets: the atlassian-multi plugin from the same marketplace. TEMPO finds its `atl.py` in the plugin cache.
 - On native Windows: Git for Windows. TEMPO runs bash commands through Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`, or the `bash.exe` next to `git`).
+- Optional, on macOS, Linux and Windows: `/tempo:notify install` adds a scheduled job of your own user (launchd, a systemd timer or cron, the Windows Task Scheduler). It sends the reminders and finishes each task after its PR merged. Without it, run `/tempo:cleanup` after a merge.
 
 ### The fixed Python
 

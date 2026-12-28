@@ -74,6 +74,7 @@ The task state is a live ledger. It is in the store, not in a file of the task f
     docs/               (LOCAL docs home only: staged docs, base/ new/ acks.txt, applied.json after the merge)
     qa/                 (QA evidence: AC-n.http.txt, AC-n.png, AC-n.txt, design/, progress.md; pr-comment-rN.md, the PR comment)
     pr.md
+    worktree-files/     (git-ignored files saved from a removed worktree, one folder each)
     esc-1.md
     decisions.md        (autopilot only)
   QA-AV-12/             (/tempo:qa: criteria.md, qa-r1.md, qa/)

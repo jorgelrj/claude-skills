@@ -129,12 +129,12 @@ A repo that names none sends nothing to Slack. A repo with no Slack setting of i
 
 **One channel, or both.** Set only what you want: Pushover alone, Slack alone, or both (each message goes to every active channel). A channel is active when its secrets are set and its `enabled` is not false; Slack is active for a repo only when the repo names a destination or holds an inline secret.
 
-**Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` work too, as does `${env:NAME}` in the file, inside a Slack destination as well. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` that points to `${env:<VAR>}` inside a destination. A Slack key (`webhook_url`, `bot_token`, `channel` or `mention`) given as `${env:NAME}`, in a destination or in the repo's own Slack setting, reaches the alert at `wait` time but not the scheduled reminders and digests, which run outside your shell; `status` and `install` name each such key and say whether reminders and digests still reach Slack without it. Put the value in the user notify file (a destination) or in the repo's `.tempo/config.local.yaml` (its own setting). Windows gets the alert at `wait` time, and `install` refuses there: for reminders, schedule the command `install` prints (`python <plugin>/skills/orchestrator/scripts/tempo_notify.py tick`) every few minutes with Task Scheduler.
+**Env vars.** `TEMPO_PUSHOVER_USER_KEY` and `TEMPO_PUSHOVER_APP_TOKEN` work too, as does `${env:NAME}` in the file, inside a Slack destination as well. `TEMPO_SLACK_WEBHOOK_URL`, `TEMPO_SLACK_BOT_TOKEN` and `TEMPO_SLACK_CHANNEL` are no longer read: a set one gives a `WARN:` that points to `${env:<VAR>}` inside a destination. A Slack key (`webhook_url`, `bot_token`, `channel` or `mention`) given as `${env:NAME}`, in a destination or in the repo's own Slack setting, reaches the alert at `wait` time but not the scheduled reminders and digests, which run outside your shell; `status` and `install` name each such key and say whether reminders and digests still reach Slack without it. Put the value in the user notify file (a destination) or in the repo's `.tempo/config.local.yaml` (its own setting). On Windows `install` adds a Task Scheduler task of your own user, no administrator needed; it runs while you are logged on.
 
 | Command | Does |
 |---|---|
 | `/tempo:notify test` | sends one test message to each active channel; the Slack line names the destination |
-| `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest; `status` shows it, `uninstall` removes it |
+| `/tempo:notify install` | installs the scheduled check (every `notify.tick_minutes`, 5 by default) for reminders and the digest, which also finishes each task after its PR merged (ticket, local docs, worktrees, branches); then tests `gh` and the ticket tool from the job itself; `status` shows it, `uninstall` removes it |
 | `/tempo:notify list`, `dismiss <task>` | shows open waits, each with its Slack destination (`slack:<name>`, or `slack:inline`); stops the reminders for one (a task id two repos share needs the task folder, `dismiss <path>/.tempo/T-001`; TEMPO lists the folders when it cannot tell) |
 
 To turn it all off: `notify.enabled: false`, or `enabled: false` on one channel (`pushover`, `slack`, `desktop`). Every key is in [docs/config.md](docs/config.md#notify).
@@ -166,7 +166,7 @@ To pick a task up again:
 | A bug reporter answered | `/tempo:resume <task-id> reporter: <their words>` |
 | The PR got comments after the task ended | `/tempo:resume <task-id> <what to change>` |
 
-When tasks pile up, `/tempo:cleanup` removes finished worktrees and branches, `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, `/tempo:stale` finds tasks nobody will resume, drops them on your yes and archives them, `/tempo:drop` drops one task with a reason, and `/tempo:sweep` stops leftover processes.
+When tasks pile up, `/tempo:cleanup` finishes merged tasks (ticket, local docs, worktrees, branches; the scheduled job of `/tempo:notify install` does it by itself), `/tempo:distill` saves the rules you gave into `.tempo/rules.md` and archives the sessions, `/tempo:stale` finds tasks nobody will resume, drops them on your yes and archives them, `/tempo:drop` drops one task with a reason, and `/tempo:sweep` stops leftover processes.
 
 ## Review and QA are different checks
 

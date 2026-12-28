@@ -42,7 +42,7 @@ The Open PRs strip, and `tempo_dash.py prs`, show the open PRs of the listed tas
 
 - gh runs only when something asks: the page, the panel, or `tempo_dash.py prs` (`/tempo:dash prs`) from a terminal. The strip asks only while a listed task has an open PR and the tab is visible.
 - Only PRs that are neither recorded MERGED or CLOSED in the task's state nor seen merged or closed by GitHub's last good answer are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
-- It only reads. `tempo_state.py pr <dir> refresh` (run by `/tempo:cleanup`) is what records a PR as MERGED or CLOSED in the task's state.
+- It only reads. `tempo_land.py` (run by the scheduled job and `/tempo:cleanup`) is what records a PR as MERGED or CLOSED in the task's state.
 
 ## Campaigns
 
