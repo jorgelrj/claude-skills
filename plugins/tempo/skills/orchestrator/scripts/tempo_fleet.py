@@ -2027,12 +2027,13 @@ def _queued(rec, why):
 
 
 def resumed_unseen(rec, st):
-    """`resume` woke a task that had ended, and the new session has not written its state yet: the ended status in
-    state.json is the old one, not this session's end. `st`: as `_read_state` gave it, with its write time."""
+    """`resume` woke a task that had ended, and no command has ended it again since: the ended status in state.json is
+    the old one, not this session's end. The new session may write other things (`--autopilot`, `--base-commit`)
+    before it sets RUNNING. `st`: as `_read_state` gave it, with its write time."""
     since = rec.get("resumed_at")
     if not rec.get("resumed_from") or not since or st.get("status") != rec["resumed_from"]:
         return False
-    return st.written <= since
+    return st.written <= since or tempo_state.last_end(task_dir(rec)) <= since
 
 
 def words_unseen(rec):

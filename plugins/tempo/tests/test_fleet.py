@@ -4597,12 +4597,12 @@ class StateMachine(Base):
         """A task that ended `old` 120 s ago, resumed 60 s ago: the new session has not written its state yet."""
         d = self.task("K-1")
         self.write_status(d, old)
-        state_seed.set_written(d, time.time() - 120)
+        state_seed.set_written(d, time.time() - 120, events=True)
         self.record(task="T-001", task_dir=str(d), resumed_from=old, resumed_at=time.time() - 60, **fields)
         return d
 
     def write_status(self, d, status):
-        state_seed.set_status(d, status)
+        self.state(*(["drop", d, "--why", "x"] if status == "DROPPED" else ["set", d, "--status", status]))
 
     @contextlib.contextmanager
     def written_during_the_look(self, d, status):
@@ -4628,6 +4628,17 @@ class StateMachine(Base):
         with self.written_during_the_look(d, "ABORTED"):
             self.assertIsNotNone(self.look())
         self.assertEqual(self.status_now(), "RUNNING")
+        self.assertIsNone(self.look())
+        self.assertEqual(self.status_now(), "ABORTED")
+
+    def test_a_resume_that_writes_before_it_sets_running_does_not_end_the_worker(self):
+        self.term(status="working")
+        d = self.resumed_on("ABORTED", terminal="t1", runs=[{"start": time.time() - 60}])
+        for change in (("--autopilot", "on"), ("--base-commit", "def")):
+            self.state("set", d, *change)
+            self.assertIsNotNone(self.look())
+            self.assertEqual(self.status_now(), "RUNNING")
+        self.state("set", d, "--status", "ABORTED")  # the new session ends it with the status it had
         self.assertIsNone(self.look())
         self.assertEqual(self.status_now(), "ABORTED")
 

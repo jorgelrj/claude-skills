@@ -2909,6 +2909,22 @@ def touched(dir, procs=False):
     return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
 
 
+def last_end(dir):
+    """Epoch seconds of the last command that ended the task; 0.0 when none did. Only `set` and `drop` end one
+    (`_edit`), and each adds its event in the same transaction."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        rows = db.all("SELECT value, updated_at FROM events WHERE task_uid = ? ORDER BY position DESC", (row["uid"],))
+    for r in rows:
+        e = _loads(r["value"])
+        if e.get("ev") == "drop" or e.get("ev") == "set" and (e.get("status") in ENDED or e.get("stage") == "DONE"):
+            return tempo_db.epoch_seconds(r["updated_at"])
+    return 0.0
+
+
 def _standing(row):
     """Whether the folder recorded for the task `row` is there and still its own; the error when that cannot be told."""
     folder = _folder_of(row)
