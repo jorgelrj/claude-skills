@@ -27,7 +27,7 @@ Usage: tempo_campaign.py <command> ...
                        `campaign.*` and `limits.max_parallel_tasks` from the repo's config now (a later config edit
                        reaches the campaign at `resume ID`). --repo overrides the plan's repo. Prints
                        `CAMPAIGN: <ID> RUNNING <n> nodes, <w> waves, supervisor <pid>` and the WATCH: command
-                       (`status <ID> --watch`). First it claims the tickets: where a tracker's `sync:` is set,
+                       (`status <ID> --wait`). First it claims the tickets: where a tracker's `sync:` is set,
                        each node's ticket and its sub-tasks still to do are assigned to you and moved to
                        `sync.start` now, not when the node's turn comes (CLAIMED:/LEFT:/WARN: lines; a `plan` node's
                        and one assigned to someone else are left). `resume ID` of a STOPPED campaign and a `replan`
@@ -53,11 +53,14 @@ Usage: tempo_campaign.py <command> ...
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
                        no fleet call), so it is cheap to poll.
-                       --watch is the campaign watcher: run it with Claude Code's Monitor tool. With ID it watches that
+                       --wait is the campaign watcher: run it as a background Bash command (run_in_background), as the
+                       whole command, and again each time it returns; it exits after the first poll that printed
+                       something. With ID it watches that
                        campaign only (the /tempo:campaign session's way: each session watches its own campaign);
-                       without, every campaign. Each poll it prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
-                       `  PR:` lines) when a node starts, or turns BLOCKED, STALLED, ORPHANED, CI-WAIT, DONE, FAILED,
-                       ABORTED, BLOCKED-BY or SKIPPED; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       without, every campaign. A poll prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
+                       `  PR:` lines) when a node turns BLOCKED, STALLED, ORPHANED, DONE, FAILED,
+                       ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
                        BEHIND base or changes request) whose node finished and waits on your merge, or whose
                        RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
@@ -66,17 +69,19 @@ Usage: tempo_campaign.py <command> ...
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
                        node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
                        a re-review raises it while its PR shows the blocker, or says `<node> waits on a re-review; its PR
-                       status could not be read` when no PR state was read; once the request ended it gets the merge need); `HOLD:
-                       <ID> new starts held: <why>` and `HOLD: <ID> released` (while RUNNING); and `CAMPAIGN: <ID>
-                       <STATE> <done>/<total> <reason>` when the campaign's state changes: into and out of LIMIT (the
-                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED, and RUNNING
-                       again (`resumed: ...`); `summary: <path>` at the end.
+                       status could not be read` when no PR state was read; once the request ended it gets the merge need); and `CAMPAIGN: <ID>
+                       <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
+                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
+                       `summary: <path>` at the end.
+                       It prints nothing for what needs nobody: a hold on new starts, however long, a node that
+                       started, reached CI-WAIT, was SKIPPED or was paused with `fleet pause`, and a campaign RUNNING
+                       again. `status <ID>` shows them.
                        It exits when no campaign is live (`CAMPAIGN: <ID> is not live; the watcher ends` with ID),
                        after --max S, or when a newer watcher of the same scope took over (do not start it again
                        then: the newer one prints). What it reported is kept in watcher.state (watcher.<ID>.state
                        with ID): started again, it prints nothing twice.
-                       --wait is the same watcher, but it exits after the first poll that printed something (for a
-                       caller with no Monitor tool: a background command, run again each time it returns).
+                       --watch is the same watcher, but it goes on after a change (for Claude Code's Monitor tool,
+                       in a session with no background Bash).
   stack ID [--branch B]
                        stacked delivery (`campaign.delivery: stack`, the default): once the campaign is DONE or
                        PARTIAL, merge every node's open PR branch, in dependency order, onto one branch per repo
@@ -4200,7 +4205,7 @@ def cmd_start(a):
         raise Refused(msg)
     nw = max(an["waves"].values(), default=-1) + 1
     print(f"CAMPAIGN: {cid} RUNNING {len(plan['nodes'])} nodes, {nw} waves, supervisor {pid}")
-    print(f"WATCH: {watch_cmd(cid, '--watch')}")
+    print(f"WATCH: {watch_cmd(cid, '--wait')}")
     return 0
 
 

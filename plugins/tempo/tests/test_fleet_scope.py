@@ -335,9 +335,9 @@ sys.exit(subprocess.call([{shutil.which("git")!r}] + [x for x in a if x not in o
     def test_notify_for_a_worker_out_of_the_callers_scope_names_its_repo(self):
         out = self.fleet_from(self.repo, "start", "K-1", "--repo", self.other, "--", "add a thing", sid=None)
         line = [x for x in out.splitlines() if x.startswith("NOTIFY:")]
-        self.assertEqual(line, [f"NOTIFY: K-1 belongs to {self.other}: run the fleet watcher from there with the "
-                                "Monitor tool (timeout_ms at its maximum; arm it again when it expires or exits): "
-                                + shlex.join([sys.executable, str(FLEET), "status", "--watch"])])
+        self.assertEqual(line, [f"NOTIFY: K-1 belongs to {self.other}: run the fleet watcher from there "
+                                f"{tempo_fleet.ARM}: "
+                                + shlex.join([sys.executable, str(FLEET), "status", "--wait"])])
 
     def test_start_on_a_key_live_in_another_project_says_to_pick_another(self):
         self.worker(self.other, "THEIR-1")

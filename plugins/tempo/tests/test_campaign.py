@@ -4393,7 +4393,7 @@ class Guard(Base):
             return subprocess.run([PY, str(PLUGIN / "hooks" / "guard_spawn.py")], capture_output=True, text=True,
                                   input=json.dumps({"tool_input": {"command": cmd, "run_in_background": True}}),
                                   env=env).stdout
-        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_campaign.py status --wait"), "")
+        self.assertEqual(hook(f"python3 {SCRIPTS}/tempo_campaign.py status camp-1 --wait"), "")
         self.assertEqual(hook(f"python3 '{SCRIPTS}/tempo_campaign.py' status --watch"), "")
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py status --wait; sleep 999"))
         self.assertIn("deny", hook(f"python3 {SCRIPTS}/tempo_campaign.py _supervise camp-1"))

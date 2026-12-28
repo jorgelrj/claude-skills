@@ -55,23 +55,24 @@ Usage: tempo_fleet.py <command> ...
                        one line per worker in scope (see Scope): status, task, stage, backend and session, minutes, turns, USD, PR, and
                        the reason or next step. With KEY: the detail, the open question (`TEMPO WAITING:` line) and
                        how to attach.
-                       --watch (no KEY) is the fleet watcher: one long-lived command for all of them. Each time a
-                       worker's state changes into WAITING (a new question too), BLOCKED, STALLED, ORPHANED, DONE,
-                       FAILED or ABORTED it prints that worker's line, then its `TEMPO WAITING:` line when it waits
-                       on a question, then its PR lines, flushed at once. It does not exit on a change, and an
-                       answer or a resume needs nothing armed again: the worker runs, and its next change is
-                       printed too. It exits when no worker in scope is live, after --max S, or when a newer watcher of
-                       the same session and repo started (one runs at a time in each). Run it with Claude Code's Monitor
-                       tool, which turns each stdout line into a notification. What it reported is kept in the
+                       --wait (no KEY) is the fleet watcher: one command for all of them. When a worker's state
+                       changes into WAITING (a new question too), BLOCKED, STALLED, ORPHANED, DONE, FAILED or
+                       ABORTED, or it parks on a pause of yours (PAUSED; a campaign's is not told), it prints that
+                       worker's line, then its `TEMPO WAITING:` line when it waits on a question, then its PR lines,
+                       and exits after that poll. Run it as a background Bash command (run_in_background), as the
+                       whole command, and run it again each time it returns with a worker's line. It also exits when
+                       no worker in scope is live (then a NOTIFY line says when to start it), after --max S, or when a
+                       newer watcher of the same session and repo started (one runs at a time in each; the newer one
+                       reports). What it reported is kept in the
                        database for this session and repo, and for the workers this session started in one memory
                        of the session, which the session's watchers in other repos share: each
-                       change of such a worker is printed once, by one of them. Started again (its Monitor expired), a
+                       change of such a worker is printed once, by one of them. Run again, a
                        watcher prints what changed meanwhile and nothing twice. The first watcher of a session and repo
                        also prints what ended with no watcher seeing it.
-                       --wait without KEY is the same watcher but exits after the first poll that printed anything
-                       (for a caller with no Monitor tool: a background command, run again each time it returns).
-                       --wait KEY blocks until that worker needs you or ended (or --max S ran out), then prints its
-                       line; kept for callers that used it before the fleet watcher.
+                       --watch is the same watcher, but it does not exit on a change: for Claude Code's Monitor tool,
+                       which turns each stdout line into a notification, in a session with no background Bash.
+                       --wait KEY blocks until that worker needs you, is PAUSED by you or ended (or --max S ran out),
+                       then prints its line; kept for callers that used it before the fleet watcher.
                        With KEY (--wait or not), each of the task's PRs (a workspace task's: each child's) gets a
                        line under the worker's, read now with gh:
                          PR: <url>  state OPEN|MERGED|CLOSED|?  ci green|pending|red|none|-|?[ · conflicts| · behind][ · review <word>]
@@ -91,8 +92,8 @@ Usage: tempo_fleet.py <command> ...
                        when the words were typed in, or `NOT SENT: <key> <reason>` when they were not (the send
                        failed: exit 1; no live session took them: a new run starts with them). Its last line (and
                        start's and resume's) is a `NOTIFY:` line: the fleet watcher's pid when one runs (nothing to
-                       start), else `NOTIFY: no fleet watcher runs: start it now with the Monitor tool ...:
-                       <status --watch>`. TEMPO_FLEET_NOTIFY_LINE=0 leaves that line out (a campaign sets it).
+                       start), else `NOTIFY: no fleet watcher runs: start it now as a background Bash command ...:
+                       <status --wait>`. TEMPO_FLEET_NOTIFY_LINE=0 leaves that line out (a campaign sets it).
   resume KEY [words]   continue a worker that stalled, failed, was stopped, or waits out a limit (the wait ends now).
                        Words go to `/tempo:resume <task> <words>` and print the SENT or NOT SENT line as `answer` does. A live hc or tmux session gets them typed in; a
                        headless worker that is running takes none (refused: wait for it or stop it), and one at
@@ -121,9 +122,13 @@ Usage: tempo_fleet.py <command> ...
                        the pause it read, so a later take-over stays. `answer` and words that open with `retry:` lift
                        no pause.
   stop KEY | --all     end the worker's supervisor and its session (only one the fleet started), then mark the task
-                       ABORTED through tempo_state.py. A queued worker is just dropped. An ended worker is left as it
-                       is, except that `stop KEY` closes the open session of one that is FAILED with "run ended with
-                       no task folder"; it stays FAILED.
+                       ABORTED through tempo_state.py. A queued worker is just dropped. A session that is being
+                       started gets 15 s to be recorded first. What could not be closed or told follows the status on
+                       the STOP line and in the reason: a session that may still run, a Herdr space that is still
+                       open (exit 0 all the same). `stop KEY` again looks for it again and ends it. Another ended
+                       worker is left as it is, except that `stop KEY` closes the open session of one that is FAILED
+                       with "run ended with no task folder"; it stays FAILED. One FAILED with a task folder keeps its
+                       session, and the line says how to attach. --all with none live prints `STOP: no worker is live`.
   unclaim KEY          hand back the tickets `start` claimed for a worker that ended and is not DONE: `start` assigns the request's ticket
                        and its open sub-tasks and moves them to sync.start at once, queued or not, where the
                        tracker's sync: is set (never with --flow plan). Each gets back the status it had and loses
@@ -135,10 +140,11 @@ Usage: tempo_fleet.py <command> ...
 Exit 0 ok, 1 error.
 
 Statuses: QUEUED (waits for a slot, a dependency or the account limit: the reason says which), RUNNING, WAITING
-(a question for you, a workspace child's or a slice's included, or a PR that waits on your merge, approval or word),
+(a question for you, a workspace child's or a slice's included, or a PR that waits on your merge, approval or word;
+in parentheses after a question: why your last answer to it was not used),
 BLOCKED (a dialog or permission prompt in the
-session: attach), STALLED (the session went quiet, or a headless run ended, without the task ending or
-asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
+session: attach), STALLED (the session went quiet, its Claude process ended while its terminal stayed open, or a
+headless run ended, without the task ending or asking; a run that ends inside a CI round stalls too; a worker with no task folder is STALLED only when it sits idle
 after a resume), STARTING (launching; or words typed into a session with no task folder that is not yet seen
 working), LIMIT (waits for the usage limit to reset, then resumes by
 itself), PAUSED (parked on a `pause`; it waits for `resume`), CI-WAIT (the task waits on its PR's checks, or a headless worker's green PR on your merge, which the fleet
@@ -3504,6 +3510,9 @@ def reread(key, rec):
         return rec
 
 
+ARM = "as a background Bash command (run_in_background; run it again each time it returns with a worker's line)"
+
+
 def rearm_line(key):
     """The NOTIFY line start, answer and resume print last: a watcher (watcher_pid) reports each of the worker's
     changes and survives answers and resumes, so the line only says whether it runs, and the whole command
@@ -3513,17 +3522,16 @@ def rearm_line(key):
         rec = load(key)
     except tempo_os.Unreadable as e:  # the command has acted: only this line is less exact
         warn_unread(e, key)
-        return (f"NOTIFY: {key}'s record cannot be read now: if no fleet watcher runs, start it with the Monitor tool "
-                f"(timeout_ms at its maximum; arm it again when it expires or exits): {watch_cmd('--watch')}")
+        return (f"NOTIFY: {key}'s record cannot be read now: if no fleet watcher runs, start it {ARM}: "
+                f"{watch_cmd('--wait')}")
     if rec and not in_scope(rec):
-        return (f"NOTIFY: {key} belongs to {rec.get('repo')}: run the fleet watcher from there with the Monitor tool "
-                f"(timeout_ms at its maximum; arm it again when it expires or exits): {watch_cmd('--watch')}")
+        return (f"NOTIFY: {key} belongs to {rec.get('repo')}: run the fleet watcher from there {ARM}: "
+                f"{watch_cmd('--wait')}")
     with tempo_state.lease("fleet-watch:all"):  # the watcher decides to end under it, after a last look
         pid = watcher_pid(rec)
     if pid:
         return f"NOTIFY: the fleet watcher (pid {pid}) reports {key}'s next change; nothing to start"
-    return (f"NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; "
-            f"arm it again when it expires or exits): {watch_cmd('--watch')}")
+    return f"NOTIFY: no fleet watcher runs: start it now {ARM}: {watch_cmd('--wait')}"
 
 
 # ---------------------------------------------------------------- the fleet watcher (#200)

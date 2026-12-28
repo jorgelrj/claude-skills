@@ -323,8 +323,8 @@ open(os.path.join(os.environ["FAKE"], "notify.txt"), "a").write(json.dumps(sys.a
 # the desktop banner of a wait (the notifier's alert): the line that tells Jorge how to answer
 ASKED = "/tempo:resume T-001 <answer>"
 
-NO_WATCHER = ("NOTIFY: no fleet watcher runs: start it now with the Monitor tool (timeout_ms at its maximum; arm it "
-              f"again when it expires or exits): {shlex.join([sys.executable, str(SCRIPTS / 'tempo_fleet.py'), 'status', '--watch'])}")
+NO_WATCHER = (f"NOTIFY: no fleet watcher runs: start it now {tempo_fleet.ARM}: "
+              f"{shlex.join([sys.executable, str(SCRIPTS / 'tempo_fleet.py'), 'status', '--wait'])}")
 
 
 class Base(unittest.TestCase):
@@ -4246,7 +4246,8 @@ class Wiring(Base):
         cmd = (PLUGIN / "commands" / "fleet.md").read_text()
         for want in ("tempo_fleet.py", "--wait", "NEEDS-JORGE", "--explain", "bypassPermissions", "answer"):
             self.assertIn(want, cmd)
-        # #200: one fleet watcher, streamed by the Monitor tool, not a notifier per worker re-armed after each answer
+        # #200: one fleet watcher, not a notifier per worker re-armed after each answer; a background command (#351)
+        self.assertIn("`<fleet> status --wait` (no KEY), as a background Bash command", cmd)
         self.assertIn("`<fleet> status --watch`", cmd)
         self.assertIn("Monitor tool", cmd)
         self.assertNotIn("arms the worker's notifier again", cmd)
@@ -4471,7 +4472,7 @@ class UnreadableAfterAnAction(Base):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             tempo_fleet.print_notify("K-1")
         self.assertIn("NOTIFY:", out.getvalue())
-        self.assertIn("--watch", out.getvalue())
+        self.assertIn("--wait", out.getvalue())
         self.assertIn("WARN: cannot read K-1.json", err.getvalue())
 
     def test_resume(self):

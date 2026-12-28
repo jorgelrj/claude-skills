@@ -346,8 +346,8 @@ if got is None:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 tempo_fleet.print_notify("K-1")  # what start, answer and resume print last
-            campaign = tc.watch_cmd("--watch")
-        self.assertIn("status --watch", out.getvalue())
+            campaign = tc.watch_cmd("--wait")
+        self.assertIn("status --wait", out.getvalue())
         with self.subTest(where="fleet NOTIFY line"):
             self.assertNotRegex(out.getvalue(), bare)
         with self.subTest(where="campaign watcher command"):
