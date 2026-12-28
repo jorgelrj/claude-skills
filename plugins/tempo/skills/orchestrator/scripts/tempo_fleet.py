@@ -1627,7 +1627,8 @@ def _record_launch(cur, got, session, message):
     cur["runs"] = (cur.get("runs") or []) + [{"start": now(), "backend": cur["backend"], "terminal": got["terminal"],
                                               "session_id": session, "message": message[:300]}]
     cur.update(launched=now(), by_you=None, launching=None,
-               **{k: v for k, v in got.items() if k in ("terminal", "pid", "name", "space", "session_id", "log_offset")})
+               **{k: v for k, v in got.items() if k in ("terminal", "pid", "name", "space", "space_unread",
+                                                        "session_id", "log_offset")})
 
 
 def launch(rec, message=None, resume=None):
@@ -4305,7 +4306,11 @@ def space_left(rec):
         spaces, name = herdr_spaces(), Hc.space_name(rec["key"])
         if spaces is None:
             return f'; the Herdr spaces could not be listed: its space "{name}" may still be open'
-        return f'; its Herdr space "{name}" is still open' if unread_space(rec, spaces) else ""
+        if unread_space(rec, spaces):
+            return f'; its Herdr space "{name}" is still open'
+        if any(called == name for called, _ in spaces.values()):
+            return f'; its Herdr space "{name}" stays open: it holds another terminal'
+        return ""
     name = rec.get("name") or rec["space"]
     for _ in range(10):  # the window may still be closing it
         spaces = herdr_spaces()
@@ -4439,6 +4444,9 @@ def stop_one(key):
             rec = {**rec, **seen}
         else:
             note += not_found(rec, kind, got, mark["at"])
+    else:  # the supervisor may have recorded a run whose space it could not read
+        seen = asked_again(rec)
+        rec = {**rec, **seen}
     if rec.get("terminal") or rec.get("pid"):
         note += close_session(rec)
     st, unread = _state_or_why(rec)

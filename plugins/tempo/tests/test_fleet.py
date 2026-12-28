@@ -3530,6 +3530,18 @@ class Stop(Base):
             self.assertEqual(self.fleet("stop", "K-1").strip(), "STOP: K-1 ABORTED")
         self.assertEqual(self.herdr()["closed"], ["sp1"])
 
+    def test_a_space_the_supervisor_could_not_read_is_closed_by_the_first_stop(self):
+        self.unrecorded()
+        rec = tempo_fleet.load("K-1")
+        with self.failing("herdr-app ls", times=1):
+            kind, got = tempo_fleet.backend_of(rec).look(rec)
+        self.assertEqual((kind, got.get("space"), got.get("space_unread")), ("found", None, True))
+        cur = dict(rec)
+        tempo_fleet._record_launch(cur, got, rec.get("session_id"), "m")  # as the supervisor's own look does
+        tempo_fleet.update("K-1", **{k: v for k, v in cur.items() if k != "key"})
+        self.assertEqual(self.fleet("stop", "K-1").strip(), "STOP: K-1 ABORTED")
+        self.assertEqual(self.herdr()["closed"], ["sp1"])
+
     def test_stop_of_a_failed_worker_names_the_space_it_leaves(self):
         for case, extra, part, says in (("not listed", [], "herdr-app ls", "the Herdr spaces could not be listed"),
                                         ("another tab", ["t9"], "nothing", "stays open: it holds another terminal")):
