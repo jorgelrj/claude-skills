@@ -932,9 +932,7 @@ def parts(d, st):
         ds = [l.strip() for l in section(text, 1).splitlines() if re.match(r"\s*-\s*D-\d+", l)]
         out["extra"] = "\n".join(ds) if ds else "approve the Spec"
     elif f == "pr.md":
-        if review_wait(st):
-            out["extra"] = "\n".join([str(st.get("next") or ""), pr_url(st)])
-        elif st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
+        if st.get("flow") == "WORKSPACE":  # a parent has no PR of its own: its next line, then each open child PR
             out["extra"] = "\n".join(x for x in (str(st.get("next") or ""), workspace_prs(st)) if x)
         else:
             out["extra"] = pr_url(st)
@@ -942,13 +940,6 @@ def parts(d, st):
         body = text.split("\n", 1)[1] if "\n" in text else ""
         out["extra"] = clean(body)[:300].strip()
     return out
-
-
-def review_wait(st):
-    """A pr.md wait at CI-WAIT parked on a standing changes request (orchestrator 3.12.1 step 2.3.1): it waits on the
-    reviewer's re-review, not on a merge."""
-    return (Path(st.get("waiting") or "").name == "pr.md" and st.get("stage") == "CI-WAIT"
-            and str(st.get("next") or "").startswith("CI-WAIT: changes requested"))
 
 
 def workspace_prs(st):
@@ -1020,7 +1011,7 @@ def fit(head, body, tail, limit, rec=""):
 def alert_text(d, st, kind, channel, queue="", age=None):
     """(title, text) of the alert for one channel; `age` (minutes) marks a reminder."""
     task = st.get("task") or Path(d).name
-    title = f"TEMPO {task}: {'waits on a re-review' if review_wait(st) else KIND_WORDS.get(kind, KIND_WORDS['question'])}"
+    title = f"TEMPO {task}: {KIND_WORDS.get(kind, KIND_WORDS['question'])}"
     if age is not None:
         title += f" (waiting {fmt_age(age)})"
     p = parts(d, st)
@@ -1202,10 +1193,9 @@ def _off():
 
 
 def stacked_merge_wait(d, st):
-    """A campaign worker's green PR in a live campaign that delivers one stacked PR: nobody has to merge it, so its
+    """The merge wait an older version left on a campaign worker's green PR, in a live campaign that delivers one stacked PR: nobody has to merge it, so its
     wait sends nothing (#274, #240). Unreadable records send as before."""
-    if not (st and st.get("fleet") and st.get("stage") == "CI-WAIT" and Path(st.get("waiting") or "").name == "pr.md"
-            and not str(st.get("next") or "").startswith("CI-WAIT: changes requested")):
+    if not (st and st.get("fleet") and st.get("stage") == "CI-WAIT" and Path(st.get("waiting") or "").name == "pr.md"):
         return False
     for rec in tempo_state.records("campaign", unreadable=[]).values():
         try:
@@ -1789,10 +1779,9 @@ def cmd_dismiss(arg, say=print):
     return 0
 
 
-def event(rec, status, text, title=None):
+def event(rec, status, text):
     """For tempo_fleet.py: a fleet event. The desktop banner always, Pushover and Slack for the statuses of
-    notify.fleet.remote_statuses. The title is `TEMPO fleet <KEY>` unless the caller gives one (the park on a
-    re-review: `TEMPO <task>: waits on a re-review`). Never raises."""
+    notify.fleet.remote_statuses. Never raises."""
     try:
         if _off() or os.environ.get("TEMPO_FLEET_NOTIFY") == "0" or not (rec.get("fleet") or {}).get("notify", True):
             return
@@ -1811,7 +1800,7 @@ def event(rec, status, text, title=None):
         for ch in channels.active(n):
             if ch in REMOTE and (not remote or quiet):
                 continue
-            channels.send(ch, n, base_msg(n, ch, title or f"TEMPO fleet {rec['key']}", str(text), quiet))
+            channels.send(ch, n, base_msg(n, ch, f"TEMPO fleet {rec['key']}", str(text), quiet))
     except Exception:
         pass
 

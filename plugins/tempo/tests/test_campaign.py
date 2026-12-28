@@ -558,16 +558,11 @@ class Edges(Base):
     def test_after_pr_and_stack(self):
         for kind in ("after-pr", "stack"):
             self.assertEqual(self.met(kind, status="DONE", prs_at=1.0), (True, ""))
-            self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("OPEN", "green")]), (True, ""))
+            self.assertEqual(self.met(kind, status="DONE", prs=[self.pr("OPEN", "pending")]), (True, ""))  # its task judged it
             self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("MERGED", "-")]), (True, ""))
-            self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("OPEN", "pending")]),
-                             (False, f"{kind} A: PR #12 ci pending"))
-            self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("OPEN", "red")])[0], False)
-            self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("OPEN", "?")])[0], False)
+            self.assertEqual(self.met(kind, status="CI-WAIT", prs=[self.pr("OPEN", "green")]),
+                             (False, f"{kind} A: not done yet (CI-WAIT); it ends once its PR is green and quiet"))
             self.assertEqual(self.met(kind, status="RUNNING"), (False, f"{kind} A: no PR yet (RUNNING)"))
-            # read before a status change: an open PR counts again only once read anew; merged ones need no read
-            self.assertEqual(self.met(kind, status="RUNNING", prs=[self.pr("OPEN", "green")], prs_at=None),
-                             (False, f"{kind} A: back at work (RUNNING); its PR is read again at its next stop"))
             self.assertEqual(self.met(kind, status="RUNNING", prs=[self.pr("MERGED", "-")], prs_at=None), (True, ""))
 
     def test_a_stack_on_a_done_dependency_with_no_pr_starts_on_the_base(self):
@@ -600,12 +595,6 @@ class Edges(Base):
         argv = tc.start_argv(r, "B")
         self.assertEqual(argv[argv.index("--stack-on") + 1], "A")
         self.assertNotIn("note: this comes after A", argv[-1])
-
-    def test_no_checks_count_as_green_only_when_none_are_required(self):
-        self.assertTrue(self.met("after-pr", status="CI-WAIT", prs=[self.pr("OPEN", "none")], required_checks=[])[0])
-        ok, why = self.met("after-pr", status="CI-WAIT", prs=[self.pr("OPEN", "none")], required_checks=["build"])
-        self.assertFalse(ok)
-        self.assertIn("requires", why)
 
     def test_a_closed_pr_meets_no_edge(self):
         u = "https://github.com/o/r/pull/12"
@@ -649,11 +638,11 @@ class Edges(Base):
         self.assertEqual(self.rec()["nodes"]["B"]["reason"], f"after-merge A: waits for your merge of {u}")
 
     def test_a_workspace_dependency_needs_every_pr(self):
-        prs = [self.pr("MERGED", "-", 5), self.pr("OPEN", "pending", 6)]
-        self.assertEqual(self.met("after-pr", status="CI-WAIT", prs=prs), (False, "after-pr A: PR #6 ci pending"))
-        prs[1] = self.pr("OPEN", "green", 6)
-        self.assertTrue(self.met("after-pr", status="CI-WAIT", prs=prs)[0])
-        self.assertFalse(self.met("after-merge", status="CI-WAIT", prs=prs)[0])
+        prs = [self.pr("MERGED", "-", 5), self.pr("OPEN", "green", 6)]
+        self.assertFalse(self.met("after-pr", status="CI-WAIT", prs=prs)[0])
+        self.assertFalse(self.met("after-merge", status="DONE", prs=prs)[0])
+        prs[1] = self.pr("MERGED", "-", 6)
+        self.assertTrue(self.met("after-merge", status="DONE", prs=prs)[0])
 
     def test_a_plan_dependency_is_met_at_done_and_a_skipped_one_always(self):
         for kind in tc.EDGE_KINDS:
@@ -1537,7 +1526,8 @@ class Sync(Base):
         n = self.rec()["nodes"]["A"]
         self.assertEqual((n["status"], n["wait_kind"], n["question"], n["stage"]), ("WAITING", "question", q, "SPEC"))
         self.assertEqual(n["prs"][0]["ci"], "pending")
-        self.assertEqual(self.rec()["nodes"]["B"]["reason"], "after-pr A: PR #3 ci pending")
+        self.assertEqual(self.rec()["nodes"]["B"]["reason"],
+                         "after-pr A: not done yet (WAITING); it ends once its PR is green and quiet")
         reads = len([c for c in self.calls("status") if c[1] == "A"])
         self.tick()  # nothing moved: no new read before pr_poll_seconds
         self.assertEqual(len([c for c in self.calls("status") if c[1] == "A"]), reads)
@@ -1554,23 +1544,7 @@ class Sync(Base):
         self.assertEqual(tc.question_of(j, "RUNNING"), (None, None))
         self.assertEqual(tc.question_of(j, "CI-WAIT"), (None, None))  # a GATE-PR is only asked at WAITING
         j["task_state"]["stage"] = "CI-WAIT"
-        self.assertEqual(tc.question_of(j, "CI-WAIT"), ("merge", None))  # a headless worker parked at your merge
-
-    def test_a_headless_worker_parked_at_your_merge_is_a_merge_need(self):
-        # fleet's merge_watch keeps a headless worker whose green PR waits on you at CI-WAIT, not WAITING
-        self.campaign(self.plan([node("A")]), delivery="per-node")
-        self.tick()
-        u = "https://github.com/o/r/pull/12"
-        self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": u, "state": "OPEN", "ci": "pending"}])
-        self.tick()
-        self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
-        self.fleet_set("A", pr_status=[{"url": u, "state": "OPEN", "ci": "green"}],
-                       task_state={"status": "WAITING-ON-JORGE", "stage": "CI-WAIT", "waiting": "pr.md"})
-        self.at(self.clock + 121)
-        self.tick()  # read again though nothing waits on A: its status did not move
-        need = tc.status_body()["campaigns"][0]["needs_you"]
-        self.assertEqual([(x["kind"], x["node"], x["pr"], x["actions"]) for x in need], [("merge", "A", u, [])])
-        self.assertEqual(tc.watch_step({}, 0)[0][-1], f"NEEDS YOU: camp-1 merge: A {u}")
+        self.assertEqual(tc.question_of(j, "CI-WAIT"), ("merge", None))  # as TEMPO 0.54.0 left a headless worker
 
 
 class Failures(Base):
@@ -3668,7 +3642,7 @@ class Body(Base):
         r["nodes"]["D"].update(status="WAITING", wait_kind="gate-pr", question="/r/pr.md")
         closed = {"url": "https://github.com/o/r/pull/8", "state": "CLOSED", "ci": "-"}
         r["nodes"]["E"].update(status="DONE", prs=[closed])
-        r["nodes"]["F"].update(status="WAITING", wait_kind="merge", prs=[{"url": u, "state": "OPEN", "ci": "green"}])
+        r["nodes"]["F"].update(status="DONE", prs=[{"url": u, "state": "OPEN", "ci": "green"}])
         tc._save(r)
         c = tc.status_body()["campaigns"][0]
         got = [(n["kind"], n["node"]) for n in c["needs_you"]]
@@ -3711,7 +3685,6 @@ class Body(Base):
         self.assertEqual(needs("DONE", "red"), [])
         self.assertEqual(needs("RUNNING", "green"), [])  # still at work
         self.assertEqual(needs("DONE", "green"), [("merge", "A", [])])  # the supervisor sees the merge
-        self.assertEqual(needs("CI-WAIT", "green", wait_kind="merge"), [("merge", "A", [])])  # fleet watches it
 
     def test_cost_falls_back_to_the_worker_cost_file(self):
         self.campaign(self.plan([node("A")]))
@@ -4368,41 +4341,18 @@ class FakeFleet(Base):
 
 
 class WorkspaceNodePrs(Base):
-    """GitHub issue #237: a workspace node recorded two PRs. The first merged; the second is OPEN, green and approved,
-    and only waits on a merge that never came (auto-merge did not fire). Its worker watches the children's PRs in its
-    session (fleet RUNNING), its task at CI-WAIT with a 6.8.1 next line that says so."""
+    """GitHub issue #237: a workspace node recorded two PRs. The first merged; the second is OPEN."""
     A1 = "https://github.com/o/r1/pull/5"
     B2 = "https://github.com/o/r2/pull/8"
-    NEXT = "CI-WAIT 6.8.1: o/r2#8 green and approved, waiting on merge; o/r1#5 merged"
 
     def two_prs(self):
         return [{"url": self.A1, "state": "MERGED", "ci": "green"}, {"url": self.B2, "state": "OPEN", "ci": "green"}]
-
-    def stuck_on_merge(self):
-        """A (workspace) > B after-pr. A's first PR was read at its watch, then it merged and the second PR, marked
-        ready, went green and approved: the worker says it waits on a merge."""
-        self.campaign(self.plan([node("A"), node("B")], [edge("A", "B")]), delivery="per-node")
-        self.tick()
-        self.fleet_set("A", status="CI-WAIT", pr_status=[{"url": self.A1, "state": "OPEN", "ci": "pending"}],
-                       task_state={"status": "RUNNING", "stage": "CI-WAIT",
-                                   "next": "CI-WAIT: children watch their PRs (6.8.1)"})
-        self.tick()
-        self.fleet_set("A", status="RUNNING", pr_status=self.two_prs(),
-                       task_state={"status": "RUNNING", "stage": "CI-WAIT", "next": self.NEXT})
-        for _ in range(3):
-            self.at(self.clock + 121)
-            self.tick()
 
     def test_the_node_row_shows_the_open_pr_not_the_merged_first_one(self):
         x = {"id": "A", "status": "CI-WAIT", "weight": 2, "wave": 0, "key": "A", "reason": "", "usd": None,
              "prs": self.two_prs()}
         self.assertEqual(tc.node_line(x), f"  A  CI-WAIT  w2  wave 0  A  $-  {self.B2}  ci green")
 
-    def test_a_second_pr_that_only_waits_on_a_merge_raises_the_merge_need(self):
-        self.stuck_on_merge()
-        need = tc.status_body()["campaigns"][0]["needs_you"]
-        self.assertIn(("merge", "A", self.B2), [(x["kind"], x["node"], x["pr"]) for x in need])
-        self.assertIn(f"NEEDS YOU: camp-1 merge: A {self.B2}", tc.watch_step({}, 0)[0])
 
 class Stacked(Base):
     """#240: one stacked PR by default."""
@@ -4445,6 +4395,7 @@ class Stacked(Base):
         self.fleet_set(key, pr_status=[pr])
 
     def two_parked(self, a, b, **settings):
+        """A campaign that TEMPO 0.54.0 ended while its workers waited on the merge of their green PRs."""
         self.origin({"feat/A": a, "feat/B": b})
         self.campaign(self.plan([node("A", ticket="gh-1"), node("B", ticket="gh-2")]), **settings)
         self.tick()
@@ -4453,12 +4404,19 @@ class Stacked(Base):
         self.tick()
         self.at(self.clock + 121)
         self.tick()
+        for r in list(self.calls("resume")):  # this version resumes them; that one did not
+            self.wait_as(r[1], "merge")
+        tc.update("camp-1", lambda r: (r.update(state="DONE", ended=self.clock), [n.update(
+            status="WAITING", wait_kind="merge", queued_resume=None) for n in r["nodes"].values()]) and None)
 
     LOG_A = {"CHANGELOG.md": "## Unreleased\n\n- A\n- old\n"}
     LOG_B = {"CHANGELOG.md": "## Unreleased\n\n- B\n- old\n"}
 
-    def test_parked_green_nodes_finish_the_campaign_and_ask_for_no_merge(self):
-        self.two_parked(self.LOG_A, self.LOG_B)
+    def test_green_done_nodes_finish_the_campaign_and_ask_for_no_merge(self):
+        self.campaign(self.plan([node("A")]))
+        self.tick()
+        self.fleet_set("A", status="DONE", pr_status=[{"url": "https://github.com/o/r/pull/1", "state": "OPEN", "ci": "green"}])
+        self.tick()
         self.assertEqual(self.rec()["state"], "DONE")
         self.assertEqual(tc.status_body()["campaigns"][0]["needs_you"], [])
 
@@ -4617,7 +4575,7 @@ class ResumeStopped(Base):
         tc.update("camp-1", lambda r: r.update(state="DONE"))
         u, line = "https://github.com/o/r/pull/", "STOP: A ABORTED; could not end the session, it may still run"
         head = {"dir": "/nowhere/.tempo/A", "branch": "feat/A", "base": "main", "url": u + "1"}
-        with mock.patch.multiple(tc, stack_ready=lambda *a: True, node_branches=lambda *a: ([head], []),
+        with mock.patch.multiple(tc, left_parked=lambda *a: True, node_branches=lambda *a: ([head], []),
                                  not_delivered=lambda *a: None, end_task=lambda *a: None,
                                  stop_own=lambda *a: (("ABORTED", "x"), line)):
             out = self.run_main("release", "camp-1", "--pr", u + "9")

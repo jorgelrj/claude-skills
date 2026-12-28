@@ -856,7 +856,8 @@ def on_base(cwd, head, check):
         return True, ""  # no log to compare: a commit status, judged by its result
     if not here or not there:
         return False, f"fails on {base} too, but the two logs could not be compared"
-    new = [x for x in here if x not in there]
+    # a name given by hand may carry more of its path than the one the log gives
+    new = [x for x in here if not any(x == f or f.endswith("/" + x) for f in there)]
     if new:
         return False, f"fails on {base} too, but new here: {'; '.join(new[:3])}" + (f" and {len(new) - 3} more" if len(new) > 3 else "")
     return True, ""

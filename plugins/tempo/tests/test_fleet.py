@@ -5284,13 +5284,13 @@ class StateMachine(Base):
                 rec = tempo_fleet.load("K-1")
                 self.assertIn("/tempo:resume T-001", [rec.get("pending"), *[x[-1] for x in self.hc()["sent"]]])
                 self.assertEqual((rec["unparked"], rec["answer"]), (True, None))
+                self.state("wait", d, "--clear")
                 self.state("wait", d, "pr.md")  # a session that parks it again
                 tempo_fleet.update("K-1", status="WAITING", pending=None)
-                sent = len(self.hc()["sent"])
                 self.term()
                 self.step()
                 self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
-                self.assertEqual(len(self.hc()["sent"]), sent)
+                self.assertEqual(self.hc()["sent"], [])
 
     def test_a_dependent_starts_when_its_dependency_is_done_not_while_its_pr_is_watched(self):
         d = self.task("K-1")

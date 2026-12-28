@@ -564,9 +564,7 @@ def asks(d, st):
     refused = f" (answer not taken: {st['refused']})" if st.get("refused") else ""
     if Path(f).name == "pr.md" and st.get("stage") == "CI-WAIT":
         url = tempo_fleet.wait_pr(st) or "(see pr.md)"
-        if tempo_notify.review_wait(st):
-            return f"PR {url} waits on a re-review", "a reviewer", None, since
-        return f"PR {url} waits on a merge or an approval", "you or a reviewer", None, since
+        return f"PR {url} waited on a merge under an older TEMPO: a resume ends the task", "you or a reviewer", None, since
     said = " ".join(tempo_notify.parts(d, st)["question"].split())
     return f"question at {st.get('stage')}" + (f": {tempo_notify.cut(said, 140)}" if said else "") + refused, "you", file, since
 

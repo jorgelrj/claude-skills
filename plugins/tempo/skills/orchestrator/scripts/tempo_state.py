@@ -54,6 +54,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
              accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
+            (DONE with a PR still OPEN prints `ONTO: /tempo:feature --onto <task> <change>`, the line the final message
+             gives for a later change: nothing watches the PR from there on)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
                                                  (ends the task as DROPPED, keeping its stage: the drop record `dropped`
                                                   in the state, the wait and next action cleared, OPEN follow-ups
@@ -646,7 +648,7 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"PR base: {s['pr_base']}"] if s.get("pr_base") else [])
-      + (["Draft PR: yes (no CI-WAIT; GATE-PR waits on Jorge)"] if s.get("draft") else [])
+      + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
@@ -718,15 +720,6 @@ def flow_refuses(st, target):
 
 WORKSPACE_DRAFT = ("tempo_state: --draft is not for a workspace task or its children: each child PR opens draft "
                    "and 6.8 marks it ready after the joint QA and audit (orchestrator 1.0.6, 6.6.7)")
-
-
-def draft_refuses(st, draft_arg):
-    """The refusal when a draft run would enter CI-WAIT (orchestrator 1.0.6: it ends at GATE-PR); else None."""
-    on = st.get("draft") if draft_arg is None else draft_arg == "on"
-    if not on:
-        return None
-    return ("tempo_state: this run's PR is a draft (--draft): it skips CI-WAIT and waits at GATE-PR (orchestrator 1.0.6, "
-            "3.10.6.1.1). Turn it off with `set --draft off` once Jorge marks the PR ready")
 
 
 def child_time(v):
@@ -4853,7 +4846,7 @@ def _edit(a, d, st, slow, out):
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
+        refused = flow_refuses(st, a.stage)
         if refused:
             sys.exit(refused)
         if a.draft == "on" and (st.get("parent") or st.get("flow") == "WORKSPACE"):
@@ -4864,9 +4857,9 @@ def _edit(a, d, st, slow, out):
                      "(orchestrator 13, resume 4.0.1)")
         if ((a.stage == "DONE" or a.status == "DONE") and st.get("status") == "WAITING-ON-JORGE"
                 and st.get("waiting") == "pr.md" and st["stage"] != "CI-WAIT"):
-            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md: a --draft run or a HIGH known risk, "
-                     "orchestrator 1.0.6, 3.10.6.1.1): it stays WAITING-ON-JORGE until his words end it. On them "
-                     "(resume step 5) run `wait --clear` first, then --stage DONE or --draft off and CI-WAIT")
+            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md, as TEMPO 0.54.0 or older left a --draft run "
+                     "or a HIGH known risk): his words end it. On them (resume step 5) run `wait --clear` first, then "
+                     "--stage CI-WAIT or DONE")
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:
@@ -4922,9 +4915,11 @@ def _edit(a, d, st, slow, out):
             st["counters"].pop("review_open", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
-            st["waiting"] = None  # an ended task waits on nothing (a green PR's merge wait, 3.12.1 step 2.3)
+            st["waiting"] = None  # an ended task waits on nothing (an older version's merge wait)
             if a.next is None:
                 st["next"] = None  # a finished task has no next action; one given with this command stays
+            if any((e.get("state") or "OPEN") == "OPEN" for e in st["prs"]):  # nothing watches it from here on
+                print(f"ONTO: /tempo:feature --onto {st['task']} <change>")
         if st["status"] in ENDED:
             if st["agents"]:
                 print(f"CLEARED: {len(st['agents'])} agent(s) still listed in flight: {', '.join(v['label'] for v in st['agents'].values())}")
@@ -4981,8 +4976,7 @@ def _edit(a, d, st, slow, out):
         miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = (flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
-                   or slow.get("review"))
+        refused = flow_refuses(st, a.to) or slow.get("review")
         if refused:
             sys.exit(refused)
         if a.to:
@@ -5397,14 +5391,14 @@ def _run(argv, importing):
         i.add_argument(a, required=True)
     i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
     i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
-    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft; it is watched as a draft (orchestrator 1.0.6)")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
     i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
-    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
+    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
@@ -5417,7 +5411,7 @@ def _run(argv, importing):
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
-    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)

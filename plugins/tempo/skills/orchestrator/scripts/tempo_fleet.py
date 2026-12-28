@@ -503,10 +503,10 @@ def run(cmd, timeout=60, **kw):
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
-def tell(rec, status, text, title=None, again=False):
+def tell(rec, status, text, again=False):
     """Notify once per (status, text): the supervisor polls, and a repeat would nag. A WAITING worker whose task
     waits goes through the notifier's alert (the worker's own `wait` may have sent it already: the ledger then
-    sends nothing); every other status is a fleet event, titled `TEMPO fleet <KEY>` unless `title` is given.
+    sends nothing); every other status is a fleet event, titled `TEMPO fleet <KEY>`.
     again: the worker's question is open again after an answer that was not used, so it is alerted once more."""
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
@@ -522,7 +522,7 @@ def tell(rec, status, text, title=None, again=False):
         elif status == "WAITING" and tempo_notify.all_held([(f, cs.get("wait_seq")) for f, cs in child_waits(st)]):
             parent_held = True  # not marked as told: once a hold ends, the next report sends the banner
         else:
-            tempo_notify.event(rec, status, text, title) if title else tempo_notify.event(rec, status, text)
+            tempo_notify.event(rec, status, text)
     if parent_held:
         return rec
     return update(rec["key"], notified=mark) or rec

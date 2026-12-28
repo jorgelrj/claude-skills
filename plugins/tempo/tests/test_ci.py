@@ -19,7 +19,9 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scr
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _inproc  # noqa: E402
+import state_seed  # noqa: E402
 import tempo_ci  # noqa: E402
+import tempo_state  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
 # log.fail (the next `run view` fails once), joblog.fail and job.fail (the next N reads of a whole job log, or of a
@@ -1000,6 +1002,48 @@ class BaseRed(StubBase):
         self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
         self.logs["1"] += "\nFAILED tests/test_b.py::test_new"
         self.assertTrue(self.look().startswith("RED: unit ("))
+
+
+@unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class TaskForm(StubBase):
+    """`--task DIR` alone is enough: the PR, its checkout, its files and the repo's settings come from the task."""
+    URL = "https://github.com/o/r/pull/7"
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.tmp / ".tempo" / "T-1"
+        self.d.mkdir(parents=True)
+        self.put(".tempo/config.yaml", "version: 1\npr:\n  ignored_checks: [web]\n")
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)
+        self.seed([{"url": self.URL, "main": True, "state": "OPEN", "number": 7}])
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main", "mergeable": "MERGEABLE"})
+        self.put("checks.json", [{"name": "gate", "bucket": "pass"}, {"name": "web", "bucket": "fail"}])
+
+    def seed(self, prs):
+        state_seed.seed_task(self.d.parent, "T-1", {"task": "T-1", "status": "RUNNING", "stage": "CI-WAIT", "pr": self.URL, "prs": prs})
+
+    def task(self, cmd, *args, code=0):
+        r = _inproc.run_main(tempo_ci.main, [cmd, "--task", str(self.d), *map(str, args)], env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout.strip()
+
+    def test_a_watch_of_the_task_ends_green_and_records_it(self):
+        self.assertEqual(self.task("watch", "--poll", "0.05", "--max", "5", "--settle", "0"),
+                         f"GREEN: {self.URL}; ignored red checks: web")
+        quiet = tempo_state.read(self.d)["prs"][0]["quiet"]
+        self.assertEqual((quiet["head"], quiet["notes"]), ("abc123", ["ignored red checks: web"]))
+        self.assertFalse((self.d / "ci" / "watch.json").exists())
+
+    def test_a_bot_comment_is_read_acked_and_the_watch_goes_on(self):
+        self.put("issue-comments.json", [{"user": {"login": "bot"}, "updated_at": "2026-12-15T10:08:00Z", "body": "Bug in a.py"}])
+        fast = ("--poll", "0.05", "--max", "5", "--settle", "0")
+        self.assertEqual(self.task("watch", *fast), "COMMENTS: 1 new since the PR opened (bot 1)")
+        self.task("ack", "--until", "2026-12-15T10:08:00Z")
+        self.assertTrue(self.task("watch", *fast).startswith("GREEN:"))
+
+    def test_several_open_prs_need_one_named(self):
+        self.seed([{"url": self.URL, "main": True, "state": "OPEN"}, {"url": self.URL.replace("7", "8"), "state": "OPEN"}])
+        self.assertIn("2 open PRs: give one with --pr", self.task("watch", code=1))
 
 
 @unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
