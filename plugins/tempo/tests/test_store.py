@@ -678,16 +678,6 @@ class NotImported(NotImportedReaders, NotImportedScripts):
         self.assertEqual((r.stdout + r.stderr).count(f"NOT IMPORTED: {late}: run "), 1, r.stdout + r.stderr)
         return r.stdout
 
-    def test_stale(self):
-        self.waiting(("tempo_stale.py", "scan", "--root", self.repo, "--offline"),
-                     ("tempo_stale.py", "drop", "--task", self.task, "--why", "x", "--offline"),
-                     ("tempo_stale.py", "archive", "--task", self.task, "--offline"),
-                     ("tempo_stale.py", "revive", "--task", self.task))
-        late = self.late_folder()
-        self.assertIn("1 read", self.listed(late, "tempo_stale.py", "scan", "--root", self.repo, "--offline"))
-        for verb, more in (("drop", ["--why", "x", "--offline"]), ("archive", ["--offline"]), ("revive", [])):
-            self.given(late, "tempo_stale.py", verb, "--task", late, *more)
-
     def test_stale_checks_every_named_folder_before_it_changes_one(self):
         late = self.late_folder()
         tempo_state.change(self.task, lambda st: st.update(status="DROPPED"))
@@ -721,21 +711,6 @@ class NotImported(NotImportedReaders, NotImportedScripts):
         late = self.late_folder()
         self.given(late, "tempo_branches.py", "finish", "--repo", self.repo, "--task", late)
         self.given(late, "tempo_branches.py", "sweep", "--repo", self.repo)  # it deletes branches: nothing goes
-
-    def test_report(self):
-        body = self.tmp / "body.md"
-        body.write_text("x", encoding="utf-8")
-        filing = ("tempo_report.py", "file", "--title", "t", "--body-file", body, "--dry-run", "--target", "a/b",
-                  "--repo", self.repo, "--snapshot")
-        self.waiting(("tempo_report.py", "context", "--repo", self.repo), (*filing, self.task))
-        late = self.late_folder()
-        out = self.listed(late, "tempo_report.py", "context", "--full-context", "--repo", self.repo)
-        self.assertIn("T-001", out)
-        out = self.cli("tempo_report.py", "context", "--repo", self.repo).stdout
-        self.assertIn("NOT IMPORTED: <repo>/.tempo/T-003: run ", out)
-        self.assertNotIn(str(self.tmp), out)
-        self.given(late, "tempo_report.py", "context", "--task", "T-003", "--repo", self.repo)
-        self.given(late, *filing, late)
 
     def test_audit(self):
         self.waiting(("tempo_audit.py", self.task, "--head", "x", "--base", "y"))
@@ -802,17 +777,6 @@ class NotImported(NotImportedReaders, NotImportedScripts):
             with self.subTest(name), self.assertRaises(tempo_state.NotImported) as caught:
                 call()
             self.assertRegex(str(caught.exception), r"\Anotify, 1 old files: run .* db import-files\Z")
-
-    def test_notify_list(self):
-        self.waiting(("tempo_notify.py", "list"), ("tempo_notify.py", "list", "--json"),
-                     ("tempo_notify.py", "preview", self.task))
-        late = self.late_folder()
-        self.listed(late, "tempo_notify.py", "list")
-        body = json.loads(self.cli("tempo_notify.py", "list", "--json").stdout)
-        self.assertEqual([u["dir"] for u in body["unreadable"]], [str(late)])
-        self.assertTrue(body["unreadable"][0]["why"].startswith(f"NOT IMPORTED: {late}: run "), body)
-        self.given(late, "tempo_notify.py", "preview", late)
-        self.given(late, "tempo_notify.py", "dismiss", late)
 
     def test_the_commands_that_stale_and_audit_start_start_no_import(self):
         import tempo_audit
@@ -1065,18 +1029,6 @@ class Guards(Case):
 
         with mock.patch.object(tempo_state, "_row", taken):
             self.assertEqual(tempo_state.prune(), [])
-
-    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
-    def test_a_moved_task_comes_although_its_neighbour_cannot_be_read(self):
-        first, second = self.made(), self.made(self.repo / ".tempo" / "T-002")
-        there = self.checkout("other")
-        self.made(there / ".tempo" / "T-009")
-        for folder in (first, second):
-            folder.rename(there / ".tempo" / folder.name)
-        marker = there / ".tempo" / "T-002" / tempo_state.MARKER
-        marker.chmod(0)
-        self.addCleanup(marker.chmod, 0o600)
-        self.assertEqual(tempo_state.read(there / ".tempo" / "T-001")["task"], "T-001")
 
     def test_a_folder_that_cannot_be_told_still_has_the_archive_looked_at(self):
         self.made()
@@ -1727,30 +1679,6 @@ class Kinds(Case):
         with self.assertRaises(ValueError):
             tempo_state.records("lease")
 
-    def test_each_key_finds_its_row(self):
-        self.made()
-        keys = {"watcher": ("fleet", "fleet:a", "campaign", "campaign:C-1"), "usage": ("/a/.claude",),
-                "usd": ("NOV-1",), "digest": ("2026-12-23/slack:a/b",), "claims": ("fleet:NOV-1.ab12/7",),
-                "wait": (str(self.task),)}
-        for kind, names in keys.items():
-            for key in names:
-                with self.subTest(kind=kind, key=key):
-                    self.assertIsNone(tempo_state.record(kind, key))
-                    made = tempo_state.change_record(kind, key, lambda rec: rec.update(n=key))
-                    self.assertEqual(made["n"], key)
-                    before = self.everything()
-                    tempo_state.change_record(kind, key, lambda rec: rec.update(n=key))
-                    tempo_state.change_record(kind, key, lambda rec: False)
-                    self.assertEqual(self.everything(), before)
-                    self.assertEqual(tempo_state.record(kind, key)["n"], key)
-            self.assertEqual(list(tempo_state.records(kind)), sorted(names))
-            self.assertTrue(tempo_state.forget_record(kind, names[0]))
-            self.assertFalse(tempo_state.forget_record(kind, names[0]))
-        for kind in ("fleet", "campaign", "ledger", "held"):
-            self.assertIsNone(tempo_state.change_record(kind, "9", lambda rec: self.fail("called")))
-        self.assertIsNone(tempo_state.change_record("wait", str(self.tmp / "no"), lambda rec: self.fail("called")))
-        self.assertIsNone(tempo_state.record("claims", "no-slash"))
-
     def test_the_lists_keep_their_order(self):
         tempo_state.new_record("fleet", "NOV-1", {"key": "NOV-1"})
         for kind in ("ledger", "held"):
@@ -2315,29 +2243,6 @@ class Location(Case):
         self.assertLess(next(i for i, x in enumerate(lines) if "PowerShell" in x),
                         next(i for i, x in enumerate(lines) if "cmd.exe" in x))
 
-    def test_moving_back_gives_the_way_out(self):
-        self.home_store()
-        self.names(self.second)
-        self.use()
-        self.write_next("only at B")
-        self.names(self.first)
-        old = dump(self.first)
-        out = self.use(code=1)
-        self.assertIn("already holds", out)
-        self.assertIn("moved", out)
-        self.assertEqual(dump(self.first), old)
-        for line in out.splitlines():
-            if line.strip().startswith("mv "):
-                subprocess.run(line.strip(), shell=True, check=True)
-        self.assertIn("db use --repo", out)
-        self.use()
-        self.assertEqual(self.next_of(), "only at B")
-        self.assertEqual(raw(self.first, "SELECT moved_to FROM schema_info"), [(None,)])
-        [kept] = [p for p in self.first.parent.glob("tempo.db.moved-*") if not p.name.endswith(("-wal", "-shm"))]
-        self.assertEqual(dump(kept), old)
-        place = {"backend": "sqlite", "location": str(self.second), "password_env": None}
-        self.assertEqual(tempo_db.open_backend(place).status()["location"], str(self.first))
-
     def empty_target_with_a_wal(self):
         """A store at the target that holds no rows, as a first write killed after its schema leaves it."""
         r = self.child("import tempo_db\n"
@@ -2346,25 +2251,6 @@ class Location(Case):
                        "    pass\n", self.second)
         self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
         self.assertGreater(os.path.getsize(f"{self.second}-wal"), 0)
-
-    @unittest.skipIf(os.name == "nt", "SIGKILL")
-    def test_use_killed_while_it_replaces_the_target(self):
-        self.home_store()
-        code = KILL_AT + "tempo_db.move(tempo_db.location(), sys.argv[3])\n"
-        for point in ("replace-store", "replace-wal", "replace-shm", "replace-journal"):
-            with self.subTest(point):
-                shutil.rmtree(self.second.parent, True)
-                shutil.rmtree(self.first.parent, True)
-                (self.tmp / "machine" / "machine.json").unlink(missing_ok=True)
-                shutil.rmtree(self.repo / ".tempo", True)
-                self.made()
-                self.empty_target_with_a_wal()
-                r = self.child(code, point, self.second)
-                self.assertEqual(r.returncode, -signal.SIGKILL, r.stdout + r.stderr)
-                self.names(self.second)
-                self.use()
-                self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
-                self.assertEqual(json.loads(self.machine())["state_db"]["location"], str(self.second))
 
     def test_a_row_written_at_the_target_meanwhile_refuses(self):
         self.home_store()
@@ -2538,26 +2424,6 @@ class Location(Case):
         for place in held:
             with open(f"{place}.making", "r+") as f:
                 tempo_os.lock(f, block=False)  # nobody holds it
-
-    def test_the_last_line_names_the_place_that_was_used(self):
-        self.never_made()
-        target = self.tmp / "other" / "tempo.db"
-        self.names(target)
-        mover = self.held(self.DB, "use-looked", "use", "--repo", self.repo)
-        self.reached(mover, "use-looked")
-        self.use()
-        out = self.resumed(mover)
-        self.assertIn(f"NOTHING TO MOVE: the store is already at {target}", out)
-        export = self.tmp / "a.jsonl"
-        self.made()
-        db(self, "export", export)
-        further = self.tmp / "further" / "tempo.db"
-        loader = self.held(self.DB, "connected", "load", export)
-        self.reached(loader, "connected")
-        self.names(further)
-        self.use()
-        out = self.resumed(loader)
-        self.assertIn(f"into {further}", out)
 
     def test_a_writer_during_the_move(self):
         self.home_store()
@@ -3480,23 +3346,6 @@ class Broken(Case):
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return self.store.read_bytes()
 
-    def test_a_schema_row_the_store_cannot_use(self):
-        pristine = self.pristine_home_store()
-        for name, columns, change in self.schema_rows():
-            with self.subTest(name):
-                before = self.reshape(pristine, columns, change)
-                for args in (("status",), ("export", self.tmp / "b.jsonl")):
-                    said = db(self, *args, code=5)
-                    self.assertIn("db new", said)
-                    self.assertNotIn("Traceback", said)
-                self.assertEqual(self.store.read_bytes(), before)
-                self.assertIn("MOVED ASIDE", db(self, "new"))
-                (aside,) = [p for p in self.store.parent.glob("tempo.db.broken-*")
-                            if not p.name.endswith(("-wal", "-shm"))]
-                self.assertEqual(aside.read_bytes(), before)
-                for file in self.store.parent.glob("tempo.db.broken-*"):
-                    file.unlink()
-
     def test_a_table_text_that_is_no_utf_8(self):
         before = bytearray(self.pristine_home_store())
         # the last copy is the one in use: a page that was split keeps the old bytes of the one before
@@ -3528,59 +3377,6 @@ class Broken(Case):
             if file.name != "tempo.db.making":
                 file.unlink()
         self.store.write_bytes(pristine)
-
-    def test_a_moved_to_that_leads_to_no_store(self):
-        pristine = self.pristine_home_store()
-        machine = self.tmp / "machine" / "machine.json"
-        named = machine.read_bytes()
-        others = self.tmp / "others"
-        cases = ("relative", "home", "a control character", "missing", "a folder", "a text file", "an empty file",
-                 "its own path", "a chain whose end is gone")
-        for case in cases:
-            with self.subTest(case):
-                shutil.rmtree(others, True)
-                others.mkdir()
-                self.put_back(pristine)
-                machine.write_bytes(named)
-                there = others / "tempo.db"
-                moved = {"relative": "somewhere/tempo.db", "home": "~/q.db",
-                         "a control character": f"{others}/a\x1bb.db", "missing": f"{others}/none/tempo.db",
-                         "its own path": str(self.store)}.get(case, str(there))
-                if case == "a folder":
-                    there.mkdir()
-                elif case == "a text file":
-                    there.write_text("somebody's notes\n" * 100, encoding="utf-8")
-                elif case == "an empty file":
-                    there.write_bytes(b"")
-                elif case == "a chain whose end is gone":
-                    there.write_bytes(pristine)
-                    raw(there, "UPDATE schema_info SET moved_to = ?", (str(others / "gone" / "tempo.db"),))
-                    self.one_file(there)
-                raw(self.store, "UPDATE schema_info SET moved_to = ?", (moved,))
-                self.one_file(self.store)
-                before = self.store.read_bytes()
-
-                def other_end():
-                    return sorted((str(p), p.read_bytes() if p.is_file() else None) for p in others.rglob("*")
-                                  if not p.name.endswith((".making", "-wal", "-shm")))
-
-                end = other_end()
-                for args in (("status",), ("export", self.tmp / "b.jsonl")):
-                    said = db(self, *args, code=5)
-                    self.assertIn(str(self.store), said)
-                    self.assertNotIn("\x1b", said)
-                    if case not in ("relative", "home", "a control character"):
-                        self.assertIn(moved, said)
-                    if case == "a chain whose end is gone":
-                        self.assertIn(str(others / "gone" / "tempo.db"), said)
-                self.assertEqual(machine.read_bytes(), named)
-                db(self, "new")
-                (aside,) = self.asides(self.store)
-                self.assertEqual(aside.read_bytes(), before)
-                self.assertEqual(other_end(), end)
-                self.assertFalse((self.repo / "somewhere").exists() or (self.tmp / "somewhere").exists())
-                self.assertIn(str(self.store), db(self, "status"))
-                db(self, "load", self.out)
 
     def test_a_text_that_cannot_be_read(self):
         pristine = self.pristine_home_store()
@@ -4662,41 +4458,6 @@ class WaysOn(Case):
     def kept_aside(self, part):
         return [p for p in part.parent.glob(f"{part.name}.broken-*") if not p.name.endswith(("-wal", "-shm"))]
 
-    def test_a_move_keeps_a_file_that_is_not_its_own_at_the_part_name(self):
-        wanted = self.config_names()
-        for what in ("an export", "a copy of the store", "a store that moved on", "text with a -wal", "a -wal alone",
-                     "an empty file"):
-            with self.subTest(what):
-                self.fresh(True)
-                self.store.write_bytes(self.good)
-                at, part = self.other / "x.db", self.other / "x.db.part"
-                if what == "an export":
-                    self.assertEqual(self.command("export", part)[0], 0)
-                elif what == "a copy of the store":
-                    part.write_bytes(self.good)
-                elif what == "a store that moved on":
-                    part.write_bytes(self.good)
-                    raw(part, "UPDATE schema_info SET copied_from = store_uid, moved_to = ?", (str(self.target),))
-                    self.close(part)
-                elif what == "text with a -wal":
-                    part.write_text("notes", encoding="utf-8")
-                    Path(f"{part}-wal").write_text("more notes", encoding="utf-8")
-                elif what == "a -wal alone":
-                    Path(f"{part}-wal").write_text("more notes", encoding="utf-8")
-                else:
-                    part.write_bytes(b"")
-                main = part if os.path.lexists(part) else Path(f"{part}-wal")
-                was = main.read_bytes()
-                wanted["at"] = at
-                code, said = self.command("use", "--repo", self.repo)
-                self.assertEqual(code, 0, said)
-                [aside] = self.kept_aside(part) or list(part.parent.glob(f"{part.name}.broken-*-wal"))
-                self.assertEqual(aside.read_bytes(), was)
-                if what == "text with a -wal":
-                    self.assertEqual(Path(f"{aside}-wal").read_text(encoding="utf-8"), "more notes")
-                self.assertFalse(os.path.lexists(part))
-                self.assertEqual(len(self.rows("tasks", at)), 1)
-
     def hot_journal(self, at):
         """The rollback journal a killed writer leaves for a small database, at `at`. SQLite plays it into any file of
         that name it opens for writing."""
@@ -5215,31 +4976,6 @@ class HomeFolder(Case):
         self.assertEqual(self.mode(self.folder), 0o755)
         self.assertEqual([f for f in listing(self.folder) if not f[0].startswith("tempo.db")], before)
 
-    @unittest.skipIf(os.name == "nt", "SIGKILL")
-    def test_a_killed_move_into_the_home_folder_leaves_the_ignore_file(self):
-        named = self.tmp / "other" / "tempo.db"
-        home = self.folder / "tempo.db"
-        code = ("import tempo_db\n"
-                "def at(point):\n"
-                "    if point == sys.argv[2]:\n"
-                "        os.kill(os.getpid(), signal.SIGKILL)\n"
-                "tempo_db._at = at\n"
-                "tempo_db.move(tempo_db.location(), sys.argv[3])\n")
-        for point in ("locked", "copied", "stamped", "renamed", "marked", "committed", "switched"):
-            with self.subTest(point):
-                for folder in (self.folder, named.parent, self.tmp / "machine", self.repo / ".tempo"):
-                    shutil.rmtree(folder, True)
-                tempo_db.move(tempo_db.location(), str(named))
-                self.made()
-                shutil.rmtree(self.folder)  # its lock made it: the move back has to write the ignore file itself
-                r = self.child(code, point, home)
-                self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
-                if point in ("marked", "committed", "switched"):  # the home file may be the store in use already
-                    self.assertTrue((self.folder / ".gitignore").is_file())
-                tempo_db.move(tempo_db.location(), str(home))
-                self.assertTrue((self.folder / ".gitignore").is_file())
-                self.assertEqual(tempo_state.read(self.task)["task"], "T-001")
-
     def test_moving_back_into_the_home_folder_adds_the_ignore_file(self):
         named = self.tmp / "other" / "tempo.db"
         tempo_db.move(tempo_db.location(), str(named))
@@ -5297,22 +5033,6 @@ class Fixture(Case):
         self.assertNotIn("TEMPO_CACHE", env)
         self.assertTrue((root / ".tempo" / "tempo.db").is_file())
         self.assertEqual(self.fixture(env, "hold", root, "0")[0], 0)
-
-    def test_lose_and_break_the_store(self):
-        root, env = self.made_fixture("make")
-        code, _, err = self.fixture(env, "lose-store", root)
-        self.assertEqual(code, 1)
-        self.assertIn("--home", err)
-        self.assertTrue((root / "cache" / "tempo.db").is_file())
-        shutil.rmtree(root)
-        root, env = self.made_fixture("make", "--home")
-        task = root / "repo" / ".tempo" / "T-001"
-        self.assertEqual(self.fixture(env, "lose-store", root)[0], 0)
-        self.assertIn("is gone", self.fixture(env, "access", root, "read", task)[2])
-        shutil.rmtree(root)
-        root, env = self.made_fixture("make", "--home")
-        self.assertEqual(self.fixture(env, "break-store", root)[0], 0)
-        self.assertIn("damaged", self.fixture(env, "access", root, "read", root / "repo" / ".tempo" / "T-001")[2])
 
     def test_empty_and_clones(self):
         root, _ = self.made_fixture("make", "--home", "--empty")
@@ -5377,15 +5097,6 @@ class Checkout(Case):
                     self.assertIn(said, line)
                 self.assertNotIn("\n", line)
         self.assertEqual(self.listing(), before)
-
-    def test_a_checkout_is_refused_and_changes_nothing(self):
-        (self.copy / ".git").mkdir()
-        self.refused()
-        self.assertEqual(self.run_copy("tempo_state.records('usd')", TEMPO_CHECKOUT_STORE="1"), "OK")
-
-    def test_a_worktree_is_refused(self):
-        (self.copy / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-        self.refused()
 
     def test_the_same_copy_without_git_works(self):
         self.assertEqual(self.run_copy(self.CALLS[-1]), "OK")

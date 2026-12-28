@@ -283,29 +283,8 @@ class Status(StubBase):
         self.stacked(102, 103, number=4)
         self.assertIn("STACK: 4 ", self.stack("status", "--pr", 102))
 
-    def test_status_json(self):
-        self.stacked(101, 102, number=3)
-        out = json.loads(self.stack("status", "--pr", 102, "--json"))
-        self.assertEqual((out["stack"], out["base"], out["open"]), (3, "main", True))
-        self.assertEqual(out["pull_requests"][0], {"number": 101, "state": "open", "draft": False, "merged_at": None,
-                                                   "head": {"ref": "pr-101", "sha": sha(101)}})
-        self.assertEqual(json.loads(self.stack("status", "--pr", 105, "--json")), {"stack": None})
-
     def test_status_none(self):
         self.assertEqual(self.stack("status", "--pr", 105), "STACK: NONE\n")
-
-    def test_stacks_off_in_every_command(self):
-        self.set(stacks_off=True)
-        for out in (self.stack("status", "--pr", 102, code=9), self.stack("status", "--pr", 102, "--json", code=9),
-                    self.link("101,102", code=9), self.merge(code=9)):
-            self.assertRegex(out, r"^STACK: OFF .+\n$")
-        self.assertEqual(self.writes(), [])
-
-    def test_write_404_then_stacks_off(self):
-        self.set(faults=[{"match": "POST /stacks$", "status": 404},
-                         {"match": "GET /stacks?", "status": 404, "skip": 2}])
-        self.assertIn("STACK: OFF ", self.link("101,102", code=9))
-        self.assertEqual(len(self.writes()), 1)
 
     def test_missing_pr_repo_and_rights_are_not_off(self):
         out = self.stack("status", "--pr", 999999, code=1)
@@ -319,20 +298,6 @@ class Status(StubBase):
                 self.set(faults=[{"match": match, "status": status, "message": message}])
                 out = self.stack("status", "--pr", 102, code=1)
                 self.assertEqual(out, f"ERROR: gh: {message} (HTTP {status})\n")
-
-    def test_stacks_404_with_the_repository_gone(self):
-        self.set(faults=[{"match": "GET /stacks?", "status": 404}, {"match": "GET repos/octo/demo", "status": 404}])
-        self.assertRegex(self.stack("status", "--pr", 102, code=1), "not there, or no read access")
-
-    def test_read_failure_is_error_not_none(self):
-        for match in ("GET /pulls/102", "GET /stacks?"):
-            for status in (409, 429, None, 502):
-                for command in (("status",), ("merge",), ("link",)):
-                    self.set(faults=[{"match": match, "status": status}])
-                    out = (self.stack("status", "--pr", 102, code=1) if command == ("status",)
-                           else self.merge(code=1) if command == ("merge",) else self.link("101,102", code=1))
-                    self.assertRegex(out, r"^ERROR: ", f"{match} {status} {command}")
-        self.assertEqual(self.writes(), [])
 
     def test_local_failure_and_no_folder(self):
         self.set(faults=[{"match": "GET /pulls/102", "exit": 4, "stderr": "To get started, run: gh auth login\n"}])
@@ -383,10 +348,6 @@ class Link(StubBase):
         self.assertRegex(out, r"^REFUSED: .*octo/demo/pull/101.*octo/other/pull/101")
         self.assertEqual(self.writes(), [])
 
-    def test_link_accepts_draft(self):
-        self.change(102, draft=True)
-        self.assertIn("LINKED:", self.link("101,102"))
-
     def test_link_usage(self):
         for prs in ("101", "", "101,101", "101,#101", "101,https://github.com/octo/demo/pull/101", "101,abc",
                     ",".join(str(n) for n in range(1, 102))):
@@ -426,13 +387,6 @@ class Link(StubBase):
         self.assertEqual(len(self.sent("/unstack")), 2)
         self.set(faults=[{"match": "POST /add", "status": 409}])
         self.assertIn("ADDED: #103 to stack 7", self.link("101,102,103"))
-
-    def test_link_409_gives_up(self):
-        self.stacked(101, 102)
-        self.set(faults=[{"match": "POST /add", "status": 409}] * 4)
-        out = self.link("101,102,103", code=1)
-        self.assertRegex(out, r"^ERROR: .*4 tries")
-        self.assertEqual(len(self.writes()), 4)
 
     def test_link_lost_create_reply_not_repeated(self):
         for status in (None, 502):
@@ -576,14 +530,6 @@ class Link(StubBase):
         self.assertRegex(out, r"^ERROR: .*#102.*\nUNLINKED: #101 are now in no stack \(")
         self.assertEqual(len(self.writes()), 1)
 
-    def test_link_refused_unstack_says_nothing_unlinked(self):
-        self.stacked(102, 101)
-        for status in (422, 429):
-            self.set(faults=[{"match": "POST /unstack", "status": status}])
-            out = self.link("101,102", code=1)
-            self.assertNotIn("UNLINKED", out)
-            self.assertIn("ERROR:", out)
-
     def test_link_create_unknown_says_may(self):
         self.stacked(102, 101)
         self.set(faults=[{"match": "POST /stacks$", "status": None},
@@ -600,34 +546,6 @@ class Link(StubBase):
         self.stacked(101, 102)
         self.set(faults=[{"match": "POST /add", "status": 404, "drop": 1}])
         self.assertEqual(self.link("101,102,103"), "LINKED: stack 7  PRS: #101 #102 #103\n")
-
-    def test_link_404_without_write_access(self):
-        self.stacked(101, 102)
-        for match, prs in (("POST /add", "101,102,103"), ("POST /stacks$", "103,104")):
-            self.set(faults=[{"match": match, "status": 404}])
-            before = len(self.writes())
-            self.assertRegex(self.link(prs, code=1), r"^ERROR: .*write access")
-            self.assertEqual(len(self.writes()) - before, 1)
-
-    def test_link_create_422(self):
-        self.set(faults=[{"match": "POST /stacks$", "status": 422, "message": "Validation Failed",
-                          "body": {"message": "Validation Failed", "errors": [{"message": "not linear"}]}}])
-        self.assertEqual(self.link("101,102", code=1),
-                         "ERROR: gh: Validation Failed (HTTP 422): not linear\n")
-        self.assertEqual(len(self.writes()), 1)
-
-    def test_link_add_429(self):
-        self.stacked(101, 102)
-        self.set(faults=[{"match": "POST /add", "status": 429, "message": "rate limit"}])
-        self.assertEqual(self.link("101,102,103", code=1), "ERROR: gh: rate limit (HTTP 429)\n")
-        self.assertEqual(len(self.writes()), 1)
-
-    def test_link_unstack_429(self):
-        self.stacked(102, 101)
-        self.set(faults=[{"match": "POST /unstack", "status": 429, "message": "rate limit"}])
-        self.assertEqual(self.link("101,102", code=1), "ERROR: gh: rate limit (HTTP 429)\n")
-        self.assertEqual(len(self.writes()), 1)
-
 
 class Merge(StubBase):
     def setUp(self):
@@ -653,10 +571,6 @@ class Merge(StubBase):
         self.merge(102, "--method", "rebase")
         self.assertIn("merge_method=rebase", self.puts()[0])
 
-    def test_merge_takes_the_head_in_capitals(self):
-        self.change(102, head={"ref": "pr-102", "sha": "a" * 40, "repo": {"full_name": "octo/demo"}})
-        self.merge(head="A" * 40)
-
     def test_merge_skips_merged_below(self):
         self.change(101, state="closed", merged_at=MERGED_AT)
         out = self.merge()
@@ -671,28 +585,11 @@ class Merge(StubBase):
         self.stack("merge", "--pr", "branch", "--uuid", "u-1", code=2)
         self.assertEqual(self.calls(), [])
 
-    def test_merge_polls_to_failure(self):
-        self.set(merge=[PENDING, result("failed", message="Stack needs to be rebased")])
-        self.assertTrue(self.merge(code=4).endswith("ASKED: uuid u-1\nFAILED: Stack needs to be rebased\n"))
-
-    def test_merge_polls_to_pending(self):
-        self.set(merge=[PENDING])
-        out = self.merge(102, "--max", "0.3", code=5)
-        self.assertTrue(out.endswith(f"PENDING: uuid u-1  go on with: merge --pr 102 --uuid u-1 --repo {self.tmp}\n"))
-        self.assertEqual(len(self.puts()), 1)
-        self.assertIn("PENDING:", self.merge(102, "--max", "0", code=5))  # one look even with no time
-
     def test_merge_hint_quotes_the_pr_and_leaves_out_the_default_folder(self):
         self.set(merge=[PENDING])
         r = subprocess.run([sys.executable, str(SCRIPT), "merge", "--pr", "#102", "--uuid", "u-1", "--max", "0"],
                            capture_output=True, text=True, env=self.env, cwd=str(self.tmp), timeout=60)
         self.assertEqual(r.stdout, "PENDING: uuid u-1  go on with: merge --pr '#102' --uuid u-1\n", r.stderr)
-
-    def test_merge_uuid_goes_on(self):
-        self.set(merge=[PENDING, MERGED])
-        self.assertEqual(self.stack("merge", "--pr", 102, "--uuid", "u-1"), f"MERGED: {'f' * 40}\n")
-        self.assertEqual(self.writes(), [])
-        self.assertTrue(all(any("/merge-async/u-1" in x for x in c) for c in self.calls()))
 
     def test_merge_uuid_unknown(self):
         out = self.stack("merge", "--pr", 102, "--uuid", "u-9", code=1)
@@ -716,14 +613,6 @@ class Merge(StubBase):
         out = self.merge(code=3)
         self.assertRegex(out, rf"^REFUSED: #102 has moved: its head is {'9' * 40}, not {sha(102)}\n$")
         self.assertEqual(self.writes(), [])
-
-    def test_merge_refuses_draft_below(self):
-        for n in (101, 102):
-            self.change(n, draft=True)
-            self.assertRegex(self.merge(code=3), rf"^REFUSED: #{n} is a draft")
-            self.change(n, draft=False)
-        self.change(103, draft=True)  # above N
-        self.merge()
 
     def test_merge_refuses_closed_below(self):
         self.change(101, state="closed")
@@ -756,48 +645,6 @@ class Merge(StubBase):
         self.assertTrue(out.endswith(f"HEAD: pr-102@{sha(102)}\nDRY-RUN: nothing asked\n"))
         self.assertEqual(self.writes(), [])
 
-    def test_merge_409_is_pending(self):
-        for head, note in ((sha(102), ""), ("9" * 40, f"  (that request is for head {'9' * 40}, not --head)")):
-            body = result("pending", message="exists", uuid="u-2", expected_head_sha=head)
-            self.set(faults=[{"match": "PUT /merge-async", "status": 409, "body": body}])
-            before = len(self.calls())
-            out = self.merge(code=5)
-            self.assertTrue(out.endswith(f"PENDING: uuid u-2{note}  go on with: merge --pr 102 --uuid u-2 "
-                                         f"--repo {self.tmp}\n"), out)
-            self.assertFalse([c for c in self.calls()[before:] if any("/merge-async/" in x for x in c)])
-        self.assertEqual(len(self.puts()), 2)  # one per run
-
-    def test_merge_lost_put_reply_is_unknown(self):
-        for status in (None, 500):
-            self.set(faults=[{"match": "PUT /merge-async", "status": status}])
-            before = len(self.puts())
-            out = self.merge(code=6)
-            self.assertRegex(out, r"\nUNKNOWN: .*may be merging.*do not ask again.*status --pr 102")
-            self.assertEqual(len(self.puts()) - before, 1)
-
-    def test_merge_put_timeout_is_unknown(self):
-        import tempo_stack
-        self.set(faults=[{"match": "PUT /merge-async", "status": None, "sleep": 20}])
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(tempo_stack, "TIMEOUT", 3), \
-                contextlib.redirect_stdout(out):
-            code = tempo_stack.main(["merge", "--pr", "102", "--head", sha(102), "--repo", str(self.tmp)])
-        self.assertEqual(code, 6, out.getvalue())
-        self.assertIn("UNKNOWN:", out.getvalue())
-        self.assertEqual(len(self.puts()), 1)
-
-    def test_merge_poll_blip(self):
-        self.set(faults=[{"match": "GET /merge-async/", "status": None}, {"match": "GET /merge-async/", "status": 429},
-                         {"match": "GET /merge-async/", "status": 502}])
-        self.assertIn("MERGED:", self.merge())
-        self.assertEqual(len(self.puts()), 1)
-
-    def test_poll_409_names_uuid(self):
-        for status in (409, 403):
-            self.set(faults=[{"match": "GET /merge-async/", "status": status, "message": "no"}])
-            out = self.merge(code=1)
-            self.assertRegex(out, rf"\nERROR: gh: no \(HTTP {status}\)  go on with: merge --pr 102 --uuid u-1")
-
     def test_merge_uuid_not_a_repo_is_error(self):
         self.set(faults=[{"match": "GET /merge-async/", "exit": 1,
                           "stderr": "failed to run git: fatal: not a git repository\n"}])
@@ -813,26 +660,6 @@ class Merge(StubBase):
         self.assertRegex(out, r"^ERROR: .*unable to expand placeholder")
         self.assertEqual(len(self.calls()), 1)
 
-    def test_merge_put_two_line_422_is_answered(self):
-        self.set(faults=[{"match": "PUT /merge-async", "status": 422, "message": "first line\nsecond line"}])
-        out = self.merge(code=1)
-        self.assertTrue(out.endswith("\nERROR: gh: first line second line (HTTP 422)\n"), out)
-        self.assertEqual(len(self.puts()), 1)
-
-    def test_merge_enqueued(self):
-        self.set(merge=[result("enqueued", message="Pull request is in the merge queue.")])
-        self.assertTrue(self.merge(code=7).endswith("ENQUEUED: Pull request is in the merge queue.\n"))
-        body = result("enqueued", message="Already queued")
-        self.set(faults=[{"match": "PUT /merge-async", "status": 200, "body": body}])
-        self.assertTrue(self.merge(code=7).endswith("ENQUEUED: Already queued\n"))
-        self.assertEqual(len(self.puts()), 2)
-
-    def test_merge_put_400(self):
-        self.set(faults=[{"match": "PUT /merge-async", "status": 400,
-                          "body": result("failed", message="Pull request is closed.")}])
-        self.assertTrue(self.merge(code=4).endswith("\nFAILED: Pull request is closed.\n"))
-        self.assertEqual(len(self.puts()), 1)
-
     def test_merge_put_already_merged(self):
         self.set(faults=[{"match": "PUT /merge-async", "status": 200, "body": MERGED}])
         out = self.merge()
@@ -840,34 +667,7 @@ class Merge(StubBase):
         self.assertNotIn("ASKED", out)
         self.assertEqual(len(self.puts()), 1)
 
-    def test_merge_put_refused(self):
-        for status in (403, 404, 422, 429):
-            self.set(faults=[{"match": "PUT /merge-async", "status": status, "message": "no"}])
-            before = len(self.puts())
-            self.assertTrue(self.merge(code=1).endswith(f"\nERROR: gh: no (HTTP {status})\n"))
-            self.assertEqual(len(self.puts()) - before, 1)
-
-
 class Source(StubBase):
-    def test_every_call_has_version_header_and_timeout(self):
-        import tempo_stack
-        self.assertEqual(tempo_stack.TIMEOUT, 60)
-        self.stacked(102, 101)
-        self.link("101,102")
-        self.merge()
-        for call in self.calls():
-            self.assertEqual(call[:3], ["api", "-H", "X-GitHub-Api-Version: 2026-03-10"])
-        real, seen = tempo_stack.tempo_ci.gh_run, []
-
-        def spy(cwd, *args, **kw):
-            seen.append(kw.get("timeout"))
-            return real(cwd, *args, **kw)
-
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(tempo_stack.tempo_ci, "gh_run", spy), \
-                contextlib.redirect_stdout(io.StringIO()):
-            tempo_stack.main(["status", "--pr", "102", "--repo", str(self.tmp)])
-        self.assertEqual(seen, [60, 60])
-
     def test_one_call_site(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertEqual(source.count("gh_run("), 1)

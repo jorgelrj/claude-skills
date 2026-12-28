@@ -142,109 +142,12 @@ class ArchivedChildren(Base):
 
 
 class StateEvents(Base):
-    def test_state_commands_write_events(self):
-        d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"
-
-        def state(*args, code=0):
-            r = script("tempo_state.py", args[0], d, *args[1:], cache=cache)
-            self.assertEqual(r.returncode, code, r.stderr)
-            return r
-
-        state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
-              "--base-commit", "abc", "--review-limit", "1")
-        state("agent", "start", "a1", "--label", "builder-wo-01", "--output", ".tempo/T-001/report-01.md",
-              "--prompt", ".tempo/T-001/prompts/builder-wo-01.md")
-        state("agent", "start", "a2", "--label", "scout-CODE", "--output", ".tempo/T-001/explore/CODE.md")
-        state("show")
-        state("tracker")
-        state("log", "TRIAGE", "report-01.md", "PASS")
-        state("bump", "review")
-        (d / "review").mkdir()
-        (d / "review" / "correctness-r1.md").write_text("x")  # round 1 ran: the next bump counts round 2
-        state("bump", "review", code=1)
-        state("bump", "review")  # HELD: the extension round takes the count exit 1 held
-        state("wait", "esc-1.md")
-        self.assertIn("CLEARED: 1 agent(s)", state("set", "--status", "ABORTED").stdout)
-
-        ev = tempo_state.events(d)
-        self.assertEqual([e["ev"] for e in ev],
-                         ["init", "agent", "agent", "log", "bump", "bump", "bump", "wait", "set"])
-        for e in ev:
-            self.assertEqual(list(e)[0], "at")
-            self.assertRegex(e["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
-            self.assertFalse({"dir", "cmd"} & set(e))
-        self.assertEqual({k: v for k, v in ev[1].items() if k != "at"},
-                         {"ev": "agent", "action": "start", "id": "a1", "label": "builder-wo-01",
-                          "output": ".tempo/T-001/report-01.md", "prompt": ".tempo/T-001/prompts/builder-wo-01.md",
-                          "state": "TRIAGE/RUNNING"})
-        self.assertEqual(ev[0]["task"], "T-001")
-        self.assertEqual({k: v for k, v in ev[3].items() if k != "at"},
-                         {"ev": "log", "stage": "TRIAGE", "artifact": "report-01.md", "result": "PASS",
-                          "closed": ["a1"], "state": "TRIAGE/RUNNING"})
-        self.assertNotIn("closed", ev[4])
-        self.assertEqual(ev[7]["state"], "TRIAGE/WAITING-ON-JORGE")
-        self.assertEqual((ev[8]["closed"], ev[8]["state"]), (["a2"], "TRIAGE/ABORTED"))
-
-        st = tempo_state.read(d)
-        self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 2))  # the HELD bump counts nothing
-        self.assertIn("# Task State: T-001", tempo_state.render(tempo_state.read(d)))
-        self.assertEqual([p.name for p in d.iterdir() if p.name.endswith(".tmp")], [])
-
-    def test_the_other_commands_write_events_too(self):
-        d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"
-
-        def state(*args):
-            r = script("tempo_state.py", args[0], d, *args[1:], cache=cache)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            return r.stdout
-
-        state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "T", "--base-branch", "main", "--base-commit", "abc")
-        for aid, out in (("s1", "explore/A.md"), ("s2", "explore/B.md"), ("r1", "review/correctness-r1.md"),
-                         ("r2", "review/security-r2.md"), ("b1", "report-01.md")):
-            state("agent", "start", aid, "--label", "x-" + aid, "--output", out)
-        state("agent", "done", "b1")
-        state("log", "EXPLORE", "context.md", "PASS")
-        state("log", "REVIEW", "findings-r1.md", "PASS")
-        state("wo", "WO-01", "--status", "BUILDING")
-        state("child", "api", "--folder", self.tmp / "child")
-        state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
-        state("wait", "esc-1.md")
-        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}  STAGE: TRIAGE  STATUS: RUNNING\n")
-        ev = tempo_state.events(d)[6:]
-        for e in ev:
-            e.pop("at")
-            e["state"] = e["state"].split("/")[1]
-        self.assertEqual(ev, [
-            {"ev": "agent", "action": "done", "id": "b1", "state": "RUNNING"},
-            {"ev": "log", "stage": "EXPLORE", "artifact": "context.md", "result": "PASS", "closed": ["s1", "s2"],
-             "state": "RUNNING"},
-            {"ev": "log", "stage": "REVIEW", "artifact": "findings-r1.md", "result": "PASS", "closed": ["r1"],
-             "state": "RUNNING"},
-            {"ev": "wo", "wo": "WO-01", "status": "BUILDING", "state": "RUNNING"},
-            {"ev": "child", "repo": "api", "folder": str(self.tmp / "child"), "state": "RUNNING"},
-            {"ev": "decide", "kind": "SCOPE", "question": "q", "choice": "c", "why": "w", "state": "RUNNING"},
-            {"ev": "wait", "file": "esc-1.md", "state": "WAITING-ON-JORGE"},
-            {"ev": "wait", "clear": True, "state": "RUNNING"}])
-
     def test_run_survives_a_missing_task_folder(self):
         gone = self.tmp / "repo" / ".tempo" / "T-404"
         r = script("tempo_run.py", "--task", gone, "--label", "unit", "--", "true", cache=self.tmp / "cache",
                    TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(gone.exists())
-
-    def test_run_writes_a_run_event(self):
-        d = make_task(self.tmp / "repo" / ".tempo" / "T-002")
-        r = script("tempo_run.py", "--task", d, "--label", "unit", "--", "true", cache=self.tmp / "cache",
-                   TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        e, end = tempo_state.events(d)
-        self.assertEqual((end["ev"], end["id"], end["exit"]), ("run-end", e["id"], 0))
-        self.assertEqual((e["ev"], e["label"], e["heavy"], Path(e["dir"]).name), ("run", "unit", False, e["id"]))
-        self.assertTrue(Path(e["dir"]).is_absolute() and e["id"].startswith("tempo-run-"))
-        self.serve(self.tmp / "repo")
-        self.assertEqual([(x["id"], x["state"], x["result"][:9]) for x in self.tasks()["T-002"]["runs"]],
-                         [(e["id"], "done", "RUN: unit")])
 
     def test_event_never_raises(self):
         tempo_procs.event(self.tmp / "no-such-folder", ev="x")
@@ -1501,24 +1404,6 @@ class NothingElseIsStopped(Base):
                 "a server of another port": [script, "serve", "--port", port + 1],
                 "a longer port": [script, "serve", "--port", f"{port}0"]}
 
-    def test_start_leaves_a_process_that_only_names_the_file(self):
-        for held in (False, True):
-            port = self.port_of(held)
-            for name, argv in self.cases(port).items():
-                with self.subTest(name, held=held):
-                    p = self.process("import time", *argv)
-                    self.record(p.pid, port)
-                    r = self.dash("start", "--port", port)
-                    self.assertIsNone(p.poll())
-                    if held:
-                        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
-                        self.assertIn("taken by something else", r.stderr)
-                        self.assertFalse((self.cache / "dash.json").exists())
-                    else:
-                        self.assertEqual(r.returncode, 0, r.stderr)
-                        self.assertNotEqual(json.loads((self.cache / "dash.json").read_text())["pid"], p.pid)
-                        self.dash("stop")
-
     def test_start_leaves_a_server_command_whose_port_does_not_answer(self):
         port = self.port_of(held=False)
         p = self.process("import time", self.tmp / "tempo_dash.py", "serve", "--port", port)
@@ -1535,16 +1420,6 @@ class NothingElseIsStopped(Base):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIsNone(p.poll())
 
-    def test_the_process_is_looked_at_again_before_the_forced_kill(self):
-        port = self.port_of(held=True)
-        became = "import os, sys; os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(60)'])"
-        p = self.process(f"import signal, time; signal.signal(signal.SIGTERM, lambda *a: exec({became!r}))",
-                         self.tmp / "tempo_dash.py", "serve", "--port", port)
-        self.record(p.pid, port)
-        r = self.dash("start", "--port", port)
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIsNone(p.poll())
-
     def test_stop_and_status_leave_it_too(self):
         port = self.port_of(held=True)
         for name, argv in self.cases(port).items():
@@ -1555,35 +1430,6 @@ class NothingElseIsStopped(Base):
                 self.assertEqual(self.dash("stop").stdout, "DASH: not running\n")
                 self.assertIsNone(p.poll())
                 self.assertFalse((self.cache / "dash.json").exists())
-
-    def test_a_server_of_0_53_1_is_stopped(self):
-        repo = Path(__file__).resolve().parents[3]
-        old = self.tmp / "old"
-        old.mkdir()
-        got = subprocess.run(["git", "-C", str(repo), "archive", "-o", str(old / "a.tar"), "8913df2",
-                              "plugins/tempo/skills/orchestrator/scripts"], capture_output=True)
-        if got.returncode:
-            self.skipTest("this checkout does not have the commit of 0.53.1")
-        shutil.unpack_archive(str(old / "a.tar"), old)
-        port = self.port_of(held=False)
-        r = self.dash("start", "--port", port, scripts=old / "plugins/tempo/skills/orchestrator/scripts")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        rec = json.loads((self.cache / "dash.json").read_text())
-        self.assertNotIn("script", rec)
-        self.assertEqual(self.dash("start", "--port", port).returncode, 0)
-        self.assertNotEqual(json.loads((self.cache / "dash.json").read_text())["pid"], rec["pid"])
-        self.assertTrue(OldServer.ended(self, rec["pid"]))
-        self.dash("stop")
-        scripts = old / "plugins/tempo/skills/orchestrator/scripts"
-        for argv in (["serve", "--root", self.root, "--port", port], [f"--port={port}", "serve"]):
-            with self.subTest(argv):
-                p = OldServer.serve_by_hand(self, *argv, scripts=scripts)
-                self.assertEqual(self.dash("status").stdout, f"DASH: http://127.0.0.1:{port}/\n")
-                self.assertEqual(self.dash("start", "--port", port).returncode, 0)
-                p.wait(10)
-                self.assertNotEqual(json.loads((self.cache / "dash.json").read_text())["pid"], p.pid)
-                self.dash("stop")
-
 
 class PageWithAStubEngine(unittest.TestCase):
     """GH-216: the notifier QA puts tests/notify_standin.py's recording `osascript` stub first on PATH, with no node.

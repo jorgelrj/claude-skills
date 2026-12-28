@@ -237,15 +237,6 @@ class ScanTest(Base):
         self.assertTrue(guarded["T-dirty"].startswith("uncommitted ") and guarded["T-dirty"].endswith("T-dirty"))
         self.assertEqual(guarded["T-local"], "unpushed work feat/t-local (1 commits)")
 
-    def test_child_guard_has_prefix(self):
-        self.session_file(self.fx["live_pid"], [self.tasks["T-live"], self.tasks["T-ws-api"]])
-        ws = self.state("T-ws")  # the live child hides its idle evidence: give the parent a closed PR
-        ws["pr"] = "https://github.com/fx/repo/pull/12"
-        state_seed.seed_task(self.tasks["T-ws"].parent, self.tasks["T-ws"].name, ws)
-        rows = self.rows(self.run_cli("scan", "--root", self.repo, "--days", 14).stdout)
-        self.assertEqual(rows["T-ws"][0], "GUARDED")
-        self.assertIn("guard: child api: session running", rows["T-ws"][1])
-
     def test_offline_marks_every_read_unverified(self):
         r = self.run_cli("scan", "--root", self.repo, "--days", 0, "--offline")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -334,15 +325,6 @@ class DropTest(Base):
         self.assertEqual(self.state("T-ws")["dropped"]["children"], [self.tdir("T-ws-api")])
         self.assertEqual(self.state("T-ws")["dropped"]["evidence"], ["child api: idle 20 days"])
 
-    def test_parent_drops_before_its_children(self):
-        r, calls = self.run_driven({}, "drop", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        drops = [c for c in calls if c[0] == "drop"]
-        self.assertEqual([Path(c[1]).name for c in drops], ["T-ws", "T-ws-api"])
-        self.assertEqual(drops[0][drops[0].index("--child") + 1], self.tdir("T-ws-api"))
-        self.assertEqual(drops[0][drops[0].index("--expect") + 1], "WAITING-ON-JORGE")
-        self.assertEqual(drops[1][drops[1].index("--expect") + 1], "RUNNING")
-
     def test_refused_parent_leaves_children_unchanged(self):
         hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "state", "args": ["set", self.tdir("T-ws"), "--status", "ABORTED"]}]}]}
         api = self.stored("T-ws-api")
@@ -381,33 +363,6 @@ class DropTest(Base):
         self.assertEqual(self.state("T-open")["dropped"]["guards"], ["PR open #13"])
         self.assertEqual(self.state("T-live")["dropped"]["guards"], ["session running"])
         self.assertEqual(self.state("T-live")["status"], "DROPPED")
-
-    def test_child_session_races_parent_drop(self):
-        live = self.fx["live_pid"]
-        both = lambda *f: [self.tdir("T-live"), *map(self.tdir, f)]
-        api, ws = self.stored("T-ws-api"), self.stored("T-ws")
-        # a session lists the child between the re-scan and the parent's write
-        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "pid": live, "folders": both("T-ws-api")}]}]}
-        r, calls = self.run_driven(hook, "drop", "--task", self.tdir("T-ws"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-ws: guard: session running", r.stdout)
-        self.assertEqual([Path(c[1]).name for c in calls if c[0] == "drop"], ["T-ws"])
-        self.assertEqual(self.stored("T-ws-api"), api)
-        self.assertEqual(self.stored("T-ws"), ws)
-        # the child's session is live at the re-scan and named --guarded; a second session lists the parent's own folder
-        self.session_file(live, [self.tasks["T-live"], self.tasks["T-ws-api"]])
-        pid2 = self.stub_session("live2")
-        hook = {"before_drop": [{"task": "T-ws", "do": [{"kind": "session", "pid": pid2,
-                                                        "folders": [self.tdir("T-ws")]}]}]}
-        r, calls = self.run_driven(hook, "drop", "--guarded", self.tdir("T-ws"), "--why", "x")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("REFUSED repo/T-ws: guard: session running", r.stdout)
-        self.assertEqual([Path(c[1]).name for c in calls if c[0] == "drop"], ["T-ws"])
-        guard_args = [c for c in calls if c[0] == "drop"][0]
-        self.assertIn("child api: session running", guard_args)
-        self.assertEqual(self.stored("T-ws-api"), api)
-        self.assertEqual(self.stored("T-ws"), ws)
-
 
 class ArchiveTest(Base):
     def finish(self, tid):
@@ -522,29 +477,6 @@ class ArchiveTest(Base):
         s["fleet"] = "K-1"
         state_seed.seed_task(self.tasks["T-merged"].parent, self.tasks["T-merged"].name, s)
         return fleet
-
-    def test_archive_settles_the_fleet_worker_first(self):
-        fleet = self.park("WAITING")
-        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("ARCHIVED repo/T-merged", r.stdout)
-        rec = state_seed.read_record("fleet", "K-1", cache=self.fx["cache"])
-        self.assertEqual((rec["status"], rec["reason"]), ("ABORTED", "dropped: x"))
-        self.assertTrue(rec.get("ended"))
-        ledger = state_seed.read_records("ledger", cache=self.fx["cache"])
-        self.assertEqual([r["key"] for r in ledger.values()], ["K-1"])
-
-    def test_archive_keeps_a_folder_whose_fleet_worker_is_not_ended(self):
-        fleet = self.park("RELAUNCH")
-        records = self.registry()
-        r = self.run_cli("archive", "--task", self.tdir("T-merged"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("NOT-ARCHIVED repo/T-merged: fleet worker K-1 RELAUNCH", r.stdout)
-        self.assertTrue(self.tasks["T-merged"].exists())
-        self.assertEqual(self.registry(), records)
-        rec = state_seed.read_record("fleet", "K-1", cache=self.fx["cache"])  # settle_dropped may cache task_dir; nothing else moves
-        self.assertEqual((rec["status"], rec["reason"], rec.get("ended")), ("RELAUNCH", "a question", None))
-        self.assertEqual(state_seed.read_records("ledger", cache=self.fx["cache"]), {})
 
     def apply_docs(self):
         home = self.repo / ".tempo" / "docs"

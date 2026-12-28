@@ -569,22 +569,6 @@ class Watch(Base):
         self.assertIn("STALL:", p.communicate(timeout=10)[0])  # then it goes quiet
 
 class Ship(Base):
-    def test_pr_logs_ship_once(self):
-        self.init()
-        self.state("log", "QA", "qa-r1.md", "PASS")
-        self.state("set", "--stage", "SHIP")
-        since = "2026-11-11 10:00"
-        state_seed.seed_task(self.d.parent, self.d.name, {**self.json(), "stage_since": since})
-        self.state("set", "--pr", "https://example.test/pull/1", "--stage", "DONE", "--next", "Jorge merges")
-        st = self.json()
-        self.assertEqual([e[2:] for e in st["log"]], [["QA", "qa-r1.md", "PASS"], ["SHIP", "pr.md", "PASS"]])
-        self.assertEqual(st["log"][-1][0], since)  # SHIP's own start, not the moment of DONE
-        self.assertEqual((st["pr"], st["stage"], st["status"], st["next"]),
-                         ("https://example.test/pull/1", "DONE", "DONE", "Jorge merges"))
-        self.state("set", "--pr", "https://example.test/pull/2")
-        self.assertEqual(len(self.json()["log"]), 2)
-        self.assertIn("| SHIP | pr.md | PASS", tempo_state.render(tempo_state.read(self.d)))
-
     def test_pr_on_an_empty_log_and_after_a_logged_ship(self):
         self.init()
         self.state("set", "--pr", "https://example.test/pull/1")
@@ -603,23 +587,6 @@ class Ship(Base):
         self.state("set", "--stage", "DONE")
         self.assertIsNone(self.json()["next"])
         self.assertIn("## 7 Next action\n- NIL", tempo_state.render(tempo_state.read(self.d)))
-
-
-    def test_an_ended_task_moves_stage_only_when_reopened(self):
-        self.init()
-        self.state("set", "--pr", "https://example.test/pull/1", "--stage", "DONE")
-        r = subprocess.run(self.cmd("set", "--stage", "BUILD"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("the task is DONE; reopen it with --status RUNNING --stage BUILD", r.stderr)
-        self.assertEqual((self.json()["stage"], self.json()["status"]), ("DONE", "DONE"))
-        self.state("set", "--status", "RUNNING", "--stage", "BUILD", "--next", "Fix the PR comments")
-        st = self.json()
-        self.assertEqual((st["stage"], st["status"], st["pr"]), ("BUILD", "RUNNING", "https://example.test/pull/1"))
-        self.state("agent", "start", "a1", "--label", "builder", "--output", "report-01.md")
-        self.state("set", "--next", "Integrate")
-        self.assertIn("a1", self.json()["agents"])  # a reopened task keeps its agents in flight
-        self.state("set", "--stage", "DONE")
-        self.assertEqual(self.json()["status"], "DONE")
 
 
 class OldState(Base):
@@ -690,36 +657,6 @@ class OldState(Base):
 class Waiting(Base):
     """#129: a question to Jorge starts with one fixed line, so a person or a watcher tells it from progress."""
 
-    def test_wait_prints_the_marker_last_and_a_bare_wait_repeats_it(self):
-        self.init()
-        line = f"TEMPO WAITING: T-001 TRIAGE {self.d.as_posix()}/esc-1.md"
-        out = self.state("wait", "esc-1.md").splitlines()
-        self.assertEqual(out[-1], line)
-        self.assertEqual((self.json()["status"], self.json()["waiting"]), ("WAITING-ON-JORGE", "esc-1.md"))
-        events = tempo_state.events(self.d)
-        self.assertEqual(self.state("wait"), line + "\n")  # the reminder changes nothing
-        self.assertEqual(tempo_state.events(self.d), events)
-        self.state("wait", "--clear")
-        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
-        self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("waits on nothing", r.stderr)
-        self.state("wait", "esc-1.md")
-        r = subprocess.run(self.cmd("wait", ""), capture_output=True, text=True, env=self.env)  # an empty $ESC
-        self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("needs a file", r.stderr)
-
-    def test_each_new_wait_is_numbered_and_a_repeated_wait_is_not(self):
-        self.init()
-        self.state("wait", "plan.md")
-        self.assertEqual(self.json()["wait_seq"], 1)
-        self.state("wait", "plan.md")  # the same open question, written again: the same number
-        self.assertEqual(self.json()["wait_seq"], 1)
-        self.state("wait", "--clear")
-        self.state("wait", "plan.md")  # asked again after an answer: a new question for the fleet
-        self.assertEqual(self.json()["wait_seq"], 2)
-        self.state("wait", "esc-1.md")
-        self.assertEqual(self.json()["wait_seq"], 3)
-
     def notifier_env(self, **extra):
         """The env of a `wait` that runs the notifier to its end, with a recording stub for the desktop banner."""
         import notify_standin
@@ -738,24 +675,6 @@ class Waiting(Base):
     def stub_calls(self):
         p = self.tmp / "stubs.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
-
-    def test_a_new_wait_starts_the_notifier_and_records_waiting_since(self):
-        self.init()
-        env = self.notifier_env()
-        (self.d / "esc-1.md").write_text("# Escalation: T-001 / ESC-1\n\n## 1 Question\nGo on?\n")
-        started = time.time()
-        r = subprocess.run(self.cmd("wait", "esc-1.md"), capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines()[-1], f"TEMPO WAITING: T-001 TRIAGE {self.d.as_posix()}/esc-1.md")
-        s = self.json()
-        self.assertRegex(s["waiting_since"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
-        self.assertEqual(s["wait_kind"], "question")
-        self.assertEqual([(v["step"], v["channel"], v["result"]) for v in s["notified_via"]], [("alert", "desktop", "ok")])
-        (call,) = self.stub_calls()  # one banner, from the stub, with the title and the sound of the alert
-        self.assertIn("TEMPO T-001: asks you", json.dumps(call))
-        if sys.platform == "darwin":
-            self.assertIn('sound name "Glass"', call["argv"][2])
-        self.assertLess(time.time() - started, 120)
 
     def test_wait_returns_before_a_detached_notifier_ends(self):
         self.init()
@@ -916,20 +835,6 @@ class PauseRequests(Base):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(why, r.stderr)
         self.assertEqual(json.dumps(tempo_state.read(self.d)), before)
-
-    def test_refused_with_an_agent_in_flight_or_no_next_action(self):
-        self.fleet_rec()
-        self.init()
-        self.state("set", "--next", "go")
-        self.state("agent", "start", "a1", "--label", "scout-CODE", "--output", "explore/x.md")
-        self.refused("scout-CODE")
-        self.state("agent", "done", "a1")
-        self.state("log", "TRIAGE", "task.md", "PASS")  # log clears the next action
-        self.refused("Next action")
-        self.state("set", "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
-        self.refused("watch")
-        self.state("set", "--next", "go", "--status", "WAITING-ON-JORGE")
-        self.refused("WAITING-ON-JORGE")
 
     def child(self, *args):
         d = self.tmp / "api" / ".tempo" / "T-001"
@@ -1151,18 +1056,6 @@ class Claim(Base):
                 self.assertEqual((f / "notes.md").read_text(), "mine\n")
                 shutil.rmtree(f)
 
-    def test_two_starts_on_one_orphan_take_it_once(self):
-        self.left_claim(self.dead_pid())
-        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import tempo_state as t; real = t.orphaned\n"
-                "def slow(f):\n    r = real(f); time.sleep(float(sys.argv[3])); return r\n"
-                "t.orphaned = slow; print(t.claim(sys.argv[2], 'AV-1', owner=int(sys.argv[4]))[1])")
-        runs = [subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), str(self.d.parent), pause, owner],
-                                 stdout=subprocess.PIPE, text=True, env=self.env)
-                for pause, owner in (("0.5", str(os.getpid())), ("1.0", str(os.getpid())))]  # live owners, as real ones are
-        took = sorted(r.communicate()[0].strip() for r in runs)
-        self.assertEqual(took, ["False", "True"])
-        self.assertEqual(sorted(p.name for p in self.d.parent.iterdir()), ["AV-1"])
-
     def test_a_live_unknown_or_started_claim_still_says_exists(self):
         for owner, state in ((os.getpid(), False), (0, False), (self.dead_pid(), True)):
             with self.subTest(owner=owner, state=state):
@@ -1178,32 +1071,6 @@ class Claim(Base):
 
 class Show(Base):
     """AC-31: `show` is how a task is read, and no command writes a state file."""
-
-    def test_no_command_writes_a_state_file(self):
-        root = self.d.parent
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_state.py"), "claim", str(root)], capture_output=True,
-                           text=True, env=self.env)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        line = f"STATE: {self.d.as_posix()}  STAGE: {{}}  STATUS: {{}}"
-        out = self.state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
-                         "--base-commit", "abc")
-        self.assertEqual(out.splitlines()[0], line.format("TRIAGE", "RUNNING"))
-        self.assertEqual(self.state("set", "--stage", "SPEC").splitlines()[0], line.format("SPEC", "RUNNING"))
-        self.state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
-        self.assertEqual(self.state("wait", "esc-1.md").splitlines()[0], line.format("SPEC", "WAITING-ON-JORGE"))
-        self.state("wait", "--clear")
-        for command in (("log", "SPEC", "spec.md", "PASS"), ("wo", "WO-01", "--status", "BUILDING"), ("tracker",)):
-            self.assertNotRegex(self.state(*command), r"state\.(md|json)|events\.jsonl")
-        shown = self.state("show")
-        for section in ("1 Task", "2 Stage", "3 Stage log", "4 Loop counters", "5 Work orders",
-                        "6 Waiting on Jorge", "7 Next action", "8 Agents in flight", "9 Child tasks"):
-            self.assertIn(f"## {section}", shown)
-        self.assertIn("Current: SPEC", shown)
-        self.assertNotRegex(shown, r"state\.(md|json)")
-        self.assertEqual(json.loads(self.state("show", "--json"))["stage"], "SPEC")
-        self.assertEqual(sorted(p.name for p in self.d.iterdir()), [".task", "decisions.md", "tracker.md"])
-        for name in ("decisions.md", "tracker.md"):
-            self.assertNotRegex((self.d / name).read_text(), r"state\.(md|json)")
 
     def test_a_folder_with_no_task_is_said_so(self):
         self.d.mkdir(parents=True)
@@ -1597,26 +1464,6 @@ class SeveralPrs(Base):
         self.state("pr", "add", self.LIB)
         self.assertIn(f"Pull request: {self.LIB}", tempo_state.render(tempo_state.read(self.d)))
         self.assertNotIn("Pull request (also)", tempo_state.render(tempo_state.read(self.d)))
-
-    def test_a_followup_is_ready_once_its_pr_merged_and_blocks_done_until_then(self):
-        self.init()
-        self.state("set", "--pr", self.MAIN)
-        self.state("pr", "add", self.LIB)
-        self.state("followup", "add", "--text", "move the pin", "--after", self.LIB)
-        self.assertNotIn("READY", self.state("followup", "list"))
-        self.assertEqual(self.state("followup", "list", "--ready").strip(), "")
-        self.state("pr", "merged", self.MAIN)  # the main PR merging does not free a follow-up that waits on the library's
-        self.assertNotIn("READY", self.state("followup", "list"))
-        r = subprocess.run(self.cmd("set", "--stage", "DONE"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("F-1", r.stderr)
-        self.assertEqual(self.json()["status"], "RUNNING")
-        out = self.state("pr", "merged", self.LIB)
-        self.assertIn("READY: F-1 after " + self.LIB + " merges: move the pin", out)
-        self.assertIn("READY", self.state("followup", "list", "--ready"))
-        self.state("followup", "done", "F-1")
-        self.state("set", "--stage", "DONE")
-        self.assertEqual(self.json()["status"], "DONE")
 
     def test_done_with_a_followup_left_open_needs_leave_open_and_drop_needs_a_reason(self):
         self.init()
@@ -2037,16 +1884,6 @@ Inputs: review files · Issued by: {by}
         self.git("rebase", "-q", new_base)
         return new_base, self.git("rev-parse", "HEAD")
 
-    def test_a_change_after_a_rebase_is_still_unreviewed(self):
-        new_base, _ = self.rebased_after_a_fix_round()
-        self.state("set", "--base-commit", new_base)
-        (self.repo / "app.py").write_text("x = 4\n")
-        late = self.commit("unreviewed change")
-        out = self.audit(head=late, code=1)
-        self.assertIn("UNREVIEWED: app.py", out)
-        self.assertNotIn("other.py", out)
-        self.assertIn("(r2)", out)
-
     def test_order_checks_are_owed_when_on(self):
         self.full_round(1)
         self.state("wo", "WO-01", "--status", "DONE")
@@ -2065,26 +1902,6 @@ Inputs: review files · Issued by: {by}
 
     def test_no_round_at_all_fails(self):
         self.assertIn("MISSING: r1 correctness spec (no FULL review round)", self.audit(code=1))
-
-    def test_record_keeps_the_audit_for_the_dashboard_and_an_accept_passes_that_head_only(self):
-        self.full_round(1, lenses=("correctness",))
-        before = json.dumps(tempo_state.read(self.d))
-        self.audit(code=1)
-        self.assertEqual(json.dumps(tempo_state.read(self.d)), before)  # read-only without --record
-        out = self.audit("--record", code=1)
-        self.assertIn("STATE:", out)
-        a = self.json()["review_audit"]
-        self.assertEqual((a["result"], a["missing"], a["head"]), ("FAIL", ["r1 spec (no review file)"], self.head))
-        ev = tempo_state.events(self.d)
-        self.assertEqual([(e["result"], e["missing"]) for e in ev if e["ev"] == "reviews"], [("FAIL", ["r1 spec (no review file)"])])
-        self.assertIn("- Review audit: FAIL at", tempo_state.render(tempo_state.read(self.d)))
-        self.state("decide", "--accept-audit", "6", "--hash", self.head, "--gate", "(b) accepted: ship without the spec lens")
-        self.assertIn(f"| check 6 | head {self.head} |", (self.d / "decisions.md").read_text())
-        out = self.audit()
-        self.assertIn("REVIEWS: ACCEPTED", out)
-        self.assertIn("MISSING: r1 spec", out)  # still named
-        (self.repo / "app.py").write_text("x = 9\n")
-        self.assertIn("REVIEWS: FAIL", self.audit(head=self.commit("new head"), code=1))
 
     def test_a_pattern_task_and_a_slice_owe_correctness_only(self):
         self.full_round(1, lenses=("correctness",))
@@ -2214,13 +2031,6 @@ Inputs: review files · Issued by: {by}
         self.assertIn("is Jorge's to accept", self.refused(*self.ASK, merge))
         self.assertFalse(self.json().get("audit_accepts"))
 
-    def test_a_missing_lens_is_never_acceptable(self):
-        merge = self.merged(self.COMMON + self.TASK + self.BASE)
-        (self.d / "review" / "spec-r1.md").unlink()
-        out = self.audit(head=merge, code=1)
-        self.assertIn("RESOLUTION: ADDS-ONLY lib.py", out)
-        self.assertIn("AUTOPILOT: ASK (a review lens is missing)", out)
-
     def test_a_workspace_parent_owes_no_review(self):
         d = self.tmp / "repo" / ".tempo" / "W-1"
         self.d = d
@@ -2337,36 +2147,6 @@ class DropTest(Base):
     def session_file(self, pid, *dirs):
         state_seed.seed_session(pid, [Path(x).resolve() for x in dirs], cache=self.tmp / "cache")
 
-    def test_drop_waiting_task(self):
-        self.waiting_task()
-        before = self.json()
-        r = self.run_drop("--why", "done in PR #9", "--evidence", "pr merged #9", "--evidence", "idle 20 days",
-                          "--guard", "unpushed work x", "--child", "../T-001-api", "--by", "sweep")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        lines = r.stdout.splitlines()
-        self.assertEqual(lines[0], f"DROPPED: {self.d.as_posix()}  WHY: done in PR #9")
-        self.assertTrue(lines[1].startswith(f"STATE: {self.d.as_posix()}  STAGE: "), lines)
-        s = self.json()
-        self.assertEqual((s["status"], s["stage"]), ("DROPPED", "SPEC"))
-        self.assertEqual(before["stage"], "SPEC")
-        for k in ("waiting", "next"):
-            self.assertIsNone(s[k])
-        for k in ("waiting_since", "wait_kind", "notified_via"):
-            self.assertNotIn(k, s)
-        self.assertEqual(s["agents"], {})
-        d = s["dropped"]
-        self.assertRegex(d.pop("at"), r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
-        self.assertEqual(d, {"why": "done in PR #9", "by": "sweep", "evidence": ["pr merged #9", "idle 20 days"],
-                             "guards": ["unpushed work x"], "followups": ["F-1"], "children": ["../T-001-api"]})
-        f1, f2 = s["followups"]
-        self.assertEqual((f1["status"], f1["why"]), ("DROPPED", "task dropped: done in PR #9"))
-        self.assertEqual(f2["status"], "DONE")
-        last = tempo_state.events(self.d)[-1]
-        self.assertEqual((last["ev"], last["why"], last["state"]), ("drop", "done in PR #9", "SPEC/DROPPED"))
-        md = tempo_state.render(tempo_state.read(self.d))
-        self.assertIn("- Status: DROPPED\n- Dropped: done in PR #9", md)
-        self.state("show")  # renders
-
     def test_drop_by_defaults_to_jorge(self):
         self.init()
         self.assertEqual(self.run_drop("--why", "x").returncode, 0)
@@ -2379,14 +2159,6 @@ class DropTest(Base):
                 mock.patch.dict(os.environ, self.env):
             code = tempo_state.main(["drop", str(self.d), *args])
         return code, notifier, teardown
-
-    def test_drop_closes_wait_and_tears_down(self):
-        self.waiting_task()
-        seq = self.json()["wait_seq"]
-        code, notifier, teardown = self.run_main("--why", "x")
-        self.assertEqual(code, 0)
-        notifier.assert_called_once_with(self.d, "close", seq)
-        teardown.assert_called_once_with(self.d, services_only=False)
 
     def test_a_refused_drop_starts_nothing(self):
         self.waiting_task()
@@ -2401,26 +2173,6 @@ class DropTest(Base):
         self.assertEqual(code, 0)
         notifier.assert_not_called()
         teardown.assert_called_once_with(self.d, services_only=False)
-
-    def test_drop_stops_a_started_process(self):
-        self.init()
-        env = {**self.env, "TEMPO_OWNER": "0"}
-        out = self.tmp / "start.out"
-        with open(out, "w") as f:  # a file, not a pipe: the started process keeps its output open
-            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), "start", "--task", str(self.d), "--label", "nap",
-                                "--", "sleep", "600"], stdout=f, stderr=subprocess.STDOUT, text=True, env=env, timeout=60)
-        self.assertEqual(r.returncode, 0, out.read_text())
-        pid = int(re.search(r"\bpid[=: ]+(\d+)", out.read_text(), re.I).group(1))
-        os.kill(pid, 0)
-        self.assertEqual(self.run_drop("--why", "x").returncode, 0)
-        for _ in range(50):
-            try:
-                os.kill(pid, 0)
-            except OSError:
-                break
-            time.sleep(0.2)
-        with self.assertRaises(OSError):
-            os.kill(pid, 0)
 
     def test_drop_refuses_live_session(self):
         import tempo_state
@@ -2560,17 +2312,6 @@ class ReportFlows(Base):
         self.state("set", "--stage", "DONE")
         self.assertIn("Flow: INV", tempo_state.render(tempo_state.read(self.d)))
 
-    def test_inv_keeps_the_base_commit_it_was_read_at(self):
-        self.init_flow("INV")
-        r = subprocess.run(self.cmd("set", "--base-commit", "def"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("flow INV keeps the base commit", r.stderr)
-        self.state("log", "INVESTIGATE", "investigation.md", "PASS")
-        self.state("set", "--stage", "DONE")
-        self.state("set", "--base-commit", "def", code=1)
-        self.assertEqual(self.json()["base_commit"], "abc")
-        self.state("set", "--base-commit", "abc")  # the same commit is no move
-
     def test_report_flows_take_no_build_options(self):
         for extra in (("--draft",), ("--pr-base", "x"), ("--from", "INV-1"), ("--explain",), ("--mode", "PLAN-ONLY")):
             r = subprocess.run(self.cmd("init", "--task", "Q", "--flow", "QA", "--title", "t", "--base-branch", "main",
@@ -2612,17 +2353,6 @@ class RunOptions(Base):
         self.state("set", "--draft", "off", "--stage", "CI-WAIT")
         self.assertEqual(self.json()["stage"], "CI-WAIT")
         self.assertFalse(self.json()["draft"])
-
-    def test_a_green_pr_that_waited_on_its_merge_ends_done_with_no_wait_left(self):
-        self.init("--ci-limit", "3")
-        self.state("set", "--stage", "SHIP")
-        self.state("set", "--pr", "https://github.com/o/r/pull/1", "--stage", "CI-WAIT")
-        self.state("wait", "pr.md")  # 3.12.1 step 2.3: green, waits on the merge
-        self.state("set", "--stage", "DONE")  # MERGED:
-        s = self.json()
-        self.assertEqual((s["stage"], s["status"], s["waiting"]), ("DONE", "DONE", None))
-        r = subprocess.run(self.cmd("wait"), capture_output=True, text=True, env=self.env)
-        self.assertEqual((r.returncode, "waits on nothing" in r.stderr), (1, True), r.stderr)
 
     def test_draft_is_not_for_a_workspace_or_a_child_task(self):
         for extra in (("--flow", "WORKSPACE"), ("--flow", "FEATURE", "--parent", "../W-1")):

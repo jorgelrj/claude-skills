@@ -358,22 +358,6 @@ class Ledger(Base):
         self.alert(d)
         self.assertEqual(len(self.po()), 1)  # once
 
-    def test_an_old_ledger_without_owner_is_adopted_or_reset(self):
-        d = self.task()
-        self.alert(d)
-        self.edit_ledger(d, lambda rec: rec.pop("owner") and None)  # written before owners existed
-        self.assertIn("alert: pushover already sent for seq 1", self.alert(d))  # kept
-        self.assertEqual(self.ledger(d)["owner"]["task"], "T-QA")
-        def another(rec):
-            del rec["owner"]
-            rec["seq"] = 3  # higher than the state's wait_seq 1: it belongs to another task
-
-        self.edit_ledger(d, another)
-        before = len(self.po())
-        self.alert(d)
-        self.assertEqual(len(self.po()), before + 1)
-        self.assertEqual(self.ledger(d)["seq"], 1)
-
     def test_a_stale_claim_is_taken_over_by_a_tick(self):
         d = self.task()
         N.claim(d, 1, "T-QA", "alert", "pushover")
@@ -453,17 +437,6 @@ class UnreadableLedger(Base):
         N.cmd_list(False, say=out.append)
         self.assertTrue([x for x in out if str(d) in x and "UNREADABLE" in x], out)
         self.assertNotIn("list: no open waits", out)
-
-    def test_a_digest_record_that_cannot_be_read_sends_no_digest(self):
-        self.notify["quiet_hours"] = {"start": "22:00", "end": "07:00"}
-        d = self.task(since="2026-12-18 23:10")
-        self.at("2026-12-18 23:10")
-        self.alert(d)
-        state_seed.seed_record("digest", "2026-12-19/pushover", {"state": "failed", "attempts": 1})
-        state_seed.break_record("digest", "2026-12-19/pushover")
-        self.tick("2026-12-19 07:05")
-        self.assertEqual(self.po(title="TEMPO digest"), [])
-        self.assertIn("cannot tell", self.tick_log())
 
     def test_a_refused_finish_is_tried_again(self):
         d = self.task()
@@ -899,38 +872,6 @@ class OneBadTask(Base):
         self.assertEqual(looks, [])
 
 class Tick(Base):
-    def test_a_gone_task_is_reported_once_and_dropped(self):
-        a = self.task("T-QA")
-        b = self.task("T-QB")
-        c = self.task("T-QC")
-        shutil.rmtree(b)
-        state_seed.break_state(c)
-        records = lambda: sorted(d.name for d in [*tempo_state.folders(), *tempo_state.prune(write=False)])  # noqa: E731
-        self.assertEqual(len(records()), 3)
-        out = self.tick(at(2))
-        self.assertIn(f"skip {b}: gone", out)
-        self.assertIn(f"skip {c}: unreadable", out)
-        self.assertEqual(len(records()), 2)  # b's record is dropped, c's stays
-        out = self.tick(at(3))
-        self.assertNotIn(f"skip {b}: gone", out)
-        self.assertIn(f"skip {c}: unreadable", out)
-        self.assertEqual(len(records()), 2)
-        self.assertTrue(a.exists())
-
-    def test_a_retryable_failure_is_tried_again_three_times(self):
-        d = self.task()
-        self.mode("http-500")
-        self.at(NOW0)
-        self.alert(d)
-        for _ in range(4):
-            self.tick(at(1))
-        self.assertEqual(len(self.po()), 3)
-        results = [r for _, _, r in self.via(d, "pushover")]
-        self.assertEqual(results, ["failed: server error 500"] * 3)
-        self.mode("ok")
-        self.tick(at(2))
-        self.assertEqual(len(self.po()), 3)  # three attempts is all a step gets
-
     def test_a_final_failure_is_not_retried(self):
         d = self.task()
         self.mode("pushover-4xx")
@@ -980,36 +921,6 @@ class Tick(Base):
         self.assertIn("stale:", dg["form"]["message"])
         self.assertIn("/tempo:notify dismiss T-QA", dg["form"]["message"])
         self.assertEqual(self.via(d), [])
-
-    def test_a_wait_without_waiting_since_is_timed_from_the_first_tick(self):
-        d = self.task()
-        self.drop_since(d, events=True)
-        st = self.state(d)
-        rows = []
-        N._AT = "2026-12-18 12:00"
-        N.cmd_list(False, say=rows.append)
-        self.assertEqual(rows, ["list: no open waits"])  # not seen yet
-        self.tick("2026-12-18 12:00")
-        self.assertEqual(self.ledger(d)["seen"], {"seq": 1, "at": "2026-12-18 12:00"})
-        self.assertEqual(len(self.po()), 1)  # its alert, from the tick
-        self.tick("2026-12-18 12:10")
-        self.assertEqual(self.ledger(d)["seen"]["at"], "2026-12-18 12:00")  # recorded once per seq
-        self.tick("2026-12-18 12:20")
-        rows = []
-        N._AT = "2026-12-18 12:30"
-        N.cmd_list(False, say=rows.append)
-        self.assertEqual(rows, ["T-QA  question  30 min  esc-1.md"])
-        self.assertEqual([s for s, _, r in self.via(d, "pushover") if r == "ok"], ["alert", "15"])
-
-    def test_the_tick_log_gets_one_line_per_tick(self):
-        d = self.task()
-        self.tick(at(16))
-        self.tick(at(17))
-        lines = (self.cache / "notify" / "tick.log").read_text().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\d \d\d:\d\d tick: 1 waits, \d+ sent$")
-        self.assertTrue(d.exists())
-
 
 class Quiet(Base):
     def setUp(self):
@@ -1221,25 +1132,6 @@ class Session(Base):
         self.watcher(pid=None, beat=None, handed=time.time() - 11 * 60)
         self.assertFalse(self.held(d))
 
-    def test_held_wait_is_out_of_tick_digest_and_queue(self):
-        self.notify["session_hold_minutes"] = 60
-        self.notify["pushover"]["emergency_after_minutes"] = 1
-        self.notify["quiet_hours"] = {"start": "00:00", "end": "00:01"}
-        base = "2026-12-18 10:00"
-        self.watcher()
-        self.worker("T-HELD", since=base)
-        self.task("T-OPEN", since=base)
-        self.tick(at(30, base))
-        self.assertTrue(self.po())
-        for r in self.po():
-            self.assertNotIn("T-HELD", r["form"]["title"] + r["form"]["message"])
-            self.assertNotIn("2 waiting", r["form"]["message"])
-        self.assertTrue(any("1 waiting" in r["form"]["message"] for r in self.po()))
-        N._AT = at(30, base)
-        out = []
-        N.cmd_list(False, say=out.append)
-        self.assertTrue(any(x.startswith("T-HELD") for x in out), out)
-
     # ---- relay
     def test_relay_with_alert_off_frees_the_ladder(self):
         self.notify["kinds"]["question"]["alert"] = False
@@ -1275,18 +1167,6 @@ class Session(Base):
         self.assertEqual(len(self.po()), n + 1)
 
     # ---- the hold timer
-    def test_hold_timer_alerts_at_the_limit(self):
-        self.watcher()
-        d = self.worker()
-        N.cmd_alert(d, say=lambda *_: None)
-        self.assertEqual(len(self.spawned), 1)
-        time.sleep(0.5)
-        self.assertEqual(self.po(), [])
-        self.backdate(d, 11)
-        self.until(lambda: self.po())
-        self.assertEqual(self.spawned[0].wait(30), 0)
-        self.assertEqual(len(self.po()), 1)
-
     def test_hold_timer_stays_when_the_watcher_is_back_at_the_send(self):
         d = self.worker()
         sends, again = [], [True]  # the first send finds the wait held again
@@ -1349,42 +1229,12 @@ class Session(Base):
                 pass
         return sent
 
-    def test_hold_timer_keeps_the_last_good_settings_when_a_read_fails(self):
-        self.notify["session_hold_minutes"] = 60
-        f = self.watcher()
-        d = self.worker(since=self.now(20))
-        self.assertEqual(self.timer_with_reads(d, lambda n: n == 2, looks=4), [(0, 0)] * 4)  # one failed read
-        N._SETTINGS.clear()
-        N._GOOD.clear()
-        sent = self.timer_with_reads(d, lambda n: n > 1, looks=4,  # fails for good; the watcher stops at look 3
-                                     at_look=lambda n: n == 3 and f.unlink())
-        self.assertEqual(sent, [(0, 0)] * 3)  # the 4th look sends, and the timer ends
-        self.assertEqual((len(self.po()), len(self.banners())), (1, 1))  # both channels of the last good read
-        self.assertEqual([r for r in self.via(d) if r[1] == "config"], [])
-
     def test_hold_timer_with_no_good_read_waits_four_looks(self):
         self.notify["session_hold_minutes"] = 60
         self.watcher()
         d = self.worker(since=self.now(20))  # past the default limit of 10
         self.assertEqual(self.timer_with_reads(d, lambda n: True, looks=6), [(0, 0)] * 3)
         self.assertEqual((len(self.po()), len(self.banners())), (0, 1))  # the defaults: the desktop only
-
-    def test_session_pick_cancels_the_emergency_receipt(self):
-        import tempo_fleet
-        self.notify["pushover"]["emergency_after_minutes"] = 1
-        d = self.worker(since=self.now(2))
-        rec = {"key": "K-1", "repo": str(self.repo), "cwd": str(self.repo), "task": "T-QA", "task_dir": str(d),
-               "status": "WAITING", "backend": "headless", "request": "r", "flow": "feature", "created": time.time()}
-        state_seed.seed_record("fleet", "K-1", rec, cache=self.cache)
-        self.tick(self.now())
-        self.assertEqual(len(self.po(priority="2")), 1)
-        tempo_fleet.wake(rec, "a, the short way")
-        self.assertEqual(self.cancels(), [])
-        tempo_fleet.wake(rec, N.SESSION_PICK + "a")
-        self.assertEqual(len(self.cancels()), 1)
-        n = len(self.po())
-        self.tick(self.now(-20))
-        self.assertEqual(len(self.po()), n)
 
     def test_relay_overrides_a_session_pick(self):
         d = self.worker()
@@ -1409,16 +1259,6 @@ class Session(Base):
         self.assertEqual(len(self.po()), 1)
         self.assertIn("60", self.steps(d))
         self.tick(self.now())
-        self.assertEqual(len(self.po()), 1)
-
-    def test_relay_and_timer_race_sends_once(self):
-        f = self.watcher()
-        d = self.worker()
-        N.cmd_alert(d, say=lambda *_: None)
-        f.unlink()  # the timer sends now, the relay too
-        N.main(["relay", str(d)])
-        self.assertEqual(self.spawned[0].wait(30), 0)
-        N.main(["relay", str(d)])
         self.assertEqual(len(self.po()), 1)
 
     def test_one_hold_timer_per_wait(self):

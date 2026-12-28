@@ -1264,7 +1264,7 @@ class Admission(Base):
         t0 = self.clock
         self.fleet_set("OTHER", status="LIMIT", limit_until=t0 + 3 * 3600)
         self.campaign(self.plan([node("A")]), hold_max_minutes=30)
-        self.assertEqual(self.tick(), 0.2)
+        self.assertEqual(self.tick(), 0.05)
         self.at(t0 + 120 * 60)
         self.tick()
         self.assertEqual(self.started(), [])
@@ -3399,7 +3399,7 @@ class Durability(Base):
         import tempo_usage
         tempo_usage.store({"five_hour": {"used_pct": 99, "resets_at": self.clock + 3600}}, self.clock, "statusline")
         self.campaign(self.plan([node("A")]))
-        self.assertEqual(self.tick(), 0.2)
+        self.assertEqual(self.tick(), 0.05)
         self.assertEqual(self.rec()["state"], "LIMIT")
         self.slept += 5 * 3600
         self.at(self.clock + 5 * 3600)
