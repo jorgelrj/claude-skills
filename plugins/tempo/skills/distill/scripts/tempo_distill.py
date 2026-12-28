@@ -522,7 +522,7 @@ def old_archives(repo, days, skipped):
     for d in dirs:
         try:
             if tempo_import.holds_old(d):  # they may be all there is of the task: no import took them
-                raise tempo_state.NotImported(f"{d}: it holds old files that no import took: `db status` says why")
+                raise tempo_state._folder_not_imported(d)
             ages.append((d.name, int((time.time() - archived_at(d)) // DAY)))
         except tempo_state.NotImported as e:
             skipped[d.name] = e

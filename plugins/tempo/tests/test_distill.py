@@ -295,7 +295,7 @@ class Apply(Base):
         (kept / "state.json").write_text("{")
         skipped = {}
         self.assertNotIn("T-900", dict(td.old_archives(self.repo, 30, skipped)[0]))
-        self.assertIn("no import took", str(skipped["T-900"]))
+        self.assertIsInstance(skipped["T-900"], tempo_state.NotImported)
 
     def test_archive_folder(self):
         (self.root / "archive" / "T-001").mkdir(parents=True)

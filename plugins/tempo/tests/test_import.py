@@ -557,6 +557,17 @@ class Tasks(Case):
                 self.read(later)
             self.assertIn(said, str(raised.exception))
 
+    def test_a_folder_the_machines_own_registry_names_is_not_called_never_taken(self):
+        self.scope()
+        kept = self.old(self.tmp / "disk" / "T-001", registered=False)
+        self.task.parent.mkdir()
+        os.symlink(kept, self.task)
+        self.assertIn("folder itself", tempo_import.never_taken(self.task) or "")
+        home = Path(os.environ["HOME"]) / ".cache" / "tempo" / "tasks"
+        for content in ({"dir": str(kept), "task": "T-001"}, "{"):
+            self.write(home / "a.json", content)
+            self.assertIsNone(tempo_import.never_taken(self.task), content)
+
     def test_a_link_that_loops_and_an_unknown_user_stop_no_import(self):
         os.symlink("loop", self.repo / "loop")
         self.old(parent=str(self.repo / "loop" / "x"))

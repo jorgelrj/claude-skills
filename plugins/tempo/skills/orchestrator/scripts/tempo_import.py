@@ -201,8 +201,12 @@ def never_taken(folder):
 
 
 def not_tempos(folder):
-    """Whether the old files of `folder` are another program's: it holds no task, so no list names it."""
-    return f" {NOT_OURS}:" in (_foreign(folder) or "")
+    """Whether the old files of `folder` are another program's: it holds no task, so no list names it. A state.json with
+    one of TEMPO's two fields may be a damaged one: it is named, and what belongs to that task is not cleared away."""
+    if f" {NOT_OURS}:" not in (_foreign(folder) or ""):
+        return False
+    value = _json_file(_File(Path(folder) / "state.json"), dict, "object")[0] or {}
+    return not value.keys() & {"task", "flow"}
 
 
 def _led_outside(folder):
@@ -2520,6 +2524,25 @@ def _store(**limit):
     return tempo_db.open_backend(tempo_db.location(), **limit)
 
 
+def _machines_own(real):
+    """Whether this machine's own registry or a session of it names the folder `real`, which an import without
+    TEMPO_CACHE then takes. What cannot be read there may name it."""
+    try:
+        for path in [*_listed(_home_cache() / "tasks"), *_listed(_home_cache() / "sessions")]:
+            found = _File(path)
+            if found.data is None:
+                if _gone(path):
+                    continue
+                return True
+            value = _parsed(found.data.decode("utf-8", "replace"))[0]
+            named = [value.get("dir")] if isinstance(value, dict) else value if isinstance(value, list) else [None]
+            if any(not isinstance(x, str) or "\0" in x or os.path.realpath(x) == real for x in named):
+                return True
+    except OSError:
+        return True
+    return False
+
+
 def refused(folder):
     """Why no import ever takes the task folder `folder`, None when one may."""
     with _store().read() as db:
@@ -2529,7 +2552,7 @@ def refused(folder):
     real = os.path.realpath(folder)
     if real in world.refused:
         return world.refused[real][1]
-    if any(os.path.realpath(t.folder) == real for t in world.tasks):
+    if any(os.path.realpath(t.folder) == real for t in world.tasks) or _scoped() and _machines_own(real):
         return None
     return LEADS_OUT if _links_out(folder) else _foreign(folder)  # under TEMPO_CACHE a scan does not look at each one
 
