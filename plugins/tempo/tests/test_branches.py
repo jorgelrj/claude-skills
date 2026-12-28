@@ -331,9 +331,10 @@ class Finish(unittest.TestCase):
         self.assertIn(f"WARN {self.repo / '.tempo' / 'near'}: its .tempo/ is a link that leads outside", r.stderr)
         self.assertTrue((data / "near" / "state.md").is_file())
 
-    def link_tempo(self):
+    def link_tempo(self, to="data"):
         """Make .tempo a link to a data folder, its worktrees moved along."""
-        data = self.tmp / "data"
+        data = self.tmp / to
+        data.parent.mkdir(exist_ok=True)
         shutil.move(str(self.repo / ".tempo"), str(data))
         (self.repo / ".tempo").symlink_to(data)
         self.git(self.repo, "worktree", "repair", *(str(data / "worktrees" / p.name) for p in self.wt.values()))
@@ -346,6 +347,28 @@ class Finish(unittest.TestCase):
         self.finish()
         self.assertEqual(sorted(p.name for p in (data / "worktrees").iterdir()), ["T-001-2-wo-01"])
         self.assertEqual((self.local(), self.remote()), (["main", "tempo/PD-2-wo-01"], ["main"]))
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_finish_where_tempo_links_to_a_folder_of_that_name(self):
+        data = self.link_tempo("store/.tempo")
+        self.finish()
+        self.assertEqual(sorted(p.name for p in (data / "worktrees").iterdir()), ["T-001-2-wo-01"])
+        self.assertEqual((self.local(), self.remote()), (["main", "tempo/PD-2-wo-01"], ["main"]))
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_finish_keeps_the_worktrees_of_a_checkout_that_shares_its_tempo(self):
+        data = self.link_tempo()
+        other = self.tmp / "other"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(other), "main")
+        (other / ".tempo").symlink_to(data)
+        state_seed.seed_task(other / ".tempo", "T-001-4", {"stage": "BUILD", "base_branch": "main"})
+        (data / "T-001-5").mkdir()  # an older TEMPO's task: nothing in the store says whose it is
+        (data / "T-001-5" / "state.md").write_text("TASK STATE  T-001-5\n")
+        trees = [data / "worktrees" / f"{t}-base-read" for t in ("T-001", "T-001-4", "T-001-5")]
+        for t in trees:
+            self.git(self.repo, "worktree", "add", "-q", "--detach", str(t), "main")
+        self.finish()
+        self.assertEqual([t.is_dir() for t in trees], [False, True, True])
 
     @unittest.skipIf(os.name == "nt", "a symlink needs a right")
     def test_a_repo_that_links_to_the_tasks_of_another_keeps_its_branches(self):

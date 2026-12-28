@@ -792,7 +792,7 @@ def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
 def task_root(repo, task_dir):
     """The checkout that holds task_dir as <checkout>/.tempo/<task-id>; it must share repo's git directory."""
     d = Path(task_dir).resolve()
-    linked = d.parent.name != ".tempo"
+    linked = d.parent.name != ".tempo" or not (d.parent.parent / ".git").exists()
     if linked:  # a `.tempo` that is a link belongs to the checkout it is named in
         d = Path(task_dir).absolute()
     root = d.parent.parent.resolve()
@@ -821,7 +821,9 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
     tasks = task_set(root, Path(task_dir))
     ids = {i for i, _ in tasks}
     unread = []
-    others = {p.name for p, _ in tempo_state.tasks(root, unreadable=unread) + unread} - ids
+    others = {p.name for p, _ in tempo_state.tasks(root, unreadable=unread) + unread}
+    # another checkout's .tempo can link to the same folder: every folder in it may be a task, whoever's it is
+    others = (others | {p.name for p in (root / ".tempo").resolve().iterdir()}) - ids
     base_name = tasks[0][1].get("base_branch")
     has_remote = ok(repo, "remote", "get-url", remote)
     if has_remote:
