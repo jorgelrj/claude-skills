@@ -765,7 +765,7 @@
         },
         "order_check": {
           "type": "boolean",
-          "description": "After each Work Order builds, a quick reviewer checks that order's diff (correctness, edge inputs, its rules) and its builder fixes what it finds before the order integrates. M and L lanes."
+          "description": "After each Work Order builds, a quick reviewer checks that order's diff (correctness, its criteria, its rules) and its builder fixes what it finds before the order integrates. M and L lanes."
         }
       }
     },

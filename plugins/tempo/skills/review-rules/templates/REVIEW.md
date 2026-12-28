@@ -5,7 +5,7 @@ Reviewers read this file from the base branch. Edit it on the base branch to cha
 
 ## 1 Always flag
 
-1.1 A changed code path with no test that exercises it.
+1.1 An acceptance criterion, a fixed bug, or a path where a sensitive change can do harm (it deletes or overwrites user files or rows; touches sign-in, permissions, secrets, money or data migration; builds a command from input; or kills processes), with no test that would turn red if it broke.
 1.2 A public function, endpoint or screen whose behaviour changed without a matching acceptance criterion.
 1.3 Secrets, tokens or personal data in code, logs or fixtures.
 1.4 A new dependency.
