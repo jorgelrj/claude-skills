@@ -63,7 +63,7 @@ REQUIRED = {
     ("builder", "BUILD"): ["worktree", "branch"],
     ("builder", "FIX"): ["worktree", "branch", "fold fixes", "PR open"],
     ("builder", "PREFLIGHT"): ["task branch"],
-    ("integrator", "MERGE"): ["bars", "integrate kind", "task branch", "base", "integration worktree"],
+    ("integrator", "MERGE"): ["reason", "integrate call", "task branch", "base", "integration worktree"],
     ("integrator", "REBASE"): ["task branch", "old base", "new base", "integration worktree"],
     ("integrator", "UPDATE"): ["task branch", "base branch", "integration worktree"],
     ("reviewer", None): ["lens"],

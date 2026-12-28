@@ -53,7 +53,7 @@
 <text class="sub" x="452.0" y="157" text-anchor="middle">in parallel</text>
 <rect class="box" x="506" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="548.0" y="141" text-anchor="middle">Integrate</text>
-<text class="sub" x="548.0" y="157" text-anchor="middle">bars</text>
+<text class="sub" x="548.0" y="157" text-anchor="middle">affected tests</text>
 <rect class="box" x="602" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="644.0" y="141" text-anchor="middle">Review</text>
 <text class="sub" x="644.0" y="157" text-anchor="middle">lenses</text>

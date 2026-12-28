@@ -115,20 +115,25 @@ A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it f
 
 The QA report a push rests on goes into the PR as one comment (`pr.qa_comment`, on by default): per criterion the steps, what was seen, screenshots inline, and redacted excerpts of responses, logs and test output. Screenshots and short videos are uploaded as comment attachments with `gh pr comment --attach`, never committed. Auth headers, tokens, keys, passwords and your home path are redacted, and `post` refuses a body that still leaks. One comment per round and pushed head; a FAIL round is never posted.
 
-## Bars: what runs at Integrate
+## What runs at Integrate
 
-`tempo_config.py bars` decides from the changed paths and `gates.full_bars`:
+A script, `tempo_integrate.py`, merges the work orders, runs the checks and writes the report. The integrator agent starts only for a merge conflict or a failure the script cannot place.
 
-| Bars | Runs |
-|---|---|
-| NONE | nothing: every path is documentation (Markdown, docs text, images, `LICENSE`, `gates.no_code_paths`) |
-| LOCAL | under `full_bars: ci`: the touched tests and their mirrors, the `tests.always` files, one typecheck and lint; CI runs the rest |
-| NARROW | the touched packages' tests, typecheck or build, and lint (`build_scoped` and `lint_scoped` per package when set) |
-| FULL | the whole suite, build, lint and the platform targets |
+A change that is only documentation (Markdown, docs text, images, `LICENSE`, `gates.no_code_paths`) runs nothing. Any other change runs the tests it affects, the typecheck and the lint. The affected tests are:
 
-Each touched package's whole test folder runs once per task, at the integrate after the last wave. Fix rounds run the targeted set on the fix diff. The whole suite runs inside a task only for a critical change or a change to `gates.full_paths`, depending on `full_bars`; the PR body says when it did not run. `/tempo:verify` runs everything once, on demand.
+- the tests the work orders name, and the bug's reproduction test;
+- the changed tests, and the tests that match a changed file by name;
+- the tests that directly import a changed file;
+- `tests.always`, and the `tests.when` entries whose paths match.
 
-Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, a heavy-run slot machine-wide for whole suites, and a wait while the machine is loaded.
+The build runs too when there is no typecheck command, or when a lockfile, toolchain or build file changed.
+
+- **Only what is new.** An integrate tests what changed since the last commit that passed; in a stack, since the pull request below. After a fix, only the failed tests and the tests the fix affects run.
+- **A failing test** runs again alone, then on the base commit. It is flaky, already failing on the base (neither stops the task), or a failure that goes back to the work order that owns it.
+- **Never a whole folder or suite.** When an order or a saved decision asks for one, TEMPO refuses it. `/tempo:verify` runs everything once, on demand.
+- **What the pull request names:** a changed file with no known test, a file more than 20 tests import (those tests are skipped and counted), a test that cannot run here, and everything refused.
+
+Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, a heavy-run slot machine-wide for builds and platform targets, and a wait while the machine is loaded.
 
 ## CI-WAIT
 

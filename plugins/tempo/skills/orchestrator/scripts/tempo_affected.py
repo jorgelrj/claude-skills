@@ -546,7 +546,9 @@ def order_lines(text):
             continue
         if not inside or not line.strip() or (prose and re.match(r"\s+[^-*\s]", line)):
             continue
-        m = re.match(r"\s*[-*]\s+(LIVE|CI|NIL)\b:?\s*(.*)", line)
+        m = re.match(r"\s*[-*]\s+(LIVE|CI|NIL)\b:?\s*(.*)|()\s*(?:NIL)\.?\s*$", line)
+        if m and m.group(1) is None:
+            continue
         prose = bool(m) and m.group(1) != "NIL"
         spans = re.findall(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line)
         if m:

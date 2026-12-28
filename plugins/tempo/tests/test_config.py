@@ -1,4 +1,4 @@
-"""Tests for tempo_config.py: a config written for 0.21.0 still passes, gates.full_bars: verify, task.trackers,
+"""Tests for tempo_config.py: a config written for 0.21.0 still passes, task.trackers,
 run: final targets, tests.always and tests.slow, dupes and the space WARN, the ci tier, run: ci targets, the
 machine override file, sync merged, the qa surfaces, docs.home (listed when active or set), docs.adr and docs.update,
 worktree links kept out of commits and checked to resolve (with
@@ -82,6 +82,7 @@ task:
   standing_decisions:
     - "The full Chrome suite runs for a critical change only."
 """
+AFFECTED = "BARS: AFFECTED  WHY: code changed\nBUILD: no commands.typecheck\n"  # OLD has no typecheck
 WEB = "web\tcd app && flutter test --platform chrome test/foo_test.dart\tadvisory\n"
 
 
@@ -284,23 +285,30 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("check"),
                          f"PASS: {CONFIG / 'defaults.yaml'}, {self.repo / '.tempo' / 'config.yaml'}\n")
         self.assertEqual(self.cfg("check", *sorted((CONFIG / "templates").glob("*.yaml"))), "PASS: 2 file(s)\n")
-        for value in ("on_demand", "integrate", "verify"):
+
+    def test_a_config_with_the_removed_full_bars_passes_with_a_note_and_changes_nothing(self):
+        paths = ("--paths", "app/lib/foo.dart")
+        before = self.cfg("bars", *paths), self.cfg("targets", "--critical", *paths), self.cfg("cmd", "test_one")
+        for value in ("on_demand", "integrate", "verify", "ci", "whatever"):
             self.write(OLD + f"gates:\n  full_bars: {value}\n")
-            self.assertIn("PASS: ", self.cfg("check"))
-        self.write(OLD + "gates:\n  full_bars: never\n")
-        self.assertIn("gates.full_bars: 'never' is not one of", self.cfg("check", code=1))
+            out = self.cfg("check")
+            self.assertIn("NOTE: gates.full_bars is not used any more", out)
+            self.assertIn("PASS: ", out)
+            self.assertEqual((self.cfg("bars", *paths), self.cfg("targets", "--critical", *paths), self.cfg("cmd", "test_one")), before)
+        self.assertNotIn("full_bars", self.cfg("keys", "gates"))
 
     def test_the_settings_of_the_next_version_pass_and_are_noted(self):
         new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
             "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
             "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
-            "gates:\n  full_bars: ci\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n  merge_wait_minutes: 5\n"
+            "gates:\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n  merge_wait_minutes: 5\n"
             "campaign:\n  delivery: %s\n")
         for delivery in ("stack", "per-node"):
             self.write(new % delivery)
             out = self.cfg("check")
-            self.assertIn("NOTE: commands.test_related, tests.when, gates.fast_lane: for the next version of TEMPO; "
-                          "this one does not use them\nPASS: ", out)
+            self.assertTrue(out.startswith("NOTE: gates.fast_lane: for the next version of TEMPO; this one does not use it\nPASS: "), out)
+        self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"),
+                         "BARS: AFFECTED  WHY: code changed\nBUILD: no commands.typecheck\nWHEN: app/test/a_test.dart\n")
         for bad, said in ((new.replace("{files}", "all"), "commands.test_related"),
                           (new.replace("fast_lane: true", "fast_lane: S"), "gates.fast_lane"),
                           (new.replace(", run: app/test/b_test.dart", ""), "tests.when.1")):
@@ -349,40 +357,30 @@ class Config(unittest.TestCase):
         keys = self.cfg("keys", "campaign")
         self.assertIn("campaign.hold_max_minutes\t30\tdefault", keys)
 
-    def test_bars_are_full_under_on_demand_and_deferred_under_verify(self):
-        lock = "app/pubspec.lock"
-        for text in (OLD, OLD + "gates:\n  full_bars: on_demand\n"):  # the default did not change
-            self.write(text)
-            self.assertEqual(self.cfg("bars", "--critical", "--final"), "BARS: FULL  WHY: critical change\n")
-            self.assertEqual(self.cfg("bars", "--critical"),
-                             "BARS: NARROW  WHY: critical change; FULL runs at the final integrate (--final)\n")
-            self.assertEqual(self.cfg("bars", "--paths", lock, "--final"), f"BARS: FULL  WHY: gates.full_paths matches {lock}\n")
-            # a fix round passes --final while FULL never ran: its own diff decides, and a routine fix stays NARROW
-            self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart", "--final"), "BARS: NARROW  WHY: routine change\n")
-            self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), "BARS: NARROW  WHY: routine change\n")
-        self.write(OLD + "gates:\n  full_bars: integrate\n")
-        self.assertEqual(self.cfg("bars", "--final"), "BARS: FULL  WHY: gates.full_bars is integrate\n")
-        self.assertEqual(self.cfg("bars"), "BARS: NARROW  WHY: gates.full_bars is integrate; FULL runs at the final integrate (--final)\n")
-        self.write(OLD + "gates:\n  full_bars: verify\n")
-        narrow = "BARS: NARROW  WHY: gates.full_bars is verify\n"
-        self.assertEqual(self.cfg("bars", "--critical", "--paths", lock), narrow + "DEFERRED: critical change\n")
-        self.assertEqual(self.cfg("bars", "--paths", lock), narrow + f"DEFERRED: gates.full_paths matches {lock}\n")
-        self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), narrow)  # no whole suite was owed
+    def test_bars_say_when_the_build_runs(self):
+        code, lock = ("--paths", "app/lib/foo.dart"), ("--paths", "app/pubspec.lock")
+        self.assertEqual(self.cfg("bars", *code), AFFECTED)  # with no typecheck the build stands in for it
+        self.assertEqual(self.cfg("bars", *lock, "--critical", "--final"), "BARS: AFFECTED  WHY: code changed\nBUILD: app/pubspec.lock changed\n")
+        self.write(OLD.replace("  build: cd", "  typecheck: dart analyze\n  build: cd", 1))
+        self.assertEqual(self.cfg("bars", *code), "BARS: AFFECTED  WHY: code changed\n")
+        self.assertIn("BUILD: app/pubspec.lock changed\n", self.cfg("bars", *lock))
 
-    def test_targets_scoped_only_never_prints_a_whole_command(self):
+    def test_targets_never_print_a_whole_command_but_for_verify(self):
         paths = ("--critical", "--paths", "app/lib/foo.dart")
-        self.assertEqual(self.cfg("targets", *paths), WEB + "e2e\tcd app && melos run e2e\n")
-        self.assertEqual(self.cfg("targets", *paths, "--scoped-only"), WEB + "e2e\t# DEFERRED whole suite\n")
-        self.assertEqual(self.cfg("targets", "--critical", "--scoped-only"),
-                         "web\t# DEFERRED whole suite\tadvisory\ne2e\t# DEFERRED whole suite\n")
-        self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", "--scoped-only"), "")  # both run: critical
+        self.assertEqual(self.cfg("targets", *paths), WEB + "e2e\t# DEFERRED whole suite\n")
+        self.assertEqual(self.cfg("targets", *paths, "--scoped-only"), WEB + "e2e\t# DEFERRED whole suite\n")  # an older caller's flag
+        self.assertEqual(self.cfg("targets", "--critical"), "web\t# DEFERRED whole suite\tadvisory\ne2e\t# DEFERRED whole suite\n")
+        self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart"), "")  # both run: critical
+        self.assertNotIn("melos run", self.cfg("targets", "--full", *paths))
+        self.assertIn("melos run", self.cfg("targets", "--full", "--verify", *paths))
 
-    def test_verify_gate_defers_whole_suites_unless_verify_asks(self):
-        self.write(OLD + "gates:\n  full_bars: verify\n")
-        out = self.cfg("targets", "--critical", "--full", "--paths", "app/lib/foo.dart")
-        self.assertNotIn("melos run", out)
-        self.assertIn("# DEFERRED whole suite", out)
-        self.assertIn("melos run", self.cfg("targets", "--critical", "--full", "--verify", "--paths", "app/lib/foo.dart"))
+    def test_a_target_runs_the_tests_that_import_a_changed_file(self):
+        test = self.repo / "app/test/other_test.dart"
+        test.write_text("import '../lib/foo.dart';\n")
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.test"]
+        subprocess.run([*git, "add", "app"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+        self.assertIn("test/foo_test.dart test/other_test.dart\t", self.cfg("targets", "--critical", "--ref", "HEAD", "--paths", "app/lib/foo.dart"))
 
     def test_trackers_pick_the_ticket_named_first_and_sync_is_opt_in(self):
         self.assertEqual(self.cfg("ticket", "--text", "Fix #215 for POD-3"), "TICKET: 215\nTRACKER: github\n")  # 0.21.0 form
@@ -457,22 +455,18 @@ class Config(unittest.TestCase):
 
     def test_final_targets_print_with_final_critical_or_full_only(self):
         self.write(OLD.replace("    run: critical\n", "    run: final\n"))  # e2e becomes final; web keeps the advisory default
-        e2e = "e2e\tcd app && melos run e2e\n"
+        e2e = "e2e\t# DEFERRED whole suite\n"
         self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart"), "")
         self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", "--final"), e2e)  # advisory stays critical-only
         self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", "--critical"), WEB + e2e)
         self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", "--full"),
-                         "web\tcd app && melos run test:web:full\tadvisory\n" + e2e)
+                         "web\t# DEFERRED whole suite\tadvisory\n" + e2e)
 
-    def test_a_fix_round_never_runs_a_final_target_whole_again(self):
-        # e2e (no scoped_command) and web (scoped) both become run: final; a fix round passes --fix, not --final
+    def test_a_fix_round_prints_the_final_targets_scoped(self):
         self.write(OLD.replace("    run: critical\n", "    run: final\n").replace("    advisory: true\n", "    run: final\n"))
-        foo = ("--paths", "app/lib/foo.dart")
-        self.assertEqual(self.cfg("targets", *foo, "--final"),
-                         "web\tcd app && flutter test --platform chrome test/foo_test.dart\ne2e\tcd app && melos run e2e\n")
-        self.assertEqual(self.cfg("targets", *foo, "--fix"),  # scoped to the fix diff; the whole e2e ran at LAST
-                         "web\tcd app && flutter test --platform chrome test/foo_test.dart\ne2e\t# DEFERRED whole suite\n")
-        self.assertIn("e2e\tcd app && melos run e2e\n", self.cfg("targets", *foo, "--fix", "--critical"))  # FULL never ran yet
+        want = "web\tcd app && flutter test --platform chrome test/foo_test.dart\ne2e\t# DEFERRED whole suite\n"
+        for flag in ("--final", "--fix"):
+            self.assertEqual(self.cfg("targets", "--paths", "app/lib/foo.dart", flag), want)
         self.assertEqual(self.cfg("targets", "--paths", "README.md", "--fix"), "")  # paths no target matches
 
     def test_bars_are_none_for_a_change_with_no_code(self):
@@ -481,20 +475,16 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cfg("bars", "--paths", "docs/a.md", "README.md"), none)  # no ALWAYS: line either
         self.assertEqual(self.cfg("bars", "--paths", "docs/guide/setup.txt", "app/assets/logo.png", "LICENSE"), none)
         self.assertEqual(self.cfg("bars", "--critical", "--paths", "docs/a.md"), none)
-        narrow = "BARS: NARROW  WHY: routine change\nALWAYS: app/test/guard_test.dart\n"
+        narrow = AFFECTED + "ALWAYS: app/test/guard_test.dart\n"
         for code in ("docs/src/x.ts", "docs/site/config.js", "docs/pages/intro.mdx"):  # a docs site is code
             self.assertEqual(self.cfg("bars", "--paths", code, "docs/a.md"), narrow)
         self.assertEqual(self.cfg("bars", "--paths", "docs/a.md", "src/x.ts"),
-                         "BARS: NARROW  WHY: routine change\nALWAYS: app/test/guard_test.dart\n")
-        self.assertEqual(self.cfg("bars"), "BARS: NARROW  WHY: routine change\nALWAYS: app/test/guard_test.dart\n")
-        for gate in ("ci", "verify", "integrate"):
-            self.write(OLD + f"gates:\n  full_bars: {gate}\nlimits:\n  ci_rounds: 3\n")
-            self.assertEqual(self.cfg("bars", "--paths", "docs/a.md"), none)
-            self.assertNotEqual(self.cfg("bars", "--paths", "docs/a.md", "src/x.ts"), none)
+                         narrow)
+        self.assertEqual(self.cfg("bars"), narrow)
         self.write(OLD + "gates:\n  no_code_paths: ['*.txt']\n  full_paths: ['CODEOWNERS.md']\n")
         self.assertIn("PASS: ", self.cfg("check"))
         self.assertEqual(self.cfg("bars", "--paths", "notes.txt", "README.md"), none)
-        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md", "--final"), "BARS: FULL  WHY: gates.full_paths matches CODEOWNERS.md\n")
+        self.assertEqual(self.cfg("bars", "--paths", "CODEOWNERS.md"), "BARS: AFFECTED  WHY: code changed\nBUILD: CODEOWNERS.md changed\n")
 
     def test_scoped_build_and_lint_print_with_their_package_placeholder(self):
         lint = "  lint: cd app && dart format --output=none --set-exit-if-changed .\n"
@@ -503,7 +493,7 @@ class Config(unittest.TestCase):
         self.assertIn("PASS: ", self.cfg("check"))
         self.assertEqual(self.cfg("cmd", "build_scoped", "--var", "package=app"), "cd app && dart analyze\n")
         self.assertEqual(self.cfg("cmd", "lint_scoped"), "cd {package} && dart format --output=none .\n")
-        self.assertEqual(self.cfg("cmd", "build"), "cd app && melos run analyze\n")  # the repo-wide form stays for FULL
+        self.assertEqual(self.cfg("cmd", "build"), "cd app && melos run analyze\n")  # the repo-wide form stays
         self.write(OLD)  # unset: NIL, so the integrator runs the repo-wide build and lint as before
         self.cfg("cmd", "build_scoped", code=1)
         self.write(scoped("  lint_scoped: cd app && dart format .\n"))
@@ -514,8 +504,9 @@ class Config(unittest.TestCase):
             (self.repo / f).write_text("")
         subprocess.run(["git", "-C", str(self.repo), "add", "app"], check=True)
         self.write(OLD + "tests:\n  always: [app/test/guard_test.dart]\n  slow: [app/test/foo_test.dart]\n")
-        narrow = "BARS: NARROW  WHY: routine change\nALWAYS: app/test/guard_test.dart\n"
-        self.assertEqual(self.cfg("bars", "--paths", "app/test/foo_test.dart"), narrow + "SLOW: app/test/foo_test.dart\n")
+        narrow = AFFECTED + "ALWAYS: app/test/guard_test.dart\n"
+        self.assertEqual(self.cfg("bars", "--paths", "app/test/foo_test.dart"), "BARS: AFFECTED  WHY: code changed\n"
+                         "ALWAYS: app/test/guard_test.dart\nSLOW: app/test/foo_test.dart\n")  # a test alone needs no build
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), narrow + "SLOW: app/test/foo_test.dart\n")
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/bar.dart", "app/test/bar_test.dart"), narrow)
         self.assertEqual(self.cfg("bars"), narrow)
@@ -525,7 +516,7 @@ class Config(unittest.TestCase):
             (self.repo / f).write_text("")
         subprocess.run(["git", "-C", str(self.repo), "add", "app"], check=True)
         self.write(OLD + "tests:\n  slow: [app/test/foo_panels_test.dart, app/test/foo_bar_test.dart]\n")
-        narrow = "BARS: NARROW  WHY: routine change\n"
+        narrow = AFFECTED
         # foo_panels_test splits foo_test; foo_bar_test mirrors foo_bar.dart, so a change to foo.dart leaves it out.
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo.dart"), narrow + "SLOW: app/test/foo_panels_test.dart\n")
         self.assertEqual(self.cfg("bars", "--paths", "app/lib/foo_bar.dart"), narrow + "SLOW: app/test/foo_bar_test.dart\n")

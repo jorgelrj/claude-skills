@@ -40,6 +40,9 @@ Task Card §5, Spec §1 and PR Summary §2 get rule ASSUMPTION: an assumption th
 (`<chosen> — instead of <other> — if wrong: <what changes>`) finishes it; the older one-part form passes.
 Specs, Work Orders, Plans and Task Cards get rule COSTLY: a `COSTLY:` marker sits on a D-n or Q-n question with a
 recommendation, names DATA, ACCESS or CONTRACT, and a document holds at most 3.
+A Work Order gets rule RUNNABLE: every line of §5 Verification is one command in backticks that runs as it is written (or a
+LIVE, CI or NIL line): no prose, no second command, no placeholder, and nothing that runs a whole test folder, package or
+suite (tempo_affected.py decides).
 With --limit <name> (one per qa.limitations entry), a Spec, Work Order, Plan or QA Criteria document also gets a
 `WARN LIMIT:` line per criterion whose Live line has a real surface and that names the limitation (triage-rubric
 3.11.6). A warning never changes the RESULT line or the exit code.
@@ -54,6 +57,9 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "orchestrator", "scripts"))
+import tempo_affected  # noqa: E402
+
 TEMPLATE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "artifact-templates", "templates"))
 
 TITLE_RE = re.compile(r"^#\s+([^:#]+?)\s*:")
@@ -216,6 +222,12 @@ def check_file(path, templates):
         check_assumptions(found, ASSUMPTION_SECTIONS[kind], kind == "spec", add)
     if kind in COSTLY_TYPES:
         check_costly(lines, add)
+    if kind == "work order":
+        for i, what, text in tempo_affected.order_lines("\n".join(lines)):
+            if what == "BAD":
+                add(i, "RUNNABLE", "a §5 line holds one runnable command in backticks, or starts with LIVE, CI or NIL")
+            elif what in ("RUN", "SLOW") and (why := tempo_affected.not_runnable(text)):
+                add(i, "RUNNABLE", f"`{text[:80]}`: {why}")
     if kind in ("task card", "spec", "pr summary"):
         check_not_built(kind, lines, found, os.path.dirname(os.path.abspath(path)), add)
     if norm(m.group(1)) == "qa criteria":

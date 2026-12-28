@@ -21,7 +21,7 @@ Four ideas hold it together:
 
 1. **One agent per stage, fresh context each time.** Triage, scouts, architect, builders, integrator, reviewers, verifier and QA are separate agents ([internals](docs/internals.md#agents)). The main session only orchestrates.
 2. **Documents, not chat, between agents.** Each handoff has fixed numbered sections, tagged criteria (`AC-n`) and findings (`F-n`), and exact paths and commands. A checker refuses a document that is missing a section.
-3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and the integrator merges them into one task branch.
+3. **Work Orders with their own files.** The Spec is cut into Work Orders whose file scopes do not overlap. Builders run in parallel, each in its own git worktree, and a script merges them into one task branch.
 4. **Loops with limits.** Review findings and QA failures go back to the builders, round by round, up to the limits in your config. Past a limit, you decide.
 
 ## Start with project docs

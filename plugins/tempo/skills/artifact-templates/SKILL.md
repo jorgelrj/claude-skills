@@ -35,7 +35,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `wo-NN.md` | `work-order.md` | architect | one builder; the verifier, for owners |
 | `report-NN.md` | `work-report.md` | builder | integrator |
 | `integration.md` | `integration.md` | `tempo_integrate.py`, or integrator | reviewers, qa |
-| `integration-docs-N.md` | `integration.md` | `tempo_integrate.py` or integrator, a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
+| `integration-docs-N.md` | `integration.md` | `tempo_integrate.py` (or integrator, for an ACK list), a FIX under `BARS: NONE` (`integration.md` keeps the last code integrate) | orchestrator (SHIP reads the newest) |
 | `review/<lens>-rN.md` | `raw-findings.md` | reviewer | verifier |
 | `review/order-NN.md` | `raw-findings.md` | reviewer (lens ORDER) | the order's builder (FIX), the SPEC reviewer |
 | `review/docs-delivery-N-K.md` | none: a `DOC:` line, then the DOCS-DELIVERY proposals (`FILE` / `ANCHOR` / `REPLACE-WITH` / `WHY` blocks, or `DOCS: no updates required`) | reviewer, one file per doc (docs skill §7.7) | `tempo_docs.py deliver`; the owning builder for a doc it cannot place |

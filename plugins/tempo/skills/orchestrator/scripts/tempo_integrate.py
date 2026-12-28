@@ -9,9 +9,11 @@
   --base        the task's base commit; in a stack, the head of the PR below
   --start       where to create the task branch when it does not exist (default --base; bug flow: the repro branch)
   --fix-path    a FIX after a REBASE or UPDATE: the files of the round's own fix commits
-  --order       the orders to take in, in dependency order; none: the task branch already holds them
+  --order       the orders this integrate takes in, in dependency order; none after a rebase of the task branch, which
+                holds them (their old branches would bring the old commits back)
   --critical    the state shows Critical: critical targets run too, scoped
   --repro       the bug's reproduction test file
+  --place       '<test or command>=WO-NN' or '=BASE': the integrator's answer to a failure this script could not place
   --extra       a command the standing decisions add at LAST
   --docs        the docs script, with the docs line's --home and --adr: the ADR numbers and indexes are settled
   --message     the commit message template (`<cfg> names`), {type} and {summary} open
@@ -149,6 +151,7 @@ class Integrate:
     def __init__(self, a):
         self.a, self.d, self.wt = a, Path(a.dir).resolve(), Path(a.worktree).resolve()
         self.config, self.lines, self.notes, self.returned, self.edits = {}, [], [], [], []
+        self.rulings = dict(x.rsplit("=", 1) for x in a.place)
         self.done = {}  # command -> exit code
         self._base = None
 
@@ -212,20 +215,24 @@ class Integrate:
             seen, what = True, ", ".join(mine) or unit
             if alone.code in (124, 126, 127):
                 raise Agent(f"exit {alone.code} when run again alone: {unit}")
+            ruling = self.rulings.get(what)
+            if ruling == "BASE":
+                self.notes.append(f"FAILS ON BASE: {what}: the integrator compared it with {self.a.base[:12]}")
+                continue
             read = tempo_baseline.failed_names if kind not in ("check", "build") else lambda t: tempo_baseline.problems(t, self.wt)
             now, before = read(alone.text), self.on_base(unit, mine, read)
-            if before and not now and "*" in before:
-                raise Agent(f"red here and on the base, and the log names no failure to compare: {unit}  RUN: {alone.id}")
+            if before and not now and "*" in before and not ruling:
+                raise Agent(f"red here and on the base, and the log names no failure to compare: {what}  RUN: {alone.id}")
             if not before:
                 new = now or {"no failing test named"}
             elif not now:  # the base names its failures, this head does not get that far
-                new = {"it does not load"}
+                new = {"no failing test named" if "*" in before else "it does not load"}
             else:
                 new = set() if "*" in before else now - before
             if not new:
                 self.notes.append(f"FAILS ON BASE: {what}: red on {self.a.base[:12]} too, not from this change")
                 continue
-            owner = self.owner(mine, alone.text)
+            owner = ruling or self.owner(mine, alone.text)
             if not owner:
                 raise Agent(f"red, and more than one order may own it: {what}  RUN: {alone.id}")
             broken = True
@@ -271,16 +278,17 @@ class Integrate:
             git(self.a.repo, "worktree", "remove", "--force", str(self._base), ok=True)
 
     def owner(self, tests, text):
-        """The one order a failure belongs to: the only one, else the only one that changed the test or what selected
-        it, else (a check) the only one whose file the output names."""
+        """The one order a failure belongs to: the only one taken in, else the only one that changed the test or what
+        selected it, else (a check) the only one whose file the output names. With none taken in, by each §3 IN."""
         if len(self.merged) == 1:
             return self.merged[0][0]
+        if not self.merged and len(self.order_files) == 1:
+            return next(iter(self.order_files))
         why = {p for t in self.found["tests"] if t["test"] in tests for p in t["because"]} | set(tests)
-        hits = [n for n, _, _ in self.merged if self.order_files[n] & why]
+        hits = [n for n, files in self.order_files.items() if files & why]
         if not tests:
             says = lambda p: re.search(rf"(?<![\w.-]){re.escape(p)}(?![\w-])", text)
-            hits = [n for n, _, _ in self.merged if any(says(p) or says(p[len(k) + 1:]) for p in self.order_files[n]
-                                                        for k in [ta.package_of(p, self.packages) or p] if says(p) or p != k)]
+            hits = [n for n, files in self.order_files.items() if any(says(p) or ((k := ta.package_of(p, self.packages)) and says(p[len(k) + 1:])) for p in files)]
         return hits[0] if len(hits) == 1 else None
 
     # ---------- the tree ----------
@@ -313,6 +321,8 @@ class Integrate:
             tip = git(a.repo, "rev-parse", "-q", "--verify", f"refs/heads/{order}", ok=True)
             if not tip:
                 raise Agent(f"no branch {order}")
+            if git(a.repo, "merge-base", "--is-ancestor", a.base, tip, ok=True) is None:
+                raise Agent(f"{order} does not hold the base {a.base}: it was cut before a rebase")
             self.merged.append((name, order, tip))
         if git(a.repo, "merge-base", "--is-ancestor", a.base, start, ok=True) is None:
             raise Agent(f"{a.task_branch} does not hold the base {a.base}")
@@ -369,8 +379,9 @@ class Integrate:
         docs = lambda *args: subprocess.run([*tempo_os.split(a.docs), *args, "--repo", str(self.wt), *(["--home", a.home] if a.home else []), *folders],
                                             capture_output=True, text=True, encoding="utf-8")
         if a.home and Path(a.home).is_absolute() and not Path(a.home).resolve().as_posix().startswith(self.wt.as_posix() + "/"):  # LOCAL
+            new = self.d / "docs" / "new"  # the docs this task staged
             for line in docs("status", "--task-dir", str(self.d)).stdout.splitlines():
-                if line.startswith("ADR-DUP") and line.count("new/") > 1:
+                if line.startswith("ADR-DUP ") and len({f for f in line.split(" ")[2:] if any(new.rglob(posixpath.basename(f)))}) > 1:
                     raise Agent(f"two staged ADRs share a number: {line}")
             return
         r = docs("adr", "settle", "--base", a.base, *[x for _, b, _ in self.merged for x in ("--order", b)],
@@ -543,6 +554,9 @@ class Integrate:
         for name, _, tip in self.merged:
             self.order_files[name] = set(git(self.wt, "log", "--no-merges", "--format=", "--name-only", "--no-renames", f"{a.base}..{tip}", *before).splitlines())
             before.append(f"^{tip}")
+        for wo in [] if self.merged else sorted(self.d.glob("wo-*.md")):  # a fix after a rebase: no branch to read
+            scope = re.search(r"^- IN:(.*?)(?=^- [A-Z]+:|^## |\Z)", self.order_text(wo.stem), re.M | re.S)
+            self.order_files[wo.stem.upper()] = {p for p in self.files if scope and re.search(rf"(?<![\w./-]){re.escape(p)}(?![\w/-])", scope.group(1))}
         try:
             if bars != "NONE":
                 self.run_tests(last, a.extra if a.kind == "LAST" else [])
@@ -603,7 +617,7 @@ def _main(argv):
         p.add_argument(name, required=True)
     p.add_argument("--kind", required=True, choices=["WAVE", "LAST", "FIX"])
     p.add_argument("--start")
-    for name in ("--fix-path", "--order", "--adr", "--extra", "--repro", "--commit-arg"):
+    for name in ("--fix-path", "--order", "--adr", "--extra", "--repro", "--commit-arg", "--place"):
         p.add_argument(name, action="append", default=[])
     p.add_argument("--docs")
     p.add_argument("--home")
@@ -613,6 +627,8 @@ def _main(argv):
     a = p.parse_args(argv)
     if any(not re.fullmatch(r"WO-\d+=\S+", x) for x in a.order):
         p.error("--order takes WO-NN=<branch>")
+    if any(not re.fullmatch(r".+=(WO-\d+|BASE)", x) for x in a.place):
+        p.error("--place takes '<test or command>=WO-NN' or '=BASE'")
     if not tempo_state.is_task(a.dir):
         p.error(f"{a.dir} is not a task folder")
     tempo_state.read(a.dir)  # is_task is true for a folder that is not imported: reading it ends the command

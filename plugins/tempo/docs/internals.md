@@ -10,7 +10,7 @@ Read this when you change TEMPO itself, or need to know which file does what. Ar
 - Agents hand work to each other only through structured markdown documents in `.tempo/<task-id>/`: fixed numbered sections per document type, tagged criteria and findings (`AC-n`, `F-n`), and exact paths and commands. The templates are in `skills/artifact-templates/templates/`; `check_doc.py` checks their structure.
 - A run that stops for you prints a message whose first line is `TEMPO WAITING: <task-id> <stage> <file>` (the line `tempo_state.py wait` prints), asks with AskUserQuestion when the session has it and is not a fleet worker. The same `wait` sends the alert through the notifier (`tempo_notify.py`) to the channels you configured (Pushover, Slack, the desktop banner; [the README](../README.md#notifications)); a push notification from the model is only a backup, sent when the tool is at hand. A fleet or campaign worker's question is held while a session watches it, and such a worker sends no model push ([the README](../README.md#notifications)). A progress line never holds a question. A watcher can match that line, poll `tempo_dash.py list --json` (`state.status` is `WAITING-ON-JORGE`, `state.waiting` the file), or poll the dashboard's `/api/tasks`.
 - Judges never edit: `guard_write.py` holds the reviewer, verifier, QA and scout to their own documents ([safety.md](safety.md)).
-- Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on a local work-order branch (default `tempo/{name}-wo-{nn}`: `tempo/AV-1-wo-01` for `feat/AV-1`), prepared by the config's `worktree:` steps. The integrator merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
+- Each builder gets its own git worktree at `.tempo/worktrees/<task-id>-wo-NN` on a local work-order branch (default `tempo/{name}-wo-{nn}`: `tempo/AV-1-wo-01` for `feat/AV-1`), prepared by the config's `worktree:` steps. The integrate script merges them into the task branch (`git.branch`, default `{type}/{ticket}` or the repo's own convention), which becomes the PR branch and is the only branch pushed.
 - After a compaction, `hooks/reorient.py` reminds the session of each open task's stage, the orchestrator sections to re-read and the next action; orchestrator §7.5 says what to do with it.
 - An agent's reply whose file write was refused starts `WRITE-REFUSED: <path>` and carries the whole file; the orchestrator saves it (document-standard §7).
 
@@ -67,7 +67,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `hypotheses.md`, `repro.md` | investigator, reproducer | bug hypotheses; the failing test and root cause |
 | `spec.md`, `explain.md`, `plan.md` | architect, orchestrator | criteria, design, state model; the plain-words explanation; the cross-repo or plan-only plan |
 | `wo-NN.md`, `report-NN.md` | architect, builders | Work Orders and their reports |
-| `integration.md` | `tempo_integrate.py`, integrator | merge result and the bars it ran |
+| `integration.md` | `tempo_integrate.py` | merge result, the runs, and what did not run |
 | `review/<lens>-rN.md`, `findings-rN.md` | reviewers, verifier | raw and verified findings per round |
 | `qa-rN.md`, `qa/` | QA | the QA report per round, evidence |
 | `esc-N.md`, `decisions.md` | orchestrator, `tempo_state.py decide` | each stop and its answer; what autopilot accepted |
@@ -87,7 +87,7 @@ Keys added in 0.44.0: `pr_base` and `draft` (`--base`, `--draft`), `from` (`--fr
 | `agents/reproducer.md` | Goes from a bug report to its root cause in one run (mode BUG): the hypotheses when the report is user feedback, the failing test, then the cause and the bug's criteria. |
 | `agents/architect.md` | Writes the Spec, cuts it into Work Orders (or stacked slices), writes the cross-repo plan, and amends any of them. |
 | `agents/builder.md` | Builds one Work Order in its own worktree: preflight, stop on anything unclear, test-first build, report; fixes findings. |
-| `agents/integrator.md` | Merges the Work Order branches into the task branch and runs the bars, when `tempo_integrate.py` hands the integrate over; rebases onto a newer base. |
+| `agents/integrator.md` | Resolves a merge conflict or places a failure when `tempo_integrate.py` hands one over, then runs the script again; rebases onto a newer base. |
 | `agents/reviewer.md` | Reviews the diff through one lens, or pre-checks a Spec; writes candidate findings only. |
 | `agents/verifier.md` | Checks, dedupes, ranks and assigns findings; judges a changed repro test; audits the run before GATE-PR. |
 | `agents/qa.md` | Runs the product and checks each criterion at its depth, with evidence; in JOINT mode checks a workspace task's branches together; in STANDALONE mode runs `/tempo:qa` on any PR and sends failures to its author. |
@@ -121,10 +121,11 @@ All are Python, standard library only, except `tempo_config.py` (PyYAML, jsonsch
 | `orchestrator/scripts/tempo_branches.py` | `prune`, `shipped` and `finish`: ends a task's worktrees and branches, remote ones too; `pushed` lists `tempo/` branches on a remote |
 | `orchestrator/scripts/tempo_prompt.py` | writes an agent's prompt file from the task's shared facts, and refuses one that lacks something the role needs |
 | `orchestrator/scripts/tempo_spec_slice.py` | copies the Spec's criteria into the Work Orders word for word; each in exactly one order |
-| `orchestrator/scripts/tempo_integrate.py` | the simple integrate (one order, or a fast-forward chain) without an agent; hands over a conflict, a red run, an advisory target or an ADR |
+| `orchestrator/scripts/tempo_integrate.py` | the integrate: merges the orders, runs the affected tests, typecheck and lint, compares a failure with the base, writes the report; hands over a conflict or a failure it cannot place |
+| `orchestrator/scripts/tempo_affected.py` | the one lookup of the tests a change affects, and which command is a whole folder or suite |
 | `orchestrator/scripts/tempo_audit.py` | the audit checks before the PR that a script can decide; passes or hands over to the verifier |
 | `orchestrator/scripts/tempo_base.py` | fetches the base and fast-forwards the local branch, or stops |
-| `orchestrator/scripts/tempo_baseline.py` | which platform-target tests already fail on the base commit |
+| `orchestrator/scripts/tempo_baseline.py` | which tests and checks already fail on the base commit; reads the failing names from a log |
 | `orchestrator/scripts/tempo_ci.py` | CI-WAIT: watches a PR's checks, reviews and comments, collects what a red check says, reads approvals, settles several PRs; `snapshot` takes one read-only look at each PR |
 | `orchestrator/scripts/tempo_stack.py` | GitHub stacks of pull requests: `status` shows a PR's stack, `link` puts PRs into one, `merge` merges a PR and the open ones below it, only when a person says merge; nothing in TEMPO calls it yet |
 | `orchestrator/scripts/tempo_evidence.py` | posts the QA report a push rests on as a PR comment, screenshots attached through gh; `render --standalone` for a `/tempo:qa` report |

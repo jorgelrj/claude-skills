@@ -262,6 +262,21 @@ class HandOver(Bench):
         for name in ("a_flaky_test", "red_on_the_base_too", "orders_apart", "a_fix_with_no_order", "a_keep_out_path"):
             self.assertIn("RESULT: PASS", got[name], name)
 
+    def test_the_integrators_ruling_finishes_the_script(self):
+        self.assertIn("AGENT", self.a_red_test_of_two_orders())
+        self.assertIn("RETURNED: WO-02 (test_m1.py)", self.go("LAST", "--place", "test_m1.py=WO-02", orders=(2, 1)))
+
+    def test_after_a_rebase_the_scope_names_the_owner_and_an_old_branch_is_refused(self):
+        self.one()
+        old, self.base = self.base, self.commit("main", {"other.py": ""})
+        self.assertIn("cut before a rebase", self.go("FIX"))
+        self.git("worktree", "remove", "--force", str(self.wt))
+        self.git("branch", "-f", "feat/x", self.commit("rebased", {"m1.py": "VALUE = 9\n"}, self.base))
+        for n in (1, 2):
+            (self.d / f"wo-0{n}.md").write_text(f"# Work Order\n\n## 3 Scope\n- IN: `m{n}.py`, `test_m{n}.py`\n- OUT: `m1.py`\n")
+        self.assertIn("RETURNED: WO-01 (test_m1.py)", self.go("FIX", "--fix-path", "m1.py", orders=()))
+        self.assertNotEqual(old, self.base)
+
     def test_a_dirty_worktree_is_left_alone(self):
         self.one()
         (self.wt / "m1.py").write_text("someone's edit")

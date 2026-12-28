@@ -2897,7 +2897,7 @@ def schema_keys():
         n = node(n)
         if "properties" in n:
             for k, v in n["properties"].items():
-                if not v.get("deprecated"):  # accepted in an old file, and no setting any more
+                if not v.get("x-removed"):  # accepted in an old file, and no setting any more
                     yield from walk(v, path + [k])
         else:
             yield ".".join(path)

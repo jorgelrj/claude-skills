@@ -34,11 +34,11 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | Group | What it sets |
 |---|---|
 | `language` | The language TEMPO writes in for the project (BCP 47, default `en`): handoff prose, PRs, the QA comment, review replies, issues, tracker comments, commits. `git.commit.language` and `pr.language` override it. Headings, tags and result words in `.tempo/` stay English, since the checker reads them. TEMPO keeps talking to you in the language you write in. |
-| `commands` | `test`, `test_one`, `test_local`, `build`, `build_scoped`, `typecheck`, `lint`, `lint_scoped`, `run_app`. Detected when unset. `{package}`, `{tests}` and similar placeholders are filled per run. |
+| `commands` | `test` (only `/tempo:verify` runs it), `test_one`, `test_local`, `test_related`, `build`, `build_scoped`, `typecheck`, `lint`, `lint_scoped`, `run_app`. Detected when unset. `{package}`, `{tests}` and similar placeholders are filled per run. |
 | `targets` | Extra platform test runs (Flutter on Chrome, say), with the paths they cover, a `scoped_command`, `advisory` for one that is red on the base, and `run: routine \| critical \| final \| ci`. |
-| `tests` | `always`: guard tests every narrow integrate runs. `slow`: files run name-filtered until the final integrate. |
+| `tests` | `always`: guard tests every integrate of a code change runs. `when`: a list of `{paths, run}`, test files to run when a change touches those paths, for tests no import leads to. `slow`: files run name-filtered until the integrate after the last wave. |
 | `qa` | `live`, `surfaces` (what QA starts: API, web, emulator), `accounts` (secrets as `${env:NAME}`, real values in `config.local.yaml`), `seed`, and `limitations` (`[{name, why}]`: what QA on this machine cannot reach; a criterion that needs one is written `Live: NONE (external: <name>)`). |
-| `gates` | `full_bars`: when the whole suite runs (`on_demand` default, `integrate`, `verify`, `ci`). `full_paths`: changes wide enough for the whole suite (lockfiles, toolchain pins). `no_code_paths`: globs added to the doc-only set that runs no bars. |
+| `gates` | `full_paths`: files whose change also runs the build (lockfiles, toolchain pins). `no_code_paths`: globs added to the doc-only set that runs nothing. |
 | `git` | `base_branch`, `branch` (default `{type}/{ticket}`, or the repo's own convention read from its remote branches), `branch_types`, local work-order and repro branch names under `tempo/`, `worktree_root`, `fold_fixes`, commit message and language. |
 | `pr` | `draft` (default true), `tool`, `title`, `language`, `qa_comment`, `required_checks`, and what CI-WAIT reads beside the checks: `ignored_checks`, `reviewers`, `reviewer_wait_minutes` (default 30), `open_findings` ([CI-WAIT](review-and-qa.md#ci-wait)). |
 | `worktree` | `copy`, `link`, `setup`, `teardown`, `before_run` and `env`: what makes a fresh worktree usable (an SDK link, an `.env`, an install from the lockfile). `tempo_config.py setup` also turns sparse-checkout off and fills submodules in a new worktree when the checkout needs it, and `check` warns on a sparse checkout. |
@@ -51,7 +51,7 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
 | `state` | `db`: where the control state database lies ([below](#state-database)). |
 
-Three settings belong to the next version: `tests.when` (a list of `{paths, run}`: test files to run when a change touches those paths), `commands.test_related` (a command with `{files}`) and `gates.fast_lane` (true or false). This version checks their shape, says so with a `NOTE:` line in `check`, and does not use them.
+`gates.fast_lane` (true or false) belongs to the next version. `gates.full_bars` is gone: tasks run only affected tests. `check` prints a `NOTE:` line for either, and neither changes anything.
 
 ## Fleet
 

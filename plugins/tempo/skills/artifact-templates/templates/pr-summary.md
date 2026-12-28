@@ -21,7 +21,8 @@ Issued by: orchestrator
 
 ## 6 How to verify
 - {{exact command or manual step}}
-- {{When the full suite did not run here: "Full suite not run; run `/tempo:verify` before release.", or under LOCAL bars: "Tests only CI runs, the build and the platform targets run in the repo's CI checks."}}
+- {{"Full suite not run; run `/tempo:verify` before release.", or for a diff with no code: "No code changed: no build, lint or test ran."}}
+- {{One line per `NO-TEST:`, `SKIPPED:`, `MISSING:`, `REFUSED:`, `NOT RUN:`, `CI:` and `FAILS ON BASE:` line of `integration.md` §4, in plain words: what did not run, or fails on the base too; drop the line when there is none}}
 - Verified live: {{API | WEB | ANDROID | IOS | CLI, each with device or browser}} on {{head}}.
 
 ## 7 Artifacts

@@ -276,6 +276,7 @@
       "properties": {
         "full_bars": {
           "deprecated": true,
+          "x-removed": true,
           "description": "Not used any more, whatever its value: a task runs only the tests its change affects, and /tempo:verify runs the whole suite. check prints a NOTE; remove it."
         },
         "full_paths": {

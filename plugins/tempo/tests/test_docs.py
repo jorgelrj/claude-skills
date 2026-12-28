@@ -1139,7 +1139,6 @@ class StampConflictText(unittest.TestCase):
         reply = self.text("agents/integrator.md", "## Reply", "Refused write")
         for words in ("stale on the base", "stale on the task's tip", "cited paths differ"):
             self.assertIn(words, reply)
-        self.assertIn(".acks.json", self.text("agents/integrator.md", "5.0.0 NONE", "5.0 FULL"))
 
     def test_the_docs_skill_no_longer_takes_the_union(self):
         rule = self.text("skills/docs/SKILL.md", "- 7.5.6 Integrator", "- 7.5.7")
