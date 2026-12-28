@@ -131,7 +131,7 @@ if a[:1] == ["ls"]:
     for sp, v in s["spaces"].items():
         if sp in s["closed"]:
             continue
-        tabs = [{"id": "tb1", "terminals": [{"terminal": v["terminal"]}]}]
+        tabs = [{"id": "tb1", "terminals": [{"terminal": v["terminal"]}] if v["terminal"] else []}]
         if v.get("extra"):
             tabs.append({"id": "tb2", "terminals": [{"terminal": x} for x in v["extra"]]})
         out.append({"id": sp, "name": v["name"], "tabs": tabs})
@@ -3508,13 +3508,16 @@ class Stop(Base):
         return mock.patch.object(tempo_fleet, "run", run)
 
     def test_a_space_that_a_stop_of_an_unrecorded_run_left_open_is_closed_by_the_next_one(self):
-        for part, says in (("space.close", 'its Herdr space "tempo: K-1" is still open'),
-                           ("herdr-app ls", 'could not be listed: its space "tempo: K-1" may still be open')):
-            with self.subTest(part):
+        still = 'its Herdr space "tempo: K-1" is still open'
+        for part, unlisted, says in (("space.close", 0, still), ("space.close", 1, still),
+                                     ("herdr-app ls", 0, 'could not be listed: its space "tempo: K-1" may still be open')):
+            with self.subTest(part, unlisted=unlisted):
                 self.unrecorded()
-                with self.failing(part), mock.patch.object(tempo_fleet.time, "sleep"):
+                with self.failing(part), self.failing("herdr-app ls", times=unlisted), \
+                        mock.patch.object(tempo_fleet.time, "sleep"):
                     self.assertIn(says, self.fleet("stop", "K-1"))
                 self.assertEqual((self.hc()["terms"], self.herdr()["closed"]), ({}, []))
+                self.set_herdr(spaces={"sp1": {"name": "tempo: K-1", "terminal": None}})  # its terminal has ended
                 tempo_fleet.update("K-1", ended=time.time() - 400)
                 self.assertEqual(self.fleet("stop", "K-1").strip(),
                                  "STOP: K-1 already ABORTED; its session is closed")
@@ -5223,6 +5226,17 @@ class DeadWorker(Base):
             rec = tempo_fleet.wake(tempo_fleet.load("K-1"), "go; touch x")
         self.assertEqual((self.hc()["sent"], rec["status"], rec.get("pending")),
                          ([], "RELAUNCH", "/tempo:resume T-001 go; touch x"))
+
+    def test_an_answer_for_a_dead_worker_is_not_typed_when_the_listing_fails(self):
+        d, alive, dead = self.worker()
+        (d / "esc-1.md").write_text("# Escalation\n")
+        self.state("wait", d, "esc-1.md")
+        self.assertEqual(self.looks(alive, dead, dead), ["WAITING"] * 3)
+        self.assertNotIn("Claude process", tempo_fleet.load("K-1")["reason"])
+        with mock.patch.object(tempo_procs, "snapshot", return_value={}):
+            rec = tempo_fleet.wake(tempo_fleet.load("K-1"), "a; touch x")
+        self.assertEqual((self.hc()["sent"], rec["status"], rec.get("pending")),
+                         ([], "RELAUNCH", "/tempo:resume T-001 a; touch x"))
 
     def test_an_open_question_keeps_a_dead_worker_waiting_and_a_lost_answer_comes_back(self):
         d, alive, dead = self.worker()

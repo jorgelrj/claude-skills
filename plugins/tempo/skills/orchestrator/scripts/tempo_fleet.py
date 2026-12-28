@@ -2322,10 +2322,11 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             # a shell where claude did not start would take the words as a command: a new run instead. A screen that
             # cannot be read proves nothing, so what the supervisor saw there still holds
             def at_a_shell():
-                gone = claude_look(b, rec, p, st)[0]
-                if (gone is None and rec.get("claude_gone") and rec["claude_gone"].get("run_id") == rec.get("run_id")
-                        and any((rec.get(k) or "").startswith(CLAUDE_ENDED) for k in ("reason", "not_taken"))):
-                    log(rec["key"], f"{rec['terminal']} was reported without its Claude process: a new run instead")
+                gone, mark = claude_look(b, rec, p, st)[0], rec.get("claude_gone") or {}
+                if (gone is None and mark and mark.get("run_id") == rec.get("run_id")
+                        and (mark.get("sure") or any((rec.get(k) or "").startswith(CLAUDE_ENDED)
+                                                     for k in ("reason", "not_taken")))):
+                    log(rec["key"], f"{rec['terminal']} was seen without its Claude process: a new run instead")
                     return True
                 if gone:
                     time.sleep(min(RELOOK_S, poll_seconds(rec)))
@@ -2940,6 +2941,8 @@ def claude_lost(b, rec, p, st):
         lost = bool(mark) and not (rec.get("task_dir") and tempo_state.touched(rec["task_dir"]) > mark["at"])
         if not lost:
             fields["claude_gone"] = {"run_id": rec.get("run_id"), "at": now()}
+        elif not mark.get("sure"):  # `wake` needs it: under an open question the death is not reported
+            fields["claude_gone"] = {**mark, "sure": True}
     elif gone is False and rec.get("claude_gone"):
         fields["claude_gone"] = None
     elif gone is None and mark and rec["status"] in ("STALLED", "WAITING"):
@@ -4248,15 +4251,27 @@ def cmd_resume(a):
     return 0
 
 
+def unread_space(rec, spaces):
+    """The id of the space of a run whose look could not list the spaces: the one that holds its terminal, or the one
+    with its name that holds none, as after its terminal ended."""
+    name = Hc.space_name(rec["key"])
+    return space_of(rec["terminal"], spaces) or next(
+        (sid for sid, (called, terminals) in (spaces or {}).items() if called == name and not terminals), None)
+
+
+def asked_again(rec):
+    """The space fields to record when the look could not list the spaces and they can be listed now."""
+    if rec.get("space") or not rec.get("space_unread"):
+        return {}
+    space = unread_space(rec, herdr_spaces())
+    return dict(space=space, name=Hc.space_name(rec["key"]), space_unread=None) if space else {}
+
+
 def close_session(rec):
     """End the session of a stopped worker, then look whether it is gone: what the STOP line adds, "" when nothing is
     left open. `end` itself reads a backend that does not answer as nothing to end."""
     b = backend_of(rec)
     headless = isinstance(b, Headless)
-    if rec.get("space_unread") and not rec.get("space"):
-        space = space_of(rec["terminal"], herdr_spaces())
-        if space:
-            rec = {**rec, "space": space, "name": b.space_name(rec["key"])}
 
     def runs():
         if headless:
@@ -4290,7 +4305,7 @@ def space_left(rec):
         spaces, name = herdr_spaces(), Hc.space_name(rec["key"])
         if spaces is None:
             return f'; the Herdr spaces could not be listed: its space "{name}" may still be open'
-        return f'; its Herdr space "{name}" is still open' if space_of(rec["terminal"], spaces) else ""
+        return f'; its Herdr space "{name}" is still open' if unread_space(rec, spaces) else ""
     name = rec.get("name") or rec["space"]
     for _ in range(10):  # the window may still be closing it
         spaces = herdr_spaces()
@@ -4351,6 +4366,7 @@ def look_again(rec):
         kind, got = backend_of(rec).look(rec)
     if kind == "found":
         seen = {} if known else got
+        seen = {**seen, **asked_again({**rec, **seen})}
         note = close_session({**rec, **seen})
         said = note or "; its session is closed"
     elif kind == "none" and (known or now() - (rec.get("ended") or 0) >= SENDING_MAX):
@@ -4419,7 +4435,7 @@ def stop_one(key):
     if mark.get("step") == "run":
         kind, got = backend_of(rec).look(rec)
         if kind == "found":
-            seen = got
+            seen = {**got, **asked_again({**rec, **got})}
             rec = {**rec, **seen}
         else:
             note += not_found(rec, kind, got, mark["at"])

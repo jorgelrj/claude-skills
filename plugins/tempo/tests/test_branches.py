@@ -370,6 +370,12 @@ class Finish(unittest.TestCase):
         self.finish()
         self.assertEqual([t.is_dir() for t in trees], [False, True, True])
 
+    def test_finish_removes_the_worktrees_that_are_kept_beside_the_tasks(self):
+        tree = self.repo / ".tempo" / "T-001-qa"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(tree), "main")
+        self.finish("--worktree-root", ".tempo")
+        self.assertFalse(tree.exists())
+
     @unittest.skipIf(os.name == "nt", "a symlink needs a right")
     def test_a_repo_that_links_to_the_tasks_of_another_keeps_its_branches(self):
         data = self.link_tempo()
