@@ -529,7 +529,7 @@ class Base(unittest.TestCase):
     def record(self, key="K-1", **fields):
         rec = {"key": key, "repo": str(self.repo), "cwd": str(self.repo), "request": "add a thing", "flow": "feature",
                "lane": None, "plan_only": False, "after": [], "stack_on": None, "backend": "hc",
-               "fleet": {**tempo_fleet.DEFAULTS, "limit_wait_minutes": 0}, "cap": 3, "required_checks": [],
+               "fleet": {**tempo_fleet.DEFAULTS, "limit_wait_minutes": 0}, "cap": 3,
                "status": "RUNNING", "reason": None, "created": time.time() - 5, "runs": [], "session_id": "sid",
                "run_id": "run1"}
         rec.update(fields)
@@ -2480,14 +2480,14 @@ class Headless(Base):
     def scenarios(self, *kinds):
         (self.fake / "claude-scenarios.json").write_text(json.dumps(list(kinds)))
 
-    def test_ci_wait_watches_every_open_pr_with_its_own_checkout_and_files(self):
-        # orchestrator 3.12.1 step 0: one watch per OPEN PR, the main PR's files in ci/, every other PR's in ci/<KEY>/
+    def test_ci_wait_watches_every_open_pr_of_the_task(self):
+        # orchestrator 3.12.1 step 0: one watch per OPEN PR; `--task` finds its checkout and files itself
         fake_ci = self.tmp / "fake_ci.py"
         fake_ci.write_text(
             "import json, os, sys, time\n"
             "a = sys.argv[1:]\n"
             "open(os.path.join(os.environ['FAKE'], 'ci-calls.jsonl'), 'a').write(json.dumps(a) + '\\n')\n"
-            "if a[a.index('--pr') + 1] == '3':\n"
+            "if a[a.index('--pr') + 1].endswith('/3'):\n"
             "    print('RED: lint failed'); sys.exit(0)\n"
             "time.sleep(60); print('TIMEOUT: pending')\n")
         lib = self.tmp / "lib"
@@ -2502,7 +2502,8 @@ class Headless(Base):
         self.assertNotEqual(st["prs"][0]["url"], "https://github.com/o/r/pull/7")
         (d / "ci" / "o-lib-3").mkdir(parents=True)
         (d / "ci" / "o-lib-3" / "rules.json").write_text('{"ignored_checks": ["web"]}')
-        self.assertEqual(tempo_fleet.ignored_checks(st, d), {"https://github.com/o/r/pull/7": [], "https://github.com/o/lib/pull/3": ["web"]})
+        next(e for e in st["prs"] if e["number"] == 3)["quiet"] = {"base_red": ["lint"]}  # what its watch found
+        self.assertEqual(tempo_fleet.ignored_checks(st, d), {"https://github.com/o/r/pull/7": [], "https://github.com/o/lib/pull/3": ["web", "lint"]})
         rec = self.record(backend="headless", status="CI-WAIT", task_dir=str(d), runs=[{"start": 1, "end": 2}])
         woken = []
         with mock.patch.object(tempo_fleet, "CI_PY", fake_ci), \
@@ -2511,18 +2512,9 @@ class Headless(Base):
             self.assertEqual(tempo_fleet.ci_step(rec, st), 0)
         self.assertLess(time.time() - started, 30)  # the main PR's watch was stopped, not waited out
         self.assertEqual(woken, ["ci-verdict: PR https://github.com/o/lib/pull/3: RED: lint failed"])
-        calls = {c[c.index("--pr") + 1]: c for c in
-                 (json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines())}
-        self.assertEqual(sorted(calls), ["3", "7"])  # the merged PR 4 is not watched
-        flag = lambda c, f: c[c.index(f) + 1]
-        self.assertEqual(flag(calls["7"], "--repo"), str(self.repo))
-        self.assertEqual(flag(calls["7"], "--ack"), str(d / "ci" / "reviews-read.txt"))
-        self.assertEqual(flag(calls["7"], "--known-red"), str(d / "ci" / "known-red.txt"))
-        self.assertEqual(flag(calls["3"], "--repo"), str(lib))
-        self.assertEqual(flag(calls["3"], "--ack"), str(d / "ci" / "o-lib-3" / "reviews-read.txt"))
-        self.assertEqual(flag(calls["3"], "--known-red"), str(d / "ci" / "o-lib-3" / "known-red.txt"))
-        self.assertEqual(flag(calls["3"], "--rules"), str(d / "ci" / "o-lib-3" / "rules.json"))
-        self.assertNotIn("--rules", calls["7"])  # the worker wrote none for that PR
+        calls = sorted(json.loads(x) for x in (self.fake / "ci-calls.jsonl").read_text().splitlines())
+        self.assertEqual(calls, [["watch", "--task", str(d), "--pr", u, "--max", "5", "--poll", "1"] for u in
+                                 ("https://github.com/o/lib/pull/3", "https://github.com/o/r/pull/7")])  # the merged PR 4 is not watched
 
     def slow_red_ci(self, delay):
         fake_ci = self.tmp / "slow_ci.py"
@@ -4337,12 +4329,12 @@ class PrStatus(Base):
 
     def test_the_status_list_gives_each_record_the_tasks_next_line_with_no_gh_call(self):
         d = self.task("K-1")
-        self.state("set", d, "--stage", "CI-WAIT", "--next", "CI-WAIT: green, waiting on merge")
+        self.state("set", d, "--stage", "CI-WAIT", "--next", "CI-WAIT: watch PR 7")
         self.record(key="K-1", status="RUNNING", task="T-001", task_dir=str(d))
         self.record(key="K-2", status="RUNNING", cwd="", task=None, task_dir=None)
         self.gh(down=True)
         got = {r["key"]: r for r in json.loads(self.fleet("status", "--json"))}
-        self.assertEqual(got["K-1"]["task_next"], "CI-WAIT: green, waiting on merge")
+        self.assertEqual(got["K-1"]["task_next"], "CI-WAIT: watch PR 7")
         self.assertIsNone(got["K-2"]["task_next"])
         self.assertIn("task_next", got["K-2"])
         self.assertNotIn("pr_status", got["K-1"])
@@ -4710,7 +4702,7 @@ class UnreadableAfterAnAction(Base):
 
     def start(self, after):
         with mock.patch.object(tempo_fleet, "resolve_config",
-                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3, [], 0)), \
+                               lambda repo: (dict(tempo_fleet.DEFAULTS), 3)), \
                 mock.patch.dict(os.environ, TEMPO_FLEET_HANDSHAKE="1"):
             return self.run_main("start", "K-2", "--repo", self.repo, "--", "add a thing", after=after)
 
@@ -5041,7 +5033,7 @@ class StateMachine(Base):
         self.assertEqual(tempo_fleet.pr_of(st), "https://github.com/o/r1/pull/5")  # pr_of is the first child's, as before
         rec = self.record(key="WS", backend="headless", status="CI-WAIT", task="W-1")
         text = tempo_fleet.wait_text(rec, st)
-        self.assertTrue(text.startswith("PR https://github.com/o/r2/pull/8 waits on you (a merge or an approval)"), text)
+        self.assertTrue(text.startswith("PR https://github.com/o/r2/pull/8 waits on a merge"), text)
         self.assertNotIn("r1/pull/5", text)
 
     def test_a_headless_run_that_ends_inside_a_ci_round_stalls(self):
@@ -5133,26 +5125,22 @@ class StateMachine(Base):
                                                after=["GONE"], pending="/tempo:resume T-001 ci-verdict: RED"))
             self.assertEqual(launched.call_args[0][1], "/tempo:resume T-001 ci-verdict: RED")
 
-    def parked_on_merge(self, next_="CI-WAIT: green, waiting on merge", **fields):
+    def waits_at_ci(self, file, next_="CI-WAIT: watch PR 7", **fields):
+        """A worker whose task waits at CI-WAIT: `esc-1.md` for a stuck PR, `pr.md` for the merge wait of TEMPO 0.54.0."""
         d = self.task("K-1")
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", next_)
-        (d / "pr.md").write_text("# PR\n")
-        self.state("wait", d, "pr.md")
+        (d / file).write_text("# x\n")
+        self.state("wait", d, file)
         return d, self.record(terminal="t1", task="T-001", task_dir=str(d),
                               runs=[{"start": 1, "session_id": "sid"}], **fields)
 
     def step(self, idle=True):
-        """One supervisor step; idle: the grace a parked session gets is over."""
+        """One supervisor step; idle: the grace the session of a stuck PR gets is over."""
         with mock.patch.object(tempo_fleet, "PARK_GRACE", 0 if idle else 1000):
             return tempo_fleet.tick(tempo_fleet.load("K-1"))
 
     def open_terms(self):
         return "t1" in self.hc()["terms"]
-
-    def park_in_space(self, next_="CI-WAIT: green, waiting on merge"):
-        self.herdr_up(spaces={"sp1": {"name": "tempo: K-1", "terminal": "t1"}})
-        self.term()
-        return self.parked_on_merge(next_, space="sp1")[0]
 
     def test_a_step_never_takes_back_the_time_an_answer_wrote(self):
         self.term()
@@ -5243,7 +5231,7 @@ class StateMachine(Base):
 
     def test_a_task_with_a_second_open_pr_keeps_its_session(self):
         self.term()
-        d, _ = self.parked_on_merge()
+        d, _ = self.waits_at_ci("esc-1.md")
         self.state("pr", d, "add", "https://github.com/o/r2/pull/8", "--base", "main", "--checkout", self.repo)
         self.step()
         self.step()
@@ -5252,10 +5240,10 @@ class StateMachine(Base):
         self.step()
         self.assertFalse(self.open_terms())
 
-    def test_a_tmux_worker_parked_on_its_merge_closes_its_session_but_not_over_a_dialog(self):
+    def test_a_stuck_pr_closes_its_tmux_session_but_not_over_a_dialog(self):
         live = {"alive": True, "status": "idle", "turn": None}
-        screens = ["Do you want to proceed?\n\u276f 1. Yes\n  2. No\n", "PR 7 is green and waits on a merge.\n> "]
-        self.parked_on_merge(backend="tmux")
+        screens = ["Do you want to proceed?\n\u276f 1. Yes\n  2. No\n", "PR 7: no check moved for 60 min.\n> "]
+        self.waits_at_ci("esc-1.md", backend="tmux")
         for screen, ended in zip(screens, (0, 1)):
             with mock.patch.object(tempo_fleet.Tmux, "read", return_value=screen), \
                     mock.patch.object(tempo_fleet.Tmux, "probe", side_effect=[live, live, {"alive": False}]), \
@@ -5268,15 +5256,49 @@ class StateMachine(Base):
         d = self.task("K-1")
         self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
         self.record(terminal="t1", task="T-001", task_dir=str(d))
-        for _ in range(3):
-            self.step()
+        self.step()
+        self.step()
         self.assertEqual(tempo_fleet.load("K-1")["status"], "CI-WAIT")
+        self.state("set", d, "--stage", "BUILD", "--next", "x")
         (d / "esc-1.md").write_text("# Escalation\n")
         self.state("wait", d, "esc-1.md")
-        for _ in range(3):
-            self.step()
+        self.step()
+        self.step()
         self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
         self.assertTrue(self.open_terms())
+
+    def test_a_merge_wait_of_an_older_version_is_resumed_once_and_bare(self):
+        # TEMPO 0.54.0 parked a green PR on its merge: the task gets one resume, which ends it, and no loop of them
+        for fields in ({}, {"backend": "headless", "status": "CI-WAIT", "pid": None, "terminal": None}):
+            with self.subTest(fields=fields):
+                self.setUp()
+                self.term()
+                d = self.task("K-1")
+                self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7",
+                           "--next", "CI-WAIT: green, waiting on merge")
+                (d / "pr.md").write_text("# PR\n")
+                self.state("wait", d, "pr.md")
+                self.record(**{"terminal": "t1", "task": "T-001", "task_dir": str(d), "status": "WAITING",
+                               "runs": [{"start": 1, "end": 2, "session_id": "sid"}], **fields})
+                self.step()
+                rec = tempo_fleet.load("K-1")
+                self.assertIn("/tempo:resume T-001", [rec.get("pending"), *[x[-1] for x in self.hc()["sent"]]])
+                self.assertEqual((rec["unparked"], rec["answer"]), (True, None))
+                self.state("wait", d, "pr.md")  # a session that parks it again
+                tempo_fleet.update("K-1", status="WAITING", pending=None)
+                sent = len(self.hc()["sent"])
+                self.term()
+                self.step()
+                self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+                self.assertEqual(len(self.hc()["sent"]), sent)
+
+    def test_a_dependent_starts_when_its_dependency_is_done_not_while_its_pr_is_watched(self):
+        d = self.task("K-1")
+        self.state("set", d, "--stage", "CI-WAIT", "--pr", "https://github.com/o/r/pull/7", "--next", "CI-WAIT: watch PR 7")
+        self.record(task="T-001", task_dir=str(d))
+        self.assertEqual(tempo_fleet.dep_state("K-1")[:2], (False, False))
+        self.state("set", d, "--stage", "DONE", "--status", "DONE")
+        self.assertEqual(tempo_fleet.dep_state("K-1")[:2], (True, False))
 
 
 class DeadWorker(Base):

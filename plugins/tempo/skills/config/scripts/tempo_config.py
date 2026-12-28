@@ -1389,7 +1389,7 @@ def ticket_comment(cfg, cwd, key, task, body_file):
 
 def ci_rules(cfg):
     pr = cfg.get("pr") or {}
-    return {k: pr.get(k) for k in ("ignored_checks", "reviewers", "reviewer_wait_minutes", "open_findings") if pr.get(k) is not None}
+    return {k: pr.get(k) for k in ("ignored_checks", "required_checks", "reviewers", "reviewer_wait_minutes", "open_findings") if pr.get(k) is not None}
 
 
 # ---------- listing a source's tickets (tickets, for /tempo:campaign) ----------
