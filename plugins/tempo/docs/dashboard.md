@@ -55,6 +55,14 @@ When a [campaign](campaign.md) is live or ended in the last 24 hours, the page s
 
 The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the campaign registry, never gh. An action is text to copy into a session in the campaign's folder; the page runs nothing. The ETA is a floor: it ignores capacity and merge waits.
 
+## What waits on you
+
+`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS:` line per thing that waits on a person now, over every session, fleet and campaign on this machine: where, for how long, from whom, what, and the command that answers it. Questions and gates come first, then the longest wait. Listed are open questions (a campaign node's included), gates, PRs that wait on a merge, an approval or a re-review, workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take. Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something left is under NEEDS YOU in `list`, not here.
+
+With nothing waiting it prints `WAITS: nothing waits on you`. A record that cannot be read is an `UNREADABLE:` line and the command never says "nothing" then; a store that cannot be used ends it with exit 5, old files that wait for their import with exit 4.
+
+In an interactive session the panel shows the same under each answer as one line: the first item, and how many more there are. Nothing is shown while nothing waits. The line is only drawn: the transcript and the model do not get it. A read that failed is said once.
+
 ## Start and stop
 
 | Do | How |
@@ -83,6 +91,7 @@ When the port is taken by something else it exits 1 and says so; it never picks 
 | `/api/file?tag=T&path=P` | one document of a listed task, as text (the last 512 KB) |
 | `/api/tasks` `owners` | on each task, the pids of the live Claude sessions on this machine that registered it, `[]` for none. `list --json` gives the same. The panel sends no notification for a task whose `owners` holds its own session's pid |
 | `/api/tasks` `unreadable` | `[{dir, why}]` for task folders whose state cannot be read, or whose old files are not imported |
+| `/api/tasks` `waiting` | `{items, unreadable}`, what waits on a person ([above](#what-waits-on-you)); `list --json` and `waiting --json` give the same |
 | `/api/prs` | the open PRs of the listed tasks with their live state (above); the only endpoint that calls gh |
 | `/api/campaigns[?hours=N]` | the campaigns, live or ended in the last N hours (default 24; 0 for all), as `tempo_campaign.py status --json` gives them. When the campaign script is missing or fails: no campaign and an `error`, never a 500 |
 

@@ -171,7 +171,7 @@ class Api(Base):
         data = json.loads(body)
         self.assertEqual((status, r.getheader("Content-Type"), r.getheader("Cache-Control")),
                          (200, "application/json", "no-store"))
-        self.assertEqual(set(data), {"now", "host", "tasks", "unreadable"})
+        self.assertEqual(set(data), {"now", "host", "tasks", "unreadable", "waiting"})
         [broken] = data["unreadable"]
         self.assertEqual(broken["dir"], str(self.root / "repo" / ".tempo" / "broken"))
         self.assertIn("a stored value cannot be read", broken["why"])
@@ -547,7 +547,7 @@ class Visibility(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[:2], ["NEEDS YOU", "  T-1  root  BUILD/WAITING-ON-JORGE  One  -- waiting on you: esc-1.md"])
         body = json.loads(script("tempo_dash.py", "list", "--json", "--lite", "--hours", "0", "--root", self.root, cache=cache).stdout)
-        self.assertEqual(set(body), {"now", "host", "tasks", "unreadable"})
+        self.assertEqual(set(body), {"now", "host", "tasks", "unreadable", "waiting"})
         t = body["tasks"][0]
         self.assertEqual((set(t), t["files"], t["procs"], t["section"]), (KEYS, [], [], "needs"))
         full = json.loads(script("tempo_dash.py", "list", "--json", "--root", self.root, cache=cache).stdout)
@@ -953,6 +953,75 @@ class Campaigns(Base):
             self.assertEqual(tempo_dash.campaigns_text(6), ("CAMPAIGN: av-42  RUNNING  args status --hours 6", 0))
         with mock.patch.object(tempo_dash, "CAMPAIGN_SCRIPT", self.tmp / "gone.py"):
             self.assertEqual(tempo_dash.campaigns_text(), ("CAMPAIGN: none (tempo_campaign.py is missing)", 0))
+
+
+class Waiting(Base):
+    """`waiting`: what waits on a person, over sessions, fleets and campaigns, and never "nothing" for what it cannot read."""
+
+    def lines(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tempo_dash.main(["waiting"])
+        return code, out.getvalue().splitlines(), err.getvalue()
+
+    def ask(self, name, question, **state):
+        d = make_task(self.root / ".tempo" / name, status="WAITING-ON-JORGE", waiting="esc-1.md",
+                      waiting_since="2026-01-05 10:00", **state)
+        (d / "esc-1.md").write_text(f"# Q\n\n## 1 Question\n{question}\n")
+        return d
+
+    def worker(self, key, d, **rec):
+        state_seed.seed_record("fleet", key, {
+            "key": key, "repo": str(self.root), "cwd": str(self.root), "request": "x", "flow": "feature", "backend": "headless",
+            "status": "WAITING", "reason": "", "created": 1.0, "runs": [], "task_dir": str(d), "task": d.name, **rec})
+
+    def campaign(self, d):
+        import tempo_campaign as c
+        plan = {"version": 1, "id": "camp-1", "title": "Demo", "repo": str(self.root), "source": {"kind": "pasted", "ref": None},
+                "backend": None, "edges": [],
+                "nodes": [{"id": "A", "key": "DEMO-1", "ticket": None, "title": "x", "flow": "feature", "lane": "S",
+                           "heavy": False, "request": "x", "decided": [], "questions": []}]}
+        settings = c.merge_settings({})
+        rec = c.new_record(plan, str(self.root / "plan.json"), str(self.root), settings, 3, c.analyze(plan, settings))
+        rec["state"] = "RUNNING"
+        rec["nodes"]["A"].update(status="WAITING", wait_kind="question", stage="SPEC", question=str(d / "esc-1.md"),
+                                 task="DEMO-1", task_dir=str(d))
+        c._save(rec)
+
+    def test_nothing_waits(self):
+        make_task(self.root / ".tempo" / "T-1")
+        self.assertEqual(self.lines()[:2], (0, ["WAITS: nothing waits on you"]))
+
+    def test_each_wait_is_listed_once_with_its_answer_command(self):
+        d = self.ask("DEMO-1", "Which export format?", fleet="DEMO-1")
+        self.campaign(d)
+        self.worker("DEMO-1", d)  # the campaign's own worker: the campaign lists it
+        self.worker("DEMO-2", self.ask("DEMO-2", "Blue or green?", fleet="DEMO-2"),
+                    not_taken="answer not taken: it names no colour")
+        stuck = make_task(self.root / ".tempo" / "DEMO-3", fleet="DEMO-3")
+        self.worker("DEMO-3", stuck, status="STALLED", reason="its process ended")
+        self.ask("T-4", "Keep it?")
+        code, lines, _ = self.lines()
+        self.assertEqual((code, len(lines)), (0, 4), lines)
+        for part, answer in (("campaign camp-1/A", "/tempo:campaign answer camp-1 A <answer>"), ("fleet DEMO-2", "/tempo:fleet answer DEMO-2 <answer>"),
+                             ("fleet DEMO-3", "/tempo:fleet resume DEMO-3"), ("root/T-4", "/tempo:resume T-4 <answer>")):
+            [line] = [x for x in lines if x.startswith(f"WAITS: {part}  ")]
+            self.assertIn(f"answer: {answer}  (in {self.root})", line)
+        self.assertIn("Which export format?", "\n".join(lines))
+        self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
+        self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
+
+    def test_what_cannot_be_read_never_reads_as_nothing(self):
+        self.worker("DEMO-2", make_task(self.root / ".tempo" / "DEMO-2"))
+        state_seed.break_record("fleet", "DEMO-2")
+        code, lines, _ = self.lines()
+        self.assertEqual((code, lines[0]), (0, "WAITS: unknown, not everything could be read"))
+        self.assertTrue(lines[1].startswith("UNREADABLE: fleet DEMO-2"), lines)
+        for f in (self.tmp / "cache").glob("tempo.db*"):
+            f.write_bytes(b"no database" * 100)
+        r = script("tempo_dash.py", "waiting", cache=self.tmp / "cache")
+        self.assertEqual((r.returncode, r.stdout), (5, ""), r.stderr)
+        self.assertIn("REFUSED", r.stderr)
 
 
 class PageCampaigns(unittest.TestCase):
