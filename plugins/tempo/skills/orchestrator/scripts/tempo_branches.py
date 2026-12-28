@@ -87,7 +87,8 @@ Usage: tempo_branches.py <command> [args]
   sweep  --repo R [--wo-pattern P ...] [--repro-pattern P ...] [--dry-run]
          prune for every task in R/.tempo/ whose stage is DONE, with its slices' task branches (a split
          task); patterns take {branch} and {name} (defaults: the globs above); then shipped for the task
-         branch when the state has a pr
+         branch when the state has a pr. It ends before it deletes anything while a task's state cannot be read;
+         a folder with a state that is another program's or a neighbour's does not end it
   shipped --repo R --branch B [--pr URL|NUMBER] [--dry-run]
          delete the task branch B when its PR (default: the PR gh finds for B) merged with B's tip
   pushed --repo R
@@ -116,7 +117,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
+import tempo_state  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -311,10 +316,7 @@ def slice_branches(root, s):
     tempo, names = (root / ".tempo").resolve(), []
     for c in (s.get("children") or {}).values():
         f = Path(c.get("folder") or "").resolve()
-        try:
-            b = json.loads((f / "state.json").read_text(encoding="utf-8")).get("task_branch") if f.parent == tempo else None
-        except (OSError, ValueError):
-            b = None
+        b = (tempo_state.read(f) or {}).get("task_branch") if f.parent == tempo else None
         if b:
             names.append(b)
     return names
@@ -384,10 +386,7 @@ def owner(name, ids):
 
 
 def load_state(folder):
-    try:
-        return json.loads((Path(folder) / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return tempo_state.read(folder)
 
 
 def task_set(root, d):
@@ -396,7 +395,7 @@ def task_set(root, d):
     tempo = (root / ".tempo").resolve()
     s = load_state(d)
     if s is None:
-        raise RuntimeError(f"no readable state.json in {d}")
+        raise RuntimeError(f"no readable task state in {d}")
     tasks = [(Path(d).resolve().name, s)]
     for c in (s.get("children") or {}).values():
         if not c.get("folder"):
@@ -793,9 +792,16 @@ def finish_remote(repo, remote, branch, keep, prs, err, content, dry):
 def task_root(repo, task_dir):
     """The checkout that holds task_dir as <checkout>/.tempo/<task-id>; it must share repo's git directory."""
     d = Path(task_dir).resolve()
-    root = d.parent.parent
-    if d.parent.name != ".tempo" or not (d / "state.json").is_file():
-        raise RuntimeError(f"{task_dir} is not a task folder <checkout>/.tempo/<task-id> with a state.json")
+    linked = d.parent.name != ".tempo" or not (d.parent.parent / ".git").exists()
+    if linked:  # a `.tempo` that is a link belongs to the checkout it is named in
+        d = Path(task_dir).absolute()
+    root = d.parent.parent.resolve()
+    if d.parent.name != ".tempo" or d.resolve().parent != (root / ".tempo").resolve() or not tempo_state.is_task(d):
+        raise RuntimeError(f"{task_dir} is not a task folder <checkout>/.tempo/<task-id> with a task")
+    if linked:  # two checkouts can link to one folder: the task's branches are those of its own
+        own = tempo_state._locate(d)[1]["path"]
+        if not os.path.samefile(own, root):
+            raise RuntimeError(f"{task_dir} is a task of {own}: name it by its path there")
     top = git(root, "rev-parse", "--show-toplevel", check=False)
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root:
         raise RuntimeError(f"{root} is not the top of a git checkout, so {task_dir} is not under <checkout>/.tempo")
@@ -814,7 +820,11 @@ def finish(repo, task_dir, patterns, remote, cfg, dry, worktrees_only=False, ext
     wroot = (wroot if wroot.is_absolute() else root / wroot).resolve()
     tasks = task_set(root, Path(task_dir))
     ids = {i for i, _ in tasks}
-    others = {f.parent.name for f in (root / ".tempo").glob("*/state.json")} - ids
+    unread = []
+    others = {p.name for p, _ in tempo_state.tasks(root, unreadable=unread) + unread}
+    # another checkout's .tempo can link to the same folder: every folder in it but a worktree may be a task, whoever's
+    # it is
+    others = (others | {p.name for p in (root / ".tempo").resolve().iterdir() if not (p / ".git").exists()}) - ids
     base_name = tasks[0][1].get("base_branch")
     has_remote = ok(repo, "remote", "get-url", remote)
     if has_remote:
@@ -976,6 +986,10 @@ def pushed_local(repo):
 
 
 def main():
+    return tempo_state.not_imported_exit(_main)
+
+
+def _main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     pr = sp.add_parser("prune")
@@ -1035,14 +1049,25 @@ def main():
         else:
             patterns = (a.wo_pattern or WO_PATTERNS) + (a.repro_pattern or REPRO_PATTERNS)
             root = Path(out(repo, "rev-parse", "--show-toplevel"))
-            states = [(f, json.loads(f.read_text(encoding="utf-8"))) for f in (root / ".tempo").glob("*/state.json")]
+            unread = []
+            states = tempo_state.tasks(root, unreadable=unread)
+            for folder, e in list(unread):
+                why = isinstance(e, tempo_state.NotImported) and tempo_state.never_taken(folder)
+                if why:  # no task of this repo
+                    print(f"WARN {folder}: {why}", file=sys.stderr)
+                    unread.remove((folder, e))
+            if unread:  # before anything is deleted
+                folder, e = unread[0]
+                if isinstance(e, tempo_state.NotImported):
+                    raise e
+                raise RuntimeError(f"{folder}: the task's state cannot be read: {e}")
             # slices before their parent: the parent's prune deletes a slice's task branch, and the slice's own
             # prune needs that branch to check its work-order branches against
             for f, s in sorted(states, key=lambda x: (not x[1].get("parent"), x[0])):
                 task = s.get("task_branch")
                 if s.get("stage") != "DONE" or not task:
                     continue
-                print(f"# {f.parent.name} {task}")
+                print(f"# {f.name} {task}")
                 globs = list(dict.fromkeys(fill(g, task) for g in patterns))
                 prune(repo, task, s.get("base_branch"), slice_branches(root, s), globs, [], a.dry_run)
                 if s.get("pr"):

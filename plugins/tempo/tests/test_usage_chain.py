@@ -8,6 +8,7 @@ import subprocess
 import unittest
 
 from tests import test_fleet
+import state_seed  # noqa: E402
 
 
 class Chain(test_fleet.Base):
@@ -61,7 +62,7 @@ class Chain(test_fleet.Base):
                 f"sleep {tu.CHAIN_TIMEOUT_S + 2}"]
         for cmd in cmds:
             (home / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": cmd}}))
-            (self.tmp / "cache" / "usage.json").unlink(missing_ok=True)
+            state_seed.drop_record("usage", cache=self.tmp / "cache")
             r = self._run_status_line(self._worker_settings(self.record(lane="S")))
             self.assertEqual(r.returncode, 0, (cmd, r.stderr))
             self.assertTrue(r.stdout.startswith("TEMPO K-1  5h 42%"), (cmd, r.stdout))

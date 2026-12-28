@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 QA = """# QA Report: T-001 / R1
@@ -58,6 +61,7 @@ class Audit(unittest.TestCase):
         (self.d / "qa").mkdir(parents=True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.repo.parent / "cache"), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0",
                     "TEMPO_SUBAGENTS": str(self.repo.parent / "none")}
+        state_seed.use(self, self.repo.parent / "cache")
         self.git("init", "-q", "-b", "main")
         self.base = self.commit("base", **{"app.py": "x = 1\n"})
         self.head = self.commit("change", **{"app.py": "x = 2\n"})
@@ -126,9 +130,9 @@ class Audit(unittest.TestCase):
         (self.d / "esc-1.md").write_text("x")
         self.assertIn("escalations to judge (esc-1.md)", self.audit()["AUDIT"])
         (self.d / "esc-1.md").unlink()
-        s = json.loads((self.d / "state.json").read_text())
+        s = tempo_state.read(self.d)
         s["decisions"] = [{"kind": "GATE-SPEC"}]
-        (self.d / "state.json").write_text(json.dumps(s))
+        state_seed.seed_task(self.d.parent, self.d.name, s)
         self.assertIn("decisions to judge", self.audit()["AUDIT"])
 
     def test_a_split_or_child_task_goes_to_the_verifier(self):

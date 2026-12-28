@@ -69,7 +69,7 @@ Security review joins any lane when the change touches auth, external input, sec
 3. In your repo, run `/tempo:init`, then `/tempo:docs build`.
 4. Start a small task: `/tempo:feature --quick <something clear>`.
 5. Answer its stops, read the PR, and merge it yourself.
-6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat, for the session's own project by default (`a` or `--all` for every project): what needs you, what runs, and the open PRs' CI and review state.
+6. Optional: `/tempo:dash` opens a local page of every running task, and `/tempo:panel` shows the same beside the chat, for the session's own project by default (`a` or `--all` for every project): what needs you, what runs, and the open PRs' CI and review state. `/tempo:waiting` lists everything that waits on you, over every session, fleet and campaign.
 
 Details, updates and loading from a checkout: [install.md](docs/install.md).
 
@@ -145,12 +145,14 @@ Everything for a task lives in `.tempo/<task-id>/` in the target repo, which TEM
 
 | File | What it is |
 |---|---|
-| `state.md` | stage, status, stage log, and the next action |
+| `<state> show .tempo/<task-id>` | not a file: a command that prints the stage, status, stage log and next action from the store |
 | `task.md` | the Task Card: what was asked, lane, sources, questions |
 | `spec.md`, `wo-NN.md` | the design and its Work Orders |
 | `findings-rN.md`, `qa-rN.md`, `qa/` | each review round's findings, each QA round's report and evidence |
 | `esc-N.md`, `decisions.md` | each stop and its answer, and what autopilot accepted |
 | `pr.md` | the PR body |
+
+The state of every task on the machine is in one SQLite file, the store: `~/.tempo/tempo.db` unless you move it. `<state>` is `python3 <plugin>/skills/orchestrator/scripts/tempo_state.py`.
 
 To pick a task up again:
 
@@ -179,7 +181,7 @@ Run any task command from a folder that holds several repos and has `.tempo/work
 - **Hooks.** The plugin installs guards on Bash, Write and Edit. In a TEMPO session they refuse a push to the base branch, a force push without a lease, a remote branch delete, detached processes and kills by name, and writes by a judging agent outside its own documents. Outside TEMPO sessions they only refuse pushing a `tempo/` branch. They guard against mistakes, not attacks: protect your base branch on the forge too. See [safety.md](docs/safety.md).
 - **Network.** At each session start, `hooks/check_update.py` fetches TEMPO's `plugin.json` from GitHub to tell you about updates. PRs, checks and comments go through `gh` as your account.
 - **`gh auth`.** Sign `gh` in on every machine that runs TEMPO.
-- **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`.
+- **Local files.** Task folders, config and saved rules stay in `.tempo/` in your repo (listed in `.git/info/exclude`) and in `~/.cache/tempo/`. The state of the tasks is in the store, `~/.tempo/tempo.db`. The first command of this version imports the state files and fleet records an older TEMPO wrote: it saves them in one Backup per group next to the store (`tempo.db.import-tasks-<date>-<digest>.tar.gz`, `tempo.db.import-fleet-<date>-<digest>.tar.gz`), then deletes them. An older TEMPO cannot read the store. A Backup holds private data, and TEMPO never deletes one. Read [safety.md](docs/safety.md#switching-from-0531-or-earlier) before you update.
 - **Cost.** A task runs many agents, several on Opus. An L task can take an hour or more of agent time.
 - **Draft PRs.** PRs open as draft by default (`pr.draft: true`). Keep it on a repo that auto-merges ready PRs.
 - **Fleet workers.** `/tempo:fleet` runs its sessions with `--permission-mode bypassPermissions` by default; the guard hooks stay on. See [fleet.md](docs/fleet.md#permission-mode).

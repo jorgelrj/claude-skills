@@ -4,9 +4,11 @@
 Used by the CI-WAIT stage (orchestrator 3.12.1), which runs after SHIP when `limits.ci_rounds` is above 0.
 TEMPO never merges: the repo's CI (or Jorge) does. This script only reads the PR with `gh`.
 
-Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack --file and --until, instead)
+Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals and required take --base, ack --file and --until, instead)
+watch, collect and reviewers take --pr N, #N or a pull request URL and a --repo that is a folder; anything else is an
+`ERROR:` line and exit 1 before any gh call.
   watch   --pr N [--poll S] [--max S] [--green-max S] [--require NAME]... [--ack FILE] [--known-red FILE]
-          [--rules FILE]
+          [--rules FILE] [--ready [--merged-by auto|person] [--merge-wait MIN]]
                                         poll `gh pr view` and `gh pr checks` every --poll seconds (default 60)
                                         for at most --max seconds (default 3600), then print one verdict line and exit 0:
                                           MERGED: <url>            the PR merged; the task may end
@@ -16,7 +18,8 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                           BEHIND: <url>            every check passed and the PR is behind its base: run an UPDATE
                                                                    (a pending or red check wins: RED comes first)
                                           DRAFT: <url>             a draft never merges: `gh pr ready`
-                                          RED: <check>, ...        a check failed or was cancelled, and none is pending
+                                          RED: <check>, ...        a check failed or was cancelled (and not excused, below),
+                                                                   and none is pending
                                           REVIEW: CHANGES_REQUESTED by <login>, ...[; <n> new comments since <time> (<login> <n>, ...)]
                                                                    a review submitted since the cutoff requests changes
                                           COMMENTS: <n> new since <time> (<login> <n>, ...)
@@ -27,6 +30,16 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                                                    reviewer's re-review (or a dismissal), not on a merge
                                           ERROR: <gh error>        every poll of the window failed, two or more
                                                                    (auth, repo, network); one failed poll is a blip
+                                          ERROR: <gh error>        also, before --max, after 3 polls in a row that failed with a
+                                                                   cause no retry heals: not a git repository, Could not
+                                                                   resolve to a ..., HTTP 401 or HTTP 404 (checks, PR or
+                                                                   review read). Any other outcome starts the count over
+                                        A cancelled check is excused (read as skipped) when another entry of the same name was
+                                        not cancelled, or when required names are known and it is not one: the --require
+                                        names plus the required_status_checks of the base's rulesets
+                                        (`gh api .../rules/branches/<base>`, read only when a check is cancelled). A green
+                                        line then ends `; cancelled, not required: <check>, ...`, and a rules-required check
+                                        that has not reported counts as pending. No name known: cancelled is red.
                                         --green-max S ends the watch `TIMEOUT: green ...` once the PR has only waited on a
                                         merge for S seconds without a break (default 0 = off, the window is --max): every
                                         check passed, no conflict, not BEHIND or BLOCKED, no standing changes request, reviewDecision
@@ -43,7 +56,8 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         Reviews and comments: once no check is pending (and on the window's last
                                         poll, and at MERGED or CLOSED) it also reads the PR's reviews
                                         (`gh api .../pulls/N/reviews`), inline review comments (`.../pulls/N/comments`)
-                                        and PR comments (`.../issues/N/comments`). New means after the cutoff: the
+                                        and PR comments (`.../issues/N/comments`), all of the repository and server in the
+                                        PR's own URL. New means after the cutoff: the
                                         time in --ack FILE (what TEMPO already read and handled, written by `ack`);
                                         no FILE yet, everything counts. A new commit never moves it: a comment that
                                         came during a CI round is new until acked. A changes request submitted before
@@ -68,7 +82,16 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         one: the review state APPROVED or CHANGES_REQUESTED, else the configured text in
                                         the body (`blocked` read first, then `suggestions`, then `approved`). A blocked
                                         verdict counts as a changes request (REVIEW, and once acked
-                                        `TIMEOUT: changes-requested`). With checks settled, a reviewer with no verdict
+                                        `TIMEOUT: changes-requested`). A comment holding `sha=<40 hex>` is an answer to the
+                                        last push only when one of those is the head, whatever its time, and one for another
+                                        commit never outranks a verdict on the head. Under open_findings `block` (and in
+                                        collect), a reviewer's `approved` comment or COMMENTED review body on the head is not
+                                        a new comment. A body is left out in two forms only: it is just the approved text (with
+                                        `sha=` or number fields), or its first or last line is an HTML comment that holds
+                                        only that (one with `sha=<40 hex>` may also hold a tool name and other `key=value`
+                                        fields). Any other body stays a new comment, and prose beside such a line is not read. A CLOSED PR whose head a reviewer blocked ends
+                                        `REVIEW: CHANGES_REQUESTED by <login>; the PR was closed, reopen it after the fix`.
+                                        With checks settled, a reviewer with no verdict
                                         on the last push is waited on for reviewer_wait_minutes from that push, or
                                         from the last check's end when that is later
                                         (`TIMEOUT: pending review by <login>`), other comments held meanwhile so one
@@ -77,6 +100,26 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         `; reviewers: <login> <verdict>, ...`, and MERGED or CLOSED gets a `REVIEWERS:`
                                         line before it. open_findings `list`: the comments of a configured reviewer whose
                                         verdict is not blocked are named in the green line, not a COMMENTS verdict.
+                                        --ready also ends the watch once the PR only waits for its merge or an approval,
+                                        or cannot get there; the lines above stay as they are:
+                                          READY: needs-merge <url>; <why>     nothing holds the merge; why is `<login>
+                                                                              approved with suggestions`, `merged by a person`
+                                                                              or `nothing merged it in <MIN> min`
+                                          READY: needs-approval <url>         GitHub blocks the merge: reviewDecision
+                                                                              REVIEW_REQUIRED, or merge state BLOCKED on two
+                                                                              polls in a row
+                                          BLOCKED: <url>; <why>               a configured reviewer did not answer within
+                                                                              reviewer_wait_minutes, or every red check fails
+                                                                              on the base too (--known-red, or read from the
+                                                                              base branch) and one of them is required
+                                        Ready: every check passed or skipped, and every configured reviewer answered the
+                                        last push without a blocked verdict. A required check (--require and the base's
+                                        rulesets, ignored ones left out) that has not reported holds READY back
+                                        (`TIMEOUT: pending <name>`). A poll with unread reviews, a gh failure or an
+                                        UNKNOWN merge state says neither line. --merged-by person says READY at once;
+                                        --merged-by auto (the default) first gives the repo's automation --merge-wait
+                                        minutes (default 10) to merge it, counted over ready polls without a break,
+                                        except for a suggestions verdict nothing blocks. --green-max is ignored.
                                         The orchestrator runs it as a background Bash command; the spawn guard
                                         allows it by name (the whole command only). --max 100 runs it in the
                                         foreground under the 110 s cap instead.
@@ -143,13 +186,23 @@ Usage: tempo_ci.py <command> --pr N [--repo DIR]   (approvals takes --base, ack 
                                         can read the repo) and its classic protection (needs admin). Prints one line:
                                           APPROVALS: <n>  FROM: rules|protection   n reviews required (the highest)
                                           APPROVALS: 0                             none required
+                                          APPROVALS: 0 CODE-OWNER: only for owned paths
+                                                                                   no count, but a code owner must approve
+                                                                                   a change to a path CODEOWNERS names
                                           APPROVALS: UNKNOWN  WHY: <gh error>      none found, and the rulesets or the
                                                                                    protection could not be read
-                                        A required code-owner review counts as one.
+                                        CODEOWNERS is not read.
                                         TEMPO's reviewers never approve on GitHub, so n above 0 means the PR waits on Jorge.
+  required --base BRANCH --need NAME [--repo DIR]
+                                        whether BRANCH itself requires the check NAME, by its rulesets or its classic
+                                        protection (read as in approvals). Prints one line:
+                                          REQUIRED: YES                            one of the two names it
+                                          REQUIRED: NO                             both were read and neither does
+                                          REQUIRED: UNKNOWN <gh error>             not found, and one could not be read
   snapshot --pr URL [--repo DIR] [--pr URL2 [--repo DIR2]]... [--json]
                                         one look at each PR, no wait and no write: `gh pr view` and `gh pr checks`, a few PRs
-                                        at a time. Read by tempo_dash.py (the dashboard's Open PRs strip, `tempo_dash.py prs`)
+                                        at a time (cancelled checks excused as in watch, so with a cancelled one it also reads
+                                        the base's rulesets). Read by tempo_dash.py (the dashboard's Open PRs strip, `tempo_dash.py prs`)
                                         and `tempo_state.py pr <dir> refresh`. Prints per PR one line
                                           PR <url>: <state>[ draft]  merge <mergeStateStatus>[ conflicting]  review <reviewDecision|NONE>  green <g>  pending <p>  red <r>
                                           UNVERIFIED <url>: <gh error>          gh did not answer for that PR
@@ -177,6 +230,11 @@ if sys.platform == "win32":  # the console code page cannot carry every characte
             _s.reconfigure(encoding="utf-8", errors="replace")
 
 BLOCKING = ("CRITICAL", "HIGH")
+# the forms of --pr for watch, collect and reviewers: N, #N, or a pull request URL (with any trailing path, query or fragment)
+PR_ARG = re.compile(r"#?[0-9]+|https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/[0-9]+(?:[/?#]\S*)?")
+# gh causes that the next poll cannot heal; anything else (timeout, network, 5xx, rate limit) is worth another try
+PERMANENT = ("not a git repository", "Could not resolve to a", "HTTP 401", "HTTP 404")
+MARKER = re.compile(r"sha=([0-9a-f]{40})(?![0-9a-f])", re.IGNORECASE)  # the commit a reviewer's comment speaks about
 RUN_LINK = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
 
 
@@ -213,10 +271,11 @@ def gh(cwd, *args, ok=(0,), timeout=120):
     return out
 
 
-def pr_view(cwd, pr, timeout=120, reviews=False):
+def pr_view(cwd, pr, timeout=120, reviews=False, auto_merge=False):
     """`gh pr view` as JSON. reviews=True also asks for the PR's `reviews` (the fleet's PR look reads them when
-    reviewDecision is empty); the watch never does, so its payload stays small."""
-    fields = "state,isDraft,mergeStateStatus,mergeable,headRefOid,url,title,reviewDecision,baseRefName" + (",reviews" if reviews else "")
+    reviewDecision is empty); the watch never does, so its payload stays small. auto_merge=True also asks for
+    `autoMergeRequest` (watch --ready)."""
+    fields = "state,isDraft,mergeStateStatus,mergeable,headRefOid,url,title,reviewDecision,baseRefName" + (",reviews" if reviews else "") + (",autoMergeRequest" if auto_merge else "")
     return json.loads(gh(cwd, "pr", "view", str(pr), "--json", fields, timeout=timeout))
 
 
@@ -256,6 +315,70 @@ def with_required(checks, require=()):
     """The checks plus a pending entry for each required check that has not reported yet."""
     seen = {c.get("name") for c in checks}
     return checks + [{"name": n, "bucket": "pending"} for n in require if n not in seen]
+
+
+def rule_contexts(repo, base, cwd=None, host=()):
+    """The check names the rulesets of the branch `base` require; raises when they cannot be read."""
+    rules = gh_list(cwd, f"{repo}/rules/branches/{quote(base, safe='/')}", *host)
+    return [c["context"] for r in rules if r["type"] == "required_status_checks"
+            for c in (r.get("parameters") or {}).get("required_status_checks") or []]
+
+
+# what a read of the rulesets or the protection raises when it gives no answer
+UNREAD = (OSError, RuntimeError, ValueError, AttributeError, KeyError, TypeError, subprocess.TimeoutExpired)
+
+
+def required_checks(repo, base, cwd=None, host=()):
+    """The check names the rulesets of the branch `base` require (`repo` and `host` as repo_api returns them), possibly
+    none; None when they cannot be read."""
+    if not base:
+        return None
+    try:
+        return rule_contexts(repo, base, cwd, host)
+    except UNREAD:
+        return None
+
+
+def excuse_cancelled(checks, required, contexts=(), ignored=()):
+    """(checks, names): each cancelled check that says nothing about the PR read as skipped, and the names of those
+    excused because they are not required. A cancelled entry is excused when another entry of its name was not cancelled,
+    or when required names are known (`required` not empty) and it is not one. With one excused that way and nothing
+    failed or cancelled left, each name of `contexts` (the branch rules') that has not reported is pending, unless
+    ignored: the PR is not green before it reports."""
+    others = {c.get("name") for c in checks if c.get("bucket") != "cancel"}
+    out, names = [], []
+    for c in checks:
+        name = c.get("name")
+        if c.get("bucket") == "cancel" and (name in others or (required and name not in required)):
+            if name not in others and name not in names:
+                names.append(name)
+            c = {**c, "bucket": "skipping"}
+        out.append(c)
+    if names and not any(c.get("bucket") in ("fail", "cancel") for c in out):
+        out = with_required(out, [n for n in dict.fromkeys(contexts) if n not in ignored])
+    return out, names
+
+
+def base_contexts(cwd, head, cache):
+    """The check names the rulesets of the PR's base require, [] when they cannot be read. A read that succeeds is kept in
+    `cache` per base."""
+    base = head.get("baseRefName")
+    contexts = cache.get(base)
+    if contexts is None:
+        repo, host = repo_api(head.get("url"))
+        contexts = required_checks(repo, base, cwd, host)
+        if contexts is not None:
+            cache[base] = contexts
+    return contexts or []
+
+
+def excuse_on_base(cwd, head, checks, cache, require=(), ignored=()):
+    """excuse_cancelled with the required names of the PR's own base: `require` plus what its branch rules list. The rules
+    are read only when a check is cancelled, and a read that succeeds is kept in `cache` per base."""
+    if not any(c.get("bucket") == "cancel" for c in checks):
+        return checks, []
+    contexts = base_contexts(cwd, head, cache)
+    return excuse_cancelled(checks, {*require, *contexts}, contexts, ignored)
 
 
 def verdict(pr, checks):
@@ -366,19 +489,94 @@ def text_verdict(rule, body):
     return next((w for w in ("blocked", "suggestions", "approved") if any(t.lower() in low for t in rule.get(w) or [])), "")
 
 
+# A reviewer's approval body is left out of the new comments only in one of two fixed forms: the body is the approval
+# alone, or its first or last line is an HTML comment holding only that. Prose is never read for what it means.
+SHA_FIELD = re.compile(r"sha=[0-9a-f]{40}")
+FIELD = re.compile(r"([a-z0-9_-]+)=(.+)")
+
+
+def words(text):
+    """The words approval texts and bodies compare by: lower case, `<!--` and `-->` as spaces, each word without its
+    Markdown emphasis, heading mark, check mark and closing `.` or `!`. No other sign is markup."""
+    got = (text or "").lower().replace("<!--", " ").replace("-->", " ").split()
+    return [w for w in (x.lstrip("*_#\u2705").rstrip("*_.!\u2705") for x in got) if w]
+
+
+def without_fields(found, want, machine=False):
+    """`found` without the fields that may stand beside the approval text `want`: `sha=<40 hex>` and number fields, on a
+    machine line any `name=value`. A name the text itself uses is never a field."""
+    used = {w.split("=", 1)[0] for w in want if "=" in w}
+
+    def field(w):
+        m = FIELD.fullmatch(w)
+        return bool(m) and m[1] not in used and bool(
+            machine or SHA_FIELD.fullmatch(w) or (m[2].isascii() and m[2].isdigit()))
+
+    return [w for w in found if not field(w)]
+
+
+def plain_approval(rule, body):
+    """Whether the body is a plain approval: (1) whole, its words are one approval text and fields; or (2) marked, its
+    first or last line is an HTML comment whose words are that, with or without one name in front. In doubt: False."""
+    wanted = [w for w in map(words, rule.get("approved") or []) if w]
+    whole = words(body)
+    if any(without_fields(whole, want) == want for want in wanted):
+        return True
+    login = str(rule.get("login") or "").lower().removesuffix("[bot]")
+    lines = [x.removesuffix("\r") for x in (body or "").split("\n")]
+    filled = [i for i, x in enumerate(lines) if x.strip()]
+    for i in dict.fromkeys(filled[:1] + filled[-1:]):
+        line, above = lines[i], "\n".join(lines[:i])
+        if not (line.startswith("<!--") and line.find("-->") == len(line) - 3):
+            continue
+        if "```" in above or "~~~" in above or above.rfind("<!--") > above.rfind("-->"):  # it may sit in code or a comment
+            continue
+        found = words(line)
+        machine = any(SHA_FIELD.fullmatch(w) for w in found)  # written by a tool: a tool name and any fields
+        names = [m[1] for m in map(FIELD.fullmatch, found) if m]
+        if machine and len(names) != len(set(names)):
+            continue
+        other = " ".join(words("\n".join(lines[:i] + lines[i + 1:])))
+        for want in wanted:
+            if " ".join(want) in other or any(w.split("=", 1)[0] + "=" in other for w in want if "=" in w):
+                continue  # the rest of the body speaks of the same verdict
+            kept = without_fields(found, want, machine)
+            if kept == want:
+                return True
+            if kept[1:] == want:
+                name = kept[0]
+                if login and name.removesuffix(":").removesuffix("[bot]") == login:
+                    return True
+                if machine and "=" not in name and any(c in name for c in "-_/:"):
+                    return True
+    return False
+
+
 VERDICT_TEXT = {"blocked": "blocked", "suggestions": "approved with suggestions", "approved": "approved",
                 "commented": "commented, no verdict"}
 
 
+def comment_current(body, when, head_sha, pushed):
+    """(whether a comment speaks about the head, whether it is marked for another commit). A `sha=<40 hex>` marker
+    decides, whatever the comment's time; without one, a comment after the last push does."""
+    shas = {m.lower() for m in MARKER.findall(body or "")}
+    if shas:
+        current = str(head_sha or "").lower() in shas
+        return current, not current
+    return bool(pushed) and when > pushed, False
+
+
 def reviewer_states(rules, reviews, comments, head_sha, pushed):
-    """Per configured reviewer {login, verdict, when, current}: their latest review or PR comment that holds a verdict, and
+    """Per configured reviewer {login, verdict, when, current, blocked_head}: their latest review or PR comment that holds a verdict, and
     whether they answered the last push: a review of the head commit, or a comment after the push (`pushed` '' = unknown,
-    so no comment counts). A standing CHANGES_REQUESTED review is blocked whatever a comment says later. With no texts
+    so no comment counts). A comment with a `sha=` marker answers only for that commit (comment_current), and one marked
+    for another commit never outranks a verdict on the head. A standing CHANGES_REQUESTED review is blocked whatever a comment says later. With no texts
     configured for a reviewer, any review or comment of theirs is an answer (`commented`), which never hides a verdict
-    given on the same head, nor a blocked one."""
+    given on the same head, nor a blocked one. blocked_head: the block itself speaks about the head (the standing
+    review is of it, or the latest verdict given on it is blocked), not only some answer of a reviewer who blocks."""
     out = []
     for rule in rules["reviewers"]:
-        texts, got, standing = any(rule.get(w) for w in ("blocked", "suggestions", "approved")), [], ("", "")
+        texts, got, standing = any(rule.get(w) for w in ("blocked", "suggestions", "approved")), [], ("", "", False)
         for r in reviews:
             if not same_login(login(r), rule["login"]) or ours(r.get("body")):
                 continue
@@ -388,17 +586,20 @@ def reviewer_states(rules, reviews, comments, head_sha, pushed):
                 v = "suggestions"
             if state == "COMMENTED":
                 v = text_verdict(rule, r.get("body")) or (None if texts else "commented")
+            sha = r.get("commit_id")
+            on_head = sha == head_sha if sha and head_sha else bool(pushed) and when > pushed
             if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                standing = max(standing, (when, state))
+                standing = max(standing, (when, state, on_head))
             if v:
-                sha = r.get("commit_id")
-                got.append((when, v, sha == head_sha if sha and head_sha else bool(pushed) and when > pushed))
+                got.append((when, v, on_head, False))
         for c in comments:
             if same_login(login(c), rule["login"]) and not ours(c.get("body")):
                 when = utc(c.get("updated_at") or c.get("created_at"))
                 v = text_verdict(rule, c.get("body")) or (None if texts else "commented")
                 if v:
-                    got.append((when, v, bool(pushed) and when > pushed))
+                    got.append((when, v, *comment_current(c.get("body"), when, head_sha, pushed)))
+        if any(g[2] for g in got):
+            got = [g for g in got if not g[3]]
         said = [g for g in got if g[1] != "commented"]
         best = max(said, key=lambda g: g[0]) if said else None
         answers = [g for g in got if g[2]]
@@ -408,8 +609,13 @@ def reviewer_states(rules, reviews, comments, head_sha, pushed):
             best = max(answers, key=lambda g: g[0])
         elif not best and got:
             best = max(got, key=lambda g: g[0])
-        when, verdict_, current = best or ("", "", False)
-        out.append({"login": rule["login"], "verdict": verdict_, "when": when, "current": current})
+        when, verdict_, current = best[:3] if best else ("", "", False)
+        blocked_head = verdict_ == "blocked" and current
+        if standing[1] == "CHANGES_REQUESTED":
+            latest = max((g for g in answers if g[1] != "commented"), key=lambda g: g[0], default=None)
+            blocked_head = standing[2] or bool(latest and latest[1] == "blocked")
+        out.append({"login": rule["login"], "verdict": verdict_, "when": when, "current": current,
+                    "blocked_head": blocked_head})
     return out
 
 
@@ -468,9 +674,10 @@ def pr_feedback(cwd, pr, head, ack=None, rules=RULES, pushed=""):
     whatever the review state says; under open_findings `list`, the items of one whose verdict is not blocked go to
     `listed`. reviewers: reviewer_states."""
     since = cutoff(ack)
-    reviews = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/reviews")
-    inline = gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr}/comments")
-    comments = gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr}/comments")
+    (repo, host), number = repo_api(head.get("url")), pr_label(head.get("url") or pr)
+    reviews = gh_list(cwd, f"{repo}/pulls/{number}/reviews", *host)
+    inline = gh_list(cwd, f"{repo}/pulls/{number}/comments", *host)
+    comments = gh_list(cwd, f"{repo}/issues/{number}/comments", *host)
     latest = {}
     for r in sorted(reviews, key=lambda r: utc(r.get("submitted_at"))):
         if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -484,7 +691,16 @@ def pr_feedback(cwd, pr, head, ack=None, rules=RULES, pushed=""):
     if head.get("reviewDecision") == "CHANGES_REQUESTED" and not changes and not stale:
         stale = ["(reviewDecision)"]  # GitHub says so though no review read says who: say it anyway
     items = []
+
+    def approval(x, current):
+        """A configured reviewer's own plain approval of the head: it says the findings are done, it is not a new one."""
+        return rules["open_findings"] == "block" and current and any(
+            same_login(login(x), rule["login"]) and text_verdict(rule, x.get("body")) == "approved"
+            and plain_approval(rule, x.get("body")) for rule in rules["reviewers"])
+
     for r in reviews:
+        if r.get("state") == "COMMENTED" and approval(r, r.get("commit_id") == head.get("headRefOid")):
+            continue
         if r.get("state") in ("COMMENTED", "CHANGES_REQUESTED") and (r.get("body") or "").strip() and not ours(r.get("body")):
             items.append({"kind": f"review ({r['state']})", "author": login(r), "when": utc(r.get("submitted_at")),
                           "where": (r.get("commit_id") or "")[:10], "body": r["body"]})
@@ -494,7 +710,8 @@ def pr_feedback(cwd, pr, head, ack=None, rules=RULES, pushed=""):
             items.append({"kind": "inline comment", "author": login(c), "when": utc(c.get("updated_at") or c.get("created_at")),
                           "where": f"{c.get('path') or '?'}:{line}", "body": c.get("body") or ""})
     for c in comments:
-        if not ours(c.get("body")):
+        when = utc(c.get("updated_at") or c.get("created_at"))
+        if not ours(c.get("body")) and not approval(c, comment_current(c.get("body"), when, head.get("headRefOid"), pushed)[0]):
             items.append({"kind": "comment", "author": login(c), "when": utc(c.get("updated_at") or c.get("created_at")),
                           "where": c.get("html_url") or "", "body": c.get("body") or ""})
     items = sorted((i for i in items if i["when"] > since), key=lambda i: i["when"])
@@ -559,28 +776,98 @@ def merge_ready(head, state):
             and head.get("mergeable") != "CONFLICTING" and (head.get("reviewDecision") or "APPROVED") == "APPROVED")
 
 
-def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=0, rules_file=None):
+def outcome(head, checks, states, merged_by, held, merge_wait, blocked_polls, base_red, reviewer_overdue, reviewer_wait):
+    """What `watch --ready` says of a PR no other line speaks for: ("READY", text), ("BLOCKED", text), ("MERGING", "")
+    while the repo's automation may still merge it, or None (nothing to say yet). Pure: `states` is reviewer_states,
+    `held` how long the PR has been ready and `merge_wait` and `reviewer_wait` are minutes, `blocked_polls` the BLOCKED
+    polls in a row and `base_red` the required checks that fail on the base."""
+    url, status = head.get("url") or "", head.get("mergeStateStatus")
+    if "UNKNOWN" in (status, head.get("mergeable")):  # GitHub is still working it out: a conflict or BEHIND may follow
+        return None
+    if base_red:
+        return "BLOCKED", f"{url}; required checks fail on the base too: {', '.join(base_red)}"
+    if not checks or any(c.get("bucket") not in ("pass", "skipping") for c in checks) \
+            or any(s["current"] and s["verdict"] == "blocked" for s in states):
+        return None
+    late = [s["login"] for s in states if not s["current"]]
+    if late:
+        if not reviewer_overdue:
+            return None
+        return "BLOCKED", f"{url}; {', '.join(late)} has not answered since the last push (waited {reviewer_wait:g} min)"
+    auto, inside = merged_by == "auto", held < merge_wait
+    suggested = [s["login"] for s in states if s["verdict"] == "suggestions"]
+    required = head.get("reviewDecision") == "REVIEW_REQUIRED"
+    blocked = required or status == "BLOCKED"
+    if status == "BLOCKED" and not required and blocked_polls < 2:  # one poll may only be GitHub catching up
+        return ("MERGING", "") if auto and not suggested and inside else None
+    if auto and inside:
+        if not suggested and (not blocked or head.get("autoMergeRequest")):
+            return "MERGING", ""
+        if blocked:
+            return None
+    if blocked:
+        return "READY", f"needs-approval {url}"
+    if suggested:
+        why = f"{', '.join(suggested)} {VERDICT_TEXT['suggestions']}"
+    else:
+        why = "merged by a person" if merged_by == "person" else f"nothing merged it in {merge_wait:g} min"
+    return "READY", f"needs-merge {url}; {why}"
+
+
+def red_on_base(cwd, head, checks, hits, required):
+    """(checks, names): when no check is pending and every red one fails on the PR's base too, with one of them or of
+    the known-red `hits` required, the red ones read as passed, and their names."""
+    red = [c.get("name") for c in checks if c.get("bucket") in ("fail", "cancel")]
+    if not red or any(c.get("bucket") == "pending" for c in checks) or not set(required) & {*red, *hits}:
+        return checks, []
+    slug, base = (PR_SLUG.search(head.get("url") or "") or [None, None])[1], head.get("baseRefName")
+    if not base or any(base_result(cwd, slug, base, name)[0] != "fail" for name in dict.fromkeys(red)):
+        return checks, []
+    return known_red_pass(checks, red)
+
+
+def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=0, rules_file=None, ready=False,
+          merged_by="auto", merge_wait=10):
     rules, pushes, started = read_rules(rules_file), {}, utc(datetime.now(timezone.utc).isoformat())
     end, answered, fails, reported = time.time() + max_s, False, 0, None
     green_since = None  # when the PR began only to wait on a merge (--green-max)
+    stuck, contexts = 0, {}  # polls in a row with a permanent failure; the required checks of each base read
     require, known = required_names(require), read_names(known_red)
+    ready_since, blocked_polls = None, 0  # --ready: since when the PR is ready, and its BLOCKED polls in a row
     while True:
         last = time.time() + poll > end
         read = False  # this poll's answer came whole
+        failure = None  # what this poll could not read
+        unreported, required_red, states, hits = [], [], [], []  # --ready only
         try:
             reported = pr_checks(cwd, pr)
             checks, ignored_red = skip_ignored(with_required(reported, require), rules["ignored_checks"])
+            unpassed = checks  # as reported, for --ready
             checks, base_red = known_red_pass(checks, known)
-            head = pr_view(cwd, pr)
+            head = pr_view(cwd, pr, auto_merge=ready)
+            checks, not_required = excuse_on_base(cwd, head, checks, contexts, require, rules["ignored_checks"])
+            if ready:
+                required = [n for n in dict.fromkeys([*require, *base_contexts(cwd, head, contexts)])
+                            if n not in rules["ignored_checks"]]
+                unreported = [n for n in required if n not in {c.get("name") for c in checks}]
+                # a superseded cancelled entry is not red, listed in --known-red or not (base_red only words the line)
+                known_hits = known_red_pass(excuse_cancelled(unpassed, ())[0], known)[1]
+                checks, hits = red_on_base(cwd, head, checks, known_hits, required)
+                base_red += hits
+                required_red = [n for n in dict.fromkeys(known_hits + hits) if n in required]
             v = verdict(head, checks)
+            if hits and v and v[0] == "BEHIND":
+                v = None  # without --ready this reads RED, and only BLOCKED replaces a RED
             state, answered = waiting(checks), True
             if base_red and state.startswith("green"):
                 state += f"; red on the base too: {', '.join(base_red)}"
             if ignored_red and state.startswith("green"):
                 state += f"; ignored red checks: {', '.join(ignored_red)}"
+            if not_required and state.startswith("green"):
+                state += f"; cancelled, not required: {', '.join(not_required)}"
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             v, state = None, f"pending (gh did not answer: {e})"  # a network blip is not a verdict
-            err, fails = e, fails + 1
+            err, fails, failure = e, fails + 1, e
         else:
             read = True
             ended = v and v[0] in ("MERGED", "CLOSED")
@@ -595,18 +882,22 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
                     if ended:
                         print(f"WARN: reviews not read: {e}")
                     else:  # unread reviews are not green
-                        state = f"pending (reviews not read: {e})"
+                        state, failure = f"pending (reviews not read: {e})", e
                 else:
                     if ended:
                         if open_review(fb):
                             print(f"REVIEW-OPEN: {open_review(fb)}")
                         if fb["reviewers"]:
                             print(f"REVIEWERS: {reviewers_text(fb['reviewers'])}")
+                        blocked = [s["login"] for s in fb["reviewers"] if s["blocked_head"]]
+                        if v[0] == "CLOSED" and blocked:  # a reviewer's gate closed it: the work is not finished
+                            v = "REVIEW", f"CHANGES_REQUESTED by {', '.join(blocked)}; the PR was closed, reopen it after the fix"
                     else:
                         v = review_verdict(fb)
                         if not v and fb["stale"] and state.startswith("green"):
                             state = f"changes-requested by {', '.join(fb['stale'])} (before {fb['cutoff']}); {state}"
-                        late = [s["login"] for s in fb["reviewers"] if not s["current"]]
+                        states = fb["reviewers"]
+                        late = [s["login"] for s in states if not s["current"]]
                         if late and settled and waited(max([pushes.get(sha) or started] + check_times(checks, "completedAt"))) < rules["reviewer_wait_minutes"]:
                             # a slow reviewer: hold what the others said, so one round reads everything
                             state = f"pending review by {', '.join(late)}"
@@ -615,9 +906,29 @@ def watch(cwd, pr, poll, max_s, require=(), ack=None, known_red=None, green_max=
                             state += f"; reviewers: {reviewers_text(fb['reviewers'])}"
                         if fb["listed"] and not state.startswith("pending"):
                             state += f"; open findings, listed only: {len(fb['listed'])} ({by_author(fb['listed'])})"
+        if ready and read and v is None and unreported and not required_red and state.startswith("green"):
+            state = f"pending {', '.join(unreported)}"  # holds READY only: it is not one of the checks
+        # a green state means this poll read the reviews and no review line or pending reviewer stands
+        if ready and read and v is None and state.startswith("green"):
+            late = any(not s["current"] for s in states)
+            if late:
+                ready_since, blocked_polls = None, 0
+            else:
+                ready_since = time.time() if ready_since is None else ready_since
+                blocked_now = head.get("mergeStateStatus") == "BLOCKED" and head.get("mergeable") != "UNKNOWN"
+                blocked_polls = blocked_polls + 1 if blocked_now else 0
+            held = 0 if ready_since is None else (time.time() - ready_since) / 60
+            said = outcome(head, checks, states, merged_by, held, merge_wait, blocked_polls, required_red, late,
+                           rules["reviewer_wait_minutes"])
+            v = said if said and said[0] != "MERGING" else None
+        else:
+            ready_since, blocked_polls = None, 0
         if v:
             print(f"{v[0]}: {v[1]}"); return 0
-        if green_max and v is None and read and merge_ready(head, state):
+        stuck = stuck + 1 if failure and any(c in str(failure) for c in PERMANENT) else 0
+        if stuck >= 3:
+            print(f"ERROR: {failure}"); return 0
+        if green_max and not ready and v is None and read and merge_ready(head, state):
             green_since = green_since or time.time()
             if time.time() - green_since >= green_max:
                 print(f"TIMEOUT: {state}"); return 0
@@ -779,6 +1090,7 @@ def snapshot_one(cwd, pr):
         head = json.loads(gh(cwd, "pr", "view", str(pr), "--json",
                              "state,isDraft,mergeStateStatus,mergeable,reviewDecision,baseRefName,headRefOid,url"))
         checks = pr_checks(cwd, pr) if head.get("state") == "OPEN" else []
+        checks, _ = excuse_on_base(cwd, head, checks, {})
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
         return {"error": str(e) or type(e).__name__}
     count = {b: sum(1 for c in checks if c.get("bucket") == b) for b in ("pass", "fail", "pending", "skipping")}
@@ -1018,24 +1330,26 @@ def ack_until(path, until):
 
 
 def reviews(rule, count, owners):
-    """Approving reviews a rule needs; a code-owner review needs at least one even with a count of 0."""
-    return max(int(rule.get(count) or 0), 1 if rule.get(owners) else 0)
+    """(approving reviews a rule counts, whether it asks for a code owner's)."""
+    return int(rule.get(count) or 0), bool(rule.get(owners))
 
 
 def approvals(cwd, base):
-    need, src, unread = 0, None, None
+    need, src, unread, code_owners = 0, None, None, False
     try:
         for r in json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/rules/branches/{base}") or "[]"):
-            n = reviews(r.get("parameters") or {}, "required_approving_review_count", "require_code_owner_review") \
-                if r.get("type") == "pull_request" else 0
+            n, owned = reviews(r.get("parameters") or {}, "required_approving_review_count", "require_code_owner_review") \
+                if r.get("type") == "pull_request" else (0, False)
+            code_owners = code_owners or owned
             if n > need:
                 need, src = n, "rules"
     except (RuntimeError, ValueError) as e:
         unread = e  # an older GHES, a 403, the network: the protection may still answer
     try:
         prot = json.loads(gh(cwd, "api", f"repos/{{owner}}/{{repo}}/branches/{base}/protection") or "{}")
-        n = reviews(prot.get("required_pull_request_reviews") or {}, "required_approving_review_count",
-                    "require_code_owner_reviews")
+        n, owned = reviews(prot.get("required_pull_request_reviews") or {}, "required_approving_review_count",
+                           "require_code_owner_reviews")
+        code_owners = code_owners or owned
         if n > need:
             need, src = n, "protection"
     except (RuntimeError, ValueError) as e:
@@ -1043,7 +1357,26 @@ def approvals(cwd, base):
             unread = unread or e
     if not need and unread:
         print(f"APPROVALS: UNKNOWN  WHY: {unread}"); return 0
-    print(f"APPROVALS: {need}  FROM: {src}" if need else "APPROVALS: 0")
+    none = "APPROVALS: 0 CODE-OWNER: only for owned paths" if code_owners else "APPROVALS: 0"
+    print(f"APPROVALS: {need}  FROM: {src}" if need else none)
+    return 0
+
+
+def required_command(cwd, base, need):
+    """`REQUIRED: YES|NO|UNKNOWN <why>`: whether the rulesets or the classic protection of `base` require `need`."""
+    repo, found, unread = "repos/{owner}/{repo}", False, None
+    try:
+        found = need in rule_contexts(repo, base, cwd)
+    except UNREAD as e:
+        unread = e
+    try:
+        prot = json.loads(gh(cwd, "api", f"{repo}/branches/{quote(base, safe='/')}/protection") or "{}")
+        rule = prot.get("required_status_checks") or {}
+        found = found or need in [*(rule.get("contexts") or []), *(c.get("context") for c in rule.get("checks") or [])]
+    except UNREAD as e:
+        if "not protected" not in str(e).lower():  # as in approvals
+            unread = unread or e
+    print("REQUIRED: YES" if found else f"REQUIRED: UNKNOWN {unread}" if unread else "REQUIRED: NO")
     return 0
 
 
@@ -1052,6 +1385,10 @@ def main(argv=None):
     sp = p.add_subparsers(dest="cmd", required=True)
     s = sp.add_parser("approvals")
     s.add_argument("--base", required=True)
+    s.add_argument("--repo", default=".")
+    s = sp.add_parser("required")
+    s.add_argument("--base", required=True)
+    s.add_argument("--need", required=True)
     s.add_argument("--repo", default=".")
     s = sp.add_parser("settle")
     s.add_argument("--pr", action="append", required=True)
@@ -1083,14 +1420,24 @@ def main(argv=None):
             s.add_argument("--require", action="append", default=[])
             s.add_argument("--known-red", default=None)
             s.add_argument("--green-max", type=float, default=0)
+            s.add_argument("--ready", action="store_true")
+            s.add_argument("--merged-by", choices=("auto", "person"), default="auto")
+            s.add_argument("--merge-wait", type=float, default=10)
         else:
             s.add_argument("--out", required=True)
             s.add_argument("--lines", type=int, default=80)
             s.add_argument("--artifact", default="ai-review")
     a = p.parse_args(argv)
     try:
+        if a.cmd in ("watch", "collect", "reviewers"):
+            if not a.repo or not Path(a.repo).is_dir():
+                raise ValueError(f"--repo {a.repo} is not a folder; give the checkout's path")
+            if not PR_ARG.fullmatch(a.pr):
+                raise ValueError(f"--pr {a.pr} is not a number, #number or a pull request URL")
         if a.cmd == "approvals":
             return approvals(a.repo, a.base)
+        if a.cmd == "required":
+            return required_command(a.repo, a.base, a.need)
         if a.cmd == "snapshot":
             repos = a.repo or [None]
             if len(repos) not in (1, len(a.pr)):
@@ -1108,7 +1455,8 @@ def main(argv=None):
         if a.cmd == "ack":
             return ack_until(a.file, a.until)
         if a.cmd == "watch":
-            return watch(a.repo, a.pr, a.poll, a.max, a.require, a.ack, a.known_red, a.green_max, a.rules)
+            return watch(a.repo, a.pr, a.poll, a.max, a.require, a.ack, a.known_red, a.green_max, a.rules,
+                         a.ready, a.merged_by, a.merge_wait)
         if a.cmd == "reviewers":
             return reviewers(a.repo, a.pr, a.rules)
         return collect(a.repo, a.pr, a.out, a.lines, a.artifact, a.ack, a.rules)

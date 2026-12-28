@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -19,17 +20,21 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _inproc  # noqa: E402
 import notify_standin
+import state_seed
+import tempo_state  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 CACHE = tempfile.mkdtemp(prefix="tempo-dash-test-")
 os.environ["TEMPO_CACHE"] = CACHE  # before the import: tempo_procs reads it once
 sys.path.insert(0, str(SCRIPTS))
 import tempo_dash  # noqa: E402
+import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
 
 KEYS = {"tag", "task", "dir", "checkout", "mtime", "alive", "state", "agents", "runs", "procs",
-        "waiting_text", "qa_progress", "results", "files", "criteria", "section", "reason", "issues", "pr_live"}
+        "waiting_text", "qa_progress", "results", "files", "criteria", "section", "reason", "issues", "pr_live", "owners"}
 
 
 def tearDownModule():
@@ -37,28 +42,41 @@ def tearDownModule():
 
 
 def script(name, *args, cache, **env):
-    """Run one of the scripts as a subprocess, on a temp cache and with no owning session."""
+    """Run one of the scripts on a temp cache and with no owning session."""
+    e = {**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env}
+    if name == "tempo_state.py":
+        return _inproc.run_main(tempo_state.main, [*map(str, args)], env=e,
+                                patches=((tempo_procs, "HOME_CACHE", Path(cache)),))
     return subprocess.run([sys.executable, str(SCRIPTS / name), *map(str, args)], capture_output=True, text=True,
-                          env={**os.environ, "TEMPO_CACHE": str(cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0", **env})
+                          env=e)
 
 
 def make_task(d, status="RUNNING", **extra):
-    d.mkdir(parents=True)
     state = {"version": 1, "task": d.name, "stage": "BUILD", "status": status, "waiting": None,
              "agents": {}, "children": {}, **extra}
-    (d / "state.json").write_text(json.dumps(state))
+    state_seed.seed_task(d.parent, d.name, state)
     return d
+
+
+def end_with(case, cache):
+    """Register the forced end of the server dash.json names now: a `stop` that the code under test gets wrong ends
+    nothing. Call it right after the command that may have started one."""
+    try:
+        pid = int(json.loads((cache / "dash.json").read_text())["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+
+    def end():
+        if "tempo_dash.py" in (tempo_procs.snapshot().get(pid) or {}).get("command", ""):  # not another's by now
+            tempo_os.kill(pid, force=True)
+    case.addCleanup(end)
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-dash-test-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        reg = tempo_procs.REGISTRY
-        tempo_procs.REGISTRY = self.tmp / "cache" / "tasks"  # an empty registry, whatever the environment holds
-        self.addCleanup(setattr, tempo_procs, "REGISTRY", reg)
-        self.addCleanup(setattr, tempo_procs, "SESSIONS", tempo_procs.SESSIONS)
-        tempo_procs.SESSIONS = self.tmp / "cache" / "sessions"
         tempo_dash.OWNED[0] = 0.0
         self.root = self.tmp / "root"
         self.root.mkdir()
@@ -97,113 +115,39 @@ class Base(unittest.TestCase):
         return {t["task"]: t for t in json.loads(body)["tasks"]}
 
 
+class HomeFolder(Base):
+    def test_a_folder_that_holds_only_the_store_lists_nothing(self):
+        home = self.tmp / "home"
+        (home / ".tempo").mkdir(parents=True)
+        (home / ".tempo" / "tempo.db").write_bytes(b"")
+        bad = []
+        self.assertEqual(tempo_dash.tasks([str(home)], 0, unreadable=bad, registered=False), [])
+        self.assertEqual(bad, [])
+
+
+class ArchivedChildren(Base):
+    def test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent(self):
+        child = self.root / ".tempo" / "archive" / "T-002"
+        parent = make_task(self.root / ".tempo" / "T-001", children={"api": {"folder": str(child)}})
+        make_task(child, status="WAITING-ON-JORGE", waiting="esc-1.md", parent=str(parent))
+        found = tempo_dash.tasks([str(self.root)], 0, registered=False)
+        self.assertEqual([t["task"] for t in found], ["T-001"])
+        self.assertNotEqual(found[0]["section"], "needs")
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs a right")
+    def test_the_same_where_the_tempo_folder_is_a_link(self):
+        (self.root / "data").mkdir()
+        (self.root / ".tempo").symlink_to(self.root / "data")
+        self.test_a_child_in_the_archive_is_not_listed_and_lifts_no_parent()
+
+
 class StateEvents(Base):
-    def test_state_commands_write_events(self):
-        d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"
-
-        def state(*args, code=0):
-            r = script("tempo_state.py", args[0], d, *args[1:], cache=cache)
-            self.assertEqual(r.returncode, code, r.stderr)
-            return r
-
-        state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "Title", "--base-branch", "main",
-              "--base-commit", "abc", "--review-limit", "1")
-        state("agent", "start", "a1", "--label", "builder-wo-01", "--output", ".tempo/T-001/report-01.md",
-              "--prompt", ".tempo/T-001/prompts/builder-wo-01.md")
-        state("agent", "start", "a2", "--label", "scout-CODE", "--output", ".tempo/T-001/explore/CODE.md")
-        state("show")
-        state("tracker")
-        state("log", "TRIAGE", "report-01.md", "PASS")
-        state("bump", "review")
-        (d / "review").mkdir()
-        (d / "review" / "correctness-r1.md").write_text("x")  # round 1 ran: the next bump counts round 2
-        state("bump", "review", code=1)
-        state("bump", "review")  # HELD: the extension round takes the count exit 1 held
-        state("wait", "esc-1.md")
-        self.assertIn("CLEARED: 1 agent(s)", state("set", "--status", "ABORTED").stdout)
-
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
-        self.assertEqual([e["ev"] for e in ev],
-                         ["init", "agent", "agent", "log", "bump", "bump", "bump", "wait", "set"])
-        for e in ev:
-            self.assertEqual(list(e)[0], "at")
-            self.assertRegex(e["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
-            self.assertFalse({"dir", "cmd"} & set(e))
-        self.assertEqual({k: v for k, v in ev[1].items() if k != "at"},
-                         {"ev": "agent", "action": "start", "id": "a1", "label": "builder-wo-01",
-                          "output": ".tempo/T-001/report-01.md", "prompt": ".tempo/T-001/prompts/builder-wo-01.md",
-                          "state": "TRIAGE/RUNNING"})
-        self.assertEqual(ev[0]["task"], "T-001")
-        self.assertEqual({k: v for k, v in ev[3].items() if k != "at"},
-                         {"ev": "log", "stage": "TRIAGE", "artifact": "report-01.md", "result": "PASS",
-                          "closed": ["a1"], "state": "TRIAGE/RUNNING"})
-        self.assertNotIn("closed", ev[4])
-        self.assertEqual(ev[7]["state"], "TRIAGE/WAITING-ON-JORGE")
-        self.assertEqual((ev[8]["closed"], ev[8]["state"]), (["a2"], "TRIAGE/ABORTED"))
-
-        st = json.loads((d / "state.json").read_text())
-        self.assertEqual((st["status"], st["agents"], st["counters"]["review"]), ("ABORTED", {}, 2))  # the HELD bump counts nothing
-        self.assertIn("# Task State: T-001", (d / "state.md").read_text())
-        self.assertEqual([p.name for p in d.iterdir() if p.name.endswith(".tmp")], [])
-
-    def test_the_other_commands_write_events_too(self):
-        d, cache = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "cache"
-
-        def state(*args):
-            r = script("tempo_state.py", args[0], d, *args[1:], cache=cache)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            return r.stdout
-
-        state("init", "--task", "T-001", "--flow", "FEATURE", "--title", "T", "--base-branch", "main", "--base-commit", "abc")
-        for aid, out in (("s1", "explore/A.md"), ("s2", "explore/B.md"), ("r1", "review/correctness-r1.md"),
-                         ("r2", "review/security-r2.md"), ("b1", "report-01.md")):
-            state("agent", "start", aid, "--label", "x-" + aid, "--output", out)
-        inode = (d / "state.json").stat().st_ino
-        state("agent", "done", "b1")
-        self.assertNotEqual((d / "state.json").stat().st_ino, inode)  # replaced, never written in place
-        state("log", "EXPLORE", "context.md", "PASS")
-        state("log", "REVIEW", "findings-r1.md", "PASS")
-        state("wo", "WO-01", "--status", "BUILDING")
-        state("child", "api", "--folder", self.tmp / "child")
-        state("decide", "SCOPE", "--question", "q", "--choice", "c", "--why", "w")
-        state("wait", "esc-1.md")
-        self.assertEqual(state("wait", "--clear"), f"STATE: {d.as_posix()}/state.md  STAGE: TRIAGE  STATUS: RUNNING\n")
-        state("adopt")
-        ev = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()][6:]
-        for e in ev:
-            e.pop("at")
-            e["state"] = e["state"].split("/")[1]
-        self.assertEqual(ev, [
-            {"ev": "agent", "action": "done", "id": "b1", "state": "RUNNING"},
-            {"ev": "log", "stage": "EXPLORE", "artifact": "context.md", "result": "PASS", "closed": ["s1", "s2"],
-             "state": "RUNNING"},
-            {"ev": "log", "stage": "REVIEW", "artifact": "findings-r1.md", "result": "PASS", "closed": ["r1"],
-             "state": "RUNNING"},
-            {"ev": "wo", "wo": "WO-01", "status": "BUILDING", "state": "RUNNING"},
-            {"ev": "child", "repo": "api", "folder": str(self.tmp / "child"), "state": "RUNNING"},
-            {"ev": "decide", "kind": "SCOPE", "question": "q", "choice": "c", "why": "w", "state": "RUNNING"},
-            {"ev": "wait", "file": "esc-1.md", "state": "WAITING-ON-JORGE"},
-            {"ev": "wait", "clear": True, "state": "RUNNING"}])
-
     def test_run_survives_a_missing_task_folder(self):
         gone = self.tmp / "repo" / ".tempo" / "T-404"
         r = script("tempo_run.py", "--task", gone, "--label", "unit", "--", "true", cache=self.tmp / "cache",
                    TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(gone.exists())
-
-    def test_run_writes_a_run_event(self):
-        d = make_task(self.tmp / "repo" / ".tempo" / "T-002")
-        r = script("tempo_run.py", "--task", d, "--label", "unit", "--", "true", cache=self.tmp / "cache",
-                   TMPDIR=str(self.tmp), TEMPO_LOCK_DIR=str(self.tmp / "locks"))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        e, end = map(json.loads, (d / "events.jsonl").read_text().splitlines())
-        self.assertEqual((end["ev"], end["id"], end["exit"]), ("run-end", e["id"], 0))
-        self.assertEqual((e["ev"], e["label"], e["heavy"], Path(e["dir"]).name), ("run", "unit", False, e["id"]))
-        self.assertTrue(Path(e["dir"]).is_absolute() and e["id"].startswith("tempo-run-"))
-        self.serve(self.tmp / "repo")
-        self.assertEqual([(x["id"], x["state"], x["result"][:9]) for x in self.tasks()["T-002"]["runs"]],
-                         [(e["id"], "done", "RUN: unit")])
 
     def test_event_never_raises(self):
         tempo_procs.event(self.tmp / "no-such-folder", ev="x")
@@ -218,19 +162,19 @@ class Api(Base):
         child = make_task(self.tmp / "elsewhere" / "S-1", status="DONE")
         old = make_task(self.root / "repo" / ".tempo" / "T-002", status="DONE")
         parent = make_task(self.root / "repo" / ".tempo" / "T-003", children={"s1": {"folder": str(child)}})
-        (self.root / "repo" / ".tempo" / "broken").mkdir()
-        (self.root / "repo" / ".tempo" / "broken" / "state.json").write_text("{not json")
+        state_seed.break_state(make_task(self.root / "repo" / ".tempo" / "broken"))
         for p in (old, child):
-            os.utime(p / "state.json", (time.time() - 3 * 86400,) * 2)
+            state_seed.set_written(p, time.time() - 3 * 86400)
         self.serve()
 
         status, body, r = self.get("/api/tasks")
         data = json.loads(body)
         self.assertEqual((status, r.getheader("Content-Type"), r.getheader("Cache-Control")),
                          (200, "application/json", "no-store"))
-        self.assertEqual(set(data), {"now", "host", "tasks", "unreadable"})
-        self.assertEqual(data["unreadable"], [{"dir": str(self.root / "repo" / ".tempo" / "broken"),
-                                               "why": "state.json cannot be read as JSON"}])
+        self.assertEqual(set(data), {"now", "host", "tasks", "unreadable", "waiting"})
+        [broken] = data["unreadable"]
+        self.assertEqual(broken["dir"], str(self.root / "repo" / ".tempo" / "broken"))
+        self.assertIn("a stored value cannot be read", broken["why"])
         got = {t["task"]: t for t in data["tasks"]}
         self.assertEqual(set(got), {"T-001", "T-003", "S-1"})  # the old DONE task is out, the child is always in
         for t in got.values():
@@ -238,15 +182,14 @@ class Api(Base):
         t = got["T-003"]
         self.assertEqual((t["dir"], t["checkout"], t["tag"], t["alive"]),
                          (str(parent), "repo", tempo_procs.tag(parent), None))
-        self.assertEqual(t["state"], json.loads((parent / "state.json").read_text()))
+        self.assertEqual(t["state"], tempo_state.read(parent))
         self.assertEqual(set(self.tasks("?hours=0")), {"T-001", "T-002", "T-003", "S-1"})
 
     def test_details_of_a_task(self):
         d = make_task(self.root / ".tempo" / "T-001", waiting="esc-1.md")
         gone = make_task(self.root / ".tempo" / "T-002")
-        (gone / ".claim").write_text(json.dumps({"owner": 1}))  # claimed by a session that is not registered any more
-        tempo_procs.SESSIONS.mkdir(parents=True)
-        (tempo_procs.SESSIONS / f"{os.getpid()}.json").write_text(json.dumps([str(d)]))  # the session that resumed it
+        state_seed.seed_session(999999999, [gone])  # the session that worked on it does not run any more
+        state_seed.seed_session(os.getpid(), [d])  # the session that resumed it
         claude = mock.patch.object(tempo_procs, "is_claude", lambda pid, table: pid == os.getpid())
         claude.start()
         self.addCleanup(claude.stop)
@@ -273,14 +216,14 @@ class Api(Base):
         self.assertEqual(t["results"], {"qa-r1.md": "FAIL", "findings-r1.md": "PASS", "report-01.md": "BLOCKED",
                                         "repro.md": "NOT REPRODUCED"})
         self.assertEqual(t["files"], sorted(["a/b/ok.txt", "esc-1.md", "findings-r1.md", "qa-r1.md", "qa/progress.md",
-                                             "report-01.md", "repro.md", "state.json", "task.md"]))
+                                             "report-01.md", "repro.md", "task.md"]))
 
     def test_procs_never_carry_the_command(self):
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "procs.json").write_text(json.dumps([
+        tempo_procs.save_ledger(d, [
             {"label": "db", "pid": os.getpid(), "pgid": 1, "started_at": 5.0, "log": "/x/db.log", "cwd": "/x",
              "command": "psql postgres://app:hunter2@db/prod", "stop": "docker compose down --secret hunter2"},
-            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}]))
+            {"label": "old", "pid": 1, "started_at": 1.0, "stopped": 2.0, "command": "hunter2"}])
         self.serve()
         status, body, _ = self.get("/api/tasks")
         self.assertNotIn("hunter2", body)
@@ -342,13 +285,13 @@ class Api(Base):
              "started": "2026-11-11 10:00", "ended": None, "model": None}])
 
         at = "2026-11-11T10:0%d:00-03:00"
-        (d / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+        state_seed.set_events(d, [
             {"at": at % 1, "ev": "agent", "action": "start", "id": "n1", "label": "builder", "output": "report-01.md"},
             {"at": at % 2, "ev": "agent", "action": "start", "id": "n2", "label": "rev", "output": "review/c-r1.md"},
             {"at": at % 3, "ev": "agent", "action": "start", "id": "n3", "label": "qa", "output": "qa-r1.md"},
             {"at": at % 4, "ev": "agent", "action": "done", "id": "n1", "state": "BUILD/RUNNING"},
             {"at": at % 5, "ev": "log", "stage": "REVIEW", "artifact": "findings-r1.md", "closed": ["n2"]},
-        ]) + '{"at": "half a li')
+        ])
         got = self.tasks()["T-001"]["agents"]
         self.assertEqual([(a["id"], a["ended"]) for a in got],
                          [("old1", None), ("n1", at % 4), ("n2", at % 5), ("n3", None)])
@@ -361,8 +304,8 @@ class Api(Base):
         meta.mkdir(parents=True)
         (meta / "agent-n1.meta.json").write_text(json.dumps({"model": "sonnet"}))
         d = make_task(self.root / ".tempo" / "T-001")
-        (d / "events.jsonl").write_text(json.dumps(
-            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}) + "\n")
+        state_seed.set_events(d, [
+            {"at": "2026-11-11T10:00:00-03:00", "ev": "agent", "action": "start", "id": "n1", "label": "builder"}])
         self.serve()
         self.assertEqual([a["model"] for a in self.tasks()["T-001"]["agents"] if a["id"] == "n1"], ["sonnet"])
 
@@ -371,7 +314,8 @@ class Api(Base):
         (d / "spec.md").write_bytes("# Spec ✓\n".encode())  # bytes: no CRLF on Windows
         (d / "qa").mkdir()
         (d / "qa" / "progress.md").write_bytes(b"ok\n")
-        (d / "procs.json").write_text('[{"command": "hunter2"}]')
+        tempo_procs.save_ledger(d, [{"command": "hunter2"}])
+        (d / "procs.json").write_text('[{"command": "hunter2"}]')  # an old file beside the rows is never served
         (d / "secret.env").write_text("hunter2")
         outside = self.tmp / "outside.md"
         outside.write_text("hunter2")
@@ -450,7 +394,7 @@ URL = "https://github.com/o/app/pull/{}"
 
 
 def old(path):
-    os.utime(path / "state.json", (time.time() - 3 * 86400,) * 2)
+    state_seed.set_written(path, time.time() - 3 * 86400)
     return path
 
 
@@ -603,7 +547,7 @@ class Visibility(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[:2], ["NEEDS YOU", "  T-1  root  BUILD/WAITING-ON-JORGE  One  -- waiting on you: esc-1.md"])
         body = json.loads(script("tempo_dash.py", "list", "--json", "--lite", "--hours", "0", "--root", self.root, cache=cache).stdout)
-        self.assertEqual(set(body), {"now", "host", "tasks", "unreadable"})
+        self.assertEqual(set(body), {"now", "host", "tasks", "unreadable", "waiting"})
         t = body["tasks"][0]
         self.assertEqual((set(t), t["files"], t["procs"], t["section"]), (KEYS, [], [], "needs"))
         full = json.loads(script("tempo_dash.py", "list", "--json", "--root", self.root, cache=cache).stdout)
@@ -615,8 +559,6 @@ class Visibility(Base):
         other = make_task(self.tmp / "elsewhere" / ".tempo" / "T-1", status="WAITING-ON-JORGE", waiting="esc-1.md",
                           title="there")
         cache = self.tmp / "cache"
-        (cache / "tasks").mkdir(parents=True)
-        (cache / "tasks" / "other.json").write_text(json.dumps({"dir": str(other), "task": "T-1"}))
         dirs = lambda *a: [t["dir"] for t in json.loads(script("tempo_dash.py", "list", "--json", "--hours", "0", *a,
                                                                  "--root", self.root, cache=cache).stdout)["tasks"]]
         self.assertEqual(sorted(dirs()), sorted([str(other), str(self.root / ".tempo" / "T-1")]))
@@ -984,6 +926,26 @@ class Campaigns(Base):
         status, body, _ = self.get("/api/campaigns")
         self.assertEqual((status, json.loads(body)["campaigns"]), (200, []))
 
+    def test_records_that_wait_are_an_error_of_the_body_too(self):
+        self.engine(lambda cid=None, hours=24: campaign_body())
+        waits = tempo_state.NotImported("fleet, 1 old files: run x")
+        with mock.patch.object(tempo_state, "require_import", side_effect=waits):
+            body = tempo_dash.campaigns_body()
+        self.assertEqual(body["campaigns"], [])
+        self.assertIn("NotImported: fleet, 1 old files", body["error"])
+
+    def test_the_page_shows_a_campaign_that_cannot_be_read(self):
+        page = (SCRIPTS / "dashboard.html").read_text(encoding="utf-8")
+        js = page[page.index("<script>") + 8:page.index("if (typeof module !== 'undefined')")]
+        entry = {"id": "av-9", "state": "UNREADABLE", "unreadable": "bad row", "reason": "bad row"}
+        out = run_js(js + "\nvar RESULT = JSON.stringify([renderCampaigns({campaigns: [" + json.dumps(entry) + "]}, [])])")
+        if out is None:
+            self.skipTest("no JavaScript engine (node or osascript)")
+        [html] = json.loads(out)
+        for word in ("av-9", "unreadable", "bad row"):
+            self.assertIn(word, html)
+        self.assertNotIn("undefined", html)
+
     def test_the_text_is_what_tempo_campaign_status_prints(self):
         fake = self.tmp / "tempo_campaign.py"
         fake.write_text("import sys\nprint('CAMPAIGN: av-42  RUNNING  args ' + ' '.join(sys.argv[1:]))\n")
@@ -991,6 +953,90 @@ class Campaigns(Base):
             self.assertEqual(tempo_dash.campaigns_text(6), ("CAMPAIGN: av-42  RUNNING  args status --hours 6", 0))
         with mock.patch.object(tempo_dash, "CAMPAIGN_SCRIPT", self.tmp / "gone.py"):
             self.assertEqual(tempo_dash.campaigns_text(), ("CAMPAIGN: none (tempo_campaign.py is missing)", 0))
+
+
+class Waiting(Base):
+    """`waiting`: what waits on a person, over sessions, fleets and campaigns, and never "nothing" for what it cannot read."""
+
+    def lines(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tempo_dash.main(["waiting"])
+        return code, out.getvalue().splitlines(), err.getvalue()
+
+    def ask(self, name, question, **state):
+        d = make_task(self.root / ".tempo" / name, status="WAITING-ON-JORGE", waiting="esc-1.md",
+                      waiting_since="2026-01-05 10:00", **state)
+        (d / "esc-1.md").write_text(f"# Q\n\n## 1 Question\n{question}\n")
+        return d
+
+    def worker(self, key, d, **rec):
+        state_seed.seed_record("fleet", key, {
+            "key": key, "repo": str(self.root), "cwd": str(self.root), "request": "x", "flow": "feature", "backend": "headless",
+            "status": "WAITING", "reason": "", "created": 1.0, "runs": [], "task_dir": str(d), "task": d.name, **rec})
+
+    def campaign(self, d, state="RUNNING", **node):
+        import tempo_campaign as c
+        plan = {"version": 1, "id": "camp-1", "title": "Demo", "repo": str(self.root), "source": {"kind": "pasted", "ref": None},
+                "backend": None, "edges": [],
+                "nodes": [{"id": "A", "key": "DEMO-1", "ticket": None, "title": "x", "flow": "feature", "lane": "S",
+                           "heavy": False, "request": "x", "decided": [], "questions": []}]}
+        settings = c.merge_settings({})
+        rec = c.new_record(plan, str(self.root / "plan.json"), str(self.root), settings, 3, c.analyze(plan, settings))
+        rec["state"] = state
+        rec["nodes"]["A"].update({"status": "WAITING", "wait_kind": "question", "stage": "SPEC", "question": str(d / "esc-1.md"),
+                                  "task": "DEMO-1", "task_dir": str(d), **node})
+        c._save(rec)
+
+    def test_nothing_waits(self):
+        make_task(self.root / ".tempo" / "T-1")
+        self.assertEqual(self.lines()[:2], (0, ["WAITS: nothing waits on you"]))
+
+    def test_each_wait_is_listed_once_with_its_answer_command(self):
+        d = self.ask("DEMO-1", "Which export format?", fleet="DEMO-1")
+        self.campaign(d)
+        self.worker("DEMO-1", d)  # the campaign's own worker: the campaign lists it
+        self.worker("DEMO-2", self.ask("DEMO-2", "Blue or green?", fleet="DEMO-2"),
+                    not_taken="answer not taken: it names no colour")
+        stuck = make_task(self.root / ".tempo" / "DEMO-3", fleet="DEMO-3")
+        self.worker("DEMO-3", stuck, status="STALLED", reason="its process ended")
+        self.ask("T-4", "Keep it?")
+        code, lines, _ = self.lines()
+        self.assertEqual((code, len(lines)), (0, 4), lines)
+        for part, answer in (("campaign camp-1/A", "/tempo:campaign answer camp-1 A <answer>"), ("fleet DEMO-2", "/tempo:fleet answer DEMO-2 <answer>"),
+                             ("fleet DEMO-3", "/tempo:fleet resume DEMO-3"), ("root/T-4", "/tempo:resume T-4 <answer>")):
+            [line] = [x for x in lines if x.startswith(f"WAITS: {part}  ")]
+            self.assertIn(f"answer: {answer}  (in {self.root})", line)
+        self.assertIn("Which export format?", "\n".join(lines))
+        self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
+        self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
+
+    def test_what_the_campaign_moves_on_by_itself_or_you_stopped_does_not_wait(self):
+        import tempo_campaign as c
+        d = make_task(self.root / ".tempo" / "DEMO-1", fleet="DEMO-1")
+        self.worker("DEMO-1", d, status="STALLED", reason="usage limit: five_hour")
+        self.campaign(d, status="STALLED", reason="usage limit: five_hour")
+        self.assertEqual(len(self.lines()[1]), 1)
+        with mock.patch.object(c, "campaign_resumes", return_value=True):
+            self.assertEqual(self.lines()[1], ["WAITS: nothing waits on you"])
+        self.campaign(d, "STOPPED", status="FAILED", reason="boom", ended_at=time.time())
+        self.assertNotIn("campaign camp-1", " ".join(self.lines()[1]))
+
+    def test_a_question_cannot_send_codes_to_the_terminal(self):
+        self.ask("T-4", "Keep \x1b[2J it?")
+        self.assertIn("Keep ?[2J it?", self.lines()[1][0])
+
+    def test_what_cannot_be_read_never_reads_as_nothing(self):
+        self.worker("DEMO-2", make_task(self.root / ".tempo" / "DEMO-2"))
+        state_seed.break_record("fleet", "DEMO-2")
+        code, lines, _ = self.lines()
+        self.assertEqual((code, lines[0]), (0, "WAITS: unknown, not everything could be read"))
+        self.assertTrue(lines[1].startswith("UNREADABLE: fleet DEMO-2"), lines)
+        for f in (self.tmp / "cache").glob("tempo.db*"):
+            f.write_bytes(b"no database" * 100)
+        r = script("tempo_dash.py", "waiting", cache=self.tmp / "cache")
+        self.assertEqual((r.returncode, r.stdout), (5, ""), r.stderr)
+        self.assertIn("REFUSED", r.stderr)
 
 
 class PageCampaigns(unittest.TestCase):
@@ -1092,7 +1138,10 @@ class StartStop(Base):
             port = s.getsockname()[1]
 
         def dash(*args, **env):
-            return script("tempo_dash.py", *args, cache=cache, **env)
+            r = script("tempo_dash.py", *args, cache=cache, **env)
+            if args[0] == "start":
+                end_with(self, cache)
+            return r
 
         self.addCleanup(dash, "stop")
         self.assertEqual(dash("status").stdout, "DASH: not running\n")
@@ -1124,6 +1173,348 @@ class StartStop(Base):
         self.assertFalse((self.tmp / "cache" / "dash.json").exists())
 
 
+class Owners(Base):
+    """`owners`: the pids of the live Claude sessions that registered a task."""
+
+    def claude(self, *pids):
+        patch = mock.patch.object(tempo_procs, "is_claude", lambda pid, table: pid in pids)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_live_claude_sessions_that_registered_the_task(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        other = make_task(self.root / ".tempo" / "T-002")
+        nobody = make_task(self.root / ".tempo" / "T-003")
+        mine, parent, plain, ended = os.getpid(), os.getppid(), 1, 999999999
+        state_seed.seed_session(mine, [d, other, d])  # a folder named twice
+        state_seed.seed_session(parent, [d])
+        state_seed.seed_session(plain, [d, nobody])  # runs, but is no Claude session
+        state_seed.seed_session(ended, [nobody])
+        sessions = self.tmp / "cache" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / "4242.json").write_text("{not a list")  # an older TEMPO's, broken: nothing waits for it
+        self.claude(mine, parent, ended)
+        self.serve()
+        got = self.tasks()
+        self.assertEqual({t: got[t]["owners"] for t in got},
+                         {"T-001": sorted([mine, parent]), "T-002": [mine], "T-003": []})
+        self.assertEqual({t: got[t]["alive"] for t in got}, {"T-001": True, "T-002": True, "T-003": False})
+
+    def test_a_session_that_registers_after_a_look_is_in_the_next_one(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        self.claude(os.getpid())
+        self.serve()
+        self.assertEqual(self.tasks()["T-001"]["owners"], [])
+        state_seed.seed_session(os.getpid(), [d])
+        self.assertEqual(self.tasks()["T-001"]["owners"], [os.getpid()])
+
+    def test_a_task_whose_session_ended_is_said_to_have_none(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        state_seed.seed_session(os.getpid(), [d])
+        start = tempo_state.sessions()[0]["start"]
+        tempo_state.end_session(os.getpid(), start)
+        self.claude(os.getpid())
+        self.serve()
+        t = self.tasks()["T-001"]
+        self.assertEqual((t["owners"], t["alive"]), ([], False))
+
+    def test_no_session_gives_an_empty_list(self):
+        make_task(self.root / ".tempo" / "T-001")
+        self.serve()
+        t = self.tasks()["T-001"]
+        self.assertEqual((t["owners"], t["alive"]), ([], None))
+
+    @unittest.skipIf(sys.platform == "win32", "needs a process that can be named claude")
+    def test_list_lite_prints_them(self):
+        d, cache = make_task(self.root / ".tempo" / "T-001"), self.tmp / "cache"
+        session = subprocess.Popen([str(self.tmp / "claude"), "60"], executable=shutil.which("sleep"))
+        self.addCleanup(session.wait)
+        self.addCleanup(session.kill)
+        state_seed.seed_session(session.pid, [d], cache=cache)
+        r = script("tempo_dash.py", "list", "--json", "--lite", "--root", self.root, "--only-roots", cache=cache)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["tasks"][0]["owners"], [session.pid])
+
+
+class StoreEnv(Base):
+    def test_the_server_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        with mock.patch.dict(os.environ, {**kept, "TEMPO_TAG": "abc", "TEMPO_OWNER": "4"}), \
+                mock.patch.object(tempo_dash, "RECORD", self.tmp / "cache" / "dash.json"), \
+                mock.patch.object(tempo_dash, "answers", return_value=False), \
+                mock.patch.object(tempo_dash.tempo_os, "spawn") as spawn, \
+                contextlib.redirect_stderr(io.StringIO()):
+            spawn.return_value.poll.return_value = 1
+            self.assertEqual(tempo_dash.start(4399, []), 1)
+        args, env = spawn.call_args[0][0], spawn.call_args[1]["env"]
+        self.assertEqual(args[0], sys.executable)
+        self.assertEqual({k: env.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
+
+    def test_the_campaign_lines_start_no_import(self):
+        with mock.patch.object(tempo_dash.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            tempo_dash.campaigns_text(0)
+        self.assertEqual(run.call_args[1]["env"]["TEMPO_NO_IMPORT"], "1")
+
+
+class Unreadable(Base):
+    def test_a_state_that_cannot_be_read_is_named(self):
+        d = make_task(self.root / ".tempo" / "T-001")
+        state_seed.break_state(d)
+        self.serve()
+        data = json.loads(self.get("/api/tasks")[1])
+        self.assertEqual((data["tasks"], [u["dir"] for u in data["unreadable"]]), ([], [str(d)]))
+        self.assertIn("a stored value cannot be read", data["unreadable"][0]["why"])
+
+    def test_a_failed_process_listing_leaves_the_list_readable(self):
+        good = make_task(self.root / ".tempo" / "T-001")
+        broken = make_task(self.root / ".tempo" / "T-002")
+        state_seed.break_state(broken)
+        out = io.StringIO()
+        with mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table")), \
+                contextlib.redirect_stdout(out):
+            code = tempo_dash.main(["list", "--root", str(self.root), "--only-roots"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"UNREADABLE: {good}  (RuntimeError: no process table)", out.getvalue())
+        self.assertIn(f"UNREADABLE: {broken}  (a stored value cannot be read", out.getvalue())
+
+    def test_a_task_is_read_while_another_process_writes(self):
+        make_task(self.root / ".tempo" / "T-001")
+        with tempo_state._backend().write():
+            body = tempo_dash.tasks_body([str(self.root)], 0, registered=False)
+        self.assertEqual(([t["task"] for t in body["tasks"]], body["unreadable"]), (["T-001"], []))
+
+
+class Serving(unittest.TestCase):
+    """Which recorded command line is a dashboard server."""
+
+    def serving(self, command, port=4321):
+        with mock.patch.object(tempo_os, "WINDOWS", True), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={7: {"command": command}}):
+            return tempo_dash.serving({"pid": 7, "port": port})
+
+    def test_the_printed_line_is_matched_as_text(self):
+        yes = ["python3 /x/tempo_dash.py serve --port 4321", "python3 /x/tempo_dash.py --port 4321 serve",
+               "python3.12 /x/tempo_dash.py serve --root /r --port 4321", "python3 /x/tempo_dash.py --port=4321 serve",
+               "/usr/bin/python3 /Users/a b/tempo_dash.py serve --port 4321 --root /my repos/x",
+               "/lib/Python.app/Contents/MacOS/Python /x/tempo_dash.py serve --port 4321",
+               r'''"C:\Program Files\Py 3\python.exe" "C:\a b\tempo_dash.py" serve --port "4321" --root "C:\my r"''',
+               "python3 /x/tempo_dash.py serve --port 4321 --root /d/Repos -hosting",
+               "python3 /x/tempo_dash.py --root=/d/my repos serve --port 4321",
+               "python3 /x/tempo_dash.py serve --root /d/a -- b --port 4321",
+               "python3 /x/tempo_dash.py --po 4321 serve", "python3 /x/tempo_dash.py serve --port 4321 --root /a --port 1"]
+        no = ["vim /x/tempo_dash.py", "tail -f /x/tempo_dash.py serve", "pgrep -f tempo_dash.py serve --port 4321",
+              "python3 /x/tempo_dash.py list --port 4321", "python3 /x/tempo_dash.py list --port 4321 --root /a serve b",
+              "python3 /x/tempo_dash.py start --port 4321 --root /a serve b",
+              "python3 /x/tempo_dash.py --root=/a/serve/b list --port 4321",
+              "python3 /x/victim_tempo_dash.py serve --port 4321", "python3 /x/tempo_dash.py.bak serve --port 4321",
+              "python3 /x/tempo_dash.py serve --port 4322", "python3 /x/tempo_dash.py serve --port 43210",
+              "python3 /x/tempo_dash.py serve", "python3 /x/tempo_dash.py serve --port x", ""]
+        for command in yes:
+            with self.subTest(command):
+                self.assertTrue(self.serving(command))
+        for command in no:
+            with self.subTest(command):
+                self.assertFalse(self.serving(command))
+        self.assertTrue(self.serving("python3 /x/tempo_dash.py serve", port=4310))  # the port it names none of
+        self.assertTrue(self.serving("python3 /x/tempo_dash.py serve --root /a --port 1/x", port=4310))
+
+
+class OldServer(Base):
+    """`start` replaces a server of another plugin version or script path."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.tmp / "cache"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.addCleanup(self.dash, "stop")
+
+    def env(self):
+        return {**os.environ, "TEMPO_CACHE": str(self.cache), "TEMPO_OWNER": "0", "TEMPO_NOTIFY": "0"}
+
+    def dash(self, *args, scripts=SCRIPTS):
+        r = subprocess.run([sys.executable, str(scripts / "tempo_dash.py"), *map(str, args)], capture_output=True,
+                           text=True, env=self.env())
+        if args[0] == "start":
+            end_with(self, self.cache)
+        return r
+
+    def serve_by_hand(self, *args, scripts=SCRIPTS):
+        """A server of this test run by `serve`, once it has recorded itself and answers."""
+        p = subprocess.Popen([sys.executable, str(scripts / "tempo_dash.py"), *map(str, args)],
+                             stdout=subprocess.PIPE, text=True, env=self.env())
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        self.assertTrue(p.stdout.readline().startswith("DASH: "))  # printed once it listens and has its record
+        return p
+
+    def copy(self):
+        """The scripts of this plugin at another path."""
+        plugin = self.tmp / "old" / "plugin"
+        for part in ("skills/orchestrator/scripts", ".claude-plugin"):
+            shutil.copytree(SCRIPTS.parents[2] / part, plugin / part, ignore=shutil.ignore_patterns("__pycache__"))
+        return plugin / "skills" / "orchestrator" / "scripts"
+
+    def known(self, p):
+        """status, start and stop take the server `p` for the running one."""
+        line = f"DASH: http://127.0.0.1:{self.port}/\n"
+        self.assertEqual(self.dash("status").stdout, line)
+        r = self.dash("start", "--port", self.port)
+        self.assertEqual((r.returncode, r.stdout), (0, line), r.stderr)
+        self.assertIsNone(p.poll())
+        self.assertEqual(json.loads((self.cache / "dash.json").read_text())["pid"], p.pid)
+        self.assertEqual(self.dash("stop").stdout, "DASH: stopped\n")
+        self.assertEqual(p.wait(10), -signal.SIGTERM if sys.platform != "win32" else 1)
+
+    def test_a_server_run_by_serve_is_known(self):
+        for argv in (["serve", "--root", self.root, "--port", self.port], [f"--port={self.port}", "serve"]):
+            with self.subTest(argv):
+                self.known(self.serve_by_hand(*argv))
+
+    def test_a_start_with_a_root_that_looks_like_an_option(self):
+        root = self.tmp / "Repos -hosting"
+        root.mkdir()
+        line = f"DASH: http://127.0.0.1:{self.port}/\n"
+
+        def start():
+            r = self.dash("start", "--port", self.port, "--root", root)
+            self.assertEqual((r.returncode, r.stdout), (0, line), r.stderr)
+            return json.loads((self.cache / "dash.json").read_text())
+
+        start()
+        self.assertEqual(self.dash("status").stdout, line)
+        self.assertEqual(self.dash("stop").stdout, "DASH: stopped\n")
+        old = self.start(scripts=self.copy())
+        new = start()
+        self.assertEqual(new["script"], str(SCRIPTS.resolve() / "tempo_dash.py"))
+        self.assertNotEqual(new["pid"], old["pid"])
+        self.assertTrue(self.ended(old["pid"]))
+
+    def test_a_server_of_another_path_run_by_serve_is_replaced(self):
+        p = self.serve_by_hand("serve", "--root", self.root, "--port", self.port, scripts=self.copy())
+        new = self.start()
+        self.assertEqual(new["script"], str(SCRIPTS.resolve() / "tempo_dash.py"))
+        self.assertNotEqual(new["pid"], p.pid)
+        p.wait(10)
+
+    def start(self, **kw):
+        r = self.dash("start", "--port", self.port, "--root", self.root, **kw)
+        self.assertEqual((r.returncode, r.stdout), (0, f"DASH: http://127.0.0.1:{self.port}/\n"), r.stderr)
+        return json.loads((self.cache / "dash.json").read_text())
+
+    def ended(self, pid):
+        for _ in range(100):
+            if not tempo_procs.alive(pid):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_the_record_names_the_script_and_the_version(self):
+        rec = self.start()
+        manifest = json.loads((SCRIPTS.parents[2] / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual((rec["script"], rec["version"]),
+                         (str(SCRIPTS.resolve() / "tempo_dash.py"), manifest["version"]))
+        self.assertEqual(self.start()["pid"], rec["pid"])  # its own server is left running
+
+    def test_a_server_of_another_path_is_replaced(self):
+        old = self.start(scripts=self.copy())
+        new = self.start()
+        self.assertEqual(new["script"], str(SCRIPTS.resolve() / "tempo_dash.py"))
+        self.assertNotEqual(new["pid"], old["pid"])
+        self.assertTrue(self.ended(old["pid"]))
+
+    def test_a_record_of_another_version_or_without_one_is_replaced(self):
+        for change in ({"version": "0.0.1"}, {"version": None, "script": None}):  # None: as 0.53.1 wrote it
+            with self.subTest(change):
+                old = self.start()
+                rec = {k: v for k, v in {**old, **change}.items() if v is not None}
+                (self.cache / "dash.json").write_text(json.dumps(rec))
+                new = self.start()
+                self.assertNotEqual(new["pid"], old["pid"])
+                self.assertTrue(self.ended(old["pid"]))
+
+    def test_an_old_server_on_another_port_is_stopped_too(self):
+        old = self.start()
+        (self.cache / "dash.json").write_text(json.dumps({**old, "version": "0.0.1"}))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.assertNotEqual(self.start()["pid"], old["pid"])
+        self.assertTrue(self.ended(old["pid"]))
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX signals")
+class NothingElseIsStopped(Base):
+    """`start` and `stop` signal only a `tempo_dash.py serve` on the recorded port while that port answers."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.tmp / "cache"
+        self.cache.mkdir()
+        self.addCleanup(self.dash, "stop")
+
+    dash, env = OldServer.dash, OldServer.env
+
+    def port_of(self, held):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        if held:  # another program answers there
+            s.listen(64)
+            self.addCleanup(s.close)
+            return s.getsockname()[1]
+        with s:
+            return s.getsockname()[1]
+
+    def process(self, code, *argv):
+        """A process of this test whose command line ends with argv; it has printed once, so it is set up."""
+        p = subprocess.Popen([sys.executable, "-c", code + "; print(flush=True); time.sleep(60)", *map(str, argv)],
+                             stdout=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        p.stdout.readline()
+        return p
+
+    def record(self, pid, port):
+        (self.cache / "dash.json").write_text(json.dumps({"pid": pid, "port": port, "roots": []}))
+
+    def cases(self, port):
+        script = self.tmp / "tempo_dash.py"
+        return {"an editor": [script], "tail -f": ["tail", "-f", script], "list": [script, "list", "--json"],
+                "a server of another port": [script, "serve", "--port", port + 1],
+                "a longer port": [script, "serve", "--port", f"{port}0"]}
+
+    def test_start_leaves_a_server_command_whose_port_does_not_answer(self):
+        port = self.port_of(held=False)
+        p = self.process("import time", self.tmp / "tempo_dash.py", "serve", "--port", port)
+        self.record(p.pid, port)
+        self.assertEqual(self.dash("start", "--port", port).returncode, 0)
+        self.assertIsNone(p.poll())
+
+    def test_one_that_ignores_the_first_signal_beside_a_foreign_port_holder_survives(self):
+        port = self.port_of(held=True)
+        p = self.process("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                         self.tmp / "tempo_dash.py")
+        self.record(p.pid, port)
+        r = self.dash("start", "--port", port)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIsNone(p.poll())
+
+    def test_stop_and_status_leave_it_too(self):
+        port = self.port_of(held=True)
+        for name, argv in self.cases(port).items():
+            with self.subTest(name):
+                p = self.process("import time", *argv)
+                self.record(p.pid, port)
+                self.assertEqual(self.dash("status").stdout, "DASH: not running\n")
+                self.assertEqual(self.dash("stop").stdout, "DASH: not running\n")
+                self.assertIsNone(p.poll())
+                self.assertFalse((self.cache / "dash.json").exists())
+
 class PageWithAStubEngine(unittest.TestCase):
     """GH-216: the notifier QA puts tests/notify_standin.py's recording `osascript` stub first on PATH, with no node.
     The stub prints nothing and exits 0, so it is no JavaScript engine: the page tests skip, they do not error."""
@@ -1147,6 +1538,24 @@ class PageWithAStubEngine(unittest.TestCase):
         errors = [f"{t.id()}: {tb.strip().splitlines()[-1]}" for t, tb in result.errors + result.failures]
         self.assertEqual(errors, [], "page tests errored instead of skipping with a stub osascript and no node")
         self.assertEqual(len(result.skipped), 4)
+
+
+class NotUtf8(Base):
+    def test_a_byte_that_is_not_utf8_in_its_command_does_not_hide_it(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            self.check(s.getsockname()[1])
+
+    def check(self, port):
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "tempo_dash.py", "serve", "--port",
+                              str(port), "caf\udce9"], stdin=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        rec = {"pid": p.pid, "port": port}
+        record = self.tmp / "dash.json"
+        record.write_text(json.dumps(rec))
+        with mock.patch.object(tempo_dash, "RECORD", record):
+            self.assertEqual(tempo_dash.recorded(), rec)
 
 
 if __name__ == "__main__":

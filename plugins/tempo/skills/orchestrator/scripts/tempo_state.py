@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""TEMPO task state: the only writer of .tempo/<task-id>/state.json and state.md.
+"""TEMPO task state: the only access to the control state of a task.
 
-state.json is the source of truth. state.md is rendered from it after every
-change, in the layout of the state template, for Jorge and /tempo:resume.
-Every command that changes state also appends one line to events.jsonl, the history tempo_dash.py shows.
-A command holds a lock on <task-dir>/.state.lock from its read to its write, so parallel commands never lose a change.
+The state lives in the store (tempo_db.py); `show` renders it in the layout of the state template. No state.json,
+state.md or events.jsonl is written. A command first imports the old files that wait; `watch`, `db` and a call with
+the private option `--no-import` do not, and old files not imported yet make those exit 4 with NOT IMPORTED.
+Every command that changes state also adds one event, the history tempo_dash.py shows.
+A command changes a task in one transaction of the store, so parallel commands never lose a change. What is slow (git,
+`ps`, config and `gh` calls) is read before it, and read again when the task changed meanwhile.
 Times come from this machine's clock, never from the caller.
 
 Usage: tempo_state.py <command> <task-dir> [args]
@@ -20,7 +22,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
             [--review-extensions N] [--autopilot] [--ci-limit N] [--explain]
             [--pr-base B] [--draft] [--from ID]
                                                  (--pr-base: this run's PR base (`--base`, orchestrator 1.0.5), shown
-                                                  in state.md §1; unset, SHIP uses the config's pr.base. --draft: the
+                                                  by `show` in §1; unset, SHIP uses the config's pr.base. --draft: the
                                                   PR opens as a draft and the task never enters CI-WAIT (1.0.6); refused on
                                                   a WORKSPACE flow or with --parent.
                                                   --from: the investigation task this one builds on (1.0.8).
@@ -47,11 +49,14 @@ Usage: tempo_state.py <command> <task-dir> [args]
              the ticket sync `start` ran: `tempo_config.py sync start --task <dir>` records it, see `synced`.
              Refused while the config says the request's ticket syncs on start and none is recorded. Orchestrator
              1.9.1)
+            (--stage QA, and `log --to QA`, are refused while a review lens the task owes never ran in a FULL round, or
+             code of the task branch changed after the newest reviewed head: `reviews` without the order checks. An
+             accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
                                                  (ends the task as DROPPED, keeping its stage: the drop record `dropped`
-                                                  in state.json, the wait and next action cleared, OPEN follow-ups
+                                                  in the state, the wait and next action cleared, OPEN follow-ups
                                                   DROPPED, a full teardown. Refused with `REFUSED: <reason>` and nothing
                                                   written when there is no --why, the task is DONE or DROPPED, --expect
                                                   differs from its status, or a live Claude session other than the
@@ -59,7 +64,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   running`. `set --status RUNNING` revives it; `set --status DROPPED`
                                                   is refused)
   pr        <dir> add URL [--base B] [--checkout DIR] [--depends-on URL]... | merged URL | closed URL | list
-                                                 (the task's pull requests, in one repo or several: `state.json` `prs`,
+                                                 (the task's pull requests, in one repo or several: `prs`,
                                                   each with repo, number, base branch, the local checkout the CI script
                                                   runs in, depends_on (PRs that must merge first) and state OPEN, MERGED
                                                   or CLOSED. `set --pr URL` still records the main PR, the first entry,
@@ -74,17 +79,20 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   that became ready. Writes nothing when nothing changed. /tempo:cleanup)
   followup  <dir> add --text T [--after URL]... | done F-n | drop F-n --why TEXT | list [--ready]
                                                  (work that waits on a PR merging, such as moving a dependency pin:
-                                                  `followups` in state.json, shown in state.md §1. `set --stage DONE`
+                                                  `followups`, shown by `show` in §1. `set --stage DONE`
                                                   and `--status DONE` are refused while one is OPEN, unless
                                                   --leave-open comes with it: the task ends with it named)
   synced    <dir> start|pr|merged [--result TEXT]
                                                  (record that the ticket sync for the event ran, with what it
-                                                  printed. tempo_config.py sync --task runs it; shown in state.md §1)
-  watch     <dir> --file F [--agent ID] [--idle S] [--poll S]
-                                                 (wait on a background agent: prints STALL when F, events.jsonl and
+                                                  printed. tempo_config.py sync --task runs it; shown by `show` in §1)
+  watch     <dir> --file F [--agent ID] [--idle S] [--poll S] [--grace S]
+                                                 (wait on a background agent: prints STALL when F, the task's events and
                                                   every tempo_run run of the task were quiet --idle seconds (default
                                                   900), GONE when F is deleted, DONE when `agent done` took ID off the
-                                                  in-flight list; then exits 0. Never stops anything)
+                                                  in-flight list; exits 0 at a STALL, and --grace seconds (default 60) after the
+                                                  last DONE or GONE. While the task waits on Jorge it holds these lines and
+                                                  its exit. It exits without a word once the task has ended or the Claude
+                                                  process that started it is gone. Never stops anything)
   decide    <dir> KIND --question Q --choice C --why W [--from FILE] [--not-a-source WHY]
             [--instead-of OTHER --if-wrong COST]
                                                  (record a decision autopilot accepted; writes decisions.md.
@@ -105,7 +113,9 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   check 3, QA, with H the head's tree; check 4, the repro guard, with
                                                   H the head's test source hash (its blob when the guard fell back to it); check 6, the reviews, with H the head
                                                   commit. A later audit passes that check at that hash only, so a
-                                                  new head is checked again)
+                                                  new head is checked again; check 6 also passes a head
+                                                  that differs from the accepted one in docs only, or not
+                                                  at all (a fold))
   decide    <dir> SMALL-ASK --from "3.12 check 6" --accept-audit 6 --hash H --question Q --choice C --why W
             [--repo R] [--order-check]
                                                  (autopilot accepts check 6 at head H, orchestrator 4.5.2: it re-runs
@@ -124,7 +134,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   review/<lens>-<round>.md exists and an `agent start` wrote it
                                                   under an agent id this machine's subagent metadata knows, or
                                                   knew: `agent start|done` and `reviews --record` keep each id the
-                                                  metadata names in state.json `agents_seen`, so a review outlives
+                                                  metadata names in `agents_seen`, so a review outlives
                                                   Claude Code's cleanup of old sessions.
                                                   --order-check: M and L tasks that are not pattern tasks also owe
                                                   review/order-NN.md per order. Prints MISSING: and UNREVIEWED:
@@ -140,15 +150,15 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   a check-6 accept of H in this folder, in each --accepts folder, or
                                                   in the workspace parent its --parent names (a workspace AUDIT
                                                   records accepts on the parent, orchestrator 6.8). Read-only
-                                                  unless --record, which keeps the result in state.json
-                                                  `review_audit` (the dashboard's chip) and events.jsonl)
+                                                  unless --record, which keeps the result with the task
+                                                  (`review_audit`, the dashboard's chip) and as an event)
   log       <dir> STAGE ARTIFACT PASS|FAIL|BLOCKED [--to STAGE] [--next TEXT]
                                                   (--to and --next move the stage and set the next step in the same
                                                    write, so a crash never leaves the log without its next step;
                                                    --to DONE is refused: `set` ends a task.
                                                    logging findings-rN.md raises the review count to N (a FAIL
                                                    whose every HIGH or MEDIUM not left open is INTRODUCED BY a fix
-                                                   still counts, and is kept in `review_fix_only`, which state.md
+                                                   still counts, and is kept in `review_fix_only`, which `show`
                                                    §4 and the LIMIT and HARD STOP lines report apart), and
                                                    qa-rN.md under QA or CI-WAIT (qa-joint-rN.md under JOINT-QA) the QA count; a QA
                                                    or joint QA FAIL past the limit prints the line `bump` prints, and exit 0;
@@ -159,7 +169,7 @@ Usage: tempo_state.py <command> <task-dir> [args]
   bump      <dir> review|qa|reissue|ci [--hold] [--next TEXT]
                                                   (exit 1: past the limit, raise LOOP-LIMIT;
                                                    exit 2: past limit + extensions, HARD STOP; a plain review bump
-                                                   refused there gives the count back, so `review-limit <old + 1>`
+                                                   refused there gives the count back, so `review-limit <count + 1>`
                                                    gives exactly one more round. --next sets the next step in the
                                                    same write when the round counts, {n} replaced by the new count
                                                    (a CI round: no crash gap between the count and its next step).
@@ -187,9 +197,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                  TEMPO WAITING: <task> <stage> <task dir>/<ESC-FILE>).
                                                  A new wait sets waiting_since and wait_kind (--kind question|external|pause;
                                                  else external for pr.md at CI-WAIT, else question) and starts tempo_notify.py
-                                                 alert, detached; --clear removes them and notified_via, and starts close
+                                                 alert, detached; --clear removes them and notified_via, and starts close.
+                                                 --refused WHY: the answer does not count: the same question is asked again
+                                                 as a new wait of the same kind, and WHY goes to Jorge with it
   notified  <dir> --seq N --step S --channel C --result R
-                                                 (tempo_notify.py's record of one send: notified_via and events.jsonl; prints
+                                                 (tempo_notify.py's record of one send: notified_via and an event; prints
                                                  `stale` and records nothing when the task no longer waits on seq N)
   wait      <dir>                              (print that line again for the open wait, changing nothing: a reminder
                                                  repeats it. Exit 1 when the task waits on nothing)
@@ -217,27 +229,47 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   worker and when it is newer)
             (under a fleet worker whose record carries a pause, `init`, `log`, `set`, `agent`, `wo`, `bump` and
              `child` print a last line `PAUSE: ...`, unless the task ended or waits on Jorge. Orchestrator 2.5.1)
-  tracker   <dir>                              (refresh children from their state.json, write tracker.md)
+  tracker   <dir>                              (refresh children from their state, write tracker.md)
   show      <dir> [--json]
-  adopt     <dir>                              (build state.json from a hand-written state.md)
 Exit 0 ok, 1 error, 3 claim: the folder exists.
 """
 import argparse
+import contextlib
 import datetime as dt
+import difflib
+import errno
+import io
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import urllib.parse
+import uuid
+from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # run as a command: `import tempo_state` elsewhere means this module, not a second copy
+    sys.modules.setdefault("tempo_state", sys.modules[__name__])
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
+import tempo_db  # noqa: E402
+from tempo_db import shown  # noqa: E402,F401 - for the scripts that may not import tempo_db
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_python  # noqa: E402
 import tempo_ticket  # noqa: E402
+from tempo_db import NotImported, StoreError, utc_text  # noqa: E402,F401  (callers get them from here)
+
+if __name__ == "__main__":  # tempo_import imports this module by name: it must get this one, not a second copy
+    sys.modules.setdefault("tempo_state", sys.modules[__name__])
 
 
 def teardown(d, services_only):
@@ -336,7 +368,7 @@ def pr_entry(url, base=None, checkout=None, depends_on=(), state="OPEN"):
 
 
 def migrate(s):
-    """A state.json written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
+    """A state written before several PRs per task: `pr` becomes the first entry of `prs`; `pr` stays the main PR's URL."""
     if "prs" not in s:
         s["prs"] = [{**pr_entry(s["pr"], base=s.get("base_branch")), "main": True}] if isinstance(s.get("pr"), str) and s["pr"] else []
     if s["prs"] and not any(e.get("main") for e in s["prs"]) and s.get("pr"):  # a list written before the main flag
@@ -371,32 +403,33 @@ PAUSE_LINE_AFTER = ("init", "log", "set", "agent", "wo", "bump", "child")  # the
 
 def top_folder(d, st):
     """The folder of the top task above this one, following `parent` (itself with none). A relative `parent` is read
-    as given, else from the child's repo root; a parent whose state cannot be read is the top. None on a loop."""
+    as given, else from the child's repo root; a parent that is no task is the top. None on a loop."""
     cur = Path(d).resolve()
     seen = {cur}
     while st.get("parent"):
         par = Path(st["parent"])
         cands = [par] if par.is_absolute() else [par, cur.parent.parent / par]
-        cur = next((c for c in cands if (c / "state.json").is_file()), par).resolve()
+        cur = next((c for c in cands if is_task(c)), par).resolve()
         if cur in seen:
             return None
         seen.add(cur)
-        try:
-            st = json.loads((cur / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        st = read(cur)
+        if st is None:
             break
     return cur
 
 
-def own_record(d, st):
-    """(key, record) of this task's fleet record, else None. The key is state.json `fleet` (`init` writes it); the
+def own_record(d, st, strict=False):
+    """(key, record) of this task's fleet record, else None. The key is the state's `fleet` (`init` writes it); the
     record counts only when it is this task's (a child's: its top task's), so an old task or a test run never reads
-    another worker's record. Any error reads as none."""
+    another worker's record. Any error reads as none; `strict`: a store that cannot be read raises."""
     try:
         key = st.get("fleet")
         if not key:
             return None
-        rec = json.loads((tempo_procs.HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8"))
+        rec = record("fleet", key)
+        if rec is None:
+            return None
         own = top_folder(d, st)
         if own is None:
             return None
@@ -405,13 +438,17 @@ def own_record(d, st):
         else:
             mine = own.parent == (Path(rec["cwd"]) / ".tempo").resolve()
         return (key, rec) if mine else None
+    except StoreError:
+        if strict:
+            raise
+        return None
     except Exception:
         return None
 
 
-def pause_request(d, st):
+def pause_request(d, st, strict=False):
     """(key, pause, record) when this task's fleet record asks it to pause, else None."""
-    got = own_record(d, st)
+    got = own_record(d, st, strict)
     return (got[0], got[1]["pause"], got[1]) if got and got[1].get("pause") else None
 
 
@@ -433,22 +470,27 @@ def print_pause_line(d, st):
               f"their results and the Next action, then run `pause {parks_in(d, st).as_posix()}` (orchestrator 2.5.1)")
 
 
+def archived(folder):
+    """Whether `folder`, as it is given or as it resolves, lies in a .tempo/archive/: a link may lead into one or, as a
+    linked `.tempo` does, out of it. A walk over a task's children leaves such a child out: it was put
+    away. Its parent's link follows it there, so `read` still finds it."""
+    return any((".tempo", "archive") in zip(parts, parts[1:-1])
+               for parts in (Path(os.path.abspath(folder)).parts, Path(folder).resolve().parts))
+
+
 def live_children(st, path="", seen=None):
     """(name by path as `a/S-1`, folder, state or None) of each child at every level that is not dropped, nor under
     a dropped one; a folder is listed once."""
     seen = set() if seen is None else seen
     out = []
     for name, c in (st.get("children") or {}).items():
-        if c.get("dropped") or not c.get("folder"):
+        if c.get("dropped") or not c.get("folder") or archived(c["folder"]):
             continue
         folder = Path(c["folder"]).resolve()
         if folder in seen:
             continue
         seen.add(folder)
-        try:
-            cs = json.loads((Path(c["folder"]) / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cs = None
+        cs = read(c["folder"])
         out.append((path + name, c["folder"], cs))
         if cs:
             out += live_children(cs, f"{path}{name}/", seen)
@@ -485,30 +527,32 @@ def pause_refusal(d, st):
     return None
 
 
-def pause_task(d, st, lock):
+def pause_task(d, st):
     why = pause_refusal(d, st)
     if why:
         print(f"tempo_state: pause refused: {why}", file=sys.stderr)
         return 1
-    import tempo_fleet
-    req, parked = pause_request(d, st), None
-    if req:  # read again under the record's lock: a `resume` that withdraws it takes the same lock
-        with tempo_fleet.Locked(req[0]):
-            parked = pause_request(d, st)
-            if parked:
-                # forget the last wake: after an answer the task parks for the same id again, and the supervisor
-                # would take this park as already woken
-                rec = tempo_fleet.load(req[0])
-                rec["woke_pause"] = None
-                tempo_fleet._save(rec)
-                st["paused"] = {"pause": parked[1].get("at"), "at": now(), "by": parked[1].get("by")}
-                save(d, st)
+    # the request and the top folder are resolved before the transaction: reading them may run git
+    req, parked = pause_request(d, st, strict=True), {}
+    if req:
+        def forget_wake(rec):  # read again in the write: a `resume` may have withdrawn the pause
+            if not rec.get("pause"):
+                return False
+            # forget the last wake: after an answer the task parks for the same id again, and the supervisor
+            # would take this park as already woken
+            rec.update(woke_pause=None, updated=time.time())
+            parked.update(rec["pause"])
+
+        def mark(s):
+            change_record("fleet", req[0], forget_wake)
+            if not parked:
+                return False
+            s["paused"] = {"pause": parked.get("at"), "at": now(), "by": parked.get("by")}
+
+        st = _changed(d, mark, {"ev": "pause", "state": f"{st['stage']}/{st['status']}"}, number=st.number)
     if not parked:
         print(f"NOT PAUSED: the pause was withdrawn; go on. Next action: {st['next']}")
         return 0
-    tempo_procs.event(d, ev="pause", state=f"{st['stage']}/{st['status']}")
-    if lock:
-        lock.close()  # a teardown can take 90 s: never under the lock
     for folder in [d] + [Path(f) for _, f, _ in live_children(st)]:  # a services stop skips RUNNING children
         teardown(folder, services_only=True)
     print(f"PAUSED: {d.as_posix()}  asked by {asked_by(st['paused']['by'])}. Write one line and end your turn")
@@ -516,18 +560,16 @@ def pause_task(d, st, lock):
 
 
 def clear_pause(d, st):
-    mark = st.pop("paused", None)
+    mark = st.get("paused")
     # every resume runs this, parked or not, so the fleet's message is taken off; a child's never touches the record
-    own, kept = None if st.get("parent") else own_record(d, st), False
+    own, kept = None if st.get("parent") else own_record(d, st, strict=True), False
     if own:
         import tempo_fleet
         kept = tempo_fleet.on_clear(own[0], mark.get("pause") if mark else None)
     if mark:
-        save(d, st)
-        tempo_procs.event(d, ev="pause", clear=True, state=f"{st['stage']}/{st['status']}")
-        print(f"STATE: {d.as_posix()}/state.md  pause mark cleared")
-    else:
-        print(f"STATE: {d.as_posix()}/state.md  nothing to clear")
+        st = _changed(d, lambda s: s.pop("paused", None),
+                      {"ev": "pause", "clear": True, "state": f"{st['stage']}/{st['status']}"})
+    print(f"{state_line(d, st)}  {'pause mark cleared' if mark else 'nothing to clear'}")
     if kept:
         print(f"STATE: the pause stays, since a fleet message brought this turn; `tempo_fleet.py resume {own[0]}` "
               f"lifts it")
@@ -535,25 +577,28 @@ def clear_pause(d, st):
     return 0
 
 
+def state_line(d, st):
+    """The line a command prints after a change."""
+    return f"STATE: {d.as_posix()}  STAGE: {st['stage']}  STATUS: {st['status']}"
+
+
 def load(d):
-    p = Path(d) / "state.json"
-    if not p.is_file():
-        sys.exit(f"tempo_state: {p} not found. Run `init`, or `adopt` for a task started before v0.3.0.")
-    return migrate(json.loads(p.read_text(encoding="utf-8")))
+    st = read(d)
+    if st is None:
+        sys.exit(f"tempo_state: {Path(d)} is not a task. Run `init`.")
+    return migrate(st)
 
 
-def save(d, s):
-    d = Path(d)
-    if s.get("status") in ENDED:
-        s.pop("paused", None)
-    for name, text in (("state.json", json.dumps(s, indent=2, ensure_ascii=False) + "\n"), ("state.md", render(s))):
-        tmp = d / f".{name}.{os.getpid()}.tmp"
-        tmp.write_text(text, encoding="utf-8")
-        tempo_os.replace(tmp, d / name)  # the dashboard reads both while a task runs: never a half-written file
+def _changed(d, fn, event=None, number=None):
+    """`change` for a command: its write counts also when nothing differs, and a folder that lost its task ends it."""
+    new = change(d, fn, event=event, number=number, written=True)
+    if new is None:
+        raise StoreError(f"{d}: it holds no task any more")
+    return new
 
 
 def shown_pr(s):
-    """The PR state.md names first: the main one, else the first listed (PRs added before any `set --pr`)."""
+    """The PR `show` names first: the main one, else the first listed (PRs added before any `set --pr`)."""
     return s.get("pr") or next((e["url"] for e in s.get("prs", [])), None)
 
 
@@ -571,7 +616,7 @@ def render(s):
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
          f"{' · Autopilot: ON' if s.get('autopilot') else ''}{' · Critical' if s.get('critical') else ''}"
          f"{' · Pattern' if s.get('pattern') else ''}{' · Explain: PENDING' if s.get('explain') else ''} · Owner: orchestrator",
-         "Rendered by tempo_state.py from state.json. Do not edit.", ""]
+         "Rendered by tempo_state.py. Do not edit.", ""]
 
     def section(n, title, items):
         L.append(f"## {n} {title}")
@@ -616,17 +661,21 @@ def render(s):
     return "\n".join(L).rstrip() + "\n"
 
 
+def sync_due(d, st, target, mode):
+    """Whether moving to `target` asks the config if the ticket's start sync is due: a call of another process."""
+    return not (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
+                or st["stage"] == "DONE" or "start" in (st.get("synced") or {})
+                or Path(d).resolve().parent.name != ".tempo")
+
+
 def start_sync_missing(d, st, target, mode):
     """The refusal when a task with no parent moves from a stage before the build into BUILD, SLICES or REPOS
     while its ticket's start sync is due and not recorded (orchestrator 1.9.1); else None. A task coming back
     from DONE or a later stage is not checked: it built before, and a start sync now would move its ticket back."""
-    if (target not in START_STAGES or st.get("parent") or mode != "FULL" or st["stage"] in BUILT_STAGES
-            or st["stage"] == "DONE" or "start" in (st.get("synced") or {})):
+    if not sync_due(d, st, target, mode):
         return None
     d = Path(d).resolve()
     root = d.parent.parent  # the task folder is <repo or workspace>/.tempo/<task-id>
-    if d.parent.name != ".tempo":
-        return None
     try:
         out = tempo_procs.cfg(root, "sync", "start", "--text", st["title"], "--check")
     except Exception as e:  # no config tool here, or a config that does not resolve: the sync could not run either
@@ -673,7 +722,7 @@ def child_time(v):
 
 def render_decisions(s):
     L = [f"# Autopilot decisions: {s['task']}",
-         "Rendered by tempo_state.py from state.json. Do not edit. Each line is a stop TEMPO answered with its own",
+         "Rendered by tempo_state.py. Do not edit. Each line is a stop TEMPO answered with its own",
          "recommendation instead of asking Jorge. Review them at the pull request.", "",
          "## 1 Decisions"]
     L.extend(f"- D-{n} | {e['at']} | {e['kind']} | {e['question']} | Chose: {e['choice']}"
@@ -696,18 +745,13 @@ ACCEPT_HASH = {"3": "tree", "4": "blob", "6": "head"}  # what an accepted AUDIT 
 
 
 def tracker(d, s):
-    rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state.json. Do not edit.", "",
+    """Write tracker.md from the children of `s`, read inside the change of the parent, so that an older reading never
+    overwrites a newer one."""
+    rows = ["# Tracker " + s["task"], "", f"Generated {now()} by tempo_state.py from each child's state. Do not edit.", "",
             "| Repo or slice | Stage | Status | Pull request | Next action |", "|---|---|---|---|---|"]
     for repo, ch in s["children"].items():
-        f = Path(ch["folder"] or "") / "state.json"
-        if not ch["folder"]:
-            cs = None  # dropped before it was registered
-        elif f.is_file():
-            cs = json.loads(f.read_text(encoding="utf-8"))
-        elif (Path(ch["folder"]) / "state.md").is_file():
-            cs = adopt(ch["folder"])  # task from before 0.3.0: read its state.md, write nothing
-        else:
-            cs = None
+        folder = ch["folder"]  # no folder: dropped before it was registered
+        cs = read_stored(folder) if folder else None
         if cs:
             ends = [e[-4] for e in cs.get("log", []) if len(e) == 5]
             ch.update(stage=cs["stage"], status=cs["status"], pr=cs.get("pr"), next=cs.get("next"),
@@ -716,15 +760,17 @@ def tracker(d, s):
     (Path(d) / "tracker.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-def adopt(d):
-    text = (Path(d) / "state.md").read_text(encoding="utf-8")
+def adopted(text, name, at):
+    """The state of a state.md written before 0.3.0, of the task folder `name`. `at` stands for a time it does not
+    give."""
     def grab(pat, default=None):
         m = re.search(pat, text, re.M)
         return m.group(1).strip() if m else default
-    s = new_state(task=grab(r"^TASK STATE\s+(\S+)", Path(d).name), flow=grab(r"^FLOW:\s*(\S+)", "FEATURE"),
+    s = new_state(task=grab(r"^TASK STATE\s+(\S+)", name), flow=grab(r"^FLOW:\s*(\S+)", "FEATURE"),
                   title=grab(r"^1\.1\s+(.*?)\.?$", "Task"), base_branch=grab(r"Base branch:\s*(\S+) at", "NIL"),
                   base_commit=grab(r"Base branch:\s*\S+ at\s*([0-9a-f]+)", "NIL"))
-    s["started"] = grab(r"Started:\s*(.*?)\.?$", now())
+    s["started"] = grab(r"Started:\s*(.*?)\.?$", at)
+    s["stage_since"] = at
     s["lane"] = grab(r"LANE:\s*(\S+)")
     s["stage"] = grab(r"Current:\s*([A-Z-]+)", "TRIAGE")
     s["status"] = grab(r"Status:\s*([A-Z-]+)", "RUNNING")
@@ -761,64 +807,84 @@ def new_state(task, flow, title, base_branch, base_commit, task_branch=None, mod
 
 
 def activity(d, path):
-    """The newest mtime among the agent's output file, the task's events.jsonl and its runs; now while a run is live."""
-    times = [os.path.getmtime(path)]
-    ev = Path(d) / "events.jsonl"
-    if ev.is_file():
-        times.append(ev.stat().st_mtime)
-        for line in ev.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("ev") != "run" or not e.get("dir"):
-                continue
-            run = Path(e["dir"])
-            try:
-                opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue  # a run folder the OS cleaned up long ago
-            if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
-                return time.time()  # a test run may print nothing for many minutes
-            if opts.get("log") and os.path.exists(opts["log"]):
-                times.append(os.path.getmtime(opts["log"]))
+    """The newest mtime among the agent's output file, the task's state and events and its runs; now while a run is
+    live, and while the store cannot be read, which says nothing about the agent."""
+    try:
+        times, seen = [os.path.getmtime(path), touched(d)], events(d)
+    except StoreError:
+        return time.time()
+    for e in seen:
+        if e.get("ev") != "run" or not e.get("dir"):
+            continue
+        run = Path(e["dir"])
+        try:
+            opts = json.loads((run / "opts.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # a run folder the OS cleaned up long ago
+        if not (run / "result.txt").exists() and tempo_os.alive(opts.get("pid")):
+            return time.time()  # a test run may print nothing for many minutes
+        if opts.get("log") and os.path.exists(opts["log"]):
+            times.append(os.path.getmtime(opts["log"]))
     return max(times)
 
 
-def watch(d, items, idle, poll):
-    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended."""
-    start, seen, left = time.time(), set(), list(items)
+def watch(d, items, idle, poll, grace=60):
+    """Watch one or more (live output file, agent id or None) until one stalls or every one has ended, then `grace`
+    seconds more. While the task waits on Jorge it prints nothing and does not end: its exit wakes the session, which
+    would write over the question. It ends without a word once the task has ended or its Claude process is gone."""
+    start, seen, left, held, ended = time.time(), set(), list(items), [], 0
+    owner = tempo_procs.find_owner()
+    owner = owner if tempo_os.alive(owner) else 0  # an inherited mark can name a process that ended long ago
     while True:
+        if owner and not tempo_os.alive(owner):
+            return 0
         try:
-            flight = json.loads((Path(d) / "state.json").read_text(encoding="utf-8")).get("agents", {})
-        except (OSError, ValueError):
-            flight = None  # unreadable for a moment: nobody is done
-        waits = []
+            st, asked = read(d), False
+        except StoreError:
+            st, asked = None, True  # a question may be open
+        if st is not None:
+            if st.get("status") in ENDED:
+                return 0
+            asked = st.get("status") == "WAITING-ON-JORGE"
+        flight = None if st is None else st.get("agents", {})  # unreadable for a moment: nobody is done
+        waits, looked = [], time.time()  # one look for all: of items as quiet as each other the first listed stalls
         for item in list(left):
             path, agent = item
             if agent and flight is not None:  # done once the state took the id it saw in flight off the list
                 if agent in flight:
                     seen.add(agent)
                 elif agent in seen:
-                    print(f"DONE: {path}", flush=True)
+                    held.append(f"DONE: {path}")
                     left.remove(item)
+                    ended = looked
                     continue
             try:
                 last = max(activity(d, path), start)
             except FileNotFoundError:  # only the output file's getmtime raises it
-                print(f"GONE: {path}", flush=True)
+                held.append(f"GONE: {path}")
                 left.remove(item)
+                ended = looked
                 continue
-            quiet = time.time() - last
+            quiet = looked - last
+            if quiet >= idle and asked:
+                waits.append(poll)
+                continue
             if quiet >= idle:
+                if held:
+                    print("\n".join(held))
                 print(f"STALL: {path} unchanged for {int(quiet)}s and no test run active")
                 rest = [p for p, _ in left if p != path]
                 if rest:
                     print(f"UNWATCHED: {' '.join(rest)}  (start a new watcher for them)")
                 return 0
             waits.append(idle - quiet)
+        if held and not asked:
+            print("\n".join(held), flush=True)
+            held = []
         if not left:
-            return 0
+            if not asked and looked - ended >= grace:
+                return 0
+            waits.append(poll if asked else grace - (looked - ended))
         time.sleep(min(poll, max(0.1, min(waits))))
 
 
@@ -970,6 +1036,70 @@ SUBAGENTS = os.environ.get("TEMPO_SUBAGENTS") or str(
     Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects")
 
 
+# A guard process that Claude Code ended at its time limit: the call ran with no check, and only the transcript says so
+# (an entry whose attachment has the type hook_cancelled, timedOut and the hook's command).
+GUARD_COMMAND = re.compile(r"hooks[/\\]guard_(?:bash|write|push|spawn)\.py")
+
+
+def unchecked_calls(session):
+    """How many tool calls of the Claude Code session `session` ran with a TEMPO guard cancelled for taking too long, by
+    its transcript and those of its subagents. What cannot be read, or has another form, counts as none."""
+    projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    calls = set()
+    for path in (*projects.glob(f"*/{session}.jsonl"), *projects.glob(f"*/{session}/subagents/**/*.jsonl")):
+        try:
+            with open(path, "rb") as f:
+                for line in f:
+                    if b'"hook_cancelled"' not in line:  # a transcript holds tens of MB: parse only what may count
+                        continue
+                    try:
+                        a = json.loads(line)["attachment"]
+                        if a["type"] == "hook_cancelled" and a["timedOut"] is True and GUARD_COMMAND.search(a["command"]):
+                            calls.add(a["toolUseID"])
+                    except (ValueError, KeyError, TypeError):
+                        pass
+        except OSError:
+            pass
+    return len(calls)
+
+
+def say_guards_off():
+    """Once per session, one line on stderr when commands or edits of it ran unchecked. It never fails the command it
+    follows."""
+    try:
+        session = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            return
+        mark = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo") / "guards-off" / session
+        if mark.exists():
+            return
+        count = unchecked_calls(session)
+        if not count:
+            return
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        print(f"GUARDS OFF: {count} {'command or edit' if count == 1 else 'commands or edits'} of this session ran "
+              "unchecked, because a TEMPO guard took longer than its time limit and Claude Code ran the call without it.",
+              file=sys.stderr)
+    except Exception:
+        pass
+
+
+def note_runs(d):
+    """Record the task's agent runs, and print their total once it is DONE. It never fails the command it follows, and
+    stops reading after a second (three at the end); the next look goes on from there."""
+    try:
+        import tempo_usage  # inside: it imports this module
+        with short_waits():
+            status = load(d)["status"]
+            tempo_usage.look(d, 3.0 if status in ENDED else 1.0)
+            if status == "DONE":
+                for task in tempo_usage.totals(d):
+                    print(tempo_usage.total_line(task))
+    except Exception as e:
+        print(f"RUNS: not recorded, the next look does it: {tempo_db.shown(str(e))}", file=sys.stderr)
+
+
 def section(text, n):
     """The body of the `## <n> ...` section of a document, or ''."""
     m = re.search(rf"^##\s+{n}\s+.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
@@ -995,7 +1125,7 @@ def owed_full(d, st):
 def known_agent(aid, cache={}):
     """True when the subagent metadata Claude Code keeps on this machine names this agent id; None when this machine
     keeps none at all (nothing to check against). Claude Code deletes old sessions' transcripts and metadata (about
-    30 days by default), so an id this check saw once is kept in state.json `agents_seen` (remember_agents) and
+    30 days by default), so an id this check saw once is kept in `agents_seen` (remember_agents) and
     counts as known after the cleanup."""
     if "all" not in cache:
         import glob
@@ -1006,7 +1136,7 @@ def known_agent(aid, cache={}):
 
 
 def remember_agents(st, ids):
-    """Keep in state.json `agents_seen` each id the subagent metadata names now (agent start and done, and
+    """Keep in `agents_seen` each id the subagent metadata names now (agent start and done, and
     `reviews --record`): the audit trusts the record once the metadata is cleaned up. An older reviewer event's id
     carries its lens after a space (`<agent id> <lens>`): the agent id is its first word, as the metadata names it."""
     seen = set(st.get("agents_seen") or [])
@@ -1019,15 +1149,7 @@ def remember_agents(st, ids):
 def started_agents(d):
     """Every agent id an `agent start` event of the task names."""
     out = []
-    try:
-        lines = (Path(d) / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return out
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start" and e.get("id"):
             out.append(str(e["id"]))
     return out
@@ -1035,7 +1157,7 @@ def started_agents(d):
 
 def git(repo, *args):
     import subprocess
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="surrogateescape")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -1227,10 +1349,12 @@ def accept_sources(d, st, extra=()):
         cands += [par] if par.is_absolute() else [par, Path(d).resolve().parent.parent / par]
     for c in cands:
         try:
-            if c.resolve() in seen or not (c / "state.json").is_file():
+            if c.resolve() in seen or not is_task(c):
                 continue
-            other = json.loads((c / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            other = read(c)
+        except OSError:
+            continue
+        if other is None:
             continue
         if c not in [Path(x) for x in extra] and other.get("flow") != "WORKSPACE":
             continue  # only a workspace parent's accepts count by the --parent link (a split parent ships itself)
@@ -1257,6 +1381,67 @@ def review_name(e):
     return name if re.match(r"^(?:(?:correctness|security|spec)-(?:r|ci|qa)\d+|order-\d+)$", name) else None
 
 
+def no_bars(repo, paths):
+    """Whether `bars` prints NONE for a change of these paths. None when tempo_config.py could not say, which counts
+    as code."""
+    try:
+        return tempo_procs.cfg(repo, "bars", "--paths", *paths).startswith("BARS: NONE")
+    except Exception:
+        return None
+
+
+def same_code(repo, accepted, head):
+    """Whether H holds the code of the accepted commit: that commit, or one that differs from it in nothing or only in
+    what `bars` calls no code (the SHIP fold rewrites the commits and keeps the tree; the docs delivery adds docs)."""
+    if head.startswith(accepted):
+        return True
+    full = commit_of(repo, accepted)
+    paths = changed_paths(repo, full, head) if full else None
+    return paths is not None and (not paths or bool(no_bars(repo, paths)))
+
+
+def changed_paths(repo, a, b):
+    """The paths that differ between two commits, as git holds them (no quoting, a rename as both its names); None when
+    git cannot say."""
+    out = git(repo, "diff", "--name-only", "--no-renames", "-z", a, b)
+    return None if out is None else [p for p in out.split("\0") if p]
+
+
+def entry(repo, ref, path):
+    """The mode and blob of a path at a commit, '' when it is not there."""
+    return git(repo, "ls-tree", "--full-tree", ref, "--", path) or ""
+
+
+def same_change(repo, rbase, rhead, now_base, head, path):
+    """Whether the task's change to `path`, which differs between the reviewed head and H, is the one the round
+    reviewed, on another base: the same mode change and the same lines, merged onto the new base as they were."""
+    b_old, old, b_new, new = (entry(repo, r, path) for r in (rbase, rhead, now_base, head))
+    if b_old == b_new:
+        return False  # the base did not touch it, so the task did
+
+    def mode(e):
+        return e.split(" ")[0]
+
+    def blob(e):  # `<mode> <type> <id>\t<path>`
+        return e.split("\t")[0].split(" ")[-1]
+
+    if mode(new) != (mode(b_new) if mode(old) == mode(b_old) else mode(old)):
+        return False
+    was = changes(repo, rbase, rhead, path)
+    if was != changes(repo, now_base, head, path):
+        return False
+    merged = carried(repo, rbase, rhead, now_base, head, path)
+    if was:
+        return merged is not False
+    # no lines (a binary file, an empty one, a mode alone): the task changed no content, or git merges it to H's
+    return bool(merged) or (blob(old) == blob(b_old) and blob(new) == blob(b_new))
+
+
+def commit_of(repo, ref):
+    """The full hash of the commit `ref` names in `repo`, or ''."""
+    return (git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
+
+
 def review_audit(d, st, head, repo, order_check, accepts_from=()):
     """(result, missing, unreviewed, notes, classes). result is OK, FAIL or ACCEPTED; classes maps each unreviewed
     path to (BOOKKEEPING|ADDS-ONLY|REWRITES, why), resolution_class."""
@@ -1268,15 +1453,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
     if not full_head:
         sys.exit(f"tempo_state: reviews: {head} is not a commit in {repo}")
     starts = {}  # output path suffix review/<name>.md -> agent ids that wrote it
-    try:
-        lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for x in lines:
-        try:
-            e = json.loads(x)
-        except ValueError:
-            continue
+    for e in events(d):
         if e.get("ev") == "agent" and e.get("action") == "start":
             name = review_name(e)
             if name:
@@ -1365,10 +1542,7 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
         def ancestor(a, b):
             return git(repo, "merge-base", "--is-ancestor", a, b) is not None
 
-        def commit(ref):
-            return (git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
-
-        now_base = commit(st.get("base_commit")) if st.get("base_commit") not in (None, "", "NIL") else ""
+        now_base = commit_of(repo, st.get("base_commit")) if st.get("base_commit") not in (None, "", "NIL") else ""
         on_line = [(i, x) for i, x in enumerate(heads) if ancestor(x[2], full_head)]
         if on_line:  # the closest reviewed ancestor of H; a tie goes to the newest round
             def distance(ix):
@@ -1380,24 +1554,26 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             # whose `set --base-commit` never ran), so a file the base alone changed is never the task's.
             bb = str(st.get("base_branch") or "")
             for ref in ([f"origin/{bb}", bb] if bb and bb != "NIL" else []):
-                mb = (git(repo, "merge-base", full_head, ref) or "").strip() if commit(ref) else ""
+                mb = (git(repo, "merge-base", full_head, ref) or "").strip() if commit_of(repo, ref) else ""
                 if mb and mb != full_head and (not now_base or (mb != now_base and ancestor(now_base, mb))):
                     now_base = mb
             # The round's own base is where its head left the base line, whatever its Diff line names.
             if now_base:
                 rbase = (git(repo, "merge-base", rhead, now_base) or "").strip() or rbase
         now_base = now_base or rbase
-        paths = [p for p in (git(repo, "diff", "--name-only", rhead, full_head) or "").splitlines() if p]
-        moved = [p for p in paths if not (rbase and changes(repo, rbase, rhead, p) == changes(repo, now_base, full_head, p)
-                                          and carried(repo, rbase, rhead, now_base, full_head, p) is not False)]
-        code = [p for p in moved if not NO_CODE.search(p)]
-        if code:
-            try:
-                bars = tempo_procs.cfg(repo, "bars", "--paths", *code)
-                if bars.startswith("BARS: NONE"):
-                    code = []
-            except Exception:
-                notes.append("doc-only test by file type only (tempo_config.py bars did not run)")
+        paths = changed_paths(repo, rhead, full_head) or []
+        moved = [p for p in paths if not (rbase and same_change(repo, rbase, rhead, now_base, full_head, p))]
+        code = moved
+        if moved:
+            none = no_bars(repo, moved)
+            if none:
+                code = []
+            elif none is None:
+                code = [p for p in moved if not NO_CODE.search(p)]
+                if code:
+                    notes.append("doc-only test by file type only (tempo_config.py bars did not run)")
+            else:  # by name a text file may be docs or not (requirements.txt): `bars` says which
+                code = [p for p in moved if not (NO_CODE.search(p) and no_bars(repo, [p]))]
         ci = sorted(int(m.group(1)) for f in d.glob("findings-ci-*.md") if (m := re.match(r"^findings-ci-(\d+)\.md$", f.name)))
         if code and ci:  # a CI round reviews only a fix diff that touches production code (orchestrator 3.12.1 step 5)
             skipped = [p for p in code if NOT_PRODUCTION.search(p)]
@@ -1405,14 +1581,22 @@ def review_audit(d, st, head, repo, order_check, accepts_from=()):
             if skipped:
                 notes.append(f"not production code, changed in CI rounds ({', '.join(f'ci{n}' for n in ci)}) that owe no review: {' '.join(skipped)}")
         if code:
-            unreviewed = code
+            shown = {p: p.encode("utf-8", "replace").decode("utf-8") for p in code}  # a name that is not UTF-8
+            unreviewed = list(shown.values())
             notes.append(f"newest reviewed head: {rhead[:12]} ({tag})")
-            classes = {p: resolution_class(repo, p, rbase, rhead, now_base, full_head) for p in code}
+            if on_line:
+                try:
+                    since = (git(repo, "log", "--format=%H", f"{rhead}..{full_head}", "--", *code) or "").split()
+                except OSError:  # more paths than a Windows command line takes: the files are named, the commits not
+                    since = []
+                if since:
+                    notes.append(f"unreviewed commits: {' '.join(c[:12] for c in since)}")
+            classes = {shown[p]: resolution_class(repo, p, rbase, rhead, now_base, full_head) for p in code}
     result = "FAIL" if missing or unreviewed else "OK"
     if result == "FAIL":
         for src, sst in accept_sources(d, st, accepts_from):
             acc = [n for n, e in enumerate(sst.get("audit_accepts") or [], 1)
-                   if e.get("check") == "6" and full_head.startswith(str(e.get("hash")).lower())]
+                   if e.get("check") == "6" and same_code(repo, str(e.get("hash")).lower(), full_head)]
             if acc:
                 result = "ACCEPTED"
                 where = "decisions.md" if src == Path(d) else f"{(src / 'decisions.md').as_posix()}"
@@ -1427,6 +1611,36 @@ def review_repo(d, repo):
         return Path(repo)
     d = Path(d).resolve()
     return d.parent.parent if d.parent.name == ".tempo" else Path.cwd()
+
+
+def qa_review_miss(d, st):
+    """The refusal when a task would enter QA while a review lens it owes never ran in a full round, or code changed
+    after the newest reviewed head (#342); else None. It is the review audit SHIP runs, on the task branch, without the
+    order checks. QA of someone else's branch (flow QA) and a workspace parent owe no review."""
+    if st.get("flow") in REPORT_FLOWS or st.get("flow") == "WORKSPACE" or st.get("mode") == "PLAN-ONLY":
+        return None
+    branch = st.get("task_branch")
+    if branch in (None, "", "NIL"):
+        return ("tempo_state: QA needs a reviewed head, and the state names no task branch: record it with "
+                f"`set {Path(d).as_posix()} --task-branch <branch>` first")
+    # The checkout as the path spells it, then where the command runs: a `.tempo` that is a link belongs to the
+    # checkout that has it, and `review_repo` gives the one it leads to.
+    spelt = Path(os.path.abspath(d)).parent
+    repos = [*([spelt.parent] if spelt.name == ".tempo" else []), Path.cwd(), review_repo(d, None)]
+    repo, head = next(((r, h) for r in repos if (h := commit_of(r, f"refs/heads/{branch}"))), (None, ""))
+    if not head:
+        return (f"tempo_state: QA needs a reviewed head, and {repos[0].as_posix()} has no branch {branch}: run this in "
+                "the task's repo, or correct the branch with `set --task-branch`")
+    result, missing, unreviewed, notes, _ = review_audit(d, st, head, repo, False)
+    if result != "FAIL":
+        return None
+    said = [f"MISSING: {m}" for m in missing] + ([f"UNREVIEWED: {' '.join(unreviewed)}"] if unreviewed else [])
+    return "\n".join([f"tempo_state: {branch} at {head[:12]} is not reviewed, so QA does not start:", *said,
+                      *(f"NOTE: {n}" for n in notes),
+                      "Run the review round first (orchestrator 3.10; past the limit 3.10.6.2)." if not missing else
+                      "Run a FULL review round with every owed lens first (orchestrator 3.10), or raise AUDIT: "
+                      f"Jorge can accept this head with `decide {Path(d).as_posix()} --accept-audit 6 --hash {head} "
+                      "--gate '<his answer>'`"])
 
 
 def audit_line(a):
@@ -1454,59 +1668,217 @@ def print_audit(result, missing, unreviewed, notes, classes=None):
 LOCAL_ID = re.compile(r"^T-(\d+)")
 
 
-def orphaned(folder):
-    """A folder a claim left without a state.json, whose claiming Claude session no longer runs (#131).
-    Owner 0 (no session found) or an unreadable .claim never counts: that start may still be going."""
-    if (folder / "state.json").exists() or (folder / "state.md").exists():
-        return False
+# what a start itself leaves in its claimed folder before `init`, beside the Marker (orchestrator 1.3, 1.7.0)
+START_FILES = ("docs.txt", "bases.txt", "dupes-ok.txt")
+
+
+def _only_the_claims(p, row, locks):
+    """Whether the folder at `p` is the one the claim `row` made and holds no file but a start's own, so that removing
+    it takes nothing a person put there. `locks`: the lock files of an older TEMPO, which are its own too."""
     try:
-        owner = int(json.loads((folder / ".claim").read_text(encoding="utf-8")).get("owner") or 0)
-    except (OSError, ValueError, AttributeError):
+        if not _holds(row, _read_marker(p)):
+            return False  # made again, or another task's
+        part = re.compile(rf"\.{re.escape(MARKER)}\.\d+\.tmp")  # a Marker a kill left half written
+        with os.scandir(p) as found:
+            return all((e.name == MARKER or e.name in (*START_FILES, *locks) or part.fullmatch(e.name))
+                       and e.is_file(follow_symlinks=False) for e in found)
+    except (OSError, StoreError):
         return False
-    return owner > 0 and not tempo_procs.alive(owner)
 
 
-def claim(root, key=None, owner=0):
-    """Reserve <root>/<id>/ with an atomic mkdir. Returns (id, created).
+def orphaned(folder):
+    """A folder a claim left without a state, whose claiming Claude session no longer runs (#131), and in which there
+    is nothing but what that start wrote."""
+    folder = Path(folder)
+    if is_task(folder) or (folder / "state.md").exists():
+        return False
+    holder, relative, p = _place(folder)
+    with _backend().read() as db:
+        row = _row_at(db, holder, relative)
+        if not row or row["status"] != CLAIMED:
+            return False
+        note = _attrs(db, row["uid"]).get("claim") or {}
+    if _there(p):
+        import tempo_import  # inside: it imports this module at the top
+        if tempo_import.holds_old(p):  # an older plugin writes in it: it is no leftover
+            return False
+        if not _only_the_claims(p, row, (*tempo_import.LOCKS, tempo_import.CLAIM_LOCK)):
+            return False
+    return _claim_ended(note)
 
-    Two sessions that scan .tempo/ at the same moment both see T-004 as free; only one
-    mkdir of T-004 succeeds, and the other moves on to T-005. Folders with any T-NNN
-    prefix (a T-003-s1 slice, a T-002-wo-01 worktree) count as taken, so no old id comes back.
-    """
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    note = json.dumps({"claimed": now(), "pid": os.getpid(), "owner": owner}) + "\n"
-    if key:
-        # One lock over check, takeover, mkdir and the .claim write: two starts that both see an orphan would
-        # otherwise each move the other's fresh folder aside and both print TASK (#131).
-        with open(root / ".claim.lock", "a+", encoding="utf-8") as held:
-            tempo_os.lock(held)
-            try:
-                (root / key).mkdir()
-            except FileExistsError:
-                # An earlier start stopped before `init` and its session is gone: move its folder aside, claim again.
-                aside = root / f".{key}.orphan-{os.getpid()}"
+
+def _claim_ended(note):
+    """Whether the session that claimed is gone. Owner 0 (no session found) never counts: that start may still be
+    going."""
+    owner = note.get("owner") or 0
+    return owner > 0 and not tempo_procs.alive(owner, note.get("start"), tempo_procs.start_table([owner]))
+
+
+def _claim_note(owner):
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start") if owner > 0 else None
+    return {"claimed": now(), "pid": os.getpid(), "owner": owner, "start": start}
+
+
+def _claim_row(db, holder, relative, label, key, note):
+    """Make the CLAIMED row of a folder, with its note in the attribute `claim`, which `create` drops. Returns
+    (its uid, its checkout's)."""
+    uid, checkout = _uid(), _checkout(db, holder, key)
+    _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": relative, "label": label,
+                          "status": CLAIMED})
+    _set_attr(db, uid, "claim", note)
+    _claim_refs(db, uid, checkout, relative)
+    _link(db, note["owner"], note["start"], uid)
+    return uid, checkout
+
+
+def _unclaim(db, uid, checkout_uid, folder):
+    """Take back a row `_claim_row` made for a folder that turned out to be someone else's: what it took over as
+    references names the place again."""
+    place, task = {"$place": [checkout_uid, folder]}, _json({"$task": uid})
+    for table, keys in _REF_ROWS:
+        for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", (f"%{task}%",)):
+            if task in row["value"]:
+                values = {"value": row["value"].replace(task, _json(place))}
+                if table == "campaign_nodes":
+                    values["task_uid"] = None
+                _update(db, table, {name: row[name] for name in keys}, values)
+    for child in db.all("SELECT uid FROM tasks WHERE parent_uid = ?", (uid,)):
+        _set_attr(db, child["uid"], "parent", place)
+        _update(db, "tasks", {"uid": child["uid"]}, {"parent_uid": None}, step=0)
+    _delete(db, "session_tasks", {"task_uid": uid})
+    _delete(db, "attrs", {"owner_uid": uid})
+    _delete(db, "tasks", {"uid": uid})
+
+
+def _mark_claim(folder, uid):
+    _write_marker(folder, uid)
+    tempo_db._at("claim-marker")
+    _confirm_after_commit(uid)
+
+
+def _confirm_after_commit(uid):
+    """`_confirm` once a claim or a task is committed: a busy store never turns what was done into a refusal, and the
+    next read of the folder records it."""
+    with contextlib.suppress(StoreError):
+        _confirm({"uid": uid, "marked_at": None})
+
+
+def _claim_key(root, key, owner):
+    """Claim <root>/<key>. The row is committed before the folder is made, so a kill at any point leaves what the next
+    claim finds. Returns whether this call claimed it."""
+    holder, relative, p = _place(root / key)
+    _follow_checkout(holder)
+    remote = _key_for(holder)
+
+    def held(db):
+        row = _row_at(db, holder, relative)
+        return row, (_attrs(db, row["uid"]).get("claim") if row and row["status"] == CLAIMED else None)
+
+    for _ in range(TRIES):
+        with _backend().read() as db:
+            row, note = held(db)
+        there = _there(p)
+        if row and row["status"] == CLAIMED:
+            # a folder that is gone after its Marker was written was deleted, so no claim is being made of it
+            if not (row["marked_at"] and not there) and not orphaned(p):
+                return False
+        elif there:
+            return False  # a task, or a folder someone made
+        mine = _claim_note(owner)
+        aside = p.parent / f".{p.name}.orphan-{os.getpid()}"
+        with _backend().write() as db:
+            now_row, now_note = held(db)
+            if (now_row and (now_row["uid"], now_row["status"]), now_note) != (row and (row["uid"], row["status"]), note):
+                continue  # another claim came first: judge what it left
+            if row and row["status"] == CLAIMED:  # the takeover of an ended session's claim
                 try:
-                    if not orphaned(root / key):
-                        return key, False
-                    (root / key).rename(aside)
-                    (root / key).mkdir()
+                    if there:
+                        p.rename(aside)
                 except OSError:
-                    return key, False
-                shutil.rmtree(aside, ignore_errors=True)
-            (root / key / ".claim").write_text(note, encoding="utf-8")
-        return key, True
-    used = [int(m.group(1)) for e in root.iterdir() if (m := LOCAL_ID.match(e.name))]
+                    return False
+                uid = row["uid"]
+                _set_attr(db, uid, "claim", mine)
+                _update(db, "tasks", {"uid": uid}, {"marked_at": None})  # its folder is not made yet
+                _link(db, mine["owner"], mine["start"], uid)
+            else:
+                if _there(p):
+                    return False
+                if row:  # the recorded task's folder was deleted
+                    _update(db, "tasks", {"uid": row["uid"]}, {"replaced_at": _stamp()})
+                uid, _ = _claim_row(db, holder, relative, p.name, remote, mine)
+        tempo_db._at("claim-row")
+        p.mkdir(parents=True, exist_ok=True)
+        tempo_db._at("claim-folder")
+        _mark_claim(p, uid)
+        shutil.rmtree(aside, ignore_errors=True)
+        return True
+    return False
+
+
+def _claim_next(root, owner):
+    """Claim the next free T-NNN under `root`: above every folder there and every row of the checkout."""
+    holder = _place(root / "T-000")[0]
+    _follow_checkout(holder)
+    remote = _key_for(holder)
+    with _backend().read() as db:
+        labels = [r["label"] for r in db.all(
+            "SELECT t.label FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid "
+            "WHERE c.machine_id = ? AND c.path = ?", (_machine(db), str(holder)))]
+    used = [int(m.group(1)) for name in [*(e.name for e in root.iterdir()), *labels] if (m := LOCAL_ID.match(name or ""))]
     n = max(used, default=0)
     while True:
         n += 1
         tid = f"T-{n:03d}"
-        try:
-            (root / tid).mkdir()
-        except FileExistsError:
+        holder, relative, p = _place(root / tid)
+        if os.path.lexists(p):
             continue
-        (root / tid / ".claim").write_text(note, encoding="utf-8")
-        return tid, True
+        note = _claim_note(owner)
+        with _backend().write() as db:
+            if _row_at(db, holder, relative):
+                continue
+            uid, checkout = _claim_row(db, holder, relative, tid, remote, note)
+        tempo_db._at("claim-row")
+        try:
+            p.mkdir(parents=True)
+        except FileExistsError:
+            with _backend().write() as db:
+                _unclaim(db, uid, checkout, relative)
+            continue
+        tempo_db._at("claim-folder")
+        _mark_claim(p, uid)
+        return tid
+
+
+def _claim_task(folder, owner):
+    """The CLAIMED row and Marker of a folder that is there: what a claim leaves. The test helpers use it."""
+    holder, relative, p = _place(folder)
+    _follow_checkout(holder)
+    remote, note = _key_for(holder), _claim_note(owner)
+    with _backend().write() as db:
+        here = _row_at(db, holder, relative)
+        if here and here["status"] == CLAIMED:
+            uid = here["uid"]
+            _set_attr(db, uid, "claim", note)
+        else:
+            if here:
+                _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+            uid, _ = _claim_row(db, holder, relative, p.name, remote, note)
+    _mark_claim(p, uid)
+
+
+def claim(root, key=None, owner=0):
+    """Reserve <root>/<id>/. Returns (id, created).
+
+    Two sessions that look at the same moment both see T-004 as free; only one gets the row of T-004 committed, and the
+    other moves on to T-005. Folders with any T-NNN prefix (a T-003-s1 slice, a T-002-wo-01 worktree) count as taken,
+    so no old id comes back.
+    """
+    _require_import()
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    if key:
+        return key, _claim_key(root, key, owner)
+    return _claim_next(root, owner), True
 
 
 def claim_more(root, key, owner=0):
@@ -1514,14 +1886,14 @@ def claim_more(root, key, owner=0):
     Returns (id, created). Only a folder KEY that holds a state counts as a task to follow; one a live session is
     still starting (no state) stays an EXISTS."""
     first, created = claim(root, key, owner)
-    if created or not (Path(root) / key / "state.json").exists():
+    if created or not is_task(Path(root) / key):
         return first, created
     n = 2
     while True:
         tid, created = claim(root, f"{key}-{n}", owner)
         if created:
             return tid, True
-        if not (Path(root) / tid / "state.json").exists():
+        if not is_task(Path(root) / tid):
             return tid, False  # another session is starting this one right now
         n += 1
 
@@ -1542,248 +1914,2895 @@ def start_notifier(d, what, seq):
         pass
 
 
-def drop_refusal(why, lock=None):
+def drop_refusal(why):
     print(f"REFUSED: {why}", file=sys.stderr)
-    if lock:
-        lock.close()  # a refusal writes nothing and frees the lock at once
     return 1
 
 
 def live_session(folders):
     """True when a live Claude session other than the caller's own lists one of the task folders `folders`
-    (tempo_procs.register): the check `drop` repeats under the state lock, on the task and its child folders."""
-    if not folders or not tempo_procs.SESSIONS.exists():
+    (tempo_procs.register): the check of `drop`, on the task and its child folders."""
+    found = sessions() if folders else []
+    if not found:
         return False
     table = tempo_procs.snapshot()
     me, here = tempo_procs.find_owner(table), {Path(x).resolve() for x in folders}
-    for f in tempo_procs.SESSIONS.glob("*.json"):
-        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+    for s in found:
+        if s["pid"] == me or not tempo_procs.is_claude(s["pid"], table):
             continue
         try:
-            if any(Path(x).resolve() in here for x in json.loads(f.read_text(encoding="utf-8"))):
+            if any(Path(x).resolve() in here for x in s["dirs"]):
                 return True
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError):
             continue
     return False
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
-    sp = p.add_subparsers(dest="cmd", required=True)
-    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
-    i = sp.add_parser("init"); i.add_argument("dir")
-    for a in ("--task", "--title", "--base-branch", "--base-commit"):
-        i.add_argument(a, required=True)
-    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
-    i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
-    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
-    i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
-    i.add_argument("--task-branch"); i.add_argument("--parent")
-    i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
-    i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
-    i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
-    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
-    s_ = sp.add_parser("set"); s_.add_argument("dir")
-    s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
-    s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
-    s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
-    s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
-    s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
-    s_.add_argument("--autopilot", choices=["on", "off"])
-    s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
-    s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
-    s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
-    s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
-    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
-    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
-    s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
-    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
-    wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
-    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
-    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
-    for x in ("--question", "--choice", "--why"):
-        dc.add_argument(x)
-    dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
-    dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
-    dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
-    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test source hash (4, or its blob when the guard fell back to it) or the head commit (6)")
-    dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
-    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
-                    "true (decide also reads it from the config; either one turns the order check on)")
-    dc.add_argument("--from", dest="source")
-    dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
-    dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
-    dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
-    l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
-    l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
-    l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
-    b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
-    b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
-    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
-    w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
-    w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
-    ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
-    wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
-    wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
-    nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
-    nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
-    nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
-    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
-    ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
-    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
-    ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
-    tr = sp.add_parser("tracker"); tr.add_argument("dir")
-    pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
-    pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
-    pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
-    fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
-    fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
-    fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
-    sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
-    sy.add_argument("--result", help="what the sync printed")
-    dr = sp.add_parser("drop"); dr.add_argument("dir"); dr.add_argument("--why")
-    dr.add_argument("--evidence", action="append", default=[]); dr.add_argument("--guard", action="append", default=[])
-    dr.add_argument("--child", action="append", default=[]); dr.add_argument("--by", choices=["sweep", "jorge"], default="jorge")
-    dr.add_argument("--expect", metavar="STATUS", help="refuse unless the task has this status now")
-    sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
-    ad = sp.add_parser("adopt"); ad.add_argument("dir")
-    rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
-    rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
-    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
-    rv.add_argument("--record", action="store_true", help="keep the result in state.json (review_audit) and events.jsonl")
-    rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
-                    help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
-    a = p.parse_args(argv)
-    d = Path(a.dir)
-    if a.cmd == "claim":
-        owner = tempo_procs.find_owner()
-        tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
-        if not created:
-            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
-        tempo_procs.register(d / tid, owner)
-        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
-        if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
-            print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
-                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
-        return 0
-    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no lock, no event, no write
-        result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
-        print_audit(result, missing, unreviewed, notes, classes)
-        return 1 if result == "FAIL" else 0
-    if a.cmd == "watch":  # runs for many minutes: never registers, never holds the state lock
-        ids = a.agent or [None] * len(a.file)
-        if len(ids) != len(a.file):
-            sys.exit("tempo_state: watch needs one --agent per --file")
-        return watch(d, list(zip(a.file, ids)), a.idle, a.poll)
-    tempo_procs.register(d, tempo_procs.find_owner())  # marks this session as a TEMPO session for the hooks
-    looked = {}  # pr refresh: what GitHub says, read before the lock so gh never holds it
-    if a.cmd == "pr" and a.action == "refresh":
-        import tempo_ci  # only here: no other command needs gh
-        todo = [e for e in load(d)["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]
-        if todo:
-            looked = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None, e["url"])
-                                        for e in todo])["prs"]
-    closed = None  # agent ids this command took off the in-flight list
-    notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
-    note = None  # the limit line `log` prints after the STATE line
-    event_extra = {}  # fields the event carries beyond the arguments (the old reason of a revive)
-    try:  # one command at a time reads, changes and writes a task's state: parallel updates lost each other's change
-        lock = open(d / ".state.lock", "w", encoding="utf-8")
-        tempo_os.lock(lock)
+# ---------- the store: the access functions ----------
+#
+# Every other script gets control state from these functions and never sees a connection. A path of this machine is
+# never a key or a reference in the store: a task is its uid, and a folder that is no task yet is its checkout's uid and
+# a relative folder.
+
+LEVEL = 5  # the number of import groups this plugin knows, stored on session and watcher rows
+CLAIMED = "CLAIMED"  # the status of a task row whose folder is claimed and holds no state yet
+TRIES = 4  # how often what another process changed meanwhile is read again: once and three more times
+MARKER = ".task"
+_ITEMS = ("log", "work_orders", "agents", "children", "prs", "followups", "decisions", "gates", "synced",
+          "audit_accepts")  # one row of task_items per entry
+_COLUMNS = {"flow": str, "stage": str, "status": str, "wait_seq": int}  # the keys that are columns of the task's row
+_MISSING = object()
+
+
+class TaskState(dict):
+    """A task's state. `written`: when it was last written, epoch seconds, read in the same snapshot as the state, so a
+    write in between cannot pair an old status with a new time. An attribute, so it is in no JSON output."""
+    written = None
+
+
+class Kind(NamedTuple):
+    table: str
+    keys: tuple  # the columns that identify a row on one machine
+    exported: bool
+    group: "str | None"  # its import group; None when the key says it
+    missing: str  # what a change of a missing record does: "none" gives None, "make" makes the row
+
+
+KINDS = {
+    "fleet": Kind("fleets", ("name",), True, "fleet", "none"),
+    "campaign": Kind("campaigns", ("label",), True, "campaign", "none"),
+    "watcher": Kind("watchers", ("name",), True, None, "make"),
+    "usage": Kind("usage", ("config_dir",), True, "fleet", "make"),
+    "usd": Kind("worker_usd", ("fleet_name",), True, "fleet", "make"),
+    "ledger": Kind("fleet_ledger", ("position",), True, "fleet", "none"),
+    "wait": Kind("waits", ("task_uid",), True, "notify", "make"),
+    "held": Kind("held_events", ("position",), True, "notify", "none"),
+    "digest": Kind("digests", ("scope",), True, "notify", "make"),
+    "claims": Kind("claims", ("record", "claim_key"), True, "run", "make"),
+    "lease": Kind("leases", ("name",), False, None, "none"),
+}
+
+
+def _backend(leases=False):
+    return tempo_db.open_backend(tempo_db.location(leases))
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _loads(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as e:
+        raise StoreError(f"a stored value cannot be read: {e}") from e
+
+
+def _same(a, b):
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _stamp():
+    return tempo_db.utc_text(time.time())
+
+
+def _uid():
+    return uuid.uuid4().hex
+
+
+def _machine(db):
+    """The machine id the store recorded when it was made: every row and lease written into it carries that one,
+    whatever environment the writer has, so it is what "this machine's" means."""
+    return db.one("SELECT machine_id FROM schema_info WHERE id = 1")["machine_id"]
+
+
+def _insert(db, table, values, at=None):
+    """`at` is the row's `updated_at`, for a row that holds what was written earlier; only the import passes one."""
+    row = {**values, "machine_id": _machine(db), "updated_at": at or _stamp(), "revision": 1}
+    db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+
+
+def _update(db, table, where, values, step=1, at=None):
+    """Change one row in place, so that columns a newer plugin added stay. `step` 0 fills a row made just before."""
+    values = {**values, "updated_at": at or _stamp()}
+    sets = ", ".join(f"{name} = ?" for name in values)
+    found = " AND ".join(f"{name} = ?" for name in where)
+    db.run(f"UPDATE {table} SET {sets}, revision = revision + {int(step)} WHERE {found}",
+           (*values.values(), *where.values()))
+
+
+def _delete(db, table, where):
+    found = " AND ".join(f"{name} = ?" for name in where)
+    return db.run(f"DELETE FROM {table} WHERE {found}", tuple(where.values()))
+
+
+# ---------- what is not imported, and what is gone ----------
+
+def import_command(*more):
+    """`db import-files` as a person can paste it, with the arguments `more`."""
+    import tempo_import  # inside: it imports this module at the top
+    return tempo_import._command(*more)
+
+
+def start_import(where=None):
+    """Import the old files that wait, before a command does anything else: `where` is the task folder or checkout the
+    command names. An import prints its lines; old files written since are only warned about. A live older process ends
+    the command with exit 4, a mismatch with exit 5."""
+    import tempo_import  # inside: it imports this module at the top
+    try:
+        lines, warning = tempo_import.start(where, tempo_import.GROUPS)
+    except tempo_import.Stopped as e:
+        print("\n".join(map(tempo_db.shown, e.lines)), file=sys.stderr)
+        raise SystemExit(e.code) from e
+    except OSError as e:
+        raise StoreError(str(e)) from e
+    for line in lines:
+        print(line)
+    if warning:  # not on stdout: a command's output may be read as JSON
+        print(warning, file=sys.stderr)
+    sys.stdout.flush()
+
+
+def import_waits(group):
+    """Whether the group's old files wait for their import."""
+    import tempo_import
+    return tempo_import.pending(group)
+
+def _require_import(folder=None):
+    """The one place that raises NotImported for the tasks group: while its old files wait for the import, or, with
+    `folder`, for a folder that holds old files and that the store does not know."""
+    import tempo_import  # inside: it imports this module at the top
+    if folder is None:
+        count = tempo_import.waiting("tasks")
+        where = f"tasks, {count} old files" if count else None
+    else:
+        where = folder if tempo_import.holds_task(folder) else None
+    if where:
+        raise _not_imported(where) if folder is None else _folder_not_imported(folder)
+
+
+def require_import(*groups):
+    """For a script that lists, before it reads any: raise NotImported for the first of `groups` whose old files wait,
+    so that it never answers with an empty list. Without an argument it asks for `tasks`."""
+    for group in groups or ("tasks",):
+        if group == "tasks":
+            _require_import()
+        else:
+            import tempo_import  # inside: it imports this module at the top
+            count = tempo_import.waiting(group)
+            if count:
+                raise _not_imported(f"{group}, {count} old files")
+
+
+def not_imported_exit(run):
+    """What `run` returns, for a script that never starts the import: records that are not imported end it with their
+    line and exit 4, a store that cannot be used with its line and exit 5."""
+    try:
+        return run()
+    except NotImported as e:
+        print(f"NOT IMPORTED: {e}", file=sys.stderr)
+        return 4
+    except StoreError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 5
+
+
+def _not_imported(where):
+    import tempo_import
+    return NotImported(f"{where}: run {tempo_import._command()}")
+
+
+def _folder_not_imported(folder):
+    """NotImported for a folder with old files that the store does not know. One that no import takes is given its
+    reason and no command."""
+    import tempo_import
+    why = tempo_import.refused(folder)
+    if why:
+        return NotImported(f"{folder}: {why}")
+    where = tempo_import.only_there(_place(folder)[0])
+    return NotImported(f"{folder}: {f'in {where} ' if where else ''}run {tempo_import._command()}")
+
+
+def never_taken(folder):
+    """Why no import takes a task from `folder`, else None."""
+    import tempo_import
+    return tempo_import.never_taken(folder)
+
+
+def require_no_old(folder):
+    """Raise NotImported for a folder that holds old files, which may be all there is of its task."""
+    import tempo_import
+    if tempo_import.holds_old(folder):
+        raise _folder_not_imported(folder)
+
+
+def _there(path, folder=True):
+    """Whether something is at `path`, with `folder` a folder. Only "no such file" and "not a directory" mean that it is
+    gone: what cannot be asked for, such as below a folder that may not be entered, is there."""
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except OSError:
-        lock = None  # no folder yet (init makes it, load reports it) or a read-only one
-    # Released below before the teardown. Every early return ends the command right after its save and drops it too.
+        return True
+    return not folder or stat.S_ISDIR(info.st_mode)
 
-    def left_triage(d):  # events.jsonl keeps every stage the task was in, which state.json does not
+
+class _Closed(StoreError):
+    """A task folder that cannot be asked about: a list goes on without it, and nothing of it is moved or marked."""
+
+
+def _same_folder(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError as e:
+        raise _Closed(f"{a}: {e}") from e
+
+
+# ---------- places: checkouts, repos and Markers ----------
+
+def _main_checkout(holder):
+    """The main checkout of the linked git worktree `holder`, else None. Read from git's files, so that it may be asked
+    inside a transaction."""
+    dot = holder / ".git"
+    try:
+        if not dot.is_file():
+            return None
+        named = re.match(r"gitdir:\s*(.+)", dot.read_text(encoding="utf-8"))
+        gitdir = (holder / named.group(1).strip()).resolve()
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return common.parent if common.name == ".git" and common.parent != holder else None
+
+
+_TOPS = {}  # {real path: the `.tempo` of a checkout, a link that leads there}: what an import found
+
+
+def _spelt(path):
+    """(checkout folder, relative folder) of a task folder named by its real path, as the checkout whose `.tempo` leads
+    there spells it, else None."""
+    p = Path(os.path.abspath(path))
+    if not _TOPS or ".tempo" in p.parts[:-1]:
+        return None
+    top = p.parent.parent if p.parent.name == "archive" else p.parent
+    link = _TOPS.get(os.path.realpath(top))
+    return link and (link.parent, (Path(".tempo") / p.relative_to(top)).as_posix())
+
+
+def _place(path):
+    """(checkout folder, relative folder, task folder) of `path`: the checkout holds the nearest `.tempo` above it. In a
+    linked worktree, a folder with no Marker of its own stands for the main checkout's task of the same place."""
+    given = Path(os.path.expanduser(path)).absolute()
+    for p in (given, Path(os.path.realpath(given))):  # as named first: a `.tempo` that is a link belongs to the checkout that has it
+        at = max((i for i, part in enumerate(p.parts[:-1]) if part == ".tempo"), default=None)
+        rest = os.path.normpath(os.path.join(*p.parts[at:])) if at else ""
+        if rest.split(os.sep)[0] == ".tempo" and os.sep in rest:
+            holder, folder = Path(*p.parts[:at]).resolve(), Path(rest).as_posix()
+            break
+    else:
+        holder, folder = _spelt(p) or (p.parent, p.name)
+    p = holder / folder
+    main = _main_checkout(holder)
+    if main and not _there(p / MARKER, False) and _there(main / folder / MARKER, False):
+        import tempo_import  # inside: it imports this module at the top
+        if not tempo_import.holds_old(p):  # a folder with old files of its own is a task of its own
+            holder, p = main, main / folder
+    return holder, folder, p
+
+
+def _read_marker(folder):
+    try:
+        text = tempo_os.read_text(folder / MARKER)
+    except tempo_os.Unreadable as e:
+        raise _Closed(str(e)) from e
+    return (text or "").strip() or None
+
+
+def _holds(row, marker):
+    """Whether the folder of the task `row`, with this Marker (None: it has none), is still that task's. With none it is
+    only while the Marker was never seen written, as a kill after the commit leaves it; after that, such a folder is one
+    that was made again."""
+    return marker == row["uid"] or (marker is None and not row["marked_at"])
+
+
+def _confirm(row, limit=None):
+    """Record that the task's Marker is written. Bookkeeping, so it sets this column alone: a new `updated_at` or
+    `revision` would make an export taken before differ from the row."""
+    if not row["marked_at"]:
+        with (_backend() if limit is None else tempo_db.open_backend(tempo_db.location(), limit)).write() as db:
+            db.run("UPDATE tasks SET marked_at = ? WHERE uid = ?", (_stamp(), row["uid"]))
+
+
+def _confirm_if_free(row):
+    """`_confirm` for a call that may only be reading: a busy store is not waited for, and a later one records it."""
+    with contextlib.suppress(StoreError):
+        _confirm(row, 0.2)
+
+
+def _write_marker(folder, uid):
+    try:
+        tempo_os.replace_text(folder / MARKER, uid + "\n")
+    except OSError as e:
+        raise StoreError(f"{folder / MARKER}: {e}") from e
+
+
+def _repo_key_of(url):
+    """The repo key of a remote's URL, as host/path without scheme, user, password, port 22 or `.git`. None for a remote
+    that is a folder of this machine."""
+    url = url.strip()
+    if "://" in url:
         try:
-            lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        except OSError:
+            split = urllib.parse.urlsplit(url)
+            host, path, port = split.hostname, split.path, split.port
+        except ValueError:
+            return None
+        if split.scheme == "file":
+            return None
+    else:
+        scp = re.match(r"^(?:[^@/\\]+@)?([^/\\:]{2,}):(.*)$", url)  # two characters: C:\ is a drive
+        if not scp:
+            return None
+        host, path, port = scp.group(1), scp.group(2), None
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4].rstrip("/")
+    if not host or not path:
+        return None
+    return f"{host.lower()}{'' if port in (None, 22) else f':{port}'}/{path}"
+
+
+def _remote_key(holder):
+    """The repo key of the `origin` remote (else the first one) of the repo `holder` is in, or None. Runs git, so never
+    inside a transaction."""
+    def git(*args):
+        env = {k: v for k, v in os.environ.items() if k not in tempo_procs.GIT_PICKS_REPO}
+        try:
+            r = subprocess.run(["git", "-C", str(holder), *args], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=10, stdin=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout if r.returncode == 0 else ""
+
+    for d in (holder, *holder.parents):
+        if (d / ".git").exists():
+            names = git("remote").split()
+            if not names:
+                return None
+            return _repo_key_of(git("remote", "get-url", "origin" if "origin" in names else names[0]))
+        if (d / ".tempo" / "workspace.yaml").is_file():
+            break
+    return None
+
+
+def _key_for(holder):
+    """The remote's key to give the checkout `holder`, None when it needs none or has none. Ask before a write."""
+    with _backend().read() as db:
+        row = db.one("SELECT r.repo_key FROM checkouts c JOIN repos r ON r.uid = c.repo_uid "
+                     "WHERE c.machine_id = ? AND c.path = ?", (_machine(db), str(holder)))
+    if row and not row["repo_key"].startswith("local:"):
+        return None
+    return _remote_key(holder)
+
+
+def _checkout(db, holder, key, moved_from=None):
+    """The uid of the checkout row of `holder`, made when there is none. `key` is its remote's, None for none.
+    `moved_from` is the repo of a checkout that is gone from where it was: one with no remote stays that repo."""
+    machine = _machine(db)
+    row = db.one("SELECT uid, repo_uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder)))
+    if row:
+        repo = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+        if key and repo["repo_key"].startswith("local:"):  # it gained a remote
+            other = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,))
+            if other:
+                _update(db, "checkouts", {"uid": row["uid"]}, {"repo_uid": other["uid"]})
+                if not db.one("SELECT uid FROM checkouts WHERE repo_uid = ?", (row["repo_uid"],)):
+                    _delete(db, "repos", {"uid": row["repo_uid"]})
+            else:
+                _update(db, "repos", {"uid": row["repo_uid"]}, {"repo_key": key})
+        return row["uid"]
+    found = db.one("SELECT uid FROM repos WHERE repo_key = ?", (key,)) if key else None
+    repo_uid = found["uid"] if found else None
+    main = _main_checkout(holder)
+    if not key and main:  # a worktree is of its main checkout's repo
+        repo_uid = db.one("SELECT repo_uid FROM checkouts WHERE uid = ?",
+                          (_checkout(db, main, None),))["repo_uid"]
+    if not key and not repo_uid:
+        repo_uid = moved_from
+    if not repo_uid:
+        repo_uid = _uid()
+        try:
+            kind = "workspace" if (holder / ".tempo" / "workspace.yaml").is_file() else "local"
+        except OSError:  # a folder that may not be entered
+            kind = "local"
+        _insert(db, "repos", {"uid": repo_uid, "repo_key": key or f"{kind}:{_uid()}"})
+    db.run("INSERT INTO machines (uid, machine_id, updated_at, revision) VALUES (?, ?, ?, 1) ON CONFLICT (uid) "
+           "DO NOTHING", (machine, machine, _stamp()))
+    uid = _uid()
+    _insert(db, "checkouts", {"uid": uid, "repo_uid": repo_uid, "path": str(holder)})
+    return uid
+
+
+def _repo_key_at(db, repo_uid):
+    return db.one("SELECT repo_key FROM repos WHERE uid = ?", (repo_uid,))["repo_key"]
+
+
+def _move_checkout(row, holder):
+    """When the checkout folder of the task `row` is gone and `holder`, which holds that task now, has no checkout row,
+    the row takes this folder, and with it every task and reference of it. False when that does not hold, or `holder`
+    is a repo with another remote."""
+    if _there(row["path"]):
+        return False
+    key = _remote_key(holder)
+    with _backend().write() as db:
+        machine = _machine(db)
+        repo = _repo_key_at(db, row["repo_uid"])
+        if row["checkout_machine"] != machine or (key != repo and not repo.startswith(("local:", "workspace:"))) \
+                or db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (machine, str(holder))) \
+                or not db.one("SELECT uid FROM checkouts WHERE uid = ? AND path = ?",
+                              (row["checkout_uid"], row["path"])):
             return False
-        return any(not str(json.loads(x).get("state", "TRIAGE/")).startswith("TRIAGE/") for x in lines if x.strip())
+        _update(db, "checkouts", {"uid": row["checkout_uid"]}, {"path": str(holder)})
+        _checkout(db, holder, key)  # a repo with no remote may have gained one
+    return True
 
-    def round_started(n):  # a review round started once a reviewer wrote its file or its findings exist
-        return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
 
-    agent_rows = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
-
-    def emit(st):
-        if a.cmd == "agent":
-            for row in agent_rows:
-                tempo_procs.event(d, ev="agent", action=a.action, **row, state=f"{st['stage']}/{st['status']}")
+def _follow_checkout(holder):
+    """Find a moved checkout from the Markers under `holder`, while it has no checkout row, before anything else is
+    looked up or made there: a new task would otherwise give it a second row, and a second repo."""
+    if not _there(holder / ".tempo"):
+        return
+    with _backend().read() as db:
+        if db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder))):
             return
-        given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
-        if closed is not None:
-            given["closed"] = closed
-        given.update(event_extra)  # `ev` there renames the event (a revive is a `set`)
-        if a.cmd == "reviews":  # the dashboard reads the audit from the event too
-            given.update({k: st["review_audit"][k] for k in ("result", "missing", "unreviewed")})
-        tempo_procs.event(d, **{"ev": a.cmd, **given}, state=f"{st['stage']}/{st['status']}")
+    for pattern in ("*/" + MARKER, "archive/*/" + MARKER):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            try:
+                marker = _read_marker(found.parent)
+            except StoreError:
+                continue  # that task's own calls report it
+            with _backend().read() as db:
+                row = _row(db, marker) if marker else None
+            if row and row["folder"] == found.parent.relative_to(holder).as_posix() and _move_checkout(row, holder):
+                return
 
-    if a.cmd == "init":
-        if (d / "state.json").exists():
-            sys.exit(f"tempo_state: {d}/state.json exists; resume the task instead")
-        d.mkdir(parents=True, exist_ok=True)
-        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
-                       a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
-        st["next"] = f"Run {st['stage']}"
-        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
-            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
-        if a.draft and (a.parent or a.flow == "WORKSPACE"):
-            sys.exit(WORKSPACE_DRAFT)
-        if a.explain: st["explain"] = True
-        if a.pr_base: st["pr_base"] = a.pr_base
-        if a.draft: st["draft"] = True
-        if a.from_task: st["from"] = a.from_task
-        if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
-        save(d, st); emit(st); print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}")
-        print_pause_line(d, st)
+
+# the columns that identify a row of each table that stores references
+_REF_ROWS = (("attrs", ("owner_uid", "name")), ("task_items", ("task_uid", "kind", "item_key")),
+             ("campaign_nodes", ("campaign_uid", "node_key")))
+
+
+def _claim_refs(db, uid, checkout_uid, folder):
+    """The references recorded while this place held no task name the task from now on, so that they follow it."""
+    old, new = _json({"$place": [checkout_uid, folder]}), _json({"$task": uid})
+    owners = set()
+    for table, keys in _REF_ROWS:
+        rows = db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", (f"%{old}%",))
+        for row in rows:
+            if old not in row["value"]:  # LIKE is wider than the text asked for
+                continue
+            where = {name: row[name] for name in keys}
+            owners.add(row[keys[0]])
+            if table == "attrs" and row["name"] == "parent":
+                _delete(db, table, where)
+                _update(db, "tasks", {"uid": row["owner_uid"]}, {"parent_uid": uid}, step=0)
+                continue
+            values = {"value": row["value"].replace(old, new)}
+            if table == "campaign_nodes":
+                values["task_uid"] = uid
+            _update(db, table, where, values)
+    # a wait ledger imported without a task, the newest of this place, is the task's from now on
+    if not db.one("SELECT uid FROM waits WHERE task_uid = ?", (uid,)):
+        for row in db.all("SELECT uid, value FROM waits WHERE task_uid IS NULL AND value LIKE ? "
+                          "ORDER BY updated_at DESC", (f"%{old}%",)):
+            if old in row["value"]:
+                _update(db, "waits", {"uid": row["uid"]}, {"task_uid": uid, "value": row["value"].replace(old, new)})
+                break
+    for owner in owners - {uid}:  # their Change number; a fleet or campaign row for its own attributes
+        for table in ("tasks", "fleets", "campaigns"):
+            _update(db, table, {"uid": owner}, {})
+
+
+# ---------- finding a task ----------
+
+_ARCHIVE = ".tempo/archive/"
+
+
+class NotThisFolder(StoreError):
+    """The folder is not the task its Marker names: a copy of it, or a Marker the store does not know. A list leaves
+    such a folder out and goes on."""
+
+
+_TASK_ROW = ("SELECT t.uid, t.checkout_uid, t.folder, t.flow, t.stage, t.status, t.wait_seq, t.parent_uid, "
+             "t.written_at, t.revision, t.replaced_at, t.marked_at, c.path, c.repo_uid, c.machine_id AS checkout_machine "
+             "FROM tasks t JOIN checkouts c ON c.uid = t.checkout_uid ")
+
+
+def _row(db, uid):
+    return db.one(_TASK_ROW + "WHERE t.uid = ?", (uid,))
+
+
+def _row_at(db, holder, folder):
+    return db.one(_TASK_ROW + "WHERE c.machine_id = ? AND c.path = ? AND t.folder = ? AND t.replaced_at IS NULL",
+                  (_machine(db), str(holder), folder))
+
+
+def _folder_of(row):
+    return Path(row["path"]) / row["folder"]
+
+
+def _locate(path):
+    """(task folder, task row) of `path`, the row None when it is no task. The row is that of its place, checked against
+    the Marker; else the Marker's, whose place is then recorded. A Marker the store does not know and a copy of a task's
+    folder are refused."""
+    holder, folder, p = _place(path)
+    _follow_checkout(holder)
+    if not _there(p):
+        return p, None
+    with _backend().read() as db:
+        here = _row_at(db, holder, folder)
+    marker = _read_marker(p)  # after the row: a Marker is recorded as written only once it is there
+    if marker is None:
+        if not here or here["marked_at"]:
+            _require_import(p)  # old files there are a task the store does not know, not the lack of one
+            return p, None  # no task, or a folder that was made again
+        _write_marker(p, here["uid"])  # a kill came between the commit and the Marker
+        _confirm_if_free(here)
+        return p, here
+    if here and here["uid"] == marker:
+        _confirm_if_free(here)
+        return p, here
+    with _backend().read() as db:
+        marked = _row(db, marker)
+    if not marked:
+        raise NotThisFolder(f"{p}: its Marker names task {marker}, which this store does not hold: run `db load <export>` "
+                         "with an export that holds it")
+    old = _folder_of(marked)
+    there = _there(old)
+    if there and _same_folder(old, p):
+        # a task of a checkout whose `.tempo` is a link, stored by its real path, goes to its place in that checkout
+        astray = folder.startswith(".tempo/") and not marked["folder"].startswith(".tempo/")
+        if not marked["replaced_at"] and not astray:
+            _confirm_if_free(marked)
+            return p, marked  # the same folder spelt differently
+    elif there and _read_marker(old) == marker:
+        raise NotThisFolder(f"{p}: this folder is a copy of the task in {old}: use the original folder")
+    elif folder == marked["folder"] and not marked["replaced_at"] and _move_checkout(marked, holder):
+        _confirm_if_free(marked)
+        with _backend().read() as db:
+            return p, _row(db, marker)
+    return p, _move(marker, holder, folder, p)
+
+
+def _move(uid, holder, folder, p):
+    """Record the task's new place: it was moved, and so also comes back from having been marked replaced."""
+    key = _key_for(holder)
+    with _backend().write() as db:
+        row = _row(db, uid)
+        gone = None
+        if not _there(row["path"]):
+            old = db.one("SELECT repo_key FROM repos WHERE uid = ?", (row["repo_uid"],))
+            if old["repo_key"].startswith(("local:", "workspace:")):
+                gone = row["repo_uid"]
+        known = db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), str(holder)))
+        checkout = _checkout(db, holder, key, gone)
+        if not known and folder.startswith(".tempo/") and not row["folder"].startswith(".tempo/"):
+            import tempo_import  # inside: it imports this module at the top
+            _set_attr(db, checkout, tempo_import._LINKED, _stamp())  # no import looked at the rest of its `.tempo`
+        _take_place(db, row, checkout, holder, folder, {"label": p.name, "replaced_at": None,
+                                                        "machine_id": _machine(db),
+                                                        "marked_at": row["marked_at"] or _stamp()})
+        if checkout != row["checkout_uid"]:  # the rest of the old checkout that is here now comes along
+            came = [uid]
+            for other in db.all(_TASK_ROW + "WHERE t.checkout_uid = ? AND t.uid <> ? AND t.replaced_at IS NULL",
+                                (row["checkout_uid"], uid)):
+                moved, old = holder / other["folder"], _folder_of(other)
+                try:
+                    comes = _there(moved) and _read_marker(moved) == other["uid"] \
+                        and not (_there(old) and _read_marker(old) == other["uid"])  # else it is a copy
+                except _Closed:
+                    continue  # it cannot be told: the row stays where it is
+                if comes:
+                    _take_place(db, other, checkout, holder, other["folder"], {})
+                    came.append(other["uid"])
+            _carry_refs(db, came, row, checkout)
+        return _row(db, uid)
+
+
+def _take_place(db, row, checkout, holder, folder, more):
+    """Move the task `row` to `folder` of the checkout row `checkout`, whose folder is `holder`."""
+    here = _row_at(db, holder, folder)
+    if here and here["uid"] != row["uid"]:  # its Marker is no longer there
+        _update(db, "tasks", {"uid": here["uid"]}, {"replaced_at": _stamp()})
+    _update(db, "tasks", {"uid": row["uid"]}, {"checkout_uid": checkout, "folder": folder, **more})
+    _claim_refs(db, row["uid"], checkout, folder)
+
+
+def _carry_refs(db, uids, old, checkout):
+    """The references the moved tasks `uids` hold to a folder of their old checkout (`old`, a task row of it) that is no
+    task and is not there point at the same folder of the new one."""
+    start = '{"$place": [' + _json(old["checkout_uid"]) + ", "
+    place = re.compile(re.escape(start) + r'("(?:[^"\\]|\\.)*")\]\}')
+
+    def turn(found):
+        folder = json.loads(found.group(1))
+        if _there(Path(old["path"]) / folder) or _row_at(db, old["path"], folder):
+            return found.group(0)
+        return _json({"$place": [checkout, folder]})
+
+    for table, keys in _REF_ROWS:
+        owner = keys[0]
+        if table == "campaign_nodes":
+            continue
+        for uid in uids:
+            for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE {owner} = ?", (uid,)):
+                value = place.sub(turn, row["value"])
+                if value != row["value"]:
+                    _update(db, table, {name: row[name] for name in keys}, {"value": value})
+
+
+# ---------- references between folders ----------
+
+def _can_be_asked(p):
+    """Whether `p` is a folder whose Marker can be asked for: it is there, and nothing on the way to it, itself included,
+    is closed to this user."""
+    try:
+        if not p.is_dir():
+            return False
+        os.lstat(p / MARKER)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _ref(db, value, base=None, cwd=True):
+    """A folder as it is stored: the task it names, else its checkout and relative folder. `base` is the task folder a
+    relative one may be read from, after the working folder unless `cwd` is False; a relative one that names no task is
+    kept as it is."""
+    if not isinstance(value, str) or not value:
+        return value
+    path = Path(value)
+    for candidate in [path] if path.is_absolute() or base is None else [path, base.parent.parent / path][not cwd:]:
+        holder, folder, p = _place(candidate)
+        row = _row_at(db, holder, folder)
+        if _can_be_asked(p):  # one that cannot is kept as one that is not there
+            try:
+                marker = _read_marker(p)
+            except StoreError:  # so is one whose Marker cannot be read: the calls of that folder report it
+                pass
+            else:
+                if not row or not _holds(row, marker):
+                    row = _row(db, marker) if marker else None
+        if row:
+            return {"$task": row["uid"]}
+    if not path.is_absolute():
+        return value
+    holder, folder, _ = _place(path)
+    return {"$place": [_checkout(db, holder, None), folder]}
+
+
+def _deref(db, value):
+    """A stored folder as this machine's absolute path."""
+    if isinstance(value, dict) and set(value) == {"$task"}:
+        row = _row(db, value["$task"])
+        return str(_folder_of(row)) if row else None
+    if isinstance(value, dict) and set(value) == {"$place"}:
+        checkout, folder = value["$place"]
+        row = db.one("SELECT path FROM checkouts WHERE uid = ?", (checkout,))
+        return str(Path(row["path"]) / folder) if row else None  # as a lost task: a partial load can leave it out
+    return value
+
+
+def _as_stored(db, value, stored, name):
+    """`value` to write over the JSON text `stored`. A folder whose task or checkout is not in the store reads as None:
+    what named it stays, unless the folder is given anew."""
+    if isinstance(value, dict) and name in value and value[name] is None:
+        before = _loads(stored)
+        before = before.get(name) if isinstance(before, dict) else None
+        if isinstance(before, dict) and _deref(db, before) is None:
+            return {**value, name: before}
+    return value
+
+
+def _with(entry, name, turn):
+    """`entry` with its key `name` turned by `turn`, as it is when it has none."""
+    return {**entry, name: turn(entry[name])} if isinstance(entry, dict) and name in entry else entry
+
+
+# ---------- the rows of a task ----------
+
+def _attrs(db, owner):
+    return {r["name"]: _loads(r["value"])
+            for r in db.all("SELECT name, value FROM attrs WHERE owner_uid = ? ORDER BY name", (owner,))}
+
+
+def _set_attr(db, owner, name, value, at=None):
+    where = {"owner_uid": owner, "name": name}
+    old = db.one("SELECT value FROM attrs WHERE owner_uid = ? AND name = ?", (owner, name))
+    if value is _MISSING:
+        _delete(db, "attrs", where)
+    elif not old:
+        _insert(db, "attrs", {**where, "value": _json(value)}, at)
+    elif not _same(_loads(old["value"]), value):
+        _update(db, "attrs", where, {"value": _json(value)}, at=at)
+
+
+def _load(db, row):
+    """The state of a task row, as today's dict."""
+    found = _attrs(db, row["uid"])
+    for name in _COLUMNS:
+        if row[name] is not None:
+            found[name] = row[name]
+    if row["parent_uid"]:
+        found["parent"] = _deref(db, {"$task": row["parent_uid"]})
+    elif "parent" in found:
+        found["parent"] = _deref(db, found["parent"])
+    items = {}
+    for r in db.all("SELECT kind, item_key, value FROM task_items WHERE task_uid = ? ORDER BY position", (row["uid"],)):
+        items.setdefault(r["kind"], []).append((r["item_key"], _loads(r["value"])))
+    for name in _ITEMS:
+        shape = found.get(name)
+        if shape in ({"$items": "list"}, {"$items": "dict"}):
+            entries = items.get(name, [])
+            if name == "children":
+                entries = [(k, _with(v, "folder", lambda f: _deref(db, f))) for k, v in entries]
+            found[name] = dict(entries) if shape["$items"] == "dict" else [v for _, v in entries]
+    usual = list(new_state("", "", "", "", ""))
+    state = TaskState((k, found[k]) for k in [*usual, *sorted(set(found) - set(usual))] if k in found)
+    state.written = tempo_db.epoch_seconds(row["written_at"]) if row["written_at"] else None
+    state.number = row["revision"]
+    return state
+
+
+def _write_items(db, uid, folder, kind, old, new, at=None, cwd=True):
+    """Write the entries of one list or dict that differ. An entry that stays keeps its row."""
+    def stored(value):
+        if kind == "children":
+            value = _with(value, "folder", lambda f: _ref(db, f, folder, cwd))
+        return _json(value)
+
+    rows = db.all("SELECT item_key, position FROM task_items WHERE task_uid = ? AND kind = ? ORDER BY position",
+                  (uid, kind))
+
+    def where(key):
+        return {"task_uid": uid, "kind": kind, "item_key": key}
+
+    def add(key, position, value):
+        _insert(db, "task_items", {**where(key), "position": position, "value": stored(value)}, at)
+
+    if isinstance(new, dict):
+        before = old if isinstance(old, dict) else {}
+        known = {r["item_key"] for r in rows}
+        for key in known - set(new):
+            _delete(db, "task_items", where(key))
+        last = max((r["position"] for r in rows), default=-1)
+        for key, value in new.items():
+            if key not in known:
+                last += 1
+                add(key, last, value)
+            elif not _same(before.get(key, _MISSING), value):
+                if kind == "children":
+                    row = db.one("SELECT value FROM task_items WHERE task_uid = ? AND kind = ? AND item_key = ?",
+                                 (uid, kind, key))
+                    value = _as_stored(db, value, row["value"], "folder")
+                _update(db, "task_items", where(key), {"value": stored(value)})
+        return
+    before = old if isinstance(old, list) else []
+    after = new if isinstance(new, list) else []
+    texts = [[json.dumps(x, sort_keys=True) for x in entries] for entries in (before, after)]
+    pairs = [None] * len(after)  # the row each new entry takes, and whether its value stays
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+        for i, j in zip(range(i1, i2), range(j1, j2)):
+            pairs[j] = rows[i], tag == "equal"
+    taken = {p[0]["item_key"] for p in pairs if p}
+    for row in rows:
+        if row["item_key"] not in taken:
+            _delete(db, "task_items", where(row["item_key"]))
+    number = max((int(r["item_key"]) for r in rows if r["item_key"].isdigit()), default=-1)
+    position = -1
+    for value, pair in zip(after, pairs):
+        if not pair:
+            number, position = number + 1, position + 1
+            add(str(number), position, value)
+            continue
+        row, stays = pair
+        position = max(row["position"], position + 1)
+        changes = {} if stays else {"value": stored(value)}
+        if position != row["position"]:
+            changes["position"] = position
+        if changes:
+            _update(db, "task_items", where(row["item_key"]), changes)
+
+
+def _apply(db, uid, folder, old, new, at=None, cwd=True):
+    """Write the keys that differ between two states. Returns (the columns of the task's row to set, whether anything
+    differs). `cwd`: as in _ref."""
+    columns, differs = {}, False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if name in _ITEMS:
+            shapes = [{"$items": "list"} if isinstance(x, list) else {"$items": "dict"} if isinstance(x, dict) else x
+                      for x in (a, b)]
+            _write_items(db, uid, folder, name, a, b, at, cwd)
+            _set_attr(db, uid, name, shapes[1], at)
+        elif name in _COLUMNS:
+            fits = type(b) is _COLUMNS[name]
+            columns[name] = b if fits else None
+            _set_attr(db, uid, name, _MISSING if fits else b, at)
+        elif name == "parent":
+            ref = b if b is _MISSING else _ref(db, b, folder, cwd)
+            task = isinstance(ref, dict) and "$task" in ref
+            columns["parent_uid"] = ref["$task"] if task else None
+            _set_attr(db, uid, name, _MISSING if task else ref, at)
+        else:
+            _set_attr(db, uid, name, b, at)
+            if name == "fleet":
+                fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                               (_machine(db), str(b))) if isinstance(b, str) else None
+                columns["fleet_uid"] = fleet["uid"] if fleet else None
+    return columns, differs
+
+
+def _plain(state):
+    """A state as JSON gives it back, so that a tuple equals a list."""
+    copy = TaskState(json.loads(_json(state)))
+    copy.written = getattr(state, "written", None)
+    copy.number = getattr(state, "number", None)
+    return copy
+
+
+def _add_event(db, uid, event):
+    last = db.one("SELECT MAX(position) AS n FROM events WHERE task_uid = ?", (uid,))["n"]
+    at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    _insert(db, "events", {"task_uid": uid, "position": 0 if last is None else last + 1,
+                           "value": _json({"at": at, **event})})
+
+
+# ---------- task state ----------
+
+def read(dir):
+    """The state of the task in `dir`, or None when the folder is no task, or is claimed and has no state yet."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return None
+    with _backend().read() as db:
+        row = _row(db, row["uid"])
+        return None if row["status"] == CLAIMED else _load(db, row)
+
+
+def read_stored(dir):
+    """`read` from the store and the Marker alone, for a transaction: no `git`, and nothing is recorded. None also for a
+    task found at a place the store has not recorded, which a `read` of its folder records."""
+    _require_import()
+    holder, folder, p = _place(dir)
+    if not _there(p):
+        return None
+    with _backend().read() as db:
+        row = _row_at(db, holder, folder)
+        if not row:
+            _require_import(p)  # old files there are a task the store does not know, not the lack of one
+            return None
+        marker = _read_marker(p)
+        if row["status"] == CLAIMED or not _holds(row, marker):
+            return None
+        return _load(db, row)
+
+
+def read_by_marker(dir):
+    """For a hook: the state of the task that the Marker of `dir` names, at a place the store has not recorded, as after
+    a move. None with no Marker, for a task the store does not hold or that has no state, and for a copy of a task's
+    folder. It reads only."""
+    _require_import()
+    _, _, p = _place(dir)
+    marker = _read_marker(p)
+    if not marker:
+        return None
+    with _backend().read() as db:
+        row = _row(db, marker)
+        if not row or row["status"] == CLAIMED:
+            return None
+        old = _folder_of(row)
+        if _there(old) and not _same_folder(old, p) and _read_marker(old) == marker:
+            return None
+        return _load(db, row)
+
+
+def is_task(dir):
+    """Whether `dir` has a state, also one that cannot be read, such as old files the store does not know."""
+    _require_import()
+    try:
+        _, row = _locate(dir)
+    except NotImported:
+        return True
+    if not row:
+        return False
+    with _backend().read() as db:
+        return _row(db, row["uid"])["status"] != CLAIMED
+
+
+def create(dir, state, event=None, owner=0):
+    """Make the task in `dir`, the only way to make one: its folder, rows and Marker. A claimed one is opened. None,
+    and nothing written, when the folder holds a task already. `owner`: the session that works on it, linked with it."""
+    _require_import()
+    p, row = _locate(dir)
+    if row and row["status"] != CLAIMED:
+        return None
+    holder, folder, p = _place(p)
+    key = _key_for(holder)
+    with _backend().read() as db:
+        old = _row_at(db, holder, folder)
+    # the row of a task that is gone from here: its folder deleted, or deleted and made again
+    deleted = old["uid"] if old and (not _there(p) or not _holds(old, _read_marker(p))) else None
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise StoreError(f"{p}: {e}") from e
+    new = _plain(state)
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start") if owner > 0 else None
+    with _backend().write() as db:
+        here = _row_at(db, holder, folder)
+        if here and here["uid"] == deleted:
+            _update(db, "tasks", {"uid": deleted}, {"replaced_at": _stamp()})
+            here = None
+        if here and here["status"] != CLAIMED:
+            return None
+        made = not here
+        if here:
+            uid, old, checkout = here["uid"], _load(db, here), here["checkout_uid"]
+        else:
+            uid, old, checkout = _uid(), {}, _checkout(db, holder, key)
+            _insert(db, "tasks", {"uid": uid, "checkout_uid": checkout, "folder": folder, "label": p.name})
+        columns, _ = _apply(db, uid, p, old, new)
+        written = _stamp()
+        _update(db, "tasks", {"uid": uid}, {**columns, "written_at": written}, step=0 if made else 1)
+        _claim_refs(db, uid, checkout, folder)
+        _link(db, owner, start, uid)
+        if event is not None:
+            _add_event(db, uid, event)
+    _write_marker(p, uid)
+    _confirm_after_commit(uid)
+    new.written = tempo_db.epoch_seconds(written)
+    return new
+
+
+class ChangedMeanwhile(Exception):
+    """The task changed since the read a caller took its Change number from."""
+
+
+def change(dir, fn, event=None, number=None, written=False):
+    """Change a task in one transaction: fn(state) edits it in place (returning False writes nothing), only the rows
+    that differ are written, and `event` (a dict, or a list of them that fn may fill) is added with them. None, without a
+    call of fn, when the folder is no task or is only claimed. With a `number` that is no longer the task's Change
+    number, fn is not called and ChangedMeanwhile is raised. `written`: count it as a write of the state also when nothing differs."""
+    _require_import()
+    p, row = _locate(dir)
+    if not row or row["status"] == CLAIMED:
+        return None
+    with _backend().write() as db:
+        row = _row(db, row["uid"])
+        if number is not None and row["revision"] != number:
+            raise ChangedMeanwhile(f"{p}: the task changed")
+        old = _load(db, row)
+        new = _plain(old)
+        if fn(new) is False:
+            return old
+        new = _plain(new)
+        columns, differs = _apply(db, row["uid"], p, old, new)
+        if differs or written:
+            stamp = _stamp()
+            _update(db, "tasks", {"uid": row["uid"]}, {**columns, "written_at": stamp})
+            new.written = tempo_db.epoch_seconds(stamp)
+            new.number = row["revision"] + 1
+        for one in [event] if isinstance(event, dict) else event or []:
+            _add_event(db, row["uid"], one)
+    return new
+
+
+def events(dir):
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"])
+                for r in db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (row["uid"],))]
+
+
+def add_event(dir, /, **fields):
+    _require_import()
+    _, row = _locate(dir)
+    if row:
+        with _backend().write() as db:
+            _add_event(db, row["uid"], fields)
+
+
+def agent_runs(dir=None):
+    """[{"label", "folder", "events", "runs"}] of the task in `dir`, or of every task with a recorded agent run, one whose
+    folder is archived or gone too. `runs`: its rows of agent_runs as dicts, by start."""
+    _require_import()
+    where, args = "", ()
+    if dir is not None:
+        _, row = _locate(dir)
+        if not row:
+            return []
+        where, args = " WHERE task_uid = ?", (row["uid"],)
+    with _backend().read() as db:
+        found = {}
+        for r in db.all(f"SELECT * FROM agent_runs{where} ORDER BY started_at, agent_id", args):
+            found.setdefault(r["task_uid"], []).append(r)
+        out = []
+        for uid, runs in found.items():
+            row = {**_row(db, uid), **db.one("SELECT label FROM tasks WHERE uid = ?", (uid,))}
+            events = db.all("SELECT value FROM events WHERE task_uid = ? ORDER BY position", (uid,))
+            out.append({"label": row["label"], "folder": _folder_of(row), "runs": runs,
+                        "events": [_loads(e["value"]) for e in events]})
+    return out
+
+
+def keep_agent_runs(dir, runs):
+    """Store {agent id: {column: value}} for the task in `dir`: a new row, or the one that is there brought up to date."""
+    _, row = _locate(dir)
+    if not row or not runs:
+        return
+    with _backend().write() as db:
+        for aid, values in runs.items():
+            where = {"task_uid": row["uid"], "agent_id": aid}
+            if db.one("SELECT agent_id FROM agent_runs WHERE task_uid = ? AND agent_id = ?", tuple(where.values())):
+                _update(db, "agent_runs", where, values)
+            else:
+                _insert(db, "agent_runs", {**where, **values})
+
+
+def touched(dir, procs=False):
+    """Epoch seconds of the last write of the state or event, with `procs` also of a process row; 0.0 for no task."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        times = [_row(db, row["uid"])["written_at"]]
+        for table in ("events", "procs") if procs else ("events",):
+            times.append(db.one(f"SELECT MAX(updated_at) AS t FROM {table} WHERE task_uid = ?", (row["uid"],))["t"])
+    return max((tempo_db.epoch_seconds(t) for t in times if t), default=0.0)
+
+
+def last_end(dir):
+    """Epoch seconds of the last command that ended the task; 0.0 when none did. Only `set` and `drop` end one
+    (`_edit`), and each adds its event in the same transaction."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return 0.0
+    with _backend().read() as db:
+        rows = db.all("SELECT value, updated_at FROM events WHERE task_uid = ? ORDER BY position DESC", (row["uid"],))
+    for r in rows:
+        e = _loads(r["value"])
+        if e.get("ev") == "drop" or e.get("ev") == "set" and (e.get("status") in ENDED or e.get("stage") == "DONE"):
+            return tempo_db.epoch_seconds(r["updated_at"])
+    return 0.0
+
+
+def _standing(row):
+    """Whether the folder recorded for the task `row` is there and still its own; the error when that cannot be told."""
+    folder = _folder_of(row)
+    if not _there(folder):
+        return False
+    try:
+        return _holds(row, _read_marker(folder))
+    except _Closed as e:
+        return e
+
+
+def _rows_in_use(db):
+    return db.all(_TASK_ROW + "WHERE c.machine_id = ? AND t.replaced_at IS NULL ORDER BY c.path, t.folder",
+                  (_machine(db),))
+
+
+def _find_moved(holder, archive):
+    """Locate each Marker under the checkout `holder` whose row is elsewhere, so that a list shows that task where it
+    is. `archive`: look in .tempo/archive too."""
+    for pattern in ("*/" + MARKER, *(("archive/*/" + MARKER,) if archive else ())):
+        for found in sorted((holder / ".tempo").glob(pattern)):
+            folder = found.parent
+            try:
+                marker = _read_marker(folder)
+                if not marker:
+                    continue
+                with _backend().read() as db:
+                    row = _row(db, marker)
+                if row and not row["replaced_at"] and row["path"] == str(holder) \
+                        and row["folder"] == folder.relative_to(holder).as_posix():
+                    continue
+                _locate(folder)
+            except (NotThisFolder, _Closed):
+                pass
+
+
+def _look_for_moved(only):
+    """Record the new place of each task found moved, in the checkout `only` or, None, in every one with a task that is
+    not at its place."""
+    if only:
+        _follow_checkout(Path(only))
+    with _backend().read() as db:
+        rows = _rows_in_use(db)
+        known = only and db.one("SELECT uid FROM checkouts WHERE machine_id = ? AND path = ?", (_machine(db), only))
+    if only:
+        here = [r for r in rows if r["path"] == only]
+        _find_moved(Path(only), not known or not all(_standing(r) is True for r in here))
+    else:
+        for path in sorted({r["path"] for r in rows if _standing(r) is False}):
+            _find_moved(Path(path), True)
+
+
+def _listed_rows(db, only):
+    """[(row, standing)] of the rows in use that a list shows: none under .tempo/archive/."""
+    return [(row, _standing(row)) for row in _rows_in_use(db)
+            if only in (None, row["path"]) and not row["folder"].startswith(_ARCHIVE)]
+
+
+def _unknown_old(only):
+    """[(folder, NotImported)] of the folders in .tempo/ that hold a task in old files and that the store does not
+    know: in the checkout `only`, or in every one the store knows or the import skipped a file of. One whose files are
+    not TEMPO's holds no task and is left out."""
+    import tempo_import
+    with _backend().read() as db:
+        if only:
+            holders = {Path(only)}
+        else:
+            machine = _machine(db)
+            holders = {Path(r["path"]) for r in db.all("SELECT path FROM checkouts WHERE machine_id = ?", (machine,))}
+            skipped = db.all("SELECT path FROM imported_files WHERE machine_id = ? AND state = 'skipped'", (machine,))
+            holders |= {Path(r["path"]).parents[2] for r in skipped
+                        if Path(r["path"]).name in tempo_import.DATA and Path(r["path"]).parents[1].name == ".tempo"}
+    out = {}
+    for holder in sorted(holders):
+        try:
+            names = sorted(os.listdir(holder / ".tempo"))
+        except OSError:
+            continue
+        for name in names:
+            folder = holder / ".tempo" / name
+            if name == "archive" or not _there(folder) or not tempo_import.holds_task(folder):
+                continue
+            checkout, relative, p = _place(folder)
+            with _backend().read() as db:
+                if _row_at(db, checkout, relative):
+                    continue
+            try:
+                if _read_marker(p):
+                    continue  # it names a task: that one moved here, or this is a copy of its folder
+            except _Closed:
+                pass
+            if not tempo_import.not_tempos(p):
+                out[p] = _folder_not_imported(p)
+    return list(out.items())
+
+
+def tasks(checkout=None, unreadable=None):
+    """[(folder, state)] of this machine's tasks whose folder is there, of the checkout `checkout` or of every one,
+    the archived ones left out. A task found moved has its new place recorded first. `unreadable`: a list that gets
+    (folder, error) for each folder whose state cannot be read, one with old files the store does not know among
+    them; without it those are left out."""
+    _require_import()
+    only = None if checkout is None else str(Path(checkout).expanduser().resolve())
+    _look_for_moved(only)
+    out, bad = [], []
+    with _backend().read() as db:
+        for row, standing in _listed_rows(db, only):
+            if row["status"] == CLAIMED or standing is False:
+                continue
+            try:
+                if standing is not True:
+                    raise standing
+                out.append((_folder_of(row), _load(db, row)))
+            except StoreError as e:
+                bad.append((_folder_of(row), e))
+    if unreadable is not None:
+        unreadable += bad + _unknown_old(only)
+    return out
+
+
+def folders():
+    """The task folders of this machine that are there, claimed ones too, none under .tempo/archive/."""
+    _require_import()
+    _look_for_moved(None)
+    with _backend().read() as db:
+        return [_folder_of(row) for row, standing in _listed_rows(db, None) if standing is not False]
+
+
+def _is_gone(row):
+    """A task whose folder is gone, in no list today: not one under .tempo/archive/, and not a claim whose folder is
+    still being made."""
+    return bool(row["marked_at"]) and not row["folder"].startswith(_ARCHIVE) and not _there(_folder_of(row))
+
+
+def prune(under=None, write=True):
+    """The task folders that are gone, each given once: its row is marked replaced. With `under` only that folder and
+    those in it; with `write=False` they are only listed."""
+    _require_import()
+    _look_for_moved(None)
+    under = None if under is None else Path(under).expanduser().resolve()
+
+    def asked(row):
+        folder = _folder_of(row)
+        return _is_gone(row) and (under is None or under == folder or under in folder.parents)
+
+    with _backend().read() as db:
+        found = [row for row in _rows_in_use(db) if asked(row)]
+    if not write or not found:
+        return [_folder_of(row) for row in found]
+    out = []
+    with _backend().write() as db:
+        for row in found:
+            row = _row(db, row["uid"])  # another process may have given it since
+            if not row["replaced_at"] and asked(row):
+                _update(db, "tasks", {"uid": row["uid"]}, {"replaced_at": _stamp()})
+                out.append(_folder_of(row))
+    return out
+
+
+# ---------- processes ----------
+
+def _proc_rows(db, uid):
+    return db.all("SELECT uid, position, value FROM procs WHERE task_uid = ? ORDER BY position", (uid,))
+
+
+def procs(dir):
+    """The process rows of a task, as procs.json held them and in its order."""
+    _require_import()
+    _, row = _locate(dir)
+    if not row:
+        return []
+    with _backend().read() as db:
+        return [_loads(r["value"]) for r in _proc_rows(db, row["uid"])]
+
+
+def change_procs(dir, fn):
+    """fn(rows) edits the list of process rows and its dicts in place (returning False writes nothing). A row it was
+    given that is still in the list is updated, a new dict is inserted, one taken out is deleted. Returns the rows, or
+    None when the folder is no task."""
+    _require_import()
+    _, task = _locate(dir)
+    if not task:
+        return None
+    with _backend().write() as db:
+        stored = _proc_rows(db, task["uid"])
+        rows = [_loads(r["value"]) for r in stored]
+        given = {id(value): (r, value) for r, value in zip(stored, rows)}
+        if fn(rows) is False:
+            return [_loads(r["value"]) for r in stored]
+        position, kept, wrote = -1, set(), False
+        for value in rows:
+            old = None if id(value) in kept or id(value) not in given else given[id(value)][0]
+            position = max(old["position"], position + 1) if old else position + 1
+            pid = value.get("pid")
+            columns = {"label": value.get("label"), "pid": pid if isinstance(pid, int) else 0,
+                       "start_token": None if value.get("start") is None else str(value["start"]),
+                       "position": position, "value": _json(value)}
+            if not old:
+                _insert(db, "procs", {"uid": _uid(), "task_uid": task["uid"], **columns})
+                wrote = True
+                continue
+            kept.add(id(value))
+            if old["position"] != position or not _same(_loads(old["value"]), value):
+                _update(db, "procs", {"uid": old["uid"]}, columns)
+                wrote = True
+        for key, (r, _) in given.items():
+            if key not in kept:
+                _delete(db, "procs", {"uid": r["uid"]})
+                wrote = True
+        if wrote:  # the Change number; the state itself was not written
+            _update(db, "tasks", {"uid": task["uid"]}, {})
+    return rows
+
+
+def sessions(ended=False):
+    """[{"pid", "start", "version", "level", "dirs"}] of this machine's sessions that are not marked ended. Judge one
+    with tempo_procs.alive(pid, start, tempo_procs.start_table([pid])). With `ended`, the ended ones too, and each row
+    has "ended": whether it is one."""
+    _require_import()
+    out = []
+    with _backend().read() as db:
+        for s in db.all("SELECT uid, pid, start_token, plugin_version, level, ended_at FROM sessions "
+                        "WHERE machine_id = ? ORDER BY pid", (_machine(db),)):
+            if s["ended_at"] and not ended:
+                continue
+            found = db.all(_TASK_ROW + "JOIN session_tasks s ON s.task_uid = t.uid WHERE s.session_uid = ? "
+                           "AND t.replaced_at IS NULL ORDER BY s.updated_at", (s["uid"],))
+            out.append({"pid": s["pid"], "start": s["start_token"], "version": s["plugin_version"],
+                        "level": s["level"], "dirs": [str(_folder_of(r)) for r in found]})
+            if ended:
+                out[-1]["ended"] = bool(s["ended_at"])
+    return out
+
+
+def end_session(owner, start, limit=1):
+    """Set `ended_at` on the row of this machine's session with the pid `owner` and the start token `start`; nothing
+    when there is none or it is ended already. It waits `limit` seconds for a busy store: the session-end hook
+    calls it."""
+    backend = tempo_db.open_backend(tempo_db.location(), limit)
+
+    def running(db):
+        rows = db.all("SELECT uid, start_token FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",
+                      (_machine(db), owner))
+        return [s["uid"] for s in rows if s["start_token"] == start]
+
+    with backend.read() as db:
+        if not running(db):
+            return
+    with backend.write() as db:
+        for uid in running(db):
+            _update(db, "sessions", {"uid": uid}, {"ended_at": _stamp()})
+
+
+# ---------- what a hook reads ----------
+
+HOOK_WAIT = 1.0  # the seconds a hook waits for a busy store
+
+
+class Reran(BaseException):
+    """A hook ran again on a fixed Python, and that run printed the answer. `code`: its exit code. No Exception, so
+    that no fail-open catch of a hook takes it."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@contextlib.contextmanager
+def short_waits(until=None):
+    """Every open of a store waits HOOK_WAIT for a busy one. For a hook, which Claude Code ends after a few seconds.
+    until: a time.monotonic() that several such blocks share: each waits no longer than what is left of it."""
+    before = tempo_db.open_backend.__defaults__
+    tempo_db.open_backend.__defaults__ = (HOOK_WAIT if until is None else max(0.0, until - time.monotonic()),)
+    try:
+        yield
+    finally:
+        tempo_db.open_backend.__defaults__ = before
+
+
+def hook_dirs(owner, raw, limit=None):
+    """For a hook, at the point where it needs the store: the task folders of the session with pid `owner`, or None when
+    no store was ever made, so there is nothing to read; that needs no SQLite. On a Python that may not open the store
+    the hook runs again on the recorded one, with its input `raw` and `limit` seconds (None: tempo_python.HOOK_S), and Reran is raised. Raises StoreError when what the
+    session has cannot be told. It imports nothing and writes no task row."""
+    path = Path(tempo_db.location()["location"]).expanduser()
+    if not os.path.lexists(path) and not tempo_db._is_named(path):
+        import tempo_import  # inside: it imports this module at the top
+        if owner and os.path.lexists(tempo_import._cache() / "sessions" / f"{owner}.json"):
+            raise _not_imported("the list of this session's tasks")
+        return None
+    import tempo_python
+    if not tempo_python.fixed():
+        code = tempo_python.rerun_hook(raw, limit)
+        if code is None:
+            raise StoreError(f"{sys.executable} may not open the store, and no fixed Python that answers is recorded")
+        raise Reran(code)
+    return next((s["dirs"] for s in sessions() if s["pid"] == owner), []) if owner else []
+
+
+def hook_off(error):
+    """What a guard prints when it cannot read the store: it allows the call and says that it is off."""
+    python = sys.executable if tempo_os.WINDOWS else "python3"
+    command = shlex.join([python, str(Path(__file__).resolve()), "db", "status"])
+    why = ("NOT IMPORTED: " if isinstance(error, NotImported) else "") + tempo_db.shown(str(error))
+    return {"systemMessage": f"TEMPO guard is off, so this call was not checked: {why}. "
+                             f"To see the state of the store, run: {command}"}
+
+
+def _plugin_version():
+    try:
+        manifest = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"
+        return json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _linked(db, owner, start, task_uid):
+    """(the session row of the process, None for none; whether it is linked to the task)."""
+    found = db.all("SELECT uid, start_token, ended_at FROM sessions WHERE machine_id = ? AND pid = ?",
+                   (_machine(db), owner))
+    row = next((s for s in found if s["start_token"] == start), None)
+    linked = row and db.one("SELECT task_uid FROM session_tasks WHERE session_uid = ? AND task_uid = ?",
+                            (row["uid"], task_uid))
+    return row, linked
+
+
+def _link(db, owner, start, task_uid):
+    """Record that the session with pid `owner` and start token `start` works on the task, inside a write."""
+    if not owner or owner <= 0:
+        return
+    row, linked = _linked(db, owner, start, task_uid)
+    uid = row["uid"] if row else _uid()
+    if not row:
+        # a pid used again: the process of an open row with another start is gone, and a guard would take that row
+        for old in db.all("SELECT uid FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",
+                          (_machine(db), owner)):
+            _update(db, "sessions", {"uid": old["uid"]}, {"ended_at": _stamp()})
+        _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
+                                 "plugin_version": _plugin_version(), "level": LEVEL})
+    elif row["ended_at"]:  # the same process after a clear: the tasks the conversation left are not its tasks
+        _update(db, "sessions", {"uid": uid}, {"ended_at": None})
+        _delete(db, "session_tasks", {"session_uid": uid})
+        linked = None
+    if not linked:
+        _insert(db, "session_tasks", {"session_uid": uid, "task_uid": task_uid})
+
+
+def register(dir, owner, limit=None):
+    """Record that the session with pid `owner` works on the task in `dir`. Writes only when the session or the task is
+    new to the store, or the session's row was marked ended. `limit`: the seconds to wait for a busy store."""
+    _require_import()
+    _, task = _locate(dir)
+    if not task or not owner or owner <= 0:
+        return
+    start = tempo_procs.start_table([owner]).get(owner, {}).get("start")
+
+    with _backend().read() as db:
+        row, linked = _linked(db, owner, start, task["uid"])
+    if row and linked and not row["ended_at"]:
+        return
+    with (_backend() if limit is None else tempo_db.open_backend(tempo_db.location(), limit)).write() as db:
+        _link(db, owner, start, task["uid"])
+
+
+# ---------- records ----------
+
+_OWN_ROWS = ("fleet", "campaign")  # their keys are used again: the old row stays, marked replaced
+_NUMBERED = ("ledger", "held")
+
+
+def _kind(kind):
+    spec = KINDS.get(kind)
+    if not spec or not spec.exported:
+        raise ValueError(f"no record kind {kind!r}")
+    return spec
+
+
+def _gate(kind, key):
+    """(spec, group) of the record `key` of a kind."""
+    spec = _kind(kind)
+    group = spec.group
+    if group is None:  # a watcher: the key says whose it is
+        group = key.split(":", 1)[0]
+        if group not in ("fleet", "campaign"):
+            raise ValueError(f"a watcher's key starts with fleet or campaign, not {key!r}")
+    return spec, group
+
+
+def _where(kind, key):
+    """The columns of the key `key`, None when it cannot name a row. A wait's is its folder's task."""
+    spec = KINDS[kind]
+    if kind == "wait":
+        _, task = _locate(key)
+        return {"task_uid": task["uid"]} if task else None
+    if spec.keys == ("position",):
+        return {"position": int(key)} if key.isdigit() else None
+    if len(spec.keys) == 1:
+        return {spec.keys[0]: key}
+    parts = key.split("/", 1)
+    return dict(zip(spec.keys, parts)) if len(parts) == 2 else None
+
+
+def _data_file(kind, key):
+    """The old file that holds the record `key` of a kind."""
+    cache = _record_folder("fleet").parent
+    if kind == "usage":
+        return cache / "usage.json"
+    if kind == "usd":
+        return cache / "fleet" / "usd" / f"{key}.json"
+    if kind == "ledger":
+        return cache / "fleet" / "ledger.tsv"
+    if kind in ("held", "digest"):
+        return cache / "notify" / f"{kind}.json"
+    if kind == "wait":
+        return cache / "notify" / "waits" / f"{tempo_procs.tag(key)}.json"
+    if kind == "claims":
+        side, _, record = key.split("/", 1)[0].partition(":")
+        name, _, repo = record.rpartition(".")
+        if side == "campaign":
+            return cache / "campaigns" / name / f"claims.{repo}.json"
+        return cache / "fleet" / "claims" / f"{record}.json"
+    return _record_path(kind, key)
+
+
+_MANY = ("usage", "ledger", "held", "digest", "claims")  # a file holds many records: it is left behind for those the store lacks
+_ONE_FILE = ("usage", "ledger", "held", "digest")  # one file for all keys, named by its own name
+
+
+def _data_files(kind, sides):
+    """[(key, file, unlisted)] of the old data files of a kind that are there. A kind with one file for all keys gives
+    the file's name as the key, a claims file its record, and a wait the file's name, which does not tell its folder.
+    `unlisted`: what is given is a folder that cannot be listed, so any key of the kind may be in it."""
+    cache = _record_folder("fleet").parent
+    if kind in _ONE_FILE:
+        path = _data_file(kind, "")
+        return [(path.name, path, False)] if _there(path, False) else []
+
+    def names(folder):
+        try:
+            return sorted(os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+
+    def records(folder, key, pattern=r"([^.].*)\.json"):
+        try:
+            found = names(folder)
+        except OSError:
+            return [(folder.name, folder, True)]
+        return [(key(m), folder / m.group(0), False)
+                for m in filter(None, (re.fullmatch(pattern, n) for n in found))]
+
+    if kind == "fleet":
+        return records(cache / "fleet", lambda m: m.group(1))
+    if kind == "usd":
+        return records(cache / "fleet" / "usd", lambda m: m.group(1))
+    if kind == "wait":
+        return records(cache / "notify" / "waits", lambda m: m.group(0))
+    if kind == "watcher":
+        return [found for side in sides for found in records(
+            _record_folder(side), lambda m, side=side: f"{side}:{m.group(1)}" if m.group(1) else side,
+            r"watcher(?:\.(.+))?\.state")]
+    try:
+        campaigns = names(cache / "campaigns")
+    except OSError:
+        campaigns, closed = [], [("campaigns", cache / "campaigns", True)]
+    else:
+        closed = []
+    if kind == "campaign":
+        return closed + [(i, cache / "campaigns" / i / "campaign.json", False) for i in campaigns
+                         if _there(cache / "campaigns" / i / "campaign.json", False)]
+    out = closed + records(cache / "fleet" / "claims", lambda m: f"fleet:{m.group(1)}")
+    for i in campaigns:
+        out += [(key if unlisted else f"campaign:{i}.{key}", path, unlisted) for key, path, unlisted in
+                records(cache / "campaigns" / i, lambda m: m.group(1), r"claims\.(.+)\.json")]
+    return out
+
+
+def _lacking(kind, path, record, rows):
+    """The keys of a file of many records that the store lacks, by `rows`, its rows in use; the file's own name, or its
+    record, when it cannot be read. A numbered row has no key: it is named by the file and its number in it."""
+    import tempo_import  # inside: it imports this module at the top
+    held = tempo_import.records_in(kind, path, record)
+    if held is None:
+        return [record or path.name]
+    if kind not in _NUMBERED:
+        in_use = {key for key, _, _ in rows}
+        return [key for key, _ in held if key not in in_use]
+    have = Counter(json.dumps(rec, sort_keys=True) for _, _, rec in rows)
+    out = []
+    for number, (_, rec) in enumerate(held, 1):
+        text = json.dumps(rec, sort_keys=True)
+        if have[text]:
+            have[text] -= 1
+        else:
+            out.append(f"{path.name}:{number}")
+    return out
+
+
+def _left_keys(kind, sides, prefix, rows, broken):
+    """[(key, NotImported)] of what the old files of a kind hold and the store has no record in use for. `rows`: the
+    store's rows in use; `broken`: the keys of those that cannot be read, which are in use all the same."""
+    in_use = {key for key, _, _ in rows} | set(broken)
+    if kind == "wait":  # a file is named by the folder's tag
+        in_use = {f"{tempo_procs.tag(key)}.json" for key in in_use}
+    out = []
+    for key, path, unlisted in _data_files(kind, sides):
+        if unlisted:  # whatever the prefix: it is never answered as empty
+            found = [key]
+        elif kind in _MANY:
+            record = key if kind == "claims" else ""
+            found = [k for k in _lacking(kind, path, record, rows)
+                     if k not in in_use and (kind in _NUMBERED or k == path.name or k.startswith(prefix)
+                                             or (k == record and prefix.startswith(record)))]
+        elif key not in in_use and (kind == "wait" or key.startswith(prefix)):
+            found = [key]
+        else:
+            continue
+        out += [(k, _not_imported(path)) for k in found]
+    return out
+
+
+def _left_behind(kind, key):
+    """Records left behind, one rule for every access (spec §4): raise NotImported while the data file of `key` is
+    there and the store has no row in use for it, which the caller has found out. A file of many records counts only
+    when it holds the key or cannot be read."""
+    import tempo_import  # inside: it imports this module at the top
+    path = _data_file(kind, key)
+    if not _there(path, False):
+        return
+    if kind in _MANY:
+        held = tempo_import.records_in(kind, path, key.split("/", 1)[0])
+        if held is not None and key not in [k for k, _ in held]:
+            return
+    raise _not_imported(path)
+
+
+def _rows_of(db, kind, where=None, unreadable=None):
+    """[(key, uid, record)] of this machine's rows of a kind, those that match `where`. A record that cannot be read
+    raises; with a list as `unreadable` it is left out and (key, error) goes there."""
+    spec = KINDS[kind]
+    wanted = {"machine_id": _machine(db), **(where or {})}
+    found = " AND ".join(f"t.{name} = ?" for name in wanted)
+    out = []
+
+    def take(key, uid, load):
+        try:
+            out.append((key, uid, load()))
+        except StoreError as e:
+            if unreadable is None:
+                raise
+            unreadable.append((key, e))
+
+    if kind in _OWN_ROWS:
+        rows = db.all(f"SELECT t.uid, t.{spec.keys[0]} FROM {spec.table} t WHERE {found} AND t.replaced_at IS NULL "
+                      f"ORDER BY t.{spec.keys[0]}", tuple(wanted.values()))
+        for r in rows:
+            take(r[spec.keys[0]], r["uid"], lambda: _load_own(db, kind, r["uid"]))
+        return out
+    if kind == "wait":
+        newest = {}
+        for r in db.all(f"SELECT t.uid, t.task_uid, t.value FROM waits t JOIN tasks k ON k.uid = t.task_uid "
+                        f"WHERE {found} AND k.replaced_at IS NULL ORDER BY t.updated_at", tuple(wanted.values())):
+            task = _row(db, r["task_uid"])
+            newest[str(_folder_of(task))] = task, r
+        for key in sorted(newest):
+            task, r = newest[key]
+            folder = _folder_of(task)
+            try:  # one that may not be entered is not gone
+                if not (_there(folder) and _holds(task, _read_marker(folder))):
+                    continue
+            except StoreError as e:
+                if unreadable is None:
+                    raise
+                unreadable.append((key, e))
+                continue
+            take(key, r["uid"], lambda: _with(_loads(r["value"]), "dir", lambda f: _deref(db, f)))
+        return out
+    order = ", ".join(f"t.{name}" for name in spec.keys)
+    rows = db.all(f"SELECT t.uid, t.value, {order} FROM {spec.table} t WHERE {found} ORDER BY {order}",
+                  tuple(wanted.values()))
+    for r in rows:
+        take("/".join(str(r[name]) for name in spec.keys), r["uid"],
+             lambda: None if r["value"] is None else _loads(r["value"]))
+    return out
+
+
+def _load_own(db, kind, uid):
+    """A fleet or campaign record, which is one attribute per key."""
+    rec = _attrs(db, uid)
+    if kind == "fleet":
+        return _with(rec, "task_dir", lambda f: _deref(db, f))
+    if rec.get("nodes") == {"$nodes": True}:
+        rec["nodes"] = {r["node_key"]: _with(_loads(r["value"]), "task_dir", lambda f: _deref(db, f)) for r in
+                        db.all("SELECT node_key, value FROM campaign_nodes WHERE campaign_uid = ? ORDER BY position",
+                               (uid,))}
+    return rec
+
+
+def _save_own(db, kind, key, uid, old, new, at=None):
+    """Write the keys of a fleet or campaign record that differ; `uid` None makes its row. `at`: the rows'
+    `updated_at`, only for the import."""
+    spec = KINDS[kind]
+    status = new.get("status" if kind == "fleet" else "state")
+    status = status if isinstance(status, str) else None
+    made = uid is None
+    if made:
+        uid = _uid()
+        _insert(db, spec.table, {"uid": uid, spec.keys[0]: key, "status": status}, at)
+    differs = False
+    for name in dict.fromkeys([*new, *old]):
+        a, b = old.get(name, _MISSING), new.get(name, _MISSING)
+        if _same(a, b):
+            continue
+        differs = True
+        if kind == "fleet" and name == "task_dir" and b is not _MISSING:
+            b = _ref(db, b)
+        if kind == "campaign" and name == "nodes":
+            b = _write_nodes(db, uid, a if isinstance(a, dict) else {}, b, at)
+        _set_attr(db, uid, name, b, at)
+    if differs and not made:
+        _update(db, spec.table, {"uid": uid}, {"status": status})
+
+
+def _write_nodes(db, uid, old, new, at=None):
+    """Write the nodes that differ, one row each. Returns what stands for `nodes` in the attributes."""
+    after = new if isinstance(new, dict) else {}
+    rows = {r["node_key"]: r["position"]
+            for r in db.all("SELECT node_key, position FROM campaign_nodes WHERE campaign_uid = ?", (uid,))}
+    for key in set(rows) - set(after):
+        _delete(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key})
+    last = max(rows.values(), default=-1)
+    for key, node in after.items():
+        if key in rows and _same(old.get(key, _MISSING), node):
+            continue
+        if key in rows:
+            row = db.one("SELECT value FROM campaign_nodes WHERE campaign_uid = ? AND node_key = ?", (uid, key))
+            node = _as_stored(db, node, row["value"], "task_dir")
+        stored = _with(node, "task_dir", lambda f: _ref(db, f))
+        ref = stored.get("task_dir") if isinstance(stored, dict) else None
+        status = node.get("status") if isinstance(node, dict) else None
+        columns = {"status": status if isinstance(status, str) else None,
+                   "task_uid": ref.get("$task") if isinstance(ref, dict) else None, "value": _json(stored)}
+        if key in rows:
+            _update(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key}, columns)
+        else:
+            last += 1
+            _insert(db, "campaign_nodes", {"campaign_uid": uid, "node_key": key, "position": last, **columns}, at)
+    return {"$nodes": True} if isinstance(new, dict) else new
+
+
+def _count_moves(kind, old, new):
+    """`moves` counts status changes and is never cleared, so a watcher tells a record that moved from one that did
+    not: a fleet record's `status`, a campaign's `state` and each of its nodes' `status`."""
+    def count(before, after, name):
+        changed = bool(before) and before.get(name) != after.get(name)
+        after["moves"] = max(int(before.get("moves") or 0), int(after.get("moves") or 0)) + changed
+
+    if kind == "fleet":
+        count(old, new, "status")
+        return
+    count(old, new, "state")
+    nodes = new.get("nodes")
+    for key, node in (nodes.items() if isinstance(nodes, dict) else ()):
+        count((old.get("nodes") or {}).get(key) or {}, node, "status")
+
+
+def _extra_columns(db, kind, rec):
+    """The columns beside the key and the value."""
+    if kind == "watcher":
+        pid, start = rec.get("pid"), rec.get("start")
+        return {"pid": pid if isinstance(pid, int) else None, "start_token": None if start is None else str(start),
+                "level": LEVEL}
+    if kind == "wait":
+        return {"wait_seq": rec.get("seq") if isinstance(rec.get("seq"), int) else None}
+    if kind == "ledger":
+        fleet = db.one("SELECT uid FROM fleets WHERE machine_id = ? AND name = ? AND replaced_at IS NULL",
+                       (_machine(db), str(rec.get("key"))))
+        return {"fleet_uid": fleet["uid"] if fleet else None}
+    return {}
+
+
+def _save_value(db, kind, where, uid, old, new, at=None, more=None):
+    """Write a record that is one value; `uid` None makes its row. Only the import passes `at`, the row's
+    `updated_at`, and `more`, columns that are not this version's own."""
+    if uid is not None and _same(old, new):
+        return
+    stored = _with(new, "dir", lambda f: _ref(db, f)) if kind == "wait" else new
+    columns = {"value": _json(stored), **_extra_columns(db, kind, new), **(more or {})}
+    if uid is None:
+        _insert(db, KINDS[kind].table, {"uid": _uid(), **where, **columns}, at)
+    else:
+        _update(db, KINDS[kind].table, {"uid": uid}, columns)
+
+
+def records(kind, prefix="", unreadable=None):
+    """{key: record} of this machine's records of a kind whose key starts with `prefix`, the numbered ones in the order
+    of their list, the others by key. A record that cannot be read raises; with a list as `unreadable` it is left out
+    and (key, error) goes there."""
+    spec = _kind(kind)
+    sides = [spec.group] if spec.group else \
+        [side for side in ("fleet", "campaign") if side.startswith(prefix) or prefix.startswith(side)]
+    for side in sides:
+        require_import(side)
+    if not sides:
+        return {}
+    bad = []
+    with _backend().read() as db:
+        rows = _rows_of(db, kind, unreadable=bad)
+    broken = [key for key, _ in bad]
+    found = {key: rec for key, _, rec in rows if key.startswith(prefix)}
+    bad = [(key, e) for key, e in bad if key.startswith(prefix)] + _left_keys(kind, sides, prefix, rows, broken)
+    if bad:
+        if unreadable is None:
+            raise bad[0][1]
+        unreadable.extend(bad)
+    return found if kind in _NUMBERED else {key: found[key] for key in sorted(found)}
+
+
+def row_status(kind, key):
+    """The status column of a fleet or campaign record, readable also when the record is not: None when the store has
+    no row for the key."""
+    _, group = _gate(kind, key)
+    require_import(group)
+    where = _where(kind, key)
+    if where is None:
+        return None
+    with _backend().read() as db:
+        row = _own_row(db, kind, where)
+    return row["status"] if row else None
+
+
+def set_row_status(kind, key, status):
+    """Write the status column alone, without reading the record. True when there is a row."""
+    _, group = _gate(kind, key)
+    require_import(group)
+    where = _where(kind, key)
+    if where is None:
+        return False
+    with _backend().write() as db:
+        row = _own_row(db, kind, where)
+        if row:
+            _update(db, KINDS[kind].table, {"uid": row["uid"]}, {"status": status})
+    return bool(row)
+
+
+def _own_row(db, kind, where):
+    wanted = {"machine_id": _machine(db), **where}
+    found = " AND ".join(f"{name} = ?" for name in wanted)
+    return db.one(f"SELECT uid, status FROM {KINDS[kind].table} WHERE {found} AND replaced_at IS NULL",
+                  tuple(wanted.values()))
+
+
+def record(kind, key):
+    _, group = _gate(kind, key)
+    require_import(group)
+    where = _where(kind, key)
+    if where is not None:
+        with _backend().read() as db:
+            rows = _rows_of(db, kind, where)
+        if rows:
+            return rows[0][2]
+    if kind not in _NUMBERED:
+        _left_behind(kind, key)
+    return None
+
+
+def _left_wait(db, folder):
+    """A copy of the newest wait record of a replaced task that had this folder: its receipt is still to be parked."""
+    holder, rel, _ = _place(folder)
+    found = db.one("SELECT w.value FROM waits w JOIN tasks t ON t.uid = w.task_uid JOIN checkouts c "
+                   "ON c.uid = t.checkout_uid WHERE w.machine_id = ? AND c.path = ? AND t.folder = ? "
+                   "AND t.replaced_at IS NOT NULL ORDER BY t.replaced_at DESC, w.updated_at DESC",
+                   (_machine(db), str(holder), rel))
+    return _with(_loads(found["value"]), "dir", lambda f: _deref(db, f)) if found else {}
+
+
+def change_record(kind, key, fn, number=None):
+    """Change a record in one transaction: fn(rec) edits it in place (returning False writes nothing). A missing fleet,
+    campaign, ledger or held record gives None without a call of fn; any other one is made. `number`, for a `wait`: when
+    it is no longer its task's Change number, fn is not called and ChangedMeanwhile is raised."""
+    spec, group = _gate(kind, key)
+    require_import(group)
+    where = _where(kind, key)
+    if where is None:
+        if kind == "wait" or spec.missing == "none":
+            return None
+        raise ValueError(f"no key of a {kind} record: {key!r}")
+    with _backend().write() as db:
+        if number is not None and _row(db, where["task_uid"])["revision"] != number:
+            raise ChangedMeanwhile(f"{key}: the task changed")
+        found = next(iter(_rows_of(db, kind, where)), None)
+        if not found and spec.missing == "none":
+            if kind in _OWN_ROWS:
+                _left_behind(kind, key)
+            return None
+        if found:
+            _, uid, old = found
+        else:
+            uid, old = None, _left_wait(db, key) if kind == "wait" else {}
+        rec = json.loads(_json(old if old is not None else {}))
+        if fn(rec) is False:
+            return old
+        rec = json.loads(_json(rec))
+        if kind in _OWN_ROWS:
+            _count_moves(kind, old, rec)
+            _save_own(db, kind, key, uid, old, rec)
+        else:
+            _save_value(db, kind, where, uid, old, rec)
+    return rec
+
+
+def new_record(kind, key, rec):
+    """A new fleet or campaign record under `key`: one that is there is marked replaced and stays."""
+    spec, group = _gate(kind, key)
+    if kind not in _OWN_ROWS:
+        raise ValueError(f"new_record is for {' and '.join(_OWN_ROWS)}, not {kind}")
+    new = json.loads(_json(rec))
+    require_import(group)
+    _count_moves(kind, {}, new)
+    with _backend().write() as db:
+        rows = _rows_of(db, kind, _where(kind, key))
+        if not rows:
+            _left_behind(kind, key)
+        for _, uid, _old in rows:
+            _update(db, spec.table, {"uid": uid}, {"replaced_at": _stamp()})
+        _save_own(db, kind, key, None, {}, new)
+    return new
+
+
+def add_record(kind, rec):
+    """Add a row to the ledger or the held events. Returns its number, the highest of this machine plus one."""
+    spec = _kind(kind)
+    if kind not in _NUMBERED:
+        raise ValueError(f"add_record is for {' and '.join(_NUMBERED)}, not {kind}")
+    require_import(spec.group)
+    with _backend().write() as db:
+        last = db.one(f"SELECT MAX(position) AS n FROM {spec.table} WHERE machine_id = ?", (_machine(db),))["n"]
+        number = 1 if last is None else last + 1
+        _save_value(db, kind, {"position": number}, None, {}, json.loads(_json(rec)))
+    return str(number)
+
+
+def forget_record(kind, key):
+    """Delete a record's row; True when there was one. Fleet, campaign and ledger rows are never deleted."""
+    spec, group = _gate(kind, key)
+    if kind in _OWN_ROWS or kind == "ledger":
+        raise ValueError(f"a {kind} record is not deleted")
+    require_import(group)
+    where = _where(kind, key)
+    if where is None:
+        return False
+    with _backend().write() as db:
+        return _delete(db, spec.table, {"machine_id": _machine(db), **where}) > 0
+
+
+# ---------- the old files: what records and the import share ----------
+#
+# Names and formats are those the scripts have always written. The paths under the cache come from tempo_procs at each
+# call.
+
+def _state_text(state):
+    return json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+
+
+def _replace_file(path, text):
+    """Write through a temporary file: a reader never sees a half-written one."""
+    tempo_os.replace_text(path, text)
+
+
+def _open_within(path, folder):
+    """(descriptor, write time) of the regular file `path` inside `folder`, opened without blocking."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if not os.path.realpath(path).startswith(os.path.join(os.path.realpath(folder), "")):
+            raise OSError(errno.EACCES, "outside the task folder", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info.st_mtime
+
+
+# ---------- the old files of records: only their paths, for what is left behind ----------
+
+def _record_folder(side):
+    return tempo_procs.HOME_CACHE / ("campaigns" if side == "campaign" else "fleet")
+
+
+def _record_path(kind, key):
+    if kind == "fleet":
+        return _record_folder("fleet") / f"{key}.json"
+    if kind == "campaign":
+        return _record_folder("campaign") / key / "campaign.json"
+    side, _, middle = key.partition(":")  # a watcher
+    return _record_folder(side) / (f"watcher.{middle}.state" if middle else "watcher.state")
+
+
+# ---------- leases ----------
+
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+
+
+def _lease_backend(name):
+    if not _LEASE.fullmatch(name):
+        raise ValueError(f"no lease name {name!r}")
+    return _backend(leases=name.split(":", 1)[0] in ("heavy", "run"))  # the run leases have a place of their own
+
+
+def _start_table(pid):
+    """tempo_procs.start_table of one pid, {} when the processes cannot be listed: a lease is taken all the same."""
+    try:
+        return tempo_procs.start_table([pid])
+    except (OSError, RuntimeError):
+        return {}
+
+
+def _runs(pid, start, seen):
+    """Whether the holder still runs. `seen` keeps the listing, so that processes are listed every 2 s at most. One that
+    runs and cannot be listed counts as running."""
+    if not tempo_os.alive(pid):
+        return False
+    if start is None:
+        return True
+    at, table = seen.get(pid, (None, None))
+    if at is None or time.monotonic() - at >= 2:
+        table = _start_table(pid)
+        seen[pid] = time.monotonic(), table
+    return pid not in table or tempo_procs.alive(pid, start, table)
+
+
+def _holder(db, name):
+    return db.one("SELECT uid, pid, start_token, value, updated_at FROM leases WHERE machine_id = ? AND name = ?",
+                  (_machine(db), name))
+
+
+_HELD = set()  # the uids of the leases this process holds now
+
+
+def _left_over(row, start):
+    """A row of this very process that no block holds any more: its release failed."""
+    return row["pid"] == os.getpid() and row["start_token"] == start and row["uid"] not in _HELD
+
+
+def _old_lock(name):
+    """Whether a run of an older version holds the lock file of the run lease `name`. A plugin checkout's own cache
+    has its own slots and names, so it asks no older one."""
+    if name.split(":", 1)[0] not in ("heavy", "run"):
+        return False
+    if not os.environ.get("TEMPO_LOCK_DIR") and tempo_python.checkout(leases=True) is not None:
+        return False
+    import tempo_import  # inside: it imports this module at the top
+    return tempo_import.old_lock_held(name)
+
+
+def _take(backend, name, start, seen, pid, note=None):
+    """The uid of the lease row when `name` is now held by `pid`, whose start token is `start`, else None."""
+    with backend.read() as db:
+        judged = _holder(db, name)
+    if judged and not _left_over(judged, start) and _runs(judged["pid"], judged["start_token"], seen):
+        return None
+    if _old_lock(name):
+        return None
+    uid = _uid()
+    with backend.write() as db:
+        row = _holder(db, name)
+        if (row and row["uid"]) != (judged and judged["uid"]):
+            return None  # it is not the holder that was judged
+        columns = {"uid": uid, "pid": pid, "start_token": start, "value": None if note is None else _json(note)}
+        if row:
+            _update(db, "leases", {"uid": row["uid"]}, columns)
+        else:
+            _insert(db, "leases", {**columns, "name": name})
+    return uid
+
+
+@contextlib.contextmanager
+def lease(name, wait=None, note=None, pid=None):
+    """Hold the lease `name` for the block: True, or False when `wait` seconds pass while another process holds it.
+    `note`: a text that `leased` gives back. `pid`: the process of this machine that holds it, default this one."""
+    backend = _lease_backend(name)
+    pid = os.getpid() if pid is None else pid
+    start = _start_table(pid).get(pid, {}).get("start")
+    end = None if wait is None else time.monotonic() + wait
+    seen = {}
+    while True:
+        uid = _take(backend, name, start, seen, pid, note)
+        if uid or (end is not None and time.monotonic() >= end):
+            break
+        time.sleep(0.5 if end is None else min(0.5, max(end - time.monotonic(), 0)))
+    if uid:
+        _HELD.add(uid)
+    try:
+        yield uid is not None
+    finally:
+        if uid:
+            _HELD.discard(uid)  # first: a release that fails leaves a row this process can take again
+            with backend.write() as db:
+                # nothing when another process has taken it over
+                _delete(db, "leases", {"machine_id": _machine(db), "uid": uid})
+
+
+def leased(name):
+    """{"name", "pid", "start", "at", "note"} of the lease's live holder on this machine, else None."""
+    with _lease_backend(name).read() as db:
+        row = _holder(db, name)
+    if not row or not _runs(row["pid"], row["start_token"], {}):
+        return None
+    return {"name": name, "pid": row["pid"], "start": row["start_token"],
+            "at": tempo_db.epoch_seconds(row["updated_at"]), "note": _loads(row["value"]) if row["value"] else None}
+
+
+def lease_command(action, name, pid):
+    """`_lease take|release`: the lease of a process that is not this one and that outlives this command. 0, or 1 when
+    another holds it."""
+    backend = _lease_backend(name)
+    if action == "take":
+        start = _start_table(pid).get(pid, {}).get("start")
+        return 0 if _take(backend, name, start, {}, pid) else 1
+    with backend.write() as db:
+        _delete(db, "leases", {"machine_id": _machine(db), "name": name, "pid": pid})
+    return 0
+
+
+def claims_command(action, record, card):
+    """`_claims get|put`: the claims of one fleet worker or campaign. `put` reads the entry on stdin; null removes it."""
+    if action == "get":
+        found = records("claims", f"{record}/")
+        print(_json({key.split("/", 1)[1]: entry for key, entry in found.items()}))
         return 0
+    entry, key = json.load(sys.stdin), f"{record}/{card}"
+    if entry is None:
+        forget_record("claims", key)
+    else:
+        change_record("claims", key, lambda held: (held.clear(), held.update(entry)))
+    return 0
 
-    if a.cmd == "adopt":
-        st = adopt(d); save(d, st); print(f"STATE: {d.as_posix()}/state.json adopted from state.md  STAGE: {st['stage']}"); return 0
 
-    st = load(d)
-    if a.cmd == "pause":
-        return clear_pause(d, st) if a.clear else pause_task(d, st, lock)
-    if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
-        if lock:
-            lock.close()
-        sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
-    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: read-only, no event
-        if not st.get("waiting"):
-            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr); return 1
-        print(waiting_line(d, st)); return 0
+# ---------- the db group: the store as a whole ----------
+#
+
+EXPORT_FORMAT = "tempo-export"
+
+
+class _Stop(Exception):
+    """A db command that ends without doing its work: what to say, and the exit code."""
+
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def _newer(db, location):
+    """Refuse a store with tables or columns this plugin does not know: it would leave them out."""
+    version = db.one("SELECT version FROM schema_info WHERE id = 1")["version"]
+    if version > tempo_db.SCHEMA:
+        raise _Stop(f"REFUSED: {location}: the store is at schema {version} and this TEMPO knows schema "
+                    f"{tempo_db.SCHEMA}: update TEMPO", 5)
+    return version
+
+
+def db_status(a):
+    found = _backend().status()
+    place = Path(found["location"])
+    # a file where a folder of the place should be is no "no store yet": no write could make one there
+    if not found["exists"] and any(os.path.lexists(p) and not os.path.isdir(p) for p in place.parents):
+        tempo_db._check_place(place)
+    print(f"STORE: {tempo_db.shown(found['location'])}")
+    if not found["exists"]:
+        print("  there is no store yet: the first write makes it")
+    print(f"SCHEMA: version {found['version']}, min_plugin {found['min_plugin']}; this TEMPO knows schema "
+          f"{tempo_db.SCHEMA}")
+    print(f"JOURNAL: {found['journal_mode'] or '-'}, WAL size {found['wal_size']} bytes")
+    print(f"PYTHON: {found['interpreter']}, SQLite {found['sqlite']}")
+    if found["exists"]:
+        with _backend().read() as db:
+            print(f"GONE: {sum(map(_is_gone, _rows_in_use(db)))} tasks whose folder is gone")
+            print(f"AGENT RUNS: {db.one('SELECT COUNT(*) AS n FROM agent_runs')['n']} recorded")
+    import tempo_import
+    for line in tempo_import.status_lines(None if found["exists"] else os.path.dirname(found["location"])):
+        print(line)
+
+
+def db_import_files(a):
+    import tempo_import
+    if not a.dry_run:
+        tempo_db.location()  # a plugin checkout is refused before anything is read
+    try:
+        lines = tempo_import.run(skip=a.skip, dry_run=a.dry_run)
+    except OSError as e:
+        raise _Stop(f"REFUSED: {e}", 5) from e
+    for line in lines:
+        print(line)
+
+
+def _names_the_flag(store, error):
+    """The refusal of a damaged store by `db export`: it names `--partial` where that can read the store."""
+    try:
+        readable = tempo_db.header(store)["exists"]
+    except StoreError:
+        return error
+    if not readable:
+        return error
+    return _Stop(f"REFUSED: {error}. `db export --partial <file>` saves what can still be read", 5)
+
+
+def _incomplete(left_out):
+    """The line that says what an export left out: how many rows, and up to 10 of them by table and key."""
+    unknown = [f"{e['table']} (an unknown number of rows)" for e in left_out if e["key"] is None]
+    known = [f"{e['table']} {e['key']}" for e in left_out if e["key"] is not None]
+    count = f"{len(known)} row{'' if len(known) == 1 else 's'}"
+    if unknown:
+        count = f"{count} and an unknown number more" if known else "an unknown number of rows"
+    named = unknown + known[:10] + ([f"and {len(known) - 10} more"] if len(known) > 10 else [])
+    return tempo_db.shown(f"INCOMPLETE: left out: {count}: {', '.join(named)}")
+
+
+def _marked_in(text):
+    """The groups the export `text` records as imported; none when it cannot be read as one."""
+    found = set()
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    try:
+        for line in lines:
+            value = json.loads(line)
+            if value.get("table") == "imports":
+                found.add(value["row"]["import_group"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return set()
+    return found
+
+
+def _refuse_waiting(marked=()):
+    """`db new`, `db load` and `db export` wait for the import (AC-21). A store that is lost or damaged cannot say what
+    it has imported: these commands are the way on from it. `marked`: the groups an export to load records as imported,
+    as it does after a `db new` for a damaged store."""
+    import tempo_import
+    try:
+        for group in (g for g in tempo_import.GROUPS if g not in marked):
+            count = tempo_import.waiting(group)
+            if count:
+                raise _not_imported(f"{group}, {count} old files")
+    except (tempo_db.Lost, tempo_db.Damaged):
+        pass
+
+
+def db_export(a):
+    _refuse_waiting()
+    store = _backend()
+    try:
+        found = tempo_db.header(store) if a.partial else store.status()
+    except tempo_db.Damaged as e:
+        raise _names_the_flag(store, e)
+    if not found["exists"]:
+        raise _Stop(f"REFUSED: there is no store at {found['location']}: nothing to export")
+    out = Path(os.path.abspath(os.path.expanduser(a.file)))
+    own = {os.path.realpath(found["location"] + suffix) for suffix in ("", "-wal", "-shm", ".making")}
+    if os.path.realpath(out) in own:
+        raise _Stop(f"REFUSED: {out} is the store itself")
+    if tempo_db.kept_by_sqlite(out):
+        raise _Stop(f"REFUSED: {out}: {tempo_db.SQLITE_NAMES}: name another file")
+    met = tempo_db.machine_file_met(out)
+    if met:
+        raise _Stop(f"REFUSED: {out}: {met}: name another file")
+    existed = os.path.lexists(out)
+    left_out = []
+    if a.partial:
+        tables, left_out = store.salvage()
+        version, machine = found["version"], found["machine_id"]
+    else:
+        try:
+            with store.read() as db:  # one snapshot
+                version = _newer(db, found["location"])
+                machine = _machine(db)
+                tables = {table: db.all(f"SELECT * FROM {table} ORDER BY {', '.join(spec.key)}")
+                          for table, spec in tempo_db.TABLES.items()}
+        except tempo_db.Damaged as e:
+            raise _names_the_flag(store, e)
+    counts = {table: len(tables[table]) for table in tempo_db.TABLES}
+    lines = [_json({"table": table, "row": row}) for table in tempo_db.TABLES for row in tables[table]]
+    header = {"format": EXPORT_FORMAT, "schema": version, "machine_id": machine, "time": _stamp(), "rows": counts}
+    if a.partial:
+        header.update(partial=True, left_out=left_out)
+    part = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with open(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write("".join(line + "\n" for line in (_json(header), *lines)))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(part, 0o600)
+            tempo_db._at("export-written")
+            # the store may have moved to the output's path meanwhile
+            now = (tempo_db.header(store) if a.partial else store.status())["location"]
+            if os.path.realpath(out) in {os.path.realpath(now + suffix) for suffix in ("", "-wal", "-shm", ".making")}:
+                raise _Stop(f"REFUSED: {out} is the store itself")
+            _put_export(part, out, existed)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+    except OSError as e:
+        raise _Stop(f"REFUSED: {out}: {e}") from e
+    print(f"EXPORTED: {len(lines)} rows of {tempo_db.shown(found['location'])} to {out}")
+    if left_out:
+        raise _Stop(_incomplete(left_out))
+    why = a.partial and tempo_db.damage(store)
+    if why:
+        print(f"WARN: {tempo_db.shown(found['location'])}: the store is damaged ({why}): every row that could be "
+              "read is in the file")
+
+
+def _put_export(part, out, existed):
+    """Put the written export in place. Of the files that are there, only an earlier export is replaced; one that was
+    not there at the start is never replaced."""
+    if existed:
+        refused = f"REFUSED: {out} is no earlier export, so it is not replaced: name another file"
+        try:
+            if not stat.S_ISREG(os.stat(out).st_mode):  # a pipe would hold the read up for good
+                raise _Stop(refused)
+            with open(out, "rb") as f:
+                header = json.loads(f.readline(1 << 26))  # `left_out` can be long
+        except FileNotFoundError:
+            existed = False  # it is gone by now
+        except (OSError, ValueError, RecursionError) as e:
+            raise _Stop(refused) from e
+        else:
+            if not isinstance(header, dict) or header.get("format") != EXPORT_FORMAT:
+                raise _Stop(refused)
+    if not existed:
+        try:
+            os.link(part, out)  # unlike a rename, it never replaces a file that came there meanwhile
+            return
+        except FileExistsError:
+            pass
+        except OSError:  # a file system without hard links
+            if not os.path.lexists(out):
+                tempo_os.replace(part, out)
+                return
+        raise _Stop(f"REFUSED: {out}: a file came there meanwhile")
+    tempo_os.replace(part, out)
+
+
+def _load_refused(file, reasons):
+    shown = [f"- {r}" for r in reasons[:10]]
+    if len(reasons) > 10:
+        shown.append(f"and {len(reasons) - 10} more")
+    return _Stop("\n".join([f"REFUSED: {file} is not loaded, nothing changed:", *shown]))
+
+
+def _storable(value):
+    """Whether a value of an export is one a column can hold."""
+    if type(value) is int:
+        return -2 ** 63 <= value < 2 ** 63
+    if type(value) is str:
+        return not any("\ud800" <= c <= "\udfff" for c in value)
+    return value is None or type(value) is float
+
+
+def _read_export(file, text):
+    """({table: rows}, what a partial export left out) of the `text` of the export `file`, checked as a whole before
+    anything is written to the store."""
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    foreign = _load_refused(file, ["it is not an export of `db export`"])
+    try:
+        header = json.loads(lines[0])
+        if header["format"] != EXPORT_FORMAT or type(header["schema"]) is not int:
+            raise foreign
+        counts = {table: int(n) for table, n in header["rows"].items()}
+        left_out = header.get("left_out", [])
+        if not isinstance(left_out, list) or not all(isinstance(e["table"], str) and (
+                e["key"] is None or isinstance(e["key"], str)) for e in left_out):
+            raise foreign
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as e:
+        raise foreign from e
+    if header["schema"] > tempo_db.SCHEMA:
+        raise _load_refused(file, [f"it has a newer schema ({header['schema']}) than this TEMPO knows "
+                                   f"({tempo_db.SCHEMA}): update TEMPO"])
+    if set(counts) - set(tempo_db.TABLES):
+        raise foreign
+    expected = sum(counts.values())
+    rows, known = {table: [] for table in tempo_db.TABLES}, {t: set(tempo_db.columns(t)) for t in tempo_db.TABLES}
+    for number, line in enumerate(lines[1:], 2):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError) as e:
+            if number == len(lines):
+                raise _load_refused(file, [f"it is cut short: expected {expected} rows, and line {number} is not "
+                                           "complete"]) from e
+            raise foreign from e
+        table, row = (entry.get("table"), entry.get("row")) if isinstance(entry, dict) else (None, None)
+        if (not isinstance(table, str) or table not in known or not isinstance(row, dict) or set(row) != known[table]
+                or not all(map(_storable, row.values()))):
+            raise foreign
+        rows[table].append(row)
+    wrong = [f"expected {counts.get(t, 0)} rows of {t}, found {len(found)}" for t, found in rows.items()
+             if counts.get(t, 0) != len(found)]
+    if wrong:
+        total = sum(map(len, rows.values()))
+        raise _load_refused(file, [f"it is cut short or changed: expected {expected} rows, found {total}", *wrong])
+    return rows, left_out
+
+
+# columns that record what a row's own machine has seen: a row gains them later with the same revision
+_BOOKKEEPING = {"tasks": ("marked_at",)}
+
+
+def _same_row(table, stored, row):
+    return all(stored[name] == value for name, value in row.items() if name not in _BOOKKEEPING.get(table, ()))
+
+
+def _load_rows(db, file, rows):
+    """Add the rows the store misses. Raises with the reasons, so that the transaction writes nothing."""
+    empty = not any(db.one(f"SELECT 1 AS x FROM {t} LIMIT 1") for t in tempo_db.TABLES if t != "machines")
+    tasks = {r["uid"]: f"task {r['label']}" for r in rows["tasks"]}
+    _merge_places(db, rows)
+    _tie_links(db, rows)
+    reasons, added = [], _merge_imports(db, rows)
+    for table, spec in tempo_db.TABLES.items():
+        for row in rows[table]:
+            key = {name: row[name] for name in spec.key}
+            of = tasks.get(row.get("uid") if table == "tasks" else row.get("task_uid", row.get("owner_uid")))
+            said = f"{table} {'/'.join(map(str, key.values()))}{f' of {of}' if of else ''}"
+            stored = db.one(f"SELECT * FROM {table} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+                            tuple(key.values()))
+            if stored and table == "machines":
+                if empty:  # the file's row takes the place of the one the new store made for itself
+                    _replace_row(db, table, key, row)
+                continue
+            if stored:
+                if not _same_row(table, stored, row):
+                    reasons.append(f"{said}: differs from the stored row with the same key")
+                continue
+            taken = None
+            for cols, partial in spec.unique:
+                if (partial and row[partial] is not None) or any(row[c] is None for c in cols):
+                    continue
+                where = [f"{c} = ?" for c in cols] + ([f"{partial} IS NULL"] if partial else [])
+                if db.one(f"SELECT 1 AS x FROM {table} WHERE {' AND '.join(where)}", tuple(row[c] for c in cols)):
+                    taken = cols
+            if taken:
+                same = "folder" if table == "tasks" else ", ".join(taken)
+                reasons.append(f"{said}: the store holds another row with the same {same}")
+                continue
+            try:
+                db.run(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                       tuple(row.values()))
+                added += 1
+            except StoreError as e:
+                reasons.append(f"{said}: {e}")
+    if reasons:
+        raise _load_refused(file, reasons)
+    return added
+
+
+def _take_stored(db, rows, table, columns):
+    """Take the rows of `table` that the store has under the same `columns` out of `rows`. Returns {the uid of the file's
+    row: that of the stored one, which stays}."""
+    same, kept = {}, []
+    for row in rows[table]:
+        stored = db.one(f"SELECT uid FROM {table} WHERE {' AND '.join(f'{c} = ?' for c in columns)}",
+                        tuple(row[c] for c in columns))
+        if stored:
+            same[row["uid"]] = stored["uid"]
+        else:
+            kept.append(row)
+    rows[table] = kept
+    return same
+
+
+def _merge_places(db, rows):
+    """A repo, a checkout and an old file that both the store and the file have are one thing, whatever their uids: what
+    an import made since the export is such a row. The stored one stays, and what the file ties to its own row is tied
+    to the stored one."""
+    repos = _take_stored(db, rows, "repos", ("repo_key",))
+    for row in rows["checkouts"]:
+        row["repo_uid"] = repos.get(row["repo_uid"], row["repo_uid"])
+    checkouts = _take_stored(db, rows, "checkouts", ("machine_id", "path"))
+    for table in ("tasks", "fleets", "campaigns"):
+        for row in rows[table]:
+            row["checkout_uid"] = checkouts.get(row["checkout_uid"], row["checkout_uid"])
+    moved = [('{"$place": [' + _json(old) + ", ", '{"$place": [' + _json(new) + ", ")
+             for old, new in checkouts.items() if old != new]
+    for row in (row for table in rows.values() for row in table):
+        if isinstance(row.get("value"), str):
+            for old, new in moved:
+                row["value"] = row["value"].replace(old, new)
+    # an old file's stored row is the newer truth, and so are its attributes
+    files = _take_stored(db, rows, "imported_files", ("machine_id", "path"))
+    owners = {**repos, **checkouts}
+    rows["attrs"] = [{**row, "owner_uid": owners.get(row["owner_uid"], row["owner_uid"])}
+                     for row in rows["attrs"] if row["owner_uid"] not in files]
+
+
+_PLACE = re.compile(r'\{"\$place": \["[^"]*", "(?:[^"\\]|\\.)*"\]\}')
+
+
+def _tie_links(db, rows):
+    """A link that one side stored as a place, while only the other side has the task there, names that task from now on,
+    so that it follows the task. It is done here, where it is known which task is meant: once either has moved, it is not.
+    A side that has both the link and the task keeps the link as it is: it means a folder that was made again. A stored
+    row keeps its revision, for a row of the file is compared with it."""
+    def places(tasks):
+        return {_json({"$place": [r["checkout_uid"], r["folder"]]}): r["uid"] for r in tasks if r["replaced_at"] is None}
+
+    def tied(value, tasks):
+        """(`value` with its places turned into tasks, the last of those tasks or None)."""
+        found = [uid for uid in map(tasks.get, _PLACE.findall(value)) if uid]
+        turned = _PLACE.sub(lambda m: _json({"$task": tasks[m[0]]}) if m[0] in tasks else m[0], value)
+        return turned, found[-1] if found else None
+
+    stored = db.all("SELECT uid, checkout_uid, folder, replaced_at FROM tasks")
+    ours, theirs = {r["uid"] for r in stored}, {r["uid"]: r for r in rows["tasks"]}
+    here = places(r for r in stored if r["uid"] not in theirs)
+    brought = places(r for uid, r in theirs.items() if uid not in ours)
+    for table, keys in _REF_ROWS:
+        kept, given = [], set()
+        for row in rows[table]:
+            given.add(tuple(row[k] for k in keys))
+            row["value"], uid = tied(row["value"], here)
+            if uid and table == "campaign_nodes":
+                row["task_uid"] = uid
+            if uid and table == "attrs" and row["name"] == "parent" and row["owner_uid"] in theirs:
+                theirs[row["owner_uid"]]["parent_uid"] = uid
+            else:
+                kept.append(row)
+        rows[table] = kept
+        if not brought:
+            continue
+        for row in db.all(f"SELECT {', '.join(keys)}, value FROM {table} WHERE value LIKE ?", ('%{"$place": %',)):
+            key = tuple(row[k] for k in keys)
+            value, uid = tied(row["value"], brought)
+            if not uid or key in given:
+                continue
+            where = " AND ".join(f"{k} = ?" for k in keys)
+            if table == "attrs" and row["name"] == "parent" and row["owner_uid"] in ours:
+                db.run(f"DELETE FROM attrs WHERE {where}", key)
+                db.run("UPDATE tasks SET parent_uid = ? WHERE uid = ?", (uid, row["owner_uid"]))
+            elif table == "campaign_nodes":
+                db.run(f"UPDATE campaign_nodes SET value = ?, task_uid = ? WHERE {where}", (value, uid, *key))
+            else:
+                db.run(f"UPDATE {table} SET value = ? WHERE {where}", (value, *key))
+
+
+def _merge_imports(db, rows):
+    """A store that imported a group since the export was made holds its own row for it. The file's row is merged into
+    that one and taken out of `rows`: the earlier time stays, and the Backup records of both. Returns how many records
+    were added."""
+    added, kept = 0, []
+    for row in rows["imports"]:
+        stored = db.one("SELECT uid, imported_at FROM imports WHERE machine_id = ? AND import_group = ?",
+                        (row["machine_id"], row["import_group"]))
+        if not stored:
+            kept.append(row)
+            continue
+        if row["imported_at"] < stored["imported_at"]:
+            _update(db, "imports", {"uid": stored["uid"]}, {"imported_at": row["imported_at"]})
+        mine = {r["name"]: r["value"] for r in
+                db.all("SELECT name, value FROM attrs WHERE owner_uid = ?", (stored["uid"],))}
+        for attr in [x for x in rows["attrs"] if x["owner_uid"] == row["uid"]]:
+            rows["attrs"].remove(attr)
+            if attr["value"] in mine.values():
+                continue
+            name, number = attr["name"], 1
+            while name in mine:  # another record of the same name: both stay
+                number += 1
+                name = f"{attr['name']}:{number}"
+            values = {**attr, "owner_uid": stored["uid"], "name": name}
+            db.run(f"INSERT INTO attrs ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                   tuple(values.values()))
+            mine[name] = attr["value"]
+            added += 1
+    rows["imports"] = kept
+    return added
+
+
+def _replace_row(db, table, key, row):
+    sets = [name for name in row if name not in key]
+    db.run(f"UPDATE {table} SET {', '.join(f'{n} = ?' for n in sets)} WHERE {' AND '.join(f'{n} = ?' for n in key)}",
+           (*(row[n] for n in sets), *key.values()))
+
+
+def db_load(a):
+    # read once: a pipe has nothing left for a second read
+    try:
+        text, unread = Path(a.file).expanduser().read_text(encoding="utf-8"), None
+    except (OSError, UnicodeDecodeError, RuntimeError) as e:  # RuntimeError: ~ of an unknown user
+        text, unread = "", e  # refused below, after what waits and the store are looked at
+    _refuse_waiting(_marked_in(text))
+    store = _backend()
+    given_up = False  # the file at the default place leads nowhere, and is moved aside once the export is accepted
+    try:
+        found = store.status()
+    except tempo_db.Lost:
+        tempo_db.refuse_missing_folder(tempo_db.location()["location"])
+        found = None
+    except tempo_db.Damaged as e:
+        if not tempo_db.given_up(e):
+            raise
+        found, given_up = None, True
+    if found and found["exists"]:
+        location = found["location"]
+        with store.read() as db:
+            _newer(db, location)
+    if unread:
+        raise _load_refused(a.file, [f"it cannot be read: {unread}"]) from unread
+    rows, left_out = _read_export(a.file, text)
+    again = 0
+    if left_out:
+        print(_incomplete(left_out))
+        # a row the store lost can be what such a file holds: the next import judges the files anew, deleting none
+        kept = [row for row in rows["imported_files"] if row["state"] != "imported"]
+        again, rows["imported_files"] = len(rows["imported_files"]) - len(kept), kept
+    if given_up:
+        _move_aside()
+    added = []
+
+    def fill(db):
+        added.append(_load_rows(db, a.file, rows))
+
+    if found and found["exists"]:
+        with store.write() as db:
+            _newer(db, location)
+            fill(db)
+        location = store.status()["location"]  # the write went where the store is by then
+    else:
+        location = tempo_db.make(tempo_db.location(), fill)
+    print(f"LOADED: {added[-1]} rows of {a.file} into {tempo_db.shown(location)}")
+    if again:
+        print(f"JUDGED AGAIN: old files recorded as imported and not yet deleted: {again}. The export does not vouch "
+              "for them: `db import-files` reads them again and deletes none on its word")
+
+
+def _move_aside():
+    """Move the damaged store of the machine aside, and say under which name."""
+    try:
+        aside = tempo_db.set_aside(tempo_db.location()["location"])
+    except tempo_db.Refused as e:
+        raise _Stop(f"REFUSED: {e}") from e
+    if aside:
+        print(f"MOVED ASIDE: {tempo_db.shown(aside)}")
+
+
+def db_new(a):
+    _refuse_waiting()
+    try:
+        found = _backend().status()
+        if found["exists"]:
+            raise _Stop(f"REFUSED: there is a readable store at {found['location']}: `db new` makes one only where "
+                        "none can be read")
+    except tempo_db.Lost:
+        tempo_db.refuse_missing_folder(tempo_db.location()["location"])
+    except tempo_db.Damaged:  # one whose moved_to leads to no store is damaged where it lies, and still named
+        _move_aside()
+    print(f"NEW: {tempo_db.shown(tempo_db.make(tempo_db.location()))}, an empty store")
+
+
+def _live_holders(db, table):
+    """Why the store may not move now: another session, a supervisor or a lease of this machine that is running."""
+    def runs(pid, start=None):
+        if pid in table:
+            return tempo_procs.alive(pid, start, table)
+        return tempo_os.alive(pid)  # it started after the table was read
+
+    machine, me = _machine(db), tempo_procs.find_owner(table)
+    for s in db.all("SELECT pid, start_token FROM sessions WHERE machine_id = ? AND ended_at IS NULL", (machine,)):
+        if s["pid"] != me and runs(s["pid"], s["start_token"]):
+            return f"another live TEMPO session works with the store (pid {s['pid']}): close it first"
+    for kind in ("fleet", "campaign"):
+        for key, uid, _ in _rows_of(db, kind):
+            pid = _attrs(db, uid).get("supervisor_pid")
+            command = table.get(pid, {}).get("command")
+            if type(pid) is int and runs(pid) and (tempo_os.WINDOWS or command is None or "_supervise" in command):
+                return (f"a live supervisor of the {kind} {tempo_db.shown(key)} (pid {pid}) works with the store: "
+                        "stop it first")
+    for held in db.all("SELECT name, pid, start_token FROM leases WHERE machine_id = ?", (machine,)):
+        if held["pid"] != os.getpid() and runs(held["pid"], held["start_token"]):
+            return f"a live lease, {tempo_db.shown(held['name'])}, is held by pid {held['pid']}: wait for it to end"
+    return None
+
+
+def db_use(a):
+    repo = Path(a.repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise _Stop(f"REFUSED: {repo} is not a folder")
+    store = _backend().status()  # the store itself first: one that cannot be read is refused whatever the repo says
+    here = store["location"]
+    try:
+        wanted = json.loads(tempo_procs.cfg(repo, "state-db"))
+    except subprocess.CalledProcessError as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read:\n{(e.stdout + e.stderr).strip()}") from e
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise _Stop(f"REFUSED: the config of {repo} cannot be read: {e}") from e
+    if wanted["location"] is None:
+        print(f"NOTHING TO MOVE: the config of {repo} names no state.db.location. The store is at {tempo_db.shown(here)}")
+        return
+    target = os.path.abspath(os.path.expanduser(wanted["location"]))
+    if "\0" not in target and os.path.realpath(target) == os.path.realpath(here):  # move() refuses such a one
+        print(f"NOTHING TO MOVE: the store is already at {tempo_db.shown(here)}")
+        return
+    if os.environ.get("TEMPO_CACHE"):
+        raise _Stop("REFUSED: TEMPO_CACHE is set, so the store in use is that cache's and not the machine's: unset it")
+    table = tempo_procs.snapshot()
+    python = sys.executable if tempo_os.WINDOWS else "python3"  # Windows may have no python3 on PATH
+    again = [python, os.path.abspath(__file__), "db", "use", "--repo", str(repo)]
+    kept = []
+    try:
+        done, start = tempo_db.move(tempo_db.location(), target, wanted.get("password_env"),
+                                    lambda db: _live_holders(db, table), again, kept)
+    except tempo_db.Refused as e:
+        raise _Stop(f"REFUSED: {e}") from e
+    finally:  # also of a move that was refused after it
+        for name in kept:
+            print(f"KEPT ASIDE: {tempo_db.shown(name)}")
+    if done == "moved":
+        print(f"MOVED: the store is at {target}. It was at {tempo_db.shown(start)}, which now sends every open there")
+    elif done == "made":
+        print(f"NEW: {target}, an empty store: there was none at {tempo_db.shown(start)}")
+    else:
+        print(f"NOTHING TO MOVE: the store is already at {target}")
+
+
+DB_COMMANDS = {"status": db_status, "export": db_export, "load": db_load, "use": db_use, "new": db_new,
+               "import-files": db_import_files}
+
+
+def db_command(a):
+    def refused(text):  # it may quote the store: a place it moved to, a row of an export
+        print("\n".join(map(tempo_db.shown, str(text).split("\n"))), file=sys.stderr)
+
+    import tempo_import
+    try:
+        DB_COMMANDS[a.action](a)
+    except tempo_import.Stopped as e:  # its lines say it all
+        refused(e)
+        return e.code
+    except _Stop as e:
+        refused(e)
+        return e.code
+    except NotImported as e:
+        refused(f"NOT IMPORTED: {e}")
+        return 4
+    except StoreError as e:
+        refused(f"REFUSED: {e}")
+        return 5
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    importing = argv[:1] != ["--no-import"]  # private: for the scripts that never start the import
+    if not importing:
+        del argv[0]
+    try:
+        return _run(argv, importing)
+    except NotImported as e:
+        print(f"NOT IMPORTED: {e}", file=sys.stderr)
+        return 4
+    except StoreError as e:
+        print(f"REFUSED: {_said(e, argv)}", file=sys.stderr)
+        return 5
+
+
+def _said(error, argv):
+    """The refusal of a task's command whose write could not get the store's lock in time (AC-4)."""
+    cause = error.__cause__
+    if argv[:1] != ["db"] and type(cause).__module__ == "sqlite3" \
+            and tempo_db._busy(cause):
+        return f"the TEMPO database {tempo_db.shown(tempo_db.location()['location'])} is busy"
+    return str(error)
+
+
+def _prepare(a, d, st):
+    """What a command reads before its change, from the task as `st` has it: git, `ps`, config and `gh` calls, which no
+    transaction may wait for, and reads of other tasks. A command that waited gives the change the Change number of
+    `st`, so what came in meanwhile makes it read again."""
+    slow = {}
+    target = a.stage if a.cmd == "set" else a.to if a.cmd == "log" else None
+    if target and sync_due(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL")):
+        slow["sync"] = start_sync_missing(d, st, target, (a.cmd == "set" and a.mode) or st.get("mode", "FULL"))
+    if target == "QA":  # as the state will be: a `set` can change what is owed in the same write
+        new = {k: v for k in ("lane", "mode", "task_branch", "base_commit") if (v := getattr(a, k, None)) is not None}
+        new.update({k: getattr(a, k) == "on" for k in ("critical", "pattern") if getattr(a, k, None)})
+        slow["review"] = qa_review_miss(d, {**st, **new})
+    if a.cmd == "set" and a.critical:
+        slow["left_triage"] = any(not str(x.get("state", "TRIAGE/")).startswith("TRIAGE/") for x in events(d))
+    if a.cmd == "pr" and a.action == "refresh":
+        todo = [e for e in st["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]
+        if todo:
+            import tempo_ci  # only here: no other command needs gh
+            slow["prs"] = tempo_ci.snapshot([(e["checkout"] if e.get("checkout") and Path(e["checkout"]).is_dir() else None,
+                                              e["url"]) for e in todo])["prs"]
+    if a.cmd == "reviews":
+        slow["audit"] = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
+        slow["agents"] = started_agents(d)
+    if a.cmd == "decide" and a.accept_audit and a.kind:  # autopilot's check-6 accept (orchestrator 4.5.2, #198)
+        if a.kind.upper() != "SMALL-ASK" or a.accept_audit != "6" or (a.source or "").strip() != AUTO_ACCEPT_FROM:
+            sys.exit(f"tempo_state: autopilot accepts only an AUDIT check 6, as `decide <dir> SMALL-ASK --from "
+                     f"\"{AUTO_ACCEPT_FROM}\" --accept-audit 6 --hash <head> --question ... --choice ... --why ...`. "
+                     "Every other accept is Jorge's: --accept-audit N --hash H --gate '<his answer>', no KIND.")
+        if not all((x or "").strip() for x in (a.question, a.choice, a.why)):
+            sys.exit("tempo_state: decide needs --question, --choice and --why")
+        if st.get("flow") == "WORKSPACE" or st.get("parent"):
+            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8), on the parent or on a child's head, is Jorge's "
+                     "to accept: raise AUDIT and ask him.")
+        repo = review_repo(d, a.repo)
+        full = (git(repo, "rev-parse", "--verify", "--quiet", f"{(a.hash or '').strip()}^{{commit}}") or "").strip()
+        if not full:
+            sys.exit(f"tempo_state: --hash {a.hash!r} is not a commit in {repo}: check 6 is accepted at the head commit")
+        # limits.order_check from the config itself: a missing --order-check must not hide a missing order check.
+        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check or order_check_on(repo))
+        verdict = autopilot_verdict(result, missing, unreviewed, classes)
+        if verdict != "ACCEPTABLE":
+            sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "
+                     f"{result}{', ' + verdict if verdict else ''} (orchestrator 4.5.1 AUDIT). Raise AUDIT and ask Jorge.")
+        slow["accept"] = full, unreviewed, classes
+    return slow
+
+
+# what of `_prepare` waits for another process, so a change that came in meanwhile makes it run again
+_WAITED = ("sync", "prs", "audit", "accept", "drop", "review")
+
+
+def _sync_miss(d, st, target, mode, slow):
+    """What `start_sync_missing` found before the change. ChangedMeanwhile when it was not asked and now would be."""
+    if not sync_due(d, st, target, mode):
+        return None
+    if "sync" not in slow:
+        raise ChangedMeanwhile(f"{d}: the task changed")
+    return slow["sync"]
+
+
+def _drop_checks(a, d, st):
+    """The exit code of a `drop` that is refused, else None."""
+    if not (a.why or "").strip():
+        return drop_refusal("no --why")
+    if st["status"] == "DONE":
+        return drop_refusal("task is DONE")
+    if st["status"] == "DROPPED":
+        return drop_refusal("already DROPPED")
+    if a.expect and st["status"] != a.expect:
+        return drop_refusal(f"status changed to {st['status']}")
+    kids = {k: c["folder"] for k, c in (st.get("children") or {}).items()
+            if c.get("folder") and not archived(c["folder"])}
+    waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
+    for g in a.guard:
+        m = re.match(r"^child (\S+): ", g)
+        if (g[m.end():] if m else g).startswith("session running"):
+            if not m:
+                waived.add(Path(d).resolve())
+            elif m.group(1) in kids:
+                waived.add(Path(kids[m.group(1)]).resolve())
+    if live_session([x for x in [d, *kids.values()] if Path(x).resolve() not in waived]):
+        return drop_refusal("guard: session running")
+    return None
+
+
+class _Outcome:
+    """What one command's change leaves to do once it is committed."""
+
+    def __init__(self):
+        self.code = None  # the exit code of a command that ends at once after its change
+        self.write = self.emit = True
+        self.pause_line = False
+        self.closed = None  # agent ids this command took off the in-flight list
+        self.notify_job = None  # ("alert"|"close", wait_seq): the notifier this command starts once the state is saved
+        self.note = None  # the limit line `log` prints after the STATE line
+        self.extra = {}  # fields the event carries beyond the arguments (the old reason of a revive)
+        self.agents = []  # one event per agent: every reader takes an `agent` event as one id with its label and output
+
+
+def _edit(a, d, st, slow, out):
+    """Make the command's change to `st`, inside its transaction: no git, `ps`, config or `gh` call here. Returns the
+    exit code of a command that ends at once, else None."""
     if a.cmd == "notified":  # the notifier's record of one send (tempo_notify.py); a wait that moved on drops it
         if (st.get("status") != "WAITING-ON-JORGE" or not st.get("waiting")
                 or int(st.get("wait_seq") or 0) != a.seq):
-            print("stale"); return 0
+            print("stale")
+            out.write, out.emit = False, False
+            return 0
         st.setdefault("notified_via", []).append({"at": now(), "seq": a.seq, "step": a.step,
                                                   "channel": a.channel, "result": a.result})
-        save(d, st); emit(st); print("ok"); return 0
+        print("ok")
+        return 0
+    if a.cmd == "wait" and (a.file or a.clear) and st["status"] == "DROPPED":  # only the revive changes a dropped task
+        sys.exit("tempo_state: the task is DROPPED; only Jorge's revive changes it: `set --status RUNNING`")
     if a.cmd == "drop":
-        if not (a.why or "").strip():
-            return drop_refusal("no --why", lock)
-        if st["status"] == "DONE":
-            return drop_refusal("task is DONE", lock)
-        if st["status"] == "DROPPED":
-            return drop_refusal("already DROPPED", lock)
-        if a.expect and st["status"] != a.expect:
-            return drop_refusal(f"status changed to {st['status']}", lock)
-        kids = {k: c["folder"] for k, c in (st.get("children") or {}).items() if c.get("folder")}
-        waived = set()  # each `session running` guard is Jorge's yes past the one folder it names
-        for g in a.guard:
-            m = re.match(r"^child (\S+): ", g)
-            if (g[m.end():] if m else g).startswith("session running"):
-                if not m:
-                    waived.add(Path(d).resolve())
-                elif m.group(1) in kids:
-                    waived.add(Path(kids[m.group(1)]).resolve())
-        if live_session([x for x in [d, *kids.values()] if Path(x).resolve() not in waived]):
-            return drop_refusal("guard: session running", lock)
         if st.get("waiting") and int(st.get("wait_seq") or 0):
-            notify_job = ("close", int(st["wait_seq"]))
+            out.notify_job = ("close", int(st["wait_seq"]))
         dropped = [f for f in st["followups"] if f["status"] == "OPEN"]
         for f in dropped:
             f["status"], f["why"] = "DROPPED", f"task dropped: {a.why}"
@@ -1794,7 +4813,7 @@ def main(argv=None):
         st["waiting"], st["next"], st["agents"], st["status"] = None, None, {}, "DROPPED"
         st["counters"].pop("review_held", None)
         st["counters"].pop("review_open", None)
-        event_extra.update(why=a.why)
+        out.extra.update(why=a.why)
     elif a.cmd == "set":
         if a.status == "DROPPED":
             sys.exit("tempo_state: DROPPED is written only by `drop --why TEXT`; `set --status RUNNING` revives a dropped task")
@@ -1806,15 +4825,15 @@ def main(argv=None):
                 if f["id"] in old.get("followups", []) and f["status"] == "DROPPED":
                     f["status"] = "OPEN"
                     f.pop("why", None)
-            event_extra.update(ev="revive", why=old.get("why"))
-        past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or left_triage(d)  # `--stage TRIAGE` again does not reopen it
+            out.extra.update(ev="revive", why=old.get("why"))
+        past = st["stage"] != "TRIAGE" or any(e[-3] != "TRIAGE" for e in st["log"]) or slow.get("left_triage")  # `--stage TRIAGE` again does not reopen it
         if a.critical and (a.critical == "on") != bool(st.get("critical")) and past:  # either way: never dropped silently
             if not a.gate:
                 sys.exit("critical after triage needs Jorge's gate: pass --gate '<his answer>'")
             st.setdefault("gates", []).append({"at": now(), "stage": st["stage"], "gate": f"critical {a.critical}", "answer": a.gate})
         if st["status"] in ENDED and a.stage and a.stage != "DONE" and a.status is None:  # a set on an ended task tears it down
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with --status RUNNING --stage {a.stage}")
-        miss = a.stage and start_sync_missing(d, st, a.stage, a.mode or st.get("mode", "FULL"))
+        miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
         refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
@@ -1879,6 +4898,8 @@ def main(argv=None):
         if st.get("overlap") and held_back:
             sys.exit(f"tempo_state: the integrate of {st['overlap']['head']} has not passed: log it before stage "
                      f"{held_back} (orchestrator 3.9.1)")
+        if slow.get("review"):
+            sys.exit(slow["review"])
         if a.review_hold or a.stage == "DONE" or a.status in ENDED:  # a finished task holds no round
             st["counters"].pop("review_held", None)
             st["counters"].pop("review_open", None)
@@ -1890,7 +4911,7 @@ def main(argv=None):
         if st["status"] in ENDED:
             if st["agents"]:
                 print(f"CLEARED: {len(st['agents'])} agent(s) still listed in flight: {', '.join(v['label'] for v in st['agents'].values())}")
-            closed = list(st["agents"])
+            out.closed = list(st["agents"])
             st["agents"] = {}
     elif a.cmd == "log":
         held_back = next((x for x in (a.stage, a.to) if x in OVERLAP_HELD), "BUILD" if a.to == "BUILD" else None)
@@ -1930,26 +4951,27 @@ def main(argv=None):
             if a.stage == "REVIEW" and rnd and o.parent.name == "review" and o.name.endswith(f"-r{rnd.group(1)}.md"):
                 return True  # the round's findings close its reviewers
             return False
-        closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
-        for aid in closed:
+        out.closed = [k for k, v in st["agents"].items() if done_with(v.get("output"))]
+        for aid in out.closed:
             st["agents"].pop(aid)  # its output is logged, so it is no longer in flight
-        remember_agents(st, closed)
+        remember_agents(st, out.closed)
         if st["status"] in ENDED and a.to:
             sys.exit(f"tempo_state: the task is {st['status']}; reopen it with `set --status RUNNING --stage {a.to}`")
         st["next"] = a.next  # the caller sets the next step; a stale one never survives a log
         if a.to in BUILT_STAGES and st.get("explain") and st.get("mode", "FULL") == "FULL":
             sys.exit(f"tempo_state: --explain is pending: raise the stop that carries the explanation (GATE-EXPLAIN, GATE-SPEC or GATE-PLAN, orchestrator 4.4.1) and wait for "
                      f"Jorge's own reply before stage {a.to}")
-        miss = a.to and start_sync_missing(d, st, a.to, st.get("mode", "FULL"))
+        miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
+        refused = (flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
+                   or slow.get("review"))
         if refused:
             sys.exit(refused)
         if a.to:
             st["stage"] = a.to
         if a.stage == "INTEGRATE" and a.result == "FAIL":
-            note = void_overlap(d, st)  # after every refusal above: it moves files
+            out.note = void_overlap(d, st)  # after every refusal above: it moves files
         m = re.search(r"findings-r(\d+)\.md$", a.artifact)
         if a.stage == "REVIEW" and m:  # the findings file is the round's record; the counter never lags it
             st["counters"]["review"] = max(st["counters"]["review"], int(m.group(1)))
@@ -1971,7 +4993,7 @@ def main(argv=None):
             c["qa"] = max(c["qa"], int(m.group(3)))
             if (a.stage in ("QA", "JOINT-QA") and a.result == "FAIL" and c.get("qa_limit") and c["qa"] >= c["qa_limit"]
                     and st.get("flow") not in REPORT_FLOWS):  # a /tempo:qa FAIL is its report, not a loop to stop  # 3.11, 6.7: QA stops at the limit
-                note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
+                out.note = f"LIMIT: qa rounds {c['qa']} of {c['qa_limit']}; raise LOOP-LIMIT"
     elif a.cmd == "bump":
         c = st["counters"]
         if a.hold and a.counter != "review":
@@ -1984,13 +5006,13 @@ def main(argv=None):
             c["review_open"] = c["review"]
             if o:
                 o["took"] = "held"
-            save(d, st); emit(st); print(f"HELD: review round {c['review']} was counted already; review it")
-            print_pause_line(d, st)
+            print(f"HELD: review round {c['review']} was counted already; review it")
+            out.pause_line = True
             return 0
-        if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not round_started(c["review"]):
+        if a.counter == "review" and not a.hold and c.get("review_open") == c["review"] and not _round_started(d, c["review"]):
             # the session died after the bump and before the reviewers started: resume runs 3.10.1 again
-            save(d, st); emit(st); print(f"REUSED: review round {c['review']} was counted and never started; review it")
-            print_pause_line(d, st)
+            print(f"REUSED: review round {c['review']} was counted and never started; review it")
+            out.pause_line = True
             return 0
         if a.counter == "review":
             c.pop("review_open", None)
@@ -2004,9 +5026,9 @@ def main(argv=None):
             o["took"] = "new"
         if code:
             if a.counter == "ci" or (a.counter == "review" and code == 2 and not a.hold):
-                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <old + 1>` then gives exactly one more
-            save(d, st); emit(st); print(line)
-            print_pause_line(d, st)
+                c[a.counter] -= 1  # no round ran: `ci-limit` or `review-limit <count + 1>` then gives exactly one more
+            print(line)
+            out.pause_line = True
             return code
         if a.next:
             st["next"] = a.next.replace("{n}", str(c[a.counter]))
@@ -2015,7 +5037,7 @@ def main(argv=None):
         if not re.fullmatch(r"[0-9a-f]{7,40}", head):
             sys.exit(f"tempo_state: overlap --head takes a commit hash, not '{head}'")
         if (st.get("overlap") or {}).get("head") != head:
-            note = void_overlap(d, st)
+            out.note = void_overlap(d, st)
             st["overlap"] = {"head": head, "files": overlap_files(d), "took": None}
     elif a.cmd == "wo":
         cur = st["work_orders"].setdefault(a.wo, {})
@@ -2029,52 +5051,38 @@ def main(argv=None):
         if a.status in ("DONE", "BLOCKED"):
             cur["finished"] = now()
             nn = re.search(r"\d+$", a.wo)  # its report is in: the builder is no longer in flight
-            closed = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
-            for aid in closed:
+            done = [k for k, v in st["agents"].items() if nn and Path(v.get("output") or "").name == f"report-{nn.group()}.md"]
+            for aid in done:
                 st["agents"].pop(aid)
-            remember_agents(st, closed)
-            closed = closed or None
+            remember_agents(st, done)
+            out.closed = done or None
         elif a.status:
             cur.pop("finished", None)
     elif a.cmd == "wait":
         if a.clear:
             if st.get("waiting") and int(st.get("wait_seq") or 0):
-                notify_job = ("close", int(st["wait_seq"]))
-            for k in ("waiting_since", "wait_kind", "notified_via"):
+                out.notify_job = ("close", int(st["wait_seq"]))
+            for k in ("waiting_since", "wait_kind", "notified_via", "refused"):
                 st.pop(k, None)
             st["waiting"], st["status"] = None, "RUNNING"
         elif a.file:
-            if st.get("status") != "WAITING-ON-JORGE" or st.get("waiting") != a.file:
+            same = st.get("status") == "WAITING-ON-JORGE" and st.get("waiting") == a.file
+            if not same or a.refused:
                 # a new question (or the same file asked again after an answer): the fleet tells them apart by it
                 st["wait_seq"] = int(st.get("wait_seq") or 0) + 1
                 at = os.environ.get("TEMPO_NOTIFY_NOW", "")  # the notifier's test clock stamps the wait too
                 st["waiting_since"] = at if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", at) else now()
-                st["wait_kind"] = a.kind or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
+                st["wait_kind"] = a.kind or (same and st.get("wait_kind")) or ("external" if a.file == "pr.md" and st.get("stage") == "CI-WAIT" else "question")
                 st.pop("notified_via", None)  # the history of an earlier question is not this one's
-                notify_job = ("alert", st["wait_seq"])
+                st.pop("refused", None)
+                if a.refused:
+                    st["refused"] = a.refused
+                out.notify_job = ("alert", st["wait_seq"])
             st["waiting"], st["status"] = a.file, "WAITING-ON-JORGE"
         else:
             sys.exit("tempo_state: wait needs a file or --clear")  # an empty FILE: a bare `wait` returned earlier
     elif a.cmd == "decide" and a.accept_audit and a.kind:  # autopilot's check-6 accept (orchestrator 4.5.2, #198)
-        if a.kind.upper() != "SMALL-ASK" or a.accept_audit != "6" or (a.source or "").strip() != AUTO_ACCEPT_FROM:
-            sys.exit(f"tempo_state: autopilot accepts only an AUDIT check 6, as `decide <dir> SMALL-ASK --from "
-                     f"\"{AUTO_ACCEPT_FROM}\" --accept-audit 6 --hash <head> --question ... --choice ... --why ...`. "
-                     "Every other accept is Jorge's: --accept-audit N --hash H --gate '<his answer>', no KIND.")
-        if not all((x or "").strip() for x in (a.question, a.choice, a.why)):
-            sys.exit("tempo_state: decide needs --question, --choice and --why")
-        if st.get("flow") == "WORKSPACE" or st.get("parent"):
-            sys.exit("tempo_state: a workspace AUDIT (orchestrator 6.8), on the parent or on a child's head, is Jorge's "
-                     "to accept: raise AUDIT and ask him.")
-        repo = review_repo(d, a.repo)
-        full = (git(repo, "rev-parse", "--verify", "--quiet", f"{(a.hash or '').strip()}^{{commit}}") or "").strip()
-        if not full:
-            sys.exit(f"tempo_state: --hash {a.hash!r} is not a commit in {repo}: check 6 is accepted at the head commit")
-        # limits.order_check from the config itself: a missing --order-check must not hide a missing order check.
-        result, missing, unreviewed, _, classes = review_audit(d, st, full, repo, a.order_check or order_check_on(repo))
-        verdict = autopilot_verdict(result, missing, unreviewed, classes)
-        if verdict != "ACCEPTABLE":
-            sys.exit(f"tempo_state: autopilot does not accept check 6 at {full[:12]}: the review audit is "
-                     f"{result}{', ' + verdict if verdict else ''} (orchestrator 4.5.1 AUDIT). Raise AUDIT and ask Jorge.")
+        full, unreviewed, classes = slow["accept"]
         st.setdefault("decisions", []).append({"at": now(), "kind": "SMALL-ASK", "question": a.question, "choice": a.choice,
                                                "why": a.why, "from": AUTO_ACCEPT_FROM})
         st.setdefault("audit_accepts", []).append({
@@ -2159,14 +5167,14 @@ def main(argv=None):
                          "(`reviews`, verifier AUDIT check 6) reads it there. The Agent tool's live output file goes "
                          "to `watch --file` (orchestrator 2.7.0)")
             st["agents"][aid] = {"label": label, "output": output, "prompt": prompt, "started": now()}
-            agent_rows.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
+            out.agents.append({"id": aid, "label": label, "output": output, **({"prompt": prompt} if prompt else {})})
             n = st["counters"].get("review_open")
             if n and re.search(rf"(^|/)(review/[^/]+-r{n}|findings-r{n})\.md$", output):
                 st["counters"].pop("review_open")  # the round's first reviewer (or its verifier) started
         if a.action == "done":
             for aid in a.id:
                 st["agents"].pop(aid, None)
-                agent_rows.append({"id": aid})
+                out.agents.append({"id": aid})
         remember_agents(st, [w.rpartition("=")[2] for w in a.id])
     elif a.cmd == "child":
         if a.drop:
@@ -2179,17 +5187,10 @@ def main(argv=None):
                                       **({"dropped": True} if st["children"].get(a.repo, {}).get("dropped") else {})}
         tracker(d, st)
     elif a.cmd == "pr":
-        if a.action == "list":
-            for e in sorted(st["prs"], key=lambda x: not x.get("main")):
-                print(f"PR: {e['url']}  MAIN: {'yes' if e.get('main') else 'no'}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
-                      f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
-            if not st["prs"]:
-                print("PR: NIL")
-            return 0
         if a.action == "refresh":
             changed = []
             for e in [e for e in st["prs"] if e.get("state", "OPEN") not in ("MERGED", "CLOSED")]:
-                got = looked.get(e["url"]) or {"error": "not read (added while this command ran)"}
+                got = slow.get("prs", {}).get(e["url"]) or {"error": "not read (added while this command ran)"}
                 old_state = e.get("state", "OPEN")
                 if got.get("error"):
                     print(f"UNVERIFIED: {e['url']}: {got['error']}")
@@ -2202,12 +5203,12 @@ def main(argv=None):
             if not st["prs"]:
                 print("PR: NIL")
             if not changed:
+                out.write, out.emit = False, False
                 return 0
             for f in st["followups"]:
                 if followup_ready(st, f):
                     print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
-            save(d, st); emit(st)
-            print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
+            print(state_line(d, st))
             return 0
         if not a.url:
             sys.exit(f"tempo_state: pr {a.action} needs the PR's URL")
@@ -2234,13 +5235,6 @@ def main(argv=None):
             if followup_ready(st, f):
                 print(f"READY: {f['id']}{pr_after(f)}: {f['text']}")
     elif a.cmd == "followup":
-        if a.action == "list":
-            for f in st["followups"]:
-                if not a.ready or followup_ready(st, f):
-                    print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{'  READY' if followup_ready(st, f) else ''}{pr_after(f)}: {f['text']}")
-            if not st["followups"]:
-                print("FOLLOWUP: NIL")
-            return 0
         if a.action == "add":
             if not a.text:
                 sys.exit("tempo_state: followup add needs --text")
@@ -2265,30 +5259,106 @@ def main(argv=None):
     elif a.cmd == "synced":
         st.setdefault("synced", {})[a.event] = {"at": now(), "result": a.result}
     elif a.cmd == "tracker":
-        tracker(d, st); save(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md"); return 0
-    elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for state.md and the dashboard
-        result, missing, unreviewed, notes, classes = review_audit(d, st, a.head, review_repo(d, a.repo), a.order_check, a.accepts)
-        remember_agents(st, started_agents(d))
+        tracker(d, st); print(f"TRACKER: {d.as_posix()}/tracker.md")
+        out.emit = False
+        return 0
+    elif a.cmd == "reviews":  # --record: the orchestrator keeps the audit for `show` and the dashboard
+        result, missing, unreviewed, notes, classes = slow["audit"]
+        remember_agents(st, slow["agents"])
         st["review_audit"] = {"at": now(), "head": a.head, "result": result, "missing": missing, "unreviewed": unreviewed}
         print_audit(result, missing, unreviewed, notes, classes)
-        note = None
-    elif a.cmd == "show":
-        if a.json:
-            print(json.dumps(st, indent=2, ensure_ascii=False))
-        else:
-            sys.stdout.write(render(st))
+    return None
+
+
+def _round_started(d, n):
+    """A review round started once a reviewer wrote its file or its findings exist."""
+    return (d / f"findings-r{n}.md").exists() or any((d / "review").glob(f"*-r{n}.md"))
+
+
+def _events(a, st, out):
+    state = f"{st['stage']}/{st['status']}"
+    if a.cmd == "agent":
+        return [{"ev": "agent", "action": a.action, **row, "state": state} for row in out.agents]
+    given = {k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None and v is not False}
+    if out.closed is not None:
+        given["closed"] = out.closed
+    given.update(out.extra)  # `ev` there renames the event (a revive is a `set`)
+    if a.cmd == "reviews":  # the dashboard reads the audit from the event too
+        given.update({k: st["review_audit"][k] for k in ("result", "missing", "unreviewed")})
+    return [{"ev": a.cmd, **given, "state": state}]
+
+
+def _lists(a, d, st):
+    """A command that only reads, and its exit code; None for any other command."""
+    if a.cmd == "wait" and a.file is None and not a.clear:  # the reminder: no event
+        if not st.get("waiting"):
+            print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr)
+            return 1
+        print(waiting_line(d, st))
         return 0
-    save(d, st)
-    emit(st)
-    if lock:
-        lock.close()  # a teardown can take 90 s: never under the lock
-    if notify_job:
-        start_notifier(d, *notify_job)
+    if a.cmd == "pr" and a.action == "list":
+        for e in sorted(st["prs"], key=lambda x: not x.get("main")):
+            print(f"PR: {e['url']}  MAIN: {'yes' if e.get('main') else 'no'}  REPO: {e.get('repo') or 'NIL'}  NUMBER: {e.get('number')}  BASE: {e.get('base') or 'NIL'}  CHECKOUT: {e.get('checkout') or 'NIL'}"
+                  f"  KEY: {e['key']}  STATE: {e['state']}  DEPENDS-ON: {', '.join(e.get('depends_on') or []) or 'NIL'}")
+        if not st["prs"]:
+            print("PR: NIL")
+        return 0
+    if a.cmd == "followup" and a.action == "list":
+        for f in st["followups"]:
+            if not a.ready or followup_ready(st, f):
+                print(f"FOLLOWUP: {f['id']}  STATUS: {f['status']}{'  READY' if followup_ready(st, f) else ''}{pr_after(f)}: {f['text']}")
+        if not st["followups"]:
+            print("FOLLOWUP: NIL")
+        return 0
+    return None
+
+
+def _command(a, d):
+    """One command on a task that is there: what it reads first, its change in one transaction, and what follows."""
+    st = load(d)
+    if a.cmd == "pause":
+        return clear_pause(d, st) if a.clear else pause_task(d, st)
+    listed = _lists(a, d, st)
+    if listed is not None:
+        return listed
+    if a.cmd == "drop":
+        refused = _drop_checks(a, d, st)
+        if refused is not None:
+            return refused
+    slow = _prepare(a, d, st)
+    if a.cmd == "drop":
+        slow["drop"] = True  # the sessions were looked at
+    out, logged = _Outcome(), []
+
+    def apply(held):
+        migrate(held)  # as `load` gives it, so a state of an older version gets its missing keys with this write
+        out.code = _edit(a, d, held, slow, out)
+        if not out.write:
+            return False
+        if held.get("status") in ENDED:
+            held.pop("paused", None)
+        if out.emit:
+            logged.extend(_events(a, held, out))
+
+    printed = io.StringIO()  # what the change prints is shown once it is committed, or with the refusal that ends it
+    try:
+        with contextlib.redirect_stdout(printed):
+            st = _changed(d, apply, logged, number=st.number if any(k in slow for k in _WAITED) else None)
+    except SystemExit:
+        sys.stdout.write(printed.getvalue())
+        raise
+    sys.stdout.write(printed.getvalue())
+    if out.code is not None:
+        if out.pause_line:
+            print_pause_line(d, st)
+        return out.code
+    if out.notify_job:
+        start_notifier(d, *out.notify_job)
     if a.cmd == "drop":
         print(f"DROPPED: {d.as_posix()}  WHY: {a.why}")
-    print(f"STATE: {d.as_posix()}/state.md  STAGE: {st['stage']}  STATUS: {st['status']}")
-    if note:
-        print(note)
+    print(state_line(d, st))
+    if out.note:
+        print(out.note)
     if a.cmd in ("set", "drop") and st["status"] in ENDED:
         teardown(d, services_only=False)
     elif a.cmd == "wait" and a.file:
@@ -2299,6 +5369,204 @@ def main(argv=None):
     if a.cmd == "reviews" and st["review_audit"]["result"] == "FAIL":
         return 1
     return 0
+
+
+def _run(argv, importing):
+    p = argparse.ArgumentParser(prog="tempo_state.py", description="TEMPO task state")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    cl = sp.add_parser("claim"); cl.add_argument("dir"); cl.add_argument("--id", dest="key"); cl.add_argument("--more", action="store_true")
+    i = sp.add_parser("init"); i.add_argument("dir")
+    for a in ("--task", "--title", "--base-branch", "--base-commit"):
+        i.add_argument(a, required=True)
+    i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
+    i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
+    i.add_argument("--task-branch"); i.add_argument("--parent")
+    i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
+    i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
+    i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
+    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
+    s_ = sp.add_parser("set"); s_.add_argument("dir")
+    s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
+    s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
+    s_.add_argument("--title"); s_.add_argument("--task-branch"); s_.add_argument("--base-commit"); s_.add_argument("--pr")
+    s_.add_argument("--review-limit", type=int); s_.add_argument("--review-extensions", type=int)
+    s_.add_argument("--ci-limit", type=int, help="limits.ci_rounds, for a task started before CI-WAIT existed")
+    s_.add_argument("--autopilot", choices=["on", "off"])
+    s_.add_argument("--critical", choices=["on", "off"]); s_.add_argument("--pattern", choices=["on", "off"])
+    s_.add_argument("--leave-open", action="store_true", help="with DONE: end the task although a follow-up is still OPEN")
+    s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
+    s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
+    s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
+    wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
+    wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
+    wa.add_argument("--grace", type=float, default=60, help="seconds it stays after the last DONE or GONE")
+    wa.add_argument("--agent", action="append", help="the agent id `agent start` listed: DONE when it leaves the in-flight list")
+    dc = sp.add_parser("decide"); dc.add_argument("dir"); dc.add_argument("kind", nargs="?")
+    for x in ("--question", "--choice", "--why"):
+        dc.add_argument(x)
+    dc.add_argument("--supersede", metavar="D-n", help="mark this decision superseded by Jorge's answer (--gate)")
+    dc.add_argument("--gate", help="with --supersede or --accept-audit: Jorge's answer")
+    dc.add_argument("--accept-audit", choices=["3", "4", "6"], help="record an AUDIT mismatch Jorge accepted: 3 QA, 4 repro, 6 reviews")
+    dc.add_argument("--hash", help="with --accept-audit: the head's tree (3), the test source hash (4, or its blob when the guard fell back to it) or the head commit (6)")
+    dc.add_argument("--repo", help="with SMALL-ASK --accept-audit 6: the repo the head is in (default: the folder that holds .tempo/)")
+    dc.add_argument("--order-check", action="store_true", help="with SMALL-ASK --accept-audit 6: limits.order_check is "
+                    "true (decide also reads it from the config; either one turns the order check on)")
+    dc.add_argument("--from", dest="source")
+    dc.add_argument("--not-a-source", help="why a question that mentions something missing is not a source of truth")
+    dc.add_argument("--instead-of", help="the reading not taken (assumption form: chosen, instead of, if wrong)")
+    dc.add_argument("--if-wrong", help="what changes if the choice turns out wrong")
+    l = sp.add_parser("log"); l.add_argument("dir"); l.add_argument("stage", choices=STAGES); l.add_argument("artifact"); l.add_argument("result", choices=RESULTS)
+    l.add_argument("--to", choices=[x for x in STAGES if x != "DONE"], help="the next stage, in the same write")
+    l.add_argument("--next", help="the exact next step, in the same write (log clears it otherwise)")
+    b = sp.add_parser("bump"); b.add_argument("dir"); b.add_argument("counter", choices=["review", "qa", "reissue", "ci"])
+    b.add_argument("--hold", action="store_true", help="review: count a round before its fix; the round's own bump takes it")
+    b.add_argument("--next", help="the next step, in the same write, when the round counts; {n} is the new count")
+    w = sp.add_parser("wo"); w.add_argument("dir"); w.add_argument("wo")
+    w.add_argument("--worktree"); w.add_argument("--branch"); w.add_argument("--status", choices=WO_STATUSES)
+    ov = sp.add_parser("overlap"); ov.add_argument("dir"); ov.add_argument("--head", required=True)
+    wt = sp.add_parser("wait"); wt.add_argument("dir"); wt.add_argument("file", nargs="?"); wt.add_argument("--clear", action="store_true")
+    wt.add_argument("--kind", choices=WAIT_KINDS, help="what the wait is for (default: external at CI-WAIT on pr.md, else question)")
+    wt.add_argument("--refused", metavar="WHY", help="the answer does not count, and why: ask the same question again")
+    nt = sp.add_parser("notified", help="the notifier records one send (tempo_notify.py only)"); nt.add_argument("dir")
+    nt.add_argument("--seq", type=int, required=True); nt.add_argument("--step", required=True)
+    nt.add_argument("--channel", required=True); nt.add_argument("--result", required=True)
+    ag = sp.add_parser("agent"); ag.add_argument("dir"); ag.add_argument("action", choices=["start", "done"]); ag.add_argument("id", nargs="+", help="agent ids; for start also <label>=<id>, for a prompt tempo_prompt.py wrote")
+    ag.add_argument("--label"); ag.add_argument("--output"); ag.add_argument("--prompt")
+    ch = sp.add_parser("child"); ch.add_argument("dir"); ch.add_argument("repo"); ch.add_argument("--folder")
+    ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
+    tr = sp.add_parser("tracker"); tr.add_argument("dir")
+    pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
+    pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
+    pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
+    fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
+    fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
+    sy = sp.add_parser("synced"); sy.add_argument("dir"); sy.add_argument("event", choices=["start", "pr", "merged"])
+    sy.add_argument("--result", help="what the sync printed")
+    dr = sp.add_parser("drop"); dr.add_argument("dir"); dr.add_argument("--why")
+    dr.add_argument("--evidence", action="append", default=[]); dr.add_argument("--guard", action="append", default=[])
+    dr.add_argument("--child", action="append", default=[]); dr.add_argument("--by", choices=["sweep", "jorge"], default="jorge")
+    dr.add_argument("--expect", metavar="STATUS", help="refuse unless the task has this status now")
+    sh = sp.add_parser("show"); sh.add_argument("dir"); sh.add_argument("--json", action="store_true")
+    rv = sp.add_parser("reviews"); rv.add_argument("dir"); rv.add_argument("--head", required=True, help="the head the audit checks")
+    rv.add_argument("--repo", help="the repo the commits are in (default: the folder that holds .tempo/)")
+    rv.add_argument("--order-check", action="store_true", help="limits.order_check is true: M and L orders owe review/order-NN.md")
+    rv.add_argument("--record", action="store_true", help="keep the result with the task (review_audit) and as an event")
+    rv.add_argument("--accepts", action="append", default=[], metavar="DIR",
+                    help="also pass a head this task folder's decisions.md accepts for check 6 (a workspace child: the workspace task folder)")
+    le = sp.add_parser("_lease"); le.add_argument("action", choices=["take", "release"]); le.add_argument("name")
+    le.add_argument("--pid", type=int, required=True)
+    cl = sp.add_parser("_claims"); cl.add_argument("action", choices=["get", "put"]); cl.add_argument("record")
+    cl.add_argument("card", nargs="?")
+    dbs = sp.add_parser("db", help="the store: status, import-files, export, load, use and new")
+    dbs = dbs.add_subparsers(dest="action", required=True)
+    dbs.add_parser("status"); dbs.add_parser("new")
+    im = dbs.add_parser("import-files")
+    im.add_argument("--dry-run", action="store_true", help="compare and list; change nothing")
+    im.add_argument("--skip", action="append", default=[], metavar="<file>", help="keep this old file and import the rest")
+    ex = dbs.add_parser("export"); ex.add_argument("file")
+    ex.add_argument("--partial", action="store_true", help="save what can still be read of a damaged store")
+    dbs.add_parser("load").add_argument("file")
+    dbs.add_parser("use").add_argument("--repo", required=True)
+    a = p.parse_args(argv)
+    if a.cmd == "db":
+        return db_command(a)
+    if a.cmd == "_lease":  # these two name no task folder and start no import
+        return lease_command(a.action, a.name, a.pid)
+    if a.cmd == "_claims":
+        return claims_command(a.action, a.record, a.card)
+    d = Path(a.dir)
+    if importing and a.cmd != "watch":
+        start_import(d)
+    if a.cmd == "claim":
+        owner = tempo_procs.find_owner()
+        tid, created = (claim_more if a.more and a.key else claim)(d, a.key, owner)
+        if not created:
+            print(f"EXISTS: {(d / tid).as_posix()}  TASK: {tid}  (resume it, or claim another task on this ticket with --more)"); return 3
+        print(f"TASK: {tid}  DIR: {(d / tid).as_posix()}")
+        if a.more and a.key:  # a follow-up joins the ticket's ledger, when it has one
+            print(f"LEDGER: {tempo_ticket.path(d, a.key).as_posix()}" if tempo_ticket.link(d, a.key, tid)
+                  else f"LEDGER: NIL (no ledger for {a.key} yet: tempo_ticket.py init, unless its parent ticket has one: orchestrator 1.6.4.5)")
+        return 0
+    if a.cmd == "reviews" and not a.record:  # the verifier's read-only AUDIT check 6: no event, no write
+        result, missing, unreviewed, notes, classes = review_audit(d, load(d), a.head, review_repo(d, a.repo), a.order_check, a.accepts)
+        print_audit(result, missing, unreviewed, notes, classes)
+        return 1 if result == "FAIL" else 0
+    if a.cmd == "watch":  # runs for many minutes: never registers
+        ids = a.agent or [None] * len(a.file)
+        if len(ids) != len(a.file):
+            sys.exit("tempo_state: watch needs one --agent per --file")
+        return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
+    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
+             or (a.cmd == "wait" and a.file is None and not a.clear))
+    try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
+        register(d, tempo_procs.find_owner(), limit=0.2 if reads else None)
+    except NotImported:
+        raise
+    except StoreError:
+        if not reads:
+            raise
+    if a.cmd == "show":
+        st = read(d)
+        if st is None:
+            sys.exit(f"tempo_state: {d} is not a task")
+        st = migrate(st)
+        if a.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(render(st))
+        return 0
+    if a.cmd == "wait" and a.refused is not None:
+        a.refused = " ".join("".join(c if c.isprintable() else " " for c in a.refused).split())  # it is printed raw
+        if not a.refused or not a.file or a.clear:
+            sys.exit("tempo_state: wait --refused needs the file of the question and why its answer does not count")
+    if a.cmd == "wait" and a.file == "state.md":  # no such file is written: the task's words are in task.md
+        a.file = "task.md"
+
+    if a.cmd == "init":
+        if is_task(d):
+            sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
+        st = new_state(a.task, a.flow, a.title, a.base_branch, a.base_commit, a.task_branch, a.mode,
+                       a.parent, a.review_limit, a.qa_limit, a.review_extensions, a.autopilot, a.ci_limit)
+        st["next"] = f"Run {st['stage']}"
+        if a.flow in REPORT_FLOWS and (a.parent or a.mode != "FULL" or a.explain or a.draft or a.pr_base or a.from_task):
+            sys.exit(f"tempo_state: flow {a.flow} reports only: no --parent, --mode PLAN-ONLY, --explain, --draft, --pr-base or --from")
+        if a.draft and (a.parent or a.flow == "WORKSPACE"):
+            sys.exit(WORKSPACE_DRAFT)
+        if a.explain: st["explain"] = True
+        if a.pr_base: st["pr_base"] = a.pr_base
+        if a.draft: st["draft"] = True
+        if a.from_task: st["from"] = a.from_task
+        if os.environ.get("TEMPO_FLEET"): st["fleet"] = os.environ["TEMPO_FLEET"]  # a tempo_fleet.py worker: how the fleet finds its task
+        if create(d, st, {"ev": "init", **{k: v for k, v in vars(a).items() if k not in ("dir", "cmd") and v is not None
+                                           and v is not False}, "state": f"{st['stage']}/{st['status']}"},
+                  owner=tempo_procs.find_owner()) is None:
+            sys.exit(f"tempo_state: {d} holds a task already; resume the task instead")
+        print(state_line(d, st))
+        print_pause_line(d, st)
+        if importing:
+            say_guards_off()
+        return 0
+
+    for _ in range(TRIES):
+        try:
+            code = _command(a, d)
+        except ChangedMeanwhile:
+            continue
+        if importing and not code and (a.cmd == "set" and (a.stage or a.status) or a.cmd == "log" and a.to or a.cmd == "drop"):
+            note_runs(d)
+        if importing and (a.cmd == "set" and a.stage or a.cmd == "log" and a.to):
+            say_guards_off()
+        return code
+    print(f"REFUSED: {d.as_posix()}: the task changed each time this command read what it needs, {TRIES} times; run it "
+          "again", file=sys.stderr)
+    return 5
 
 
 if __name__ == "__main__":

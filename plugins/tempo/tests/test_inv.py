@@ -10,6 +10,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
+import tempo_state  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts" / "tempo_inv.py"
 
@@ -68,8 +71,8 @@ class Inv(unittest.TestCase):
     def inv(self, tid, status="DONE", started="2026-12-01 10:00", doc=True, flow="INV"):
         d = self.tempo / tid
         d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"task": tid, "flow": flow, "status": status, "started": started,
-                                                  "base_commit": self.base}))
+        state_seed.seed_task(d.parent, d.name, {"task": tid, "flow": flow, "status": status, "started": started,
+                                                  "base_commit": self.base})
         if doc:
             (d / "investigation.md").write_text(DOC.format(base=self.base))
         return d
@@ -135,9 +138,9 @@ class Inv(unittest.TestCase):
         git(self.repo, "add", "Makefile")
         git(self.repo, "commit", "-q", "-m", "makefile")
         self.base = git(self.repo, "rev-parse", "HEAD")
-        state = json.loads((d / "state.json").read_text())
+        state = tempo_state.read(d)
         state["base_commit"] = self.base
-        (d / "state.json").write_text(json.dumps(state))
+        state_seed.seed_task(d.parent, d.name, state)
         doc = DOC.format(base=self.base).replace(
             "Evidence: src/export.py:3", "Evidence: /Users/j/wt/INV-AV-12-base-read/src/export.py:3").replace(
             "Evidence: ./src/auth.py:9", "Evidence: Makefile:1, ./src/auth.py:9")
@@ -174,9 +177,9 @@ class Inv(unittest.TestCase):
 
     def test_a_base_git_cannot_read_is_not_ready(self):
         d = self.inv("INV-AV-12")
-        state = json.loads((d / "state.json").read_text())
+        state = tempo_state.read(d)
         state["base_commit"] = "0" * 40
-        (d / "state.json").write_text(json.dumps(state))
+        state_seed.seed_task(d.parent, d.name, state)
         code, out = self.run_script("check", d, "--repo", self.repo, "--head", self.base)
         self.assertEqual(code, 3)
         self.assertIn("is not in", out)

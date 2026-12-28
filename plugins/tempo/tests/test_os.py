@@ -5,6 +5,7 @@ Locks, kills and detach on Windows itself are only checked on a Windows machine.
 """
 import ntpath
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,52 @@ class Primitives(unittest.TestCase):
         p.wait(10)
         self.assertFalse(tempo_os.alive(p.pid))
         self.assertFalse(tempo_os.alive("x"))
+
+
+class Flush(unittest.TestCase):
+    def setUp(self):
+        self.file = tempfile.TemporaryFile()
+        self.addCleanup(self.file.close)
+
+    @unittest.skipIf(os.name == "nt", "fcntl")
+    def test_macos_empties_the_drives_cache_too(self):
+        calls = []
+        with mock.patch.object(tempo_os.sys, "platform", "darwin"), \
+                mock.patch.object(tempo_os.fcntl, "F_FULLFSYNC", 51, create=True), \
+                mock.patch.object(tempo_os.fcntl, "fcntl", lambda *a: calls.append(a)), \
+                mock.patch.object(tempo_os.os, "fsync", lambda fd: calls.append("fsync")):
+            tempo_os.flush(self.file.fileno())
+        self.assertEqual(calls, [(self.file.fileno(), 51)])
+
+    @unittest.skipIf(os.name == "nt", "fcntl")
+    def test_a_file_system_without_it_and_other_systems_use_fsync(self):
+        def refused(*a):
+            raise OSError("not here")
+
+        for platform in ("darwin", "linux"):
+            calls = []
+            with self.subTest(platform), mock.patch.object(tempo_os.sys, "platform", platform), \
+                    mock.patch.object(tempo_os.fcntl, "F_FULLFSYNC", 51, create=True), \
+                    mock.patch.object(tempo_os.fcntl, "fcntl", refused), \
+                    mock.patch.object(tempo_os.os, "fsync", calls.append):
+                tempo_os.flush(self.file.fileno())
+            self.assertEqual(calls, [self.file.fileno()])
+
+
+class CommandLines(unittest.TestCase):
+    def test_posix_powershell_and_cmd(self):
+        words = ["python", "/a b/it's.py", "db", "use", "--repo", "/r $x"]
+        with mock.patch.object(tempo_os, "WINDOWS", False):
+            [(shell, line)] = tempo_os.command_lines(words)
+        self.assertEqual((shell, shlex.split(line)), ("POSIX", words))
+        with mock.patch.object(tempo_os, "WINDOWS", True):
+            self.assertEqual(tempo_os.command_lines(words), [
+                ("PowerShell", "python '/a b/it''s.py' db use --repo '/r $x'"),
+                ("cmd.exe", 'python "/a b/it\'s.py" db use --repo "/r $x"')])
+            # a program that has to be quoted takes PowerShell's call operator
+            [(_, powershell), (_, cmd)] = tempo_os.command_lines(["C:\\Program Files\\python.exe", "-V"])
+            self.assertEqual(powershell, "& 'C:\\Program Files\\python.exe' -V")
+            self.assertEqual(cmd, '"C:\\Program Files\\python.exe" -V')
 
 
 class GitBash(unittest.TestCase):

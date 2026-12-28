@@ -13,10 +13,9 @@ A plan node may carry `tracker_state` {status, category (todo|in-progress|done|?
 copied from the ticket read. `check` prints `WARN: <id> (<key>) is already <status> with all its sub-tasks Done; it
 may have nothing left to build` when it says done (category done, or status QA / In QA) with open_subtasks 0; null,
 absent or above 0 gives no WARN, and a malformed one is an ERROR. `check` reads no tracker.
-Registry (user level): <cache>/campaigns/<ID>/ with <cache> = $TEMPO_CACHE or ~/.cache/tempo. campaign.json is the
-record (a copy of the plan, the settings read at start, each node's state), campaign.lock its lock, supervisor.log
-the supervisor's log. <cache>/campaigns/watcher.state is the memory of the watcher of every campaign,
-watcher.<ID>.state that of one campaign's watcher.
+Registry: the campaign records of the database (a copy of the plan, the settings read at start, each node's state,
+one row per node), with the memory of the watcher of every campaign and that of each campaign's watcher.
+<cache>/campaigns/<ID>/, with <cache> = $TEMPO_CACHE or ~/.cache/tempo, holds the supervisor's log supervisor.log.
 
 Usage: tempo_campaign.py <command> ...
   check PLAN.json      validate the plan, compute waves, the critical path and estimates, and write plan.md beside
@@ -28,7 +27,7 @@ Usage: tempo_campaign.py <command> ...
                        `campaign.*` and `limits.max_parallel_tasks` from the repo's config now (a later config edit
                        reaches the campaign at `resume ID`). --repo overrides the plan's repo. Prints
                        `CAMPAIGN: <ID> RUNNING <n> nodes, <w> waves, supervisor <pid>` and the WATCH: command
-                       (`status <ID> --watch`). First it claims the tickets: where a tracker's `sync:` is set,
+                       (`status <ID> --wait`). First it claims the tickets: where a tracker's `sync:` is set,
                        each node's ticket and its sub-tasks still to do are assigned to you and moved to
                        `sync.start` now, not when the node's turn comes (CLAIMED:/LEFT:/WARN: lines; a `plan` node's
                        and one assigned to someone else are left). `resume ID` of a STOPPED campaign and a `replan`
@@ -54,11 +53,14 @@ Usage: tempo_campaign.py <command> ...
                            NEED: <kind>  <text>[  question <file>][  PR <url>]
                        --json gives the body the dashboard and the panel read. It reads only the registry (no gh,
                        no fleet call), so it is cheap to poll.
-                       --watch is the campaign watcher: run it with Claude Code's Monitor tool. With ID it watches that
+                       --wait is the campaign watcher: run it as a background Bash command (run_in_background), as the
+                       whole command, and again each time it returns; it exits after the first poll that printed
+                       something. With ID it watches that
                        campaign only (the /tempo:campaign session's way: each session watches its own campaign);
-                       without, every campaign. Each poll it prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
-                       `  PR:` lines) when a node starts, or turns BLOCKED, STALLED, ORPHANED, CI-WAIT, DONE, FAILED,
-                       ABORTED, BLOCKED-BY or SKIPPED; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       without, every campaign. A poll prints `NODE: <ID>/<node> <STATUS> <key> <reason>` (and its
+                       `  PR:` lines) when a node turns BLOCKED, STALLED, ORPHANED, DONE, FAILED,
+                       ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
+                       (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
                        for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
                        BEHIND base or changes request) whose node finished and waits on your merge, or whose
                        RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
@@ -67,17 +69,19 @@ Usage: tempo_campaign.py <command> ...
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
                        node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
                        a re-review raises it while its PR shows the blocker, or says `<node> waits on a re-review; its PR
-                       status could not be read` when no PR state was read; once the request ended it gets the merge need); `HOLD:
-                       <ID> new starts held: <why>` and `HOLD: <ID> released` (while RUNNING); and `CAMPAIGN: <ID>
-                       <STATE> <done>/<total> <reason>` when the campaign's state changes: into and out of LIMIT (the
-                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED, and RUNNING
-                       again (`resumed: ...`); `summary: <path>` at the end.
+                       status could not be read` when no PR state was read; once the request ended it gets the merge need); and `CAMPAIGN: <ID>
+                       <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
+                       reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
+                       `summary: <path>` at the end.
+                       It prints nothing for what needs nobody: a hold on new starts, however long, a node that
+                       started, reached CI-WAIT, was SKIPPED or was paused with `fleet pause`, and a campaign RUNNING
+                       again. `status <ID>` shows them.
                        It exits when no campaign is live (`CAMPAIGN: <ID> is not live; the watcher ends` with ID),
                        after --max S, or when a newer watcher of the same scope took over (do not start it again
                        then: the newer one prints). What it reported is kept in watcher.state (watcher.<ID>.state
                        with ID): started again, it prints nothing twice.
-                       --wait is the same watcher, but it exits after the first poll that printed something (for a
-                       caller with no Monitor tool: a background command, run again each time it returns).
+                       --watch is the same watcher, but it goes on after a change (for Claude Code's Monitor tool,
+                       in a session with no background Bash).
   stack ID [--branch B]
                        stacked delivery (`campaign.delivery: stack`, the default): once the campaign is DONE or
                        PARTIAL, merge every node's open PR branch, in dependency order, onto one branch per repo
@@ -232,7 +236,7 @@ campaign is RUNNING or CAPPED, every node it paused is resumed (`resume KEY --by
 starts, and a CAPPED one starts nothing new; your own pauses stay. A plan node whose plan is written has the
 campaign's pause withdrawn at once, in any state. A refused resume is tried again 5 min later, and after 3 refusals
 the node is a `stalled` need. false: running nodes finish.
-Readings: <cache>/usage.json, which the workers' status line (tempo_usage.py record) and headless
+Readings: the usage records of the database, which the workers' status line (tempo_usage.py record) and headless
 rate-limit events write, and <config dir>/statusline-rate-limits.json; per window the newest window wins and, within
 one, the highest use; a window whose reset passed counts as 0%.
 Campaign states: RUNNING, PAUSED, LIMIT, CAPPED (max_usd or max_hours), DONE, PARTIAL, STOPPED; ORPHANED is shown when
@@ -246,7 +250,7 @@ Env (tests): TEMPO_CAMPAIGN_FLEET (the fleet script), TEMPO_CAMPAIGN_MACHINE (a 
 TEMPO_CAMPAIGN_POLL (supervisor poll seconds), TEMPO_CAMPAIGN_HANDSHAKE (seconds start waits for the supervisor).
 """
 import argparse
-import csv
+import copy
 import datetime as dt
 import functools
 import hashlib
@@ -262,9 +266,13 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_notify  # noqa: E402
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_usage  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -302,6 +310,7 @@ NOT_STARTED = {"PENDING", "READY", "SKIPPED", "BLOCKED-BY"}
 FLEET_ENDED = {"DONE", "FAILED", "ABORTED"}
 # the stored fleet statuses that take a fleet slot: tempo_fleet.SLOT, and PAUSED, whose slot fleet keeps too
 FLEET_SLOT = {"STARTING", "RUNNING", "RELAUNCH", "BLOCKED", "PAUSED"}
+UNREAD_RECORD = "UNREADABLE"  # `status --json`'s entry for a record fleet cannot read: only its key and why
 PROBED = FLEET_SLOT - {"RELAUNCH", "PAUSED"}  # tempo_fleet.PROBED: the stored statuses whose worker should be running now
 NODE_STATES = {"PENDING", "READY", "STARTING", "QUEUED", "RUNNING", "WAITING", "BLOCKED", "STALLED", "LIMIT",
                "CI-WAIT", "PAUSED", "ORPHANED", "DONE", "FAILED", "ABORTED", "BLOCKED-BY", "SKIPPED"}
@@ -366,12 +375,15 @@ def fleet(*args, timeout=110, env=None):
     nodes' tickets itself (TEMPO_CLAIM=0). Never raises: a crash or a timeout comes back as exit 127. In the
     supervisor, a SIGTERM that came during the call ends it once the call returned: a `fleet start` is never cut
     off half way (its worker would run with no node that knows it)."""
+    if args[0] != "status":  # a supervisor that was replaced starts, stops and types nothing
+        check_owner()
     cmd = [sys.executable, fleet_py(), *map(str, args)]
     _TERM["in_fleet"] += 1
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout,
-                              env={**os.environ, "TEMPO_CLAIM": "0", **(env or {}), "TEMPO_FLEET_SCOPE": "all"})
+                              env={**os.environ, "TEMPO_CLAIM": "0", **(env or {}), "TEMPO_FLEET_SCOPE": "all",
+                                   "TEMPO_NO_IMPORT": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     finally:
@@ -454,85 +466,171 @@ def fleet_usd(r):
     return tempo_usage.worker_usd(r.get("key"))  # no headless run reported: the worker's status-line cost
 
 
+def read_cost(cid, nid, n, r):
+    """The node's cost, from its fleet record `r`. One that cannot be read is unknown, never none: the node keeps the
+    last one read and says so once in the log."""
+    try:
+        usd = fleet_usd(r)
+    except tempo_state.StoreError as e:
+        if not n.get("usd_unknown"):
+            log(cid, f"{nid}: the cost of {r.get('key')} cannot be read: {e}")
+        n["usd_unknown"] = str(e)
+    else:
+        if n.pop("usd_unknown", None) is None or usd is not None:
+            n["usd"] = usd
+
+
 # ---------------------------------------------------------------- registry
 
 def rec_dir(cid):
     return home() / cid
 
 
-def rec_path(cid):
-    return rec_dir(cid) / "campaign.json"
-
-
 def log_path(cid):
     return rec_dir(cid) / "supervisor.log"
 
 
+def _ordered(rec):
+    """`rec` with its nodes by id, the order every command has listed and walked them in."""
+    if isinstance(rec.get("nodes"), dict):
+        rec["nodes"] = dict(sorted(rec["nodes"].items()))
+    return rec
+
+
 def load(cid):
+    """The record, None when there is none. StoreError when it is there and cannot be read."""
+    rec = tempo_state.record("campaign", cid)
+    return None if rec is None else _ordered(rec)
+
+
+def records(unreadable=None):
+    """This machine's records, by id. One that cannot be read is left out and (id, why) goes into `unreadable`."""
+    found = tempo_state.records("campaign", unreadable=[] if unreadable is None else unreadable)
+    return [_ordered(r) for r in found.values()]
+
+
+def stored_status(cid):
+    """The state in the column of the stored row, None when there is no row or it cannot be asked."""
     try:
-        text = tempo_os.read_text(rec_path(cid))
-        return None if text is None else json.loads(text)
-    except ValueError:
+        return tempo_state.row_status("campaign", cid)
+    except tempo_os.Unreadable:
         return None
 
 
-def records():
-    out = []
-    for f in sorted(home().glob("*/campaign.json")) if home().exists() else []:
-        try:
-            text = tempo_os.read_text(f)
-            if text is not None:
-                out.append(json.loads(text))
-        except ValueError:
-            continue
-    return out
+def unreadable_line(cid, why):
+    status = stored_status(cid)
+    if tempo_state.import_command() in str(why):
+        way = "repair the file first, or delete it"
+    elif status in FINAL_STATES:
+        way = f"the stored record is damaged; it is {status} and holds no key"
+    else:
+        way = (f"the stored record is damaged: `{shlex.join([sys.executable, str(Path(__file__).resolve()), 'stop', cid])}`"
+               f" ends it without reading it, and leaves its workers in the fleet untouched")
+    return f"CAMPAIGN: {cid} UNREADABLE  {why}; {way}"
 
 
 def _save(rec):
-    """Write the record atomically. Each node's `moves`, and the campaign's, count status changes and are never
-    cleared (as fleet's), so the watcher tells a node that moved from one that did not."""
-    rec_dir(rec["id"]).mkdir(parents=True, exist_ok=True)
-    old = load(rec["id"]) or {}
-    if old and old.get("state") != rec.get("state"):
-        rec["moves"] = int(old.get("moves") or 0) + 1
-    for nid, n in rec.get("nodes", {}).items():
-        o = (old.get("nodes") or {}).get(nid) or {}
-        moves = max(int(o.get("moves") or 0), int(n.get("moves") or 0))
-        n["moves"] = moves + 1 if o and o.get("status") != n.get("status") else moves
-    tmp = rec_path(rec["id"]).with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
-    tempo_os.replace(tmp, rec_path(rec["id"]))
+    """Write the whole record. The store counts the status changes of each node, and the campaign's, in `moves` and
+    never clears them (as fleet's), so the watcher tells a node that moved from one that did not."""
+    new = dict(rec)
+
+    def replace(cur):
+        cur.clear()
+        cur.update(new)
+
+    if tempo_state.change_record("campaign", rec["id"], replace) is None:
+        tempo_state.new_record("campaign", rec["id"], new)
 
 
-class Locked:
-    """An exclusive lock on <dir>/<name>.lock for the with block."""
+class Deposed(BaseException):
+    """The record no longer names this process as its supervisor: it writes and calls nothing more, and ends. No
+    `except Exception` holds it back."""
 
-    def __init__(self, folder, name):
-        self.path = Path(folder) / f"{name}.lock"
 
-    def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.f = open(self.path, "a+", encoding="utf-8")
-        tempo_os.lock(self.f)
-        return self
+OWNER = None  # {"cid", "pid", "start"} of the campaign this process supervises: supervise() sets it
 
-    def __exit__(self, *exc):
-        self.f.close()
+
+def _names(rec, owner):
+    return (rec.get("supervisor_pid"), rec.get("supervisor_start")) == (owner["pid"], owner["start"])
+
+
+def check_owner():
+    """Deposed when this process supervises and the record names another: asked before what no write precedes."""
+    if OWNER:
+        update(OWNER["cid"], lambda rec: False)
+
+
+def claim_supervisor(cid):
+    """Make this process the supervisor of the campaign: {"cid", "pid", "start"}. None when there is no record, or it
+    names a supervisor that lives or cannot be judged. Judged before the transaction, compared again in it."""
+    import tempo_fleet  # one rule with the fleet's workers
+    rec = load(cid)
+    if rec is None:
+        return None
+    me = os.getpid()
+    if rec.get("supervisor_pid") not in (None, me) and sup_judged(rec) is not False:
+        return None
+    judged = (rec.get("supervisor_pid"), rec.get("supervisor_start"))
+    mine = {"cid": cid, "pid": me, "start": tempo_fleet.start_token(me)}
+    taken = []
+
+    def take(cur):
+        if (cur.get("supervisor_pid"), cur.get("supervisor_start")) != judged:
+            return False
+        cur.update(supervisor_pid=me, supervisor_start=mine["start"], supervisor_ready=True)
+        taken.append(True)
+
+    update(cid, take)
+    return mine if taken else None
 
 
 def update(cid, fn):
-    """Change the record under its lock: fn(rec) edits it in place (returning False writes nothing). Returns the
+    """Change the record in one transaction: fn(rec) edits it in place (returning False writes nothing). Returns the
     record, or None when it is gone. Every write goes through here, so a step that read the record earlier never
-    overwrites a skip, a stop, a pause or a retry that came in meanwhile: it re-reads under the lock."""
-    with Locked(rec_dir(cid), "campaign"):
+    overwrites a skip, a stop, a pause or a retry that came in meanwhile: it reads it again in the write. fn calls
+    nothing slow and writes nothing else. Every write of a supervisor is judged here, in the transaction: Deposed
+    when the record names another."""
+    owner = OWNER if OWNER and OWNER["cid"] == cid else None
+    deposed = []
+
+    def edit(rec):
+        if owner and not _names(rec, owner):
+            deposed.append(True)
+            return False
+        if fn(_ordered(rec)) is False:
+            return False
+        rec["updated"] = now()
+
+    rec = tempo_state.change_record("campaign", cid, edit)
+    if deposed:
+        raise Deposed(cid)
+    return None if rec is None else _ordered(rec)
+
+
+def close_summarized(cid, close):
+    """update for a write that ends a campaign: close(rec) edits it (returning False writes nothing). The summary is a
+    file, so it is written before the write, from the record as close() leaves it, and its path is recorded only while
+    the record is still the one it was made from; else both are done again."""
+    while True:
         rec = load(cid)
         if rec is None:
             return None
-        if fn(rec) is False:
+        draft = copy.deepcopy(rec)
+        if close(draft) is False:
             return rec
-        rec["updated"] = now()
-        _save(rec)
-        return rec
+        path = str(write_summary(draft))
+        done = []
+
+        def write(r):
+            if r != rec:
+                return False
+            close(r)
+            r["summary"] = path
+            done.append(1)
+        write.__name__ = close.__name__  # the write is close()'s
+        after = update(cid, write)
+        if done or after is None:
+            return after
 
 
 def log(cid, msg):
@@ -585,18 +683,17 @@ def merge_settings(given):
 
 def ledger_hours():
     """{lane: median hours} from the fleet ledger's DONE rows, for each lane with at least 3."""
-    p = tempo_procs.HOME_CACHE / "fleet" / "ledger.tsv"
     by = {}
     try:
-        with open(p, encoding="utf-8") as f:
-            for row in csv.DictReader(f, delimiter="\t"):
-                try:
-                    if row.get("status") == "DONE" and row.get("lane") in LANES:
-                        by.setdefault(row["lane"], []).append(float(row["minutes"]))
-                except (TypeError, ValueError):
-                    continue
-    except OSError:
+        rows = tempo_state.records("ledger", unreadable=[]).values()  # a row left behind is left out of the estimate
+    except tempo_state.StoreError:  # cannot tell: no time is estimated from the ledger
         return {}
+    for row in rows:
+        try:
+            if row.get("status") == "DONE" and row.get("lane") in LANES:
+                by.setdefault(row["lane"], []).append(float(row["minutes"]))
+        except (TypeError, ValueError):
+            continue
     return {lane: statistics.median(v) / 60 for lane, v in by.items() if len(v) >= 3}
 
 
@@ -1308,7 +1405,7 @@ def own_fleet(n, key):
     r = next((x for x in recs if x.get("key") == key), None)
     if r is None:
         return ("none" if known else "unknown"), None
-    return ("unknown" if ours(n, r) else "none"), None
+    return ("unknown" if r.get("status") == UNREAD_RECORD or ours(n, r) else "none"), None
 
 
 def stop_own(n, key, why, rec=None):
@@ -1362,7 +1459,13 @@ def sync(rec, by_key, t, unknown=()):
     for nid, n in rec["nodes"].items():
         key = plan_node(rec, nid).get("key")
         r = by_key.get(key)
-        if key in unknown or (r is not None and n.get("fleet_created")
+        if n.get("usd_unknown") and (r or {}).get("status") != UNREAD_RECORD:
+            # read again whatever became of the node: the mark holds new starts and must not outlive the fault
+            if r is not None and not ours(n, r):
+                n.pop("usd_unknown")  # the key has another worker now: the cost read last stands
+            else:
+                read_cost(rec["id"], nid, n, r or {"key": key})
+        if key in unknown or (r or {}).get("task_unreadable") or (r or {}).get("status") == UNREAD_RECORD or (r is not None and n.get("fleet_created")
                               and (float(r.get("created") or 0), int(r.get("moves") or 0))
                               < (float(n["fleet_created"]), int(n.get("fleet_moves") or 0))):
             continue
@@ -1394,7 +1497,7 @@ def sync(rec, by_key, t, unknown=()):
         n["required_checks"] = list(r.get("required_checks") or [])
         was_moves = n.get("fleet_moves")
         n["fleet_moves"] = int(r.get("moves") or 0)
-        n["usd"] = fleet_usd(r)
+        read_cost(rec["id"], nid, n, r)
         n["task"] = r.get("task") or n.get("task")
         n["task_dir"] = r.get("task_dir") or n.get("task_dir")
         n["worker_alive"] = r.get("worker_alive")  # fleet gives it to an ORPHANED record; None when absent
@@ -1445,6 +1548,7 @@ def sync(rec, by_key, t, unknown=()):
         n["status"] = st
         n["reason"] = r.get("reason") or ""
         n["fleet_reason"] = r.get("reason") or ""
+        n["not_taken"] = r.get("not_taken")
         if n["pause"] and st != "PAUSED":
             n["reason"] = "pause pending" + (f" · {n['reason']}" if n["reason"] else "")
         if planned:
@@ -1538,12 +1642,22 @@ def no_slot(rec, fl, skip=(), started=(), sessions=None):
     return None
 
 
-def has_room(rec, nid, fl):
+def session_list(rec, fl):
+    """What no_slot reads of the sessions beside the fleet, read before a transaction: it lists the processes. The
+    repo of the campaign and of each record of `fl` is named here too: naming one runs git, once."""
+    for repo in [rec.get("repo"), *(r.get("repo") for r in fl or [] if not r.get("repo_id"))]:
+        if repo:
+            tempo_procs.repo_id(repo)
+    got = tempo_procs.session_tasks() if tempo_procs.machine_cap() else []
+    return lambda: got
+
+
+def has_room(rec, nid, fl, sessions=None):
     """(True, "") when node nid may run now: it holds its room, or a slot is free and its weight fits beside the
     held nodes'; else (False, why)."""
     if holds(rec, rec["nodes"][nid]):
         return True, ""
-    full = no_slot(rec, fl, skip=(nid,))
+    full = no_slot(rec, fl, skip=(nid,), sessions=sessions)
     if full:
         return False, full
     w = int(rec["weights"].get(nid) or 1)
@@ -1575,6 +1689,7 @@ def send_queued(cid, nid, fl):
     if kind == "ours" and int(j.get("moves") or 0) > int(q["moves"]):
         return  # it moved by itself: the next `sync` drops the entry, and its note outlives that read
     claimed = []
+    sessions = session_list(rec, fl)
 
     def claim(r):
         m = r["nodes"].get(nid)
@@ -1584,7 +1699,7 @@ def send_queued(cid, nid, fl):
             m["queued_resume"] = None
             drop_note(cid, nid, m, q, "its worker is gone")
             return None
-        if r["state"] != "RUNNING" or replanning(r) or not has_room(r, nid, fl)[0]:
+        if r["state"] != "RUNNING" or replanning(r) or not has_room(r, nid, fl, sessions)[0]:
             return False
         claimed.append((holds(r, m), m))
         m["queued_resume"] = {**q, "sent_at": now(), "why": None, "open": True}
@@ -1710,7 +1825,7 @@ def apply_poll(rec, nid, j, t):
     n["stage"] = (j.get("task_state") or {}).get("stage") or n.get("stage")
     n["next"] = (j.get("task_state") or {}).get("next") or None
     if j.get("usd") is None and j.get("runs") is not None:
-        n["usd"] = fleet_usd(j)
+        read_cost(rec["id"], nid, n, j)
     n["wait_kind"], n["question"] = question_of(j, n["status"])
 
 
@@ -1771,12 +1886,13 @@ def start_node(cid, nid, why="", fl=None):
     Returns True when fleet took it."""
     t = now()
     taken = {}
+    sessions = None if fl is None else session_list(load(cid), fl)
 
     def take(rec):
         n = rec["nodes"].get(nid)
         if not n or n["status"] != "READY" or rec["state"] != "RUNNING" or replanning(rec):
             return False
-        if fl is not None and not has_room(rec, nid, fl)[0]:
+        if fl is not None and not has_room(rec, nid, fl, sessions)[0]:
             return False  # your resume took the room since admission picked this node
         # a READY node read before a dependency changed (an automatic retry's fresh start comes straight here):
         # never start it onto a dependency that failed meanwhile; it waits, and propagate blocks it if need be
@@ -1869,26 +1985,40 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
     stale = [p["url"] for p in n.get("prs") or [] if p.get("state") == "OPEN" and p.get("url")] if rebuild else []
     moves = int(old.get("moves") or 0) if old is not None else None
     # the dollars spent so far: the record's, else (the record is gone) the last ones read from it
-    prior = fleet_usd(old) if old else n.get("usd")
+    prior = n.get("usd")
+    if old:
+        try:
+            prior = fleet_usd(old)
+        except tempo_state.StoreError as e:
+            log(cid, f"{nid}: the cost of {key} cannot be read, so its last one is kept: {e}")
     got = {}
 
-    def fresh(m):
-        if not foreign:  # `prior` holds its sum; the new worker starts at 0. A foreign worker's file is its own
+    spent = []
+
+    def forget_spent():  # after the write: the cost record has a write of its own
+        if spent:
             tempo_usage.forget_worker_usd(key)
+            spent.clear()
+
+    def fresh(m):
+        if not foreign:  # `prior` holds its sum; the new worker starts at 0. A foreign worker's record is its own
+            spent.append(1)
         if closed:
             m["closed_prs"] = list(dict.fromkeys((m.get("closed_prs") or []) + closed))
         if stale:
             m.update(stale_prs=stale, conflicts=None)
         m.update(status="READY", reason=f"{why}: starts fresh", started_at=None, fleet_created=None, ended_at=None,
                  prs=[], prs_at=None, polled_moves=None, question=None, wait_kind=None, blocked_by=None, usd=None,
-                 retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
+                 usd_unknown=None, retry_moves=None, usd_prior=round(float(m.get("usd_prior") or 0) + (prior or 0), 2))
+
+    sessions = None if fl is None else session_list(rec, fl)
 
     def claim(rec):
         m = rec["nodes"].get(nid)
         if (not m or (m["status"], m.get("moves")) != seen or rec["state"] == "STOPPED" or replanning(rec)
                 or on_its_way(m, m.get("fleet_moves") if moves is None else moves)):
             return False
-        if fl is not None and not has_room(rec, nid, fl)[0]:
+        if fl is not None and not has_room(rec, nid, fl, sessions)[0]:
             return False
         if auto and rec["state"] != "RUNNING":
             return False
@@ -1913,6 +2043,7 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
             fresh(m)
         got["status"] = m["status"]
     update(cid, claim)
+    forget_spent()
     if not got:
         log(cid, f"{nid}: {why}: held, or another caller took it first")
         return None
@@ -1957,6 +2088,7 @@ def run_again(cid, nid, why, count=True, reset=False, auto=False, queued=False, 
         else:
             fresh(m)
     rec = update(cid, back)
+    forget_spent()
     if note and not auto:
         raise Refused(note)
     return rec["nodes"][nid]["status"] if rec and nid in rec["nodes"] else None
@@ -2103,6 +2235,8 @@ def usage_now(s, t):
     whose reset passed counts as 0%."""
     try:
         got = tempo_usage.readings()
+    except tempo_state.StoreError:  # cannot tell is not "no reading": nothing starts in this tick
+        return {"state": "unreadable", **{w: None for w in WINDOWS}}
     except Exception:  # an unreadable file is no reading
         got = {}
     stale = float(s.get("usage_stale_minutes") or DEFAULTS["usage_stale_minutes"]) * 60
@@ -2240,6 +2374,7 @@ def resume_stalled(cid, nid, fl, due):
     seen = n.get("fleet_moves")
     mx = int(rec["settings"].get("limit_max_waits", DEFAULTS["limit_max_waits"]))
     got = {}
+    sessions = session_list(rec, fl)
 
     def claim(r):
         m = r["nodes"].get(nid)
@@ -2256,7 +2391,7 @@ def resume_stalled(cid, nid, fl, due):
             if ref and t < float(ref.get("at") or 0) + LIMIT_RETRY_S:
                 return False
             k = int(m.get("limit_waits") or 0) + 1
-        full = no_slot(r, fl, skip=due)
+        full = no_slot(r, fl, skip=due, sessions=sessions)
         if full:
             m["reason"] = full  # written: the node says what holds its resume back
             return
@@ -2417,6 +2552,9 @@ def order_ready(rec, t):
                                         -down.get(i, est.get(i, 0)), idx[i]))
 
 
+USAGE_UNREADABLE = "the usage readings cannot be read; nothing starts"
+
+
 def unknown_usage(rec, use, t):
     """Whether admission starts one node at a time for want of a fresh usage reading. Never with the usage rules
     off (campaign.usage_max_pct null). And only for hold_max_minutes after the readings went stale while the
@@ -2472,7 +2610,7 @@ def counts_running(rec, n):
 def slot_records(fl):
     """The fleet records that hold a fleet slot (fleet's SLOT). One shown ORPHANED keeps it unless its worker is
     known to have ended (`worker_alive` false, and only for a stored status that should be running)."""
-    return [r for r in fl if r.get("status") in FLEET_SLOT
+    return [r for r in fl if r.get("status") == UNREAD_RECORD or r.get("status") in FLEET_SLOT
             and not (fleet_shown(r) == "ORPHANED" and r.get("status") in PROBED and r.get("worker_alive") is False)]
 
 
@@ -2513,6 +2651,13 @@ def admit(cid, fl, t):
     pressure = rec.get("pressure")
     if pressure:
         hold = pressure["why"]
+    if use.get("state") == "unreadable":
+        hold = USAGE_UNREADABLE
+    # max_usd cannot be judged while a cost is unknown: nothing starts, as with the readings
+    unpriced = next((i for i, n in rec["nodes"].items() if n.get("usd_unknown")), None)
+    cost_unknown = s.get("max_usd") is not None and unpriced is not None
+    if cost_unknown:
+        hold = f"cost unknown: {unpriced} ({rec['nodes'][unpriced]['usd_unknown']}); nothing starts"
     if ready:
         m = machine()
         samples = [x for x in rec.get("swap") or [] if x[0] >= t - 900]
@@ -2581,7 +2726,7 @@ def admit(cid, fl, t):
         idle_since = idle_since or t
     else:
         idle_since = None
-    override = bool(hold and not pressure and not hold.startswith("usage unknown") and idle_since is not None
+    override = bool(hold and not pressure and hold != USAGE_UNREADABLE and not cost_unknown and not hold.startswith("usage unknown") and idle_since is not None
                     and int(s.get("hold_max_minutes") or 0) > 0 and t - idle_since >= int(s["hold_max_minutes"]) * 60)
     if override:
         starts, why, _ = pick(True)
@@ -2677,7 +2822,12 @@ def tick(cid):
     for nid, n in list(rec["nodes"].items()):  # which files a conflicting PR conflicts in, read once, outside the lock
         clash = any(p.get("state") == "OPEN" and p.get("merge") == "conflicts" for p in n.get("prs") or [])
         if not stacked(rec) and clash and n.get("conflicts") is None:
-            files = [f for h in node_branches(rec, nid)[0] for f in conflict_files(h["repo"], h["base"], h["branch"])]
+            try:
+                heads = node_branches(rec, nid)[0]
+            except tempo_state.StoreError as e:  # this node is left as it is until the next poll; the others go on
+                log(cid, f"{nid}: {e}")
+                continue
+            files = [f for h in heads for f in conflict_files(h["repo"], h["base"], h["branch"])]
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=files)) or rec
         elif not clash and n.get("conflicts") is not None:
             rec = update(cid, lambda r: r["nodes"][nid].update(conflicts=None)) or rec
@@ -2693,21 +2843,27 @@ def tick(cid):
             if why:
                 r.update(state="CAPPED", reason=why, limit=None)
                 log(cid, why)
-        lim, due[:] = limit_of(r, fl, use, t)
-        prev = r.get("limit") or {}
-        r["usage"] = use
-        if lim:
-            lim["since"] = prev.get("since") or t
-        r["limit"] = lim
-        if r["state"] == "RUNNING" and lim:
-            r.update(state="LIMIT", reason=lim["reason"])
-            log(cid, f"LIMIT: {lim['reason']}")
-        elif r["state"] == "LIMIT" and lim:
-            r["reason"] = lim["reason"]
-        elif r["state"] == "LIMIT":
-            what = {"account": "the account's usage limit"}.get(prev.get("window"), f"the {prev.get('window')} window")
-            r.update(state="RUNNING", reason=f"resumed: {what} reset" if prev else "resumed: no usage limit holds")
-            log(cid, "the usage limit reset: running again")
+        if use.get("state") == "unreadable":  # the stored limit stands: a reading that cannot be read lifts none
+            due[:] = []
+            r["usage"] = use
+            if r["state"] == "LIMIT":
+                r["reason"] = USAGE_UNREADABLE
+        else:
+            lim, due[:] = limit_of(r, fl, use, t)
+            prev = r.get("limit") or {}
+            r["usage"] = use
+            if lim:
+                lim["since"] = prev.get("since") or t
+            r["limit"] = lim
+            if r["state"] == "RUNNING" and lim:
+                r.update(state="LIMIT", reason=lim["reason"])
+                log(cid, f"LIMIT: {lim['reason']}")
+            elif r["state"] == "LIMIT" and lim:
+                r["reason"] = lim["reason"]
+            elif r["state"] == "LIMIT":
+                what = {"account": "the account's usage limit"}.get(prev.get("window"), f"the {prev.get('window')} window")
+                r.update(state="RUNNING", reason=f"resumed: {what} reset" if prev else "resumed: no usage limit holds")
+                log(cid, "the usage limit reset: running again")
         # the stale clock runs only while the campaign runs: a pause, cap or limit starts it over, so a resume
         # starts one node at a time until a fresh reading comes, however long it was stopped
         note_pressure(cid, r, load_m, t)
@@ -2735,7 +2891,8 @@ def tick(cid):
                 left.discard(nid)
     fresh = True
     # before any new start; a CAPPED campaign resumes them too (a cap holds new starts only), a PAUSED one waits for you
-    if rec["state"] in ("RUNNING", "CAPPED") and not rec.get("limit") and resume_paused(cid):
+    if rec["state"] in ("RUNNING", "CAPPED") and not rec.get("limit") and use.get("state") != "unreadable" \
+            and resume_paused(cid):
         fl = fleet_records()
         fresh = fl is not None
         if fresh:
@@ -2743,40 +2900,39 @@ def tick(cid):
             rec = update(cid, lambda r: sync(r, by_key, t))
     if rec["state"] == "RUNNING" and fresh:
         admit(cid, fl, t)
+    kept = []
+
     def end(r):  # judged on the record as it is now: a command or retry that came in keeps the campaign going
         if r["state"] in FINAL_STATES or not all(is_final(r, n, i) for i, n in r["nodes"].items()):
             return False
         ok = all(n["status"] in ("DONE", "SKIPPED") or stack_ready(r, i) for i, n in r["nodes"].items())
         r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
                  hold=None, supervisor_pid=None)
-        for nid, n in r["nodes"].items():
-            if plan_done(r, nid) and paused_here(n, cid):
-                log(cid, f"{nid}: its pause stays: run tempo_fleet.py resume {plan_node(r, nid)['key']}")
-        r["summary"] = str(write_summary(r))
-    rec = update(cid, end)
+        kept[:] = [(nid, plan_node(r, nid)["key"]) for nid, n in r["nodes"].items()
+                   if plan_done(r, nid) and paused_here(n, cid)]
+    rec = close_summarized(cid, end)
+    for nid, key in kept:
+        log(cid, f"{nid}: its pause stays: run tempo_fleet.py resume {key}")
     if rec["state"] in FINAL_STATES:
         log(cid, f"campaign {rec['state']}")
         return None
     lim = rec.get("limit") or {}
-    if rec["state"] == "LIMIT" and lim.get("resets_at"):  # wake at the reset, not a poll later
+    if rec["state"] == "LIMIT" and float(lim.get("resets_at") or 0) > now():  # wake at the reset, not a poll later
         return min(poll_seconds(rec), max(1.0, float(lim["resets_at"]) - now() + 1))
     return poll_seconds(rec)
 
 
 # ---------------------------------------------------------------- supervisor
 
+def sup_judged(rec):
+    """Whether the record's supervisor runs: True, False, or None when that cannot be told. The fleet's rule."""
+    import tempo_fleet
+    return tempo_fleet.sup_judged({**rec, "key": rec["id"]})
+
+
 def sup_alive(rec):
-    pid = rec.get("supervisor_pid")
-    if not pid or not tempo_os.alive(pid):
-        return False
-    if tempo_os.WINDOWS:
-        return True
-    try:
-        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
-                           stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return True
-    return r.returncode == 0 and "_supervise" in r.stdout and rec["id"] in r.stdout
+    """One that cannot be judged counts as alive: no second one starts beside it."""
+    return sup_judged(rec) is not False
 
 
 def shown_state(rec):
@@ -2797,43 +2953,88 @@ def sleep_until(cid, seconds):
         sleep(min(1.0, max(0.0, end - now())))
 
 
+def ended_unreadable(cid):
+    """Whether the campaign whose record cannot be read is over by its row; then the supervisor says it is done."""
+    if stored_status(cid) not in FINAL_STATES:
+        return False
+    log(cid, "supervisor done")
+    return True
+
+
 def supervise(cid):
+    global OWNER
     signal.signal(signal.SIGTERM, _term)
-    me = os.getpid()
+    try:
+        while True:
+            try:
+                owner = claim_supervisor(cid)
+                if owner is None:
+                    rec = load(cid)
+                    if rec is None:
+                        return 1
+                    log(cid, f"supervisor {os.getpid()}: another one (pid {rec.get('supervisor_pid')}) runs; this one "
+                             f"ends")
+                    return 0
+                break
+            except tempo_os.Unreadable as e:
+                if ended_unreadable(cid):
+                    return 0
+                log(cid, f"{e}; trying again")
+                sleep(poll_seconds({"settings": {}}))
+        OWNER = owner
+        log(cid, f"supervisor {os.getpid()} up")
+        return _supervise(cid, owner)
+    except Deposed:
+        log(cid, f"supervisor {os.getpid()}: the record names another; this one ends")
+        return 0
+    finally:
+        OWNER = None
+
+
+def _supervise(cid, owner):
     rec = None
     while True:
         try:
-            up = update(cid, lambda r: r.update(supervisor_pid=me, supervisor_ready=True))
-            break
-        except tempo_os.Unreadable as e:
-            log(cid, f"{e}; trying again")
-            sleep(poll_seconds({"settings": {}}))
-    if up is None:
-        return 1
-    log(cid, f"supervisor {me} up")
-    while True:
-        try:
             rec = load(cid)
-            if rec is None or rec.get("stop") or rec.get("supervisor_pid") != me:
+            if rec is None or rec.get("stop"):
                 return 0
+            if not _names(rec, owner):
+                raise Deposed(cid)
             try:
                 wait = tick(cid)
             except Exception as e:  # a bug must not leave the campaign unwatched without a word
                 log(cid, f"supervisor error: {type(e).__name__}: {e}")
                 wait = poll_seconds(rec)
             if wait is None:
+                ended = load(cid)  # the write that ended the campaign took the pid off: nothing replaced this one
+                if ended and ended["state"] in FINAL_STATES and not ended.get("supervisor_pid"):
+                    log(cid, "supervisor done")
+                    return 0
                 # a supervisor that ends on purpose clears its pid: a pid left behind is a crash, shown as ORPHANED
-                update(cid, lambda r: r.update(supervisor_pid=None) if r.get("supervisor_pid") == me else False)
+                again = []
+
+                def leave(r):
+                    # a node was taken up again while this step ran, and its command saw this supervisor alive
+                    if r.get("wake") and r["state"] not in FINAL_STATES:
+                        r["wake"] = False
+                        again.append(True)
+                        return None
+                    r["supervisor_pid"] = None
+                update(cid, leave)
+                if again:
+                    continue
                 log(cid, "supervisor done")
                 return 0
             sleep_until(cid, wait)
         except tempo_os.Unreadable as e:  # never taken as gone: look again at the next poll
+            if ended_unreadable(cid):  # `stop` of a damaged record sets the row's state alone
+                return 0
             log(cid, f"{e}; trying again")
             sleep(poll_seconds(rec or {"settings": {}}))
 
 
 def spawn_supervisor(cid):
-    update(cid, lambda r: r.update(supervisor_pid=None, supervisor_ready=False, stop=False))
+    update(cid, lambda r: r.update(supervisor_ready=False, stop=False))  # the claim is the new supervisor's to take
     log_path(cid).parent.mkdir(parents=True, exist_ok=True)
     out = open(log_path(cid), "a", encoding="utf-8")
     try:
@@ -2847,11 +3048,17 @@ def spawn_supervisor(cid):
         if rec.get("supervisor_ready") and rec.get("supervisor_pid") == proc.pid:
             return proc.pid
         if proc.poll() is not None:
+            # it came up and ended on purpose before this look, or it yielded to the one that runs: neither is a
+            # failure
+            rec = load(cid) or {}
+            if proc.poll() == 0 and (rec.get("supervisor_ready") or (rec.get("supervisor_pid") and sup_alive(rec))):
+                return rec.get("supervisor_pid") or proc.pid
             break
         time.sleep(0.05)
     # keep its pid: a dead one shows the campaign ORPHANED (so repair and resume take it), a slow one that comes
     # up later runs as usual. A record with no pid would show RUNNING with nothing running it
-    update(cid, lambda r: r.update(supervisor_pid=proc.pid) if not r.get("supervisor_pid") else False)
+    update(cid, lambda r: r.update(supervisor_pid=proc.pid, supervisor_start=None) if not r.get("supervisor_pid")
+           else False)
     raise RuntimeError(f"the campaign supervisor did not answer (see {log_path(cid)})")
 
 
@@ -2865,7 +3072,7 @@ def ensure_supervisor(cid):
 
 
 def kill_supervisor(rec):
-    if not sup_alive(rec):
+    if sup_judged(rec) is not True:  # never a pid that cannot be told to be it
         return
     pid = rec["supervisor_pid"]
     # the supervisor alone: it ends after the fleet call it runs (a `fleet start` cut off would leave a worker no
@@ -3133,17 +3340,42 @@ def listed(rec, hours, t):
     return not hours or rec["state"] not in FINAL_STATES or float(rec.get("ended") or t) >= t - hours * 3600
 
 
-def status_body(cid=None, hours=24):
+def status_body(cid=None, hours=24, unreadable=None):
     """The status --json envelope (section 5): every live campaign and those ended in the last `hours` (0: every
-    one), or just `cid`. Reads only the registry."""
+    one), or just `cid`. Reads only the registry. In the list of every one, a record that cannot be read is listed
+    last as {"id", "state": "UNREADABLE", "unreadable", "reason"}, and goes into `unreadable`."""
     t = now()
+    bad = []
     if cid:
         rec = load(cid)
         recs = [rec] if rec else []
     else:
-        recs = [r for r in records() if listed(r, hours, t)]
+        recs = [r for r in records(bad) if listed(r, hours, t)]
     recs.sort(key=lambda r: -float(r.get("started") or 0))
-    return {"version": 1, "at": t, "campaigns": [campaign_body(r, t) for r in recs]}
+    if unreadable is not None:
+        unreadable.extend(bad)
+    lost = [{"id": i, "state": UNREAD_RECORD, "unreadable": str(why), "reason": str(why)} for i, why in bad]
+    return {"version": 1, "at": t, "campaigns": [campaign_body(r, t) for r in recs] + lost}
+
+
+def person_waits(hours=24, unreadable=None):
+    """(needs, taken) for the waiting list (tempo_dash.py waiting). needs: each needs_you entry of status_body's
+    campaigns with its "campaign", "repo", "task_dir" and "not_taken"; one you stopped waits on nobody. taken: the task
+    folders of the nodes that move without you: your answer or resume waits for admission (queued_resume), or the
+    campaign resumes or retries them itself. Reads only the registry."""
+    t = now()
+    out, taken = [], []
+    for rec in records(unreadable):
+        if rec["state"] == "STOPPED" or not listed(rec, hours, t):
+            continue
+        for nd in campaign_body(rec, t)["needs_you"]:
+            n = rec["nodes"].get(nd["node"]) or {}
+            out.append({**nd, "campaign": rec["id"], "repo": rec["repo"], "task_dir": n.get("task_dir"),
+                        "not_taken": n.get("not_taken"), "ended": n.get("ended_at")})
+        own = rec["state"] not in FINAL_STATES
+        taken += [n["task_dir"] for n in rec["nodes"].values() if n.get("task_dir")
+                  and (n.get("queued_resume") or own and (campaign_resumes(rec, n) or retry_due(rec, n)))]
+    return out, taken
 
 
 def campaign_line(c):
@@ -3198,18 +3430,37 @@ def cmd_status(a):
     if a.watch or a.wait:
         if a.json:
             raise Refused("--watch and --wait print lines: no --json")
-        if a.id and load(a.id) is None:
+        try:
+            missing = bool(a.id) and load(a.id) is None
+        except tempo_os.Unreadable:  # a damaged record is the watcher's to name; a store that cannot be asked is not
+            if stored_status(a.id) is None:
+                raise
+            missing = False
+        if missing:
             raise Missing(f"no campaign {a.id}")
         return watch(once=not a.watch, max_s=a.max, cid=a.id)
-    if a.id and load(a.id) is None:
-        raise Missing(f"no campaign {a.id}")
-    body = status_body(a.id, a.hours)
+    if a.id:
+        try:
+            found = load(a.id)
+        except tempo_state.StoreError as e:
+            if a.json:  # no record to print: a script asks again
+                raise
+            print(unreadable_line(a.id, e))
+            return 0
+        if found is None:
+            raise Missing(f"no campaign {a.id}")
+    bad = []
+    body = status_body(a.id, a.hours, bad)
     if a.json:
         print(json.dumps(body, indent=1))
+        for cid, why in bad:  # not listed: the body keeps its shape
+            print(unreadable_line(cid, why), file=sys.stderr)
         return 0
     if not body["campaigns"]:
         print("CAMPAIGN: none")
     for c in body["campaigns"]:
+        if c["state"] == UNREAD_RECORD:  # its line follows the others
+            continue
         print(campaign_line(c))
         if a.id:
             for col in c["waves"]:
@@ -3219,6 +3470,8 @@ def cmd_status(a):
                 print(need_line(nd))
             if c.get("summary"):
                 print(f"  summary: {c['summary']}")
+    for cid, why in bad:
+        print(unreadable_line(cid, why))
     return 0
 
 
@@ -3228,31 +3481,32 @@ def watch_cmd(*args):
     return shlex.join([sys.executable, str(Path(__file__).resolve()), "status", *args])
 
 
-def watch_path(cid=None):
-    """The watcher's memory: watcher.state for the one that watches every campaign, watcher.<ID>.state for one
-    campaign's (a campaign id holds no dot, so the two never meet)."""
-    return home() / (f"watcher.{cid}.state" if cid else "watcher.state")
+def watch_key(cid=None):
+    """The key of the watcher's memory: one for the watcher that watches every campaign, one for each campaign's."""
+    return f"campaign:{cid}" if cid else "campaign"
 
 
 def watch_file(cid=None):
-    try:
-        return json.loads(watch_path(cid).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """The watcher's memory, {} when there is none. One that cannot be read raises: an empty memory makes a watcher
+    end as taken over."""
+    return tempo_state.record("watcher", watch_key(cid)) or {}
 
 
 def _save_watch(w, cid=None):
-    home().mkdir(parents=True, exist_ok=True)
-    tmp = watch_path(cid).with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(w, indent=1, sort_keys=True), encoding="utf-8")
-    tempo_os.replace(tmp, watch_path(cid))
+    def replace(held):
+        held.clear()
+        held.update(w)
+
+    tempo_state.change_record("watcher", watch_key(cid), replace)
 
 
 def watch_step(mem, since, only=None):
     """One look at every campaign (only: at that one): the lines to print, and whether any campaign it looks at
     is live. mem (id -> what was reported) is updated in place."""
     lines, live, t = [], False, now()
-    recs = [r for r in records() if only is None or r.get("id") == only]
+    bad = []
+    recs = [r for r in records(bad) if only is None or r.get("id") == only]
+    bad = [(cid, why) for cid, why in bad if only is None or cid in (only, "campaigns")]
     tempo_notify._SETTINGS.clear()  # the watcher lives for hours: each poll judges a hold by the settings of now
     for rec in recs:
         cid = rec["id"]
@@ -3273,6 +3527,7 @@ def watch_step(mem, since, only=None):
                 continue
             m = {"started": rec.get("started"), "state": None, "nodes": {}, "ran": [], "needs": [], "hold": None}
         mem[cid] = m
+        m.pop("unread", None)
         for col in c["waves"]:
             for x in col:
                 n = rec["nodes"][x["id"]]
@@ -3293,9 +3548,11 @@ def watch_step(mem, since, only=None):
         qs, merges, closed, stalls, sigs, blocked_prs = [], [], [], [], [], []
         for nd in c["needs_you"]:
             if nd["kind"] in ("question", "gate-pr"):
-                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}"
+                why = rec["nodes"][nd["node"]].get("not_taken")  # it can change while the node stays WAITING
+                sig = f"q|{nd['node']}|{rec['nodes'][nd['node']].get('fleet_moves')}|{nd['question']}" + \
+                    (f"|{why}" if why else "")
                 if sig not in m["needs"]:
-                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}")
+                    qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
                 if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
@@ -3357,9 +3614,30 @@ def watch_step(mem, since, only=None):
                     why = "resumed: a new supervisor took over"
                 lines.append(f"CAMPAIGN: {cid} {state} {k['done']}/{k['total']} {why}".rstrip())
             m["state"] = state
-    for cid in set(mem) - {r["id"] for r in recs}:
+    for cid, why in bad:  # said once; live unless its row says that it ended
+        live = live or stored_status(cid) not in FINAL_STATES
+        m = mem.setdefault(cid, {})
+        if not m.get("unread"):
+            m["unread"] = True
+            lines.append(unreadable_line(cid, why))
+    for cid in set(mem) - {r["id"] for r in recs} - {cid for cid, _ in bad}:
         del mem[cid]
     return lines, live
+
+
+# routine lines, which `status` shows too: a printed one would wake the session that watches (#351)
+QUIET_LINE = re.compile(r"HOLD: |NODE: \S+ (?:RUNNING|CI-WAIT|SKIPPED) |CAMPAIGN: \S+ RUNNING ")
+
+
+def waking(lines):
+    """The lines worth waking a session for: without the routine ones and the `  PR:` lines under them."""
+    out, quiet = [], False
+    for x in lines:
+        if not x.startswith("  PR: "):
+            quiet = bool(QUIET_LINE.match(x))
+        if not quiet:
+            out.append(x)
+    return out
 
 
 def watch_poll():
@@ -3373,43 +3651,55 @@ def watch(once=False, max_s=None, cid=None):
     never take each other's watcher (or each other's lines)."""
     me = os.getpid()
     deadline = now() + max_s if max_s else None
-    lock = f"watch.{cid}" if cid else "watch"
-    home().mkdir(parents=True, exist_ok=True)
-    with Locked(home(), lock):
-        w = watch_file(cid)
+    name = f"campaign-watch:{cid or 'all'}"
+
+    def claim(w):  # a change starts from {} where there is no memory yet, so nothing has to be read first
         w.update(pid=me, beat=now(), session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
         w.pop("handed", None)
         w.setdefault("since", now())
         w.setdefault("seen", {})
-        _save_watch(w, cid)
+
+    claimed = False
+    over = f"CAMPAIGN: the watcher ends after {max_s:g} s; start it again to keep watching" if max_s else None
     while True:
-        with Locked(home(), lock):
-            w = watch_file(cid)
-            if w.get("pid") != me:
-                print(f"CAMPAIGN: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
-                return 0
-            seen = w.get("seen") or {}
-            try:
-                lines, live = watch_step(seen, float(w.get("since") or 0), cid)
-            except tempo_os.Unreadable as e:  # skip this poll; what was reported is kept
-                print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
-                lines, live = [], True
-            if lines:
-                print("\n".join(lines), flush=True)
-            w.update(seen=seen, beat=now())
-            end = None
-            if not live:
-                end = (f"CAMPAIGN: {cid} is not live; the watcher ends" if cid
-                       else "CAMPAIGN: no campaign is live; the watcher ends")
-            elif once and lines:
-                end = ""
-            elif deadline and now() > deadline:
-                end = f"CAMPAIGN: the watcher ends after {max_s:g} s; start it again to keep watching"
-            if end is not None:
-                w.update(pid=None, beat=None)
-                if end == "":
-                    w["handed"] = now()
-            _save_watch(w, cid)
+        end = None
+        try:
+            if not claimed:
+                with tempo_state.lease(name):
+                    tempo_state.change_record("watcher", watch_key(cid), claim)
+                claimed = True
+            with tempo_state.lease(name, wait=watch_poll()) as held:
+                if not held:  # another watcher is at its step: the next poll looks again
+                    raise tempo_state.StoreError(f"the lease {name} is held")
+                w = watch_file(cid)
+                if w.get("pid") != me:
+                    print(f"CAMPAIGN: a newer watcher (pid {w.get('pid')}) took over; this one ends", flush=True)
+                    return 0
+                seen = w.get("seen") or {}
+                try:
+                    lines, live = watch_step(seen, float(w.get("since") or 0), cid)
+                except tempo_os.Unreadable as e:  # skip this poll; what was reported is kept
+                    print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
+                    lines, live = [], True
+                lines = waking(lines)
+                if lines:
+                    print("\n".join(lines), flush=True)
+                w.update(seen=seen, beat=now())
+                if not live:
+                    end = (f"CAMPAIGN: {cid} is not live; the watcher ends" if cid
+                           else "CAMPAIGN: no campaign is live; the watcher ends")
+                elif once and lines:
+                    end = ""
+                elif deadline and now() > deadline:
+                    end = over
+                if end is not None:
+                    w.update(pid=None, beat=None)
+                    if end == "":
+                        w["handed"] = now()
+                _save_watch(w, cid)
+        except tempo_os.Unreadable as e:  # the memory cannot be read or written now: the next poll tries again
+            print(f"tempo_campaign: {e}", file=sys.stderr, flush=True)
+            end = over if deadline and now() > deadline else None
         if end is not None:
             if end:
                 print(end, flush=True)
@@ -3454,11 +3744,12 @@ def write_summary(rec):
             lines.append(f"{k}. {nid} {p['url']}{note}")
     if not k:
         lines.append("Nothing to merge: no PR is open.")
-    out = Path(rec.get("plan_path") or rec_path(rec["id"])).with_name("summary.md")
+    out = Path(rec.get("plan_path") or rec_dir(rec["id"]) / "plan.json").with_name("summary.md")
     try:
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError:
         out = rec_dir(rec["id"]) / "summary.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
@@ -3479,10 +3770,7 @@ def is_changelog(path):
 
 
 def read_state(d):
-    try:
-        return json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return tempo_state.read(d)
 
 
 def node_branches(rec, nid):
@@ -3499,7 +3787,8 @@ def node_branches(rec, nid):
     if st:
         folders.append((Path(n["task_dir"]), st))
         for child in (st.get("children") or {}).values():  # keyed by repo or slice; the folder is in the entry
-            if isinstance(child, dict) and child.get("folder") and not child.get("dropped"):
+            if isinstance(child, dict) and child.get("folder") and not child.get("dropped") \
+                    and not tempo_state.archived(child["folder"]):
                 cs = read_state(child["folder"])
                 if cs:
                     folders.append((Path(child["folder"]), cs))
@@ -3521,7 +3810,7 @@ def node_branch_map(rec):
         if not st:
             continue
         for s in [st] + [read_state(c["folder"]) for c in (st.get("children") or {}).values()
-                         if isinstance(c, dict) and c.get("folder")]:
+                         if isinstance(c, dict) and c.get("folder") and not tempo_state.archived(c["folder"])]:
             if s and s.get("task_branch"):
                 main = next((e for e in s.get("prs") or [] if e.get("main")), None)
                 out[s["task_branch"]] = (nid, (main or {}).get("base") or s.get("pr_base") or s.get("base_branch"))
@@ -3703,13 +3992,13 @@ def end_task(d, pr=None):
     st = read_state(d) or {}
     for args in (["wait", d, "--clear"], ["set", d, *(["--pr", pr] if pr else []), "--stage", "DONE"]):
         try:
-            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), *args], stdin=subprocess.DEVNULL,
+            r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", *args], stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:
             return str(e)
         if r.returncode != 0:
             if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): its merge wait stands again
-                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "wait", d, st["waiting"]],
+                subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "wait", d, st["waiting"]],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
             return last_line(r)
     return None
@@ -3749,6 +4038,8 @@ def cmd_release(a):
             if not why and parked:
                 end, text = stop_own(n, plan_node(rec, nid)["key"], "delivered in the stacked PR")
                 why = None if end else text
+                if end:
+                    print(text)  # it names what the stop left open
             if not why and parked:
                 update(a.id, lambda r: r["nodes"][nid].update(status="DONE", reason="delivered in the stacked PR",
                                                               wait_kind=None, ended_at=now()))
@@ -3818,12 +4109,25 @@ def cmd_claim(a):
     return 0
 
 
-def show_claimed(rec, nodes):
-    """After a stop, a skip or a replan: the tickets still claimed for work that will not go on."""
-    held = tempo_procs.claimed(claims_path(rec), nodes)
+def show_claimed(rec, nodes=None):
+    """After a stop, a skip or a replan: the tickets still claimed for work that will not go on. `nodes`: of these,
+    else of those that are given up."""
+    try:
+        nodes = given_up(rec) if nodes is None else nodes
+        held = tempo_procs.claimed(claims_path(rec), nodes)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so no ticket is named to hand back: {e}")
+        return
     if held:
         one = f" {nodes[0]}" if len(nodes) == 1 else ""
         print(f"CLAIMED: {', '.join(held)} still in progress on the tracker; hand back with: unclaim {rec['id']}{one}")
+
+
+def forget_done(record, items):
+    try:
+        tempo_procs.forget_claims(record, items)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so the tickets of done nodes stay listed: {e}")
 
 
 def given_up(rec):
@@ -3836,17 +4140,18 @@ def given_up(rec):
 
 
 def claim_entries(rec):
-    try:
-        return list(json.loads(claims_path(rec).read_text(encoding="utf-8")).values())
-    except (OSError, ValueError):
-        return []
+    return list(tempo_state.records("claims", f"{tempo_procs.claims_name(claims_path(rec))}/").values())
 
 
 def cmd_unclaim(a):
     rec = must_load(a.id)
-    nodes = given_up(rec)
+    try:
+        nodes, claims = given_up(rec), claim_entries(rec)
+    except tempo_state.StoreError as e:
+        print(f"WARN: the claim records cannot be read, so no ticket is handed back: {e}")
+        return 1
     if a.node:
-        if a.node not in nodes and any(e.get("item") == a.node for e in claim_entries(rec)):
+        if a.node not in nodes and any(e.get("item") == a.node for e in claims):
             raise Refused(f"{a.node} is {rec['nodes'][a.node]['status']} and {a.id} is {rec['state']}: skip it or stop "
                           f"the campaign first")
         nodes = [a.node] if a.node in nodes else []
@@ -3858,8 +4163,15 @@ def cmd_unclaim(a):
 
 
 def live_campaign_keys(skip=None):
-    out = {}
-    for r in records():
+    """{key: campaign id} of the campaigns that are not over. Refused while one cannot be read that is not known to be
+    over (the state column of its row): it may be live, and which keys it holds is not known."""
+    out, bad = {}, []
+    found = records(bad)
+    bad = [(cid, why) for cid, why in bad if cid != skip and stored_status(cid) not in FINAL_STATES]
+    if bad:
+        raise Refused("\n".join(["a campaign cannot be read, so the keys it holds are not known; nothing was started",
+                                 *(unreadable_line(cid, why) for cid, why in bad)]))
+    for r in found:
         if r["id"] == skip or r["state"] in FINAL_STATES:
             continue
         for p in r["plan"]["nodes"]:
@@ -3869,6 +4181,9 @@ def live_campaign_keys(skip=None):
 
 def cmd_start(a):
     p = Path(a.plan).expanduser().resolve()
+    _, named = load_plan(p)
+    if isinstance(named, dict) and ID_RE.match(str(named.get("id") or "")):
+        load(named["id"])  # a record that cannot be read refuses the start before anything is written
     lines = []
     fl = fleet_records()
     live = {r.get("key") for r in fl or [] if r.get("status") not in FLEET_ENDED}
@@ -3901,28 +4216,25 @@ def cmd_start(a):
         raise Refused(f"the repo's TEMPO config does not resolve: {str(e).strip()[:1000]}")
     an = analyze(plan, settings)
     rec = new_record(plan, p, repo, settings, cap, an)
-    with Locked(rec_dir(cid), "campaign"):
-        if rec_path(cid).exists():
-            rec_path(cid).unlink()  # an ended campaign of the same id: a new one
-        _save(rec)
+    tempo_state.new_record("campaign", cid, rec)  # an ended campaign of the same id stays, replaced
     log(cid, f"start: {len(plan['nodes'])} nodes from {p}")
     if old:  # what the earlier campaign of this id finished is not this one's to hand back
-        tempo_procs.forget_claims(claims_path(old), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
+        forget_done(claims_path(old), [i for i, n in old["nodes"].items() if n["status"] == "DONE"])
     claim_nodes(rec)  # before the supervisor: a worker's own start sync would hide what its card was
     rec = must_load(cid)
     if rec["state"] in FINAL_STATES:  # `stop` came during the claim
-        show_claimed(rec, given_up(rec))
+        show_claimed(rec)
         raise Refused(f"{cid} is {rec['state']}: {rec.get('reason')}; nothing was started")
     try:
         pid = spawn_supervisor(cid)
     except RuntimeError as e:
         msg = str(e)
         update(cid, lambda r: r.update(state="STOPPED", reason=msg, ended=now()))
-        show_claimed(rec, given_up(load(cid)))
+        show_claimed(load(cid))
         raise Refused(msg)
     nw = max(an["waves"].values(), default=-1) + 1
     print(f"CAMPAIGN: {cid} RUNNING {len(plan['nodes'])} nodes, {nw} waves, supervisor {pid}")
-    print(f"WATCH: {watch_cmd(cid, '--watch')}")
+    print(f"WATCH: {watch_cmd(cid, '--wait')}")
     return 0
 
 
@@ -3953,8 +4265,8 @@ def cmd_pause(a):
 def cmd_resume(a):
     if a.node:
         return node_cmd(a.id, a.node, "resume", a.words, a.by)
-    must_load(a.id)  # before the lock, so a missing id creates no folder
-    with Locked(rec_dir(a.id), "stop"):  # a `stop` still at work ends first: its last writes would undo this resume
+    must_load(a.id)  # before the lease: a missing id takes none
+    with tempo_state.lease(f"campaign-stop:{a.id}"):  # a `stop` still at work ends first: its last writes would undo this resume
         return resume_campaign(a)
 
 
@@ -4068,6 +4380,8 @@ def node_cmd(cid, nid, verb, words, by=None):
     by_key = {**{r.get("key"): r for r in fl or []}, key: j}
     rows = list(by_key.values())
     got = {}
+    sessions = session_list(rec, rows)
+    open_waits = tempo_notify.question_waits(j.get("task_dir") or n.get("task_dir")) if pick else []
 
     def claim(r):  # on the record as it is now, so two callers never take the same room
         sync(r, by_key, now(), {p.get("key") for p in r["plan"]["nodes"]} - set(by_key))
@@ -4082,14 +4396,13 @@ def node_cmd(cid, nid, verb, words, by=None):
         held = holds(r, m)
         if fl is None and not held:
             raise Refused(f"fleet could not be read for {key}; nothing sent")
-        ok, why = has_room(r, nid, rows)
+        ok, why = has_room(r, nid, rows, sessions)
         old = m.get("queued_resume")
         clear_queued(m)
         m["queued_resume"] = {"verb": verb, "words": text, "moves": int(j.get("moves") or 0),
                               "sent_at": now() if ok else None, "why": None if ok else why, "open": ok}
         if pick and not ok:  # the one question it answers stays silent while the entry waits to be sent
-            waits = tempo_notify.question_waits(j.get("task_dir") or m.get("task_dir"))
-            got["silenced"] = waits if len(waits) == 1 else []
+            got["silenced"] = open_waits if len(open_waits) == 1 else []
             m["queued_resume"]["waits"] = [[str(f), s] for f, s in got["silenced"]]
         if ok:
             got.update(claim=dict(m["queued_resume"]), held=held, replaced=old and old["verb"])
@@ -4153,9 +4466,28 @@ def release_pauses(rec, ids):
             print(f"WARN: {nid}: its pause stays ({last_line(got)}): {hint}")
 
 
+def stop_unreadable(cid):
+    """`stop` of a stored record that cannot be read: its row says STOPPED, and nothing else is read or written."""
+    status = stored_status(cid)
+    if status in FINAL_STATES:
+        print(f"CAMPAIGN: {cid} already {status}")
+        return 0
+    tempo_state.set_row_status("campaign", cid, "STOPPED")
+    print(f"CAMPAIGN: {cid} STOPPED; its record cannot be read, so its workers in the fleet are untouched: see them "
+          f"with tempo_fleet.py status, and end one with tempo_fleet.py stop KEY")
+    return 0
+
+
 def cmd_stop(a):
-    must_load(a.id)  # before the lock, so a missing id creates no folder
-    with Locked(rec_dir(a.id), "stop"):  # held to the end, so `resume ID` waits for this stop
+    try:
+        must_load(a.id)  # before the lease: a missing id takes none
+    except tempo_state.StoreError:
+        bad = []
+        records(bad)  # a store that is busy or cannot be opened raises here: only a damaged row is stopped blind
+        if a.id not in [cid for cid, _ in bad] or stored_status(a.id) is None:
+            raise
+        return stop_unreadable(a.id)
+    with tempo_state.lease(f"campaign-stop:{a.id}"):  # held to the end, so `resume ID` waits for this stop
         return stop_campaign(a)
 
 
@@ -4219,15 +4551,12 @@ def stop_campaign(a):
                      **({"started_at": None} if end[0] == "READY" else {}))
         update(a.id, write)
 
-    def fin(r):
-        r.update(supervisor_pid=None, stop=False)
-        r["summary"] = str(write_summary(r))
-    update(a.id, fin)
+    close_summarized(a.id, lambda r: r.update(supervisor_pid=None, stop=False))
     kept = "; workers kept running" if a.keep_workers else ""
     if failed:
         kept = f"; {', '.join(failed)} may still run (fleet stop failed)"
     print(f"CAMPAIGN: {a.id} STOPPED stopped by you{kept}")
-    show_claimed(rec, given_up(load(a.id)))
+    show_claimed(load(a.id))
     return 1 if failed else 0
 
 
@@ -4555,13 +4884,16 @@ def replan_apply(a, new, diff, cnt, changed, edge_to, gone):
     if cnt["+"] or cnt["~"]:
         claim_nodes(must_load(a.id))
     if gone:
-        tempo_procs.forget_claims(claims_path(rec), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
+        forget_done(claims_path(rec), [i for i in gone if rec["nodes"].get(i, {}).get("status") == "DONE"])
         show_claimed(rec, gone)
     return 0
 
 
 def cmd_repair(a):
-    recs = [must_load(a.id)] if a.id else records()
+    bad = []
+    recs = [must_load(a.id)] if a.id else records(bad)
+    for cid, why in bad:
+        print(unreadable_line(cid, why), file=sys.stderr)
     n = 0
     for r in recs:
         if shown_state(r) != "ORPHANED":
@@ -4655,6 +4987,14 @@ def main(argv=None):
     for name in ("text", "words"):
         if hasattr(a, name):
             setattr(a, name, (getattr(a, name) or []) + tail)
+    # set by a script that never starts the import
+    imported = os.environ.pop("TEMPO_NO_IMPORT", None)
+    if not a.cmd.startswith("_") and not imported:
+        try:
+            tempo_state.start_import(getattr(a, "repo", None))
+        except tempo_state.StoreError as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
     if a.cmd == "_supervise":
         return supervise(a.id)
     cmds = {"check": cmd_check, "start": cmd_start, "status": cmd_status, "pause": cmd_pause, "resume": cmd_resume,

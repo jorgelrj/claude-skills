@@ -20,7 +20,7 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 
 | Artifact file in `.tempo/<task-id>/` | Template | Written by | Read by |
 |---|---|---|---|
-| `state.md` + `state.json` | `state.md` | `tempo_state.py` only | orchestrator, `/tempo:resume` |
+| none: the task state, in the store (`<state> show <dir>` prints it) | `task-state.md` | `tempo_state.py` only | orchestrator, `/tempo:resume` |
 | `.tempo/tickets/<KEY>/ledger.md` (outside a task folder) | `ledger.md` | `tempo_ticket.py` only | every task on the ticket, `/tempo:ticket` |
 | `explain.md` | `explain.md` | orchestrator (`--explain` or `task.explain`) | Jorge (gate) |
 | `plan.md` | `plan.md` | orchestrator (single repo), architect (workspace) | Jorge (gate), child tasks |
@@ -44,20 +44,20 @@ Every artifact follows the `document-standard` skill: structured markdown in the
 | `qa-rN.md` | `qa.md` | qa | orchestrator |
 | `findings-ci-N.md` | `findings.md` | orchestrator, from `ci/round-N.md` (`tempo_ci.py collect`) in CI-WAIT | builders, architect |
 | `findings-ci-N-review.md` | `findings.md` | verifier, CI round N's local review (orchestrator 3.12.1 step 5) | builders |
-| `findings-qa-M.md` | `findings.md` | verifier, the review of a QA fix past the hard stop (orchestrator 3.10.6.4) | orchestrator, `pr.md` §5 |
+| `findings-qa-M.md` | `findings.md` | verifier, the review of a fix past the hard stop: the last one before QA (orchestrator 3.10.6.2, M 0 before the first QA) or a QA fix (3.10.6.4) | orchestrator, `pr.md` §5 |
 | `pr.md` | `pr-summary.md` | orchestrator | Jorge, becomes the PR body |
 | `esc-N.md` | `escalation.md` | any agent, sent by orchestrator | Jorge |
 | `criteria.md` (flow QA, `/tempo:qa`) | `qa-criteria.md` | orchestrator (orchestrator 12.6) | Jorge (GATE-CRITERIA), qa in mode STANDALONE |
 | `investigation.md` (flow INV, `/tempo:investigate`) | `investigation.md` | investigator, mode QUESTIONS | Jorge; a later task's triage, scouts and architect with `--from` (orchestrator 1.0.8) |
 
-`state.md` is a live ledger. `tempo_state.py` (orchestrator skill, `scripts/`) renders it from `state.json` after every change; nobody edits either by hand.
+The task state is a live ledger. It is in the store, not in a file of the task folder: `<state>` (`python3 <orch>/scripts/tempo_state.py`, orchestrator skill) writes it, and `<state> show <dir>` prints it as `task-state.md` shows.
 
 ## Folder layout for one task
 
 ```
 .tempo/
   T-042/
-    state.md
+    .task               (the task's id in the store)
     task.md
     context.md          (feature flow)
     hypotheses.md       (bug flow, user feedback only)
@@ -76,8 +76,8 @@ Every artifact follows the `document-standard` skill: structured markdown in the
     pr.md
     esc-1.md
     decisions.md        (autopilot only)
-  QA-AV-12/             (/tempo:qa: state.md, criteria.md, qa-r1.md, qa/)
-  INV-AV-12/            (/tempo:investigate: state.md, investigation.md)
+  QA-AV-12/             (/tempo:qa: criteria.md, qa-r1.md, qa/)
+  INV-AV-12/            (/tempo:investigate: investigation.md)
   worktrees/
     T-042-wo-01/        (git worktree, removed after integration)
 ```

@@ -39,7 +39,9 @@ import {
   statusText,
   toPrs,
   toTasks,
+  toWaits,
   topLevel,
+  waitLine,
 } from './logic'
 
 const URL7 = 'https://github.com/o/app/pull/7'
@@ -480,4 +482,14 @@ test('inProject shows a child of a here-workspace, isHere does not', () => {
   expect(inProject(child, tasks, '/app')).toBe(true)
   expect(inProject(child, tasks, '/r')).toBe(false)
   expect(inProject(child, [child], '/ws')).toBe(false) // a parent outside the list is not known
+})
+
+test('waitLine: quiet when nothing waits, one item and a count when several do, unread records said', () => {
+  const item = { where: 'campaign c-1/A', what: 'question at SPEC: Which way?', from: 'you', file: '/r/esc-1.md', since: 1000, answer: '/tempo:campaign answer c-1 A <answer>', in: '/r' }
+  const line = (items: unknown[], unreadable: unknown[] = []) => waitLine(toWaits({ waiting: { items, unreadable } }), 1000 + 125 * 60)
+  expect(waitLine(toWaits({}), 0)).toBeUndefined() // an older dashboard server
+  expect(line([])).toBeUndefined()
+  expect(line([item])).toBe('waits on you: campaign c-1/A (2h 5m): question at SPEC: Which way? · /tempo:campaign answer c-1 A <answer>')
+  expect(line([item, item, item])).toContain(' · +2 more: /tempo:waiting')
+  expect(line([], [{ where: 'fleet', why: 'x' }])).toBe('1 record could not be read: /tempo:waiting')
 })

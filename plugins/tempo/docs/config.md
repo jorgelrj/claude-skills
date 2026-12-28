@@ -49,6 +49,9 @@ With uv, the script installs PyYAML and jsonschema by itself. Without it, run it
 | `fleet` | How `/tempo:fleet` runs its workers ([below](#fleet)). |
 | `notify` | Alerts when a run waits on you: Pushover, Slack, desktop, reminders, quiet hours, the digest ([below](#notify)). |
 | `campaign` | How `/tempo:campaign` schedules its nodes: weights, machine holds, retries and caps ([below](#campaign)). |
+| `state` | `db`: where the control state database lies ([below](#state-database)). |
+
+Three settings belong to the next version: `tests.when` (a list of `{paths, run}`: test files to run when a change touches those paths), `commands.test_related` (a command with `{files}`) and `gates.fast_lane` (true or false). This version checks their shape, says so with a `NOTE:` line in `check`, and does not use them.
 
 ## Fleet
 
@@ -89,7 +92,7 @@ Read by `tempo_notify.py` (through `tempo_config.py notify-settings`) each time 
 | `notify.tick_minutes` | 5 | how often the scheduled check for due reminders runs |
 | `notify.quiet_hours` | `null` | `{start: "22:00", end: "07:00"}`, local time, may cross midnight: Pushover and Slack hold sends inside it, the desktop banner is silent; the digest goes out after `end` |
 | `notify.stale_after_days` | 3 | a wait open longer than this gets no reminders; the digest lists it as stale |
-| `notify.desktop.enabled` | `true` | the OS banner |
+| `notify.desktop.enabled` | `true` | the OS banner; on native Windows a toast through `powershell.exe`, shown under the name "Windows PowerShell" |
 | `notify.pushover.enabled` | `true` | on once `user_key` and `app_token` are set |
 | `notify.pushover.user_key` | `null` | secret: the user key from the Pushover dashboard |
 | `notify.pushover.app_token` | `null` | secret: the token of the application you created |
@@ -144,6 +147,24 @@ Read by `tempo_campaign.py` from the campaign's repo at `start`, and kept in the
 | `campaign.limit_pause_running` | true | at a usage window's LIMIT, pause running nodes at their next safe point and resume them at the reset, before new starts; false lets them finish |
 
 How the campaign uses these four is in [campaign.md](campaign.md#stops-resumes-and-usage-limits). The usage readings come from the fleet workers' status line (`tempo_usage.py record`); an API-key account gets none, and then only the fleet's own limits count.
+
+## State database
+
+TEMPO keeps its control state in one SQLite database per machine. Three keys say where that file is:
+
+| Key | Default | Sets |
+|---|---|---|
+| `state.db.backend` | `sqlite` | the database engine; `sqlite` is the only one |
+| `state.db.location` | unset | the database file, an absolute or `~` path; unset names no place, so the database stays where it is |
+| `state.db.password_env` | unset | the name of an environment variable that holds the database password, never the password itself; SQLite ignores it |
+
+A location for this machine goes in `config.local.yaml`; `config.yaml` or `workspace.yaml` may hold a team default. A relative path, or one that holds a password (`user:pass@`), fails `check`, which names the file and the key and does not print the value.
+
+The database in use is found in this order: `$TEMPO_CACHE/tempo.db` when `TEMPO_CACHE` is set; else the location `machine.json` records; else `~/.tempo/tempo.db`. A machine has one active location, so editing the key moves nothing by itself: `python3 skills/orchestrator/scripts/tempo_state.py db use --repo <repo>`, which `/tempo:init` runs after it writes a location, copies the data to the location that repo's config resolves to and records it in `machine.json`.
+
+With the key unset, `db use` moves nothing and no command warns. When a repo names a place other than the one in use, `<cfg> check` and `<cfg> resolve` print a `WARN:` line with the `db use` command. To move the database back to the default place, a repo names `~/.tempo/tempo.db`. The file the database moved from is still there, so `db use` refuses, names that file and prints the command that renames it; run it, then run `db use` again. `db use` never removes or overwrites the old file.
+
+Put the database on a local disk, never on a network share or a cloud-synced folder: SQLite's write-ahead log is not safe there.
 
 ## Placeholders
 

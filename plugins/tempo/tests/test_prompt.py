@@ -10,6 +10,8 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "skills" / "orchestrator" / "scripts"))
 import tempo_prompt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 CFG = '''import json, sys
 if sys.argv[1] == "cmd":
@@ -27,7 +29,7 @@ class Prompt(unittest.TestCase):
         self.root = Path(t.name).resolve()
         self.d = self.root / ".tempo" / "T-001"
         self.d.mkdir(parents=True)
-        (self.d / "state.json").write_text("{}")
+        state_seed.seed_task(self.d.parent, self.d.name, {})
         (self.d / "wo-01.md").write_text("x")
 
     def run_it(self, cmd, *args, code=0):

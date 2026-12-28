@@ -29,7 +29,7 @@ Usage: tempo_stale.py <command> [args]
 tracker nor the remote: each such read is an UNVERIFIED line and counts for nothing.
 
 Lines, one per line, in this order of kinds. <project> is the checkout's folder name, <child> the child folder's name.
-  PRUNED: <dir>                                        a registry record whose folder is gone, now unlinked
+  PRUNED: <dir>                                        a task whose folder is gone, now out of the list
   WARN fetch <checkout>: <why>                         git fetch failed; git evidence reads the last fetch
   PROJECT: <checkout> (<n> stale, <n> guarded)
   STALE <project>/<id> <STATUS>/<STAGE> | <evidence>; ...
@@ -44,7 +44,8 @@ Lines, one per line, in this order of kinds. <project> is the checkout's folder 
   NOT-ARCHIVED <project>/<id>: <reason>                a reason: status <S> | worktree still there <path> |
                                                        child <id> <S> | child <id> PR open #<n> |
                                                        child <id> PR state unknown #<n> | staged docs ... |
-                                                       fleet worker <K> <STATUS>
+                                                       fleet worker <K> <STATUS> | it is a link to <path> ... |
+                                                       it is not in <checkout>/.tempo ... | it is in the archive already
   FAILED <id>: <error>                                 printed by tempo_distill.archive_folder
   REVIVED <project>/<id>
 Evidence: pr merged #<n> | pr closed #<n> | branch gone <branch> | work in base <branch> (merged|landed) |
@@ -55,8 +56,8 @@ uncommitted <worktree>.
 Exit: scan 0; drop 0 when every named task dropped, else 1; archive 0 when every named task archived, else 1; revive 0
 when every named task revived, else 1; 2 on a bad command line.
 
-Writes: scan writes nothing but the unlinked registry records. drop and revive write only through tempo_state.py (a
-subprocess: it stays the only writer of state.json, events.jsonl and the ledger); archive moves folders through
+Writes: scan writes nothing but the store's note of a task that is gone or moved. drop and revive write only through tempo_state.py (a
+subprocess: it stays the only writer of a task's state, events and the ledger); archive moves folders through
 tempo_distill.archive_folder and, for the fleet worker record that names a folder it archives, calls
 tempo_fleet.settle_dropped. It never deletes a task folder, a worktree or a branch.
 """
@@ -71,12 +72,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 sys.path.insert(0, str(HERE.parents[1] / "distill" / "scripts"))
 import tempo_branches  # noqa: E402
 import tempo_ci  # noqa: E402
 import tempo_dash  # noqa: E402
 import tempo_distill  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 import tempo_ticket  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task holds
@@ -96,7 +101,7 @@ DAY = 86400
 
 def call_state(args):
     """Every tempo_state.py call of this script. A test wraps it to let another writer act between two calls."""
-    return subprocess.run([sys.executable, str(STATE), *map(str, args)], stdin=subprocess.DEVNULL,
+    return subprocess.run([sys.executable, str(STATE), "--no-import", *map(str, args)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True)
 
 
@@ -111,11 +116,15 @@ def refusal(r):
 
 
 def load(d):
-    try:
-        s = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-        return s if isinstance(s, dict) else None
-    except (OSError, ValueError):
-        return None
+    return tempo_state.read(d)
+
+
+def place(d):
+    """The task folder `d` in the checkout the store has it in, however `d` spells it: a `.tempo` that is a link does
+    not lead out of that checkout."""
+    tempo_state.require_import()  # while the import waits it is said so, not of this folder alone
+    p, row = tempo_state._locate(d)
+    return tempo_state._folder_of(row) if row else p
 
 
 def checkout(d):
@@ -149,37 +158,35 @@ def reached_build(st):
 
 
 def last_write(d):
-    """Seconds since the epoch of the newest file write in folder d (the folder itself when it holds no file).
-    tempo_distill.newest_write also counts the folder's own mtime, which moves when anything is created, renamed or
-    removed in it, so a folder whose files are all old still reads as written now. `.state.lock`, which every
-    tempo_state.py call (a `show` too) leaves empty in the folder, is no write."""
-    times = []
-    for root, _, files in os.walk(d):
-        for f in files:
-            if f == ".state.lock":
-                continue
-            try:
-                times.append((Path(root) / f).stat().st_mtime)
-            except OSError:
-                continue
-    return max(times) if times else Path(d).stat().st_mtime
+    """Seconds since the epoch of the last activity of task folder d, as distill's idle rule counts it."""
+    return tempo_distill.newest_write(Path(d))
 
 
 def live_folders():
     """Folders listed by a live Claude session other than the caller's own (the set tempo_dash.owned() reads)."""
     out = set()
-    if not tempo_procs.SESSIONS.exists():
+    found = tempo_state.sessions()
+    if not found:
         return out
     table = tempo_procs.snapshot()
     me = tempo_procs.find_owner(table)
-    for f in tempo_procs.SESSIONS.glob("*.json"):
-        if not f.stem.isdigit() or int(f.stem) == me or not tempo_procs.is_claude(int(f.stem), table):
+    for s in found:
+        if s["pid"] == me or not tempo_procs.is_claude(s["pid"], table):
             continue
         try:
-            out |= {str(Path(x).resolve()) for x in json.loads(f.read_text(encoding="utf-8"))}
-        except (OSError, ValueError, TypeError):
+            out |= {str(Path(x).resolve()) for x in s["dirs"]}
+        except (OSError, ValueError):
             continue
     return out
+
+
+def task_ids(repo, seen):
+    """The ids of the checkout's tasks, also of those whose state cannot be read: what keeps their worktrees theirs.
+    `seen`: the checkouts this command has read already."""
+    if repo not in seen:
+        bad = []
+        seen[repo] = {p.name for p, _ in tempo_state.tasks(repo, unreadable=bad) + bad}
+    return seen[repo]
 
 
 def ticket_line(repo, tid):
@@ -205,6 +212,7 @@ class Scan:
 
     def __init__(self, roots, days, offline, only=None, registered=True):
         self.days, self.offline, self.warns, self.tix = days, offline, [], {}
+        self.ids = {}  # checkout -> task_ids
         self.pruned = tempo_procs.prune_registry() if registered else []
         self.bad = []
         self.tasks = {t["dir"]: t for t in tempo_dash.tasks(roots, 0, lite=True, unreadable=self.bad, registered=registered)}
@@ -354,7 +362,7 @@ class Scan:
         repo = checkout(d)
         if not tempo_branches.ok(repo, "rev-parse", "--git-dir"):
             return []
-        ids = {p.parent.name for p in (repo / ".tempo").glob("*/state.json")} | {d.name}
+        ids = task_ids(repo, self.ids) | {d.name}
         out = []
         for w in tempo_branches.worktrees(repo):
             if tempo_branches.owner(Path(w["path"]).name, ids) == d.name and tempo_branches.worktree_status(w["path"]).stdout.strip():
@@ -413,6 +421,9 @@ def print_scan(s):
         print(f"PRUNED: {p}")
     for w in s.warns:
         print(w)
+    for u in s.bad:
+        if u["why"].startswith("NOT IMPORTED: "):
+            print(u["why"])
     by = {}
     for r in s.rows:
         by.setdefault(r["project"], []).append(r)
@@ -455,6 +466,8 @@ def cmd_drop(a):
             seen.add(d)
             names.append((d, g))
     only = {str(d) for d, _ in names}
+    for d, _ in names:
+        load(d)  # a folder that is not imported ends the command before anything changes
     s = Scan(sorted({str(checkout(d)) for d, _ in names}), a.days, a.offline, only=only, registered=False)
     rows = {str(r["dir"]): r for r in s.rows}
     refused = []
@@ -532,12 +545,17 @@ def staged_docs(d, st, offline):
     return f"staged docs not applied (PR #{n} {'merged' if e.get('state') == 'MERGED' else 'open'})"
 
 
-def folder_problem(d, st, offline, own=True):
+def folder_problem(d, st, offline, own=True, seen=None):
     """Why folder d cannot be archived yet (steps of /tempo:stale archive), or None."""
     if own and st.get("status") != "DROPPED":
         return f"status {st.get('status')}"
+    if tempo_state.archived(d):
+        return "it is in the archive already"
     repo = checkout(d)
-    ids = {p.parent.name for p in (repo / ".tempo").glob("*/state.json")} | {d.name}
+    why = tempo_distill.unmovable(repo, d)
+    if why:
+        return why
+    ids = task_ids(repo, {} if seen is None else seen) | {d.name}
     for w in tempo_distill.linked_worktrees(repo):
         if tempo_branches.owner(w.name, ids) == d.name:
             return f"worktree still there {w}"
@@ -546,8 +564,9 @@ def folder_problem(d, st, offline, own=True):
 
 def child_folders(st):
     for c in (st.get("children") or {}).values():
-        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists():
-            yield Path(c["folder"]).resolve()
+        if isinstance(c, dict) and c.get("folder") and Path(c["folder"]).exists() \
+                and not tempo_state.archived(c["folder"]):
+            yield place(c["folder"])
 
 
 def fleet_block(d, st):
@@ -556,9 +575,9 @@ def fleet_block(d, st):
     import tempo_os
     try:
         keys = [st["fleet"]] if isinstance(st.get("fleet"), str) and st["fleet"] else []
-        for rec in tempo_fleet.records():
+        for rec in tempo_fleet.records(unreadable=[]):  # one of `keys` that cannot be read raises below
             try:
-                if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d and rec.get("key") not in keys:
+                if rec.get("task_dir") and Path(rec["task_dir"]).resolve() == d.resolve() and rec.get("key") not in keys:
                     keys.append(rec["key"])
             except (OSError, KeyError, TypeError):
                 continue
@@ -589,15 +608,15 @@ def child_pr_block(kids, offline):
     return None
 
 
-def archive_one(d, offline):
+def archive_one(d, offline, seen=None):
     """(ok, printed) for one named folder: its checks, then the move of its children and itself."""
-    d = Path(d).resolve()
     st = load(d)
     pre = f"{pname(d)}/{d.name}"
     if st is None:
-        print(f"NOT-ARCHIVED {pre}: no readable state.json")
+        print(f"NOT-ARCHIVED {pre}: no readable task state")
         return False
-    why = folder_problem(d, st, offline)
+    seen = {} if seen is None else seen
+    why = folder_problem(d, st, offline, seen=seen)
     kids = []
     if why is None:
         for kd in child_folders(st):
@@ -609,7 +628,7 @@ def archive_one(d, offline):
     if why is None:
         why = staged_docs(d, st, offline)
     for kd, ks in kids if why is None else []:
-        w = folder_problem(kd, ks, offline, own=False) or staged_docs(kd, ks, offline)
+        w = folder_problem(kd, ks, offline, own=False, seen=seen) or staged_docs(kd, ks, offline)
         if w:
             why = f"child {kd.name} {w}"
             break
@@ -633,7 +652,12 @@ def archive_one(d, offline):
 
 
 def cmd_archive(a):
-    ok = [archive_one(d, a.offline) for d in dict.fromkeys(Path(x).resolve() for x in a.task)]
+    tempo_state.require_import("tasks", "fleet")  # before anything is listed, archived or moved
+    seen = {}
+    named = list(dict.fromkeys(place(x) for x in a.task))
+    for d in named:
+        load(d)  # a folder that is not imported ends the command before anything changes
+    ok = [archive_one(d, a.offline, seen) for d in named]
     return 0 if all(ok) else 1
 
 
@@ -641,14 +665,20 @@ def cmd_archive(a):
 
 def cmd_revive(a):
     rc = 0
-    for d in dict.fromkeys(Path(x).resolve() for x in a.task):
+    named = list(dict.fromkeys(place(x) for x in a.task))
+    for d in named:
+        st = load(d) or {}  # a folder that is not imported ends the command before anything changes
+        if st.get("status") == "DROPPED":
+            for k in (st.get("dropped") or {}).get("children") or []:
+                load(place(k))
+    for d in named:
         st = load(d)
         pre = f"{pname(d)}/{d.name}"
         if st is None or st.get("status") != "DROPPED":
             print(f"REFUSED {pre}: status {(st or {}).get('status') or 'unreadable'}")
             rc = 1
             continue
-        kids = [Path(k).resolve() for k in (st.get("dropped") or {}).get("children") or []]
+        kids = [place(k) for k in (st.get("dropped") or {}).get("children") or []]
         res = call_state(["set", d, "--status", "RUNNING"])
         if res.returncode:
             print(f"REFUSED {pre}: {refusal(res)}")
@@ -686,7 +716,8 @@ def main(argv=None):
     rv = sp.add_parser("revive")
     rv.add_argument("--task", action="append", required=True)
     a = p.parse_args(argv)
-    return {"scan": cmd_scan, "drop": cmd_drop, "archive": cmd_archive, "revive": cmd_revive}[a.cmd](a)
+    run = {"scan": cmd_scan, "drop": cmd_drop, "archive": cmd_archive, "revive": cmd_revive}[a.cmd]
+    return tempo_state.not_imported_exit(lambda: run(a))
 
 
 if __name__ == "__main__":

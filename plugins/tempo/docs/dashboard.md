@@ -31,17 +31,17 @@ Each task is judged once, in `tempo_dash.py`, so the page, `list`, the panel and
 | AC x/y | criteria met, from the newest QA report's §3 (`qa-rN.md` or `qa-joint-rN.md`); PASS and STAGE count as met |
 | PR: CI red, pending or green; conflict; behind base; changes requested; draft | the cached live look at the PR (below) |
 | unverified | gh failed on the last look, or nobody has asked in the last 10 minutes |
-| review not run | the review audit TEMPO recorded for the task (`state.json` `review_audit`, written by `tempo_state.py reviews <dir> --head H --record`). A FAIL shows each lens that did not run and the files changed since the newest reviewed head; an OK or accepted audit shows nothing. The dashboard never runs the audit itself. |
+| review not run | the review audit TEMPO recorded for the task (the state's `review_audit`, written by `tempo_state.py reviews <dir> --head H --record`). A FAIL shows each lens that did not run and the files changed since the newest reviewed head; an OK or accepted audit shows nothing. The dashboard never runs the audit itself. |
 | done with issues | a finished task with one of the problems above; its card gets a warning border |
 
-A task stays listed past `--hours` while any of its PRs is not recorded MERGED or CLOSED (a PR with no recorded state counts as open). It drops off once GitHub's last good answer says merged or closed, and stays off when a later look fails. Task folders whose `state.json` cannot be read are listed as unreadable, not dropped.
+A task stays listed past `--hours` while any of its PRs is not recorded MERGED or CLOSED (a PR with no recorded state counts as open). It drops off once GitHub's last good answer says merged or closed, and stays off when a later look fails. Task folders whose state cannot be read are listed as unreadable, not dropped.
 
 ## Open PRs
 
 The Open PRs strip, and `tempo_dash.py prs`, show the open PRs of the listed tasks, grouped by repo and in `depends_on` merge order, with what GitHub says now: CI, mergeability, review.
 
 - gh runs only when something asks: the page, the panel, or `tempo_dash.py prs` (`/tempo:dash prs`) from a terminal. The strip asks only while a listed task has an open PR and the tab is visible.
-- Only PRs that are neither recorded MERGED or CLOSED in `state.json` nor seen merged or closed by GitHub's last good answer are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
+- Only PRs that are neither recorded MERGED or CLOSED in the task's state nor seen merged or closed by GitHub's last good answer are asked about, at most once per PR every 120 seconds. The answers are cached in `~/.cache/tempo/pr-live.json`, shared by the server, the CLI and every panel.
 - It only reads. `tempo_state.py pr <dir> refresh` (run by `/tempo:cleanup`) is what records a PR as MERGED or CLOSED in the task's state.
 
 ## Campaigns
@@ -55,24 +55,33 @@ When a [campaign](campaign.md) is live or ended in the last 24 hours, the page s
 
 The page asks `/api/campaigns` with every `/api/tasks` poll. It reads only the campaign registry, never gh. An action is text to copy into a session in the campaign's folder; the page runs nothing. The ETA is a floor: it ignores capacity and merge waits.
 
+## What waits on you
+
+`/tempo:waiting` (or `python3 skills/orchestrator/scripts/tempo_dash.py waiting [--json]`) prints one `WAITS:` line per thing that waits on a person now, over every session, fleet and campaign on this machine: where, for how long, from whom, what, and the command that answers it. Questions and gates come first, then the longest wait. Listed are open questions (a campaign node's included), gates, PRs that wait on a merge, an approval or a re-review, workers that are blocked, stalled or lost their supervisor, failed campaign nodes, sessions that ended in the middle of a task, and answers a worker did not take. Each wait is listed once: by its campaign, else its fleet worker, else its task. A task that ended with something left is under NEEDS YOU in `list`, not here.
+
+With nothing waiting it prints `WAITS: nothing waits on you`. A record that cannot be read is an `UNREADABLE:` line and the command never says "nothing" then; a store that cannot be used ends it with exit 5, old files that wait for their import with exit 4.
+
+In an interactive session the panel shows the same under each answer as one line: the first item, and how many more there are. Nothing is shown while nothing waits. The line is only drawn: the transcript and the model do not get it. A read that failed is said once.
+
 ## Start and stop
 
 | Do | How |
 |---|---|
-| Start | `/tempo:dash`, or `python3 skills/orchestrator/scripts/tempo_dash.py start [--port N] [--root DIR ...]`. It prints `DASH: http://127.0.0.1:4310/`. A server that already runs prints the same line. |
+| Start | `/tempo:dash`, or `python3 skills/orchestrator/scripts/tempo_dash.py start [--port N] [--root DIR ...]`. It prints `DASH: http://127.0.0.1:4310/`. A server that already runs prints the same line. A server of another plugin version or script path is stopped first, and this one starts its own. |
 | Stop | `/tempo:dash stop`. The server outlives the session until then. |
 | Check | `/tempo:dash status`. |
-| Add tasks from elsewhere | `--root DIR` (or a folder after `/tempo:dash`) adds a checkout, or a folder of checkouts, whose `.tempo/` tasks are not in the registry (`~/.cache/tempo/tasks`), such as tasks copied from another machine. |
+| Add tasks from elsewhere | `--root DIR` (or a folder after `/tempo:dash`) adds a checkout, or a folder of checkouts, whose `.tempo/` tasks are not among the store's tasks of this machine. |
 | Reach it from another device | `--allow-host NAME` (or a host after `/tempo:dash`) accepts one more Host header, such as your `*.ts.net` name behind `tailscale serve`. The page has no login: anyone who can reach that name can read it. |
 
-When the port is taken by something else it exits 1 and says so; it never picks another port or stops another process on its own.
+When the port is taken by something else it exits 1 and says so; it never picks another port, and the one process `start` stops on its own is a TEMPO dashboard server of another version or path recorded in `~/.cache/tempo/dash.json`. That file names the server's `pid`, `port`, `roots`, `script` and `version`. `start` and `stop` signal the recorded pid only when it runs `tempo_dash.py serve` on the recorded port and that port answers; any other record is dropped. The panel uses a server only when its `script` is the panel's own `tempo_dash.py` and its `version` is the panel's plugin version.
 
 ## What it reads, and what it never does
 
-- It changes nothing. It reads each task's `state.json`, `events.jsonl`, `procs.json` and documents. `tempo_state.py` appends one line to `events.jsonl` for every state change and `tempo_run.py` one per run, so the orchestrator and the agents do nothing extra for the page.
+- It changes nothing. It reads each task's state, events and processes from the store, and its documents from the task folder. `tempo_state.py` adds one event for every state change and `tempo_run.py` one per run, so the orchestrator and the agents do nothing extra for the page.
+- It never imports the old files of an older TEMPO. Until they are imported, `list` and `prs` print `NOT IMPORTED:` with the command to run and exit 4, and the server gives no task list. After the import, a folder that still holds old files the store does not know gets its own `NOT IMPORTED:` line beside the list.
 - It listens on `127.0.0.1` only, answers GET only, and refuses a request whose Host is not `127.0.0.1`, `localhost` or a name you allowed.
-- It serves only document types inside a listed task folder. A process row never carries its command line, which can hold passwords, and the files that repeat it (`procs.json`, `procs.log`, the service logs under `procs/`) are never listed or served. A run shows its label, which is its command unless the run was given a `--label`.
-- A task started before 0.22.0 has no `events.jsonl`: it shows its state, documents and the agents still in flight, and no finished agents or runs.
+- It serves only document types inside a listed task folder. A process row never carries its command line, which can hold passwords, and the files that repeat it (`procs.log`, the service logs under `procs/`) are never listed or served. A run shows its label, which is its command unless the run was given a `--label`.
+- A task started before 0.22.0 has no events: it shows its state, documents and the agents still in flight, and no finished agents or runs.
 
 ## For scripts
 
@@ -80,7 +89,9 @@ When the port is taken by something else it exits 1 and says so; it never picks 
 |---|---|
 | `/api/tasks[?hours=N]` | the listed tasks as JSON: RUNNING or WAITING-ON-JORGE, or changed in the last N hours (default 24; 0 for all) |
 | `/api/file?tag=T&path=P` | one document of a listed task, as text (the last 512 KB) |
-| `/api/tasks` `unreadable` | `[{dir, why}]` for task folders whose `state.json` cannot be read |
+| `/api/tasks` `owners` | on each task, the pids of the live Claude sessions on this machine that registered it, `[]` for none. `list --json` gives the same. The panel sends no notification for a task whose `owners` holds its own session's pid |
+| `/api/tasks` `unreadable` | `[{dir, why}]` for task folders whose state cannot be read, or whose old files are not imported |
+| `/api/tasks` `waiting` | `{items, unreadable}`, what waits on a person ([above](#what-waits-on-you)); `list --json` and `waiting --json` give the same |
 | `/api/prs` | the open PRs of the listed tasks with their live state (above); the only endpoint that calls gh |
 | `/api/campaigns[?hours=N]` | the campaigns, live or ended in the last N hours (default 24; 0 for all), as `tempo_campaign.py status --json` gives them. When the campaign script is missing or fails: no campaign and an `error`, never a 500 |
 
@@ -101,7 +112,7 @@ The panel is a Claude Code mod that ships inside the tempo plugin (`hooks/panel/
 
 - **Status line.** Always on in an interactive session: for example `1 needs you (tempo/T-3) · 2 running`. Every task is named `<project>/<id>` (its checkout's folder name, then its id) in the status line, notifications and rows, because a `T-NNN` id is numbered per repo.
 - **`/tempo:panel [--all] [project/task-id]`.** Opens a pane beside the chat with NEEDS YOU, RUNNING and DONE (a workspace's children under their parent), a detail view for one task, and an Open PRs tab. Its look follows keel-ai's Ships panel: a colored icon per state, the stage or the PR's trouble at the right of each row, and Resume, Follow-up and Open PR under each NEEDS YOU row. It never opens on its own. A task is named `<project>/<id>`; a bare id that two projects share opens the list and names both. The Tasks list shows only the project the session runs in: the tasks whose `.tempo/` is in the session's folder, and, in a workspace's folder, its children in the other repos (found through the parent task, so a child whose parent is outside the 24-hour list is not shown). A line under the tabs says what is hidden, for example `+3 in other projects, 1 needs you` (counted in top-level tasks, and shown only while something is hidden). The `a` key (the button `All projects`, then `This project`) switches to every project and back, and `/tempo:panel --all` opens the pane on every project; the choice is kept until the session ends, and a plain `/tempo:panel` does not reset it. `/tempo:panel --all <id>` does both. A task named by id opens even when its project is hidden. When the session's folder is unknown the pane lists every project, with no key and no line. The status line, notifications, the `tasks` tool, the PRs tab and the Campaign tab are not filtered. Only you run it: the model cannot start it, and reads tasks through the panel's `tasks` tool instead.
-- **Data.** Every 20 seconds it reads the dashboard's `/api/tasks` when that server runs, else `tempo_dash.py list --json --lite`. The Open PRs tab runs `tempo_dash.py prs` only while its list is on screen (a task opened from it does not count), at most every 3 minutes, and at once when you press Refresh (`u`) there. The script still asks GitHub about a PR at most once every 120 s.
+- **Data.** Every 20 seconds it reads the dashboard's `/api/tasks` when a server of its own install and version runs, else `tempo_dash.py list --json --lite`. The Open PRs tab runs `tempo_dash.py prs` only while its list is on screen (a task opened from it does not count), at most every 3 minutes, and at once when you press Refresh (`u`) there. The script still asks GitHub about a PR at most once every 120 s.
 - **Campaign tab.** Shown only while a campaign is listed, with hotkey `c`. Its label reads `Campaign 5/12`, plus `· 2 !` when needs wait on you. Each campaign shows a bar line (`[####------] 5/12  ETA 16:40  w4/6`; an ETA 20 hours or more ahead shows its weekday and date, as `ETA Sun 20 Dec 14:55`, and `-` means no estimate), the hold or cap reason, a usage limit's window, percentage and reset with a countdown (`5h window 96% · resets 15:00 (in 1h 12m) · resumes by itself`), the last usage reading, NEEDS YOU with one button per action, then its waves as columns, a node per line (status, key, PR `#n` and CI). The tab reads `tempo_dash.py campaigns --json` on the same 20-second tick, or `/api/campaigns` when the dashboard runs. A new need gives one notification, and so does a campaign that turns LIMIT or PAUSED, or runs again after one of those, a cap or ORPHANED. Its buttons follow the Resume rule below: they fill the prompt only when the campaign's folder is this session's folder; else the tab says where to run each one and offers Copy its folder.
 - **Notifications.** Only for changes seen while the panel watches: never on the first read or for a task it sees for the first time, and no "waits on you" for the task this session runs (a workspace parent's session runs its children too). One child stop gives one note: the child's, or the workspace parent's when the child is new to the panel, and none in the session that runs that parent.
 - **Tool.** The model can call a read-only `tasks` tool (`mcp__tempo__tasks`) that lists every task, or one in detail.

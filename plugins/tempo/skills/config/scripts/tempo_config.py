@@ -85,6 +85,7 @@ Commands:
                                          valid config; a linked worktree writes the main repo's file
   teardown --worktree PATH               print the shell steps that release a worktree's resources
   repos                                  list workspace repos in dependency order
+  state-db                               print the resolved state.db block as JSON; opens no store
   docs    [--format list|json] [--ref C] list the project's doc files (config docs:, plus every doc file under
                                          docs.home and the ADR folders when the home is active or set), index
                                          files first. json: rules, files (absolute), home and adr (relative to
@@ -190,9 +191,11 @@ Commands:
   machine [--format lines|json]          this machine's CPUs, memory and load, and the concurrency to suggest
                                          for config.local.yaml (SUGGEST: lines) plus TEST_WORKERS per test run
 Common option: --repo PATH (default: current directory).
-Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found.
+Exit codes: 0 ok, 1 invalid config or usage error, 2 missing dependency or a tracker that cannot be read, 3 dupes found,
+4 (sync --task, ticket-news) old task files are not imported into the store: a NOT IMPORTED: line names the command.
 """
 import argparse
+import atexit
 import concurrent.futures
 import copy
 import datetime
@@ -209,6 +212,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
@@ -255,6 +259,7 @@ SLACK_ENV_UNREAD = ("TEMPO_SLACK_WEBHOOK_URL", "TEMPO_SLACK_BOT_TOKEN", "TEMPO_S
 SLACK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SLACK_KEYS = ("webhook_url", "bot_token", "channel", "mention")
 ENV_REF = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+URL_PASSWORD = re.compile(r"[^/\\:@]+:[^/\\]+@")  # user:pass@ (a Windows drive such as C:\a@b is none)
 INTERP = re.compile(r"\$\{(env:[A-Za-z_][A-Za-z0-9_]*|workspace|repo)\}")
 
 
@@ -283,7 +288,7 @@ def schema():
 
 
 def rule_text(err):
-    """What an error about a notify key says: the rule broken, never jsonschema's message, which quotes the
+    """What an error about a notify or state key says: the rule broken, never jsonschema's message, which quotes the
     offending value (and that may be a secret)."""
     v, val = err.validator, err.validator_value
     if v == "type":
@@ -318,7 +323,7 @@ def validate(data, path):
     for err in sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path)):
         loc = ".".join(str(p) for p in err.absolute_path) or "(top)"
         msg = err.message
-        if "notify" in [str(x) for x in err.absolute_path]:
+        if {"notify", "state"} & {str(x) for x in err.absolute_path}:
             msg = rule_text(err)
         elif err.validator == "unevaluatedProperties":
             msg = "unknown key(s): " + msg.split("(")[-1].rstrip(")").replace(" were unexpected", "").replace(" was unexpected", "")
@@ -522,6 +527,46 @@ def redact_notify(cfg):
     return out
 
 
+def state_location_warning(cfg, repo):
+    """The WARN text when the repo names a place for the state database that differs from this machine's, else None.
+    It reads the machine file and opens no database."""
+    named = cfg["state"]["db"].get("location")
+    if not named:
+        return None
+    sys.path.insert(0, str(STATE_SCRIPT.parent))
+    import tempo_os
+    import tempo_procs
+    place = lambda p: os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    machine, path = str(Path.home() / ".tempo" / "tempo.db"), tempo_procs.machine_file()
+    try:
+        entry = json.loads(tempo_os.read_text(path) or "{}").get("state_db")
+        if entry is not None:
+            machine = entry["location"]
+        if place(named) == place(machine):
+            return None
+    except (tempo_os.Unreadable, ValueError, AttributeError, TypeError, KeyError) as e:
+        return f"state.db.location names {named}, and this machine's place cannot be read from {path}: {e}"
+    python = "python" if tempo_os.WINDOWS else "python3"  # Windows may have no python3
+    lines = tempo_os.command_lines([python, str(STATE_SCRIPT), "db", "use", "--repo", str(repo)])
+    move = lines[0][1] if len(lines) == 1 else " or in ".join(f"{shell}: {line}" for shell, line in lines)
+    joint = ", in " if len(lines) > 1 else ": "
+    return (f"state.db.location names {named}, but this machine's database is {machine}. To move it"
+            f"{joint}{move}")
+
+
+def state_location_problem(value):
+    """What is wrong with state.db.location, else None. The text never holds the value: it may carry a password."""
+    value = ENV_REF.sub(lambda m: os.environ.get(m.group(1), m.group(0)), value)
+    if URL_PASSWORD.search(value):
+        return "holds a password (user:pass@); name the environment variable that holds it in state.db.password_env"
+    if "${env:" in value:  # an unset variable: resolving the config names it
+        return None
+    home = value == "~" or value.startswith(("~/", "~" + os.sep))  # "~tempo.db" expands to nothing
+    if home or value.startswith(("${repo}", "${workspace}")) or os.path.isabs(value):
+        return None
+    return "SHALL be an absolute or ~ path, or null"
+
+
 def lint(data, path):
     """Rules the schema cannot express."""
     out = committed_secrets(data, path)
@@ -564,6 +609,11 @@ def lint(data, path):
     for loc, block in blocks:
         if not isinstance(block, dict):
             continue  # the schema names a wrong type
+        state = block.get("state") if isinstance(block.get("state"), dict) else {}
+        location = state["db"].get("location") if isinstance(state.get("db"), dict) else None
+        why = state_location_problem(location) if isinstance(location, str) else None
+        if why:
+            out.append(f"{path}: {loc + '.' if loc else ''}state.db.location: {why}")
         docs = block.get("docs") if isinstance(block.get("docs"), dict) else {}
         adr = docs.get("adr")
         folders = [("home", docs.get("home"))] + ([(f"adr.{k}", v) for k, v in adr.items()] if isinstance(adr, dict)
@@ -622,6 +672,10 @@ def lint(data, path):
             if isinstance(val, str) and "{package}" not in val:
                 out.append(f"{path}: {loc + '.' if loc else ''}commands.{key}: '{val}' has no {{package}}; it would run "
                            f"the same command for every touched package. Add {{package}} or use commands.{key[:-7]}.")
+        related = (block.get("commands") or {}).get("test_related")
+        if isinstance(related, str) and "{files}" not in related:
+            out.append(f"{path}: {loc + '.' if loc else ''}commands.test_related: '{related}' has no {{files}}; it would "
+                       "run the same tests for every change. Add {files} or use commands.test.")
         seen = set()
         for sf in (block.get("qa") or {}).get("surfaces") or []:
             for dep in sf.get("needs") or []:
@@ -859,15 +913,31 @@ def sync_ticket(cfg, cwd, event, text, check=False):
 STATE_SCRIPT = CONFIG_DIR.parent / "orchestrator" / "scripts" / "tempo_state.py"
 
 
+def state_command(*args):
+    """Run tempo_state.py, which alone opens the store: this script may be on a Python that must not (uv picks it).
+    It never starts the import of old files."""
+    return subprocess.run([sys.executable, str(STATE_SCRIPT), "--no-import", *map(str, args)], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+
+
+def not_imported(r):
+    """The `NOT IMPORTED:` line of a tempo_state.py command that exited 4 because old files wait, else None."""
+    lines = (r.stdout + r.stderr).splitlines() if r.returncode == 4 else []
+    return next((x for x in lines if x.startswith("NOT IMPORTED:")), None)
+
+
 def record_sync(task, event, lines):
     """Record in the task's state that the event's sync ran, whatever it printed: tempo_state.py refuses BUILD,
-    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1)."""
-    r = subprocess.run([sys.executable, str(STATE_SCRIPT), "synced", str(task), event, "--result", "; ".join(lines)],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    SLICES and REPOS to a task with no parent while a due start sync is unrecorded (orchestrator 1.9.1). Returns (the
+    exit code of the command, the line to print)."""
+    r = state_command("synced", task, event, "--result", "; ".join(lines))
+    waits = not_imported(r)
+    if waits:
+        return 4, waits
     if r.returncode:
         why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
-        return f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
-    return f"RECORDED: {event} sync in {Path(task).as_posix()}/state.json"
+        return 0, f"WARN: the {event} sync ran but was not recorded in {task}: {why[-1]}"
+    return 0, f"RECORDED: {event} sync in {Path(task).as_posix()}"
 
 
 # ---------- claiming the tickets of a batch, and handing them back (#282) ----------
@@ -963,31 +1033,47 @@ class GithubCard:
 CARDS = {"jira": JiraCard, "github": GithubCard}
 
 
-class ClaimRecord:
-    """The claims file: card key -> what claiming it changed. One claim or unclaim at a time has it (a file lock held
-    until the process ends)."""
+class ClaimsUnreadable(RuntimeError):
+    """The claim records cannot be read or written. `code`: the exit code of the command."""
 
-    def __init__(self, path):
-        sys.path.insert(0, str(STATE_SCRIPT.parent))
-        import tempo_os
-        self.path, self.lock = Path(path), threading.Lock()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.held = open(self.path.with_name(self.path.name + ".lock"), "a+")
-        tempo_os.lock(self.held)
-        try:
-            self.cards = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            self.cards = {}
+    def __init__(self, line, code=1):
+        super().__init__(line)
+        self.code = code
+
+
+def claims_command(*args, held=None, stdin=None):
+    """A private command of tempo_state.py for the claim records, which are in the store. `held`: an exit code that is
+    an answer. Raises ClaimsUnreadable for any other failure."""
+    r = subprocess.run([sys.executable, str(STATE_SCRIPT), *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60, **({"input": stdin} if stdin else {"stdin": subprocess.DEVNULL}))
+    waits = not_imported(r)
+    if waits:
+        raise ClaimsUnreadable(waits, 4)
+    if r.returncode not in (0, held):
+        why = (r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"]
+        raise ClaimsUnreadable(f"the claim records cannot be read: {why[-1]}")
+    return r
+
+
+class ClaimRecord:
+    """The claims of one worker or campaign: card key -> what claiming it changed. One claim or unclaim at a time has
+    them (a lease held until the process ends; a dead holder's can be taken)."""
+
+    def __init__(self, record):
+        self.record, self.lock = str(record), threading.Lock()
+        lease = [f"claims:{self.record}", "--pid", str(os.getpid())]
+        while claims_command("_lease", "take", *lease, held=1).returncode:
+            time.sleep(0.5)
+        atexit.register(claims_command, "_lease", "release", *lease)
+        self.cards = json.loads(claims_command("_claims", "get", self.record).stdout)
 
     def put(self, key, entry):
         with self.lock:
+            claims_command("_claims", "put", self.record, key, stdin=json.dumps(entry))
             if entry is None:
                 self.cards.pop(key, None)
             else:
                 self.cards[key] = entry
-            tmp = self.path.with_name(f"{self.path.name}.tmp{os.getpid()}")
-            tmp.write_text(json.dumps(self.cards, indent=1, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self.path)
 
 
 def in_parallel(fn, items):
@@ -1215,7 +1301,14 @@ def ticket_news(cfg, cwd, key, task, start=False, ack=False):
             return 0, f"SNAPSHOT: {Path(task).as_posix()}/ticket.json"
         since = mem.get("read_at")
         if not since:
-            state = json.loads((Path(task) / "state.json").read_text(encoding="utf-8"))
+            shown = state_command("show", task, "--json")
+            waits = not_imported(shown)
+            if waits:
+                return 4, waits
+            if shown.returncode:
+                why = (shown.stderr or shown.stdout).strip().splitlines() or [f"exit {shown.returncode}"]
+                raise RuntimeError(why[-1])
+            state = json.loads(shown.stdout)
             since = utc_time(datetime.datetime.fromisoformat(str(state.get("started"))).astimezone().isoformat())
         before = mem.get("comments")
         mem["seen"] = {"read_at": at, "description": text, "comments": seen_map(comments)}
@@ -2716,6 +2809,14 @@ def ci_gaps(cfg):
     return out
 
 
+def later_keys(cfg):
+    """The settings of the next version that are set: this one checks their shape and does nothing with them."""
+    named = [f"{block}.{key}" for block, key in (("commands", "test_related"), ("tests", "when"), ("gates", "fast_lane"))
+             if (cfg.get(block) or {}).get(key)]
+    return [f"NOTE: {', '.join(named)}: for the next version of TEMPO; this one does not use "
+            f"{'it' if len(named) == 1 else 'them'}"] if named else []
+
+
 def tracked_files(repo, ref=None):
     args = ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", ref] if ref else ["git", "-C", str(repo), "ls-files"]
     out = subprocess.run(args, capture_output=True, text=True)
@@ -3103,6 +3204,7 @@ def main(argv=None):
     add("exclude")
     td = add("teardown"); td.add_argument("--worktree", required=True)
     add("repos")
+    add("state-db")
     add("validation")
     dc = add("docs"); dc.add_argument("--format", choices=["list", "json"], default="list")
     dc.add_argument("--ref", help="read the repo's docs and its home's stamp from this commit (git ls-tree), not the working tree")
@@ -3177,9 +3279,12 @@ def main(argv=None):
                 info["warnings"].append(info["_notify_perm"])
             for w in info["warnings"] + worktree_gaps(info.get("repo"), cfg) + link_gaps(info.get("repo"), cfg) + ci_gaps(cfg):
                 print("WARN: " + w)
+            moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
+            if moved:
+                print("WARN: " + moved)
             for w in info["_notify_warns"]:  # already carry their WARN: prefix
                 print(w)
-            print("PASS: " + ", ".join(info["files"])); return 0
+            print("".join(n + "\n" for n in later_keys(cfg)) + "PASS: " + ", ".join(info["files"])); return 0
 
         if a.cmd == "tickets":
             why = tickets_usage(a)
@@ -3263,6 +3368,9 @@ def main(argv=None):
             sys.stderr.write("WARN: " + w + "\n")
 
         if a.cmd == "resolve":
+            moved = state_location_warning(cfg, info.get("repo") or Path(a.repo).resolve())
+            if moved:
+                sys.stderr.write("WARN: " + moved + "\n")
             doc = {"config": redact_notify(cfg), "sources": {k: v for k, v in info.items() if not k.startswith("_")}}
             if a.format == "json":
                 print(json.dumps(doc, indent=2, ensure_ascii=False))
@@ -3539,9 +3647,11 @@ def main(argv=None):
 
         if a.cmd == "sync":
             out = sync_ticket(cfg, info.get("repo") or a.repo, a.event, a.text, a.check)
+            code = 0
             if a.task and not a.check:
-                out.append(record_sync(a.task, a.event, out))
-            print("\n".join(out)); return 0
+                code, line = record_sync(a.task, a.event, out)
+                out.append(line)
+            print("\n".join(out)); return code
 
         if a.cmd == "claim":
             items = [tuple(i.split("=", 1)) if "=" in i else (i, i) for i in a.item]
@@ -3559,6 +3669,8 @@ def main(argv=None):
                 deps = ", ".join(e.get("depends_on", []) or []) or "-"
                 print(f"{name}\t{(Path(info['workspace']) / e['path']).resolve()}\tdepends_on: {deps}")
             return 0
+        if a.cmd == "state-db":
+            print(json.dumps(cfg["state"]["db"])); return 0
         if a.cmd == "validation":
             if not info.get("workspace"):
                 print("NIL: no workspace file found", file=sys.stderr); return 1
@@ -3571,6 +3683,8 @@ def main(argv=None):
             print(json.dumps({"root": info["workspace"], **v}, indent=2, ensure_ascii=False)); return 0
     except ConfigError as e:
         print(str(e)); print("FAIL"); return 1
+    except ClaimsUnreadable as e:
+        print(e, file=sys.stderr); return e.code
     return 1
 
 

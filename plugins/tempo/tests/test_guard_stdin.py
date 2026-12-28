@@ -12,10 +12,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # state_seed.py
+import state_seed  # noqa: E402
+
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(PLUGIN / "hooks"))
 import guard_spawn  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # session_owner.py
+from session_owner import register  # noqa: E402
 
 # The shape of the command from the issue: a stray `cat >` ahead of the real work.
 ISSUE = """cd /repo/.tempo/T-001/qa && P=/plugin/tempo_procs.py; T=/repo/.tempo/T-001
@@ -113,6 +118,7 @@ class StdinWait(unittest.TestCase):
 class Hook(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-guard-stdin-")).resolve()
+        state_seed.use(self, self.tmp / "cache")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TEMPO_OWNER": "4242", "TMPDIR": str(self.tmp),
                     "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_NOTIFY": "0"}
@@ -128,11 +134,8 @@ class Hook(unittest.TestCase):
     def test_denied_in_a_tempo_session_only(self):
         self.assertEqual(self.hook(ISSUE), "")
         task = self.tmp / "repo" / ".tempo" / "T-001"
-        task.mkdir(parents=True)
-        (task / "state.json").write_text(json.dumps({"status": "RUNNING"}))
-        (self.tmp / "cache" / "sessions").mkdir(parents=True)
-        owner = self.run_py(SCRIPTS / "tempo_procs.py", "owner").stdout.strip()
-        (self.tmp / "cache" / "sessions" / f"{owner}.json").write_text(json.dumps([str(task)]))
+        state_seed.seed_task(task.parent, task.name, {"status": "RUNNING"})
+        register(self.tmp / "cache", [task], self.env)
         out = json.loads(self.hook(ISSUE))["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("standard input", out["permissionDecisionReason"])

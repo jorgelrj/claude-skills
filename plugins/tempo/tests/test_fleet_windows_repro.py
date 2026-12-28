@@ -292,6 +292,24 @@ if got is None:
                               "claude never started, 0 turns in 14 minutes, and the fleet still reports the worker as")
                 self.assertRegex(rec["reason"] or "", r"(?i)start|launch")
 
+    def test_a_worker_with_a_task_at_a_shell_prompt_is_reported_as_ended(self):
+        d = self.task("K-1")
+        self.record(terminal="t1", launched=time.time() - 600, task="T-001", task_dir=str(d), runs=[
+            {"start": time.time() - 600, "backend": "hc", "terminal": "t1", "session_id": "sid"}])
+        got = []
+        for screen in ("> ", self.PS_PROMPT, "> ", self.PS_PROMPT, self.PS_PROMPT):  # hc names no process here
+            (self.fake / "hc.json").write_text(json.dumps({"next": 2, "sent": [], "terms": {"t1": {
+                "address": "t1", "labels": {"tempo-fleet": "K-1", "tempo-fleet-run": "run1"}, "state": "live",
+                "status": "working", "turn": 5, "screen": screen}}}))
+            tempo_fleet.session_step(tempo_fleet.load("K-1"))
+            got.append(tempo_fleet.load("K-1")["status"])
+        self.assertEqual(got, ["RUNNING"] * 4 + ["STALLED"])
+        self.assertIn("its Claude process ended", tempo_fleet.load("K-1")["reason"])
+        with mock.patch.object(tempo_fleet, "ensure_supervisor"), mock.patch("builtins.print"):
+            tempo_fleet.main(["resume", "K-1", "--", "go on"])
+        self.assertEqual((json.loads((self.fake / "hc.json").read_text())["sent"], tempo_fleet.load("K-1")["status"]),
+                         ([], "RELAUNCH"))
+
     # ---- DW-6: retry by you
     def test_retry_by_you_respects_the_weight_cap(self):
         c = self.aborted()
@@ -328,8 +346,8 @@ if got is None:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 tempo_fleet.print_notify("K-1")  # what start, answer and resume print last
-            campaign = tc.watch_cmd("--watch")
-        self.assertIn("status --watch", out.getvalue())
+            campaign = tc.watch_cmd("--wait")
+        self.assertIn("status --wait", out.getvalue())
         with self.subTest(where="fleet NOTIFY line"):
             self.assertNotRegex(out.getvalue(), bare)
         with self.subTest(where="campaign watcher command"):

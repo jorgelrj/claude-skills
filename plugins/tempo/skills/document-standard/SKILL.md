@@ -53,7 +53,7 @@ This is the one writing rule that pays for itself in review rounds.
 
 ## 5 Changes after hand-off
 
-1. Edit the document in place. Git and `state.json` record when.
+1. Edit the document in place. Git and the task's events in the store record when.
 2. A Spec, Work Order, Plan or Task Card that another agent already read gets a `## Changes` section at the end, one bullet per change: `- r<round or step>: <what changed>, from <source>`. Example: `- r1: added AC-12 and step 7, from findings-r1 F-2.`
 3. Other documents (reports, findings, QA, integration) are rewritten for each round under a new file name (`-rN`) or simply updated. They need no Changes section.
 

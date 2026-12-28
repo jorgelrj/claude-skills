@@ -8,10 +8,29 @@ Read this to install TEMPO, update it, load it from a checkout while you change 
 
 - Claude Code.
 - git.
-- python3. TEMPO's scripts use the standard library, except the config script, which needs PyYAML and jsonschema 4.18 or later. Install [uv](https://docs.astral.sh/uv/) and TEMPO runs the config script with `uv run`, which fetches both by itself. Without uv, install them for the `python3` on your PATH: `pip install pyyaml jsonschema`.
+- python3, 3.9 or later. TEMPO's scripts use the standard library, except the config script, which needs PyYAML and jsonschema 4.18 or later. Install [uv](https://docs.astral.sh/uv/) and TEMPO runs the config script with `uv run`, which fetches both by itself. Without uv, install them for the `python3` on your PATH: `pip install pyyaml jsonschema`.
+- A fixed Python on the machine: 3.9 or later with SQLite 3.51.3 or later, 3.50.7 or a later 3.50, or 3.44.6 or a later 3.44. Other SQLite versions have the WAL-reset bug, and TEMPO never opens its store with them. [Below](#the-fixed-python) says how to check.
 - The GitHub CLI, signed in: `gh auth login`. TEMPO opens PRs, reads checks and posts the QA comment through it.
 - For Jira tickets: the atlassian-multi plugin from the same marketplace. TEMPO finds its `atl.py` in the plugin cache.
 - On native Windows: Git for Windows. TEMPO runs bash commands through Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`, or the `bash.exe` next to `git`).
+
+### The fixed Python
+
+`python3` itself may be any 3.9 or later. When its SQLite is affected (macOS's own `/usr/bin/python3` can be), TEMPO's scripts and hooks start again on a fixed Python. The scripts look for one and record it in `python.json`, beside `~/.config/tempo/machine.json`; the hooks use only that record.
+
+To check, run the command below. `PYTHON:` names the Python TEMPO uses and its SQLite version.
+
+```bash
+python3 <plugin>/skills/orchestrator/scripts/tempo_state.py db status
+```
+
+With no fixed Python, every command that uses the store exits 5 before it changes anything, and names one command to run. TEMPO never runs it for you.
+
+| What is on PATH | The command |
+| --- | --- |
+| uv | `uv python install 3.12`, or `uv python upgrade 3.12` when uv's 3.12 is an affected one |
+| Homebrew, no uv | `brew install python`, or `brew upgrade python sqlite` when Homebrew's Python is an affected one |
+| neither | install uv from https://docs.astral.sh/uv/getting-started/installation/, then `uv python install 3.12` |
 
 ## Install from the marketplace
 
@@ -40,14 +59,20 @@ From inside the project you want to test on, with `<claude-skills>` your checkou
 
 ```bash
 # Option A: load straight from the working tree for one session
-claude --plugin-dir <claude-skills>/plugins/tempo
+TEMPO_CACHE=<scratch folder> claude --plugin-dir <claude-skills>/plugins/tempo
 
 # Option B: register the checkout as a local marketplace (persists)
 /plugin marketplace add <claude-skills>
 /plugin install tempo@jorgelrj-skills
 ```
 
-After editing files, restart Claude Code (Option A), or run `/plugin marketplace update jorgelrj-skills` and reinstall (Option B).
+Why `TEMPO_CACHE`: a TEMPO that runs from a git checkout does not use this machine's store, so that code you are changing cannot touch your real tasks. Without the variable, every command that would open that store is refused (exit 5). With `TEMPO_CACHE=<scratch folder>` the session keeps its store, `<scratch folder>/tempo.db`, and its records in that folder. It imports only the old files that the folder's records name. Heavy runs of such a session do not share the machine's slots: they are counted in that store.
+
+`TEMPO_CHECKOUT_STORE=1` lifts the refusal: the checkout then uses your real store, and its first command imports and deletes the old files of your real tasks ([safety.md](safety.md#switching-from-0531-or-earlier)). Set it only when you mean that.
+
+**Option B and this machine's store.** A checkout registered as a local marketplace runs from the checkout folder, not from a copy (seen with Claude Code 2.1.358). It is therefore refused this machine's store, like Option A. Start Claude Code with `TEMPO_CACHE=<scratch folder>`, or with `TEMPO_CHECKOUT_STORE=1` to use your real records. The second one lets unreleased code import your real old state files and then delete them.
+
+After editing files, restart Claude Code. Option B needs no reinstall: the folder itself is read.
 
 ## Run the tests
 
@@ -59,15 +84,17 @@ uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py
 
 Or, with PyYAML and jsonschema importable by `python3`: `python3 plugins/tempo/tests/run_tests.py`.
 
-It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure and why tests were skipped, and exits with a code other than 0 when a test fails, a job crashes or passes `--timeout` (900 seconds), or tests are skipped for want of PyYAML or jsonschema (uv is not installed and they cannot be imported, or uv could not fetch them). Ctrl-C, SIGTERM and SIGHUP stop every job, and the run exits 130. On Linux and macOS a job that ends also ends the processes it left behind, known by a `TEMPO_TEST_JOB_…` variable in their environment; a process that only names the job's folder or works in it is left alone. A process started with a new environment that lacks the variable survives, as does one of macOS's own programs, whose environment `ps` hides. On Windows only the job's process tree is ended, on a timeout or a stop. `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`.
+Either way the Python needs a SQLite without the WAL-reset bug: 3.51.3 or later, 3.50.7 or a later 3.50, or 3.44.6 or a later 3.44. On any other the run starts no test, prints the `uv run` command above and exits with code 2.
 
-### After a change to prompts or docs only
+It runs the tests `unittest discover` loads. Each job is a test file, or a slice of a slow one, with its own HOME, `TEMPO_CACHE`, lock folder and temp folder. It prints every failure and why tests were skipped, and exits with a code other than 0 when a test fails, a job crashes or passes `--timeout` (900 seconds), or tests are skipped for want of PyYAML or jsonschema (uv is not installed and they cannot be imported, or uv could not fetch them). Ctrl-C, SIGTERM and SIGHUP stop every job, and the run exits 130. On Linux and macOS a job that ends also ends the processes it left behind, known by a `TEMPO_TEST_JOB_…` variable in their environment; a process that only names the job's folder or works in it is left alone. A process started with a new environment that lacks the variable survives, as does one of macOS's own programs, whose environment `ps` hides. On Windows only the job's process tree is ended, on a timeout or a stop. `-j` sets how many jobs run at once (the CPU count, at most 8). Name files to run only those: `run_tests.py test_state test_fold`. `--part K/N` runs part K of N of the files, and each file is in exactly one part. With uv installed, the run first builds the environment of each script that names its own packages, because jobs that built it together in an empty cache broke each other's; when that fails it says so and the tests go on.
+
+### Only the tests that match a change
 
 ```bash
 uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py --changed
 ```
 
-`--changed` compares the working tree, untracked files included, with the merge base of `origin/develop` (or `--changed <base>`). When every changed path is a `.md` file under `plugins/tempo/agents`, `commands`, `docs` or `skills`, or TEMPO's `README.md` or `CHANGELOG.md`, it runs only the tests that read those files, in seconds. Any other path runs every test: code, tests, config, templates (scripts read them), another plugin, or a path it does not know. So does an empty change list, or a git error. `--list` says what would run.
+`--changed` compares the working tree, untracked files included, with the merge base of `origin/develop` (or `--changed <base>`). When every changed path is a `.md` file under `plugins/tempo/agents`, `commands`, `docs` or `skills`, or TEMPO's `README.md` or `CHANGELOG.md`, it runs only the tests that read those files, in seconds. A changed script runs the test files that import or run it, or a script that imports it (an import inside a function is not followed through a script most tests use, such as `tempo_state.py`). A changed test file runs itself and the test files that import from it. Any other path runs every test: the test runner and helpers, config, templates (scripts read them), another plugin, or a path it does not know. So does an empty change list, or a git error. `--list` says what would run.
 
 The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test, a `setUpClass` or a file's import opens a prompt or doc file and `FAST` does not list that test, class or file. It does not see a file opened by a script the test starts, so list such a test by hand.
 
@@ -77,4 +104,8 @@ The tests it runs are `FAST` in `run_tests.py`. A full run fails when a test, a 
 python3 -m unittest discover -s plugins/tempo/tests -v
 ```
 
-This takes about 20 minutes. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
+This takes about 20 minutes. It needs a Python with a fixed SQLite too (above): on any other the store tests fail. Without uv and without the two modules, the config tests do not run and say so on stderr. Some tests (FIFOs, `pgrep`) skip on Windows. Check the plugin's manifest and files with `claude plugin validate .`.
+
+### Before a merge
+
+No CI runs on pull requests. Run the tests that match the change on your own machine before a merge into `develop`, and merge only when they pass.

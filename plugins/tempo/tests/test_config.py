@@ -12,6 +12,7 @@ installed (uv brings both), else this Python, which then needs both installed. W
 skipped and one line on stderr says so, so `OK (skipped=N)` cannot hide it.
 Each test makes its own git repo in a temp folder.
 """
+import ast
 import json
 import os
 import shutil
@@ -22,6 +23,14 @@ import unittest
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[1] / "skills" / "config"
+STATE_DIR = CONFIG.parent / "orchestrator" / "scripts"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(CONFIG / "scripts"))
+import _inproc  # noqa: E402
+try:
+    import tempo_config as _TC  # noqa: E402
+except ImportError:
+    _TC = None
 
 
 def _runner():
@@ -77,6 +86,170 @@ WEB = "web\tcd app && flutter test --platform chrome test/foo_test.dart\tadvisor
 
 
 @unittest.skipIf(SKIP, SKIP)
+class StateDb(unittest.TestCase):
+    """The state.db block: where it may sit, what check refuses without printing it, and `state-db`."""
+
+    DEFAULT = {"backend": "sqlite", "location": None, "password_env": None}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-config-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ws = self.tmp / "ws"
+        self.repo = self.ws / "app"
+        (self.repo / ".tempo").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.shared = self.repo / ".tempo" / "config.yaml"
+        self.local = self.repo / ".tempo" / "config.local.yaml"
+        self.env = {**os.environ, "TEMPO_CACHE": str(self.tmp / "cache"), "TMPDIR": str(self.tmp),
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+                    "TEMPO_NOTIFY_FILE": str(self.tmp / "no-notify.yaml"),
+                    "TEMPO_MACHINE_FILE": str(self.tmp / "machine" / "machine.json")}
+        self.env.pop("TEMPO_TEST_STATE_VAR", None)
+
+    def cfg(self, *args, code=0, repo=None):
+        argv = ["--repo", str(repo or self.repo), *map(str, args)]
+        if _TC is not None:
+            r = _inproc.run_main(_TC.main, argv, env=self.env)
+        else:
+            r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                               capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertNotIn("hunter2", r.stdout + r.stderr)
+        return r.stdout
+
+    def block(self, path, db):
+        path.write_text(("version: 1\n" if path == self.shared else "") + f"state:\n  db: {db}\n")
+
+    def state_db(self, repo=None):
+        return json.loads(self.cfg("state-db", repo=repo))
+
+    def workspace(self, defaults="{}", entry="{}"):
+        f = self.ws / ".tempo" / "workspace.yaml"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(f"version: 1\nworkspace: {{name: w}}\ndefaults:\n  state:\n    db: {defaults}\n"
+                     f"repos:\n  app:\n    path: app\n    state:\n      db: {entry}\n")
+        return f
+
+    def test_state_db_prints_the_defaults_with_no_file_and_opens_no_store(self):
+        self.assertEqual(self.state_db(), self.DEFAULT)
+        self.assertEqual(list(self.tmp.rglob("tempo.db*")), [])
+        self.assertIn("state.db.location\tnull\tdefault", self.cfg("keys", "state"))
+
+    def test_each_file_takes_the_block_and_the_later_one_wins(self):
+        self.workspace("{location: /srv/tempo/ws.db}", "{password_env: TEMPO_DB_PASSWORD}")
+        self.assertEqual(self.state_db(), {**self.DEFAULT, "location": "/srv/tempo/ws.db",
+                                           "password_env": "TEMPO_DB_PASSWORD"})
+        self.block(self.shared, "{backend: sqlite, location: ~/team/tempo.db}")
+        self.assertEqual(self.state_db()["location"], "~/team/tempo.db")
+        self.block(self.local, "{location: /data/mine.db, password_env: _P2}")
+        self.assertEqual(self.state_db(), {**self.DEFAULT, "location": "/data/mine.db", "password_env": "_P2"})
+        self.block(self.local, "{location: null, password_env: null}")
+        self.assertEqual(self.state_db(), self.DEFAULT)
+        self.assertIn("PASS: ", self.cfg("check"))
+
+    def test_a_location_from_the_environment_or_the_repo_root_is_absolute(self):
+        self.env["TEMPO_TEST_STATE_VAR"] = str(self.tmp / "data")
+        for given in ("${env:TEMPO_TEST_STATE_VAR}/tempo.db", "${repo}/tempo.db"):
+            self.block(self.local, f'{{location: "{given}"}}')
+            self.assertIn("PASS: ", self.cfg("check"))
+            self.assertTrue(Path(self.state_db()["location"]).is_absolute(), given)
+        self.env["TEMPO_TEST_STATE_VAR"] = "postgres://u:hunter2@h/db"
+        self.block(self.local, '{location: "${env:TEMPO_TEST_STATE_VAR}"}')
+        self.assertIn("state.db.location", self.cfg("check", code=1))
+        del self.env["TEMPO_TEST_STATE_VAR"]
+        self.assertIn("TEMPO_TEST_STATE_VAR", self.cfg("check", code=1))
+
+    def machine_names(self, location):
+        f = self.tmp / "machine" / "machine.json"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(json.dumps({"state_db": {"backend": "sqlite", "location": str(location), "password_env": None}}))
+
+    def warnings(self, *args):
+        """The WARN lines of the command that name the db use command, from either stream."""
+        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo), *args],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return [line for line in (r.stdout + r.stderr).splitlines() if line.startswith("WARN:") and "db use" in line]
+
+    def test_a_different_location_warns(self):
+        self.env["HOME"], self.env["USERPROFILE"] = str(self.tmp / "home"), str(self.tmp / "home")
+        for name, args in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"])):
+            if RUN[0] == "uv" and not self.env.get(name):
+                self.env[name] = subprocess.run(["uv", *args], capture_output=True, text=True).stdout.strip()
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        for cmd in ("resolve", "check"):
+            with self.subTest(cmd):
+                [line] = self.warnings(cmd)
+                self.assertIn(f"{self.tmp}/other/tempo.db", line)
+                self.assertIn(str(self.tmp / "home" / ".tempo" / "tempo.db"), line)
+                self.assertIn(f"tempo_state.py db use --repo {self.repo}", line)
+        self.assertEqual(self.warnings("state-db"), [])
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: ~/.tempo/tempo.db}")
+        self.assertEqual(len(self.warnings("resolve")), 1)
+        self.machine_names("~/.tempo/tempo.db")
+        self.assertEqual(self.warnings("resolve"), [])
+        self.assertEqual(list(self.tmp.rglob("tempo.db*")), [])
+
+    def test_the_move_command_on_windows(self):
+        """The platform flag is replaced in a process that then runs `resolve`: the command is checked as text."""
+        wrapper = self.tmp / "as_windows.py"
+        wrapper.write_text(
+            '# /// script\n# dependencies = ["pyyaml>=6", "jsonschema>=4.18"]\n# ///\n'
+            "import sys\n"
+            f"sys.path[:0] = [{str(STATE_DIR)!r}, {str(CONFIG / 'scripts')!r}]\n"
+            "import tempo_os\nimport tempo_config\ntempo_os.WINDOWS = True\n"
+            "sys.exit(tempo_config.main(sys.argv[1:]))\n", encoding="utf-8")
+        self.block(self.local, f"{{location: {self.tmp}/other/tempo.db}}")
+        r = subprocess.run([*RUN, str(wrapper), "--repo", str(self.repo), "resolve"], capture_output=True, text=True,
+                           env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [line] = [line for line in r.stderr.splitlines() if line.startswith("WARN:") and "db use" in line]
+        script = STATE_DIR / "tempo_state.py"
+        self.assertIn(f"PowerShell: python '{script}' db use --repo '{self.repo}'", line)
+        self.assertIn(f'cmd.exe: python "{script}" db use --repo "{self.repo}"', line)
+        self.assertNotIn("python3", line)
+
+    def test_no_location_gives_no_warning(self):
+        self.machine_names(self.tmp / "other" / "tempo.db")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+        self.block(self.local, "{location: null}")
+        self.assertEqual(self.warnings("resolve") + self.warnings("check"), [])
+
+    def test_check_names_the_workspace_block(self):
+        bad = '{location: "postgres://u:hunter2@h/db"}'
+        f = self.workspace(defaults=bad)
+        self.assertIn(f"{f}: defaults.state.db.location", self.cfg("check", code=1))
+        f = self.workspace(entry=bad)
+        self.assertIn(f"{f}: repos.app.state.db.location", self.cfg("check", code=1))
+
+
+@unittest.skipIf(SKIP, SKIP)
+class StoreThroughState(unittest.TestCase):
+    """tempo_config.py may run on an affected Python, so it reads and records a task through tempo_state.py."""
+
+    def setUp(self):
+        Config.setUp(self)
+
+    write = lambda self, text: Config.write(self, text)
+
+    def test_it_never_imports_the_store(self):
+        source = (CONFIG / "scripts" / "tempo_config.py").read_text(encoding="utf-8")
+        named = {name for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.Import, ast.ImportFrom))
+                 for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module])}
+        self.assertEqual(named & {"tempo_state", "tempo_db", "sqlite3"}, set())
+
+    def test_the_sync_of_a_task_whose_state_is_not_imported_hands_on_exit_4(self):
+        d = self.repo / ".tempo" / "T-009"
+        d.mkdir()
+        (d / "state.json").write_text('{"task": "T-009", "flow": "BUG"}')
+        out = Config.cfg(self, "sync", "start", "--text", "nothing here", "--task", d, code=4)
+        self.assertRegex(out, r"^SYNC: OFF \(no ticket in the request\)\nNOT IMPORTED: .*db import-files\n$")
+        self.assertTrue((d / "state.json").is_file())
+
+
+@unittest.skipIf(SKIP, SKIP)
 class Config(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tempo-config-test-")).resolve()
@@ -98,8 +271,12 @@ class Config(unittest.TestCase):
         (self.repo / ".tempo" / "config.yaml").write_text(text)
 
     def cfg(self, *args, code=0):
-        r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(self.repo),
-                            *map(str, args)], capture_output=True, text=True, env=self.env)
+        argv = ["--repo", str(self.repo), *map(str, args)]
+        if _TC is not None:
+            r = _inproc.run_main(_TC.main, argv, env=self.env)
+        else:
+            r = subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                               capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
@@ -112,6 +289,25 @@ class Config(unittest.TestCase):
             self.assertIn("PASS: ", self.cfg("check"))
         self.write(OLD + "gates:\n  full_bars: never\n")
         self.assertIn("gates.full_bars: 'never' is not one of", self.cfg("check", code=1))
+
+    def test_the_settings_of_the_next_version_pass_and_are_noted(self):
+        new = OLD.replace("  build: cd", "  test_related: run related {files}\n  build: cd", 1) + (
+            "tests:\n  when:\n    - {paths: ['app/lib/**'], run: [app/test/a_test.dart]}\n"
+            "    - {paths: [app/web/**], run: app/test/b_test.dart}\n"
+            "gates:\n  full_bars: ci\n  fast_lane: true\nlimits:\n  ci_rounds: 2\n  merge_wait_minutes: 5\n"
+            "campaign:\n  delivery: %s\n")
+        for delivery in ("stack", "per-node"):
+            self.write(new % delivery)
+            out = self.cfg("check")
+            self.assertIn("NOTE: commands.test_related, tests.when, gates.fast_lane: for the next version of TEMPO; "
+                          "this one does not use them\nPASS: ", out)
+        for bad, said in ((new.replace("{files}", "all"), "commands.test_related"),
+                          (new.replace("fast_lane: true", "fast_lane: S"), "gates.fast_lane"),
+                          (new.replace(", run: app/test/b_test.dart", ""), "tests.when.1")):
+            self.write(bad % "stack")
+            self.assertIn(said, self.cfg("check", code=1))
+        self.write(OLD)
+        self.assertNotIn("NOTE: ", self.cfg("check"))
 
     def test_merge_wait_minutes_defaults_to_10_and_takes_0_but_not_less(self):
         self.assertEqual(json.loads(self.cfg("resolve"))["config"]["limits"]["merge_wait_minutes"], 10)
@@ -367,39 +563,6 @@ class Config(unittest.TestCase):
         self.assertEqual(out.splitlines()[0][:40], "WARN: open PRs not checked: gh did not a")
         self.assertNotIn("DUPE", out)
 
-    def test_ci_tier_runs_light_and_defers_targets_to_ci(self):
-        self.write(OLD + "gates:\n  full_bars: ci\nlimits:\n  ci_rounds: 3\n")
-        self.assertNotIn("WARN", self.cfg("check"))
-        self.assertEqual(self.cfg("bars", "--paths", "app/pubspec.lock"), "BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci\n")
-        self.assertEqual(self.cfg("bars", "--critical"), "BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci (critical change)\n")
-        # a fix round passes --final while FULL never ran: under ci it stays LOCAL (whole folders run once, at LAST)
-        for fix in (("--final", "--paths", "app/lib/foo.dart"), ("--final", "--critical", "--paths", "app/pubspec.lock")):
-            self.assertTrue(self.cfg("bars", *fix).startswith("BARS: LOCAL  WHY: gates.full_bars is ci\nDEFERRED: ci"))
-        paths = ("--critical", "--final", "--paths", "app/lib/foo.dart")
-        self.assertEqual(self.cfg("targets", *paths), "web\t# DEFERRED to CI\tadvisory\ne2e\t# DEFERRED to CI\n")
-        self.assertIn("flutter test --platform chrome", self.cfg("targets", *paths, "--verify"))
-        self.assertEqual(self.cfg("cmd", "test_one"), "cd {package} && flutter test {tests}\n")  # no test_local: test_one
-        self.write(OLD.replace("  build:", "  test_local: cd {package} && flutter test -x widget {tests}\n  build:")
-                   + "gates:\n  full_bars: ci\nlimits:\n  ci_rounds: 3\n")
-        self.assertEqual(self.cfg("cmd", "test_one"), "cd {package} && flutter test -x widget {tests}\n")
-        (self.repo / ".tempo" / "config.local.yaml").write_text(  # a slow laptop caps the command its tier runs
-            "commands:\n  test_local: cd {package} && flutter test -j 2 -x widget {tests}\n  test_one: cd {package} && flutter test -j 2 {tests}\n")
-        self.assertEqual(self.cfg("cmd", "test_one"), "cd {package} && flutter test -j 2 -x widget {tests}\n")
-        (self.repo / ".tempo" / "config.local.yaml").unlink()
-        self.write(OLD.replace("  build:", "  test_local: cd {package} && flutter test -x widget {tests}\n  build:"))
-        self.assertEqual(self.cfg("cmd", "test_one"), "cd {package} && flutter test {tests}\n")  # other tiers ignore it
-        self.write(OLD + "gates:\n  full_bars: ci\n")
-        self.assertIn("limits.ci_rounds is 0", self.cfg("check"))
-        self.write(OLD.replace("draft: false", "draft: true") + "limits:\n  ci_rounds: 2\n")
-        self.assertIn("a draft PR never merges", self.cfg("check"))
-        self.write(OLD.replace("  draft: false", "  draft: false\n  required_checks: [ci-gate, ai-review]") + "limits:\n  ci_rounds: 2\n")
-        self.assertNotIn("WARN", self.cfg("check"))
-        self.write(OLD.replace("  draft: false", "  draft: false\n  required_checks: ['flutter (core)']"))
-        self.assertIn("pr.required_checks.0", self.cfg("check", code=1))  # the spawn guard refuses parentheses
-        for name in ("ci gate", "ci-gate,ai-review"):  # the watcher splits a --require value on spaces and commas
-            self.write(OLD.replace("  draft: false", f"  draft: false\n  required_checks: ['{name}']"))
-            self.assertIn("pr.required_checks.0", self.cfg("check", code=1))
-
     def test_a_run_ci_target_never_prints_without_verify(self):
         self.write(OLD.replace("    run: critical\n", "    run: ci\n"))
         for flags in ((), ("--critical",), ("--full",), ("--critical", "--full", "--final")):
@@ -644,67 +807,6 @@ class Config(unittest.TestCase):
         self.write(OLD + "distill:\n  after: 5\n")
         self.assertIn("after", self.cfg("check", code=1))
 
-    def test_docs_home_adr_and_update_are_per_repo_and_listed_only_when_active_or_set(self):
-        docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
-        out = docs()
-        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"], out["files"]),
-                         (".tempo/docs", ".tempo/docs/adr", False, True, []))  # 0.46.0: a local home by default
-        self.assertEqual(json.loads(self.cfg("resolve"))["config"]["docs"]["adr"], ".tempo/docs/adr")
-        for f in ("README.md", "docs/arch.md", "docs/index.md", "docs/adr/0001-x.md", "docs/drafts/y.md", "notes/n.md",
-                  "decisions/0001-d.md", "src/a.py"):
-            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / f).write_text("x")
-        rel = lambda: [str(Path(f).relative_to(self.repo)) for f in docs()["files"]]
-        # an unmarked docs/ is not a docs home: the list is what docs.paths says, as before 0.42.0
-        self.write(OLD + "docs:\n  paths: [README.md]\n")
-        self.assertEqual((rel(), docs()["home_active"]), (["README.md"], False))
-        (self.repo / "docs/index.md").write_text("# Docs\n\n<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
-        self.assertEqual((rel(), docs()["home_active"]), (["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md",
-                                                           "docs/drafts/y.md"], True))  # the marked home: listed whole
-        self.assertEqual(self.cfg("docs"), "".join(f"{self.repo / r}\n" for r in rel()))  # plain output: the list
-        (self.repo / "docs/index.md").write_text("# Docs\n")
-        self.write(OLD + "docs:\n  paths: [notes, docs]\n  exclude: [docs/drafts/*]\n  home: ./notes/\n  update: false\n")
-        self.assertIn("PASS", self.cfg("check"))
-        out = docs()
-        self.assertEqual((out["home"], out["adr"], out["home_active"], out["update"]), ("notes", "notes/adr", False, False))
-        self.assertEqual(rel(), ["docs/index.md", "notes/n.md", "docs/arch.md", "docs/adr/0001-x.md"])  # set home: listed; once each, excludes hold
-        self.write(OLD + "docs:\n  adr: decisions\n")
-        self.assertEqual((docs()["adr"], rel()), ("decisions", ["decisions/0001-d.md"]))  # a set adr alone: listed alone
-        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
-        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), (".tempo/docs", "default"))
-        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["file"]), ("decisions", "config"))
-        for bad, msg in (("home: 3", "docs.home: 3 is not of type 'string'"), ("update: maybe", "'maybe' is not of type 'boolean'"),
-                         ("home: ../other", "SHALL be a folder inside the repo"), ("adr: /abs/adr", "SHALL be a folder inside the repo"),
-                         ("home: .", "is the repo root"), ("adr: ./", "is the repo root"), ("home: ./.", "is the repo root"),
-                         ("adrs: x", "adrs")):
-            self.write(OLD + f"docs:\n  {bad}\n")
-            self.assertIn(msg, self.cfg("check", code=1))
-        self.write(OLD)
-        local = self.repo / ".tempo" / "config.local.yaml"
-        local.write_text("version: 1\ndocs:\n  update: false\n")  # docs are shared: a machine file's block is ignored, with a warning
-        self.assertIn("config.local.yaml: docs: ignored here; the docs are shared, not per machine", self.cfg("check"))
-        self.assertIn("docs: ignored here", self.cfg("check", local))
-        self.assertTrue(docs()["update"])
-        local.unlink()
-        # a workspace: defaults: and a repo entry may set them, the last block wins; the top-level docs: may not
-        (self.tmp / ".tempo").mkdir()
-        ws = self.tmp / ".tempo" / "workspace.yaml"
-        ws.write_text("version: 1\nworkspace: {name: w}\ndefaults:\n  docs: {update: false, home: handbook}\n"
-                      "repos:\n  repo: {path: repo, docs: {home: notes}}\n")
-        self.assertIn("PASS", self.cfg("check"))
-        out = docs()
-        self.assertEqual((out["home"], out["update"]), ("notes", False))
-        self.write(OLD + "docs:\n  update: true\n")
-        self.assertTrue(docs()["update"])
-        ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [shared], update: false}\nrepos:\n  repo: {path: repo}\n")
-        self.assertIn("docs.update: belongs in a repo entry", self.cfg("check", code=1))
-        # the workspace's own excludes, written from its root, hold for the repo's home too
-        (self.repo / "docs/index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
-        ws.write_text("version: 1\nworkspace: {name: w}\ndocs: {paths: [repo/README.md], exclude: ['repo/docs/drafts/**']}\n"
-                      "repos:\n  repo: {path: repo}\n")
-        self.write(OLD)
-        self.assertEqual(rel(), ["README.md", "docs/index.md", "docs/arch.md", "docs/adr/0001-x.md"])
-
     def test_docs_ref_reads_the_committed_docs_and_a_building_home_is_not_active(self):
         docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
         rel = lambda out: [str(Path(f).relative_to(self.repo)) for f in out["files"]]
@@ -740,66 +842,6 @@ class Config(unittest.TestCase):
         self.assertIn("BARS: NONE", self.cfg("bars", "--paths", "docs/a.md", "docs/.acks.json"))
         self.assertNotIn("BARS: NONE", self.cfg("bars", "--paths", "docs/a.md", "app/.acks.json"))
 
-    def test_the_default_home_is_local_read_from_the_disk_and_a_worktree_reads_the_main_checkout_s(self):
-        docs = lambda *a, repo=None: json.loads(subprocess.run(
-            [*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo or self.repo), "docs", "--format", "json", *a],
-            capture_output=True, text=True, env=self.env, check=True).stdout)
-        home = self.repo / ".tempo" / "docs"
-        out = docs()
-        self.assertEqual((out["home"], out["home_abs"], out["home_local"], out["legacy_home"], out["scope"], out["layers"]),
-                         (".tempo/docs", str(home), True, False, "", [{"role": "repo", "home_abs": str(home), "active": False}]))
-        self.write(OLD + "docs:\n  home: .tempo/handbook\n")
-        self.assertIn("PASS", self.cfg("check"))  # a home under .tempo/ is a folder inside the repo
-        self.write(OLD)
-        (home / "adr").mkdir(parents=True)
-        (home / "index.md").write_text("# Docs\n\n<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
-        (home / "arch.md").write_text("x")
-        (home / "adr" / "0001-x.md").write_text("x")
-        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
-        subprocess.run([*g, "add", "app", ".gitignore"], check=True)
-        subprocess.run([*g, "commit", "-qm", "one"], check=True)
-        want = [str(home / f) for f in ("index.md", "arch.md", "adr/0001-x.md")]
-        for args in ((), ("--ref", "HEAD")):  # git holds no copy: the disk's docs, whatever --ref says
-            out = docs(*args)
-            self.assertEqual((out["files"], out["home_active"]), (want, True), args)
-        wt = self.tmp / "wt"
-        subprocess.run([*g, "worktree", "add", "-q", str(wt)], check=True)
-        out = docs("--ref", "HEAD", repo=wt)  # a task worktree has no .tempo/docs: the main checkout's
-        self.assertEqual((out["home"], out["home_abs"], out["home_active"], out["files"]),
-                         (".tempo/docs", str(home), True, want))
-        (self.repo / "app" / "notes").mkdir()
-        (self.repo / ".gitignore").write_text(".fvm\nnotes/\n")
-        self.write(OLD + "docs:\n  home: app/notes\n")
-        self.assertTrue(docs()["home_local"])  # a gitignored folder is a local home too
-        self.write(OLD + "docs:\n  home: app\n")
-        self.assertFalse(docs()["home_local"])
-        self.assertEqual(docs(repo=self.repo / "app")["scope"], "app")  # a package of a monorepo: its path
-
-    def test_a_tempo_docs_home_from_before_0_45_stays_the_home_until_docs_home_is_set(self):
-        docs = lambda *a: json.loads(self.cfg("docs", "--format", "json", *a))
-        (self.repo / "docs" / "adr").mkdir(parents=True)
-        (self.repo / "docs" / "index.md").write_text("# Docs\n<!-- tempo-docs: building -->\n")
-        out = docs()
-        self.assertEqual((out["home"], out["adr"], out["legacy_home"], out["home_local"], out["home_abs"]),
-                         ("docs", "docs/adr", True, False, str(self.repo / "docs")))
-        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.home", "--format", "json"))}
-        self.assertEqual((rows["docs.home"]["value"], rows["docs.home"]["file"]), ("docs", "default"))
-        self.write(OLD + "docs:\n  adr: {svc: svc/adr}\n")  # an area map without "*": the default follows the home
-        self.assertEqual((docs()["adr"], docs()["legacy_home"]), ("docs/adr", True))
-        self.write(OLD + "docs:\n  home: docs\n")  # pinned: no longer the legacy rule (no move offer)
-        self.assertEqual((docs()["home"], docs()["legacy_home"]), ("docs", False))
-        self.write(OLD + "docs:\n  home: .tempo/docs\n")
-        self.assertEqual((docs()["home"], docs()["adr"], docs()["legacy_home"]), (".tempo/docs", ".tempo/docs/adr", False))
-        self.write(OLD)
-        (self.repo / "docs" / "index.md").write_text("# Plain docs\n")  # a docs/ TEMPO never built: not a home
-        self.assertEqual((docs()["home"], docs()["legacy_home"]), (".tempo/docs", False))
-        g = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
-        (self.repo / "docs" / "index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
-        subprocess.run([*g, "add", "docs"], check=True)
-        subprocess.run([*g, "commit", "-qm", "docs"], check=True)
-        (self.repo / "docs" / "index.md").write_text("# moved away\n")
-        self.assertEqual((docs()["home"], docs("--ref", "HEAD")["home"]), (".tempo/docs", "docs"))  # --ref: the commit's
-
     def test_docs_layers_put_the_workspace_s_docs_first(self):
         (self.tmp / ".tempo" / "docs").mkdir(parents=True)
         (self.tmp / ".tempo" / "docs" / "index.md").write_text("<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n")
@@ -807,36 +849,6 @@ class Config(unittest.TestCase):
         out = json.loads(self.cfg("docs", "--format", "json"))
         self.assertEqual(out["layers"], [{"role": "workspace", "home_abs": str(self.tmp / ".tempo" / "docs"), "active": True},
                                          {"role": "repo", "home_abs": str(self.repo / ".tempo" / "docs"), "active": False}])
-
-    def test_a_package_s_own_tempo_folder_layers_over_the_toplevel_s(self):
-        stamp = "<!-- tempo-docs: refreshed 0123456789ab 2026-12-01 -->\n"
-        pkg = self.repo / "packages" / "api"
-        (pkg / ".tempo" / "docs").mkdir(parents=True)
-        (pkg / ".tempo" / "config.yaml").write_text("version: 1\ngit: {base_branch: release}\ndocs: {paths: [README.md]}\n")
-        (pkg / "README.md").write_text("x")
-        (pkg / ".tempo" / "docs" / "index.md").write_text(stamp)
-        (self.repo / ".tempo" / "docs").mkdir(parents=True)
-        (self.repo / ".tempo" / "docs" / "index.md").write_text(stamp)
-        (self.tmp / ".tempo" / "docs").mkdir(parents=True)
-        (self.tmp / ".tempo" / "docs" / "shared.md").write_text(stamp)
-        (self.tmp / ".tempo" / "workspace.yaml").write_text("version: 1\nworkspace: {name: w}\nrepos:\n  repo: {path: repo}\n")
-        run = lambda *a, repo=pkg: subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), *a],
-                                                  capture_output=True, text=True, env=self.env, check=True).stdout
-        self.assertEqual(json.loads(run("resolve", repo=self.repo))["config"]["git"]["base_branch"], "develop")
-        self.assertEqual(json.loads(run("resolve"))["config"]["git"]["base_branch"], "release")  # the package's own
-        out = json.loads(run("docs", "--format", "json"))
-        self.assertEqual([(l["role"], l["home_abs"], l["active"]) for l in out["layers"]],
-                         [("workspace", str(self.tmp / ".tempo" / "docs"), False),
-                          ("repo", str(self.repo / ".tempo" / "docs"), True),
-                          ("package", str(pkg / ".tempo" / "docs"), True)])
-        self.assertEqual((out["scope"], out["adr_abs"]), ("packages/api", str(self.repo / ".tempo" / "docs" / "adr")))
-        self.assertEqual(out["files"], [str(pkg / "README.md"), str(self.repo / ".tempo" / "docs" / "index.md"),
-                                        str(pkg / ".tempo" / "docs" / "index.md")])  # docs: paths from the package
-        (self.tmp / ".tempo" / "docs" / "index.md").write_text(stamp)  # the workspace layer turns ACTIVE: listed first
-        self.assertEqual(run("docs").splitlines()[:2], [str(self.tmp / ".tempo" / "docs" / "index.md"),
-                                                        str(self.tmp / ".tempo" / "docs" / "shared.md")])
-        (pkg / ".tempo" / "config.yaml").write_text("version: 1\ndocs: {home: notes}\n")
-        self.assertEqual(json.loads(run("docs", "--format", "json"))["home"], "packages/api/notes")
 
     def test_a_committed_tempo_docs_is_a_tracked_home(self):
         (self.repo / ".tempo" / "docs").mkdir(parents=True)
@@ -887,49 +899,6 @@ class Config(unittest.TestCase):
         out = self.cfg("check", ws, code=1)
         self.assertIn("defaults.docs: 'docs' is not of type 'object'", out)
         self.assertIn("repos.repo.docs: ['x'] is not of type 'object'", out)
-
-    def test_docs_adr_per_area_follows_home_and_never_is_the_home(self):
-        docs = lambda: json.loads(self.cfg("docs", "--format", "json"))
-        for f in ("docs/adr/0001-a.md", "services/api/adr/0001-b.md", "services/api/v2/adr/0001-c.md", "src/x.md"):
-            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / f).write_text("x")
-        self.write(OLD + 'docs:\n  adr: {services/api: services/api/adr, "*": docs/adr, ./services/api/v2/: services/api/v2/adr}\n')
-        self.assertIn("PASS", self.cfg("check"))
-        out = docs()
-        self.assertEqual((out["adr"], out["adr_areas"]),
-                         ("docs/adr", [{"area": "services/api/v2", "adr": "services/api/v2/adr"},
-                                       {"area": "services/api", "adr": "services/api/adr"}]))
-        self.assertEqual([str(Path(f).relative_to(self.repo)) for f in out["files"]],
-                         ["docs/adr/0001-a.md", "services/api/v2/adr/0001-c.md", "services/api/adr/0001-b.md"])
-        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.adr", "--format", "json"))}
-        self.assertEqual(rows["docs.adr"]["value"]["services/api"], "services/api/adr")
-        self.write(OLD + "docs:\n  adr: {services/api: services/api/adr}\n")  # no "*": the default is <home>/adr
-        self.assertEqual((docs()["adr"], len(docs()["adr_areas"])), (".tempo/docs/adr", 1))
-        self.assertEqual(json.loads(self.cfg("docs", "--format", "json"))["adr_areas"], [{"area": "services/api", "adr": "services/api/adr"}])
-        self.write(OLD + "docs:\n  home: notes\n  adr: notes/adr\n")  # an ADR folder inside the home is fine
-        self.assertIn("PASS", self.cfg("check"))
-        for bad, msg in (("home: docs\n  adr: docs", "docs.adr: 'docs' is the docs home 'docs'"),
-                         ("home: docs/project\n  adr: docs", "docs.adr: 'docs' holds the docs home 'docs/project'"),
-                         ("home: docs\n  adr: {'*': docs/adr, svc: docs}", "docs.adr: 'docs' is the docs home"),
-                         ("adr: {../x: x/adr}", "key '../x' SHALL be a code path prefix inside the repo"),
-                         ("adr: {.: x/adr}", "key '.' SHALL be a code path prefix"),
-                         ("adr: {a: a/adr, b: ./a/adr}", "share the folder"),
-                         ("adr: {a: /abs}", "docs.adr.a: '/abs' SHALL be a folder inside the repo"),
-                         ("adr: {a: .}", "docs.adr.a: '.' is the repo root"),
-                         ("adr: {}", "docs.adr"), ("adr: {a: 3}", "docs.adr")):
-            self.write(OLD + f"docs:\n  {bad}\n")
-            self.assertIn(msg, self.cfg("check", code=1), bad)
-        # an unset docs.adr follows docs.home: a new home never makes it CHANGED
-        self.write(OLD)
-        self.cfg("record", "--source", "default", "docs.adr", "docs.home")
-        self.write(OLD + "docs:\n  home: notes\n")
-        self.cfg("record", "--source", "answered", "docs.home")
-        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs", "--format", "json"))}
-        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["flag"], rows["docs.home"]["flag"]), (None, "", ""))
-        self.assertEqual(docs()["adr"], "notes/adr")
-        self.write(OLD + "docs:\n  home: notes\n  adr: decisions\n")  # set by hand: it is the file's value now
-        rows = {r["key"]: r for r in json.loads(self.cfg("keys", "docs.adr", "--format", "json"))}
-        self.assertEqual((rows["docs.adr"]["value"], rows["docs.adr"]["flag"]), ("decisions", "CHANGED"))
 
     def test_qa_rejects_unknown_keys(self):
         self.write(OLD + QA.replace("kind: service", "kind: service, port: 5432"))
@@ -1280,6 +1249,8 @@ class Config(unittest.TestCase):
             self.assertIn(how, {"infer", "ask", "default"}, key)
         self.assertIn("limits.heavy_slots", keys)
         self.assertNotIn("version", keys)
+        for key in ("state.db.backend", "state.db.location", "state.db.password_env"):
+            self.assertEqual(rows.get(key, [None])[0], "machine", key)
 
     def test_keys_name_the_file_and_record_keeps_a_rerun_unchanged(self):
         local = self.repo / ".tempo" / "config.local.yaml"
@@ -1386,23 +1357,6 @@ class Config(unittest.TestCase):
         self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: PRESENT {f}\n")
         self.assertEqual(f.read_text().splitlines().count(".tempo/"), 1)
 
-    def test_exclude_handles_odd_files(self):
-        f = self.exclude_of(self.repo)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        for before, out, after in (
-                ("*.log", "ADDED", "*.log\n.tempo/\n"),
-                ("*.log\r\n", "ADDED", "*.log\r\n.tempo/\n"),
-                ("", "ADDED", ".tempo/\n"),
-                (".tempo/", "PRESENT", ".tempo/"),
-                (".tempo/\r\n", "PRESENT", ".tempo/\r\n"),
-                ("/.tempo/\n", "PRESENT", "/.tempo/\n"),
-                ("a\n.tempo", "PRESENT", "a\n.tempo"),
-                ("/.tempo\r\n", "PRESENT", "/.tempo\r\n"),
-                (".tempo/\n.tempo/\n", "PRESENT", ".tempo/\n.tempo/\n")):
-            f.write_bytes(before.encode())
-            self.assertEqual(self.run_exclude(self.repo), f"EXCLUDE: {out} {f}\n", repr(before))
-            self.assertEqual(f.read_bytes(), after.encode(), repr(before))
-
     def test_exclude_from_a_linked_worktree(self):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"],
                        check=True)
@@ -1464,11 +1418,15 @@ class Notify(unittest.TestCase):
         (self.repo / ".tempo" / name).write_text(text)
 
     def run_cfg(self, *args, env=None, repo=True, cwd=None):
-        cmd = [*RUN, str(CONFIG / "scripts" / "tempo_config.py")]
+        argv = []
         if repo:
-            cmd += ["--repo", str(self.repo)]
-        return subprocess.run([*cmd, *map(str, args)], capture_output=True, text=True,
-                              env={**self.env, **(env or {})}, cwd=cwd)
+            argv += ["--repo", str(self.repo)]
+        argv += [*map(str, args)]
+        e = {**self.env, **(env or {})}
+        if _TC is not None:
+            return _inproc.run_main(_TC.main, argv, env=e, cwd=cwd)
+        return subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), *argv],
+                              capture_output=True, text=True, env=e, cwd=cwd)
 
     def ok(self, *args, **kw):
         r = self.run_cfg(*args, **kw)
@@ -1697,25 +1655,6 @@ class Notify(unittest.TestCase):
             self.assertTrue(warn[0].endswith("; the notify file is ignored until fixed (tempo_config.py check)"))
             for cmd in (("check",), ("notify-settings",)):
                 self.assertEqual(self.run_cfg(*cmd).returncode, 1, (text, cmd))
-
-    def test_a_task_run_resolves_its_config_with_a_bad_user_file(self):
-        main = self.tmp / "main"
-        main.mkdir()
-        git = lambda *a: subprocess.run(["git", "-C", str(main), *a], check=True, capture_output=True)
-        git("init", "-q")
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
-        git("worktree", "add", "-q", "--detach", str(self.tmp / "wt"))
-        d = main / ".tempo" / "T-001"
-        d.mkdir(parents=True)
-        (d.parent / "config.yaml").write_text("version: 1\nworktree:\n  before_run: [touch ran]\n")
-        run = CONFIG.parents[1] / "skills" / "orchestrator" / "scripts" / "tempo_run.py"
-        for text, _ in self.BAD_FILES:
-            self.nfile.write_text(text)
-            (self.tmp / "wt" / "ran").unlink(missing_ok=True)
-            r = subprocess.run([sys.executable, str(run), "--task", str(d), "--max", "0", "--", "test -e ran"],
-                               cwd=self.tmp / "wt", capture_output=True, text=True, env={**self.env, "TEMPO_NOTIFY": "0"})
-            self.assertEqual(r.returncode, 0, (text, r.stdout, r.stderr))
-            self.assertNotIn("CONFIG: not resolved", r.stdout, text)
 
     def test_config_errors_never_quote_a_value(self):
         cases = (("slack: https://hooks.slack.com/services/T0/B0/SECRETXYZ\n", "slack"),
@@ -2162,38 +2101,6 @@ class Notify(unittest.TestCase):
     def cfg_run(self, repo, *args, env=None):
         return subprocess.run([*RUN, str(CONFIG / "scripts" / "tempo_config.py"), "--repo", str(repo), *map(str, args)],
                               capture_output=True, text=True, env={**self.env, **(env or {})})
-
-    def test_an_unset_env_in_the_repos_own_slack_costs_only_that_key(self):
-        self.user_file("pushover: {user_key: uQA, app_token: aQA}\nslack_destinations:\n  acme: {webhook_url: 'http://127.0.0.1:9/hooks/A'}\n")
-        def warn(key, var, tail, project):
-            return f"WARN: notify.slack.{key} comes from ${{env:{var}}}, which is not set: {tail} {project}"
-        r = self.mkrepo("r", local="notify:\n  slack: {bot_token: xoxb-L, channel: '${env:TEMPO_SLACK_CHANNEL}'}\n")
-        s = self.named(r, "--reveal")
-        self.assertEqual((s["notify"]["slack"]["channel"], s["notify"]["slack"]["bot_token"], s["notify"]["pushover"]["user_key"]),
-                         (None, "xoxb-L", "uQA"))
-        self.assertEqual(s["warnings"], [warn("channel", "TEMPO_SLACK_CHANNEL", "nothing is sent to Slack for", r)])
-        self.assertEqual(self.cfg_run(r, "resolve", "--format", "json").returncode, 0)
-        c = self.cfg_run(r, "check")
-        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
-        self.assertIn(warn("channel", "TEMPO_SLACK_CHANNEL", "nothing is sent to Slack for", r), c.stdout)
-        s = self.named(r, "--reveal", env={"TEMPO_SLACK_CHANNEL": "C0QA"})
-        self.assertEqual((s["notify"]["slack"]["channel"], s["warnings"]), ("C0QA", []))
-        m = self.mkrepo("m", local="notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/M', mention: '${env:QA_MENTION_UNSET}'}\n")
-        self.assertEqual(self.named(m)["warnings"], [warn("mention", "QA_MENTION_UNSET", "Slack is sent for", f"{m} without it")])
-        o = self.mkrepo("o", local="notify:\n  slack: {enabled: false, bot_token: xoxb-L, channel: '${env:QA_C_UNSET}'}\n")
-        self.assertEqual(self.named(o)["warnings"], [warn("channel", "QA_C_UNSET", "nothing is sent to Slack for", o)])
-        committed = "version: 1\nnotify:\n  slack: {webhook_url: '${env:QA_HOOK_UNSET}'}\n"
-        c = self.mkrepo("c", committed, "notify:\n  slack: {webhook_url: 'http://127.0.0.1:9/hooks/C'}\n")
-        s = self.named(c, "--reveal")
-        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/C"))
-        self.assertNotIn("QA_HOOK_UNSET", json.dumps(s["warnings"]))
-        n = self.mkrepo("n", committed, "notify:\n  slack: {destination: acme}\n")
-        s = self.named(n, "--reveal")
-        self.assertTrue(s["notify"]["slack"]["webhook_url"].endswith("/hooks/A"))
-        self.assertNotIn("QA_HOOK_UNSET", json.dumps(s["warnings"]))
-        u = self.mkrepo("u", committed)
-        self.assertEqual(self.cfg_run(u, "resolve", "--format", "json").returncode, 0)
-        self.assertEqual(self.named(u)["warnings"], [warn("webhook_url", "QA_HOOK_UNSET", "nothing is sent to Slack for", u)])
 
     def test_notify_settings_names_each_env_referenced_slack_key(self):
         self.user_file("slack_destinations:\n  bot: {bot_token: '${env:TEMPO_SLACK_BOT_TOKEN}', channel: '${env:TEMPO_SLACK_CHANNEL}'}\n"

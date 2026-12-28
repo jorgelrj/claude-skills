@@ -36,7 +36,7 @@ class Wiring(unittest.TestCase):
                 self.assertIn("needs no relay", rule)
         with self.subTest(where="orchestrator 3.2"):
             line = next(x for x in read("skills", "orchestrator", "SKILL.md").splitlines() if x.startswith("3.2 "))
-            self.assertIn("A task with `fleet:` in `state.json` sends no model-side push notification", line)
+            self.assertIn("A task with `fleet:` in its state sends no model-side push notification", line)
 
 
 if __name__ == "__main__":

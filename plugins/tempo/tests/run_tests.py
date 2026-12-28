@@ -2,25 +2,30 @@
 """Run TEMPO's tests in parallel, with the standard library only (macOS, Linux, Windows).
 
     python3 plugins/tempo/tests/run_tests.py                 every test
-    python3 plugins/tempo/tests/run_tests.py --changed       the prompt and doc tests if only prompt or doc files
-                                                             changed since origin/develop, else every test
+    python3 plugins/tempo/tests/run_tests.py --changed       the tests that match what changed since origin/develop
     python3 plugins/tempo/tests/run_tests.py test_state ...  these files only
+    python3 plugins/tempo/tests/run_tests.py --part 2/3      the second of three parts; each file is in exactly one
+                                                             part
 
 Each job is one test file, or one slice of a slow file, in its own process with its own HOME, TEMPO_CACHE,
 TEMPO_LOCK_DIR and temp folder. The tests are the ones `python -m unittest discover -s tests` loads. The exit code is
 not 0 when a test fails, a job crashes or times out, the jobs did not between them load every test, tests are skipped
 because a Python package is missing, or a test reads a prompt or doc file and FAST does not name it. A run that is
-stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130.
+stopped (Ctrl-C, SIGTERM, SIGHUP) ends its jobs and exits 130. On a Python whose SQLite has the WAL-reset bug the store
+cannot be tested: it starts no job, prints the command that runs the tests and exits 2.
 """
 import argparse
+import ast
 import collections
 import concurrent.futures
+import importlib.util
 import json
 import os
 import re
 import shutil
 import signal
 import site
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -31,12 +36,13 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
+UV_COMMAND = "uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py"  # docs/install.md
 
 # Slow files run as this many slices; every other file is one job. Slowest first: the order they are started in. A
 # file missing here still runs.
-SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "test_config": 3, "test_campaign": 4,
-          "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2, "test_integrate": 2,
-          "test_fleet_scope": 2, "test_ci": 3}
+SLICES = {"test_fleet": 8, "test_state": 6, "test_notify": 4, "test_stale": 4, "test_config": 3, "test_store": 6,
+          "test_campaign": 4, "test_branches": 3, "test_docs": 3, "test_run": 2, "test_notify_install": 2,
+          "test_integrate": 2, "test_fleet_scope": 2, "test_ci": 3}
 
 # A skip with one of these words means a package is missing, not that this machine cannot do what the test checks.
 MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
@@ -47,6 +53,7 @@ MISSING_PACKAGE = re.compile(r"pyyaml|jsonschema|cannot be imported", re.I)
 FAST = (
     "test_agent_scratch_rule", "test_agents", "test_check_doc", "test_docs_reference", "test_pr_blockers",
     "test_prompt", "test_relay_wiring", "test_reorient", "test_repro_guard", "test_repro_rules", "test_stale_commands",
+    "test_run_tests.Affected",
     "test_campaign.Docs",
     "test_config.Config.test_init_covers_every_schema_key_in_its_table",
     "test_config.Config.test_the_exclude_step_is_a_command_in_every_caller",
@@ -70,6 +77,15 @@ FAST = (
     "test_fleet_windows_repro.FleetOnWindows.test_no_printed_or_documented_command_needs_python3_on_path",
     "test_guard_stdin.AgentRule", "test_run.Quiet", "test_ticket.LedgerTrigger", "test_ticket.SubTaskCardsRule",
 )
+
+
+def affected(version):
+    """Whether this SQLite may not open the store, by the rule the store itself uses."""
+    path = PLUGIN / "skills" / "orchestrator" / "scripts" / "tempo_python.py"
+    spec = importlib.util.spec_from_file_location("tempo_python", path)
+    rule = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rule)
+    return rule.affected(version)
 
 
 def listed(test_id, selectors):
@@ -103,17 +119,163 @@ def changed_paths(base):
     return sorted({p for p in out.split("\0") if p})
 
 
+def _script_files():
+    """Map script stem -> Path for every TEMPO Python script outside tests/."""
+    return {p.stem: p for p in sorted(PLUGIN.rglob("*.py")) if "tests" not in p.relative_to(PLUGIN).parts}
+
+
+def _top_imports(path, script_names):
+    """Module stems imported at top level (including module-level if/try blocks, not inside def/class)."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    deps = set()
+
+    def walk_body(stmts):
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    n = a.name.split(".")[0]
+                    if n in script_names:
+                        deps.add(n)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                n = node.module.split(".")[0]
+                if n in script_names:
+                    deps.add(n)
+            elif isinstance(node, (ast.If, ast.Try)):
+                for attr in ("body", "orelse", "finalbody"):
+                    if hasattr(node, attr):
+                        walk_body(getattr(node, attr))
+                for h in getattr(node, "handlers", ()):
+                    walk_body(h.body)
+
+    walk_body(tree.body)
+    deps.discard(path.stem)
+    return deps
+
+
+def _imports(path, names):
+    """The modules of `names` that `path` imports, at any level: an import inside a function counts too."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module.split(".")[0])
+    return (found & set(names)) - {path.stem}
+
+
+def _script_refs(path, script_names):
+    """All TEMPO script stems imported by `path` or named as `<stem>.py` in a string constant in `path`."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    deps = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                n = a.name.split(".")[0]
+                if n in script_names:
+                    deps.add(n)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            n = node.module.split(".")[0]
+            if n in script_names:
+                deps.add(n)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for name in script_names:
+                if f"{name}.py" in node.value:
+                    deps.add(name)
+    return deps
+
+
+def script_tests(script_stems):
+    """Test module stems affected by changing `script_stems`, or None if any changed script matches no test file."""
+    scripts = _script_files()
+    script_names = set(scripts)
+    if not script_stems:
+        return []
+    unknown = set(script_stems) - script_names
+    if unknown:
+        return None
+    s_deps = {name: _top_imports(path, script_names) for name, path in scripts.items()}
+    test_files = sorted(TESTS.glob("test*.py"))
+    helpers = {p.stem for p in TESTS.glob("*.py")}
+    helper_cache = {}
+    t_refs = {}
+    for t in test_files:
+        refs = _script_refs(t, script_names)
+        for hname in _imports(t, helpers):
+            if hname not in helper_cache:
+                helper_cache[hname] = _script_refs(TESTS / f"{hname}.py", script_names)
+            refs |= helper_cache[hname]
+        t_refs[t.stem] = refs
+    # An import inside a function is followed one step from the changed script, and not through a script that more than
+    # half of the test files use (tempo_state): almost every change would then pick almost every test.
+    hubs = {s for s in script_names if 2 * sum(s in refs for refs in t_refs.values()) > len(t_refs)}
+    inside = {name: _imports(path, script_names) for name, path in scripts.items() if name not in hubs}
+
+    selected = set()
+    for stem in script_stems:
+        affected = {stem} | {s for s, deps in inside.items() if stem in deps}
+        changed = True
+        while changed:
+            changed = False
+            for s, deps in s_deps.items():
+                if s not in affected and (deps & affected):
+                    affected.add(s)
+                    changed = True
+        matched = {t for t, refs in t_refs.items() if refs & affected}
+        if not matched:
+            return None
+        selected |= matched
+    return sorted(selected)
+
+
 def pick(base):
-    """The tests to run for the changes since `base` (None: all of them), and the line that says why."""
+    """The tests to run for the changes since `base`: `(selectors, fast_mode, reason)`.
+    `selectors` is None for every test; with `fast_mode` True it holds `FAST` selectors; with `fast_mode` False it
+    holds full test module stems to run."""
     paths = changed_paths(base)
     if paths is None:
-        return None, f"every test: git cannot list the changes against {base}"
+        return None, False, f"every test: git cannot list the changes against {base}"
     if not paths:
-        return None, f"every test: nothing changed against {base}"
-    other = [p for p in paths if not prompt_only(p)]
-    if other:
-        return None, f"every test: {other[0]} is not a prompt or doc file ({len(other)} of {len(paths)} paths)"
-    return FAST, f"the prompt and doc tests only: all {len(paths)} changed paths are prompt or doc files"
+        return None, False, f"every test: nothing changed against {base}"
+    if all(prompt_only(p) for p in paths):
+        return FAST, True, f"the prompt and doc tests only: all {len(paths)} changed paths are prompt or doc files"
+
+    need_fast = False
+    selected_modules = set()
+    changed_scripts = set()
+    for p in paths:
+        if prompt_only(p):
+            need_fast = True
+            continue
+        parts = p.split("/")
+        if len(parts) == 4 and parts[:3] == ["plugins", "tempo", "tests"] and parts[3].startswith("test") and parts[3].endswith(".py"):
+            stem = Path(parts[3]).stem
+            selected_modules.add(stem)
+            selected_modules.update(t.stem for t in TESTS.glob("test*.py") if _imports(t, {stem}))
+            continue
+        if parts[:2] == ["plugins", "tempo"] and p.endswith(".py") and ".." not in parts and "tests" not in parts[2:]:
+            changed_scripts.add(Path(p).stem)
+            continue
+        return None, False, f"every test: {p} is not a prompt, doc, script or test file"
+
+    if changed_scripts:
+        matched = script_tests(sorted(changed_scripts))
+        if matched is None:
+            return None, False, f"every test: a changed script ({', '.join(sorted(changed_scripts))}) has no matching test file"
+        selected_modules.update(matched)
+    if need_fast:
+        selected_modules.update(s.split(".")[0] for s in FAST)
+    modules = sorted(selected_modules)
+    return modules, False, f"{len(modules)} matching test file(s) for {len(paths)} changed path(s)"
 
 
 def flatten(suite):
@@ -156,9 +318,21 @@ def worker(module, index, count, out, fast):
     current, unlisted = [module], set()
 
     class Result(unittest.TextTestResult):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.times = []
+            self._started = None
+
         def startTest(self, test):
             current[0] = test.id()
+            self._started = time.monotonic()
             super().startTest(test)
+
+        def stopTest(self, test):
+            if self._started is not None:
+                self.times.append([test.id(), time.monotonic() - self._started])
+                self._started = None
+            super().stopTest(test)
 
     watch_reads(current, unlisted)
     tests = list(flatten(unittest.defaultTestLoader.discover(str(TESTS), pattern=f"{module}.py")))
@@ -176,7 +350,8 @@ def worker(module, index, count, out, fast):
     bad += [("FAST", s, "names no test: fix FAST in run_tests.py") for s in unmatched]
     bad += [("FAST", s, "a prompt or doc change can break it: add it to FAST in run_tests.py") for s in sorted(unlisted)]
     Path(out).write_text(json.dumps({"loaded": len(tests), "selected": len(mine), "run": result.testsRun,
-                                     "skipped": [why for _, why in result.skipped], "bad": bad}), encoding="utf-8")
+                                     "skipped": [why for _, why in result.skipped], "bad": bad,
+                                     "times": result.times}), encoding="utf-8")
     return 1 if bad else 0
 
 
@@ -277,21 +452,56 @@ def from_home():
     return found
 
 
+def build_uv_scripts(root, shared):
+    """Build uv's environment of each script that names its own packages, before the jobs start. uv keeps its lock in
+    TMPDIR: the jobs share uv's cache but each has a temp folder of its own, so in an empty cache they broke each
+    other's build. A build that fails is said and changes nothing else: the tests that need it show what it does."""
+    if not shutil.which("uv"):
+        return
+    env = {**os.environ, **shared, "HOME": str(root), "USERPROFILE": str(root)}  # TMPDIR stays: runs side by side lock
+    for script in sorted(PLUGIN.rglob("*.py")):
+        try:
+            lines = script.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:  # an editor's dangling link, a folder named like a script
+            continue
+        if "# /// script" not in lines:
+            continue
+        try:
+            r = subprocess.run(["uv", "sync", "--quiet", "--script", str(script)], cwd=str(PLUGIN), env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=120)
+            why = (r.stderr.strip() or f"exit {r.returncode}") if r.returncode else None
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = str(e)
+        if why:
+            print(f"run_tests: uv did not build the environment of {script.name}, the tests go on: {why}", flush=True)
+
+
+def under_tempo(folder):
+    """The folder at or above `folder` that holds a `.tempo/`, None for none. TEMPO's import climbs from the working
+    folder to the nearest one and deletes the old files it finds, so no job may start below one."""
+    folder = Path(folder).resolve()
+    return next((p for p in (folder, *folder.parents) if (p / ".tempo").is_dir()), None)
+
+
 def run_job(job, root, shared, timeout, running, stopping, fast):
     module, index, count = job
     d = root / f"{module[5:]}-{index}"
-    for sub in ("home", "cache", "tmp", "locks"):
+    for sub in ("home", "cache", "tmp", "locks", "cwd"):
         (d / sub).mkdir(parents=True)
     env = {**os.environ, **shared, **dict([job_mark(d)]), "HOME": str(d / "home"), "USERPROFILE": str(d / "home"),
-           "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"),
+           "TEMPO_CACHE": str(d / "cache"), "TEMPO_LOCK_DIR": str(d / "locks"), "TEMPO_NOTIFY": "0",
+           "TEMPO_MACHINE_FILE": str(d / "home" / ".config" / "tempo" / "machine.json"),
            "TMPDIR": str(d / "tmp"), "TEMP": str(d / "tmp"), "TMP": str(d / "tmp")}
+    # the caller's own would lead a job to its real files (the session id: to its transcripts)
+    for name in ("XDG_CONFIG_HOME", "TEMPO_CHECKOUT_STORE", "CLAUDE_CODE_SESSION_ID"):
+        env.pop(name, None)
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     started, timed_out = time.monotonic(), False
     if stopping.is_set():
         return None
     with open(d / "log.txt", "wb") as log:  # a file, not a pipe: a process a test leaves behind cannot hold us open
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", module, str(index),
-                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(PLUGIN), env=env,
+                                 str(count), str(d / "result.json"), *(["fast"] if fast else [])], cwd=str(d / "cwd"), env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **group)
         running.add(proc)
         try:
@@ -335,10 +545,18 @@ def main(argv=None):
     ap.add_argument("files", nargs="*", help="test files to run (test_state or test_state.py); default: all")
     ap.add_argument("--changed", nargs="?", const="origin/develop", metavar="BASE",
                     help="pick the files from what changed since BASE (default origin/develop)")
+    ap.add_argument("--part", metavar="K/N", help="run part K of N of the files; not with --changed")
     ap.add_argument("-j", "--jobs", type=int, default=max(2, min(8, os.cpu_count() or 2)), help="processes at once")
     ap.add_argument("--timeout", type=int, default=900, help="seconds one job may take")
+    ap.add_argument("--slow", type=int, default=10, metavar="N", help="show the N slowest tests (default 10; 0 hides)")
+    ap.add_argument("--timings", action="store_true", help="print seconds for every test, slowest first")
+    ap.add_argument("--timings-json", metavar="PATH", help="write per-test timings JSON to PATH")
     ap.add_argument("--list", action="store_true", help="say which files would run, and run nothing")
     a = ap.parse_args(argv)
+    if affected(sqlite3.sqlite_version_info):
+        print(f"run_tests: this Python's SQLite {sqlite3.sqlite_version_info[0]}.{sqlite3.sqlite_version_info[1]}."
+              f"{sqlite3.sqlite_version_info[2]} has the WAL-reset bug. Run:\n{UV_COMMAND}", file=sys.stderr)
+        return 2
 
     every = sorted(p.stem for p in TESTS.glob("test*.py"))
     nested = [p for p in TESTS.rglob("test*.py") if p.parent != TESTS]
@@ -352,27 +570,47 @@ def main(argv=None):
         ap.error(f"no such test file: {', '.join(unknown)}")
     if names and a.changed:
         ap.error("give files or --changed, not both")
+    if a.part is not None:
+        m = re.fullmatch(r"(\d+)/(\d+)", a.part)
+        k, n = (int(x) for x in m.groups()) if m else (0, 0)
+        if not 1 <= k <= n:
+            ap.error(f"--part takes K/N with 1 <= K <= N, not {a.part!r}")
+        if a.changed:
+            ap.error("give --part or --changed, not both")
     if a.changed:
-        chosen, why = pick(a.changed)
+        chosen, fast, why = pick(a.changed)
         print(f"run_tests: {why}", flush=True)
-        fast = chosen is not None
-        names = [s.split(".")[0] for s in chosen] if fast else every
+        names = [s.split(".")[0] for s in chosen] if chosen is not None else every
     names = sorted(set(names)) or every
+    order = list(SLICES)
+
+    def rank(name):
+        return order.index(name) if name in order else len(order)
+
+    if a.part is not None:  # dealt out in SLICES order, so the slow files are spread; a file is never cut in two
+        names = sorted(sorted(names, key=lambda m: (rank(m), m))[k - 1::n])
+        if not names:
+            ap.error(f"part {a.part} holds no file")
     if a.list:
         print("\n".join(FAST if fast else names))
         return 0
 
     slices = {} if fast else SLICES
     jobs = [(m, i, slices.get(m, 1)) for m in names for i in range(slices.get(m, 1))]
-    order = list(SLICES)
-    jobs.sort(key=lambda j: order.index(j[0]) if j[0] in order else len(order))
+    jobs.sort(key=lambda j: rank(j[0]))
     stop_on_signals()
     running, stopping, done, futures, root, pool = set(), threading.Event(), [], [], None, None
     try:
+        holder = under_tempo(tempfile.gettempdir())
+        if holder:
+            print(f"run_tests: the temp folder lies below {holder}, which holds a .tempo folder that the tests could "
+                  "reach: set TMPDIR to a folder outside it", flush=True)
+            return 2
         root = Path(tempfile.mkdtemp(prefix="tt-")).resolve()
         shared = from_home()
         started = time.monotonic()
         print(f"run_tests: {len(names)} files in {len(jobs)} jobs, {a.jobs} at once", flush=True)
+        build_uv_scripts(root, shared)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs)
         for j in jobs:
             futures.append(pool.submit(run_job, j, root, shared, a.timeout, running, stopping, fast))
@@ -403,10 +641,12 @@ def main(argv=None):
 
     total = failed = 0
     loaded, selected = {}, {}
+    all_times = []
     for r in sorted(done, key=lambda r: r["job"]):
         module, res = r["job"][0], r["result"]
         if res:
             total += res["run"]
+            all_times.extend(res.get("times", []))
             loaded.setdefault(module, set()).add(res["loaded"])
             selected[module] = selected.get(module, 0) + res["selected"]
             for kind, test, trace in res["bad"]:
@@ -433,7 +673,18 @@ def main(argv=None):
         failed += 1
         print(f"\nMISSING DEPENDENCY: {missing} tests did not run for want of a Python package; the skip reasons above say "
               "why. They need PyYAML and jsonschema: uv fetches both, or `pip install pyyaml jsonschema`.")
-    print(f"\nRan {total} tests in {time.monotonic() - started:.1f}s: "
+    all_times.sort(key=lambda item: (-item[1], item[0]))
+    summed = sum(s for _, s in all_times)
+    wall = time.monotonic() - started
+    if a.timings_json:
+        Path(a.timings_json).write_text(json.dumps({"wall": wall, "summed": summed, "tests": all_times}, indent=2),
+                                        encoding="utf-8")
+    if all_times and (a.timings or a.slow > 0):
+        shown = all_times if a.timings else all_times[:a.slow]
+        print(f"\n{'All' if a.timings else f'Slowest {len(shown)}'} tests:")
+        for tid, secs in shown:
+            print(f"  {secs:6.2f}s  {tid}")
+    print(f"\nRan {total} tests in {wall:.1f}s ({summed:.1f}s summed): "
           f"{f'FAILED ({failed} problems)' if failed else 'OK'}, {skipped} skipped")
     if failed:
         print(f"logs: {root}")

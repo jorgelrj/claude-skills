@@ -62,8 +62,9 @@ A PR into `develop`:
 - adds its lines under `## Unreleased` in the plugin's `CHANGELOG.md` (tempo), and
   never adds a versioned heading.
 
-The `No version bump on develop` workflow fails a PR into `develop` that breaks either
-rule (`scripts/check-no-version-bump.sh origin/develop` runs the same check locally).
+No CI runs on pull requests. Before a merge into `develop`, run on your own machine the tests that
+match the change, and `scripts/check-no-version-bump.sh origin/develop`, which fails when
+either rule above is broken.
 
 ### Promoting develop to main
 
@@ -95,8 +96,8 @@ folder this way) clone the repo at one of these tags instead of following a
 working tree.
 
 The `Tag plugin versions` workflow tags new versions when a `plugin.json`
-change lands on `main`, so a promotion makes one tag per bumped plugin. To tag
-by hand:
+change lands on `main`, so a promotion makes one tag per bumped plugin. It runs on
+Linux and is the repo's only workflow. To tag by hand:
 
 ```sh
 scripts/tag-plugin-versions.sh          # tag locally
@@ -109,8 +110,11 @@ Load a plugin straight from the working tree, with no install:
 
 ```sh
 claude --plugin-dir plugins/atlassian-multi
-claude --plugin-dir plugins/tempo
+TEMPO_CACHE=<scratch folder> claude --plugin-dir plugins/tempo
 ```
+
+TEMPO needs `TEMPO_CACHE` here: a checkout is refused this machine's store
+([why](plugins/tempo/docs/install.md#load-from-a-checkout)).
 
 Unreleased work is tested this way, from a checkout of `develop` (or of a
 branch off it); nothing publishes `develop` to installed copies.
@@ -122,6 +126,12 @@ next session start or after `/reload-plugins`:
 claude plugin marketplace add ./
 claude plugin install atlassian-multi@jorgelrj-skills
 ```
+
+For tempo, a checkout registered as a local marketplace runs from the checkout
+folder, so it is refused this machine's store. Start Claude Code with
+`TEMPO_CACHE=<scratch folder>`, or with `TEMPO_CHECKOUT_STORE=1` to use your
+real records. The second one lets unreleased code import your real old state
+files and then delete them.
 
 Run a plugin's tests:
 

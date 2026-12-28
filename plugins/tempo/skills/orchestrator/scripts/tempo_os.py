@@ -4,6 +4,7 @@ POSIX keeps the calls the scripts always used. Windows has no fcntl, killpg, pro
 and os.kill(pid, 0) there terminates the process instead of probing it, so nothing outside this module
 calls os.kill, os.killpg or fcntl.
 """
+import contextlib
 import os
 import re
 import shlex
@@ -207,6 +208,29 @@ def split(line):
     return [re.sub(r"^/([A-Za-z])/", lambda m: m[1].upper() + ":/", w) for w in words] if WINDOWS else words
 
 
+# words a shell takes as they are: names of commands, subcommands and flags
+_PLAIN_WORD = re.compile(r"-{0,2}[A-Za-z][A-Za-z-]*")
+
+
+def command_lines(words):
+    """[(shell, line)]: the command `words` as a person can paste it, for a POSIX shell, or on Windows for PowerShell
+    and for cmd.exe."""
+    if not WINDOWS:
+        return [("POSIX", shlex.join(words))]
+
+    def powershell(word):  # in single quotes nothing expands; it takes the typographic ones for quotes too
+        if _PLAIN_WORD.fullmatch(word):
+            return word
+        return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", word) + "'"
+
+    def cmd(word):  # a Windows path holds no double quote
+        return word if _PLAIN_WORD.fullmatch(word) else f'"{word}"'
+
+    first = powershell(words[0])
+    call = "& " if first != words[0] else ""  # a quoted program is only text without the call operator
+    return [("PowerShell", call + " ".join(map(powershell, words))), ("cmd.exe", " ".join(map(cmd, words)))]
+
+
 def command(cmd):
     """argv for a run's COMMAND: one command line runs through bash, several arguments as a list. On Windows a list
     runs through Git Bash too: CreateProcess finds only a program's .exe, so `flutter`, `pnpm` and `npm` (a .bat or
@@ -273,6 +297,26 @@ def replace(src, dst):
             time.sleep(0.05)
 
 
+def replace_text(path, text):
+    """Write `text` to `path` through a temporary file beside it: a reader never sees a half-written one. The temporary
+    file is made new, so that nothing put at its name, such as a link to another file, is written through."""
+    while True:
+        part = path.with_name(f".{path.name}.{int.from_bytes(os.urandom(6), 'big')}.tmp")
+        try:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise
+
+
 class Unreadable(Exception):
     """A file that is there and cannot be read: never the same as one that is gone."""
 
@@ -289,6 +333,18 @@ def read_text(path):
             if i == 39:
                 raise Unreadable(f"cannot read {path}: {e}") from e
             time.sleep(0.05)
+
+
+def flush(fd):
+    """Empty the file's buffers to the disk. On macOS os.fsync leaves the drive's own cache, so F_FULLFSYNC is used
+    there, and os.fsync where the file system refuses it."""
+    if sys.platform == "darwin":
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
 
 
 def uid():

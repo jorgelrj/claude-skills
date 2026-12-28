@@ -4,7 +4,10 @@
   python3 notify_standin.py --port <n|0> --log <jsonl> [--mode <mode>]
       prints `STANDIN READY <port>` once listening (--port 0 picks a free port)
   python3 notify_standin.py --write-stubs <bin> --log <jsonl>
-      writes executable `osascript`, `notify-send` and `claude` stubs; the first two append {"argv": [...]} to the log.
+      writes executable `osascript`, `notify-send`, `powershell.exe` and `claude` stubs; the first three append
+      {"argv": [...]} to the log. Those three are /bin/sh scripts that use builtins only: starting a Python interpreter
+      could outlast the notifier's timeout on a loaded machine. With <bin> first on PATH no send reaches the machine's
+      own powershell.exe: on Windows the stub is found first and cannot start, so the send fails and no toast shows.
       The `claude` stub is a headless fleet worker: its first run claims and inits a task in the repo it runs in, writes
       a sample esc-1.md and runs `tempo_state.py wait` on it, then exits (the fleet shows WAITING); a later run
       clears the wait and exits at once without finishing the task (the fleet marks it STALLED: the session ended;
@@ -20,6 +23,7 @@ header is logged as `Bearer <redacted>` and the form fields token and user as `<
 import argparse
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -164,13 +168,41 @@ def real_tool(name):
     return None if b"tempo-standin" in head else path
 
 
+# Builtins only. The record is the line json.dumps(..., ensure_ascii=False) would write, for the characters a message
+# can hold: backslash, quote, tab, CR and newline are escaped, everything else is written as it is.
+BANNER_STUB = r'''#!/bin/sh
+@MARKER@
+esc() {
+  out=
+  while case $s in *"$1"*) true ;; *) false ;; esac; do
+    out=$out${s%%"$1"*}$2
+    s=${s#*"$1"}
+  done
+  s=$out$s
+}
+line='{"argv": ["@NAME@"'
+for s do
+  esc '\' '\\'
+  esc '"' '\"'
+  esc '@TAB@' '\t'
+  esc '@CR@' '\r'
+  esc '@LF@' '\n'
+  line="$line, \"$s\""
+done
+printf '%s\n' "$line]}" >> @LOG@
+'''
+
+
 def write_stubs(bindir, log):
     os.makedirs(bindir, exist_ok=True)
-    for name in ("osascript", "notify-send"):
+    for name in ("osascript", "notify-send", "powershell.exe"):
         p = os.path.join(bindir, name)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(f"#!{sys.executable}\n{MARKER}\nimport json, sys\n"
-                    f"open({log!r}, 'a').write(json.dumps({{'argv': [{name!r}] + sys.argv[1:]}}) + '\\n')\n")
+        script = BANNER_STUB
+        for key, value in (("MARKER", MARKER), ("NAME", name), ("TAB", "\t"), ("CR", "\r"), ("LF", "\n"),
+                           ("LOG", shlex.quote(str(log)))):  # LOG last: a path is not to be replaced in
+            script = script.replace(f"@{key}@", value)
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(script)
         os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 

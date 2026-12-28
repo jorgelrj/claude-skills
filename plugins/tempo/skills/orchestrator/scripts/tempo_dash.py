@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """TEMPO dashboard: a local, read-only web page of the TEMPO tasks on this machine.
 
-It reads each task folder: state.json, events.jsonl (the history tempo_state.py and
-tempo_run.py append), procs.json and the documents. It writes nothing there. A task from
-before 0.22.0 has no events.jsonl and shows only the agents still in flight. The server
+It reads each task's state, events (the history tempo_state.py and tempo_run.py add) and
+process rows from the store, and the documents of its folder. It writes nothing there. A task from
+before 0.22.0 has no events and shows only the agents still in flight. The server
 listens on 127.0.0.1 only and answers GET only. The one outside call is gh, read-only, when /api/prs or `prs`
 asks for the open PRs (their last look is kept in <cache>/pr-live.json). A process row never carries its command
 line (it can hold passwords), and the files that repeat it (procs.json, procs.log, procs/) are never served.
@@ -11,7 +11,7 @@ line (it can hold passwords), and the files that repeat it (procs.json, procs.lo
 Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ...]
   list     [--json] [--hours N] [--lite] [--only-roots]
            the same tasks in the terminal, no server: NEEDS YOU, RUNNING and DONE, a
-           workspace's children under their parent, then one UNREADABLE line per task folder whose state.json cannot
+           workspace's children under their parent, then one UNREADABLE line per task folder whose state cannot
            be read. --json prints the body of /api/tasks. --lite leaves out what costs a scan (agent models, files,
            processes): the in-Claude panel polls with it. --hours as /api/tasks (24; 0: all).
            --only-roots lists only the --root folders' tasks (and their children), not every registered one.
@@ -20,7 +20,14 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
   campaigns [--json] [--hours N]           the /tempo:campaign campaigns, live or ended in the last N hours (24; 0: all):
            the lines of `tempo_campaign.py status`, or with --json the body of /api/campaigns. It reads only the campaign
            registry.
-  start    start the server detached from this shell, or find the one already running.
+  waiting  [--json]                        everything that waits on a person now, over every session, fleet and campaign
+           of this machine: one `WAITS:` line each with where, for how long, from whom, what, and the command that
+           answers it; `WAITS: nothing waits on you` when there is none. Questions, gates and merges, workers that are blocked,
+           stalled or lost their supervisor, sessions that ended in the middle of a task, answers a worker did not
+           take. A task that ended with something left is in `list`. What cannot be read is an UNREADABLE line, never
+           "nothing". It reads only the store and the question files. `list --json` carries the same as `waiting`.
+  start    start the server detached from this shell, or find the one already running. A server of another plugin
+           version or script path is stopped first.
            Prints DASH: http://127.0.0.1:<port>/. Log: <cache>/dash.log, record: <cache>/dash.json
            (<cache> is $TEMPO_CACHE or ~/.cache/tempo). Exit 1 when the port is taken by something else.
   stop     stop the recorded server
@@ -32,7 +39,7 @@ Usage: tempo_dash.py <command> [--port N] [--root DIR ...] [--allow-host NAME ..
 Endpoints:
   /                          dashboard.html, the file next to this script
   /api/tasks[?hours=N]       tasks RUNNING or WAITING-ON-JORGE, or with a PR not recorded MERGED or CLOSED, or changed in
-                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state.json could not be
+                             the last N hours (24; 0: all); and `unreadable`, the task folders whose state could not be
                              read. Each task carries `section` (needs, running, done), `reason`, `issues`, `criteria`
                              (met x of y in the latest QA report's §3) and `pr_live` (the cached GitHub look, never a new one)
   /api/prs                   the open PRs in merge order with their live state: gh runs only for this request, only for
@@ -61,18 +68,27 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_state  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RECORD = tempo_procs.HOME_CACHE / "dash.json"
+SCRIPT = str(HERE / "tempo_dash.py")  # with VERSION, what tells this server from another install's
+try:
+    VERSION = str(json.loads((HERE.parents[2] / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"])
+except (OSError, ValueError, KeyError):
+    VERSION = ""
 SUFFIXES = (".md", ".txt", ".log", ".json", ".jsonl", ".diff")
 LIVE = ("RUNNING", "WAITING-ON-JORGE")
 # Where the templates state a verdict: the line under "## N Result" (findings, integration, qa),
 # or "- Result: X" (work report, spec rules check, repro).
 VERDICT = re.compile(r"^## \d+ Result\s*\n[-\s]*([A-Z]+(?: [A-Z]+)*)|^- Result:\s*([A-Z]+(?: [A-Z]+)*)", re.M)
 META, MODELS, SCANNED = {}, {}, [0.0]  # agent id -> metadata file, agent id -> model, time of the last scan
-OWNED = [0.0, set(), set()]  # time of the last look, folders of live sessions, folders any session registered
+OWNED = [0.0, {}, set()]  # time of the last process listing, that listing, the (pid, start) it was taken for
 CRITERION = re.compile(r"^- \[?((?:AC|DW)-[\w.-]+?)\]?:?\s+(PASS|FAIL|BLOCKED|STAGE|NOT BUILT)\b", re.M)
 QA_REPORT = re.compile(r"^qa(?:-joint)?-r(\d+)\.md$")
 CLOSED = ("MERGED", "CLOSED")
@@ -97,30 +113,8 @@ def text(p, root=None, tail=False, cap=512 * 1024):
 
 
 def load_state(d):
-    for again in (True, False):
-        try:
-            return json.loads(text(d / "state.json", d))
-        except ValueError:  # read mid-write: plugin versions before 0.22.0 did not write it atomically
-            if again:
-                time.sleep(0.05)
-        except OSError:
-            break
-    return None
-
-
-def events(d):
-    """The parsed lines of events.jsonl, or None when the task has none."""
-    try:
-        lines = text(d / "events.jsonl", d, tail=True, cap=8 << 20).splitlines()
-    except OSError:
-        return None
-    out = []
-    for line in lines:
-        try:
-            out.append(json.loads(line))
-        except ValueError:
-            continue  # a line still being written
-    return [e for e in out if isinstance(e, dict)]
+    """The state of the task in `d`, or None when it has none. StoreError when there is one that cannot be read."""
+    return tempo_state.read(d)
 
 
 HIDDEN = ("procs.json", "procs.log", "procs")  # the ledger, the teardown log, the service logs: all hold command lines
@@ -154,20 +148,22 @@ def inside(d, rel):
 
 
 def owned():
-    """Task folders whose Claude Code session is alive, and those any session registered. A resumed task
-    has a new session, so the pid in .claim says nothing. One process listing every 10 s."""
-    if time.time() - OWNED[0] > 10:
-        table, live, known = tempo_procs.snapshot(), set(), set()
-        for f in (tempo_procs.SESSIONS.glob("*.json") if tempo_procs.SESSIONS.exists() else []):
-            try:
-                dirs = {str(x) for x in json.loads(f.read_text(encoding="utf-8"))}
-            except (OSError, ValueError, TypeError):
-                continue
-            known |= dirs
-            if f.stem.isdigit() and tempo_procs.is_claude(int(f.stem), table):
-                live |= dirs
-        OWNED[:] = [time.time(), live, known]
-    return OWNED[1], OWNED[2]
+    """({task folder: the pids of the live Claude sessions that registered it}, the folders any session registered).
+    A resumed task has a new session, so the one that claimed it says nothing. The sessions are read at each call; the
+    processes are listed once every 10 s, and again for a session that registered since."""
+    sessions = tempo_state.sessions(ended=True)  # an ended one still says that its task had a session
+    seen = {(x["pid"], x["start"]) for x in sessions if not x["ended"]}
+    if time.time() - OWNED[0] > 10 or not seen <= OWNED[2]:
+        OWNED[:] = [time.time(), tempo_procs.snapshot(), seen]
+    table, live, known = OWNED[1], {}, set()
+    for session in sessions:
+        dirs, pid = set(session["dirs"]), session["pid"]
+        known |= dirs
+        if not session["ended"] and tempo_procs.is_claude(pid, table) \
+                and tempo_procs.alive(pid, session["start"], table):
+            for d in dirs:
+                live.setdefault(d, set()).add(pid)
+    return live, known
 
 
 def model(aid):
@@ -231,7 +227,7 @@ def procs(d):
     return [{"label": r.get("label"), "pid": r.get("pid"),
              "alive": not r.get("stopped") and tempo_procs.alive(r.get("pid")),
              "started": r.get("started_at"), "stopped": r.get("stopped"), "log": r.get("log")}
-            for r in tempo_procs.load_ledger(d)]
+            for r in tempo_state.procs(d)]
 
 
 def results(d):
@@ -413,23 +409,24 @@ def review_debt(st):
     return owed
 
 
-def task(d, st, mtime, lite=False, cache=None):
-    evs = events(d)
+def task(d, st, mtime, lite=False, cache=None, owned_=None):
+    evs = tempo_state.events(d)
     w = st.get("waiting")
     wf = (inside(d, w) or inside(d, Path(w).name)) if w else None  # a bare name, or a path that ends in it
     try:
         qa = [x for x in text(d / "qa/progress.md", d, tail=True, cap=65536).splitlines() if x.strip()]
     except OSError:
         qa = []
-    live_, known = owned()
-    alive = True if str(d) in live_ else False if str(d) in known or (d / ".claim").exists() else None
+    live_, known = owned() if owned_ is None else owned_
+    owners = sorted(live_.get(str(d), ()))
+    alive = True if owners else False if str(d) in known else None
     cache = live_cache() if cache is None else cache
     looks = {e["url"]: cache[e["url"]] for e in open_prs(st) if isinstance(cache.get(e["url"]), dict)}
     crit = criteria(d)
     debt = review_debt(st)
     section, reason, issues = judge(st, alive, crit, looks, debt)
     out = {"tag": tempo_procs.tag(d), "task": d.name, "dir": str(d), "checkout": d.parent.parent.name,
-           "mtime": mtime, "alive": alive, "state": st,
+           "mtime": mtime, "alive": alive, "owners": owners, "state": st,
            "agents": agents(st, evs, lite), "runs": runs(evs), "procs": [] if lite else procs(d),
            "waiting_text": "\n".join(text(wf).splitlines()[:30]) if wf else None,
            "qa_progress": qa[-1] if qa else None, "results": results(d), "files": [] if lite else files(d),
@@ -441,28 +438,39 @@ def task(d, st, mtime, lite=False, cache=None):
 
 
 def tasks(roots, hours, lite=False, unreadable=None, registered=True):
-    """The tasks to show. A folder whose state.json exists but cannot be read goes to `unreadable` (a list the caller
+    """The tasks to show. A folder whose state exists but cannot be read goes to `unreadable` (a list the caller
     passes) as {dir, why}, never into the list and never breaking it. registered=False leaves out the machine's
     registry: only the roots' tasks (and their children)."""
+    tempo_state.require_import()  # before any folder: its error would else count as that folder's
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
-    out, bad, cache = {}, {}, live_cache()
+    known = {}  # every state in one read of the store: a read per folder is several times slower
+    if registered:
+        try:
+            known = {str(folder.resolve()): st for folder, st in tempo_state.tasks()}
+        except (tempo_state.StoreError, OSError):  # each folder then says why it cannot be read
+            pass
+    out, bad, cache, sessions = {}, {}, live_cache(), None
     while queue:
         c, forced = queue.pop(0)
         try:  # one broken folder never breaks the list
             d = Path(c).resolve()
             if str(d) in out or str(d) in bad:
                 continue
-            st = load_state(d)
-            if st is None or not isinstance(st, dict):
-                if (d / "state.json").exists():
-                    bad[str(d)] = "state.json cannot be read as JSON" if st is None else "state.json is not an object"
+            try:
+                st = known[str(d)] if str(d) in known else load_state(d)
+            except tempo_state.StoreError as e:
+                bad[str(d)] = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else str(e)
                 continue
-            mtime = (d / "state.json").stat().st_mtime
+            if st is None:
+                continue
+            mtime = st.written
             if forced or not hours or st.get("status") in LIVE or still_open(st, cache) or time.time() - mtime < hours * 3600:
-                out[str(d)] = task(d, st, mtime, lite, cache)
-                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values() if isinstance(ch, dict) and ch.get("folder")]
+                sessions = sessions or owned()  # asked here, so a failed process listing is this task's error
+                out[str(d)] = task(d, st, mtime, lite, cache, sessions)
+                queue += [(ch["folder"], True) for ch in (st.get("children") or {}).values()
+                          if isinstance(ch, dict) and ch.get("folder") and not tempo_state.archived(ch["folder"])]
         except Exception as e:
             bad.setdefault(str(Path(c)), f"{type(e).__name__}: {e}")
             continue
@@ -523,7 +531,8 @@ def merge_order(found, cache=None):
 
 def prs_body(roots, hours=24):
     """The body of /api/prs and `prs --json`: the open PRs in merge order, each with its look (gh at most every 120 s)."""
-    rows = merge_order(tasks(roots, hours, lite=True))
+    bad = []
+    rows = merge_order(tasks(roots, hours, lite=True, unreadable=bad))
     looks, now = live([(r["url"], r["checkout"] if r["checkout"] else None) for r in rows]), time.time()
     for r in rows:
         look = looks.get(r["url"]) or {}
@@ -531,15 +540,183 @@ def prs_body(roots, hours=24):
         r["unverified"], r["trouble"] = unverified(look, now), pr_trouble(look)
     asked = len(rows)
     answered = sum(1 for r in rows if r["live"] and not r["live"].get("error"))
-    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered, "prs": rows}
+    skipped = [u for u in bad if u["why"].startswith("NOT IMPORTED: ")]
+    return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "asked": asked, "answered": answered,
+            "prs": rows, **({"unreadable": skipped} if skipped else {})}
 
 
 def tasks_body(roots, hours, lite=False, registered=True):
-    """The body of /api/tasks and `list --json`."""
+    """The body of /api/tasks and `list --json`. `waiting` (waiting_body) is left out of a list of some roots only."""
     bad = []
     found = tasks(roots, hours, lite, bad, registered)
     return {"now": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "host": socket.gethostname(),
-            "tasks": found, "unreadable": bad}
+            "tasks": found, "unreadable": bad, **({"waiting": waiting_body(found, bad)} if registered else {})}
+
+
+def asks(d, st):
+    """(what, from whom, the file, since) of a task that waits: since in seconds since the epoch, or None."""
+    import tempo_fleet
+    import tempo_notify
+    since = tempo_notify.parse_ts(st.get("waiting_since")) or tempo_notify.event_start(d, st)
+    since = since.timestamp() if since else None
+    f = str(st.get("waiting") or "")
+    file = str(Path(d) / f) if f else None
+    refused = f" (answer not taken: {st['refused']})" if st.get("refused") else ""
+    if Path(f).name == "pr.md" and st.get("stage") == "CI-WAIT":
+        url = tempo_fleet.wait_pr(st) or "(see pr.md)"
+        if tempo_notify.review_wait(st):
+            return f"PR {url} waits on a re-review", "a reviewer", None, since
+        return f"PR {url} waits on a merge or an approval", "you or a reviewer", None, since
+    said = " ".join(tempo_notify.parts(d, st)["question"].split())
+    return f"question at {st.get('stage')}" + (f": {tempo_notify.cut(said, 140)}" if said else "") + refused, "you", file, since
+
+
+def waiting_body(found, unread=()):
+    """What waits on a person now: {"items", "unreadable"}, questions first, then the longest wait first. `found`: the
+    rows of tasks(), `unread`: the folders it could not read. Each wait is listed once, by the campaign that has it,
+    else its fleet worker, else its task. It writes nothing; a part that cannot be read is an `unreadable` {where, why}."""
+    items, bad = [], [{"where": u["dir"], "why": u["why"]} for u in unread]
+    by_dir = {t["dir"]: t for t in found}
+    done, keys = set(), set()  # the task folders and fleet keys that were judged
+
+    def real(d):
+        return str(Path(d).resolve()) if d else None
+
+    def state(d):
+        if d in by_dir:
+            return by_dir[d]["state"]
+        try:
+            return load_state(d) if d else None
+        except tempo_state.StoreError as e:
+            if d not in [b["where"] for b in bad]:
+                bad.append({"where": d, "why": str(e)})
+
+    def add(kind, where, what, answer, folder, who="you", file=None, since=None):
+        items.append({"kind": kind, "where": where, "what": tempo_state.shown(" ".join(str(what).split())), "from": who, "file": file, "since": since,
+                      "answer": answer, "in": folder})
+
+    def campaigns():
+        import tempo_campaign
+        import tempo_fleet
+        lost = []
+        needs, taken = tempo_campaign.person_waits(unreadable=lost)
+        bad.extend({"where": f"campaign {cid}", "why": str(why)} for cid, why in lost)
+        done.update(real(d) for d in taken)
+        for nd in needs:
+            d = real(nd["task_dir"])
+            what, who, file, since = nd["text"], "you", nd["question"], nd["ended"]
+            fill = nd["actions"][0]["fill"] if nd["actions"] else ""
+            st = state(d)
+            if st and st.get("status") == "WAITING-ON-JORGE" and nd["kind"] in ("question", "gate-pr", "merge"):
+                asked, who, _, since = asks(d, st)
+                what = asked if nd["kind"] == "question" else what
+            elif nd["kind"] in ("blocked", "stalled", "orphaned"):
+                worker = tempo_fleet.load(nd["key"])
+                since = tempo_fleet.quiet_since(worker) if worker else None
+            if nd["not_taken"] and "not taken" not in what:
+                what += f" ({nd['not_taken']})"
+            add(nd["kind"], f"campaign {nd['campaign']}" + (f"/{nd['node']}" if nd["node"] else ""), what,
+                (fill.strip().replace("--max-usd  --max-hours", "--max-usd <usd> --max-hours <h>")
+                 + (" <answer>" if " answer " in fill else "")), nd["repo"], who, file, since)
+            if d:
+                done.add(d)
+            if nd["key"]:
+                keys.add(nd["key"])
+
+    def fleet():
+        import tempo_fleet
+        import tempo_notify
+        lost = []
+        recs = tempo_fleet.records(lost)
+        bad.extend({"where": f"fleet {key}", "why": str(why)} for key, why in lost)
+        for rec in recs:
+            key, status = rec["key"], tempo_fleet.shown_status(rec)
+            d = real(rec.get("task_dir")) or next(
+                (t["dir"] for t in found if t["state"].get("fleet") == key and not t["state"].get("parent")
+                 and t["mtime"] >= rec["created"] - 1), None)
+            if status in tempo_fleet.ENDED or d in done or key in keys:
+                continue
+            st = state(d)
+            if d:
+                done.add(d)  # its own supervisor watches it: no session of its own is no news
+            quiet = tempo_fleet.quiet_since(rec)
+            if status == "ORPHANED":
+                add("orphaned", f"fleet {key}", "its supervisor died; nothing watches the worker", "/tempo:fleet repair",
+                    rec["repo"], since=quiet)
+            elif status in ("BLOCKED", "STALLED"):
+                add(status.lower(), f"fleet {key}", f"{status}: {rec.get('reason') or 'the session went quiet'}",
+                    f"/tempo:fleet resume {key}", rec["repo"], since=quiet)
+            elif tempo_fleet.answer_hold(rec, st):
+                continue  # your answer is on its way
+            else:
+                own = st and st.get("status") == "WAITING-ON-JORGE"
+                open_ = [(d, st)] if own else tempo_fleet.child_waits(st) if st else []
+                for folder, cs in open_:
+                    if tempo_notify.stacked_merge_wait(folder, cs):
+                        continue  # its campaign merges it
+                    what, who, file, since = asks(folder, cs)
+                    if rec.get("not_taken") and "not taken" not in what:
+                        what += f" ({rec['not_taken']})"
+                    verb = "answer" if status in ("WAITING", "RUNNING") and who == "you" else "resume"
+                    add("question" if who == "you" else "merge", f"fleet {key}", what,
+                        f"/tempo:fleet {verb} {key}" + (" <answer>" if who == "you" and not rec.get("paused_from") else ""), rec["repo"], who, file, since)
+                if status == "WAITING" and not open_:
+                    add("question", f"fleet {key}", rec.get("reason") or "a question", f"/tempo:fleet answer {key} <answer>",
+                        rec["repo"], since=quiet)
+
+    def sessions():
+        import tempo_notify
+        up = {}
+        for t in found:
+            for ch in (t["state"].get("children") or {}).values():
+                if isinstance(ch, dict) and ch.get("folder"):
+                    up[real(ch["folder"])] = t["dir"]
+        gone = {t["dir"] for t in found if t["alive"] is False and t["state"].get("status") == "RUNNING"
+                and t["state"].get("stage") != "DONE"}
+        waits = {t["dir"] for t in found if t["state"].get("status") == "WAITING-ON-JORGE"}
+        for t in found:
+            d, st, top, above = t["dir"], t["state"], t["dir"], set()
+            # a child is answered through its parent, but not through a dropped one
+            while (top in up and up[top] in by_dir and up[top] not in above
+                   and by_dir[up[top]]["state"].get("status") != "DROPPED"):
+                top = up[top]
+                above.add(top)
+            if d in done or above & done or d not in gone | waits or above & (waits if d in waits else waits | gone):
+                continue
+            where, folder = f"{t['checkout']}/{t['task']}", str(Path(top).parent.parent)
+            resume = f"/tempo:resume {Path(top).name}"
+            if d in gone:
+                add("gone", where, f"its session ended at {st.get('stage')}: resume or drop it", resume, folder, since=t["mtime"])
+            elif not tempo_notify.stacked_merge_wait(d, st):
+                what, who, file, since = asks(d, st)
+                add("question" if who == "you" else "merge", where, what, resume + (" <answer>" if who == "you" else ""),
+                    folder, who, file, since)
+
+    for name, part in (("campaigns", campaigns), ("fleet", fleet), ("tasks", sessions)):
+        try:
+            part()
+        except Exception as e:  # noqa: BLE001 - one part that fails never hides the others
+            bad.append({"where": name, "why": f"{type(e).__name__}: {e}"})
+    items.sort(key=lambda i: (i["kind"] not in ("question", "gate-pr", "blocked"), i["since"] or time.time()))
+    return {"items": items, "unreadable": bad}
+
+
+def waiting_lines(body, now=None):
+    now = time.time() if now is None else now
+    out = []
+    for i in body["items"]:
+        age = "?" if i["since"] is None else short_age(now - i["since"])
+        out.append("  ".join(x for x in (
+            f"WAITS: {i['where']}", age, f"from {i['from']}", i["what"], i["file"],
+            f"answer: {i['answer']}  (in {i['in']})" if i["answer"] else "answer: nothing to run here") if x))
+    if not out:
+        out = ["WAITS: unknown, not everything could be read" if body["unreadable"] else "WAITS: nothing waits on you"]
+    return out + [f"UNREADABLE: {u['where']}  ({u['why']})" for u in body["unreadable"]]
+
+
+def short_age(seconds):
+    m = max(0, int(seconds // 60))
+    return f"{m}m" if m < 60 else f"{m // 60}h {m % 60}m" if m < 1440 else f"{m // 1440}d {m % 1440 // 60}h"
 
 
 CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
@@ -547,8 +724,10 @@ CAMPAIGN_SCRIPT = HERE / "tempo_campaign.py"
 
 def campaigns_body(hours=24):
     """The body of /api/campaigns and `campaigns --json`: tempo_campaign.status_body, which reads only its registry.
-    A missing or broken tempo_campaign gives no campaign and the reason, never an exception."""
+    A missing or broken tempo_campaign gives no campaign and the reason, never an exception; records that are not
+    imported are such a reason, never an empty list."""
     try:
+        tempo_state.require_import("tasks", "fleet", "campaign")
         import tempo_campaign
         return tempo_campaign.status_body(hours=hours)
     except Exception as e:  # noqa: BLE001 - the page and the panel must keep their task view
@@ -560,6 +739,7 @@ def campaigns_text(hours=24):
     if not CAMPAIGN_SCRIPT.is_file():
         return "CAMPAIGN: none (tempo_campaign.py is missing)", 0
     r = subprocess.run([sys.executable, str(CAMPAIGN_SCRIPT), "status", "--hours", f"{hours:g}"], capture_output=True,
+                       env={**os.environ, "TEMPO_NO_IMPORT": "1"},
                        text=True, stdin=subprocess.DEVNULL)
     return (r.stdout + r.stderr).rstrip("\n"), r.returncode
 
@@ -606,7 +786,8 @@ def list_lines(body):
                 out += line(t, "  ")
     if not found:
         out.append("TASKS: none")
-    out += [f"UNREADABLE: {u['dir']}  ({u['why']})" for u in body.get("unreadable") or []]
+    out += [u["why"] if u["why"].startswith("NOT IMPORTED: ") else f"UNREADABLE: {u['dir']}  ({u['why']})"
+            for u in body.get("unreadable") or []]
     return out
 
 
@@ -621,6 +802,7 @@ def prs_lines(body):
                    + (f"  needs: {', '.join(r['trouble'])}" if r["trouble"] else "")
                    + ("  (recorded OPEN: /tempo:cleanup records it)" if lv.get("state") in CLOSED and not lv.get("error") else "")
                    + (f"  UNVERIFIED ({lv['error']})" if lv.get("error") else "  UNVERIFIED" if r["unverified"] else ""))
+    out += [u["why"] for u in body.get("unreadable") or []]
     return out + [f"PRS: {body['asked']} open, {body['answered']} answered by GitHub"]
 
 
@@ -694,20 +876,65 @@ def answers(port):
         return False
 
 
+# A Python, then this script; the group holds the text after its name. A path may hold blanks.
+SERVER = re.compile(r"""(?:^|[\s\\/"'])(?:python|pypy)[\w.]*["']?\s(?:.*?[\s\\/"'])?tempo_dash\.py["']?(?=\s|$)(.*)""",
+                    re.I | re.S)
+# That text is matched as printed, never split: the printed line has lost the borders of its words.
+SERVE = re.compile(r"""\s*["']?(?:-.*?\s["']?)?serve["']?(?=\s|$)""", re.S)
+PORT = re.compile(r"""(?:^|\s)["']?--p(?:o(?:rt?)?)?(?:=|["']?\s+)["']?(\d+)["']?(?=\s|$)""")
+
+
+def serving(rec):
+    """True when the recorded pid runs this script's `serve` on the recorded port, in this or an older version, in any
+    form of the command. A pid may have been reused, and a command that only names the file is no server."""
+    pid, port = int(rec["pid"]), int(rec["port"])
+    cmd = (tempo_procs.snapshot().get(pid) or {}).get("command", "") if tempo_os.WINDOWS else \
+        subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, encoding="utf-8",
+                       errors="replace").stdout
+    found = SERVER.search(cmd)
+    if not found or not SERVE.match(found.group(1)):
+        return False
+    ports = [int(p) for p in PORT.findall(found.group(1))]
+    return port in ports if ports else port == 4310
+
+
 def recorded():
-    """dash.json, when its pid still is a dashboard server (the pid may have been reused); else None."""
+    """dash.json, when its pid is a dashboard server (serving) and its port answers; else None. Only such a process is
+    ever signalled."""
     try:
         rec = json.loads(RECORD.read_text(encoding="utf-8"))
-        cmd = (tempo_procs.snapshot().get(int(rec["pid"])) or {}).get("command", "") if tempo_os.WINDOWS else \
-            subprocess.run(["ps", "-o", "command=", "-p", str(int(rec["pid"]))], capture_output=True, text=True).stdout
-        return rec if "tempo_dash.py" in cmd and int(rec["port"]) else None
-    except (OSError, ValueError, KeyError, TypeError):
+        return rec if serving(rec) and answers(int(rec["port"])) else None
+    except (OSError, OverflowError, ValueError, KeyError, TypeError):
         return None
+
+
+def own(rec):
+    return rec.get("script") == SCRIPT and rec.get("version") == VERSION
+
+
+def replace_server(rec):
+    """Stop the recorded server of another plugin version or script path, and wait until its port is free."""
+    for force in (False, True):
+        if force and not serving(rec):  # it ended and another program holds the port, or the pid is another's now
+            break
+        tempo_os.kill(rec["pid"], force=force)
+        for _ in range(50):
+            if not answers(rec["port"]):
+                break
+            time.sleep(0.1)
+        if not answers(rec["port"]):
+            break
+    RECORD.unlink(missing_ok=True)
 
 
 def start(port, roots, hosts=()):
     rec = recorded()
-    if rec and answers(rec["port"]):
+    if not rec:
+        RECORD.unlink(missing_ok=True)  # it names no server
+    elif not own(rec):
+        replace_server(rec)  # one that stays on this port is reported as any other holder of it
+        rec = None
+    if rec:
         print(url(rec["port"]))
         return 0
     if answers(port):
@@ -715,8 +942,8 @@ def start(port, roots, hosts=()):
         return 1
     RECORD.parent.mkdir(parents=True, exist_ok=True)
     # No TEMPO_TAG, TEMPO_OWNER, TEMPO_SVC or TEMPO_RUN: the server is no task's process, so no teardown or
-    # SessionEnd hook stops it. TEMPO_CACHE stays, so it reads the registry this command wrote its record to.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_") or k == "TEMPO_CACHE"}
+    # SessionEnd hook stops it. The variables of the store stay, so it reads the store this command reads.
+    env = tempo_procs.child_env()
     roots = [str(Path(r).resolve()) for r in roots]
     args = [sys.executable, os.path.abspath(__file__), "serve", "--port", str(port)] + (["--root"] + roots if roots else []) + \
         [x for h in hosts for x in ("--allow-host", h)]
@@ -725,7 +952,7 @@ def start(port, roots, hosts=()):
     end = time.monotonic() + 10
     while time.monotonic() < end:
         rec = recorded()  # written by the server that got the port: ours, or a start that ran at the same moment
-        if rec and answers(rec["port"]):
+        if rec and own(rec):
             print(url(rec["port"]))
             return 0
         if p.poll() is not None and not answers(port):
@@ -740,11 +967,11 @@ def start(port, roots, hosts=()):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="tempo_dash.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs", "campaigns"])
+    p.add_argument("cmd", choices=["start", "stop", "status", "serve", "list", "prs", "campaigns", "waiting"])
     p.add_argument("--port", type=int, default=4310)
     p.add_argument("--root", nargs="+", action="extend", default=[])
     p.add_argument("--allow-host", action="append", default=[])
-    p.add_argument("--json", action="store_true", help="list, prs, campaigns: print JSON")
+    p.add_argument("--json", action="store_true", help="list, prs, campaigns, waiting: print JSON")
     p.add_argument("--hours", type=float, default=24,
                    help="list, prs: also tasks changed in the last N hours (0: all); campaigns: ended in the last N hours "
                         "(0: all)")
@@ -755,15 +982,33 @@ def main(argv=None):
     if a.only_roots and not a.root:
         sys.exit("tempo_dash: --only-roots needs --root")
     if a.cmd == "campaigns":
-        if a.json:
-            print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
+        def show():
+            tempo_state.require_import("tasks", "fleet", "campaign")  # before any line: exit 4, never an empty list
+            if a.json:
+                print(json.dumps(campaigns_body(a.hours), ensure_ascii=False))
+                return 0
+            out, code = campaigns_text(a.hours)
+            print(out)
+            return code
+        return tempo_state.not_imported_exit(show)
+    if a.cmd == "waiting":
+        def show_waiting():
+            tempo_state.require_import("tasks", "fleet", "campaign")
+            bad = []
+            body = waiting_body(tasks([str(Path(r).resolve()) for r in a.root], a.hours, lite=True, unreadable=bad), bad)
+            print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(waiting_lines(body)))
             return 0
-        out, code = campaigns_text(a.hours)
-        print(out)
-        return code
+        return tempo_state.not_imported_exit(show_waiting)
     if a.cmd in ("list", "prs"):
         roots = [str(Path(r).resolve()) for r in a.root]
-        body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        try:
+            body = tasks_body(roots, a.hours, a.lite, not a.only_roots) if a.cmd == "list" else prs_body(roots, a.hours)
+        except tempo_state.NotImported as e:
+            print(f"NOT IMPORTED: {e}", file=sys.stderr)
+            return 4
+        except tempo_state.StoreError as e:  # never an empty list
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 5
         print(json.dumps(body, ensure_ascii=False) if a.json else "\n".join(list_lines(body) if a.cmd == "list" else prs_lines(body)))
         return 0
     if a.cmd == "start":
@@ -775,7 +1020,8 @@ def main(argv=None):
             sys.exit(f"tempo_dash: cannot listen on 127.0.0.1:{a.port}: {e}")
         if a.port:  # port 0 is a test or a one-off look: it never replaces the recorded server
             RECORD.parent.mkdir(parents=True, exist_ok=True)
-            RECORD.write_text(json.dumps({"pid": os.getpid(), "port": a.port, "roots": srv.roots}), encoding="utf-8")
+            RECORD.write_text(json.dumps({"pid": os.getpid(), "port": a.port, "roots": srv.roots, "script": SCRIPT,
+                                          "version": VERSION}), encoding="utf-8")
         print(url(srv.server_address[1]), flush=True)
         try:
             srv.serve_forever()
@@ -788,7 +1034,9 @@ def main(argv=None):
         RECORD.unlink(missing_ok=True)
         print("DASH: stopped")
     else:
-        print(url(rec["port"]) if rec and answers(rec["port"]) else "DASH: not running")
+        if a.cmd == "stop":
+            RECORD.unlink(missing_ok=True)  # it names no server: nothing is signalled
+        print(url(rec["port"]) if rec else "DASH: not running")
     return 0
 
 

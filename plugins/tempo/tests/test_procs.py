@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,12 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import tempo_os  # noqa: E402
 import tempo_procs  # noqa: E402
+import tempo_python  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tempo_state  # noqa: E402
+import state_seed  # noqa: E402
 
 
 def proc(pid, ppid, command, env=""):
@@ -41,6 +47,41 @@ class Owner(unittest.TestCase):
             self.assertEqual(tempo_procs.find_owner(table, 70), 0)
 
 
+class StartTable(unittest.TestCase):
+    def test_its_tokens_are_the_snapshots(self):
+        other = subprocess.Popen([sys.executable, "-c", "pass"])
+        other.wait()
+        table = tempo_procs.start_table([os.getpid(), other.pid])
+        self.assertEqual(list(table), [os.getpid()])
+        self.assertEqual(table[os.getpid()]["start"], tempo_procs.snapshot()[os.getpid()]["start"])
+
+
+@unittest.skipIf(os.name == "nt", "ps and TZ")
+class StartToken(unittest.TestCase):
+    ZONES = ({"TZ": "UTC", "LC_ALL": "C"}, {"TZ": "Asia/Tokyo", "LC_ALL": "de_DE.UTF-8"})
+
+    def tokens(self, env):
+        with mock.patch.dict(os.environ, env):
+            me = os.getpid()
+            return tempo_procs.start_table([me])[me]["start"], tempo_procs.snapshot()[me]["start"]
+
+    def test_one_process_has_one_token_in_every_environment(self):
+        found = {token for env in self.ZONES for token in self.tokens(env)}
+        self.assertEqual(len(found), 1, found)
+
+    @unittest.skipIf(os.path.exists("/proc/self/stat"), "the token was never text here")
+    def test_a_process_recorded_with_the_released_token_is_still_that_process(self):
+        me = os.getpid()
+        for env in self.ZONES:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                out = subprocess.run(["ps", "-o", "lstart=", "-p", str(me)], capture_output=True, encoding="utf-8",
+                                     errors="replace").stdout
+                recorded = " ".join(out.split())  # as the released snapshot() wrote it to procs.json
+                for table in (tempo_procs.snapshot(), tempo_procs.start_table([me])):
+                    self.assertTrue(tempo_procs.alive(me, recorded, table))
+                    self.assertFalse(tempo_procs.alive(me, "Mon Jan 1 00:00:00 2001", table))
+
+
 class Cfg(unittest.TestCase):
     def test_cfg_runs_the_config_script_with_uv_or_this_python(self):
         done = mock.Mock(stdout="{}")
@@ -53,71 +94,140 @@ class Cfg(unittest.TestCase):
         self.assertTrue(tempo_procs.CONFIG.is_file())
 
 
+class ConfigPython(unittest.TestCase):
+    """The words before tempo_config.py: uv, else the first interpreter that has PyYAML and jsonschema."""
+
+    def words(self, uv=None, has=(), first="/first/python", found="/path/python3"):
+        with mock.patch.object(shutil, "which", return_value=uv), \
+                mock.patch.object(tempo_procs.tempo_os, "which", return_value=found), \
+                mock.patch.object(tempo_python, "first", first), \
+                mock.patch.object(tempo_procs, "has_packages", lambda python, env=None: python in has):
+            return tempo_procs.config_python()
+
+    def test_uv_when_it_is_there(self):
+        self.assertEqual(self.words(uv="/bin/uv", has=(sys.executable,)), ["uv", "run", "--quiet"])
+
+    def test_the_first_of_the_three_that_has_the_packages(self):
+        self.assertEqual(self.words(has=(sys.executable, "/first/python", "/path/python3")), [sys.executable])
+        self.assertEqual(self.words(has=("/first/python", "/path/python3")), ["/first/python"])
+        self.assertEqual(self.words(has=("/path/python3",)), ["/path/python3"])
+
+    def test_this_one_when_none_has_them(self):
+        self.assertEqual(self.words(), [sys.executable])
+        self.assertEqual(self.words(first=sys.executable, found=None), [sys.executable])
+
+    @unittest.skipIf(os.name == "nt", "a shell script as the other Python")
+    def test_the_packages_are_asked_for_and_the_working_folder_supplies_none(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lacks = tmp / "python3"
+        lacks.write_text("#!/bin/sh\nexit 1\n")
+        lacks.chmod(0o755)
+        self.assertFalse(tempo_procs.has_packages(str(lacks)))
+        self.assertFalse(tempo_procs.has_packages(str(tmp / "nothing")))
+        (tmp / "yaml.py").write_text(f"open({str(tmp / 'ran')!r}, 'w').close()\n")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tmp)
+        tempo_procs.has_packages(sys.executable)
+        self.assertFalse((tmp / "ran").exists())
+
+    def test_cfg_and_tickets_use_them(self):
+        with mock.patch.object(tempo_procs, "config_python", return_value=["/the/python"]), \
+                mock.patch.object(tempo_procs.subprocess, "run", return_value=mock.Mock(stdout="")) as run, \
+                mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=OSError("no")) as spawn:
+            tempo_procs.cfg(Path("/r"), "resolve")
+            tempo_procs.tickets(Path("/r"), "unclaim", "/r/record.json")
+        self.assertEqual(run.call_args[0][0][:2], ["/the/python", str(tempo_procs.CONFIG)])
+        self.assertEqual(spawn.call_args[0][0][:2], ["/the/python", str(tempo_procs.CONFIG)])
+
+
+def task(d):
+    """The folder `d` as a task."""
+    return state_seed.seed_task(d.parent, d.name, {"status": "RUNNING"})
+
+
 class Registry(unittest.TestCase):
-    def test_reading_drops_records_of_folders_that_are_gone(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live, gone = tmp / "repo" / ".tempo" / "T-001", tmp / "repo" / ".tempo" / "T-002"
-        live.mkdir(parents=True)
-        gone.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(live)
-            tempo_procs.register(gone)
-            (tmp / "tasks" / "junk.json").write_text("not json")
-            shutil.rmtree(gone)
-            self.assertEqual(tempo_procs.registry(), {tempo_procs.tag(live): str(live.resolve())})
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
-            self.assertTrue((tmp / "tasks" / "junk.json").exists())  # unreadable: skipped, not deleted
+    """registry() and prune_registry() over the store's task list."""
 
-    def test_a_record_that_cannot_be_unlinked_is_not_registered(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        gone = tmp / "repo" / ".tempo" / "T-002"
-        gone.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(gone)
-            shutil.rmtree(gone)
-            with mock.patch.object(Path, "unlink", side_effect=PermissionError("read-only")):
-                self.assertEqual(tempo_procs.prune_registry(), [])  # not removed, so not reported
-                self.assertEqual(tempo_procs.registry(), {})
-            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp / "cache")
+        self.live, self.gone = self.tmp / "repo" / ".tempo" / "T-001", self.tmp / "repo" / ".tempo" / "T-002"
+        task(self.live)
+        task(self.gone)
 
-    def test_registry_reads_the_records_once(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live = tmp / "repo" / ".tempo" / "T-001"
-        live.mkdir(parents=True)
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            tempo_procs.register(live)
-            with mock.patch.object(tempo_procs, "_records", wraps=tempo_procs._records) as rd:
-                self.assertEqual(tempo_procs.registry(), {tempo_procs.tag(live): str(live.resolve())})
-                rd.assert_called_once()
+    def registry(self, *folders):
+        return {tempo_procs.tag(d): str(d) for d in folders}
+
+    def test_reading_leaves_out_folders_that_are_gone(self):
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone))
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live))
+
+    def test_reading_takes_no_report_away(self):
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live))
+        self.assertEqual(tempo_procs.prune_registry(), [str(self.gone)])
+
+    def test_a_folder_the_store_does_not_know_is_no_leftover(self):
+        state_seed.mark_imported(self.tmp / "cache")
+        old = self.tmp / "repo" / ".tempo" / "T-010"  # an older plugin's task: old files and no row
+        old.mkdir()
+        (old / "state.json").write_text('{"status": "RUNNING"}')
+        self.assertEqual(tempo_procs.registry(), self.registry(self.live, self.gone, old))
+        env = f"TEMPO_TAG={tempo_procs.tag(old)} TEMPO_OWNER=77"  # its session is not seen: still no leftover
+        table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", env)}
+        for kill in ([], ["--kill"]):
+            with self.subTest(kill=kill), mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                    mock.patch.object(tempo_procs, "kill_all", return_value=[]) as killed, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                tempo_procs.main(["sweep", "--all-users", *kill])
+                self.assertIn("LEFTOVER: 0 ", out.getvalue())
+                self.assertIn("IN USE: T-010 (UNKNOWN)", out.getvalue())
+                killed.assert_not_called()
 
     def test_prune_registry_reports(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        live, gone = tmp / "repo" / ".tempo" / "T-001", tmp / "repo" / ".tempo" / "T-002"
-        live.mkdir(parents=True)
-        gone.mkdir(parents=True)
-        keep = tmp / "keep.txt"
+        keep = self.tmp / "keep.txt"
         keep.write_text("x")
-        with mock.patch.object(tempo_procs, "REGISTRY", tmp / "tasks"):
-            self.assertEqual(tempo_procs.prune_registry(), [])  # no registry folder yet
-            tempo_procs.register(live)
-            tempo_procs.register(gone)
-            (tmp / "tasks" / "junk.json").write_text("not json")
-            shutil.rmtree(gone)
-            self.assertEqual(tempo_procs.prune_registry(), [str(gone.resolve())])
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(gone)}.json").exists())
-            self.assertTrue((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
-            self.assertTrue((tmp / "tasks" / "junk.json").exists())
-            self.assertTrue(live.exists() and keep.exists())
-            self.assertEqual(tempo_procs.prune_registry(), [])  # nothing left to prune
-            shutil.rmtree(live)
-            with mock.patch.object(tempo_procs, "prune_registry", wraps=tempo_procs.prune_registry) as pr:
-                self.assertEqual(tempo_procs.registry(), {})
-                pr.assert_called_once()
-            self.assertFalse((tmp / "tasks" / f"{tempo_procs.tag(live)}.json").exists())
+        self.assertEqual(tempo_procs.prune_registry(), [])
+        shutil.rmtree(self.gone)
+        self.assertEqual(tempo_procs.prune_registry(), [str(self.gone)])
+        self.assertTrue(self.live.exists() and keep.exists())
+        self.assertEqual(tempo_procs.prune_registry(), [])  # given once
+        shutil.rmtree(self.live)
+        self.assertEqual(tempo_procs.registry(), {})
+
+
+class NoTask(unittest.TestCase):
+    def test_start_and_adopt_refuse_a_folder_that_is_no_task(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
+        d = tmp / "repo" / ".tempo" / "T-009"
+        for args in (["start", "--task", str(d), "--label", "db", "--stop", "true", "--", "true"],
+                     ["adopt", "--task", str(d), "--label", "db", "--stop", "true"]):
+            with self.subTest(args[0]), mock.patch.object(tempo_procs.tempo_os, "spawn") as spawn, \
+                    contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tempo_procs.main(args), 1)
+                spawn.assert_not_called()
+                self.assertEqual(err.getvalue(), f"tempo_procs: refusing: {d.as_posix()} is no task, so nothing is started "
+                                                 "or adopted there\n")
+                self.assertFalse(d.exists())
+
+
+class HandSessions(unittest.TestCase):
+    def test_a_task_that_cannot_be_read_counts_as_open(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state_seed.use(self, tmp / "cache")
+        d = tmp / "repo" / ".tempo" / "T-001"
+        task(d)
+        state_seed.seed_session(4242, [d], start="x")
+        state_seed.break_state(d)
+        with mock.patch.object(tempo_procs, "snapshot", return_value={4242: proc(4242, 1, "claude")}):
+            self.assertEqual(tempo_procs.hand_sessions(), ["T-001"])
 
 
 class Children(unittest.TestCase):
@@ -127,26 +237,79 @@ class Children(unittest.TestCase):
         kids = {}
         for name, status in (("a", "RUNNING"), ("b", "WAITING-ON-JORGE"), ("c", "DONE")):
             (tmp / name).mkdir()
-            (tmp / name / "state.json").write_text(json.dumps({"status": status}))
+            state_seed.seed_task(tmp, name, {"status": status})
             kids[name] = {"folder": str(tmp / name)}
         (tmp / "p").mkdir()
-        (tmp / "p" / "state.json").write_text(json.dumps({"status": "WAITING-ON-JORGE", "children": kids}))
+        state_seed.seed_task(tmp, "p", {"status": "WAITING-ON-JORGE", "children": kids})
         self.assertEqual(tempo_procs.children_of(tmp / "p"), [str(tmp / n) for n in "abc"])
         self.assertEqual(tempo_procs.children_of(tmp / "p", skip_running=True), [str(tmp / n) for n in "bc"])
 
 
 class SessionEnd(unittest.TestCase):
+    def ending(self):
+        case = Ending()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def test_without_a_fixed_python_what_carries_the_mark_is_still_stopped(self):
+        case = self.ending()
+        [before] = case.rows()
+        mine = {"pid": 7, "ppid": 1, "pgid": 7, "rss_kb": 0, "uid": 0, "age_s": 0, "start": "x",
+                "command": "sleep 9", "env": "TEMPO_OWNER=4242"}
+        with mock.patch.object(tempo_python, "affected", return_value=True):  # every open of the store is refused
+            spawn = case.ended({7: mine})
+        self.assertEqual(json.loads(Path(spawn.call_args[0][0][-1]).read_text())["pids"], [7])
+        self.assertEqual(case.rows(), [before])
+
+    def test_the_row_is_marked_ended_and_stays(self):
+        case = self.ending()
+        [before] = case.rows()
+        case.ended()
+        [after] = case.rows()
+        self.assertEqual((after["uid"], after["pid"], before["ended_at"]), (before["uid"], 4242, None))
+        self.assertTrue(after["ended_at"])
+        self.assertEqual(tempo_state.sessions(), [])
+        case.ended()  # once ended, it stays as it is
+        self.assertEqual(case.rows(), [after])
+
+    def test_the_same_process_can_register_again(self):
+        case = self.ending()
+        case.ended()
+        tempo_state.register(case.task, 4242)
+        [row] = case.rows()
+        self.assertIsNone(row["ended_at"])
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(case.task)]])
+
+    def test_a_register_after_the_end_drops_the_earlier_tasks(self):
+        case = self.ending()
+        second, third = (case.task.parent / n for n in ("T-002", "T-003"))
+        task(second), task(third)
+        case.ended()
+        tempo_state.register(second, 4242)
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(second)]])
+        tempo_state.register(third, 4242)  # a session that did not end keeps what it has
+        self.assertEqual([s["dirs"] for s in tempo_state.sessions()], [[str(second), str(third)]])
+
+    def test_the_row_of_another_process_with_the_same_pid_is_left(self):
+        case = self.ending()
+        [mine] = case.rows()
+        with tempo_state._backend().write() as db:
+            tempo_state._insert(db, "sessions", {"uid": "f" * 32, "pid": 4242, "start_token": "another",
+                                                 "plugin_version": None, "level": tempo_state.LEVEL})
+        case.ended()
+        self.assertEqual({r["uid"]: bool(r["ended_at"]) for r in case.rows()}, {mine["uid"]: True, "f" * 32: False})
+
     def test_only_the_ending_session_s_rows_are_marked_stopped(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.use(self, tmp)
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "mine", "owner": 4242, "stop": "true"}, {"label": "theirs", "owner": 77, "stop": "true"}])
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
+        state_seed.seed_session(4242, [d], cache=tmp)
         table = {1: proc(1, 0, "/sbin/launchd"), 5: proc(5, 1, "sleep 9", "TEMPO_OWNER=77")}
-        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
-                mock.patch.object(tempo_procs, "snapshot", return_value=table), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "snapshot", return_value=table), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
                 mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
             self.assertEqual(tempo_procs.session_end(), 0)
         job = Path(popen.call_args[0][0][-1])
@@ -156,12 +319,303 @@ class SessionEnd(unittest.TestCase):
         self.assertFalse(job.exists())
 
 
+class Ending(unittest.TestCase):
+    """A task with the session 4242, whose session-end hook runs here."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.task = self.tmp / "repo" / ".tempo" / "T-001"
+        task(self.task)
+        state_seed.seed_session(4242, [self.task], cache=self.tmp)
+
+    def ended(self, table=None, **env):
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=table or {}), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242", **env}), \
+                mock.patch.object(tempo_procs.tempo_os, "spawn") as spawn:
+            self.assertEqual(tempo_procs.session_end(), 0)
+        return spawn
+
+    def rows(self):
+        with tempo_state._backend().read() as db:
+            return db.all("SELECT uid, pid, ended_at FROM sessions")
+
+
+class StoreEnv(Ending):
+    def test_the_reaper_keeps_the_variables_that_name_the_store(self):
+        kept = {"TEMPO_CACHE": str(self.tmp), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_CHECKOUT_STORE": "1",
+                "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+        mine = {"pid": 7, "ppid": 1, "pgid": 7, "rss_kb": 0, "uid": 0, "age_s": 0, "start": "x",
+                "command": "sleep 9", "env": "TEMPO_OWNER=4242"}
+        spawn = self.ended({7: mine}, TEMPO_TAG="abc", TEMPO_RUN="r1", **kept)
+        args, env = spawn.call_args[0][0], spawn.call_args[1]["env"]
+        self.assertEqual(args[0], sys.executable)
+        self.assertEqual({k: env.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in env if k.startswith("TEMPO_") and k not in kept], [])
+
+
+# Run a command as a process of no Claude Code session: its parent ends first, so only TEMPO_OWNER names its owner.
+# A session-end hook run below a real session would stop what that session started.
+ORPHAN = """import json, os, subprocess, sys, time
+out, args = sys.argv[1], sys.argv[2:]
+parent = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == parent:
+    time.sleep(0.01)
+began = time.monotonic()
+r = subprocess.run(args, input="{}", capture_output=True, text=True, timeout=60)
+with open(out + ".part", "w") as f:
+    json.dump({"code": r.returncode, "err": r.stderr, "took": time.monotonic() - began}, f)
+os.replace(out + ".part", out)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "os.fork")
+class Processes(unittest.TestCase):
+    """tempo_procs.py as a process on a Python that may not open the store and has no record."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "blocked").mkdir()
+        (self.tmp / "blocked" / "sitecustomize.py").write_text('import sys\nsys.modules["sqlite3"] = None\n')
+        self.owner = str(7_000_000 + os.getpid())  # no process has such a pid: only the sleeper below is its
+        self.env = {**os.environ, "HOME": str(self.tmp / "home"), "TEMPO_CACHE": str(self.tmp / "cache"),
+                    "TEMPO_LOCK_DIR": str(self.tmp / "locks"), "TEMPO_MACHINE_FILE": str(self.tmp / "machine.json"),
+                    "TEMPO_NOTIFY": "0", "TEMPO_OWNER": self.owner, "PYTHONPATH": str(self.tmp / "blocked"),
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env.pop("TEMPO_PYTHON_SWITCH", None)
+
+    def sleeper(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=self.env,
+                                 cwd=str(self.tmp))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        time.sleep(0.5)  # until its environment is the one a process listing shows
+        return child
+
+    def procs(self, *args):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_procs.py"), *args], capture_output=True, text=True,
+                           env=self.env, cwd=str(self.tmp), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.tmp / "python.json").exists())
+        return r.stdout.strip()
+
+    def session_end(self):
+        out = self.tmp / "ended.json"
+        subprocess.run([sys.executable, "-c", ORPHAN, str(out), sys.executable, str(SCRIPTS / "tempo_procs.py"),
+                        "session-end"], env=self.env, cwd=str(self.tmp), timeout=60, check=True)
+        until = time.monotonic() + 60
+        while not out.exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        return json.loads(out.read_text())
+
+    def ends(self, child):
+        self.assertIsNotNone(child.wait(timeout=30))
+
+    def test_a_session_s_end_stops_what_carries_its_mark(self):
+        child = self.sleeper()
+        got = self.session_end()
+        self.assertEqual(got["code"], 0, got["err"])
+        self.ends(child)
+        self.assertFalse((self.tmp / "machine.json").parent.joinpath("python.json").exists())  # it never searches
+
+    def test_reap_job_and_reap_end_processes(self):
+        first, second = self.sleeper(), self.sleeper()
+        job = self.tmp / "job.json"
+        job.write_text(json.dumps({"pids": [first.pid], "stops": [], "dirs": [], "owner": int(self.owner)}))
+        self.procs("reap-job", str(job))
+        self.ends(first)
+        self.procs("reap", str(second.pid))
+        self.ends(second)
+
+    def test_owner_and_tag_answer(self):
+        self.assertTrue(self.procs("owner").isdigit())
+        self.assertRegex(self.procs("tag", str(self.tmp)), r"^[0-9a-f]{12}$")
+
+    def test_a_session_s_end_does_not_wait_for_a_busy_store(self):
+        del self.env["PYTHONPATH"]
+        state_seed.use(self, self.tmp / "cache")
+        d = self.tmp / "repo" / ".tempo" / "T-001"
+        task(d)
+        state_seed.seed_session(int(self.owner), [d])
+        con = sqlite3.connect(self.tmp / "cache" / "tempo.db", isolation_level=None)
+        self.addCleanup(con.close)
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("BEGIN EXCLUSIVE")
+        con.execute("COMMIT")  # in this mode the lock stays
+        got = self.session_end()
+        self.assertEqual(got["code"], 0, got["err"])
+        self.assertLess(got["took"], 3)
+
+
+class SessionEndOnAStoreThatFails(unittest.TestCase):
+    """The hook never fails a session's end, and a task that cannot be read holds back only itself."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.bad, self.good = (self.tmp / "repo" / ".tempo" / n for n in ("T-001", "T-002"))
+        for d in (self.bad, self.good):
+            task(d)
+            tempo_procs.save_ledger(d, [{"label": d.name, "owner": 4242, "stop": "true"}])
+        state_seed.seed_session(4242, [self.bad, self.good], cache=self.tmp)
+        real = tempo_state.procs
+
+        def rows(d):
+            if Path(d) == self.bad:
+                raise tempo_state.StoreError(f"{d}: cannot be read")
+            return real(d)
+
+        self.failing = mock.patch.object(tempo_state, "procs", rows)
+
+    def ended(self):
+        with mock.patch.object(tempo_procs, "HOME_CACHE", self.tmp), \
+                mock.patch.object(tempo_procs, "snapshot", return_value={}), mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), mock.patch.object(tempo_procs.tempo_os, "spawn"):
+            return tempo_procs.session_end()
+
+    def test_the_end_of_a_session_passes_a_store_that_cannot_list_sessions(self):
+        with mock.patch.object(tempo_state, "sessions", side_effect=tempo_state.StoreError("busy")):
+            self.assertEqual(self.ended(), 0)
+
+    def test_the_end_of_a_session_stops_the_others_beside_a_task_that_cannot_be_read(self):
+        with self.failing:
+            self.assertEqual(self.ended(), 0)
+        job = json.loads((self.tmp / "reap-4242.json").read_text())
+        self.assertEqual([r["label"] for r in job["stops"]], ["T-002"])
+
+class UnrecordedProcess(unittest.TestCase):
+    """A process whose row cannot be written does not run on unrecorded."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        state_seed.use(self, self.tmp)
+        self.task = self.tmp / "repo" / ".tempo" / "T-001"
+        task(self.task)
+        self.stopped = self.tmp / "stopped"
+
+    def run_main(self, *args, when=lambda: None):
+        def cannot(d, fn):
+            when()
+            raise tempo_state.StoreError(f"{d}: the disk is full")
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tempo_state, "change_procs", cannot), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = tempo_procs.main(list(args))
+        self.assertEqual((code, out.getvalue()), (5, ""), err.getvalue())
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+        self.assertTrue(err.getvalue().startswith("REFUSED: "), err.getvalue())
+        self.assertIn("the disk is full", err.getvalue())
+        return err.getvalue()
+
+    def gone(self, pid):
+        until = time.monotonic() + 20
+        while tempo_os.alive(pid) and time.monotonic() < until:
+            time.sleep(0.05)
+        return not tempo_os.alive(pid)
+
+    def test_start_stops_the_process_and_its_tree_and_runs_its_stop(self):
+        child = self.tmp / "child.pid"
+        command = self.tmp / "serve.py"
+        command.write_text("import subprocess, sys, time\n"
+                           "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+                           "                     start_new_session=True)\n"
+                           f"open({str(child)!r} + '.part', 'w').write(str(c.pid))\n"
+                           "import os\n"
+                           f"os.replace({str(child)!r} + '.part', {str(child)!r})\n"
+                           "time.sleep(120)\n")
+        started, spawn = [], tempo_os.spawn
+
+        def spawned(*args, **kw):
+            started.append(spawn(*args, **kw))
+            self.addCleanup(tempo_os.kill, started[-1].pid, True, True)  # its group, should a failure leave it
+            return started[-1]
+
+        def wait():
+            until = time.monotonic() + 30
+            while not child.exists() and time.monotonic() < until:
+                time.sleep(0.05)
+
+        with mock.patch.object(tempo_os, "spawn", spawned):
+            self.run_main("start", "--task", str(self.task), "--label", "svc", "--stop",
+                          f'echo done > "{self.stopped}"', "--", sys.executable, str(command), when=wait)
+        pids = [started[0].pid, int(child.read_text())]
+        for pid in pids:
+            self.addCleanup(tempo_os.kill, pid, True)
+        self.assertEqual([self.gone(pid) for pid in pids], [True, True])
+        self.assertTrue(self.stopped.exists())
+
+    def test_an_older_process_that_names_the_pid_as_its_parent_is_left(self):
+        def row(pid, ppid, age):
+            return pid, {"pid": pid, "ppid": ppid, "pgid": pid, "age_s": age, "command": "x"}
+
+        # 5001 ran before the new process: its parent ended, and the pid was used again
+        older, younger, grandchild = row(5001, 5000, 3600), row(5002, 5000, 0), row(5003, 5002, 0)
+        for table in (dict([row(5000, 1, 1), older, younger, grandchild]), dict([older, younger, grandchild])):
+            with self.subTest(listed=5000 in table):
+                proc = mock.Mock(pid=5000)
+                proc.poll.return_value = 0
+                with mock.patch.object(tempo_procs, "snapshot", return_value=table), \
+                        mock.patch.object(tempo_os, "kill") as kill, \
+                        mock.patch.object(tempo_procs, "kill_all", return_value=[]) as rest:
+                    tempo_procs._stop_unrecorded(proc, {"stop": None, "started_at": time.time()})
+                self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [5000, 5002, 5003])
+                self.assertEqual(sorted(rest.call_args.args[0]), [5002, 5003])
+
+    def test_an_empty_process_table_is_no_listing(self):
+        proc = mock.Mock(pid=5000)  # macOS gives an empty table, and no error, when `ps` is refused
+        proc.poll.return_value = 0
+        with mock.patch.object(tempo_procs, "snapshot", return_value={}), mock.patch.object(tempo_os, "kill"), \
+                mock.patch.object(tempo_procs, "kill_all", return_value=[]):
+            _, listed = tempo_procs._stop_unrecorded(proc, {"stop": None, "started_at": time.time()})
+        self.assertFalse(listed)
+
+    def test_processes_that_cannot_be_listed_are_said_to_maybe_run(self):
+        def unlisted():
+            patch = mock.patch.object(tempo_procs, "snapshot", side_effect=RuntimeError("no process table"))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        started, spawn = [], tempo_os.spawn
+
+        def spawned(*args, **kw):
+            started.append(spawn(*args, **kw))
+            self.addCleanup(tempo_os.kill, started[-1].pid, True, True)
+            return started[-1]
+
+        with mock.patch.object(tempo_os, "spawn", spawned):
+            said = self.run_main("start", "--task", str(self.task), "--label", "svc", "--", sys.executable, "-c",
+                                 "import time; time.sleep(120)", when=unlisted)
+        self.assertIn(f"pid {started[0].pid} was stopped", said)
+        self.assertIn("what it started may still run", said)
+        self.assertTrue(self.gone(started[0].pid))
+
+    def test_adopt_stops_nothing(self):
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=str(self.tmp))
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self.run_main("adopt", "--task", str(self.task), "--label", "svc", "--pid", str(sleeper.pid), "--stop",
+                      f'echo done > "{self.stopped}"')
+        self.assertIsNone(sleeper.poll())
+        self.assertFalse(self.stopped.exists())
+
+
 class Ledger(unittest.TestCase):
     def test_parallel_adopts_keep_every_row(self):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-001"
-        d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(d)
         env = {**os.environ, "TEMPO_CACHE": str(tmp / "cache"), "TEMPO_NOTIFY": "0"}
         procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "tempo_procs.py"), "adopt", "--task", str(d), "--label",
                                    f"svc{i}", "--stop", "true"], env=env, stdin=subprocess.DEVNULL,
@@ -176,7 +630,7 @@ class Ledger(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "old", "started_at": 1, "stop": "true"}])
         late = {"label": "late", "started_at": 9e12}
 
@@ -209,7 +663,8 @@ class StopOrder(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        state_seed.use(self, tmp)
+        task(d)
         tempo_procs.save_ledger(d, [{"label": "docker", "started_at": 10, "stop": "docker desktop stop", "owner": 4242},
                                     {"label": "server", "started_at": 30, "owner": 4242},
                                     {"label": "compose", "started_at": 20, "stop": "docker compose -p t stop", "owner": 4242},
@@ -224,10 +679,8 @@ class StopOrder(unittest.TestCase):
         for r in (rows := tempo_procs.load_ledger(d)):
             r.pop("stopped")
         tempo_procs.save_ledger(d, rows)
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(d)]))
-        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), \
-                mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
+        state_seed.seed_session(4242, [d], cache=tmp)
+        with mock.patch.object(tempo_procs, "HOME_CACHE", tmp), mock.patch.object(tempo_procs, "snapshot", return_value={1: proc(1, 0, "/sbin/launchd")}), \
                 mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
                 mock.patch.object(tempo_procs.subprocess, "Popen") as popen:
             tempo_procs.session_end()
@@ -261,7 +714,8 @@ class WindowsTeardown(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.d = tmp / "ws" / ".tempo" / "PD-1090"
-        self.d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(self.d)
         now = NOW
         tempo_procs.save_ledger(self.d, [
             {"label": "server", "pid": 500, "start": ticks(600), "started_at": now - 600, "cwd": f"{WT}/PD-1090-int/server"},
@@ -269,7 +723,7 @@ class WindowsTeardown(unittest.TestCase):
             {"label": "gone", "pid": 650, "start": ticks(300), "started_at": now - 300},
             {"label": "reused", "pid": 660, "start": ticks(600), "started_at": now - 600},
             {"label": "old", "pid": 670, "start": ticks(900), "started_at": now - 900, "stopped": now - 800}])
-        (self.d / "events.jsonl").write_text(json.dumps({"ev": "run", "dir": RUN}) + "\n" + json.dumps({"ev": "stage"}) + "\n")
+        state_seed.set_events(self.d, [{"ev": "run", "dir": RUN}, {"ev": "stage"}])
         explorer, claude = "C:\\WINDOWS\\Explorer.EXE", "\"C:\\Users\\j\\.local\\bin\\claude.exe\" --resume"
         wtw = WT.replace("/", "\\") + "\\PD-1090-int"
         self.table = {p["pid"]: p for p in (
@@ -359,14 +813,13 @@ class WindowsTeardown(unittest.TestCase):
 
     def test_session_end_takes_the_orphans_of_its_own_entries(self):
         tmp = self.d.parent.parent.parent
-        (tmp / "sessions").mkdir()
-        (tmp / "sessions" / "4242.json").write_text(json.dumps([str(self.d)]))
+        state_seed.seed_session(4242, [self.d])
         rows = tempo_procs.load_ledger(self.d)
         for r in rows:
             r["owner"] = 4242 if r["label"] == "server" else 77
         tempo_procs.save_ledger(self.d, rows)
         with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs, "HOME_CACHE", tmp), \
-                mock.patch.object(tempo_procs, "SESSIONS", tmp / "sessions"), mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
+                mock.patch.object(tempo_procs, "snapshot", return_value=self.table), \
                 mock.patch.object(sys, "stdin", io.StringIO("{}")), mock.patch.dict(os.environ, {"TEMPO_OWNER": "4242"}), \
                 mock.patch.object(tempo_procs.tempo_os, "spawn") as popen:
             tempo_procs.session_end()
@@ -381,8 +834,8 @@ class WindowsTeardown(unittest.TestCase):
         git("commit", "-q", "--allow-empty", "-m", "x")
         for n in ("PD-1090-int", "PD-1090-wo-02", "PD-10900-int", "PD-1090-int-old"):
             git("worktree", "add", "-q", "--detach", str(repo / ".tempo" / "worktrees" / n))
-        (self.d / "state.json").write_text(json.dumps({"status": "RUNNING", "work_orders": {
-            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}}))
+        state_seed.seed_task(self.d.parent, self.d.name, {"status": "RUNNING", "work_orders": {
+            "WO-01": {"worktree": f"{WT}/PD-1090-wo-01"}, "WO-03": {"worktree": ".tempo/worktrees/PD-1090-wo-03"}}})
         wts, runs = tempo_procs.task_paths(self.d)
         root = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip())
         self.assertEqual(sorted(wts), sorted([f"{WT}/PD-1090-wo-01", str(root / ".tempo" / "worktrees" / "PD-1090-int"),
@@ -406,7 +859,8 @@ class WindowsLateChild(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.d = tmp / "ws" / ".tempo" / "PD-1"
-        self.d.mkdir(parents=True)
+        state_seed.use(self, tmp / "cache")
+        task(self.d)
         self.table = {p["pid"]: p for p in (
             wproc(4, 0, "System", 9000),
             wproc(521, 520, "node pnpm.cjs start", 510), wproc(522, 521, "node dist/main.js", 505),
@@ -459,7 +913,7 @@ class WindowsLateChild(unittest.TestCase):
             return mock.Mock(pid=520, poll=lambda: None)
         with mock.patch.object(tempo_procs.tempo_os, "WINDOWS", True), mock.patch.object(tempo_procs.tempo_os, "spawn", side_effect=spawn), \
                 mock.patch.object(tempo_procs, "snapshot", return_value=t), mock.patch.object(tempo_procs, "find_owner", return_value=0), \
-                mock.patch.object(tempo_procs, "REGISTRY", self.d / "reg"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
+                mock.patch.object(tempo_procs, "HOME_CACHE", self.d / "cache"), mock.patch.object(tempo_procs.tempo_os, "lock", lambda f, block=True: None), \
                 mock.patch.object(sys, "stdout", io.StringIO()):
             self.assertEqual(tempo_procs.main(["start", "--task", str(self.d), "--label", "server", "--ready", "listening", "--", "pnpm start"]), 0)
         self.assertEqual(tempo_procs.load_ledger(self.d)[0]["tree"], [[521, ticks(510)], [522, ticks(505)]])
@@ -470,7 +924,8 @@ class PosixTargets(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "T-001"
-        d.mkdir()
+        state_seed.use(self, tmp / "cache")
+        task(d)
         t = tempo_procs.tag(d)
         now = time.time()
         tempo_procs.save_ledger(d, [{"label": "api", "pid": 50, "pgid": 50, "start": "x", "started_at": now - 60},
@@ -507,6 +962,18 @@ class Sweep(unittest.TestCase):
             tempo_procs.sweep(a)
         return {int(l.split("pid ")[1].split()[0]) for l in out.getvalue().splitlines() if l.startswith("SUSPECT: ") and "pid " in l}
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "getuid") and os.getuid() == 0), "modes")
+    def test_a_task_that_may_not_be_read_is_unknown(self):
+        tmp = Path(tempfile.mkdtemp(prefix="tempo-procs-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = state_seed.seed_task(tmp / "above", "T-001", {"status": "RUNNING"})
+        d.parent.chmod(0)
+        self.addCleanup(d.parent.chmod, 0o700)
+        self.assertEqual(tempo_procs.task_status(d), ("UNKNOWN", {}))
+        d.parent.chmod(0o700)
+        shutil.rmtree(d)
+        self.assertEqual(tempo_procs.task_status(d), ("GONE", {}))
+
     def test_claude_itself_is_never_suspect_but_a_dot_claude_path_can_be(self):
         old = 3 * 3600
         table = {p["pid"]: dict(p, age_s=old) for p in (
@@ -522,7 +989,7 @@ class Sweep(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         d = tmp / "repo" / ".tempo" / "T-aborted"
         d.mkdir(parents=True)
-        (d / "state.json").write_text(json.dumps({"status": "DROPPED", "dropped": {"why": "x"}}))
+        state_seed.seed_task(d.parent, d.name, {"status": "DROPPED", "dropped": {"why": "x"}})
         t = tempo_procs.tag(d)
         table = {p["pid"]: p for p in (proc(1, 0, "/sbin/launchd"), proc(10, 1, "sleep 600", env=f"TEMPO_TAG={t}"))}
         out = io.StringIO()
@@ -676,6 +1143,29 @@ def patched(cms):
         for c in cms:
             stack.enter_context(c)
         yield
+
+
+class NotUtf8(unittest.TestCase):
+    """A process with a byte that is not UTF-8 (0xE9, written as a surrogate) must not fail the process listing."""
+
+    def child(self, *args, **env):
+        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", *args], stdin=subprocess.PIPE,
+                             env={**os.environ, **env})
+        self.addCleanup(p.communicate)
+        return p
+
+    def test_a_process_with_such_a_byte_in_its_command_does_not_hide_the_others(self):
+        p = self.child("caf\udce9", "tail")
+        table = tempo_procs.snapshot()
+        self.assertIn(os.getpid(), table)
+        self.assertTrue(table[p.pid]["command"].endswith("tail"), table[p.pid]["command"])
+
+    def test_a_process_with_such_a_byte_in_its_environment_keeps_its_marks(self):
+        p = self.child(X="caf\udce9", TEMPO_OWNER="4242")
+        table = tempo_procs.snapshot()
+        self.assertIn(os.getpid(), table)
+        shown = 0 if os.name == "nt" else 4242  # Windows shows no environment
+        self.assertEqual(tempo_procs.marks(table[p.pid])["owner"], shown)
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
 | REPRO-TEST | the reproduction test changed in a way the guard cannot judge (the guard compares the reproduction test's own source, a test source hash, and falls back to the file blob for a non-Python test or a test it cannot find) | accept its current content, or treat the change as a finding |
 | COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
-| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6) | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
+| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6); or QA is due, a lens is missing and the review limit is reached | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |
 
 TEMPO has one approver by design: you answer every gate and escalation, merge, and run distill, sweep and config. Deploys and operations after merge, design and user-facing copy have no TEMPO agent; you or the named sources own them.
@@ -130,7 +130,7 @@ Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.
 
 ## Draft runs
 
-`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in `state.json` (`draft`, `pr_base`) and shown in `state.md` §1.
+`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in the task's state (`draft`, `pr_base`), and `<state> show <dir>` shows them in §1 ([commands.md](commands.md#script-commands-you-may-run-by-hand)).
 
 ## PR adjustments
 

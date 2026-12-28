@@ -7,13 +7,13 @@ builds, under the fresh folder <dir>:
   repo/         a git repo on main (first commit: a .gitignore holding `.tempo/`), pushed to remote.git, with
                 .tempo/config.yaml (one github tracker, ticket_pattern "(?:#|/issues/)(\\d+)") and the tasks below
   remote.git/   the bare remote ("origin")
-  cache/        TEMPO_CACHE: the registry (cache/tasks/<tag>.json) and the live session file (cache/sessions/<pid>.json)
+  cache/        TEMPO_CACHE: the store (cache/tempo.db), with the tasks, their claims and the live session
   bin/gh        a gh stub that answers from gh.json (below); bin/ holds nothing else, so a run can put it first on PATH
   gh.json       {"pr": {"<n>": {number, url, state, headRefName, headRefOid, baseRefName, isDraft, mergeStateStatus,
                 reviewDecision}}, "issue": {"<n>": {"state"}}}; issue 7 is CLOSED
   live/claude   a script that sleeps 3600 s, started detached so it counts as a running `claude` session
   live.pid      its pid
-  gone/         the folder of a registered task (gone/.tempo/T-1) that is deleted after it is registered
+  gone/         the folder of a task of the store (gone/.tempo/T-1) that is deleted after it is made
 
 and prints the three lines to `eval`:
     export TEMPO_CACHE=<dir>/cache
@@ -23,7 +23,7 @@ and prints the three lines to `eval`:
 Tasks under repo/.tempo/ (fresh = files written now; idle = every file and `started` 20 days back), and what a
 scan at 14 days is expected to say:
   T-wait     WAITING-ON-JORGE SPEC     waiting esc-1.md, wait_seq 1, follow-up F-1 OPEN, fresh      not listed
-  T-run      RUNNING BUILD             .claim naming a dead pid, fresh                              not listed
+  T-run      RUNNING BUILD             claimed first by a dead pid, fresh                           not listed
   T-done     DONE DONE                 fresh                                                        not listed
   T-aborted  ABORTED BUILD             fresh, no branch, no PR                                      not listed
   T-merged   WAITING-ON-JORGE CI-WAIT  PR 11 MERGED; feat/t-merged (one own commit, merged --no-ff
@@ -41,7 +41,7 @@ scan at 14 days is expected to say:
   7          ABORTED BUILD             started 2 days back, files fresh                             STALE ticket closed 7 (CLOSED); newer task 7-2
   7-2        WAITING-ON-JORGE SPEC     started now, fresh                                           STALE ticket closed 7 (CLOSED)
   T-new      WAITING-ON-JORGE SPEC     task_branch feat/t-new that does not exist, no PR, fresh     not listed
-  T-start    RUNNING BUILD             .claim naming a dead pid; feat/t-start at the base commit    not listed
+  T-start    RUNNING BUILD             claimed first by a dead pid; feat/t-start at the base commit    not listed
   T-docs     ABORTED CI-WAIT           PR 15 MERGED; one staged doc of the local home
                                        .tempo/docs/guide.md (docs/ without applied.json), fresh     STALE pr merged #15
 Every task has base_branch main and base_commit the first commit; every PR url is https://github.com/fx/repo/pull/<n>.
@@ -68,6 +68,8 @@ DOCS = Path(__file__).resolve().parents[1] / "skills" / "docs" / "scripts" / "te
 sys.path.insert(0, str(SCRIPTS))
 import tempo_procs  # noqa: E402
 import tempo_state  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 IDLE_DAYS = 20
 PATTERN = r"(?:#|/issues/)(\\d+)"  # as written inside the YAML double quotes
@@ -144,6 +146,11 @@ def dead_pid():
 
 def build(root):
     root = Path(root).resolve()
+    with state_seed._in(root / "cache"):  # also run as a command, without TEMPO_CACHE
+        return _build(root)
+
+
+def _build(root):
     root.mkdir(parents=True, exist_ok=True)
     repo, cache, bin_ = root / "repo", root / "cache", root / "bin"
     tempo = repo / ".tempo"
@@ -198,9 +205,10 @@ def build(root):
     # tasks
     folders = {}
 
-    def make(tid, status, stage, pr_n=None, branch=None, idle=False, started=None, **extra):
+    def make(tid, status, stage, pr_n=None, branch=None, idle=False, started=None, claimed=False, **extra):
         d = tempo / tid
-        d.mkdir()
+        if claimed:  # by a session that has ended
+            state_seed.seed_claim(tempo, tid, dead_pid(), cache=cache)
         folders[tid] = d
         s = tempo_state.new_state(tid, "FULL", f"fixture {tid}", "main", base, task_branch=branch)
         s["status"], s["stage"] = status, stage
@@ -210,15 +218,13 @@ def build(root):
             s["pr"] = url
             s["prs"] = [{**tempo_state.pr_entry(url, base="main", state=prs[pr_n][0]), "main": True}]
         s.update(extra)
-        tempo_state.save(d, s)
+        state_seed.seed_task(tempo, tid, s, cache=cache)
         return d
 
-    claim = lambda d: (d / ".claim").write_text(json.dumps({"claimed": stamp(), "pid": 1, "owner": dead_pid()}) + "\n",
-                                                encoding="utf-8")
     d = make("T-wait", "WAITING-ON-JORGE", "SPEC", waiting="esc-1.md", wait_seq=1, wait_kind="question",
              waiting_since=stamp(), followups=[{"id": "F-1", "text": "follow-up of the fixture", "after": [], "status": "OPEN"}])
     (d / "esc-1.md").write_text("# Escalation 1\nA question for Jorge.\n", encoding="utf-8")
-    claim(make("T-run", "RUNNING", "BUILD"))
+    make("T-run", "RUNNING", "BUILD", claimed=True)
     make("T-done", "DONE", "DONE")
     make("T-aborted", "ABORTED", "BUILD")
     make("T-merged", "WAITING-ON-JORGE", "CI-WAIT", pr_n=11, branch="feat/t-merged")
@@ -234,7 +240,7 @@ def build(root):
     make("7", "ABORTED", "BUILD", started=stamp(2))
     make("7-2", "WAITING-ON-JORGE", "SPEC")
     make("T-new", "WAITING-ON-JORGE", "SPEC", branch="feat/t-new")
-    claim(make("T-start", "RUNNING", "BUILD", branch="feat/t-start"))
+    make("T-start", "RUNNING", "BUILD", branch="feat/t-start", claimed=True)
     make("T-docs", "ABORTED", "CI-WAIT", pr_n=15)
 
     # a staged doc of the local home
@@ -254,19 +260,12 @@ def build(root):
         for f in folders[tid].rglob("*"):
             if f.is_file():
                 os.utime(f, (old, old))
+        state_seed.set_written(folders[tid], old, events=True)
 
-    # registry, written by path: this process may import tempo_procs under another TEMPO_CACHE
-    def register(d):
-        (cache / "tasks").mkdir(parents=True, exist_ok=True)
-        (cache / "tasks" / f"{tempo_procs.tag(d)}.json").write_text(json.dumps({"dir": str(d), "task": d.name}), encoding="utf-8")
-
-    for d in folders.values():
-        register(d)
+    # a task whose folder is gone
     gone = root / "gone" / ".tempo" / "T-1"
-    gone.mkdir(parents=True)
-    g = tempo_state.new_state("T-1", "FULL", "gone", "main", base)
-    tempo_state.save(gone, g)
-    register(gone)
+    gone.parent.mkdir(parents=True)
+    state_seed.seed_task(gone.parent, "T-1", tempo_state.new_state("T-1", "FULL", "gone", "main", base), cache=cache)
     subprocess.run(["rm", "-rf", str(root / "gone")], check=True)
 
     # the live session
@@ -276,8 +275,7 @@ def build(root):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _live[p.pid] = p
     (root / "live.pid").write_text(str(p.pid), encoding="utf-8")
-    (cache / "sessions").mkdir(parents=True, exist_ok=True)
-    (cache / "sessions" / f"{p.pid}.json").write_text(json.dumps([str(live)]), encoding="utf-8")
+    state_seed.seed_session(p.pid, [live], cache=cache)
     for _ in range(100):  # until ps lists it as a claude process
         if tempo_procs.is_claude(p.pid, tempo_procs.snapshot()):
             break

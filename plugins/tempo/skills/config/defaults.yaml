@@ -7,6 +7,7 @@ commands:
   test: null        # detected from the repo when null
   test_one: null
   test_local: null  # gates.full_bars: ci only: the test-one command that skips what only CI runs
+  test_related: null  # the tests related to the changed files, with {files}; for the next version, not used yet
   build: null
   build_scoped: null  # build for one package, with {package}: NARROW and LOCAL integrates run it per touched package
   typecheck: null
@@ -17,6 +18,7 @@ targets: []        # extra platform test runs: [{name, command, paths, scoped_co
 tests:
   always: []       # test files run at every NARROW integrate, whatever packages it touches
   slow: []         # test files run filtered by builders and QA, whole once at the integrate after the last wave
+  when: []         # [{paths, run}]: test files to run when a change touches paths; for the next version, not used yet
 qa:
   live: true       # QA shows each criterion working in the running product; false only for a repo with nothing to run (a library)
   surfaces: []     # what QA starts and watches, in start order: [{name, kind, start, ready?, stop?, url?, health?, screenshot?, needs?, paths?}]
@@ -37,6 +39,7 @@ gates:
     - "**/go.sum"
     - "**/.fvmrc"
   no_code_paths: []      # globs added to the built-in no-code set (*.md, .rst, .txt and .adoc under docs/, images, LICENSE); a diff of only these runs BARS: NONE
+  fast_lane: false       # for the next version, not used yet
 git:
   base_branch: main
   branch: "{type}/{ticket}"    # pushed, opens the PR: feat/AV-1, fix/fix-safari-export. {ticket} is the key, else a slug
@@ -175,3 +178,8 @@ task:
   standing_decisions: []  # Jorge's standing answers; applied instead of GATE-CLARIFY
   autopilot: false        # true: every task runs as if --auto were given (orchestrator §4.5)
   explain: false          # true: every task runs as if --explain were given (orchestrator 1.0.4, 3.6.1)
+state:
+  db:                     # where TEMPO keeps its control state: one database per machine
+    backend: sqlite       # the only one
+    location: null        # an absolute or ~ path of the database file; null names no place: it stays where it is
+    password_env: null    # the name of an environment variable, never a password; sqlite ignores it

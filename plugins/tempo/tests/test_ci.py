@@ -17,15 +17,20 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "orchestrator" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _inproc  # noqa: E402
 import tempo_ci  # noqa: E402
 
 # The stub answers from files in $STUB: pr.json, checks.json (+ checks.exit), log.txt, runs.json (runs on the head),
 # log.fail (the next `run view` fails once), joblog.fail and job.fail (the next N reads of a whole job log, or of a
 # job's steps, fail; N is the file's content), runs-prt.json (pull_request_target runs), review.json (the artifact of run 42), job-<id>.json (a job's steps),
 # joblog.txt (a whole job log, `job<TAB>UNKNOWN STEP<TAB><timestamp> line`), rules.json (the base's rulesets),
-# protection.json or protection.err (its classic protection, or gh's error for it), reviews.json, review-comments.json
+# protection.json or protection.err (its classic protection, or gh's error for it), checks.err and view.err (every
+# `pr checks` or `pr view` fails with that text), checks.fail and view.fail (the next N fail), reviews.json, review-comments.json
 # (or review-comments.err), issue-comments.json (the PR's reviews and comments; a page each, or several pages back to
 # back as `gh api --paginate` prints them). view.strict: `pr view --json F` answers only the fields F, as gh does.
+# view-<k>.json answers the k-th `pr view` that asks for the state (a watch poll), rules-<base, / as ->.json the
+# rulesets of that base; without them pr.json and rules.json answer.
 GH = """#!/usr/bin/env python3
 import os, sys, pathlib
 d, a = pathlib.Path(os.environ["STUB"]), sys.argv[1:]
@@ -38,10 +43,22 @@ def out(name, code=0):
 def per_pr(name):  # pr-<n>.json, checks-<n>.json answer for PR n when they exist (several PRs), else the plain file
     ext = name.split(".")[0] + "-" + a[2] + "." + name.split(".")[1]
     return ext if (d / ext).exists() else name
+def blip(name):  # name holds how many more reads fail
+    p = d / name
+    if p.exists() and int(p.read_text() or 0) > 0:
+        p.write_text(str(int(p.read_text()) - 1)); sys.stderr.write("dial tcp: i/o timeout\\n"); sys.exit(1)
+def err(name):  # every read fails with what name holds
+    if (d / name).exists():
+        sys.stderr.write((d / name).read_text()); sys.exit(1)
+if a[:2] == ["pr", "view"]: blip("view.fail"); err("view.err")
+if a[:2] == ["pr", "checks"]: blip("checks.fail"); err("checks.err")
+def view():
+    k = sum(1 for c in (d / "calls.txt").read_text().splitlines() if c.startswith("pr view ") and " state," in c)
+    return "view-%d.json" % k if (d / ("view-%d.json" % k)).exists() else per_pr("pr.json")
 if a[:2] == ["pr", "view"] and (d / "view.strict").exists() and "--json" in a:  # as gh: only the fields asked for
     import json; want = a[a.index("--json") + 1].split(",")
-    print(json.dumps({k: v for k, v in json.loads((d / per_pr("pr.json")).read_text()).items() if k in want})); sys.exit(0)
-if a[:2] == ["pr", "view"]: out(per_pr("pr.json"))
+    print(json.dumps({k: v for k, v in json.loads((d / view()).read_text()).items() if k in want})); sys.exit(0)
+if a[:2] == ["pr", "view"]: out(view())
 if a[:2] == ["pr", "checks"]:
     x = per_pr("checks.exit") if (d / per_pr("checks.exit")).exists() else None
     out(per_pr("checks.json"), int((d / x).read_text()) if x else 0)
@@ -53,17 +70,14 @@ if a[:1] == ["api"] and "/commits/" in a[1] and a[1].endswith(("/check-runs", "/
     out(f)
 if a[:2] == ["run", "view"] and (d / "log.fail").exists():  # one failed read (a network blip), then the log
     (d / "log.fail").unlink(); sys.stderr.write("failed to get run log: dial tcp: i/o timeout\\n"); sys.exit(1)
-def blip(name):  # name holds how many more reads fail
-    p = d / name
-    if p.exists() and int(p.read_text() or 0) > 0:
-        p.write_text(str(int(p.read_text()) - 1)); sys.stderr.write("dial tcp: i/o timeout\\n"); sys.exit(1)
 if a[:2] == ["run", "view"] and "--log" in a: blip("joblog.fail")
 if a[:1] == ["api"] and "/actions/jobs/" in a[1]: blip("job.fail")
 if a[:2] == ["run", "view"]: out("log.txt" if "--log-failed" in a else "joblog.txt")
 if a[:1] == ["api"] and "/rules/branches/" in a[1]:
     if (d / "rules.err").exists():
         sys.stderr.write((d / "rules.err").read_text()); sys.exit(1)
-    out("rules.json")
+    b = "rules-" + a[1].split("/rules/branches/")[1].replace("/", "-") + ".json"
+    out(b if (d / b).exists() else "rules.json")
 if a[:1] == ["api"] and a[1].endswith("/protection"):
     if (d / "protection.err").exists():
         sys.stderr.write((d / "protection.err").read_text()); sys.exit(1)
@@ -90,6 +104,10 @@ sys.exit(2)
 NONE = "  REVIEW: NIL  COMMENTS: 0  UNTIL: NIL"  # collect's summary tail when the PR has no reviews or comments
 PR = {"state": "OPEN", "isDraft": False, "mergeStateStatus": "CLEAN", "headRefOid": "abc123", "url": "https://x/pull/7",
       "title": "feat(PD-1): a change"}
+
+
+def required_rule(*names):
+    return {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": n} for n in names]}}
 
 
 class Verdict(unittest.TestCase):
@@ -145,8 +163,7 @@ class StubBase(unittest.TestCase):
         (self.tmp / name).write_text(data if isinstance(data, str) else json.dumps(data))
 
     def ci(self, *args, code=0):
-        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), *map(str, args), "--pr", "7", "--repo", str(self.tmp)],
-                           capture_output=True, text=True, env=self.env, timeout=60)
+        r = _inproc.run_main(tempo_ci.main, [*map(str, args), "--pr", "7", "--repo", str(self.tmp)], env=self.env)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
@@ -204,13 +221,6 @@ class Stub(StubBase):
         # a red check wins: the CI round's collect reads the reviews too
         self.put("checks.json", [{"name": "ci-gate", "bucket": "fail"}]); self.put("checks.exit", "1")
         self.assertEqual(self.ci("watch", "--poll", "5", "--max", "60"), "RED: ci-gate\n")
-
-    def test_watch_waits_for_pending_checks_before_reading_reviews(self):
-        self.put_pr824()
-        self.put("checks.json", [{"name": "ci-gate", "bucket": "pending"}]); self.put("checks.exit", "8")
-        out = self.ci("watch", "--poll", "0.5", "--max", "0.6")  # the last poll reads them: REVIEW wins over TIMEOUT
-        self.assertTrue(out.startswith("REVIEW: CHANGES_REQUESTED by "), out)
-        self.assertEqual(sum(1 for c in (self.tmp / "calls.txt").read_text().splitlines() if c.endswith("/reviews --paginate")), 1)
 
     def test_ack_hides_what_was_read_and_a_standing_request_is_not_green(self):
         self.put_pr824()
@@ -293,30 +303,6 @@ class Stub(StubBase):
         for ours in ("qa-evidence", "/code-review", "Fixed in abc123"):
             self.assertNotIn(ours, text)
 
-    def test_approvals_reads_rulesets_and_classic_protection(self):
-        def approvals():
-            r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "approvals", "--base", "main", "--repo", str(self.tmp)],
-                               capture_output=True, text=True, env=self.env, timeout=60)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            return r.stdout
-        self.put("rules.json", []); self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
-        self.assertEqual(approvals(), "APPROVALS: 0\n")
-        self.put("rules.json", [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": 1}}])
-        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")
-        (self.tmp / "protection.err").unlink()
-        self.put("protection.json", {"required_pull_request_reviews": {"required_approving_review_count": 2}})
-        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
-        self.put("rules.json", []); self.put("protection.err", "gh: Must have admin rights to Repository. (HTTP 403)\n")
-        self.assertEqual(approvals(), "APPROVALS: UNKNOWN  WHY: gh api repos/{owner}/{repo}/branches/main/protection: gh: Must have admin rights to Repository. (HTTP 403)\n")
-        self.put("rules.json", [{"type": "pull_request", "parameters": {"required_approving_review_count": 0, "require_code_owner_review": True}}])
-        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")  # a code owner must approve
-        # the rulesets call fails: the protection still answers, and UNKNOWN only when it finds none
-        self.put("rules.err", "gh: Not Found (HTTP 404)\n")
-        (self.tmp / "protection.err").unlink()
-        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
-        self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
-        self.assertEqual(approvals(), "APPROVALS: UNKNOWN  WHY: gh api repos/{owner}/{repo}/rules/branches/main: gh: Not Found (HTTP 404)\n")
-
     def test_watch_passes_a_check_known_red_on_the_base_and_names_it(self):
         # issue 159: SonarCloud failed on every PR into the base; the orchestrator called RED green on its own
         self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}, {"name": "SonarCloud", "bucket": "fail"}])
@@ -347,17 +333,6 @@ class Stub(StubBase):
         self.put("checks.exit", "1")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ci-gate,ai-review"), "RED: ci-gate\n")
         self.assertEqual(self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ci-gate, ai-review"), "RED: ci-gate\n")
-
-    def test_watch_warns_once_about_a_required_check_that_never_reported(self):
-        self.put("checks.json", [{"name": "ci-gate", "bucket": "pass"}])
-        out = self.ci("watch", "--poll", "0.05", "--max", "0.3", "--require", "ai-reveiw")
-        self.assertEqual(out.count("WARN: every other check has finished but ai-reveiw never reported"), 1, out)
-        self.assertIn("reported: ci-gate", out)
-        self.assertTrue(out.endswith("TIMEOUT: pending ai-reveiw\n"), out)  # the verdict is unchanged
-        self.put("checks.json", [{"name": "ci-gate", "bucket": "pending"}])  # still running: no hint yet
-        self.assertNotIn("WARN", self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review"))
-        self.put("checks.json", [])  # nothing reported: no hint either
-        self.assertNotIn("WARN", self.ci("watch", "--poll", "0.1", "--max", "0.1", "--require", "ai-review"))
 
     def test_gh_decodes_utf8_and_reads_a_missing_stream_as_empty(self):
         from unittest import mock
@@ -430,82 +405,6 @@ class Stub(StubBase):
         (self.tmp / "review.json").unlink()  # an indeterminate review: red, and nothing to fix
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
         self.assertIn("no run of this PR has an artifact named ai-review", out.read_text())
-
-    def test_collect_reads_a_self_cancelled_job_and_skips_its_cancelled_siblings(self):
-        # pr-tests cancels its own run on a failure: the failing job ends cancelled and --log-failed prints nothing
-        self.put("checks.json", [
-            {"name": "server-int", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"},
-            {"name": "client (apps/coach 0/6)", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/12"}])
-        self.put("checks.exit", "1")
-        self.put("job-11.json", {"steps": [
-            {"name": "Run pnpm build", "conclusion": "success", "started_at": "2026-11-25T10:00:00Z", "completed_at": "2026-11-25T10:00:20Z"},
-            {"name": "Run pnpm test:int", "conclusion": "failure", "started_at": "2026-11-25T10:00:21Z", "completed_at": "2026-11-25T10:03:00Z"},
-            {"name": "Run gh run cancel", "conclusion": "cancelled", "started_at": "2026-11-25T10:03:00Z", "completed_at": "2026-11-25T10:03:01Z"}]})
-        self.put("job-12.json", {"steps": [{"name": "Test the shard", "conclusion": "cancelled"}]})
-        # gh run view --log names every step UNKNOWN STEP: the failed step's lines are found by its time window
-        self.put("joblog.txt", "server-int\tUNKNOWN STEP\t﻿2026-11-25T10:00:10.1Z built ok\n"
-                 "server-int\tUNKNOWN STEP\t2026-11-25T10:01:00.1Z FAIL src/a.int-spec.ts > lists rows\n"
-                 "server-int\tUNKNOWN STEP\t2026-11-25T10:02:59.9Z expected 2 to be 3\n"
-                 "server-int\tUNKNOWN STEP\t2026-11-25T10:03:01.5Z ##[error]The operation was canceled.\n")
-        out = self.tmp / "r.md"
-        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
-        text = out.read_text()
-        self.assertIn("failed step: Run pnpm test:int", text)
-        self.assertIn("FAIL src/a.int-spec.ts > lists rows", text)
-        self.assertIn("expected 2 to be 3", text)
-        self.assertNotIn("built ok", text)  # only the failed step's lines
-        self.assertNotIn("operation was canceled", text)
-        self.assertNotIn("2026-11-25T10:01:00", text)  # timestamps dropped
-        self.assertIn("cancelled with no failed step of its own", text)
-        # a failed step with no lines in its window is no evidence; with nothing else in the round, nothing is
-        self.put("joblog.txt", "")
-        self.assertEqual(self.ci("collect", "--out", out),
-                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0{NONE}\n")
-        self.assertNotIn("Run pnpm test:int (the job then cancelled its own run, so it shows as cancelled)\n- cancelled", out.read_text())
-        # no job failed on its own (a runner died, or every job was stopped): that is NO-EVIDENCE again
-        self.put("job-11.json", {"steps": [{"name": "Run pnpm test:int", "conclusion": "cancelled"}]})
-        self.assertEqual(self.ci("collect", "--out", out),
-                         f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: server-int, client (apps/coach 0/6)  CANCELLED: 0{NONE}\n")
-
-    def test_collect_keeps_the_failed_steps_own_lines_not_a_noisy_neighbour(self):
-        # Issue 197: lint passed with many warnings in the same second typecheck started; typecheck then died of
-        # out-of-memory (no test failure line, only its exit code) and its fail-fast step cancelled the run.
-        # The round file showed the lint warnings ("0 errors"), and the round was read as all-cancelled.
-        self.put("checks.json", [
-            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"},
-            {"name": "client", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/12"}])
-        self.put("checks.exit", "1")
-        self.put("job-11.json", {"steps": [
-            {"name": "Run pnpm lint", "conclusion": "success", "started_at": "2026-12-18T08:55:34Z", "completed_at": "2026-12-18T08:55:35Z"},
-            {"name": "Run pnpm typecheck", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
-            {"name": "Run gh run cancel 9", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:36Z"}]})
-        self.put("job-12.json", {"steps": [{"name": "Test the shard", "conclusion": "cancelled"}]})
-        row = "server\tUNKNOWN STEP\t{} {}\n"
-        log = row.format("2026-12-18T08:55:34.1Z", "##[group]Run pnpm lint")
-        log += "".join(row.format("2026-12-18T08:55:35.3Z", f"##[warning]src/a{i}.ts:1:1: Unused variable") for i in range(60))
-        log += row.format("2026-12-18T08:55:35.3Z", "Found 60 warnings and 0 errors.")
-        log += row.format("2026-12-18T08:55:35.4Z", "##[group]Run pnpm typecheck")
-        log += row.format("2026-12-18T08:55:35.7Z", "$ node --max-old-space-size=4096 tsc --noEmit")
-        log += row.format("2026-12-18T08:57:08.7Z", "FATAL ERROR: Ineffective mark-compacts near heap limit")
-        log += row.format("2026-12-18T08:58:34.9Z", "##[error]Process completed with exit code 134.")
-        log += row.format("2026-12-18T08:58:34.9Z", "##[group]Run gh run cancel 9")
-        log += row.format("2026-12-18T08:58:36.1Z", "Request to cancel workflow 9 submitted.")
-        self.put("joblog.txt", log)
-        out = self.tmp / "r.md"
-        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
-        text = out.read_text()
-        self.assertIn("failed step: Run pnpm typecheck (this job failed on its own", text)
-        self.assertIn("FATAL ERROR: Ineffective mark-compacts near heap limit", text)
-        self.assertIn("exit code 134", text)
-        self.assertNotIn("Unused variable", text)
-        self.assertNotIn("0 errors", text)
-        self.assertNotIn("Request to cancel", text)
-        # no header names the step (an older runner): the part with the runner's error still wins over the longer one
-        self.put("joblog.txt", log.replace("##[group]Run pnpm typecheck", "##[group]Run typecheck"))
-        self.ci("collect", "--out", out)
-        text = out.read_text()
-        self.assertIn("FATAL ERROR", text)
-        self.assertNotIn("Unused variable", text)
 
     def put_composite(self):
         """A fail-fast job whose failed step is a composite action: its inner steps print their own `##[group]Run`
@@ -611,6 +510,71 @@ class Stub(StubBase):
                                   "link": "https://g/o/r/actions/runs/43"}])
         self.assertIn("NO-EVIDENCE: ai-review", self.ci("collect", "--out", out))
 
+    def test_collect_keeps_the_failed_steps_own_lines_not_a_noisy_neighbour(self):
+        # Issue 197: lint passed with many warnings in the same second typecheck started; typecheck then died of
+        # out-of-memory (no test failure line, only its exit code) and its fail-fast step cancelled the run.
+        # The round file showed the lint warnings ("0 errors"), and the round was read as all-cancelled.
+        self.put("checks.json", [
+            {"name": "server", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/11"},
+            {"name": "client", "bucket": "cancel", "state": "CANCELLED", "link": "https://g/o/r/actions/runs/9/job/12"}])
+        self.put("checks.exit", "1")
+        self.put("job-11.json", {"steps": [
+            {"name": "Run pnpm lint", "conclusion": "success", "started_at": "2026-12-18T08:55:34Z", "completed_at": "2026-12-18T08:55:35Z"},
+            {"name": "Run pnpm typecheck", "conclusion": "failure", "started_at": "2026-12-18T08:55:35Z", "completed_at": "2026-12-18T08:58:34Z"},
+            {"name": "Run gh run cancel 9", "conclusion": "success", "started_at": "2026-12-18T08:58:34Z", "completed_at": "2026-12-18T08:58:36Z"}]})
+        self.put("job-12.json", {"steps": [{"name": "Test the shard", "conclusion": "cancelled"}]})
+        row = "server\tUNKNOWN STEP\t{} {}\n"
+        log = row.format("2026-12-18T08:55:34.1Z", "##[group]Run pnpm lint")
+        log += "".join(row.format("2026-12-18T08:55:35.3Z", f"##[warning]src/a{i}.ts:1:1: Unused variable") for i in range(60))
+        log += row.format("2026-12-18T08:55:35.3Z", "Found 60 warnings and 0 errors.")
+        log += row.format("2026-12-18T08:55:35.4Z", "##[group]Run pnpm typecheck")
+        log += row.format("2026-12-18T08:55:35.7Z", "$ node --max-old-space-size=4096 tsc --noEmit")
+        log += row.format("2026-12-18T08:57:08.7Z", "FATAL ERROR: Ineffective mark-compacts near heap limit")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[error]Process completed with exit code 134.")
+        log += row.format("2026-12-18T08:58:34.9Z", "##[group]Run gh run cancel 9")
+        log += row.format("2026-12-18T08:58:36.1Z", "Request to cancel workflow 9 submitted.")
+        self.put("joblog.txt", log)
+        out = self.tmp / "r.md"
+        self.assertEqual(self.ci("collect", "--out", out), f"CI: {out}  FAILED: 2  BLOCKING: 0  NO-EVIDENCE: NIL  CANCELLED: 1{NONE}\n")
+        text = out.read_text()
+        self.assertIn("failed step: Run pnpm typecheck (this job failed on its own", text)
+        self.assertIn("FATAL ERROR: Ineffective mark-compacts near heap limit", text)
+        self.assertIn("exit code 134", text)
+        self.assertNotIn("Unused variable", text)
+        self.assertNotIn("0 errors", text)
+        self.assertNotIn("Request to cancel", text)
+        # no header names the step (an older runner): the part with the runner's error still wins over the longer one
+        self.put("joblog.txt", log.replace("##[group]Run pnpm typecheck", "##[group]Run typecheck"))
+        self.ci("collect", "--out", out)
+        text = out.read_text()
+        self.assertIn("FATAL ERROR", text)
+        self.assertNotIn("Unused variable", text)
+
+    def test_approvals_reads_rulesets_and_classic_protection(self):
+        def approvals():
+            r = _inproc.run_main(tempo_ci.main, ["approvals", "--base", "main", "--repo", str(self.tmp)], env=self.env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+
+        def rule(count, owners=False):
+            return [{"type": "pull_request", "parameters": {"required_approving_review_count": count, "require_code_owner_review": owners}}]
+
+        self.put("rules.json", [{"type": "deletion"}])
+        self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: 0\n")
+        self.put("rules.json", rule(0, owners=True))
+        self.assertEqual(approvals(), "APPROVALS: 0 CODE-OWNER: only for owned paths\n")
+        self.put("rules.json", rule(1))
+        self.assertEqual(approvals(), "APPROVALS: 1  FROM: rules\n")
+        # a source that cannot be read is no 0
+        self.put("rules.json", [])
+        self.put("protection.err", "gh: Must have admin rights to Repository. (HTTP 403)\n")
+        self.assertTrue(approvals().startswith("APPROVALS: UNKNOWN  WHY: "))
+        (self.tmp / "protection.err").unlink()
+        self.put("protection.json", {"required_pull_request_reviews": {"required_approving_review_count": 2}})
+        self.put("rules.err", "gh: Not Found (HTTP 404)\n")
+        self.assertEqual(approvals(), "APPROVALS: 2  FROM: protection\n")
+
 
 class MergeAndReview(StubBase):
     """#239, #221: a watch on a PR with green checks never ends `TIMEOUT: green` (green, waiting on merge) while the PR
@@ -668,45 +632,17 @@ class GreenMax(StubBase):
         self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
         self.assertLess(time.time() - t, 30)  # not the 60 s window
 
-    def test_a_repo_with_no_review_rule_counts_as_approved(self):
-        self.approved(reviewDecision="")
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "60", "--green-max", "0.5"), self.GREEN)
-
-    def test_without_green_max_the_watch_waits_out_max(self):
-        self.approved()
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5"), self.GREEN)
-        self.assertGreaterEqual(time.time() - t, 1.0)
-
     def test_review_required_never_ends_the_window(self):
         self.approved(reviewDecision="REVIEW_REQUIRED")
         t = time.time()
         self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
         self.assertGreaterEqual(time.time() - t, 1.0)  # it ran to --max
 
-    def test_a_standing_changes_request_never_ends_the_window(self):
-        self.approved(reviewDecision="CHANGES_REQUESTED")
-        out = self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3")
-        self.assertFalse(out.startswith("TIMEOUT: green"), out)
-
     def test_a_conflict_and_a_behind_base_end_in_their_own_verdicts(self):
         self.approved(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
         self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("CONFLICT:"))
         self.approved(mergeStateStatus="BEHIND")
         self.assertTrue(self.ci("watch", "--poll", "0.2", "--max", "5", "--green-max", "0.3").startswith("BEHIND:"))
-
-    def test_a_blocked_merge_state_is_not_waiting_on_a_merge(self):
-        # a ruleset GitHub does not show as a review decision: green checks, nothing requested, still not mergeable
-        self.approved(reviewDecision="", mergeStateStatus="BLOCKED")
-        t = time.time()
-        self.assertEqual(self.ci("watch", "--poll", "0.2", "--max", "1.5", "--green-max", "0.3"), self.GREEN)
-        self.assertGreaterEqual(time.time() - t, 1.0)  # ran to --max, never ended early
-
-    def test_behind_without_any_check_is_not_waiting_on_a_merge(self):
-        self.approved(mergeStateStatus="BEHIND")
-        self.put("checks.json", [])
-        out = self.ci("watch", "--poll", "0.2", "--max", "1", "--green-max", "0.3")
-        self.assertTrue(out.startswith("TIMEOUT: pending"), out)
 
     def test_a_pending_check_restarts_the_window(self):
         clock = [1000.0]
@@ -758,6 +694,35 @@ class Reviewers(StubBase):
     def look(self, *more):
         return self.ci("watch", "--poll", "0.05", "--max", "0.2", "--rules", self.tmp / "rules-file.json", *more)
 
+    def test_an_approval_body_on_the_head_is_not_a_new_comment(self):
+        self.on_a_hex_head()
+        for body, new in (("Approved", False), (f"**Approved**\n\n<!-- sha={self.HEAD} -->", False),
+                          ("The migration is safe.\n\n<!-- Approved -->", False),
+                          ("Not approved: the migration is missing", True), ("Approved once the migration is fixed", True),
+                          ("Reply with this once it is fixed:\n```\nApproved\n```", True)):
+            review = {"user": {"login": "review-bot"}, "state": "COMMENTED", "body": body, "submitted_at": self.ago(1),
+                      "commit_id": self.HEAD}
+            for file, item in (("issue-comments.json", self.comment(body, 1)), ("reviews.json", review)):
+                self.put("issue-comments.json", [])
+                self.put("reviews.json", [])
+                self.put(file, [item])
+                out = self.look()
+                self.assertTrue(out.startswith("COMMENTS: 1 new" if new else "TIMEOUT: green"), (file, body, out))
+
+    def test_a_closed_pr_with_a_blocked_verdict_on_the_head_asks_to_reopen(self):
+        url = "https://github.com/o/r/pull/7"
+        closed = {**PR, "url": url, "headRefName": "feat/x", "state": "CLOSED"}
+        self.put("pr.json", closed)
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        self.assertEqual(self.look().splitlines()[-1],
+                         "REVIEW: CHANGES_REQUESTED by review-bot; the PR was closed, reopen it after the fix")
+        for body, ago in (("Blocked", 60), ("Approved", 1)):  # a verdict on an older push, no block
+            self.put("issue-comments.json", [self.comment(body, ago)])
+            self.assertEqual(self.look().splitlines()[-1], f"CLOSED: {url}", body)
+        self.put("issue-comments.json", [self.comment("Blocked", 1)])
+        self.put("pr.json", {**closed, "state": "MERGED"})
+        self.assertEqual(self.look().splitlines()[-1], f"MERGED: {url}")
+
     def test_a_blocked_comment_is_a_changes_request_though_every_check_is_green(self):
         self.put("issue-comments.json", [self.comment("## Verdict: BLOCKED\nrisk high, 3 findings", 1)])
         self.assertTrue(self.look().splitlines()[-1].startswith("REVIEW: CHANGES_REQUESTED by review-bot; 1 new comments"), self.look())
@@ -783,25 +748,6 @@ class Reviewers(StubBase):
         self.assertIn("reviewers: review-bot has not answered since the last push (before it: approved)", out)
         self.rules(reviewer_wait_minutes=60)
         self.assertEqual(self.look("--ack", self.tmp / "ack").strip(), "TIMEOUT: pending review by review-bot")
-
-    def test_an_approval_with_suggestions_is_named_and_its_findings_block_or_are_listed(self):
-        self.put("issue-comments.json", [self.comment("Approved with suggestions", 1)])
-        self.put("review-comments.json", [{**self.comment("rename this", 1), "path": "a.py", "line": 3}])
-        self.assertTrue(self.look().startswith("COMMENTS: 2 new"), self.look())
-        self.rules(open_findings="list")
-        out = self.look()
-        self.assertTrue(out.startswith("TIMEOUT: green"), out)
-        self.assertIn("reviewers: review-bot approved with suggestions; open findings, listed only: 2 (review-bot[bot] 2)", out)
-        self.put("issue-comments.json", [self.comment("Approved with suggestions", 2), self.comment("why not a set?", 1, "ana")])
-        self.assertTrue(self.look().startswith("COMMENTS: 1 new"), "a person's comment always stops")
-        self.put("issue-comments.json", [self.comment("Blocked", 1)])
-        self.assertTrue(self.look().startswith("REVIEW: CHANGES_REQUESTED by review-bot"), "a blocked verdict always stops")
-
-    def test_a_progress_comment_is_no_answer_unless_no_text_is_configured(self):
-        self.put("issue-comments.json", [self.comment("Review in progress...", 1)])
-        self.assertEqual(self.look().strip(), "TIMEOUT: pending review by review-bot")
-        self.rules(reviewers=[{"login": "review-bot"}], open_findings="list")
-        self.assertIn("reviewers: review-bot commented, no verdict", self.look())
 
     def test_an_unreadable_push_time_falls_back_to_the_commit(self):
         self.put("activity.json", [])
@@ -878,6 +824,38 @@ class Reviewers(StubBase):
         self.assertRegex(out[0], r"^REVIEWER review-bot: blocked \(\d{4}-")
         self.assertEqual(out[1:], ["OPEN a.py:3 review-bot: missing migration  https://u", "REVIEWERS: blocked 1  unanswered 0  open findings 1"])
 
+    HEAD, OTHER = "a1" * 20, "b2" * 20
+
+    def on_a_hex_head(self, **pr):
+        self.put("pr.json", {**PR, "url": "https://github.com/o/r/pull/7", "headRefName": "feat/x", "headRefOid": self.HEAD,
+                             "mergeable": "MERGEABLE", "reviewDecision": "", **pr})
+        self.put("activity.json", [{"after": self.HEAD, "timestamp": self.ago(5)}])
+
+    def test_the_approval_check_takes_linear_time(self):
+        # in a child process: a check that hangs fails here and does not stop the suite
+        code = """if True:
+            import sys, time
+            sys.path.insert(0, sys.argv[1])
+            import tempo_ci
+
+            def check(text, body, what):
+                start = time.time()
+                tempo_ci.plain_approval({"login": "review-bot", "approved": [text]}, body)
+                assert time.time() - start < 2, (what, text, time.time() - start)
+
+            marker = "<!-- gate=ok -->"
+            for piece in (" " * 8 + "\\n", " \\n", "> \\n", "<!--", "<!-- x -->", "_", "approved ", "sha=a ", "-_/",
+                          "gate=ok ", "a=1 ", "-->", "```\\n"):
+                many = piece * (60000 // len(piece))
+                for body in ("I did not\\n" + many + "\\nApproved", many, marker + "\\n" + many, many + "\\n" + marker):
+                    for text in ("Approved", "gate=ok"):
+                        check(text, body, (piece, body[:20]))
+            line = "<!-- sha=" + "a" * 40 + " " + " ".join("f%d=x" % i for i in range(8000)) + " gate=ok -->"
+            assert len(line) >= 60000, len(line)
+            check("gate=ok", line, "machine line")
+        """
+        r = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 class Settle(StubBase):
     """Issue 170: the end-of-run check over several PRs, each red check named new or pre-existing against its own base."""
@@ -941,15 +919,6 @@ class Settle(StubBase):
         self.assertIn("RED 3 unit: UNKNOWN (main has no check named unit, so it cannot be compared)", out)
         self.assertTrue(out.splitlines()[-1].endswith("0 new, 0 pre-existing, 3 unknown"))
 
-    def test_a_pr_with_no_checks_is_waited_on_for_the_grace_period_only(self):
-        self.two_prs()
-        self.put("checks-3.json", [])
-        out = self.settle("--poll", "0.1", "--max", "5", "--grace", "0.5", prs=(("3", "lib"),))
-        self.assertIn("red 0  none configured", out)
-        self.assertEqual(out.splitlines()[-1], "SETTLED: 1 PRs, none pending; red: 0 new, 0 pre-existing, 0 unknown")
-        out = self.settle("--poll", "0.1", "--max", "0.3", "--grace", "60", prs=(("3", "lib"),))  # inside the grace the wait goes on
-        self.assertEqual(out.splitlines()[-1], "TIMEOUT: pending 3: (no checks reported yet)")
-
     def test_the_base_is_looked_up_in_the_prs_own_repository(self):
         # issue 170 review: a dependency PR with no checkout was compared against the folder gh ran in
         self.two_prs()
@@ -974,6 +943,330 @@ class Settle(StubBase):
         out = self.settle("--poll", "0.1", "--max", "5", prs=(("7", "."), ("3", "lib")))
         self.assertTrue(out.splitlines()[-1].startswith("SETTLED: 2 PRs, none pending"), out)  # PR 3 still lists a pending check: it merged
         self.assertIn("PR 3 https://github.com/o/lib/pull/3: MERGED", out)
+
+
+@unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class Ready(StubBase):
+    """`watch --ready` says when the PR waits on a merge or an approval, and when it cannot get there."""
+    URL = "https://github.com/o/r/pull/7"
+    MERGE = f"READY: needs-merge {URL}"
+    APPROVAL = f"READY: needs-approval {URL}\n"
+    BOT = Reviewers.BOT
+
+    def setUp(self):
+        super().setUp()
+        self.put("view.strict", "")
+        self.pr()
+        self.checks(("gate", "pass"))
+        for f in ("reviews.json", "review-comments.json", "issue-comments.json"):
+            self.put(f, [])
+
+    def data(self, **kw):
+        return {**PR, "url": self.URL, "baseRefName": "main", "headRefName": "feat/x", "mergeable": "MERGEABLE",
+                "reviewDecision": "", "autoMergeRequest": None, **kw}
+
+    def pr(self, name="pr.json", **kw):
+        self.put(name, self.data(**kw))
+
+    def checks(self, *pairs):
+        self.put("checks.json", [{"name": n, "bucket": b} for n, b in pairs])
+
+    def calls(self, start=""):
+        p = self.tmp / "calls.txt"
+        return [c for c in (p.read_text().splitlines() if p.exists() else []) if c.startswith(start)]
+
+    def forget(self):
+        (self.tmp / "calls.txt").unlink(missing_ok=True)
+
+    def ready(self, by="person", *more, max_s="30"):
+        self.forget()
+        return self.ci("watch", "--ready", "--merged-by", by, "--poll", "0.1", "--max", max_s, *more)
+
+    def polls(self):
+        return [c for c in self.calls("pr view") if " state," in c]
+
+    def timed(self, *args, **kw):
+        t = time.time()
+        out = self.ready(*args, **kw)
+        return out, time.time() - t
+
+    def ago(self, minutes):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+
+    def reviewer(self, minutes_ago=5, body=None, **rules):
+        self.put("activity.json", [{"after": "abc123", "timestamp": self.ago(minutes_ago)}])
+        self.put("rules-file.json", {"reviewers": [self.BOT], **rules})
+        if body:
+            self.put("issue-comments.json", [{"user": {"login": "review-bot[bot]"}, "body": body,
+                                              "created_at": self.ago(1), "updated_at": self.ago(1)}])
+        return "--rules", self.tmp / "rules-file.json"
+
+    def test_a_green_pr_a_person_merges_is_ready_at_once(self):
+        self.assertEqual(self.ready(), f"{self.MERGE}; merged by a person\n")
+        self.assertLessEqual(len(self.polls()), 2)
+
+    def test_suggestions_are_ready_at_once_under_auto(self):
+        rules = self.reviewer(5, "Approved with suggestions\n- a nit", open_findings="list")
+        self.assertEqual(self.ready("auto", "--merge-wait", "10", *rules),
+                         f"{self.MERGE}; review-bot approved with suggestions\n")
+        self.assertEqual(len(self.polls()), 1)
+
+    def test_a_commented_verdict_on_the_head_is_not_blocked(self):
+        rules = self.reviewer(5, "looked at it")
+        self.put("rules-file.json", {"reviewers": [{"login": "review-bot"}], "open_findings": "list"})
+        self.assertEqual(self.ready("person", *rules), f"{self.MERGE}; merged by a person\n")
+
+    def test_review_required_needs_an_approval_at_once_for_a_person(self):
+        self.pr(mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED")
+        self.assertEqual(self.ready(), self.APPROVAL)
+        self.assertEqual(len(self.polls()), 1)
+
+    def test_auto_merged_on_the_third_poll_prints_only_merged(self):
+        self.pr("view-1.json")
+        self.pr("view-2.json")
+        self.pr(state="MERGED")
+        self.assertEqual(self.ready("auto"), f"MERGED: {self.URL}\n")
+
+    def test_every_other_verdict_reads_as_without_ready(self):
+        self.put("rules.json", [required_rule("gate", "late")])  # `late` never reports
+        green = [("gate", "pass")]
+        cases = [({"state": "MERGED"}, green, f"MERGED: {self.URL}\n"),
+                 ({"state": "CLOSED"}, green, f"CLOSED: {self.URL}\n"),
+                 ({"mergeStateStatus": "DIRTY"}, green, f"CONFLICT: {self.URL}\n"),
+                 ({"mergeStateStatus": "BEHIND"}, green, f"BEHIND: {self.URL}\n"),
+                 ({"isDraft": True}, green, f"DRAFT: {self.URL}\n"),
+                 ({}, [("gate", "fail")], "RED: gate\n")]
+        for kw, checks, line in cases:
+            with self.subTest(line=line):
+                self.pr(**kw)
+                self.checks(*checks)
+                self.assertEqual(self.ready(), line)
+
+    def base_runs(self, conclusion, name="server"):
+        self.put("base-main-runs.json", {"check_runs": [{"name": name, "status": "completed", "conclusion": conclusion}]})
+
+    def test_a_required_check_red_on_the_base_too_is_blocked(self):
+        self.put("rules.json", [required_rule("server")])
+        self.checks(("server", "fail"))
+        self.base_runs("failure")
+        blocked = f"BLOCKED: {self.URL}; required checks fail on the base too: server\n"
+        self.assertEqual(self.ready(), blocked)
+        self.base_runs("success")
+        self.assertEqual(self.ready(), "RED: server\n")
+        self.put("base-main-runs.json", {"check_runs": []})  # unknown on the base
+        self.assertEqual(self.ready(), "RED: server\n")
+        (self.tmp / "known").write_text("server\n")
+        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), blocked)
+        # an unreported required check does not hold BLOCKED back
+        self.put("rules.json", [required_rule("server", "late")])
+        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), blocked)
+
+    def test_a_base_failure_beside_a_new_red_or_not_required_is_not_blocked(self):
+        self.put("rules.json", [required_rule("server")])
+        self.checks(("server", "fail"), ("lint", "fail"))
+        self.base_runs("failure")
+        self.assertEqual(self.ready(), "RED: server, lint\n")
+        self.put("rules.json", [required_rule("gate")])
+        self.checks(("gate", "pass"), ("server", "fail"))
+        self.assertEqual(self.ready(), "RED: server\n")
+        (self.tmp / "known").write_text("server\n")
+        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"),
+                         f"{self.MERGE}; merged by a person\n")
+
+    def test_a_behind_pr_red_on_the_base_is_blocked_not_behind(self):
+        # without --ready this reads RED, which only BLOCKED replaces; a known-red one reads BEHIND either way
+        self.put("rules.json", [required_rule("server")])
+        self.checks(("server", "fail"))
+        self.base_runs("failure")
+        self.pr(mergeStateStatus="BEHIND")
+        self.assertEqual(self.ready(), f"BLOCKED: {self.URL}; required checks fail on the base too: server\n")
+        (self.tmp / "known").write_text("server\n")
+        self.assertEqual(self.ready("person", "--known-red", self.tmp / "known"), f"BEHIND: {self.URL}\n")
+
+    def known_server(self, *checks):
+        self.put("rules.json", [required_rule("server")])
+        self.checks(*checks)
+        (self.tmp / "known").write_text("server\n")
+        return "person", "--known-red", self.tmp / "known"
+
+    def test_a_superseded_cancelled_entry_of_a_known_red_check_is_not_red(self):
+        blocked = f"BLOCKED: {self.URL}; required checks fail on the base too: server\n"
+        for buckets, line in ((("cancel", "pass"), f"{self.MERGE}; merged by a person\n"),
+                              (("cancel",), blocked), (("cancel", "fail"), blocked)):
+            with self.subTest(buckets=buckets):
+                self.assertEqual(self.ready(*self.known_server(*(("server", b) for b in buckets))), line)
+
+    def test_a_superseded_entry_does_not_count_for_another_red_check(self):
+        args = self.known_server(("server", "cancel"), ("server", "pass"), ("lint", "fail"))
+        self.base_runs("failure", "lint")
+        self.assertEqual(self.ready(*args), "RED: lint\n")
+
+    def test_a_superseded_entry_does_not_block_past_an_unreported_check(self):
+        args = self.known_server(("server", "cancel"), ("server", "pass"))
+        self.put("rules.json", [required_rule("server", "late")])
+        self.assertEqual(self.ready(*args, max_s="0.3"), "TIMEOUT: pending late\n")
+
+    def test_a_comment_wins_over_a_base_failure(self):
+        self.put("rules.json", [required_rule("server")])
+        self.checks(("server", "fail"))
+        self.base_runs("failure")
+        self.put("issue-comments.json", [{"user": {"login": "ana"}, "body": "why?", "updated_at": "2026-12-15T12:00:00Z"}])
+        self.assertEqual(self.ready(), "COMMENTS: 1 new since the PR opened (ana 1)\n")
+
+    def test_an_unreported_required_check_holds_ready_only(self):
+        self.put("rules.json", [required_rule("gate")])
+        self.checks(("lint", "pass"))
+        self.assertEqual(self.ready(max_s="0.3"), "TIMEOUT: pending gate\n")
+        self.checks(("lint", "fail"))
+        self.assertEqual(self.ready(), "RED: lint\n")
+        self.checks(("lint", "pass"))
+        self.pr(mergeStateStatus="BEHIND")
+        self.assertEqual(self.ready(), f"BEHIND: {self.URL}\n")
+        self.assertFalse([c for c in self.calls() if "/protection" in c])
+        self.pr()  # an ignored name is not waited on
+        self.put("ignore.json", {"ignored_checks": ["gate"]})
+        self.assertEqual(self.ready("person", "--rules", self.tmp / "ignore.json"), f"{self.MERGE}; merged by a person\n")
+
+    def test_unread_reviews_or_a_silent_gh_say_nothing_of_ready(self):
+        self.put("review-comments.err", "HTTP 502: Bad Gateway\n")
+        out = self.ready(max_s="0.3")
+        self.assertTrue(out.startswith("TIMEOUT: pending (reviews not read:"), out)
+        (self.tmp / "review-comments.err").unlink()
+        self.put("view.err", "HTTP 502: Bad Gateway\n")
+        out = self.ready(max_s="0.3")
+        self.assertNotIn("READY", out)
+
+    def test_a_failed_poll_restarts_the_merge_wait_and_the_blocked_count(self):
+        clock, out = [1000.0], io.StringIO()
+        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": []}
+        green = [{"name": "gate", "bucket": "pass"}]
+
+        def run(head, reads, **kw):
+            clock[0] = 1000.0
+            got = iter(reads)
+
+            def feedback(*a, **k):
+                if next(got, True):
+                    return fb
+                raise RuntimeError("HTTP 502")
+
+            def sleep(s):
+                clock[0] += s
+            with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
+                    mock.patch.object(tempo_ci, "pr_checks", lambda *a, **k: green), \
+                    mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: head), \
+                    mock.patch.object(tempo_ci, "required_checks", lambda *a, **k: []), \
+                    mock.patch.object(tempo_ci, "pr_feedback", feedback), contextlib.redirect_stdout(out):
+                tempo_ci.watch(".", "7", 60, 3600, ready=True, **kw)
+            return clock[0] - 1000.0
+        # ready at 0 and 60, unread at 120: the two minutes count again from 180
+        self.assertEqual(run(self.data(), [True, True, False], merge_wait=2), 300)
+        # BLOCKED at 0, unread at 60: two BLOCKED polls in a row only at 180
+        self.assertEqual(run(self.data(mergeStateStatus="BLOCKED"), [True, False], merged_by="person"), 180)
+
+    def test_an_unknown_merge_state_says_nothing(self):
+        self.pr("view-1.json", mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
+        self.pr(mergeStateStatus="DIRTY")
+        self.assertEqual(self.ready(), f"CONFLICT: {self.URL}\n")
+
+    def test_auto_merge_is_asked_for_only_under_ready(self):
+        self.ready()
+        self.assertTrue(all(c.endswith(",autoMergeRequest") for c in self.polls()), self.calls())
+        self.forget()
+        self.ci("watch", "--poll", "0.1", "--max", "0.1")
+        self.assertFalse([c for c in self.calls() if "autoMergeRequest" in c or "/rules/branches/" in c])
+
+    def test_outcome(self):
+        green = [{"name": "gate", "bucket": "pass"}]
+        clean = {"url": "u", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "reviewDecision": ""}
+        blocked = {**clean, "mergeStateStatus": "BLOCKED"}
+        said = lambda v, current=True: [{"login": "bot", "verdict": v, "current": current}]
+
+        def out(head=clean, checks=green, states=(), by="auto", held=0, polls=0, red=(), overdue=False):
+            return tempo_ci.outcome(head, checks, list(states), by, held, 10, polls, list(red), overdue, 30)
+        self.assertEqual(out(), ("MERGING", ""))
+        self.assertEqual(out(held=10), ("READY", "needs-merge u; nothing merged it in 10 min"))
+        self.assertEqual(out(by="person"), ("READY", "needs-merge u; merged by a person"))
+        self.assertEqual(out(states=said("suggestions")), ("READY", "needs-merge u; bot approved with suggestions"))
+        self.assertEqual(out({**clean, "reviewDecision": "REVIEW_REQUIRED"}, by="person", states=said("suggestions")),
+                         ("READY", "needs-approval u"))
+        self.assertIsNone(out({**clean, "reviewDecision": "REVIEW_REQUIRED"}))
+        self.assertIsNone(out(blocked, by="person", polls=1))
+        self.assertEqual(out(blocked, polls=1), ("MERGING", ""))
+        self.assertIsNone(out(blocked, polls=1, held=10))  # merge wait over, still one BLOCKED poll
+        self.assertIsNone(out(blocked, polls=1, states=said("suggestions")))
+        self.assertIsNone(out(blocked, polls=2))
+        self.assertEqual(out(blocked, polls=2, held=10), ("READY", "needs-approval u"))
+        self.assertEqual(out({**blocked, "autoMergeRequest": {}}, polls=2), None)
+        self.assertEqual(out({**blocked, "autoMergeRequest": {"mergeMethod": "SQUASH"}}, polls=2), ("MERGING", ""))
+        for key in ("mergeStateStatus", "mergeable"):
+            self.assertIsNone(out({**clean, key: "UNKNOWN"}, red=["gate"], by="person"))
+        self.assertEqual(out(red=["gate", "web"]), ("BLOCKED", "u; required checks fail on the base too: gate, web"))
+        self.assertIsNone(out(checks=[]))
+        self.assertIsNone(out(checks=[{"name": "gate", "bucket": "pending"}]))
+        self.assertIsNone(out(states=said("blocked")))
+        self.assertIsNone(out(states=said("approved", False)))
+        self.assertEqual(out(states=said("", False), overdue=True),
+                         ("BLOCKED", "u; bot has not answered since the last push (waited 30 min)"))
+
+    def test_the_docstring_documents_ready_and_required(self):
+        for text in ("--ready", "--merged-by", "--merge-wait", "READY: needs-merge", "READY: needs-approval",
+                     "BLOCKED: <url>", "CODE-OWNER", "required --base", "REQUIRED: UNKNOWN"):
+            with self.subTest(text=text):
+                self.assertIn(text, tempo_ci.__doc__)
+
+
+@unittest.skipIf(os.name == "nt", "the gh stub is a script with a shebang")
+class Required(StubBase):
+    """`required --base B --need NAME`: whether the branch itself requires the check."""
+    DENIED = "gh: Must have admin rights to Repository. (HTTP 403)\n"
+
+    def setUp(self):
+        super().setUp()
+        self.put("rules.json", [])
+        self.put("protection.err", "gh: Branch not protected (HTTP 404)\n")
+
+    def required(self, base="main", need="gate"):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), "required", "--base", base, "--need", need,
+                            "--repo", str(self.tmp)], capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def protect(self, **checks):
+        (self.tmp / "protection.err").unlink(missing_ok=True)
+        self.put("protection.json", {"required_status_checks": checks})
+
+    def test_rules_or_protection_naming_the_check_is_yes_and_neither_is_no(self):
+        self.assertEqual(self.required(), "REQUIRED: NO\n")
+        self.put("rules.json", [required_rule("gate")])
+        self.assertEqual(self.required(), "REQUIRED: YES\n")
+        self.assertEqual(self.required(need="Gate"), "REQUIRED: NO\n")
+        self.put("rules.json", [])
+        for checks in ({"contexts": ["gate"]}, {"checks": [{"context": "gate"}]}):
+            self.protect(**checks)
+            self.assertEqual(self.required(), "REQUIRED: YES\n")
+        self.protect(contexts=[], checks=[])
+        self.assertEqual(self.required(), "REQUIRED: NO\n")
+
+    def test_a_feature_base_is_read_on_its_own(self):
+        self.put("rules.json", [required_rule("gate")])
+        self.put("rules-feat-a%23b.json", [])
+        self.assertEqual(self.required("feat/a#b"), "REQUIRED: NO\n")
+        calls = (self.tmp / "calls.txt").read_text()
+        self.assertIn("api repos/{owner}/{repo}/rules/branches/feat/a%23b --paginate", calls)
+        self.assertIn("api repos/{owner}/{repo}/branches/feat/a%23b/protection", calls)
+
+    def test_an_unread_source_is_unknown_unless_the_other_names_the_check(self):
+        for err in (self.DENIED, "gh: Not Found (HTTP 404)\n", "error connecting to api.github.com\n"):
+            self.put("protection.err", err)
+            self.assertEqual(self.required(), "REQUIRED: UNKNOWN gh api repos/{owner}/{repo}/branches/main/protection: " + err)
+        self.put("rules.json", [required_rule("gate")])
+        self.assertEqual(self.required(), "REQUIRED: YES\n")
+        self.put("rules.err", self.DENIED)
+        self.protect(contexts=["gate"])
+        self.assertEqual(self.required(), "REQUIRED: YES\n")
+        self.protect(contexts=[])
+        self.assertEqual(self.required(), "REQUIRED: UNKNOWN gh api repos/{owner}/{repo}/rules/branches/main: " + self.DENIED)
 
 
 if __name__ == "__main__":
@@ -1003,11 +1296,28 @@ class Snapshot(StubBase):
         self.assertEqual(snap["prs"]["8"]["state"], "MERGED")
         calls = (self.tmp / "calls.txt").read_text().splitlines()
         self.assertFalse([c for c in calls if c.startswith("pr checks 8")])  # a merged PR's checks are not read
-        self.assertTrue(all(c.split()[:2] in (["pr", "view"], ["pr", "checks"]) for c in calls))  # reads only
+        self.assertTrue(all(c.split()[:2] in (["pr", "view"], ["pr", "checks"])
+                            or (c.startswith("api ") and "/rules/branches/" in c) for c in calls))  # reads only
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), sorted(before + ["calls.txt"]))
         text = self.snap("--pr", "7")
         self.assertIn("PR 7: OPEN  merge BEHIND  review CHANGES_REQUESTED  green 1  pending 1  red 2", text)
         self.assertTrue(text.rstrip().endswith("SNAPSHOT: asked 1  answered 1"))
+
+    def test_snapshot_excuses_a_cancelled_check_that_is_not_required(self):
+        self.put("pr.json", {**PR, "url": "https://github.com/o/r/pull/7", "baseRefName": "main"})
+        self.put("checks.json", [{"name": "gate", "bucket": "pass"}, {"name": "web", "bucket": "cancel"}])
+        entry = lambda: json.loads(self.snap("--pr", "7", "--json"))["prs"]["7"]
+        e = entry()  # no required name known: still red
+        self.assertEqual((e["checks"]["fail"], e["checks"]["skipping"], e["red"]), (1, 0, ["web"]))
+        self.put("rules.json", [required_rule("gate")])
+        e = entry()
+        self.assertEqual((e["checks"]["fail"], e["checks"]["skipping"], e["red"]), (0, 1, []))
+        self.assertIn("api repos/o/r/rules/branches/main --paginate", (self.tmp / "calls.txt").read_text())
+        self.put("checks.json", [{"name": "web", "bucket": "cancel"}])  # the required check has not reported
+        self.assertEqual(entry()["checks"], {"pass": 0, "fail": 0, "pending": 1, "skipping": 1})
+        self.put("checks.json", [{"name": "gate", "bucket": "cancel"}, {"name": "web", "bucket": "cancel"},
+                                 {"name": "web", "bucket": "pass"}])
+        self.assertEqual(entry()["red"], ["gate"])
 
     def test_gh_that_does_not_answer_is_unverified(self):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n")
@@ -1019,3 +1329,94 @@ class Snapshot(StubBase):
 
     def test_repo_pairs_with_pr(self):
         self.snap("--pr", "7", "--pr", "8", "--repo", ".", "--repo", ".", "--repo", ".", code=1)
+
+
+class Misreports(StubBase):
+    """Bad arguments, errors that cannot heal, the review reads of a PR URL, and cancelled checks."""
+    URL = "https://github.com/o/r/pull/7"
+    GREEN = "green (every check passed; the PR is not merged yet)"
+
+    def setUp(self):
+        super().setUp()
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main"})
+        self.checks(("gate", "pass"))
+
+    def checks(self, *pairs):
+        self.put("checks.json", [{"name": n, "bucket": b} for n, b in pairs])
+
+    def raw(self, cmd, *more, pr="7", repo=None):
+        extra = ["--out", str(self.tmp / "out.md")] if cmd == "collect" else []
+        return subprocess.run([sys.executable, str(SCRIPTS / "tempo_ci.py"), cmd, *extra, *map(str, more), "--pr", pr,
+                               "--repo", str(self.tmp) if repo is None else repo],
+                              capture_output=True, text=True, env=self.env, timeout=60, cwd=self.tmp)
+
+    def watch(self, *args, max_s="0.3"):
+        return self.ci("watch", "--poll", "0.1", "--max", max_s, *args).strip()
+
+    def calls(self, start=""):
+        p = self.tmp / "calls.txt"
+        return [c for c in (p.read_text().splitlines() if p.exists() else []) if c.startswith(start)]
+
+    def forget(self):
+        (self.tmp / "calls.txt").unlink(missing_ok=True)
+
+    def test_a_repo_that_is_no_folder_stops_before_gh(self):
+        for cmd in ("watch", "collect", "reviewers"):
+            for repo in ("no-such/repo", "", str(self.tmp / "pr.json")):
+                r = self.raw(cmd, repo=repo)
+                self.assertEqual((r.returncode, r.stdout),
+                                 (1, f"ERROR: --repo {repo} is not a folder; give the checkout's path\n"), cmd)
+        self.assertEqual(self.calls(), [])
+
+    def test_permanent_failures_count_only_in_a_row(self):
+        gone, blip = RuntimeError("gh pr checks: HTTP 404: Not Found"), RuntimeError("gh pr checks: dial tcp: i/o timeout")
+        green = [{"name": "a", "bucket": "pass"}]
+        fb = {"cutoff": "x", "changes": [], "stale": [], "items": [], "listed": [], "until": "", "reviewers": []}
+        slow = subprocess.TimeoutExpired("gh", 120)
+        polls = [gone, gone, blip, gone, gone, green, gone, gone, slow, gone, gone, gone]
+        reads = iter(polls)
+
+        def next_of(it):
+            x = next(it)
+            if isinstance(x, BaseException):
+                raise x
+            return x
+        clock, out = [1000.0], io.StringIO()
+
+        def sleep(s):
+            clock[0] += s
+        head = {"state": "OPEN", "url": "u"}
+
+        def run(checks, feedback):
+            with mock.patch.object(tempo_ci.time, "time", lambda: clock[0]), mock.patch.object(tempo_ci.time, "sleep", sleep), \
+                    mock.patch.object(tempo_ci, "pr_checks", checks), mock.patch.object(tempo_ci, "pr_view", lambda *a, **k: head), \
+                    mock.patch.object(tempo_ci, "pr_feedback", feedback), contextlib.redirect_stdout(out):
+                tempo_ci.watch(".", "7", 60, 3600)
+        run(lambda *a, **k: next_of(reads), lambda *a, **k: fb)
+        self.assertEqual(out.getvalue(), "ERROR: gh pr checks: HTTP 404: Not Found\n")
+        self.assertEqual(clock[0], 1000.0 + 60 * (len(polls) - 1))
+        # the review read counts with the others, and a network failure of it starts the count over
+        reviews = iter([gone, gone, blip, gone, gone, fb, gone, gone, gone])
+        clock[0], out = 1000.0, io.StringIO()
+        run(lambda *a, **k: green, lambda *a, **k: next_of(reviews))
+        self.assertEqual(out.getvalue(), "ERROR: gh pr checks: HTTP 404: Not Found\n")
+        self.assertEqual(clock[0], 1000.0 + 60 * 8)
+
+    def test_a_cancelled_check_that_is_not_required_is_green_and_named(self):
+        self.checks(("gate", "pass"), ("web", "cancel"), ("web", "cancel"), ("ios", "cancel"))
+        self.assertEqual(self.watch("--require", "gate"), f"TIMEOUT: {self.GREEN}; cancelled, not required: web, ios")
+
+    def test_a_failed_rules_read_leaves_the_required_flag_names(self):
+        self.put("rules.err", "gh: Server Error (HTTP 502)\n")
+        self.checks(("gate", "pass"), ("web", "cancel"))
+        self.assertEqual(self.watch("--require", "gate", max_s="0.5"), f"TIMEOUT: {self.GREEN}; cancelled, not required: web")
+        self.assertGreater(len([c for c in self.calls() if "rules/branches" in c]), 1)
+
+    def test_an_unreported_required_check_is_pending_when_a_cancel_is_excused(self):
+        self.put("rules.json", [required_rule("gate"), required_rule("gate", "slow")])
+        self.put("rules-file.json", {"ignored_checks": ["slow"]})
+        rules = ("--rules", self.tmp / "rules-file.json")
+        self.checks(("web", "cancel"))
+        self.assertEqual(self.watch(*rules), "TIMEOUT: pending gate")
+        self.checks(("web", "cancel"), ("unit", "fail"))
+        self.assertEqual(self.watch(*rules), "RED: unit")

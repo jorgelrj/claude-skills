@@ -19,6 +19,7 @@ It never prints FAIL: only the verifier fails an audit, so a slip in a document'
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,7 +30,11 @@ sys.path.insert(0, str(HERE.parents[1] / "document-standard" / "scripts"))
 import check_doc  # noqa: E402
 
 sys.path.insert(0, str(HERE))
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
+import tempo_state  # noqa: E402
 
 if sys.platform == "win32":  # the console code page cannot carry every character a task or a hook holds
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -186,7 +191,7 @@ def check_docs(d, repo, a):
 
 
 def check_reviews(d, repo, a):
-    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "reviews", str(d), "--head", a.head, "--repo", str(repo),
+    r = subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "reviews", str(d), "--head", a.head, "--repo", str(repo),
                         *(["--order-check"] if a.order_check else [])], capture_output=True, text=True)
     lines = r.stdout.strip().splitlines()
     if r.returncode or not lines or lines[-1] != "REVIEWS: OK":
@@ -196,10 +201,10 @@ def check_reviews(d, repo, a):
 
 
 def state(d):
-    try:
-        return json.loads(read(d / "state.json"))
-    except (OSError, ValueError) as e:
-        raise Unclear(f"state.json: {e}")
+    found = tempo_state.read(d)
+    if found is None:
+        raise Unclear(f"task state: {d} holds no task")
+    return found
 
 
 def to_judge(d):
@@ -220,6 +225,10 @@ def to_judge(d):
 
 
 def main(argv=None):
+    return tempo_state.not_imported_exit(lambda: _main(argv))
+
+
+def _main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
     p.add_argument("--head", required=True)

@@ -1,9 +1,13 @@
 """What is new on a ticket since the task read it, and the QA summary on the card (#272), against a stub gh and atl.py."""
 import json
 import os
+import sys
 import unittest
+from pathlib import Path
 
 import test_config as tc
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import state_seed  # noqa: E402
 
 GH = """#!/usr/bin/env python3
 import os, pathlib, sys
@@ -31,6 +35,7 @@ class TicketNews(unittest.TestCase):
 
     def setUp(self):
         tc.Config.setUp(self)
+        state_seed.use(self, self.tmp / "cache")  # the store the commands of this test use
         (self.tmp / "bin").mkdir()
         (self.tmp / "bin" / "gh").write_text(GH)
         (self.tmp / "bin" / "gh").chmod(0o755)
@@ -72,10 +77,21 @@ class TicketNews(unittest.TestCase):
         self.assertIn("FAILED nothing to ack", self.news("--ack", code=1))
 
     def test_a_task_with_no_snapshot_uses_its_start_time(self):
-        (self.task / "state.json").write_text(json.dumps({"started": "2019-12-31 10:00"}))
+        state_seed.seed_task(self.task.parent, self.task.name, {"started": "2019-12-31 10:00"})
         out = self.news()
         self.assertIn("old one", out)
         self.assertIn("DESCRIPTION: not compared", out)
+
+    def test_a_task_whose_state_is_not_imported_is_said_and_nothing_is_imported(self):
+        (self.task / "state.json").write_text('{"task": "215", "flow": "BUG", "started": "2019-12-31 10:00"}')
+        self.assertRegex(self.news(code=4), r"^NOT IMPORTED: .*db import-files\n$")
+        self.assertTrue((self.task / "state.json").is_file())
+
+    def test_a_folder_that_is_no_task_is_named_and_no_state_file(self):
+        out = self.news(code=2)
+        self.assertIn("TICKET-NEWS: FAILED 215: ", out)
+        self.assertIn(f"{self.task} is not a task", out)
+        self.assertNotIn("state.json", out)
 
     def test_an_unreadable_tracker_is_said_and_never_reads_as_no_news(self):
         self.news("--start")

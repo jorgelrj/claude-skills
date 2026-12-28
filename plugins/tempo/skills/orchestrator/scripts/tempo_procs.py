@@ -54,7 +54,7 @@ Usage: tempo_procs.py <command> [args]
            Prints STOPPED per process, RAN per stop command, EXITED for a ledger entry with nothing
            left, FAILED for a process that would not stop, and (Windows) UNSURE for a live process that
            still names an exited entry's PID as parent but that no rule could tie to it (not stopped).
-           Children of a workspace task or split task (state.json children) are torn down too.
+           Children of a workspace task or split task (the children its state names) are torn down too.
   sweep    [--kill] [--kill-pid PID ...] [--min-age MIN] [--all-users]
            Machine-wide. LEFTOVER: marked processes whose session ended, or whose task is DONE,
            FAILED, ABORTED or DROPPED, or whose folder is gone (services also when the task waits on
@@ -75,7 +75,6 @@ Usage: tempo_procs.py <command> [args]
 Exit 0 ok, 1 something could not be stopped, 2 usage error.
 """
 import argparse
-import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -88,12 +87,19 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":  # run as a command: the `import tempo_procs` of tempo_state means this module
+    sys.modules.setdefault("tempo_procs", sys.modules[__name__])
+if __name__ == "__main__":  # on a fixed Python, before anything else
+    import tempo_python  # noqa: E402
+    if sys.argv[1:2] in (["session-end"], ["reap-job"], ["reap"], ["owner"], ["tag"]):
+        # these end processes or need no store, so they go on without a fixed Python; a session's end never searches
+        tempo_python.switch(search=False, required=False)
+    else:
+        tempo_python.switch(required=not tempo_python.helps())
 import tempo_os  # noqa: E402
 
 HOME_CACHE = Path(os.environ.get("TEMPO_CACHE") or Path.home() / ".cache" / "tempo")
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "scripts" / "tempo_config.py"
-REGISTRY = HOME_CACHE / "tasks"
-SESSIONS = HOME_CACHE / "sessions"
 ENDED = {"DONE", "FAILED", "ABORTED", "DROPPED"}
 TAG_RE = re.compile(r"\bTEMPO_TAG=([0-9a-f]{12})\b")
 OWNER_RE = re.compile(r"\bTEMPO_OWNER=(\d+)\b")
@@ -121,6 +127,9 @@ NEVER_RE = re.compile(r"^(-?(ba|z|fi)?sh|login|tmux|screen)(\s|$)|/System/|/usr/
 
 
 # ---------- process table ----------
+
+# A start token on macOS is `ps lstart` text. In a fixed zone and locale, one process has one token whoever asks.
+TOKEN_ENV = {"TZ": "UTC0", "LC_ALL": "C"}
 
 def _clk():
     try:
@@ -215,13 +224,15 @@ def snapshot(with_cwd=False):
         return out
     # macOS / BSD
     fmt = "pid=,ppid=,pgid=,rss=,uid=,etime=,lstart=,command="
-    base = subprocess.run(["ps", "-axww", "-o", fmt], capture_output=True, text=True).stdout
-    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,command="], capture_output=True, text=True).stdout
-    env_by = {}
+    base = subprocess.run(["ps", "-axww", "-o", fmt], capture_output=True, encoding="utf-8", errors="replace").stdout
+    envs = subprocess.run(["ps", "-axww", "-E", "-o", "pid=,lstart=,command="], capture_output=True,
+                          encoding="utf-8", errors="replace", env={**os.environ, **TOKEN_ENV}).stdout
+    env_by, start_by = {}, {}
     for line in envs.splitlines():
-        f = line.split(None, 1)
-        if len(f) == 2 and f[0].isdigit():
-            env_by[int(f[0])] = f[1]
+        f = line.split(None, 6)
+        if len(f) >= 6 and f[0].isdigit():
+            start_by[int(f[0])] = " ".join(f[1:6])
+            env_by[int(f[0])] = f[6] if len(f) > 6 else ""
     for line in base.splitlines():
         f = line.split()
         if len(f) < 12 or not f[0].isdigit():
@@ -229,11 +240,12 @@ def snapshot(with_cwd=False):
         pid = int(f[0])
         cmd = " ".join(f[11:])
         out[pid] = {"pid": pid, "ppid": int(f[1]), "pgid": int(f[2]), "rss_kb": int(f[3]), "uid": int(f[4]),
-                    "age_s": _etime(f[5]), "start": " ".join(f[6:11]), "command": cmd,
-                    "env": env_by.get(pid, "")}
+                    "age_s": _etime(f[5]), "start": start_by.get(pid, " ".join(f[6:11])), "command": cmd,
+                    # as releases up to 0.53.1 wrote it, in the caller's zone and locale: records hold it
+                    "start_local": " ".join(f[6:11]), "env": env_by.get(pid, "")}
     if with_cwd and out:
         cw = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-u", str(os.getuid())],
-                            capture_output=True, text=True).stdout
+                            capture_output=True, encoding="utf-8", errors="replace").stdout
         pid = None
         for line in cw.splitlines():
             if line.startswith("p"):
@@ -252,8 +264,32 @@ def marks(p):
 def alive(pid, start=None, table=None):
     if table is not None:
         p = table.get(int(pid))
-        return bool(p) and (start is None or p["start"] == start)
+        return bool(p) and (start is None or start in (p["start"], p.get("start_local")))
     return tempo_os.alive(pid)
+
+
+def start_table(pids):
+    """{pid: {"start": token}} of those of `pids` that run, with snapshot()'s token, for alive(). Lighter than it."""
+    if tempo_os.WINDOWS:
+        table = snapshot()
+        return {p: table[p] for p in pids if p in table}
+    out = {}
+    for pid in pids:
+        if Path("/proc/self/stat").exists():
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                out[pid] = {"start": stat[stat.rindex(")") + 2:].split()[19]}
+            except (OSError, ValueError, IndexError):
+                pass
+            continue
+        found = []
+        for env in ({**os.environ, **TOKEN_ENV}, None):
+            r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, encoding="utf-8",
+                               errors="replace", env=env)
+            found.append(" ".join(r.stdout.split()))
+        if all(found):
+            out[pid] = {"start": found[0], "start_local": found[1]}
+    return out
 
 
 def ancestors(pid, table):
@@ -362,11 +398,14 @@ def machine_cap():
 
 def _record_open(key):
     """Whether the fleet record `key` has not ended."""
+    import tempo_state  # inside functions: it imports this module at the top
     try:
-        status = json.loads((HOME_CACHE / "fleet" / f"{key}.json").read_text(encoding="utf-8")).get("status")
-    except (OSError, ValueError, AttributeError):
+        rec = tempo_state.record("fleet", key)
+    except tempo_state.StoreError:  # it cannot be read: never taken as ended, and its slot counts as taken
+        return True
+    except Exception:
         return False
-    return status not in ENDED
+    return rec is not None and rec.get("status") not in ENDED
 
 
 def _is_worker(p):
@@ -381,23 +420,22 @@ def _is_worker(p):
 def session_tasks():
     """[[(state, folder), ...]]: the open tasks (not ended, not waiting on CI) of each live Claude Code session
     (register) that is no fleet worker's. One process listing."""
-    if not SESSIONS.exists():
+    import tempo_state
+    found = tempo_state.sessions()
+    if not found:
         return []
     table, out = snapshot(), []
-    for f in sorted(SESSIONS.glob("*.json")):
-        if not f.stem.isdigit() or not is_claude(int(f.stem), table) or _is_worker(table[int(f.stem)]):
-            continue
-        try:
-            folders = [Path(x) for x in json.loads(f.read_text(encoding="utf-8"))]
-        except (OSError, ValueError, TypeError):
+    for s in found:
+        if not is_claude(s["pid"], table) or _is_worker(table[s["pid"]]):
             continue
         held = []
-        for d in folders:
+        for d in map(Path, s["dirs"]):
             try:
-                st = json.loads((d / "state.json").read_text(encoding="utf-8"))
-                if st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
-                    continue
-            except (OSError, ValueError, AttributeError, TypeError):
+                st = tempo_state.read(d)
+            except tempo_state.StoreError:  # what it is at cannot be told: it counts as open, under its folder's name
+                held.append(({}, d))
+                continue
+            if st is None or st.get("status") in ENDED or st.get("stage") == "CI-WAIT":
                 continue
             held.append((st, d))
         out.append(held)
@@ -426,45 +464,53 @@ def tag(task_dir):
 
 def register(task_dir, owner=0):
     """Map the tag back to the folder, and the owning session to its tasks. Cheap; called often."""
-    d = Path(task_dir).resolve()
-    try:
-        REGISTRY.mkdir(parents=True, exist_ok=True)
-        _write(REGISTRY / f"{tag(d)}.json", json.dumps({"dir": str(d), "task": d.name}))
-        if owner:
-            SESSIONS.mkdir(parents=True, exist_ok=True)
-            f = SESSIONS / f"{owner}.json"
-            try:
-                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
-            except ValueError:
-                cur = []  # an older, non-atomic writer left it half written
-            if str(d) not in cur:
-                _write(f, json.dumps(cur + [str(d)]))
-    except OSError:
-        pass
+    import tempo_state
+    tempo_state.register(task_dir, owner)
 
 
 def _write(path, text):
     """Write via a temp file and rename, so a parallel reader never sees a half-written file."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tempo_os.replace(tmp, path)
+    tempo_os.replace_text(path, text)
 
 
 def event(task_dir, **fields):
-    """Append one line to <task>/events.jsonl, the dashboard's history. Never raises, never creates the folder."""
+    """Append one line to the task's history, the dashboard's. Never raises, never creates the folder."""
     try:
-        if Path(task_dir).is_dir():
-            at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-            line = json.dumps({"at": at, **fields}, ensure_ascii=False) + "\n"
-            with open(Path(task_dir) / "events.jsonl", "a", encoding="utf-8") as f:
-                f.write(line)  # one write: lines from parallel commands never interleave
+        import tempo_state
+        tempo_state.add_event(task_dir, **fields)
     except Exception:
         pass
 
 
+def has_packages(python, env=None):
+    """Whether the interpreter `python` has PyYAML and jsonschema, which tempo_config.py needs, in the environment
+    `env` (None: this one)."""
+    try:  # in this folder of ours: `-c` imports from the working folder first
+        return subprocess.run([python, "-c", "import yaml, jsonschema"], stdin=subprocess.DEVNULL, capture_output=True,
+                              env=env, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def config_python(env=None):
+    """The words before the path of tempo_config.py in a command: uv when it is there, else the first of this
+    interpreter, the one this script was first started with and `python3` on PATH that has PyYAML and jsonschema. With
+    none it is this one, whose run says what it lacks. `env`: what a process of this interpreter that is started with
+    that environment would take."""
+    path = None if env is None else env.get("PATH", "")
+    if shutil.which("uv", path=path):
+        return ["uv", "run", "--quiet"]
+    import tempo_python
+    first = tempo_python.first if env is None else None  # a process started anew knows no earlier interpreter
+    for python in (sys.executable, first, tempo_os.which("python3") if env is None else shutil.which("python3", path=path)):
+        if python and has_packages(python, env):
+            return [python]
+    return [sys.executable]
+
+
 def cfg(repo, *args):
     """Run tempo_config.py for `repo` and return what it prints. Raises when it fails or takes over 60 s."""
-    how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+    how = config_python()
     return subprocess.run([*how, str(CONFIG), "--repo", str(repo), *map(str, args)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=60, check=True).stdout
 
@@ -478,9 +524,9 @@ def tickets(repo, verb, record, *items, apart=(), again=""):
     finishes one cut short. Never raises: a tracker that is down never stops a start."""
     if verb == "claim" and os.environ.get("TEMPO_CLAIM") == "0":
         return []
-    how = ["uv", "run", "--quiet"] if shutil.which("uv") else [sys.executable]
+    how = config_python()
     try:
-        p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", str(record),
+        p = tempo_os.spawn([*how, str(CONFIG), "--repo", str(repo), verb, "--record", claims_name(record),
                             *[f"--item={i}" for i in items], *[f"--apart={t}" for t in apart]],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                            encoding="utf-8", errors="replace")
@@ -498,59 +544,59 @@ def tickets(repo, verb, record, *items, apart=(), again=""):
     return [x for x in out.splitlines() if x and not x.startswith("CLAIM: OFF")]
 
 
+def claims_name(path):
+    """The name in the store of the claims that one file held: `fleet:<KEY>.<repo hash>` for fleet/claims/<the same>.json,
+    `campaign:<ID>.<repo hash>` for campaigns/<ID>/claims.<repo hash>.json."""
+    p = Path(path)
+    fleet = p.parent.name == "claims" and p.parent.parent.name == "fleet"
+    if not fleet and p.name.startswith("claims."):
+        return f"campaign:{p.parent.name}.{p.stem[len('claims.'):]}"
+    return f"fleet:{p.stem}"
+
+
+def _cards(record):
+    """{card: (key, entry)} of the claims of a claims file's name. StoreError when they cannot be read: that is never
+    read as no claims."""
+    import tempo_state
+    found = tempo_state.records("claims", f"{claims_name(record)}/")
+    return {key.split("/", 1)[1]: (key, e) for key, e in found.items()}
+
+
 def forget_claims(record, items):
     """These items are done: their tickets are no longer the claim's to hand back."""
-    path = Path(record)
-    try:
-        cards = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    keep = {k: e for k, e in cards.items() if e.get("item") not in items}
-    if keep != cards:
-        tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
-        tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
-        tempo_os.replace(tmp, path)
+    import tempo_state
+    for key, e in _cards(record).values():
+        if e.get("item") in items:
+            tempo_state.forget_record("claims", key)
 
 
 def claimed(record, items=None):
-    """The cards a claims file still holds, of these items only when given."""
-    try:
-        cards = json.loads(Path(record).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return sorted(k for k, e in cards.items() if items is None or e.get("item") in items)
+    """The cards still claimed, of these items only when given."""
+    return sorted(card for card, (_, e) in _cards(record).items() if items is None or e.get("item") in items)
 
 
-def _records():
-    """[(record file, folder)] for each readable registry record, in glob order."""
-    out = []
-    for f in (REGISTRY.glob("*.json") if REGISTRY.exists() else []):
-        try:
-            out.append((f, json.loads(f.read_text(encoding="utf-8"))["dir"]))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return out
-
-
-def prune_registry(records=None):
-    """Unlink each registry record whose folder is gone (deleted, or moved by distill); return those folders.
-    A record it cannot unlink stays and is not returned. `records` is a list _records() gave, to share one read."""
-    pruned = []
-    for f, d in (_records() if records is None else records):
-        if not Path(d).exists():
-            try:
-                f.unlink()
-            except OSError:
-                continue
-            pruned.append(d)
-    return pruned
+def prune_registry():
+    """The task folders of this machine that are gone (deleted, or moved by distill), each given once."""
+    import tempo_state
+    return [str(d) for d in tempo_state.prune()]
 
 
 def registry():
-    """{tag: folder}. Prunes the records of folders that no longer exist (prune_registry); one read of the records."""
-    records = _records()
-    prune_registry(records)
-    return {f.stem: d for f, d in records if Path(d).exists()}
+    """{tag: folder} of this machine's task folders, one that cannot be read or that the store does not know among
+    them: it is a task all the same."""
+    import tempo_state
+    unread = []
+    tempo_state.tasks(unreadable=unread)
+    return {tag(d): str(d) for d in [*tempo_state.folders(), *(folder for folder, _ in unread)]}
+
+
+# the variables that say which store a process opens: every process TEMPO starts gets the ones its starter has
+STORE_ENV = ("TEMPO_CACHE", "TEMPO_MACHINE_FILE", "TEMPO_LOCK_DIR", "TEMPO_CHECKOUT_STORE", "XDG_CONFIG_HOME")
+
+
+def child_env():
+    """The environment of a process that belongs to no task: no TEMPO variable but those of the store."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("TEMPO_") or k in STORE_ENV}
 
 
 def task_env(task_dir, owner=None, **extra):
@@ -562,27 +608,20 @@ def task_env(task_dir, owner=None, **extra):
     return {k: v for k, v in env.items() if v != ""}
 
 
-def ledger_path(d):
-    return Path(d) / "procs.json"
-
-
 def load_ledger(d):
-    try:
-        return json.loads(ledger_path(d).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+    import tempo_state
+    return tempo_state.procs(d)
 
 
 def save_ledger(d, rows):
-    _write(ledger_path(d), json.dumps(rows, indent=1))
+    """Replace the task's process rows."""
+    _change_ledger(d, lambda held: held.__setitem__(slice(None), rows))
 
 
-@contextlib.contextmanager
-def ledger_lock(d):
-    """Held from a ledger read to its write, so parallel starts and teardowns never drop a row."""
-    with open(Path(d) / ".procs.lock", "a+", encoding="utf-8") as f:
-        tempo_os.lock(f)
-        yield
+def _change_ledger(d, fn):
+    """fn(rows) edits the task's process rows in one locked step; False writes nothing."""
+    import tempo_state
+    return tempo_state.change_procs(d, fn)
 
 
 # Stop commands that act on whatever answers to a shared name: each needs the scope that names only ours.
@@ -601,12 +640,29 @@ def unscoped_stop(cmd):
     return None
 
 
-def task_status(d):
+def task_status(d, stored=False, unreadable=None):
+    """`stored`: from the store and the Marker alone, recording nothing, as a hook reads it. `unreadable`: a list that
+    gets the error of a state that cannot be read."""
+    import tempo_state
     try:
-        s = json.loads((Path(d) / "state.json").read_text(encoding="utf-8"))
-        return s.get("status") or "RUNNING", s
-    except (OSError, ValueError):
+        s = (tempo_state.read_stored if stored else tempo_state.read)(d)
+    except tempo_state.StoreError as e:  # never gone: nothing of it is stopped for that
+        if unreadable is not None:
+            unreadable.append(e)
+        return "UNKNOWN", {}
+    if s is None:
         return ("GONE" if not Path(d).exists() else "UNKNOWN"), {}
+    return s.get("status") or "RUNNING", s
+
+
+def _unreadable(d):
+    """Whether the task in `d` is there and what it is at cannot be read."""
+    import tempo_state
+    try:
+        tempo_state.read(d)
+    except tempo_state.StoreError:
+        return True
+    return False
 
 
 # ---------- stopping ----------
@@ -628,6 +684,8 @@ def kill_all(pids, grace=10):
     while time.monotonic() < end and any(alive(p) for p in pids):
         time.sleep(0.2)
     left = [p for p in pids if alive(p)]
+    if not left:
+        return []  # nothing to wait for: most tasks end with no process of their own
     for p in left:
         tempo_os.kill(p, force=True)
     time.sleep(0.3)
@@ -728,17 +786,8 @@ def task_paths(d):
     wts = {w for repo in repos for w in _worktrees(repo) if name.fullmatch(re.split(r"[\\/]", w.rstrip("\\/"))[-1])}
     wts |= {w["worktree"] for w in (s.get("work_orders") or {}).values()
             if isinstance(w, dict) and re.match(r"^([A-Za-z]:)?[\\/]", w.get("worktree") or "")}
-    runs = set()
-    try:
-        for line in (d / "events.jsonl").read_text(encoding="utf-8").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(e, dict) and e.get("ev") == "run" and e.get("dir"):
-                runs.add(e["dir"])
-    except OSError:
-        pass
+    import tempo_state
+    runs = {e["dir"] for e in tempo_state.events(d) if e.get("ev") == "run" and e.get("dir")}
     return sorted(wts), sorted(runs)
 
 
@@ -796,6 +845,17 @@ def _from_desktop(pid, table):
     return False
 
 
+def _children(table):
+    """{pid: the pids of its children} of the processes of `table`, read by the parent's pid. A child counts only when
+    its parent is listed and it is no older: Windows keeps a dead parent's pid, and a later process reuses it."""
+    out = {}
+    for p in table.values():
+        parent = table.get(p["ppid"])
+        if parent and p["pid"] != p["ppid"] and p["age_s"] <= parent["age_s"]:
+            out.setdefault(p["ppid"], []).append(p["pid"])
+    return out
+
+
 def win_targets(table, rows, keep, paths=(), runs=()):
     """Windows: {pid: label} of a task's live processes, found without marks or process groups:
     - each ledger row's process (its PID, created at the row's start) and its descendants;
@@ -814,6 +874,7 @@ def win_targets(table, rows, keep, paths=(), runs=()):
     kids = {}
     for p in table.values():
         kids.setdefault(p["ppid"], []).append(p)
+    children = _children(table)
     out = {}
 
     def tree(pid, name):
@@ -823,7 +884,7 @@ def win_targets(table, rows, keep, paths=(), runs=()):
             if q in out or q in keep or q not in table or _users_app(table[q], table):
                 continue
             out[q] = name
-            stack += [c["pid"] for c in kids.get(q, ()) if c["pid"] != q and c["age_s"] <= table[q]["age_s"]]
+            stack += children.get(q, ())
 
     for r in rows:
         for pid, start in r.get("tree") or []:  # what note_trees wrote down while the row's process lived: exact
@@ -874,10 +935,7 @@ def refresh_trees(d):
         return
     try:
         table = snapshot()
-        with ledger_lock(d):
-            rows = load_ledger(d)
-            if note_trees(rows, table):
-                save_ledger(d, rows)
+        _change_ledger(d, lambda rows: bool(note_trees(rows, table)))
     except Exception:  # a note for later: never fails the command that took it
         pass
 
@@ -903,9 +961,11 @@ def unsure(d, rows, table, targets):
 
 def children_of(d, skip_running=False):
     """Child task folders; skip_running leaves out children whose own state says RUNNING."""
+    import tempo_state  # inside: it imports this module at the top
     _, s = task_status(d)
     return [c["folder"] for c in (s.get("children") or {}).values()
-            if c.get("folder") and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
+            if c.get("folder") and not tempo_state.archived(c["folder"])
+            and not (skip_running and task_status(c["folder"])[0] == "RUNNING")]
 
 
 def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
@@ -950,12 +1010,11 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
         bad += len(left)
         now = time.time()
         if rows:
-            with ledger_lock(d):
-                rows = load_ledger(d)  # again: a start while the stop commands ran added its row, which stays live
+            def mark(rows):  # read again: a start while the stop commands ran added its row, which stays live
                 for r in rows:
                     if not r.get("stopped") and (label is None or r["label"] == label) and r.get("started_at", 0) <= began:
                         r["stopped"] = now
-                save_ledger(d, rows)
+            _change_ledger(d, mark)
         if targets or any(l.startswith(("RAN", "EXITED", "UNSURE")) for l in lines):
             with open(d / "procs.log", "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} teardown{' services' if services_only else ''}\n"
@@ -967,16 +1026,81 @@ def teardown(d, services_only=False, dry_run=False, label=None, quiet=False):
 
 # ---------- start ----------
 
+def _no_task(d):
+    """Refuse a folder that is no task: nothing started there could be recorded, listed or stopped."""
+    import tempo_state
+    if tempo_state.is_task(d):
+        return False
+    print(f"tempo_procs: refusing: {d.as_posix()} is no task, so nothing is started or adopted there", file=sys.stderr)
+    return True
+
+
+def _record(d, fn):
+    """`_change_ledger` for the row of a process that is being added: why it could not be written, else None."""
+    import tempo_state
+    try:
+        written = _change_ledger(d, fn)
+    except (tempo_state.StoreError, OSError) as e:
+        return e
+    return None if written is not None else tempo_state.StoreError(f"{d.as_posix()} is no task any more")
+
+
+def _refused(a, what, error):
+    """One line for a `start` or `adopt` whose row the store did not take, and exit 5."""
+    import tempo_state
+    said = " ".join(tempo_state._said(error, [a.cmd]).split())
+    print(f"REFUSED: {a.label}: {what}: {said}", file=sys.stderr)
+    return 5
+
+
+def _stop_unrecorded(proc, row):
+    """Stop the process just started, whose row could not be written, with its tree, after its --stop: none runs
+    unrecorded. Gives (the pids that still run, whether the processes could be listed)."""
+    if row["stop"]:
+        try:
+            run_stop_cmd(row)
+        except OSError:
+            pass  # the process is stopped all the same
+    try:
+        table = snapshot()
+    except (OSError, RuntimeError):
+        table = {}
+    listed = os.getpid() in table  # a table without this process is no table: macOS gives an empty one, and no error
+    # one that exited is not listed: what it started is no older than the time since it was started
+    table.setdefault(proc.pid, {"pid": proc.pid, "ppid": 0, "age_s": time.time() - row["started_at"] + 5})
+    children = _children(table)
+    pids = [proc.pid]
+    for pid in pids:  # it grows while it is walked
+        pids += [p for p in children.get(pid, ()) if p not in pids]
+    pids += [p["pid"] for p in table.values() if p.get("pgid") == proc.pid and p["pid"] not in pids]
+    for pid in pids:
+        tempo_os.kill(pid)
+    try:  # reaped here: a child that exited and is not waited for still counts as alive
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        tempo_os.kill(proc.pid, force=True)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+    return ([proc.pid] if proc.poll() is None else []) + kill_all(pids[1:]), listed
+
+
 def start(a):
     d = Path(a.task).resolve()
-    d.mkdir(parents=True, exist_ok=True)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         print("tempo_procs: start needs a command after --", file=sys.stderr); return 2
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
+    if _no_task(d):
+        return 1
     owner = find_owner()
-    register(d, owner)
+    import tempo_state
+    try:
+        register(d, owner)
+    except tempo_state.StoreError as e:
+        return _refused(a, "nothing was started", e)
     logs = d / "procs"; logs.mkdir(exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-")[:40] or "proc"
     log = logs / f"{slug}.log"
@@ -991,9 +1115,15 @@ def start(a):
     row = {"label": slug, "pid": proc.pid, "pgid": proc.pid, "start": (table.get(proc.pid) or {}).get("start"),
            "started_at": time.time(), "command": " ".join(cmd), "cwd": a.cwd or os.getcwd(), "stop": a.stop,
            "log": str(log), "owner": owner}
-    with ledger_lock(d):
-        rows = [r for r in load_ledger(d) if not (r["label"] == slug and r.get("stopped"))]
-        save_ledger(d, rows + [row])
+    def add(rows):
+        rows[:] = [r for r in rows if not (r["label"] == slug and r.get("stopped"))] + [row]
+    error = _record(d, add)
+    if error:
+        left, listed = _stop_unrecorded(proc, row)
+        still = f", still running: {' '.join(map(str, left))}" if left else ""
+        if not listed:
+            still += ", but the processes could not be listed, so what it started may still run"
+        return _refused(a, f"its row could not be written, so pid {proc.pid} was stopped{still}", error)
     if a.ready:
         rx, end = re.compile(a.ready), time.monotonic() + a.max
         while time.monotonic() < end:
@@ -1016,11 +1146,18 @@ def start(a):
 
 def adopt(a):
     d = Path(a.task).resolve()
-    owner = find_owner(); register(d, owner)
     if not a.pid and not a.stop:
         print("tempo_procs: adopt needs --pid or --stop", file=sys.stderr); return 2
     if unscoped_stop(a.stop):
         print(f"tempo_procs: refusing --stop '{a.stop}': {unscoped_stop(a.stop)}", file=sys.stderr); return 2
+    if _no_task(d):
+        return 1
+    import tempo_state
+    owner = find_owner()
+    try:
+        register(d, owner)
+    except tempo_state.StoreError as e:
+        return _refused(a, "nothing was adopted", e)
     table = snapshot()
     row = {"label": re.sub(r"[^A-Za-z0-9]+", "-", a.label).strip("-"), "pid": a.pid, "started_at": time.time(),
            "stop": a.stop, "owner": owner, "cwd": os.getcwd(), "command": "adopted"}
@@ -1031,8 +1168,9 @@ def adopt(a):
         if p["pid"] in protected(table):
             print("tempo_procs: refusing to adopt this shell or Claude Code", file=sys.stderr); return 2
         row.update(pgid=p["pgid"] if p["pgid"] == p["pid"] else None, start=p["start"], command=p["command"][:300])
-    with ledger_lock(d):
-        save_ledger(d, load_ledger(d) + [row])
+    error = _record(d, lambda rows: rows.append(row))
+    if error:
+        return _refused(a, "nothing was adopted, and nothing is stopped", error)
     refresh_trees(d)
     print(f"ADOPTED: {row['label']}" + (f"  PID: {a.pid}" if a.pid else "") + (f"  STOP: {a.stop}" if a.stop else ""))
     return 0
@@ -1106,7 +1244,9 @@ def sweep(a):
             d = reg.get(m["tag"])
             status, _ = task_status(d) if d else ("UNREGISTERED", {})
             why = None
-            if m["owner"] and not is_claude(m["owner"], table):
+            if status == "UNKNOWN" and d and _unreadable(d):
+                pass  # what this task is at cannot be told: nothing of it is a leftover
+            elif m["owner"] and not is_claude(m["owner"], table):
                 why = "its session ended"
             elif status in ENDED or status in ("GONE", "UNREGISTERED"):
                 why = f"task {status}"
@@ -1200,17 +1340,23 @@ def session_end():
         return 0
     pids = [p["pid"] for p in table.values() if marks(p)["owner"] == owner and p["pid"] not in protected(table)]
     stops = []
-    f = SESSIONS / f"{owner}.json"
-    try:
-        dirs = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
-    except (OSError, ValueError):
-        dirs = []
-    for d in dirs:
-        mine = [r for r in load_ledger(d) if not r.get("stopped") and r.get("owner") == owner]
-        stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
-        # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
-        if tempo_os.WINDOWS:
-            pids += [p for p in win_targets(table, mine, protected(table)) if p not in pids]
+    import tempo_state
+    refused = False  # the store did not answer: it is not waited for a second time
+    with tempo_state.short_waits():
+        try:
+            dirs = next((s["dirs"] for s in tempo_state.sessions() if s["pid"] == owner), [])
+        except tempo_state.StoreError:  # the hook never fails a session's end: what carries the owner mark still stops
+            dirs, refused = [], True
+        for d in dirs:
+            try:
+                rows = load_ledger(d)
+            except tempo_state.StoreError:
+                continue
+            mine = [r for r in rows if not r.get("stopped") and r.get("owner") == owner]
+            stops += [r for r in stop_order(mine) if r.get("stop")]  # last started first, as teardown
+            # the ledger PIDs and what they left behind too: on Windows no process carries the owner mark
+            if tempo_os.WINDOWS:
+                pids += [p for p in win_targets(table, mine, protected(table)) if p not in pids]
     if pids or stops:
         # Hand the work to a detached reaper: the hook returns at once, the reaper outlives the session.
         job = HOME_CACHE / f"reap-{owner}.json"
@@ -1218,10 +1364,10 @@ def session_end():
         job.write_text(json.dumps({"pids": pids, "stops": stops, "dirs": dirs, "owner": owner}), encoding="utf-8")
         tempo_os.spawn([sys.executable, os.path.abspath(__file__), "reap-job", str(job)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       env={k: v for k, v in os.environ.items() if not k.startswith("TEMPO_")})
-    try:
-        f.unlink()
-    except OSError:
+                       env=child_env())
+    try:  # the row stays: the same process can go on, and its next register opens it again
+        tempo_state.end_session(owner, table.get(owner, {}).get("start"), 0 if refused else tempo_state.HOOK_WAIT)
+    except (tempo_state.StoreError, OSError):
         pass
     return 0
 
@@ -1231,18 +1377,22 @@ def reap_job(path):
     for r in job["stops"]:
         run_stop_cmd(r)
     kill_all(job["pids"])
+    import tempo_state
     for d in job["dirs"]:
-        if load_ledger(d):
+        try:
+            rows = load_ledger(d)
+        except tempo_state.StoreError:
+            continue
+        if rows:
+            def mark(rows):
+                for r in rows:
+                    if r.get("owner") == job.get("owner"):  # another session's services in the same task still run
+                        r.setdefault("stopped", time.time())
             try:
-                with ledger_lock(d):
-                    rows = load_ledger(d)
-                    for r in rows:
-                        if r.get("owner") == job.get("owner"):  # another session's services in the same task still run
-                            r.setdefault("stopped", time.time())
-                    save_ledger(d, rows)
+                _change_ledger(d, mark)
                 with open(Path(d) / "procs.log", "a", encoding="utf-8") as f:
                     f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} session ended: stopped {len(job['pids'])} process(es)\n")
-            except OSError:
+            except (OSError, tempo_state.StoreError):
                 pass
     Path(path).unlink(missing_ok=True)
     return 0
@@ -1309,4 +1459,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import tempo_state  # noqa: E402  (here: it imports this module at the top)
+    sys.exit(tempo_state.not_imported_exit(main))

@@ -19,28 +19,73 @@ import run_tests  # noqa: E402
 class Pick(unittest.TestCase):
     def picked(self, paths):
         with mock.patch.object(run_tests, "changed_paths", return_value=paths):
-            return run_tests.pick("origin/develop")[0]
+            return run_tests.pick("origin/develop")
 
     def test_prompt_and_doc_changes_pick_the_fast_tests(self):
         for path in ("plugins/tempo/agents/builder.md", "plugins/tempo/commands/fleet.md", "plugins/tempo/README.md",
                      "plugins/tempo/docs/install.md", "plugins/tempo/skills/orchestrator/SKILL.md",
                      "plugins/tempo/CHANGELOG.md"):
-            self.assertEqual(self.picked([path]), run_tests.FAST, path)
+            chosen, fast, _ = self.picked([path])
+            self.assertEqual((chosen, fast), (run_tests.FAST, True), path)
+
+    def test_a_script_change_picks_only_matching_tests(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/hooks/reorient.py"])
+        self.assertFalse(fast)
+        self.assertIsNotNone(chosen)
+        self.assertIn("test_reorient", chosen)
+        self.assertNotIn("test_stack", chosen)
+
+    def test_a_test_file_change_picks_that_test_file(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/tests/test_stack.py"])
+        self.assertEqual((chosen, fast), (["test_stack"], False))
+
+    def test_a_script_and_doc_change_picks_matching_tests_and_fast_modules(self):
+        chosen, fast, _ = self.picked(["plugins/tempo/skills/orchestrator/scripts/tempo_stack.py",
+                                       "plugins/tempo/docs/install.md"])
+        self.assertFalse(fast)
+        self.assertIsNotNone(chosen)
+        self.assertIn("test_stack", chosen)
+        self.assertIn("test_agents", chosen)
+
+    def made_up(self, **files):
+        """`run_tests` on a made-up plugin: `test_*` files in tests/, the others in hooks/."""
+        root = Path(tempfile.mkdtemp(prefix="tempo-pick-test-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for folder in ("tests", "hooks"):
+            (root / folder).mkdir()
+        for name, text in files.items():
+            (root / ("tests" if name.startswith("test_") else "hooks") / f"{name}.py").write_text(text, encoding="utf-8")
+        for name, value in (("PLUGIN", root), ("TESTS", root / "tests")):
+            patch = mock.patch.object(run_tests, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_script_change_follows_an_import_inside_a_function_but_not_through_a_hub(self):
+        lazy = "def f():\n    import changed\n"
+        self.made_up(changed="", user=lazy, hub=lazy, test_changed="import changed\n", test_user="import user\n",
+                     test_a="import hub\n", test_b="import hub\n", test_c="import hub\n")
+        self.assertEqual(self.picked(["plugins/tempo/hooks/changed.py"])[0], ["test_changed", "test_user"])
+
+    def test_a_test_file_change_picks_the_test_files_that_import_from_it(self):
+        self.made_up(test_base="", test_top="from test_base import x\n", test_in="def f():\n    import test_base\n",
+                     test_other="")
+        self.assertEqual(self.picked(["plugins/tempo/tests/test_base.py"])[0], ["test_base", "test_in", "test_top"])
 
     def test_anything_else_picks_every_test(self):
         doc = "plugins/tempo/docs/install.md"
-        for path in ("plugins/tempo/tests/run_tests.py", "plugins/tempo/hooks/reorient.py",
+        for path in ("plugins/tempo/tests/run_tests.py", "plugins/tempo/tests/state_seed.py",
                      "plugins/tempo/hooks/hooks.json", "plugins/tempo/hooks/notes.md", "plugins/tempo/tests/x.md",
                      "plugins/tempo/.claude-plugin/plugin.json", "plugins/tempo/skills/config/schema/a.json",
                      "plugins/tempo/skills/artifact-templates/templates/repro.md",
                      "plugins/tempo/skills/docs/templates/adr.md", "plugins/tempo/docs/diagram.svg",
                      "plugins/tempo/new.md", "plugins/other/docs/a.md", ".github/workflows/x.yml", "README.md",
                      "plugins/tempo/docs/../hooks/a.md"):
-            self.assertIsNone(self.picked([doc, path]), path)
+            chosen, fast, _ = self.picked([doc, path])
+            self.assertEqual((chosen, fast), (None, False), path)
 
     def test_no_change_or_no_answer_from_git_picks_every_test(self):
-        self.assertIsNone(self.picked([]))
-        self.assertIsNone(self.picked(None))
+        self.assertEqual(self.picked([])[:2], (None, False))
+        self.assertEqual(self.picked(None)[:2], (None, False))
 
     def test_a_base_git_does_not_know_picks_every_test(self):
         self.assertIsNone(run_tests.changed_paths("no-such-ref"))
@@ -55,6 +100,9 @@ class Runner(unittest.TestCase):
         (self.root / "tests").mkdir()
         (self.root / "tmp").mkdir()
         shutil.copy(HERE / "run_tests.py", self.root / "tests")
+        rule = Path("skills") / "orchestrator" / "scripts" / "tempo_python.py"
+        (self.root / rule).parent.mkdir(parents=True)
+        shutil.copy(HERE.parent / rule, self.root / rule)
         self.env = {**os.environ, "TMPDIR": str(self.root / "tmp"), "TEMP": str(self.root / "tmp"),
                     "TMP": str(self.root / "tmp"), "PIDFILE": str(self.root / "pids")}
 
@@ -129,6 +177,181 @@ class Run(Runner):
         self.assertIn("arrow ? here", out)
         self.assertIn("Ran 1 tests", out)
         self.assertIn("FAILED (1 problems)", out)
+
+    def test_timings_show_summed_slow_all_and_write_json(self):
+        out_json = self.root / "timings.json"
+        code, out = self.run_on("--slow", "1", "--timings-json", str(out_json),
+                                test_a="time.sleep(0.05)", test_b="pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("summed):", out)
+        self.assertIn("Slowest 1 tests:", out)
+        self.assertIn("test_a.T.test_x", out)
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertIn("wall", data)
+        self.assertIn("summed", data)
+        self.assertEqual(data["tests"][0][0], "test_a.T.test_x")
+        self.assertEqual(len(data["tests"]), 2)
+        code, out = self.run_on("--timings", test_a="pass", test_b="pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("All tests:", out)
+        self.assertIn("test_a.T.test_x", out)
+        self.assertIn("test_b.T.test_x", out)
+
+
+class Affected(Runner):
+    """On a Python whose SQLite has the WAL-reset bug no job starts, and the line says how to run the tests."""
+
+    def on(self, version, *args):
+        code = ("import runpy, sqlite3, sys; sqlite3.sqlite_version_info = %r; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')" % (version,))
+        self.write("test_a", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n")
+        command = self.command(*args)
+        r = subprocess.run([command[0], "-c", code, *command[1:]], env=self.env, capture_output=True, text=True,
+                           timeout=120)
+        return r.returncode, r.stdout, r.stderr
+
+    def test_it_exits_2_and_prints_the_documented_command(self):
+        command = "uv run --with pyyaml --with jsonschema python plugins/tempo/tests/run_tests.py"
+        self.assertIn(f"\n{command}\n", (HERE.parent / "docs" / "install.md").read_text(encoding="utf-8"))
+        for args in ((), ("test_a",), ("--part", "1/1"), ("--changed",)):
+            code, out, err = self.on((3, 51, 0), *args)
+            self.assertEqual(code, 2, out + err)
+            self.assertIn(command, err)
+            self.assertIn("3.51.0", err)
+            self.assertNotIn("jobs", out)
+
+    def test_it_runs_on_a_fixed_one(self):
+        code, out, err = self.on((3, 50, 7), "test_a")
+        self.assertEqual(code, 0, out + err)
+
+
+class Parts(Runner):
+    """`--part K/N` runs one of N parts of the chosen files."""
+
+    NAMES = ("test_a", "test_b", "test_c", "test_ci")
+
+    def setUp(self):
+        super().setUp()
+        self.env["RAN"] = str(self.root / "ran.txt")
+
+    def suite(self, name, tests, body="pass", top=""):
+        """A test file of `tests` tests, each of which notes its id in $RAN."""
+        self.write(name, "import os, unittest\n\n\nclass T(unittest.TestCase):\n    pass\n\n\n"
+                         "def note(self):\n    with open(os.environ['RAN'], 'a') as f:\n"
+                         f"        f.write(self.id() + '\\n')\n    {body}\n\n\n{top}"
+                         f"for i in range({tests}):\n    setattr(T, f'test_{{i}}', note)\n")
+
+    def ran(self):
+        p = self.root / "ran.txt"
+        ids = p.read_text().split() if p.exists() else []
+        p.unlink(missing_ok=True)
+        return sorted(ids)
+
+    def test_the_parts_run_every_test_once(self):
+        for name in self.NAMES:
+            self.suite(name, 5 if name == "test_ci" else 2)  # SLICES cuts test_ci in 3
+        each = []
+        for k in (1, 2, 3):
+            code, out = self.run_on("--part", f"{k}/3")
+            self.assertEqual(code, 0, out)
+            each += self.ran()
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        whole = self.ran()
+        self.assertEqual(len(whole), 11)
+        self.assertEqual(sorted(each), whole)
+
+    def test_a_part_fails_on_a_failing_test_and_on_a_lost_one(self):
+        # test_ci comes first, as SLICES names it: part 1 of 2 is test_ci and test_b, part 2 is test_a
+        self.suite("test_a", 1, body="self.fail('in part two')")
+        self.suite("test_b", 1)
+        self.suite("test_ci", 5)
+        code, out = self.run_on("--part", "2/2")
+        self.assertEqual(code, 1, out)
+        self.assertIn("in part two", out)
+        code, out = self.run_on("--part", "1/2")
+        self.assertEqual(code, 0, out)
+        self.suite("test_ci", "5 - ('ci-1' in os.environ['TEMPO_CACHE'])")  # its slice 1 loads one test fewer
+        code, out = self.run_on("--part", "1/2")
+        self.assertEqual(code, 1, out)
+        self.assertIn("its slices ran", out)
+
+    def test_the_parts_of_the_real_suite_are_the_whole_suite(self):
+        def listed(*args):
+            r = subprocess.run([sys.executable, str(HERE / "run_tests.py"), *args, "--list"], capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout.split()
+
+        whole = sorted(listed())
+        for n in range(1, 5):
+            names = [x for k in range(1, n + 1) for x in listed("--part", f"{k}/{n}")]
+            self.assertEqual(sorted(names), whole, n)
+
+    def test_a_part_that_cannot_be_is_refused(self):
+        self.suite("test_a", 1)
+        for args in (("--part", "0/3"), ("--part", "4/3"), ("--part", "x"), ("test_a", "--part", "2/2"),
+                     ("--part", "1/1", "--changed")):
+            code, out = self.run_on(*args)
+            self.assertEqual(code, 2, (args, out))
+            self.assertEqual(self.ran(), [], args)
+
+
+class UvScripts(Runner):
+    """The environments of the scripts that name their own packages are built before the jobs, which share uv's cache
+    but not its lock: built by several jobs at once in an empty cache, they break each other."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.root / "ran.txt"
+        self.env["RAN"] = str(self.log)
+        (self.root / "scripts").mkdir()
+        self.script = self.root / "scripts" / "tool.py"
+        self.script.write_text("#!/usr/bin/env python3\n# /// script\n# dependencies = []\n# ///\n", encoding="utf-8")
+        (self.root / "scripts" / "mentions.py").write_text('BLOCK = "# /// script"\n', encoding="utf-8")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        for name in ("test_a", "test_b", "test_c"):
+            self.write(name, "import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                             "        with open(os.environ['RAN'], 'a') as f:\n            f.write('test\\n')\n")
+
+    def uv(self, sync):
+        """A stand-in for uv: `sync` is what `uv sync` does, any other command answers nothing."""
+        stub = self.bin / "uv"
+        stub.write_text('#!/bin/sh\n[ "$1" = sync ] || exit 0\necho "$*" >> "$RAN"\n' + sync + "\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+    def lines(self):
+        return self.log.read_text().splitlines()
+
+    def test_each_is_built_once_before_the_first_job(self):
+        self.uv("sleep 1\necho built >> \"$RAN\"")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), [f"sync --quiet --script {self.script}", "built", "test", "test", "test"])
+
+    def test_a_build_that_fails_is_said_and_every_test_still_runs(self):
+        self.uv("echo no network >&2\nexit 2")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines()[1:], ["test", "test", "test"])
+        self.assertIn("uv did not build the environment of tool.py, the tests go on: no network", out)
+
+    def test_a_path_that_cannot_be_read_is_passed_over(self):
+        (self.root / "scripts" / ".#tool.py").symlink_to("someone@host.123")  # an editor's lock on an unsaved file
+        (self.root / "scripts" / "folder.py").mkdir()
+        self.uv("exit 0")
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), [f"sync --quiet --script {self.script}", "test", "test", "test"])
+
+    def test_without_uv_nothing_is_built_and_every_test_still_runs(self):
+        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                           if d and not shutil.which("uv", path=d))
+        code, out = self.run_on()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.lines(), ["test", "test", "test"])
 
 
 class Reads(Runner):
