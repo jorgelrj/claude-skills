@@ -826,12 +826,29 @@ EXIT_LINE = re.compile(r"(?:##\[error\]|\W*(?:error|elifecycle)\W*)?\s*(?:proces
 STEP_HEAD = re.compile(r"^##\[group\]Run .*?^##\[endgroup\]$", re.M | re.S)  # the step's command and environment
 VARIES = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(?=[a-f]*\d)[0-9a-f]{7,}\b|\b\d+(?:\.\d+)? ?m?s\b")  # a UUID, a hash, a time
 LOG_LINES_MAX = 5000  # a longer log is not compared
+BULLETS = ("\u00d7", "\u2717", "\u2716")  # what tempo_baseline.NAMES takes for a failing test, and a linter for a message
 
 
-def log_failures(cwd, slug, link):
-    """What an Actions job's log says failed: its failing tests, else every line of the failed step but the ones any failed
-    step has (a linter often names a problem without the word `error`). None when `link` is no Actions job (a commit
-    status has no log) and [] when the log could not be read or says nothing."""
+def step_failures(text):
+    """(failing tests, lines) of one failed step's output: the lines only when it names no test, and without the ones any
+    failed step has (a linter often names a problem without the word `error`). Both empty when it says nothing."""
+    import tempo_baseline
+    names = {n for n in tempo_baseline.failed_names(text)  # ESLint's `\u2716 3 problems` is a total, not a test
+             if not tempo_baseline.TOTAL.match(re.sub(r"\b\d+", "#", n))}
+    marked = [n for x in text.splitlines() if x.strip()[:1] in BULLETS for n in tempo_baseline.failed_names(x) if n in names]
+    if names and names == set(marked):  # some linters mark a message like this, with no file: one more of it is new
+        return sorted(n if k == 0 else f"{n} ({k + 1})" for n in names for k in range(marked.count(n))), []
+    if names:
+        return sorted(names), []
+    text = VARIES.sub("0", STEP_HEAD.sub("", text))
+    said = tempo_baseline.problems("\n".join(x for x in text.splitlines()
+                                             if not EXIT_LINE.fullmatch(x.strip())), every=True)
+    return [], sorted(said, key=lambda x: (not tempo_baseline.WRONG.search(x), x)) if len(said) <= LOG_LINES_MAX else []
+
+
+def log_steps(cwd, slug, link):
+    """step_failures of each failed step of an Actions job. None when `link` is no Actions job (a commit status has no
+    log), [] when the log could not be read."""
     import tempo_baseline
     m = RUN_LINK.search(link or "")
     if not m or not m.group(2):
@@ -840,17 +857,20 @@ def log_failures(cwd, slug, link):
         log = gh_twice(cwd, "run", "view", "--job", m.group(2), "--log-failed", "-R", slug)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return []
-    lines = [row.split("\t", 2)[-1].lstrip("\ufeff") for row in log.splitlines()]
-    text = "\n".join(re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", x) for x in lines)
-    text = tempo_baseline.ANSI.sub("", text)
-    names = {n for n in tempo_baseline.failed_names(text)  # ESLint's `\u2716 3 problems` is a total, not a test
-             if not tempo_baseline.TOTAL.match(re.sub(r"\b\d+", "#", n))}
-    if names:
-        return sorted(names)
-    text = VARIES.sub("0", STEP_HEAD.sub("", text))
-    said = tempo_baseline.problems("\n".join(x for x in text.splitlines()
-                                             if not EXIT_LINE.fullmatch(x.strip())), every=True)
-    return sorted(said, key=lambda x: (not tempo_baseline.WRONG.search(x), x)) if len(said) <= LOG_LINES_MAX else []
+    steps = {}
+    for row in log.splitlines():  # job, step, line
+        *step, line = row.split("\t", 2)
+        steps.setdefault(tuple(step), []).append(re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", line.lstrip("\ufeff")))
+    return [step_failures(tempo_baseline.ANSI.sub("", "\n".join(lines))) for lines in steps.values()]
+
+
+def log_failures(steps):
+    """What the failed steps say, as one list. None without a log, [] when one of them says nothing: a second step's
+    failure must not hide behind the first one's tests."""
+    if steps is None:
+        return None
+    said = [names or lines for names, lines in steps]
+    return list(dict.fromkeys(x for one in said for x in one)) if all(said) else []
 
 
 def on_base(cwd, head, check):
@@ -874,19 +894,24 @@ def on_base(cwd, head, check):
             write_base_red(path, key, None)
             return False, ""
         if result == "fail" and not by_hand:
-            record = {"sha": sha, "at": now, "why": why, "failures": log_failures(cwd, slug, link)}
-            write_base_red(path, key, record)
+            record = {"sha": sha, "at": now, "why": why, "failures": log_failures(log_steps(cwd, slug, link))}
+            if record["failures"] != []:  # a log that could not be read now is asked for again by the next watch
+                write_base_red(path, key, record)
         elif not by_hand:
             return (None if result == "pending" else False), why
-    here, there = log_failures(cwd, slug, check.get("link")), record.get("failures")
+    steps, there = log_steps(cwd, slug, check.get("link")), record.get("failures")
+    here = log_failures(steps)
     if by_hand and not there:
         return True, ""  # the whole check was shown to fail there
+    if by_hand and steps is not None and record.get("head") == (head.get("headRefOid") or "?") and not any(names for names, _ in steps):
+        return True, ""  # a log that names no test cannot be compared with what was run by hand; it was run for this head
     if here is None:
         return True, "only its result could be compared"  # a commit status has no log
     if not here or not there:
         return False, f"fails on {base} too, but the two logs could not be compared"
     # a name given by hand may carry more of its path than the one the log gives
-    new = [x for x in here if not any(x == f or f.endswith("/" + x) for f in there)]
+    bare = (lambda x: re.sub(r" \(\d+\)$", "", x)) if by_hand else (lambda x: x)  # and it says nothing of how often
+    new = [x for x in here if not any(y == f or f.endswith("/" + y) for y in {x, bare(x)} for f in there)]
     if new:
         return False, f"fails on {base} too, but new here: {'; '.join(new[:3])}" + (f" and {len(new) - 3} more" if len(new) > 3 else "")
     return True, ""
@@ -921,7 +946,8 @@ def base_red_command(cwd, pr, check, why, failures):
     path = base_red_file(cwd)
     if not slug or not base or not path:
         raise ValueError(f"{cwd}: no .tempo/ folder there" if slug and base else "the PR's repository or base is unknown")
-    write_base_red(path, f"{slug} {base} {check}", {"at": time.time(), "by_hand": True, "why": why, "failures": failures})
+    write_base_red(path, f"{slug} {base} {check}", {"at": time.time(), "by_hand": True, "why": why, "failures": failures,
+                                                          "head": head.get("headRefOid")})
     print(f"BASE-RED: {base} {check}  {why}")
     return 0
 

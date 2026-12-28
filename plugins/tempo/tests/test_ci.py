@@ -1014,6 +1014,33 @@ class BaseRed(StubBase):
         self.logs["1"] = end
         self.assertEqual(self.look(), "RED: unit (fails on main too, but the two logs could not be compared)")
 
+    def test_a_second_failed_step_or_one_more_linter_message_is_new(self):
+        old = "job\ttest\tFAILED tests/test_a.py::test_old"
+        self.logs = {"1": old + "\njob\tlint\tsrc/new.py:1:1: F821 undefined", "2": old}
+        self.assertRegex(self.look(), r"^RED: unit \(fails on main too, but new here: src/new.py:#:#: F821 undefined\)$")
+        self.logs["1"] = old + "\njob\tlint\t##[error]Process completed with exit code 1."
+        self.assertRegex(self.look(), "^RED: unit .*could not be compared")
+        self.put("commit.json", {"sha": "base2"})
+        one = "src/old.ts:1:7 lint/noUnused\n  \u00d7 This variable is unused.\n"
+        self.logs = {"1": one, "2": one}
+        self.assertTrue(self.look().startswith("GREEN:"))
+        self.logs["1"] += one.replace("old", "new")
+        self.assertRegex(self.look(), "^RED: unit .*new here: This variable is unused")
+
+    def test_a_step_without_test_names_checked_by_hand_is_green_for_that_head_only(self):
+        self.logs["1"] = "src/old.py:1:1: F401 unused\nchecked with the new cache"
+        self.assertTrue(self.look().startswith("RED:"))
+        self.ci("base-red", "--check", "unit", "--why", "fails on the base commit", "--failure", "src/old.py: F401 unused")
+        self.assertEqual(self.look(), f"GREEN: {self.URL}; red on main too: unit")
+        self.put("pr.json", {**PR, "url": self.URL, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefOid": "d" * 40})
+        self.assertTrue(self.look().startswith("RED:"))
+
+    def test_a_base_log_that_could_not_be_read_is_asked_for_again(self):
+        log, self.logs["2"] = self.logs["2"], ""
+        self.assertRegex(self.look(), "^RED: unit .*could not be compared")
+        self.logs["2"] = log
+        self.assertTrue(self.look().startswith("GREEN:"))
+
     def test_two_checks_of_one_name_are_excused_only_together(self):
         self.logs["3"] = "FAILED tests/test_b.py::test_new"
         both = [{"name": "unit", "bucket": "fail", "link": self.LINK + n} for n in ("3", "1")]
