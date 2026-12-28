@@ -23,7 +23,7 @@ Read this to know which stages a task runs, where it stops for you, and what aut
 | Review | `reviewer` per lens, then `verifier` | `review/<lens>-rN.md`, `findings-rN.md` | every flow |
 | QA | `qa` | `qa-rN.md` and evidence in `qa/` | every flow and lane |
 | Ship | (the orchestrator) | the pushed branch, the PR, `pr.md` | every flow |
-| CI-WAIT | (the orchestrator) | `findings-ci-N.md` per red round | when `limits.ci_rounds` is above 0 |
+| CI-WAIT | (the orchestrator) | `findings-ci-N.md` per red round | unless `limits.ci_rounds` is 0 |
 
 Review starts as soon as the merge commit exists, while Integrate's tests still run, and QA once review passes, unless it would share a database, server, port or device with them. Nothing ships until all three passed on the same head; red tests void that review and QA, which run again on the fixed head ([Review](review-and-qa.md#review-beside-the-integrates-tests)).
 
@@ -66,7 +66,7 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | GATE-EXPLAIN (optional) | only with `--explain` or `task.explain: true`, before Handoff | read the plain-words explanation, then say yes or what to change |
 | GATE-PLAN | a plan-only run, and every workspace task after its plan | approve the plan; build it later with `/tempo:resume <task-id> build` |
 | GATE-CRITERIA | `/tempo:qa`, before QA runs, unless `--auto` | approve the criteria list in `criteria.md`, or say what to change |
-| GATE-PR | the PR is open, QA passed on the pushed head, and the audit passed | review the PR and the decisions TEMPO took, and merge it yourself. A `--draft` run ends here with the PR still a draft and no CI-WAIT: you mark it ready. |
+| GATE-PR | a confirmed HIGH finding could not be fixed, before the PR opens | open the PR with the risk named in it, allow one more round, or stop. Without one there is no gate: the run ends with its final message once the PR is green and quiet, and you review and merge. |
 
 ### Escalations
 
@@ -79,11 +79,11 @@ Every stop comes with a recommended answer, so "yes" is always enough. A stop is
 | FIX-CHAIN | fixes keep causing new findings in the same area | re-spec that area, ship as known risks, or revert the last fix |
 | HARD-TO-UNDO | a new dependency, a migration on real data, secrets, a deploy, a force-push, deleting a remote branch | say yes or no |
 | MISSING-SOURCE | a linked ticket, design, doc or asset the work depends on cannot be opened | share it, name a stand-in per item, or drop those items |
-| CI-STUCK | CI-WAIT ran out of rounds, or the PR cannot move without a person | fix or merge, raise the CI round limit, or end the task |
+| CI-STUCK | the PR ran out of fix rounds, its checks did not move for an hour, or it cannot move without a person | watch it again, raise the CI round limit, or end the task |
 | CHILD-STOPPED | a repo of a workspace task cannot go on | fix and resume it, drop it, or abort |
 | REPRO-TEST | the reproduction test changed in a way the guard cannot judge (the guard compares the reproduction test's own source, a test source hash, and falls back to the file blob for a non-Python test or a test it cannot find) | accept its current content, or treat the change as a finding |
 | COSTLY | a decision whose wrong reading costs data, access or a cross-repo contract ([below](#costly-decisions)); in L and M lanes it rides on GATE-SPEC, in a workspace task on GATE-PLAN | pick the reading, or resume with no words to take the recommendations |
-| AUDIT | the read-only audit before GATE-PR found the run off its rules, including a review lens the task owed that never ran (check 6); or QA is due, a lens is missing and the review limit is reached | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
+| AUDIT | the read-only audit before the PR opens or a push found the run off its rules, including a review lens the task owed that never ran (check 6); or QA is due, a lens is missing and the review limit is reached | let TEMPO go back (for a missing lens, a full review round), or accept the branch as it is for that head (on autopilot TEMPO accepts it itself when the only files no review saw are ADDS-ONLY or BOOKKEEPING conflict resolutions, and lists that decision in the PR) |
 | ASK | any other stop that needs your word: a duplicate PR or branch of the same ticket, the Critical flag, a config fix | answer |
 
 TEMPO has one approver by design: you answer every gate and escalation, merge, and run distill, sweep and config. Deploys and operations after merge, design and user-facing copy have no TEMPO agent; you or the named sources own them.
@@ -104,7 +104,7 @@ It still stops for:
 - MISSING-SOURCE, including a missing secret or test account a live check needs. A stand-in TEMPO could pick (an older version, another brand's file) is never a recommendation;
 - a second fix chain, CI-STUCK, CHILD-STOPPED, REPRO-TEST, any other AUDIT, a QA loop limit, an integrate that is red at the round limit, and any open decision with no recommended option;
 - GATE-EXPLAIN, when you asked for it;
-- GATE-PR: you always review and merge. A HIGH known risk opens the PR as draft and waits on you.
+- GATE-PR: a HIGH known risk needs your yes before the PR opens. Merging is always yours.
 
 `/tempo:plan --auto` still stops at the plan, and remembers autopilot for `/tempo:resume <task-id> build`. Autopilot never widens what TEMPO may do: it never merges, never pushes to the base branch, and never force-pushes except the leased push of its own task branch.
 
@@ -130,11 +130,11 @@ Every assumption TEMPO takes, COSTLY or not, is written in three parts in `task.
 
 ## Draft runs
 
-`--draft` opens the PR as a draft, skips CI-WAIT and ends the run at GATE-PR, on autopilot too: the same path a HIGH known risk takes. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in the task's state (`draft`, `pr_base`), and `<state> show <dir>` shows them in §1 ([commands.md](commands.md#script-commands-you-may-run-by-hand)).
+`--draft` opens the PR as a draft and watches it as one. TEMPO never runs `gh pr ready` on it. A workspace task ignores it: its child PRs already open as drafts, and TEMPO marks them ready once the joint QA and the audit pass. `--base <branch>` builds the run on another branch and opens its PR against it, with a "Depends on" line when that branch is another open PR's head. Both are kept in the task's state (`draft`, `pr_base`), and `<state> show <dir>` shows them in §1 ([commands.md](commands.md#script-commands-you-may-run-by-hand)).
 
 ## PR adjustments
 
-`/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes the open PR of an earlier task instead of starting a new task. It runs as a review round on that PR's branch (orchestrator 3.10.7), with your change as its one finding. A new or changed criterion goes through the architect; every criterion the PR already met is re-checked by the QA retest and smoke pass so it does not regress. After the push, one line goes under "PR adjustments" in the PR body. A draft PR waiting at GATE-PR, or a green PR waiting on its merge, can be adjusted too: the task goes back to that wait afterwards. A task stopped on a question (an escalation) shows that question first. A task in CI-WAIT whose watcher runs in another session, or in a fleet worker, is refused: give the change there, or end that session or worker first, so two sessions never run CI rounds on one branch.
+`/tempo:feature --onto <task-id> <change>` (or `/tempo:bug`) changes the open PR of an earlier task instead of starting a new task. It runs as a review round on that PR's branch (orchestrator 3.10.7), with your change as its one finding. A new or changed criterion goes through the architect; every criterion the PR already met is re-checked by the QA retest and smoke pass so it does not regress. After the push, one line goes under "PR adjustments" in the PR body. The task then watches the PR again and ends when it is green and quiet. The final message of every task gives this command filled in. A task stopped on a question (an escalation) shows that question first. A task in CI-WAIT whose watcher runs in another session, or in a fleet worker, is refused: give the change there, or end that session or worker first, so two sessions never run CI rounds on one branch.
 
 | Refused when | Why |
 |---|---|
@@ -172,4 +172,4 @@ A large ticket can take several tasks. The ledger, `.tempo/tickets/<KEY>/ledger.
 
 ## One task, several PRs
 
-A task that needs a second PR in a dependency's repo records it in its state with its own base and checkout, and what must merge first. CI-WAIT watches every open PR the same way, and the run ends only when nothing is pending, no new red check stands, and no follow-up (such as moving the dependency pin after a merge) is open. A change that needs its own plan and QA in another repo is a [workspace task](workspaces.md) instead.
+A task that needs a second PR in a dependency's repo records it in its state with its own base and checkout, and what must merge first. CI-WAIT watches every open PR the same way, and the run ends when all of them are green and quiet. A follow-up that needs a merge first (such as moving the dependency pin) is named in the final message, and `/tempo:resume <task-id>` does it after that merge. A change that needs its own plan and QA in another repo is a [workspace task](workspaces.md) instead.

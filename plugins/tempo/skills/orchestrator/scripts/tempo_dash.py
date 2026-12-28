@@ -289,7 +289,7 @@ def open_prs(st):
 
 def still_open(st, cache):
     """open_prs less those GitHub's last good answer says merged or closed: the record lags until
-    `tempo_state.py pr <dir> refresh` (/tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
+    tempo_land.py (the scheduled job, /tempo:cleanup) writes it, and the dashboard never writes. A later look gh did
     not answer keeps that answer's fields (live), so its `error` does not bring the PR back."""
     return [e for e in open_prs(st) if (cache.get(e["url"]) or {}).get("state") not in CLOSED]
 
@@ -564,9 +564,7 @@ def asks(d, st):
     refused = f" (answer not taken: {st['refused']})" if st.get("refused") else ""
     if Path(f).name == "pr.md" and st.get("stage") == "CI-WAIT":
         url = tempo_fleet.wait_pr(st) or "(see pr.md)"
-        if tempo_notify.review_wait(st):
-            return f"PR {url} waits on a re-review", "a reviewer", None, since
-        return f"PR {url} waits on a merge or an approval", "you or a reviewer", None, since
+        return f"PR {url} waited on a merge under an older TEMPO: a resume ends the task", "you or a reviewer", None, since
     said = " ".join(tempo_notify.parts(d, st)["question"].split())
     return f"question at {st.get('stage')}" + (f": {tempo_notify.cut(said, 140)}" if said else "") + refused, "you", file, since
 

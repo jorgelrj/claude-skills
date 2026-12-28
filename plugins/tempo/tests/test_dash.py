@@ -1011,6 +1011,12 @@ class Waiting(Base):
         self.assertIn("(answer not taken: it names no colour)", "\n".join(lines))
         self.assertIn("STALLED: its process ended", lines[-1])  # questions come first
 
+    def test_a_stuck_check_is_one_line(self):
+        self.ask("DEMO-5", "No check of PR 7 moved for 60 min: wait again, or end the task as it is?", stage="CI-WAIT")
+        [line] = self.lines()[1]
+        self.assertIn("question at CI-WAIT: No check of PR 7 moved for 60 min", line)
+        self.assertIn("answer: /tempo:resume DEMO-5 <answer>", line)
+
     def test_what_the_campaign_moves_on_by_itself_or_you_stopped_does_not_wait(self):
         import tempo_campaign as c
         d = make_task(self.root / ".tempo" / "DEMO-1", fleet="DEMO-1")

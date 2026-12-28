@@ -54,6 +54,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
              accept of that head (`decide --accept-audit 6`) lets it through. Not on flow QA or a workspace parent)
             (--base-commit is refused on flow INV, whose answers hold at the commit it was read at, orchestrator
              13.3; --draft on is refused on a WORKSPACE flow or a task with a parent, orchestrator 1.0.6)
+            (DONE with a PR still OPEN prints `ONTO: /tempo:feature --onto <task> <change>`, the line the final message
+             gives for a later change: nothing watches the PR from there on)
   drop      <dir> --why T [--evidence E]... [--guard G]... [--child DIR]... [--by sweep|jorge] [--expect STATUS]
                                                  (ends the task as DROPPED, keeping its stage: the drop record `dropped`
                                                   in the state, the wait and next action cleared, OPEN follow-ups
@@ -71,6 +73,11 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                   and `pr` stays its URL. `add` is an upsert by URL; `merged` and
                                                   `closed` record what CI-WAIT saw and print each follow-up that became
                                                   ready. `list` prints one `PR:` line each. Orchestrator 3.12.3)
+  pr        <dir> watches | quiet URL --data JSON
+                                                 (for tempo_ci.py --task, as JSON: `prs`, the OPEN ones with their checkout
+                                                  and CI files, and `config`, how to run tempo_config.py;
+                                                  `quiet` records what a green and quiet PR showed: at,
+                                                  head, notes, base_red)
   pr        <dir> refresh                        (one `gh pr view` per PR not recorded MERGED or CLOSED, plus `gh pr
                                                   checks` for each OPEN one (tempo_ci.py snapshot): records MERGED
                                                   or CLOSED when GitHub says so. Prints
@@ -180,7 +187,8 @@ Usage: tempo_state.py <command> <task-dir> [args]
                                                    A plain review bump while the round it counted (or took held) has
                                                    not started (no reviewer `agent start`, no review/*-rN.md, no
                                                    findings-rN.md) reuses it: prints REUSED, exits 0, counts nothing.
-                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK)
+                                                   ci counts CI-WAIT fix rounds; past --ci-limit it exits 1 and keeps the count: raise CI-STUCK.
+                                                   A DONE task set RUNNING again starts at no rounds used; the numbers go on)
   overlap   <dir> --head H                       (the integrate of H is still running and its review starts beside it,
                                                   orchestrator 3.9.1. Until INTEGRATE is logged PASS with a report whose
                                                   TREE lines all name H (never an integration-docs-* one), `log` of REVIEW,
@@ -388,6 +396,14 @@ def find_pr(s, url):
     n = u.lstrip("#")
     hit = [e for e in s["prs"] if e["url"] == u or (n.isdigit() and str(e.get("number")) == n)]
     return hit[0] if len(hit) == 1 else None
+
+
+def record_pr(s, e, state):
+    """Record that the PR entry merged or closed. A new merge is pending until tempo_land.py landed it, so the scheduled
+    run finishes what a session that died after this left."""
+    if state == "MERGED" and e.get("state") != "MERGED":
+        s["landing"] = {**{k: v for k, v in (s.get("landing") or {}).items() if k != "done"}, "pending": True}
+    e["state"] = state
 
 
 def followup_ready(s, f):
@@ -611,6 +627,14 @@ def pr_after(f):
     return f" after {', '.join(f['after'])} merge{'s' if len(f['after']) == 1 else ''}" if f.get("after") else ""
 
 
+def landing_lines(s):
+    """What tempo_land.py finished after the merge, for `show`."""
+    here = s.get("landing") or {}
+    if not here.get("done"):
+        return []
+    return [f"Landed: {here['done']}"] + [f"Left after the merge: {x}" for x in here.get("left") or []]
+
+
 def render(s):
     L = [f"# Task State: {s['task']}",
          f"Flow: {s['flow']} · Lane: {s.get('lane') or 'TBD'} · Mode: {s.get('mode', 'FULL')}"
@@ -630,12 +654,13 @@ def render(s):
         f"Task branch: {s.get('task_branch') or 'NIL'}",
         f"Parent: {s.get('parent') or 'NIL'}",
     ] + ([f"PR base: {s['pr_base']}"] if s.get("pr_base") else [])
-      + (["Draft PR: yes (no CI-WAIT; GATE-PR waits on Jorge)"] if s.get("draft") else [])
+      + (["Draft PR: yes (watched as a draft; Jorge marks it ready)"] if s.get("draft") else [])
       + ([f"From: {s['from']}"] if s.get("from") else [])
       + ([f"Pull request: {shown_pr(s)}"] if shown_pr(s) else [])
       + [pr_line(e) for e in s.get("prs", []) if e["url"] != shown_pr(s)]
       + [f"Follow-up {f['id']} [{f['status']}]{pr_after(f)}: {f['text']}" + (f" (dropped: {f['why']})" if f.get("why") else "") for f in s.get("followups", [])]
-      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else []))
+      + ([("Ticket sync: " + ", ".join(f"{k} at {v['at']}" for k, v in s["synced"].items()))] if s.get("synced") else [])
+      + landing_lines(s))
     section(2, "Stage", [f"Current: {s['stage']}", f"Status: {s['status']}"]
             + ([f"Integrate running on {s['overlap']['head']}: its review and QA count only once it passes"]
                if s.get("overlap") else [])
@@ -649,7 +674,7 @@ def render(s):
                                  f"{'. Round counted, not yet reviewed' if c.get('review_held') else ''}",
                                  f"QA rounds: {c['qa']} of {c['qa_limit']}",
                                  f"Document re-issues: {c['reissue']}"] +
-            ([f"CI rounds: {c.get('ci', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
+            ([f"CI rounds: {c.get('ci', 0) - c.get('ci_base', 0)} of {c['ci_limit']}"] if c.get("ci_limit") else []) +
             ([audit_line(s["review_audit"])] if s.get("review_audit") else []))
     section(5, "Work orders", [wo_line(k, v) for k, v in sorted(s["work_orders"].items())])
     section(6, "Waiting on Jorge", [s["waiting"]] if s.get("waiting") else [])
@@ -701,15 +726,6 @@ def flow_refuses(st, target):
 
 WORKSPACE_DRAFT = ("tempo_state: --draft is not for a workspace task or its children: each child PR opens draft "
                    "and 6.8 marks it ready after the joint QA and audit (orchestrator 1.0.6, 6.6.7)")
-
-
-def draft_refuses(st, draft_arg):
-    """The refusal when a draft run would enter CI-WAIT (orchestrator 1.0.6: it ends at GATE-PR); else None."""
-    on = st.get("draft") if draft_arg is None else draft_arg == "on"
-    if not on:
-        return None
-    return ("tempo_state: this run's PR is a draft (--draft): it skips CI-WAIT and waits at GATE-PR (orchestrator 1.0.6, "
-            "3.10.6.1.1). Turn it off with `set --draft off` once Jorge marks the PR ready")
 
 
 def child_time(v):
@@ -911,7 +927,8 @@ def past_limit(c, counter):
     """(exit code, line) when a loop counter is past its limit, else (0, None)."""
     lim = c.get(counter + "_limit")
     if counter == "ci":  # CI rounds have no extensions: past the limit, escalate
-        return (1, f"LIMIT: ci rounds {c['ci']} of {lim}; raise CI-STUCK") if lim and c["ci"] > lim else (0, None)
+        used = c["ci"] - c.get("ci_base", 0)
+        return (1, f"LIMIT: ci rounds {used} of {lim}; raise CI-STUCK") if lim and used > lim else (0, None)
     ext = c.get("review_extensions", 1) if counter == "review" else 0  # tasks from before 0.4.0 lack the key
     if lim and c[counter] > lim + ext:
         return 2, (f"HARD STOP: {counter} rounds {c[counter]} of {lim} plus {ext} extensions"
@@ -3911,7 +3928,7 @@ def _record_path(kind, key):
 
 # ---------- leases ----------
 
-_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots")
+_LEASE = re.compile(r"(heavy|run|hold|claims|ledger|fleet-watch|campaign-watch|campaign-stop):.+|fleet-slots|landing")
 
 
 def _lease_backend(name):
@@ -4836,7 +4853,7 @@ def _edit(a, d, st, slow, out):
         miss = a.stage and _sync_miss(d, st, a.stage, a.mode or st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = flow_refuses(st, a.stage) or (a.stage == "CI-WAIT" and draft_refuses(st, a.draft))
+        refused = flow_refuses(st, a.stage)
         if refused:
             sys.exit(refused)
         if a.draft == "on" and (st.get("parent") or st.get("flow") == "WORKSPACE"):
@@ -4847,9 +4864,9 @@ def _edit(a, d, st, slow, out):
                      "(orchestrator 13, resume 4.0.1)")
         if ((a.stage == "DONE" or a.status == "DONE") and st.get("status") == "WAITING-ON-JORGE"
                 and st.get("waiting") == "pr.md" and st["stage"] != "CI-WAIT"):
-            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md: a --draft run or a HIGH known risk, "
-                     "orchestrator 1.0.6, 3.10.6.1.1): it stays WAITING-ON-JORGE until his words end it. On them "
-                     "(resume step 5) run `wait --clear` first, then --stage DONE or --draft off and CI-WAIT")
+            sys.exit("tempo_state: the task waits on Jorge at GATE-PR (pr.md, as TEMPO 0.54.0 or older left a --draft run "
+                     "or a HIGH known risk): his words end it. On them (resume step 5) run `wait --clear` first, then "
+                     "--stage CI-WAIT or DONE")
         if (a.stage == "DONE" or a.status == "DONE") and not a.leave_open:
             left = [f for f in st["followups"] if f["status"] == "OPEN"]
             if left:
@@ -4860,6 +4877,11 @@ def _edit(a, d, st, slow, out):
             st["stage_since"] = now()
         if a.stage and a.stage != st["stage"]:
             st["stage_since"] = now()
+        if st["status"] == "DONE" and a.status == "RUNNING":  # reopened for a new change: its CI rounds start over, and
+            if st["counters"].get("ci"):  # the count itself goes on, since it numbers the round files
+                st["counters"]["ci_base"] = st["counters"]["ci"]
+            for e in st["prs"]:
+                e.pop("quiet", None)  # what the last watch saw is of the old change
         for k in ("lane", "stage", "status", "next", "mode", "title", "pr"):
             v = getattr(a, k)
             if v is not None:
@@ -4905,9 +4927,11 @@ def _edit(a, d, st, slow, out):
             st["counters"].pop("review_open", None)
         if a.status == "DONE" or a.stage == "DONE":
             st["stage"], st["status"] = "DONE", "DONE"
-            st["waiting"] = None  # an ended task waits on nothing (a green PR's merge wait, 3.12.1 step 2.3)
+            st["waiting"] = None  # an ended task waits on nothing (an older version's merge wait)
             if a.next is None:
                 st["next"] = None  # a finished task has no next action; one given with this command stays
+            if any((e.get("state") or "OPEN") == "OPEN" for e in st["prs"]):  # nothing watches it from here on
+                print(f"ONTO: /tempo:feature --onto {st['task']} <change>")
         if st["status"] in ENDED:
             if st["agents"]:
                 print(f"CLEARED: {len(st['agents'])} agent(s) still listed in flight: {', '.join(v['label'] for v in st['agents'].values())}")
@@ -4964,8 +4988,7 @@ def _edit(a, d, st, slow, out):
         miss = a.to and _sync_miss(d, st, a.to, st.get("mode", "FULL"), slow)
         if miss:
             sys.exit(miss)
-        refused = (flow_refuses(st, a.to) or (a.to == "CI-WAIT" and draft_refuses(st, None))
-                   or slow.get("review"))
+        refused = flow_refuses(st, a.to) or slow.get("review")
         if refused:
             sys.exit(refused)
         if a.to:
@@ -5195,7 +5218,7 @@ def _edit(a, d, st, slow, out):
                 if got.get("error"):
                     print(f"UNVERIFIED: {e['url']}: {got['error']}")
                 elif got.get("state") in ("MERGED", "CLOSED") and got["state"] != old_state:
-                    e["state"] = got["state"]
+                    record_pr(st, e, got["state"])
                     changed.append(e["url"])
                     print(f"REFRESH: {e['url']} {old_state} -> {e['state']}")
                 else:
@@ -5229,7 +5252,13 @@ def _edit(a, d, st, slow, out):
         else:
             if not e:
                 sys.exit(f"tempo_state: {a.url} is not one of the task's PRs (`pr list`)")
-            e["state"] = "MERGED" if a.action == "merged" else "CLOSED"
+            if a.action == "quiet":
+                try:
+                    e["quiet"] = {"at": now(), **json.loads(a.data or "{}")}
+                except (ValueError, TypeError) as why:
+                    sys.exit(f"tempo_state: pr quiet needs --data with a JSON object: {why}")
+            else:
+                record_pr(st, e, "MERGED" if a.action == "merged" else "CLOSED")
         print(f"PR: {e['url']}  STATE: {e['state']}  PRS: {len(st['prs'])}")
         for f in st["followups"]:
             if followup_ready(st, f):
@@ -5295,6 +5324,11 @@ def _lists(a, d, st):
             print(f"tempo_state: {st['task']} waits on nothing (status {st['status']})", file=sys.stderr)
             return 1
         print(waiting_line(d, st))
+        return 0
+    if a.cmd == "pr" and a.action == "watches":
+        import tempo_fleet  # only here: it knows where each PR's CI files are
+        prs = [{"url": u, "checkout": c, "files": str(f)} for u, _, c, f in tempo_fleet.pr_watches(d, st, str(d.parent.parent))]
+        print(json.dumps({"prs": prs, "config": [*tempo_procs.config_python(), str(tempo_procs.CONFIG)]}, ensure_ascii=False))
         return 0
     if a.cmd == "pr" and a.action == "list":
         for e in sorted(st["prs"], key=lambda x: not x.get("main")):
@@ -5380,14 +5414,14 @@ def _run(argv, importing):
         i.add_argument(a, required=True)
     i.add_argument("--flow", required=True, choices=["FEATURE", "BUG", "WORKSPACE", "QA", "INV"])
     i.add_argument("--pr-base", help="this run's PR base, from --base (orchestrator 1.0.5)")
-    i.add_argument("--draft", action="store_true", help="open the PR as a draft and skip CI-WAIT (orchestrator 1.0.6)")
+    i.add_argument("--draft", action="store_true", help="open the PR as a draft; it is watched as a draft (orchestrator 1.0.6)")
     i.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     i.add_argument("--mode", default="FULL", choices=["FULL", "PLAN-ONLY"])
     i.add_argument("--task-branch"); i.add_argument("--parent")
     i.add_argument("--review-limit", type=int, default=3); i.add_argument("--qa-limit", type=int, default=3)
     i.add_argument("--review-extensions", type=int, default=1); i.add_argument("--autopilot", action="store_true")
     i.add_argument("--explain", action="store_true", help="--explain: stop once before the build (orchestrator 1.0.4, 3.6.1)")
-    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the task never waits on CI)")
+    i.add_argument("--ci-limit", type=int, default=0, help="limits.ci_rounds: CI-WAIT fix rounds (0: the PR is not watched)")
     s_ = sp.add_parser("set"); s_.add_argument("dir")
     s_.add_argument("--lane", choices=["S", "M", "L", "TBD"]); s_.add_argument("--stage", choices=STAGES)
     s_.add_argument("--status", choices=STATUSES); s_.add_argument("--next"); s_.add_argument("--mode", choices=["FULL", "PLAN-ONLY"])
@@ -5400,7 +5434,7 @@ def _run(argv, importing):
     s_.add_argument("--explain", choices=["on", "off"], help="off once Jorge answered the explanation (orchestrator 3.6.1)")
     s_.add_argument("--review-hold", choices=["off"], help="drop a held review count (Jorge chose to ship at LOOP-LIMIT)")
     s_.add_argument("--gate", help="Jorge's answer to the gate that turned critical on or off after TRIAGE")
-    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft; no CI-WAIT while on (orchestrator 1.0.6)")
+    s_.add_argument("--draft", choices=["on", "off"], help="the PR opens or stays a draft (orchestrator 1.0.6)")
     s_.add_argument("--from", dest="from_task", help="the investigation task this one builds on (orchestrator 1.0.8)")
     wa = sp.add_parser("watch"); wa.add_argument("dir"); wa.add_argument("--file", required=True, action="append", help="an agent's live output file; repeat it, each with its --agent, to watch several")
     wa.add_argument("--idle", type=float, default=900); wa.add_argument("--poll", type=float, default=30)
@@ -5441,9 +5475,10 @@ def _run(argv, importing):
     ch.add_argument("--drop", action="store_true", help="mark the child dropped from the plan")
     tr = sp.add_parser("tracker"); tr.add_argument("dir")
     pz = sp.add_parser("pause"); pz.add_argument("dir"); pz.add_argument("--clear", action="store_true")
-    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "refresh"])
+    pr_ = sp.add_parser("pr"); pr_.add_argument("dir"); pr_.add_argument("action", choices=["add", "merged", "closed", "list", "watches", "quiet", "refresh"])
     pr_.add_argument("url", nargs="?"); pr_.add_argument("--base"); pr_.add_argument("--checkout")
     pr_.add_argument("--depends-on", action="append", default=[], metavar="URL")
+    pr_.add_argument("--data", help="for quiet: the JSON of the verdict")
     fu = sp.add_parser("followup"); fu.add_argument("dir"); fu.add_argument("action", choices=["add", "done", "drop", "list"])
     fu.add_argument("id", nargs="?"); fu.add_argument("--text"); fu.add_argument("--after", action="append", default=[], metavar="URL")
     fu.add_argument("--why"); fu.add_argument("--ready", action="store_true")
@@ -5503,7 +5538,7 @@ def _run(argv, importing):
         if len(ids) != len(a.file):
             sys.exit("tempo_state: watch needs one --agent per --file")
         return watch(d, list(zip(a.file, ids)), a.idle, a.poll, a.grace)
-    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action == "list")
+    reads = (a.cmd == "show" or (a.cmd in ("pr", "followup") and a.action in ("list", "watches"))
              or (a.cmd == "wait" and a.file is None and not a.clear))
     try:  # marks this session as a TEMPO session for the hooks; a command that only reads does not wait for a busy store
         register(d, tempo_procs.find_owner(), limit=0.2 if reads else None)

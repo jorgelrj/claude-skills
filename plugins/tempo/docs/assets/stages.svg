@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" role="img" aria-labelledby="t d">
 <title id="t">TEMPO stages</title>
-<desc id="d">A feature task runs Triage, Explore, Spec, Work Orders, parallel Build, Integrate, Review, QA, PR and an optional CI-WAIT. Explore and Spec run in the M and L lanes only. A bug task goes from Triage to Investigate when it comes from user feedback, or straight to Reproduce for a known bug, then Root cause, and joins at Work Orders. The run stops for you at gates: CLARIFY after Triage, SPEC after the Spec, the optional EXPLAIN before Work Orders, PLAN after Work Orders in a plan-only run, and PR at the end. Review findings and QA failures loop back to Build.</desc>
+<desc id="d">A feature task runs Triage, Explore, Spec, Work Orders, parallel Build, Integrate, Review, QA, PR and CI-WAIT, which ends when the PR is green and quiet. Explore and Spec run in the M and L lanes only. A bug task goes from Triage to Investigate when it comes from user feedback, or straight to Reproduce for a known bug, then Root cause, and joins at Work Orders. The run stops for you at gates: CLARIFY after Triage, SPEC after the Spec, the optional EXPLAIN before Work Orders, and PLAN after Work Orders in a plan-only run. You merge the PR. Review findings and QA failures loop back to Build.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}.box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.2}.opt{fill:#ffffff;stroke:#57606a;stroke-width:1.2;stroke-dasharray:5 3}.name{font-size:13px;font-weight:600}.sub{font-size:10.5px;fill:#57606a}.flow{stroke:#57606a;stroke-width:1.4;fill:none}.loop{stroke:#0969da;stroke-width:1.4;fill:none}.gate{fill:#fff8c5;stroke:#9a6700;stroke-width:1.2}.gtext{font-size:11px;font-weight:600;fill:#7d4e00}.tie{stroke:#9a6700;stroke-width:1;stroke-dasharray:3 3}.lab{font-size:11px;font-weight:600;fill:#57606a;letter-spacing:.06em}.note{font-size:10.5px;fill:#0969da}.small{font-size:11px;fill:#57606a}</style>
 <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0969da"/></marker></defs>
 <rect x="0" y="0" width="1000" height="420" rx="10" fill="#ffffff"/>
@@ -53,7 +53,7 @@
 <text class="sub" x="452.0" y="157" text-anchor="middle">in parallel</text>
 <rect class="box" x="506" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="548.0" y="141" text-anchor="middle">Integrate</text>
-<text class="sub" x="548.0" y="157" text-anchor="middle">bars</text>
+<text class="sub" x="548.0" y="157" text-anchor="middle">affected tests</text>
 <rect class="box" x="602" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="644.0" y="141" text-anchor="middle">Review</text>
 <text class="sub" x="644.0" y="157" text-anchor="middle">lenses</text>
@@ -63,9 +63,9 @@
 <rect class="box" x="794" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="836.0" y="141" text-anchor="middle">PR</text>
 <text class="sub" x="836.0" y="157" text-anchor="middle">pushed</text>
-<rect class="opt" x="890" y="120" width="84" height="50" rx="6"/>
+<rect class="box" x="890" y="120" width="84" height="50" rx="6"/>
 <text class="name" x="932.0" y="141" text-anchor="middle">CI-WAIT</text>
-<text class="sub" x="932.0" y="157" text-anchor="middle">optional</text>
+<text class="sub" x="932.0" y="157" text-anchor="middle">green, quiet</text>
 <path class="loop" d="M644.0,170 V205 H452.0 V172" marker-end="url(#ab)"/>
 <text class="note" x="548.0" y="200" text-anchor="middle">review findings: fix round</text>
 <path class="loop" d="M740.0,170 V232 H452.0 V172" marker-end="url(#ab)"/>

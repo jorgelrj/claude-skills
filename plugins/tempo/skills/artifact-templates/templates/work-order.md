@@ -22,7 +22,7 @@ Spec: {{absolute path of spec.md, repro.md or the plan slice}}. Read its Terms s
 1. {{One instruction per step. Cite the spec (for example "spec §4, bullet 3") instead of copying it.}}
 
 ## 5 Verification
-- `{{exact command, scoped to this order's test files or packages; never the full suite}}` passes.
+- `{{one runnable command that names this order's test files, or filters by test name; never a folder, package or suite}}` passes.
 - `{{typecheck with the package filled: this order's packages, plus the dependents of a shared module it touches}}` passes.
 - SLOW `{{test-one on a SLOW file with --plain-name '<group>' per group the criteria touch, or the whole file with the reason}}` passes.
 - LIVE AC-{{n}}: {{the Live line}}. The builder runs API and CLI lines before the report and saves the output under the task's `qa/build-AC-n.*`; WEB, ANDROID and IOS lines stay reachable (route, seed, flag) for QA.

@@ -529,7 +529,11 @@ def staged_docs(d, st, offline):
     pending = []
     for sub in ("docs", "docs-package"):
         p = d / sub
-        if p.is_dir() and not (p / "applied.json").exists() and any(f.is_file() and f.name != "applied.json" for f in p.rglob("*")):
+        try:
+            applied = not json.loads((p / "applied.json").read_text(encoding="utf-8")).get("skipped")
+        except (OSError, ValueError, AttributeError):
+            applied = (p / "applied.json").exists()
+        if p.is_dir() and not applied and any(f.is_file() and f.name != "applied.json" for f in p.rglob("*")):
             pending.append(sub)
     if not pending:
         return None

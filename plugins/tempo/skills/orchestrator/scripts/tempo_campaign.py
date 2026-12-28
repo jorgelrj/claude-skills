@@ -61,15 +61,12 @@ Usage: tempo_campaign.py <command> ...
                        `  PR:` lines) when a node turns BLOCKED, STALLED, ORPHANED, DONE, FAILED,
                        ABORTED or BLOCKED-BY; one `NEEDS YOU: <ID> <n> new: <node> <question file>; ...` digest
                        (after the file, in parentheses, why the last answer was not used: `answer not taken: <why>`)
-                       for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for a green PR (no conflict,
-                       BEHIND base or changes request) whose node finished and waits on your merge, or whose
-                       RUNNING worker waits on it in its own session (every unmerged PR open and green) (` (resume it once merged)` after it when the worker is
-                       parked at WAITING and needs `resume ID NODE`); `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
+                       for the questions new in that poll, `NEEDS YOU: <ID> merge: <node> <pr url>` for the green PR (no conflict,
+                       BEHIND base or changes request) of a DONE node, while the campaign runs and does not combine
+                       its PRs; `NEEDS YOU: <ID> closed-pr: <node> <pr url>` for a
                        PR closed without a merge (` (its worker still runs)` after it while the node is live); `NEEDS YOU: <ID>
                        blocked-pr: <node> <pr url> <conflicts|behind|review changes-requested>` for an open PR of a
-                       node that finished (or waits on a re-review) and cannot merge: tell you instead of the merge need (a node parked on
-                       a re-review raises it while its PR shows the blocker, or says `<node> waits on a re-review; its PR
-                       status could not be read` when no PR state was read; once the request ended it gets the merge need); and `CAMPAIGN: <ID>
+                       DONE node that cannot merge: tell you instead of the merge need; and `CAMPAIGN: <ID>
                        <STATE> <done>/<total> <reason>` when the campaign's state changes into LIMIT (the
                        reason names the window, its percent and the reset), PAUSED, CAPPED, ORPHANED or its end;
                        `summary: <path>` at the end.
@@ -184,11 +181,10 @@ Usage: tempo_campaign.py <command> ...
                        shows ORPHANED, so repair takes it again.
 Exit 0 ok, 1 refused or invalid (the reason on stderr), 2 usage, 3 no such campaign or node.
 
-Edges: `after-pr` is met when the dependency is DONE, or each of its PRs is MERGED or OPEN with green CI (no checks
-counts as green only when the repo requires none; PRs read before the dependency's last status change count again only
-once read anew, at its next stop); `stack` the same, and the node starts with fleet --stack-on (not onto a dependency
-that ended DONE with no PR, or whose PRs all merged: it starts on the base); `after-merge` when each PR is MERGED (a
-plan node, or a DONE node with no PR, counts as merged; a DONE node's PRs must have been read since it turned DONE). A
+Edges: `after-pr` is met when the dependency is DONE (its task ends once its PR is green and quiet) or each of its
+PRs is MERGED; `stack` the same, and the node starts with fleet --stack-on (not onto a dependency that ended DONE with
+no PR, or whose PRs all merged: it starts on the base); `after-merge` when each PR is MERGED (a plan node, or a DONE
+node with no PR, counts as merged; a DONE node's PRs must have been read since it turned DONE). A
 closed PR meets no edge, nor does a FAILED or ABORTED dependency (a retry clears its old PRs). An edge from a SKIPPED
 node is met. A plan node is DONE once its fleet record shows stage PLANNED: a plan-only worker waits at GATE-PLAN for a
 build that is Jorge's to give, so the campaign stops following it there.
@@ -196,7 +192,7 @@ Own workers: a node follows the fleet record it adopted, or while its start runs
 whose `fleet start` was refused never had a worker, and no later record under its key is taken as its own.
 Admission: READY nodes start by priority, the critical path first, while the weights held stay within
 `campaign.max_weight` (an oversized node runs alone; a node that waits for your answer keeps its weight and slot, one
-waiting on a PR at GATE-PR, a merge or a re-review, or at CI-WAIT, holds neither), a fleet slot is free (the repo's
+waiting at an older version's GATE-PR or merge wait, or at CI-WAIT, holds neither), a fleet slot is free (the repo's
 `limits.max_parallel_tasks` counts this repo's workers only, linked worktrees included; the optional machine-wide cap,
 `max_sessions`, also counts other repos' workers and hand-started TEMPO sessions) (a node whose fleet supervisor died,
 shown ORPHANED, keeps the weight and slot its record's stored status held; a node at work frees them only when its
@@ -443,11 +439,6 @@ def fleet_shown(r):
     """Fleet's shown status: the second field of its line (fleet prints ORPHANED there), else the stored one."""
     parts = (r.get("line") or "").split()
     return parts[1] if len(parts) > 1 else r.get("status") or "?"
-
-
-# a task's next line that says it waits only on a merge: 3.12.1 step 2.3 ("CI-WAIT: green, waiting on merge") and
-# 6.8.1's park ("CI-WAIT 6.8.1: o/r#8 green and approved, waiting on merge"), not "waiting on their re-review"
-MERGE_NEXT_RE = re.compile(r"^CI-WAIT(?: 6\.8\.1)?: .*\bwaiting on merge\b")
 
 
 def fleet_stage(r):
@@ -1002,16 +993,19 @@ def stacked(rec):
     return delivery_of(rec["plan"], rec["settings"]) == "stack"
 
 
-def stack_ready(rec, nid):
-    """Stacked delivery: a node parked on its own PR's merge, every unmerged PR green and none with a changes request,
-    has done its part, one whose re-review request ended too. Conflicts and a BEHIND base are settled when the branches
-    are stacked."""
-    n = rec["nodes"][nid]
-    prs = [p for p in n.get("prs") or [] if p.get("state") != "MERGED"]
-    return bool(stacked(rec) and n["status"] in ("WAITING", "CI-WAIT") and n.get("wait_kind") in ("merge", "review")
-                and not n.get("queued_resume") and n.get("prs_at") and prs
-                and not any(p.get("review") == "changes-requested" for p in prs)
-                and pr_not_green(n, prs, nid) is None)
+def left_parked(n):
+    """TEMPO 0.54.0 or older left the node's task waiting on its PR's merge or re-review: `resume_left` ends it, and
+    `stack` and `release` take one of a campaign that ended before."""
+    return n["status"] in ("WAITING", "CI-WAIT") and n.get("wait_kind") in ("merge", "review")
+
+
+def resume_left(r):
+    """Queue one bare resume for each node left_parked says: its new run ends the task when the PR is green and quiet."""
+    for n in r["nodes"].values():
+        if left_parked(n) and not n.get("unparked") and not n.get("queued_resume"):
+            n["unparked"] = True
+            n["queued_resume"] = {"verb": "resume", "words": "", "moves": int(n.get("fleet_moves") or 0), "sent_at": None,
+                                  "why": "its PR waited on a merge under an older TEMPO", "open": False}
 
 
 def analyze(plan, settings):
@@ -1064,7 +1058,7 @@ def render_plan(plan, a, settings):
              f"{len(by)} nodes, {len(plan.get('edges') or [])} edges, {nw} waves; max weight "
              f"{settings.get('max_weight')}.  ",
              f"Critical path: {' > '.join(a['critical_path'])} (~{a['critical_hours']:g} h). Estimates ignore "
-             f"capacity and merge waits: they are a floor.", "",
+             f"capacity and the time you take to merge: they are a floor.", "",
              "Delivery: " + ("one stacked PR per repo at the end; you merge that one."
                              if delivery_of(plan, settings) == "stack" else "one PR per node; you merge each."), ""]
     for w in range(nw):
@@ -1179,15 +1173,9 @@ def edge_met(rec, e):
         return (True, "") if dep.get("prs_at") else (False, f"{label}: reading its PRs")
     if not prs:
         return False, f"{label}: no PR yet ({st})"
-    if st == "RUNNING" and dep.get("wait_kind") != "merge" and any(p.get("state") != "MERGED" for p in prs):
-        # a worker still at work counts only once its task says it waits on a merge (read at CI-WAIT)
-        return False, f"{label}: back at work ({st}); its PR is read again at its next stop"
-    if not dep.get("prs_at") and any(p.get("state") != "MERGED" for p in prs):
-        # read before its last status change (it went back to work: a review round, a resume with words): its CI
-        # may be pending or red by now, so it counts again only once read at its next stop
-        return False, f"{label}: back at work ({st}); its PR is read again at its next stop"
-    red = pr_not_green(dep, prs, label)
-    return (False, red) if red else (True, "")
+    if all(p.get("state") == "MERGED" for p in prs):
+        return True, ""
+    return False, f"{label}: not done yet ({st}); it ends once its PR is green and quiet"
 
 
 def pr_not_green(dep, prs, label):
@@ -1214,9 +1202,7 @@ def max_retries(rec):
     return int(rec["settings"].get("retries") or 0)
 
 
-def is_final(rec, n, nid=None):
-    if nid and stack_ready(rec, nid):
-        return True
+def is_final(rec, n):
     if n.get("queued_resume"):  # your queued resume or answer is still to run
         return False
     return n["status"] in ("DONE", "SKIPPED", "BLOCKED-BY") or failed_final(rec, n)
@@ -1528,17 +1514,8 @@ def sync(rec, by_key, t, unknown=()):
         if st == "STALLED" and not n.get("stalled_at"):
             n["stalled_at"] = t
         n["stage"] = fleet_stage(r) or (n.get("stage") if st != "RUNNING" else None)
-        n["fleet_next"] = r.get("task_next")
-        n["fleet_next_known"] = "task_next" in r
-        # `apply_poll` alone sets a node's wait. A RUNNING worker at CI-WAIT leaves its merge wait inside its session
-        # with no fleet move, so the wait is kept between reads only while the fleet list's task_next still says it
-        # waits on a merge (a fleet without that key keeps nothing: poll_due reads the node every tick); in every
-        # other case (status, stage or moves changed) it is cleared here and read again by the next poll. A moved
-        # worker may wait on something else by now, so no wait outlives a move
+        # `apply_poll` alone sets a node's wait; no wait outlives a move
         keep = st in ("WAITING", "CI-WAIT")
-        if st == "RUNNING" and n["status"] == "RUNNING" and n["stage"] == "CI-WAIT" \
-                and n.get("polled_moves") == n["fleet_moves"]:
-            keep = not n["fleet_next_known"] or bool(MERGE_NEXT_RE.match(str(n["fleet_next"] or "")))
         # a waiting worker whose fleet supervisor died, or came back, asks the same thing: its wait kind is kept (an
         # ORPHANED node is never read again)
         same_wait = ({st, n["status"]} <= {"WAITING", "ORPHANED"} and r.get("status") == "WAITING"
@@ -1609,8 +1586,8 @@ def drop_note(cid, nid, n, q, why):
 
 
 def waits_answer(n):
-    """A node WAITING on a question (also behind ORPHANED). A wait on a PR (gate-pr, merge, review) is none; a kind
-    not read yet, or a wait with no waiting line, counts as one."""
+    """A node WAITING on a question (also behind ORPHANED). A wait an older version left on a PR (gate-pr, merge, review) is
+    none; a kind not read yet, or a wait with no waiting line, counts as one."""
     waiting = n["status"] == "WAITING" or (n["status"] == "ORPHANED" and orphan_status(n) == "WAITING")
     return waiting and n.get("wait_kind") not in ("gate-pr", "merge", "review")
 
@@ -1761,13 +1738,10 @@ def waited_on(rec, nid):
 def poll_due(rec, nid, n, t):
     """Step 3: whether to read this node's PRs and question now through `fleet status KEY --json`."""
     if n["status"] == "RUNNING":
-        # a worker at any other stage is not read. One at CI-WAIT with an unmerged PR is read when the fleet list has
-        # no task_next (an older fleet: every tick), it moved, it was never read, or pr_poll_seconds passed; between
-        # reads sync keeps its merge wait while task_next still says it
+        # a worker at any other stage is not read; one at CI-WAIT with an unmerged PR is, for the row's ci word
         if n.get("stage") != "CI-WAIT" or (n.get("prs") and all(p.get("state") == "MERGED" for p in n["prs"])):
             return False
-        return (not n.get("fleet_next_known") or n.get("polled_moves") != n.get("fleet_moves")
-                or not n.get("prs_at")
+        return (n.get("polled_moves") != n.get("fleet_moves") or not n.get("prs_at")
                 or t - float(n["prs_at"]) >= float(rec["settings"].get("pr_poll_seconds") or 120))
     elif n["status"] not in ("CI-WAIT", "WAITING", "DONE"):
         return False
@@ -1786,17 +1760,11 @@ def poll_due(rec, nid, n, t):
 
 
 def question_of(j, status):
-    """(wait_kind, question path) from a `status KEY --json` object. A green PR waiting on Jorge's merge is `merge`
-    at WAITING (an hc or tmux worker) and at CI-WAIT (a headless one: fleet's merge_watch parks it there). A pr.md
-    wait whose next line says changes were requested is `review`: it waits on the re-review, raises no merge need."""
+    """(wait_kind, question path) from a `status KEY --json` object. A pr.md wait is one of an older version: `merge` at
+    CI-WAIT, `gate-pr` before it."""
     ts = j.get("task_state") or {}
-    if status == "RUNNING":  # an hc, tmux or older worker that watches its PRs in its own session
-        waits = (ts.get("status") == "RUNNING" and ts.get("stage") == "CI-WAIT"
-                 and MERGE_NEXT_RE.match(str(ts.get("next") or "")))
-        return ("merge", None) if waits else (None, None)
     if status not in ("WAITING", "CI-WAIT"):
         return None, None
-    changes = str(ts.get("next") or "").startswith("CI-WAIT: changes requested")
     wl = (j.get("waiting_line") or "").splitlines()
     path = None
     if wl:
@@ -1804,7 +1772,7 @@ def question_of(j, status):
         path = parts[4] if len(parts) == 5 else None
     if ts.get("status") == "WAITING-ON-JORGE" and Path(ts.get("waiting") or "").name == "pr.md":
         if ts.get("stage") == "CI-WAIT":
-            return ("review", None) if changes else ("merge", None)  # a changes request waits on its re-review, not a merge
+            return "merge", None
         return ("gate-pr", path) if status == "WAITING" else (None, None)
     return ("question", path) if path and status == "WAITING" else (None, None)
 
@@ -2836,6 +2804,7 @@ def tick(cid):
     due = []
 
     def steps(r):  # 5, 6, 7, 7b
+        resume_left(r)
         propagate(r)
         readiness(r)
         if r["state"] in ("RUNNING", "LIMIT"):
@@ -2903,9 +2872,9 @@ def tick(cid):
     kept = []
 
     def end(r):  # judged on the record as it is now: a command or retry that came in keeps the campaign going
-        if r["state"] in FINAL_STATES or not all(is_final(r, n, i) for i, n in r["nodes"].items()):
+        if r["state"] in FINAL_STATES or not all(is_final(r, n) for n in r["nodes"].values()):
             return False
-        ok = all(n["status"] in ("DONE", "SKIPPED") or stack_ready(r, i) for i, n in r["nodes"].items())
+        ok = all(n["status"] in ("DONE", "SKIPPED") for n in r["nodes"].values())
         r.update(state="DONE" if ok else "PARTIAL", ended=now(), reason="" if ok else "some nodes did not finish",
                  hold=None, supervisor_pid=None)
         kept[:] = [(nid, plan_node(r, nid)["key"]) for nid, n in r["nodes"].items()
@@ -3147,22 +3116,11 @@ def needs_of(rec, nodes, state):
 
     retry_skip = lambda nid: (act("Retry", f"/tempo:campaign retry {cid} {nid}"),  # noqa: E731
                               act("Skip", f"/tempo:campaign skip {cid} {nid}"))
-    # a merge need: the node finished its work (DONE, or parked at your merge: WAITING for an hc or tmux worker,
-    # CI-WAIT for a headless one) and its PR is green, or a RUNNING worker whose next line says it waits on a merge
-    # in its own session, and then only while every unmerged PR is OPEN with green CI (a PR inside a round, pending
-    # or red, is no merge to make). Never for a node still at work. edge_met says "waits for your merge of" only
-    # once every unmerged PR is OPEN and green.
-    def read(x):  # some PR of the node has a state the fleet could read (not `?`)
-        return any(p.get("state") not in (None, "?") for p in x["prs"])
+    # a merge need: the node is DONE and every unmerged PR of it is OPEN and green
+    def green(x):
+        left = [p for p in x["prs"] if p.get("state") != "MERGED"]
+        return bool(left) and pr_not_green(rec["nodes"][x["id"]], left, x["id"]) is None
 
-    def running_green(x):  # every unmerged PR is OPEN with green CI, as an after-pr edge counts it
-        return pr_not_green(rec["nodes"][x["id"]], [p for p in x["prs"] if p.get("state") != "MERGED"], x["id"]) is None
-
-    def finished(x):
-        kind = rec["nodes"][x["id"]].get("wait_kind")
-        return x["status"] == "DONE" or (x["status"] in ("WAITING", "CI-WAIT")
-                                         and (kind == "merge" or (kind == "review" and read(x)))) \
-            or (x["status"] == "RUNNING" and kind == "merge" and running_green(x))  # a worker that still watches
     def blocked(x):  # an open PR with a conflict, a BEHIND base or a standing changes request waits on no merge
         return any(p.get("state") == "OPEN" and (p.get("merge") or p.get("review") == "changes-requested") for p in x["prs"])
     def blockers(x):
@@ -3171,15 +3129,12 @@ def needs_of(rec, nodes, state):
         return (p["url"], " · ".join(([p["merge"]] if p.get("merge") else []) + (["review changes-requested"] if p.get("review") == "changes-requested" else []))) if p else None
     merges = {}
     for x in nodes:
-        n = rec["nodes"][x["id"]]
         open_pr = next((p["url"] for p in x["prs"] if p.get("state") == "OPEN"), None)
-        if (not stacked(rec) and x["status"] in ("WAITING", "CI-WAIT", "RUNNING") and not blocked(x)
-                and (x["status"] != "RUNNING" or running_green(x))
-                and (n.get("wait_kind") == "merge" or (n.get("wait_kind") == "review" and read(x)))):  # a request that ended
-            merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge or approval", open_pr))
+        if not stacked(rec) and state not in FINAL_STATES and x["status"] == "DONE" and green(x) and not blocked(x):
+            merges.setdefault(x["id"], (x, f"{x['id']}: its green PR waits on your merge", open_pr))
         for w in x["waits_on"]:
             dep = next(d for d in nodes if d["id"] == w["id"])
-            if not w["met"] and ": waits for your merge of " in w["why"] and finished(dep) and not blocked(dep):
+            if not w["met"] and ": waits for your merge of " in w["why"] and dep["status"] == "DONE" and not blocked(dep):
                 url = w["why"].split(": waits for your merge of ", 1)[1]
                 merges.setdefault(w["id"], (dep, f"{x['id']} waits for your merge of {w['id']}'s PR {url}", url))
     for kind in NEED_ORDER:
@@ -3229,27 +3184,20 @@ def needs_of(rec, nodes, state):
                 elif closed and st not in NOT_STARTED:
                     need(kind, x, f"{x['id']}'s PR {closed} was closed without a merge; its worker still runs",
                          pr=closed, actions=[act("Skip", f"/tempo:campaign skip {cid} {x['id']} --stop")])
-            elif kind == "blocked-pr" and stacked(rec) and (st == "DONE" or stack_ready(rec, x["id"])) \
+            elif kind == "blocked-pr" and stacked(rec) and st == "DONE" \
                     and not any(p.get("review") == "changes-requested" for p in x["prs"]):
                 continue  # its conflicts are settled when the branches are stacked
-            elif kind == "blocked-pr" and blockers(x) and (st == "DONE" or (st in ("WAITING", "CI-WAIT", "RUNNING")
-                                                          and n.get("wait_kind") in ("merge", "review"))):
+            elif kind == "blocked-pr" and blockers(x) and st == "DONE":
                 url, words = blockers(x)  # the merge need is dropped for it: say what stops the merge
                 files = n.get("conflicts") or []
                 if "conflicts" in words and files:
                     words += (f" (only {', '.join(files)}: a rebase is enough)" if all(map(is_changelog, files))
                               else f" (in {', '.join(files)}: a rebase may not be enough; retry --rebuild redoes it)")
-                need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url,
-                     actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
-            elif kind == "blocked-pr" and st in ("WAITING", "CI-WAIT") and n.get("wait_kind") == "review" and not read(x):
-                need(kind, x, f"{x['id']} waits on a re-review; its PR status could not be read",  # no PR state to judge by
-                     actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")] if st == "WAITING" else [])
+                need(kind, x, f"{x['id']}'s PR {url} cannot merge: {words}", pr=url)
             elif kind == "merge" and x["id"] in merges:
-                # only a WAITING worker (hc, tmux) needs a resume once you merged. A DONE node needs none (the
-                # supervisor reads its PRs again and sees the merge), nor a CI-WAIT one (fleet watches its PR)
+                # nothing to run once you merged: the supervisor reads the PRs again
                 dep, text, url = merges[x["id"]]
-                need(kind, dep, text, pr=url, actions=[act("Resume", f"/tempo:campaign resume {cid} {x['id']}")]
-                     if dep["status"] == "WAITING" else [])
+                need(kind, dep, text, pr=url)
             elif kind == "blocked-by" and st == "BLOCKED-BY":
                 need(kind, x, f"{x['id']} waits on {x['blocked_by']}, which did not finish",
                      actions=retry_skip(x["id"]))
@@ -3555,16 +3503,14 @@ def watch_step(mem, since, only=None):
                     qs.append(f"{nd['node']} {nd['question'] or nd['text']}" + (f" ({why})" if why else ""))
             elif nd["kind"] == "merge":
                 sig = f"m|{nd['node']}|{nd['pr']}"
-                if sig not in m["needs"]:  # only a worker parked at WAITING needs a resume after the merge
-                    merges.append(f"{nd['node']} {nd['pr'] or '-'}" + (" (resume it once merged)" if nd["actions"]
-                                                                        else ""))
+                if sig not in m["needs"]:
+                    merges.append(f"{nd['node']} {nd['pr'] or '-'}")
             elif nd["kind"] == "blocked-pr":
                 sig = f"b|{nd['node']}|{nd['text']}"
                 if sig not in m["needs"]:
-                    blocked_prs.append(f"{nd['node']} {nd['pr']} {nd['text'].split(' cannot merge: ', 1)[1]}" if nd["pr"]
-                                       else nd["text"])  # no PR state was read: the need's own words
+                    blocked_prs.append(f"{nd['node']} {nd['pr']} {nd['text'].split(' cannot merge: ', 1)[1]}")
             elif nd["kind"] == "closed-pr":
-                # the node keeps its status (DONE, or parked at the merge): no NODE: line tells of it
+                # the node keeps its status: no NODE: line tells of it
                 sig = f"c|{nd['node']}|{nd['pr']}"
                 if sig not in m["needs"]:
                     live_w = len(nd["actions"]) == 1  # its worker still runs: only skip --stop
@@ -3901,7 +3847,7 @@ def cmd_stack(a):
     repos, left, included = {}, [], set()
     owners = node_branch_map(rec)
     for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
-        if rec["nodes"][nid]["status"] != "DONE" and not stack_ready(rec, nid):
+        if rec["nodes"][nid]["status"] != "DONE" and not left_parked(rec["nodes"][nid]):
             continue
         heads, other = node_branches(rec, nid)
         left += [(nid, u) for u in other]
@@ -3978,7 +3924,7 @@ def not_delivered(rec, nid, heads, left, parked):
             return f"{h['branch']} has commits {branch} lacks: run stack {rec['id']} again, then push"
     if parked:
         j = fleet_one(plan_node(rec, nid)["key"])
-        if j is None or j.get("status") not in ("WAITING", "CI-WAIT"):
+        if j is None or j.get("status") not in ("WAITING", "CI-WAIT", "DONE"):
             return "its worker runs again, or could not be read: try once it is parked"
         if any(p.get("review") == "changes-requested" for p in j.get("pr_status") or []):
             return "a changes request stands on its PR"
@@ -3997,7 +3943,7 @@ def end_task(d, pr=None):
         except (OSError, subprocess.TimeoutExpired) as e:
             return str(e)
         if r.returncode != 0:
-            if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): its merge wait stands again
+            if args[0] == "set" and st.get("waiting"):  # refused (an open follow-up): an older version's wait stands again
                 subprocess.run([sys.executable, str(HERE / "tempo_state.py"), "--no-import", "wait", d, st["waiting"]],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
             return last_line(r)
@@ -4016,7 +3962,7 @@ def cmd_release(a):
     bad = 0
     for nid in topo(rec["plan"]) or node_ids(rec["plan"]):
         n = rec["nodes"][nid]
-        parked = stack_ready(rec, nid)
+        parked = left_parked(n)
         if n.get("reason") == "delivered in the stacked PR":  # released before
             for p in n.get("prs") or []:
                 if p.get("state") == "OPEN" and p.get("url") in (rec.get("stacked") or {}):

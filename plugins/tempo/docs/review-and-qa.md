@@ -57,7 +57,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 - The verifier tags findings introduced by the last fix. Two such rounds in a row in one area, or 2 or more in one round, raise FIX-CHAIN, which recommends re-specifying that area rather than another patch.
 - A small fix (`limits.narrow_fix_lines`) gets a NARROW round: correctness plus the lenses that raised findings, on the fix diff only.
 - Before the PR, fixes are `fixup!` commits squashed into the commit they correct (`git.fold_fixes`). After the PR is open, fixes are plain commits.
-- Past `limits.review_rounds` you may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, listed at every gate. Only `/tempo:resume <task-id> review-limit <N>` reopens review. A HIGH known risk opens the PR as draft, skips CI-WAIT and waits on you, on autopilot too. Only a passing integration reaches QA and the PR.
+- Past `limits.review_rounds` you may grant `limits.review_extensions` more rounds. After that, open findings ship as known risks, listed at every gate. Only `/tempo:resume <task-id> review-limit <N>` reopens review. A HIGH known risk needs your yes before the PR opens, on autopilot too, and the PR names it. Only a passing integration reaches QA and the PR.
 
 ### No QA without a review
 
@@ -65,7 +65,7 @@ Reviewers write candidate findings only. The verifier checks each against the co
 
 ### The audit before the PR
 
-Before GATE-PR the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
+Before the PR opens, and before each later push, the run is audited read-only. `tempo_audit.py` checks what a script can decide; a task with a decision, an escalation, slices or a parent, or a check that does not clearly pass, goes to the verifier (mode AUDIT): decisions autopilot took that should have stopped (COSTLY ones included), QA on the pushed head (a doc-only move keeps the pass, and so does an update onto the base whose only conflict was the docs home's `.acks.json`, which is not retested; a QA comment rendered for that head says so), the reproduction test, docs, and the review audit. A mismatch is the AUDIT escalation, on autopilot too.
 
 ### The review audit (check 6)
 
@@ -82,7 +82,7 @@ Each `UNREVIEWED` file gets a `RESOLUTION:` line, from its change against the ne
 - `ADDS-ONLY`: every line of the reviewed file is still there, byte for byte and in the same order, and in each conflict the base only inserted lines and the resolution is the task's lines first, then the base's lines whole. A merge that adds the base's new tests after the task's is ADDS-ONLY; the base's lines put first (a `return` above the task's guard) or inside the task's own function are not, nor is any conflict where the base changed lines.
 - `REWRITES`: anything else. A dropped, edited, re-indented or moved line, a line the resolution wrote itself, a base line first, split from its hunk or put inside a reviewed one, a conflict where the base changed or removed lines, a file without a final newline, a deleted or binary file. A file resolved base first is never taken as reviewed just because its diff lines match the task's: it must be the reviewed change applied cleanly to the new base.
 
-A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`); a later head with the same code, after the fold or a docs commit, needs no new accept. On autopilot TEMPO does not ask when every mismatch is a check-6 file that is ADDS-ONLY or BOOKKEEPING, no lens is missing, and QA and the integrate passed on that head: the verifier replies `AUTOPILOT: ACCEPT-6`, and TEMPO records the accept as a `SMALL-ASK` decision (`--from "3.12 check 6"`), which the PR body lists. `decide` runs the review audit again (with the order check when `limits.order_check` is on, whatever the call says) and refuses it for any REWRITES file or missing lens, and in a workspace task, parent or child. After a CI-WAIT update that resolved a conflict, TEMPO integrates the resolved files first, so the tests of every file the resolution wrote run on that head. The audit names who accepted (`NOTE: accepted by Jorge` or `by autopilot`). In a workspace task your accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into the state's `review_audit`, which `<state> show <dir>` §4 ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
+A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it for this head only (`decide --accept-audit 6 --hash <head>`); a later head with the same code, after the fold or a docs commit, needs no new accept. On autopilot TEMPO does not ask when every mismatch is a check-6 file that is ADDS-ONLY or BOOKKEEPING, no lens is missing, and QA and the integrate passed on that head: the verifier replies `AUTOPILOT: ACCEPT-6`, and TEMPO records the accept as a `SMALL-ASK` decision (`--from "3.12 check 6"`), which the PR body lists. `decide` runs the review audit again (with the order check when `limits.order_check` is on, whatever the call says) and refuses it for any REWRITES file or missing lens, and in a workspace task, parent or child. After a CI-WAIT update that resolved a conflict, TEMPO first tests the files both sides changed on that head and has the resolved code reviewed. The audit names who accepted (`NOTE: accepted by Jorge` or `by autopilot`). In a workspace task your accept is recorded on the workspace task, and the audit of each child counts it. The orchestrator records the result with `--record` into the state's `review_audit`, which `<state> show <dir>` §4 ([commands.md](commands.md#script-commands-you-may-run-by-hand)) and the dashboard's "review not run" chip show. A lens that did not run blocks the PR until a full review round runs it.
 
 
 ## QA
@@ -93,6 +93,7 @@ A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it f
 - **Done-when steps are never dropped.** Each step of the ticket's "done when" (`DW-n`), outside actions included, maps to a criterion or to Ship. A step nobody did is a FAIL; "left to the owner" is never a pass. An assumption never meets or drops a step: when a project rule argues against one (an ADR the ticket asks for where the project writes none), triage asks you, on autopilot too. A step you choose not to build is marked `NOT BUILT` in the Task Card, the Spec and the QA report, named at the top of the PR body and in the end-of-run message ("Ticket line not built: ..., because ..."), and leaves its ticket ledger item `PARTLY`, never `DONE`.
 - **A BLOCKED criterion stops the PR.** QA failures go back to Build; past `limits.qa_rounds` you decide (another round, or drop the criteria). A QA failure is never shipped as a known risk.
 - **Fix rounds** re-check the touched criteria at their depth, plus a smoke pass of the other LIVE ones, before each push.
+- **A base update** (the PR conflicts with its base, or is behind it) re-checks only the criteria carried by files that the task and the base both changed. With no such file there is no QA: the last pass stands, and its comment on the PR says so.
 - QA reuses the integrator's clean run on the same head for regression only, never as proof of a LIVE criterion.
 - **A failure is reproduced before it counts.** A live FAIL is run again from fresh state: `Reproduced: 2/2`. A product failure seen in only some runs is `FAIL ... INTERMITTENT` and still goes to Build. A test harness that cannot give a stable run is `BLOCKED FLAKY`, handled like a local-environment block, not a product bug.
 - **Clean data.** QA resets the data between criteria that need a clean state.
@@ -115,24 +116,45 @@ A FAIL is `MISMATCH: 6`. You choose: (a) a FULL review round, or (b) accept it f
 
 The QA report a push rests on goes into the PR as one comment (`pr.qa_comment`, on by default): per criterion the steps, what was seen, screenshots inline, and redacted excerpts of responses, logs and test output. Screenshots and short videos are uploaded as comment attachments with `gh pr comment --attach`, never committed. Auth headers, tokens, keys, passwords and your home path are redacted, and `post` refuses a body that still leaks. One comment per round and pushed head; a FAIL round is never posted.
 
-## Bars: what runs at Integrate
+## What runs at Integrate
 
-`tempo_config.py bars` decides from the changed paths and `gates.full_bars`:
+A script, `tempo_integrate.py`, merges the work orders, runs the checks and writes the report. The integrator agent starts only for a merge conflict or a failure the script cannot place.
 
-| Bars | Runs |
-|---|---|
-| NONE | nothing: every path is documentation (Markdown, docs text, images, `LICENSE`, `gates.no_code_paths`) |
-| LOCAL | under `full_bars: ci`: the touched tests and their mirrors, the `tests.always` files, one typecheck and lint; CI runs the rest |
-| NARROW | the touched packages' tests, typecheck or build, and lint (`build_scoped` and `lint_scoped` per package when set) |
-| FULL | the whole suite, build, lint and the platform targets |
+A change that is only documentation (Markdown, docs text, images, `LICENSE`, `gates.no_code_paths`) runs nothing. Any other change runs the tests it affects, the typecheck and the lint. The affected tests are:
 
-Each touched package's whole test folder runs once per task, at the integrate after the last wave. Fix rounds run the targeted set on the fix diff. The whole suite runs inside a task only for a critical change or a change to `gates.full_paths`, depending on `full_bars`; the PR body says when it did not run. `/tempo:verify` runs everything once, on demand.
+- the tests the work orders name, and the bug's reproduction test;
+- the changed tests, and the tests that match a changed file by name;
+- the tests that directly import a changed file;
+- `tests.always`, and the `tests.when` entries whose paths match.
 
-Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, a heavy-run slot machine-wide for whole suites, and a wait while the machine is loaded.
+The build runs too when there is no typecheck command, or when a lockfile, toolchain or build file changed.
+
+- **Only what is new.** An integrate tests what changed since the last commit that passed; in a stack, since the pull request below. After a fix, only the failed tests and the tests the fix affects run.
+- **A failing test** runs again alone, then on the base commit. It is flaky, already failing on the base (neither stops the task), or a failure that goes back to the work order that owns it.
+- **Never a whole folder or suite.** When an order or a saved decision asks for one, TEMPO refuses it. `/tempo:verify` runs everything once, on demand.
+- **Never twice on one commit.** A test that passed on a clean commit is not run again there: a test the builder ran is not repeated by the integrate, and a long run whose shell died is joined or its result printed. A run that failed is never reused, nor one from another environment or one whose files changed while it ran.
+- **On a newer base.** A script rebases the task and hands only a conflict to the integrator. Then only the files both the task and the base changed are tested again, whether git merged them cleanly or not. Code resolved by hand also gets a short review. A change in the base that breaks the task without touching one of its files is left to the PR's CI.
+- **What the pull request names:** a changed file with no known test, a file more than 20 tests import (those tests are skipped and counted), a test that cannot run here, and everything refused.
+
+Every test, build and lint command runs through `tempo_run.py`: in the foreground, one summary with exit, time, failure lines and the tail, a heavy-run slot machine-wide for builds and platform targets, and a wait while the machine is loaded.
 
 ## CI-WAIT
 
-With `limits.ci_rounds` above 0, the task does not end at the PR. `tempo_ci.py watch` waits on the PR's checks, reviews and comments. A red check becomes `findings-ci-N.md`: each failing test is reproduced locally first, a test that passes twice locally gets one re-run of the failed jobs, and fixes go out as one push per round. A requested change or new comment is read and routed as a round, a reply, or a stop. A check that is red on the base too is named, not chased. Past the limit, or when the PR cannot move without a person, TEMPO raises CI-STUCK. On merge it cleans up its worktrees and branches and ends DONE. TEMPO never merges; the CI or you do.
+A task is done when its PR is **green and quiet**: no check is queued or running, no check is red because of this change, each configured reviewer has answered the last push, and no comment or changes request is left unhandled. The PR may be a draft, and it need not be merged or approved.
+
+While it watches, TEMPO fixes a red check, a conflict with the base or a review comment. Each failing test is reproduced locally first, and one that passes twice locally gets one re-run. Each fix runs the affected tests and a review of the fix, goes out as one push, and the watch starts again: at most `limits.ci_rounds` times (default 3; 0 turns the watch off), a conflict counted like any other fix. A finished task you change with `--onto` starts with no rounds used. With several PRs, one that went green more than 5 minutes before the last is looked at once more before the task ends.
+
+The watch always ends:
+
+| What happens | How the task ends |
+|---|---|
+| no check and no configured reviewer | after 2 minutes; the final message says that no checks ran |
+| a reviewer does not answer | `pr.reviewer_wait_minutes` (30) after the last check ended; the final message says so |
+| no check moves for an hour, or the rounds run out | one CI-STUCK item on the waiting list (`/tempo:waiting`), and no open session |
+
+**A check that is red on the base too** is named and not fixed. TEMPO compares the failing tests with the base branch's last run: a check with a failure the base does not have stays yours. A step that names no test (a linter, a build) is compared by its whole output. A check without a log, such as an external CI's status, is compared by its result only, and the final message says so. While the base's own run is still going, the watch waits for it, an hour at most. What one task finds is kept in `.tempo/baselines/base-red.json`, so the next task of the repo does not look again; it counts until the base branch moves or the check passes there. `tempo_ci.py base-red --list` prints it.
+
+After that nothing is watched. A later comment, a red check or a new idea is a new session: the final message gives `/tempo:feature --onto <task-id> <change>` filled in. After you merge, the scheduled job or `/tempo:cleanup` moves the ticket and cleans up. TEMPO never merges.
 
 Some teams have a reviewer, often a bot, whose verdict is the text of a comment, and checks that are red on every branch. Four `pr` keys describe them:
 
@@ -148,9 +170,9 @@ pr:
   open_findings: block        # or list: their comments under a verdict that is not blocked are only reported
 ```
 
-A blocked verdict is a changes request even when every check is green. A verdict from before the last push does not count for the new head: the watch waits, then says who has not answered. The end-of-run report names each reviewer's verdict and every review thread still open. Without a text match, only an APPROVED or CHANGES_REQUESTED review counts; a reviewer with no texts at all has answered once they post anything.
+A blocked verdict is a changes request even when every check is green. A verdict from before the last push does not count for the new head: the watch waits, then says who has not answered. The final message names each reviewer's verdict and every review thread still open. Without a text match, only an APPROVED or CHANGES_REQUESTED review counts; a reviewer with no texts at all has answered once they post anything.
 
-At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the GATE-PR message says when the PR waits on your approval: TEMPO's reviewers never approve on GitHub.
+At SHIP, `tempo_ci.py approvals` reads the base branch's protection, and the final message says when the merge needs your approval: TEMPO's reviewers never approve on GitHub.
 
 ## The ticket's criteria
 

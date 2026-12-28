@@ -101,10 +101,9 @@ class ManyTasks(unittest.TestCase):
         return next(x for x in (PLUGIN / rel).read_text(encoding="utf-8").splitlines() if x.lstrip("- ").startswith(start))
 
     def test_a_step_over_many_tasks_reads_the_list(self):
-        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 "),
-                           ("commands/cleanup.md", "3. "), ("commands/cleanup.md", "3.2.2 ")):
+        for rel, start in (("skills/orchestrator/SKILL.md", "12.6.1 "), ("skills/distill/SKILL.md", "2.1 ")):
             line = self.line(rel, start)
-            self.assertRegex(line, r"list --json|step 3's list", f"{rel} {start}")
+            self.assertIn("list --json", line, f"{rel} {start}")
             self.assertNotIn("`<state> show <dir> --json`)", line, f"{rel} {start}")
         self.assertNotIn("show <dir>` of each", self.line("commands/resume.md", "3. "))
 
@@ -150,7 +149,7 @@ class Overlap(unittest.TestCase):
         self.assertIn("run <ID>", self.step("3. "))
 
     def test_the_script_rule_names_the_second_call(self):
-        self.assertIn("the full call after its `--merge-only`", self.skill)
+        self.assertIn("An integrate a REVIEW follows takes two calls (3.9.1)", self.skill)
         self.assertIn("INTEGRATE: AGENT", self.step("3. "))
 
     def test_a_reviewer_is_told_the_integrate_shares_its_tree(self):
@@ -368,9 +367,8 @@ class ReviewDisciplineTest(unittest.TestCase):
 
     def test_every_pr_base_of_a_base_run_is_the_state_pr_base(self):
         orch = self.read("skills/orchestrator/SKILL.md")
-        for needle in ("`<ci> approvals --base <pr.base>", "commits/<pr.base>/check-runs", "fail on <pr.base> too"):
-            line = next(l for l in orch.splitlines() if needle in l)
-            self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line, needle)
+        line = next(l for l in orch.splitlines() if "`<ci> approvals --base <pr.base>" in l)
+        self.assertIn("the PR base in `<state> show <dir>` §1 when the run set `--base`", line)
 
     def test_a_bug_flow_judges_costly_questions_again_at_handoff(self):
         """The bug flow has no SPEC at any lane: an autopilot GATE-CLARIFY's COSTLY-tagged assumption is judged again

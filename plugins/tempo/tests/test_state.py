@@ -657,8 +657,16 @@ class OldState(Base):
         self.state("set", "--ci-limit", "3")
         self.assertNotIn("LIMIT", self.state("bump", "ci"))  # `ci-limit <old + 1>` gives one more round
         self.state("log", "CI-WAIT", "ci/round-3.md", "PASS")
+        self.state("pr", "quiet", "1", "--data", '{"head": "a1", "base_red": ["lint"]}')
         self.state("set", "--stage", "DONE")
         self.assertEqual(self.json()["status"], "DONE")
+        # `--onto` opens it again: no round is used, the round files' numbers go on, and the old GREEN is gone
+        self.state("set", "--status", "RUNNING", "--stage", "CI-WAIT", "--ci-limit", "1")
+        self.assertNotIn("quiet", self.json()["prs"][0])
+        self.assertIn("CI rounds: 0 of 1", self.state("show"))
+        self.assertNotIn("LIMIT", self.state("bump", "ci", "--next", "CI round {n}: collect"))
+        self.assertEqual(self.json()["next"], "CI round 4: collect")
+        self.assertIn("LIMIT: ci rounds 2 of 1", self.state("bump", "ci", code=1))
 
     def test_init_with_a_ci_limit(self):
         self.init("--ci-limit", "3")
@@ -2466,26 +2474,19 @@ class RunOptions(Base):
         self.assertNotIn("PR base:", md)
         self.assertNotIn("Draft PR:", md)
 
-    def test_a_draft_run_never_enters_ci_wait(self):
+    def test_a_draft_is_watched_and_done_names_the_command_for_a_later_change(self):
         self.init("--draft", "--ci-limit", "3")
         self.state("set", "--stage", "SHIP")
-        r = subprocess.run(self.cmd("set", "--pr", "https://github.com/o/r/pull/7", "--stage", "CI-WAIT"),
-                           capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("draft", r.stderr)
-        self.assertEqual(self.json()["stage"], "SHIP")
-        r = subprocess.run(self.cmd("log", "SHIP", "pr.md", "PASS", "--to", "CI-WAIT"), capture_output=True, text=True, env=self.env)
-        self.assertEqual(r.returncode, 1)
-        # Jorge marked it ready and wants it watched: the draft goes off, then CI-WAIT is allowed
-        self.state("set", "--draft", "off", "--stage", "CI-WAIT")
-        self.assertEqual(self.json()["stage"], "CI-WAIT")
-        self.assertFalse(self.json()["draft"])
+        self.state("set", "--pr", "https://github.com/o/r/pull/7", "--stage", "CI-WAIT")
+        self.assertEqual((self.json()["stage"], self.json()["draft"]), ("CI-WAIT", True))
+        r = subprocess.run(self.cmd("set", "--stage", "DONE"), capture_output=True, text=True, env=self.env)
+        self.assertIn(f"ONTO: /tempo:feature --onto {self.json()['task']} <change>", r.stdout)
 
-    def test_a_draft_gate_pr_waits_on_jorge_and_never_ends_done_under_the_wait(self):
+    def test_a_gate_pr_an_older_version_left_never_ends_done_under_the_wait(self):
         self.init("--draft", "--ci-limit", "3")
         self.state("set", "--stage", "SHIP")
         self.state("set", "--pr", "https://github.com/o/r/pull/1")
-        self.state("wait", "pr.md")  # GATE-PR (orchestrator 1.0.6, 3.12 last step)
+        self.state("wait", "pr.md")  # as TEMPO 0.54.0 left a --draft run
         for args in (("--stage", "DONE"), ("--pr", "https://github.com/o/r/pull/1", "--stage", "DONE"), ("--status", "DONE")):
             r = subprocess.run(self.cmd("set", *args), capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1, args)

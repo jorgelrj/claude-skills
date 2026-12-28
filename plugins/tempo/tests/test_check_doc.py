@@ -810,5 +810,25 @@ class StandaloneQa(unittest.TestCase):
         self.assertEqual(self.check("qa-r1.md", text), [])
 
 
+class WorkOrderRules(unittest.TestCase):
+    def rules(self, *lines):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "wo-01.md"
+            p.write_text("# Work Order: T-1 / WO-01\n\n## 5 Verification\n" + "\n".join(lines) + "\n\n## 6 Stop conditions\n- x\n", encoding="utf-8")
+            return [x.split(": ", 1)[1] for x in check_doc.check_file(str(p), check_doc.load_templates())[0] if ": RUNNABLE: " in x]
+
+    def test_every_verification_line_is_one_command_that_runs_as_written(self):
+        self.assertEqual(self.rules("- `cd app && flutter test test/a_test.dart` passes.", "- SLOW `pytest tests/test_a.py -k slow` passes.",
+                                    "- `npm run typecheck` passes.", "- `! grep -n 'old words' README.md`", "- CI: test/web_test.dart (the page)",
+                                    "- LIVE AC-1: `curl` the export", "- NIL"), [])
+        self.assertEqual(self.rules("NIL"), [])
+        for line, says in (("- run the tests", "one runnable command"), ("- `a` and `b` pass.", "one runnable command"),
+                           ("- `flutter test {tests}` passes.", "placeholder {tests}"), ("- `echo 'a` passes.", "cannot read it"),
+                           ("- `npm test` passes.", "no test file"), ("- `cd app && flutter test test/` passes.", "the whole folder test/")):
+            got = self.rules(line)
+            self.assertEqual(len(got), 1, line)
+            self.assertIn(says, got[0])
+
+
 if __name__ == "__main__":
     unittest.main()

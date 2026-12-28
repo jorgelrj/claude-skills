@@ -435,7 +435,7 @@ class Render(Base):
         self.assertEqual(code, 0, out)
         body = self.out.read_text()
         self.assertTrue(body.endswith(
-            "\n---\n\nThe branch was updated onto its base after QA with a conflict only in the docs stamp: the pushed "
+            "\n---\n\nThe branch was updated onto its base after QA, and the update touched no criterion: the pushed "
             f"`{pushed[:10]}` was not retested; QA checked `{qa_head[:10]}`.\n"), body)
 
     def test_a_doc_only_move_keeps_the_qa_pass_and_says_so(self):
