@@ -3290,6 +3290,10 @@ def _link(db, owner, start, task_uid):
     row, linked = _linked(db, owner, start, task_uid)
     uid = row["uid"] if row else _uid()
     if not row:
+        # a pid used again: the process of an open row with another start is gone, and a guard would take that row
+        for old in db.all("SELECT uid FROM sessions WHERE machine_id = ? AND pid = ? AND ended_at IS NULL",
+                          (_machine(db), owner)):
+            _update(db, "sessions", {"uid": old["uid"]}, {"ended_at": _stamp()})
         _insert(db, "sessions", {"uid": uid, "pid": owner, "start_token": start,
                                  "plugin_version": _plugin_version(), "level": LEVEL})
     elif row["ended_at"]:  # the same process after a clear: the tasks the conversation left are not its tasks

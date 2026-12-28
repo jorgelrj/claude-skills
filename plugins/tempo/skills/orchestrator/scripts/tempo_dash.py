@@ -439,6 +439,12 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
     queue = [(c, False) for c in tempo_procs.registry().values()] if registered else []
     for r in roots:
         queue += [(c, False) for pat in (".tempo/*/", "*/.tempo/*/") for c in glob.glob(os.path.join(glob.escape(r), pat))]
+    known = {}  # every state in one read of the store: a read per folder is several times slower
+    if registered:
+        try:
+            known = {str(folder.resolve()): st for folder, st in tempo_state.tasks()}
+        except (tempo_state.StoreError, OSError):  # each folder then says why it cannot be read
+            pass
     out, bad, cache, sessions = {}, {}, live_cache(), None
     while queue:
         c, forced = queue.pop(0)
@@ -447,7 +453,7 @@ def tasks(roots, hours, lite=False, unreadable=None, registered=True):
             if str(d) in out or str(d) in bad:
                 continue
             try:
-                st = load_state(d)
+                st = known[str(d)] if str(d) in known else load_state(d)
             except tempo_state.StoreError as e:
                 bad[str(d)] = f"NOT IMPORTED: {e}" if isinstance(e, tempo_state.NotImported) else str(e)
                 continue

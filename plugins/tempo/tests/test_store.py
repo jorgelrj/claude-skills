@@ -1574,6 +1574,14 @@ class Processes(Case):
         tempo_state.register(self.task, 0)
         self.assertEqual(len(self.rows("sessions")), 1)
 
+    def test_a_pid_used_again_gives_the_guards_the_live_session(self):
+        second = self.made(self.repo / ".tempo" / "T-002")
+        self.made()
+        tempo_state.register(second, os.getpid())
+        self.run_sql("UPDATE sessions SET start_token = 'a crashed one'")  # it left no end behind
+        tempo_state.register(self.task, os.getpid())
+        self.assertEqual(tempo_state.hook_dirs(os.getpid(), ""), [str(self.task)])
+
 
 class LeaseRelease(Case):
     def test_a_lease_whose_release_failed_is_taken_again_by_its_own_process(self):
