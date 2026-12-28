@@ -504,10 +504,11 @@ def run(cmd, timeout=60, **kw):
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
-def tell(rec, status, text, title=None):
+def tell(rec, status, text, title=None, again=False):
     """Notify once per (status, text): the supervisor polls, and a repeat would nag. A WAITING worker whose task
     waits goes through the notifier's alert (the worker's own `wait` may have sent it already: the ledger then
-    sends nothing); every other status is a fleet event, titled `TEMPO fleet <KEY>` unless `title` is given."""
+    sends nothing); every other status is a fleet event, titled `TEMPO fleet <KEY>` unless `title` is given.
+    again: the worker's question is open again after an answer that was not used, so it is alerted once more."""
     mark = f"{status}|{text}"
     if rec.get("notified") == mark:
         return rec
@@ -515,6 +516,8 @@ def tell(rec, status, text, title=None):
     if (rec.get("fleet") or {}).get("notify", True) and os.environ.get("TEMPO_FLEET_NOTIFY") != "0":
         st = task_state(rec) if status == "WAITING" else None
         tempo_notify._SETTINGS.clear()  # the supervisor lives for hours: a failed or old settings read must not stay
+        for folder, seq in tempo_notify.question_waits(task_dir(rec)) if again else ():
+            tempo_notify.reopened(folder, seq)  # before the alert: only channels that were told before get this one
         if st and st.get("status") == "WAITING-ON-JORGE":
             tempo_notify.alert(task_dir(rec), st.get("wait_seq"), source="fleet")
         elif status == "WAITING" and tempo_notify.all_held([(f, cs.get("wait_seq")) for f, cs in child_waits(st)]):
@@ -1694,19 +1697,26 @@ def launch_failed(rec, b, error, message):
         def wait(cur):
             if not cur.get("launching"):
                 return False
-            cur.update(launching={**cur["launching"], "failed": why}, pending=message)
+            cur.update(launching={**cur["launching"], "failed": why})  # words that came in meanwhile stay in `pending`
             if cur.get("status") == "STARTING":
                 cur["reason"] = f"{why}; its session is looked for"
+                cur["pending"] = message
 
         return written(rec["key"], wait) or rec
     return stall_launch(rec, why)
 
 
 def stall_launch(rec, why):
-    """A launch that failed and left no session."""
-    # an old run's terminal or pid is not this run's (session_step and wake start a new one)
-    fields = dict(status="STALLED", reason=why, terminal=None, pid=None, space=None, launching=None)
-    rec = written(rec["key"], lambda cur: cur.update(fields)) or rec
+    """A launch that failed and left no session. A RELAUNCH that came in meanwhile stays: the next tick starts it."""
+    def stall(cur):
+        # an old run's terminal or pid is not this run's (session_step and wake start a new one)
+        cur.update(terminal=None, pid=None, space=None, launching=None)
+        if cur.get("status") != "RELAUNCH":
+            cur.update(status="STALLED", reason=why)
+
+    rec = written(rec["key"], stall) or rec
+    if rec.get("status") == "RELAUNCH":
+        return rec
     try:
         tell(rec, "STALLED", why)
     except tempo_os.Unreadable as unread:  # only the mark that you were told is lost
@@ -2300,7 +2310,12 @@ def wake(rec, words=None, only_from=None, by_you=False, lift=None, drop_mark=Fal
             # a shell where claude did not start would take the words as a command: a new run instead. A screen that
             # cannot be read proves nothing, so what the supervisor saw there still holds
             def at_a_shell():
-                if claude_look(b, rec, p, st)[0]:
+                gone = claude_look(b, rec, p, st)[0]
+                if (gone is None and rec.get("claude_gone") and rec["claude_gone"].get("run_id") == rec.get("run_id")
+                        and any((rec.get(k) or "").startswith(CLAUDE_ENDED) for k in ("reason", "not_taken"))):
+                    log(rec["key"], f"{rec['terminal']} was reported without its Claude process: a new run instead")
+                    return True
+                if gone:
                     time.sleep(min(RELOOK_S, poll_seconds(rec)))
                     if claude_look(b, rec, p, st)[0] is not False:
                         log(rec["key"], f"{rec['terminal']} holds no Claude process: a new run instead")
@@ -2400,9 +2415,10 @@ def stop_for_jorge(rec, st, ended=False, again=False, note=""):
     line = asks = wait_text(rec, st)
     q = asked(st)
     left = []
+    fresh = False  # this look is the one that reopened the question
 
     def wait(cur):
-        nonlocal line
+        nonlocal line, fresh
         if ((not again and q and not unanswered(cur, st)) or cur.get("status") == "RELAUNCH" or cur.get("stop")
                 or (again and cur.get("sent_at") != rec.get("sent_at"))):
             left.append(True)
@@ -2413,6 +2429,7 @@ def stop_for_jorge(rec, st, ended=False, again=False, note=""):
             if back and not why and cur.get("answer_at") and not pr_wait(st):
                 why = f"answer sent {hhmm(cur['answer_at'])}; the question is still open"
             cur.update(reopened=q if back else None, not_taken=why or None)
+            fresh = back and not pr_wait(st)
         if cur.get("not_taken"):
             line = f"{asks} ({cur['not_taken']})"
         # a PR wait asks nothing: its line already says that `resume` picks it up
@@ -2427,7 +2444,7 @@ def stop_for_jorge(rec, st, ended=False, again=False, note=""):
     if again:
         for folder, _ in tempo_notify.question_waits(task_dir(cur)):
             tempo_notify.unsilence(folder)
-    tell(cur, "WAITING", line)
+    tell(cur, "WAITING", line, **({"again": True} if fresh else {}))
     return cur
 
 

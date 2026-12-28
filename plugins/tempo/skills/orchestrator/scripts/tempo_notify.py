@@ -1220,7 +1220,7 @@ def stacked_merge_wait(d, st):
     return False
 
 
-def cmd_alert(d, seq=None, source="wait", say=print):
+def cmd_alert(d, seq=None, source="wait", say=print, step="alert", only=None):
     if _off() or (source == "fleet" and os.environ.get("TEMPO_FLEET_NOTIFY") == "0"):
         return 0
     d = Path(d).resolve()
@@ -1265,8 +1265,9 @@ def cmd_alert(d, seq=None, source="wait", say=print):
         if w["dir"].resolve() == d:  # it is being alerted, so it counts in the queue line
             w["held"] = False
     out = {}
-    send_step(c, "alert", waits, out=out, say=lambda o, t: say(f"alert: {t}"))
     w = wait_info(d, st, now)
+    send_step(c, step, waits, w["age"] if w and step != "alert" else None, only=only, out=out,
+              say=lambda o, t: say(f"alert: {t}"))
     if w and st.get("fleet") and c["kind"] == "question" and hold_limit(c["notify"]):  # a hold can make it late
         cover(c, w["age"], out, note=False)
     cancel_parked(c, say)
@@ -1295,6 +1296,19 @@ def alert(task_dir, seq=None, source="wait"):
     """For tempo_fleet.py: the alert of a task's wait. Never raises."""
     try:
         cmd_alert(task_dir, seq, source, say=lambda *_: None)
+    except Exception:
+        pass
+
+
+def reopened(task_dir, seq):
+    """For tempo_fleet.py: the answer to wait `seq` was not used, so its question is open again. One more send, once per
+    wait, under a step of its own that no ladder step blocks, on each channel that already told of this wait; any other
+    channel gets the alert. Never raises."""
+    try:
+        led = peek(task_dir, read_state(task_dir))
+        told = {ch for per in led.get("steps", {}).values() for ch, e in per.items() if e["state"] in ("sent", "held")}
+        if led.get("seq") == seq and told:
+            cmd_alert(task_dir, seq, "fleet", say=lambda *_: None, step="reopened", only=told)
     except Exception:
         pass
 

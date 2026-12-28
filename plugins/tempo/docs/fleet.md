@@ -84,7 +84,7 @@ At most `limits.max_parallel_tasks` workers (default 3) of one repo (linked work
 
 ### Answers that were not used
 
-A question whose answer the worker did not use comes back as WAITING, with the reason after its `TEMPO WAITING:` line. The fleet watcher prints it once more, and so does a campaign's `NEEDS YOU:` line:
+A question whose answer the worker did not use comes back as WAITING, with the reason after its `TEMPO WAITING:` line. The fleet watcher prints it once more, and so does a campaign's `NEEDS YOU:` line. The channels that alerted you to the question do it once more, one time per question:
 
 | The text | What happened | What to do |
 |---|---|---|

@@ -644,6 +644,30 @@ class Notify(Base):
         tempo_fleet.tell(rec, "WAITING", "the question")
         self.assertEqual((self.pushes(), self.notes()), ([], ""))
 
+    def test_a_question_whose_answer_was_not_used_is_sent_once_more(self):
+        d, rec = self.held_worker(watched=False)
+        self.terminal()
+        for ladder in (False, True):  # True: its 15 minute reminder went out too
+            with self.subTest(ladder=ladder):
+                self.state("wait", d, "--clear")
+                self.state("wait", d, "esc-1.md")
+                before = len(self.pushes())
+                rec = tempo_fleet.tell(tempo_fleet.update("K-1", status="WAITING", notified=None),
+                                       "WAITING", "the question")
+                self.assertEqual(len(self.pushes()), before + 1)
+                if ladder:
+                    tempo_state.change_record("wait", str(d), lambda led: led["steps"].update({"15": led["steps"]["alert"]}))
+                tempo_fleet.wake(rec, "take a", by_you=True)
+                for seconds in (60, 130, 200):
+                    hc = json.loads((self.fake / "hc.json").read_text())
+                    hc["terms"]["t1"]["status"] = "idle"
+                    put(self.fake / "hc.json", json.dumps(hc))
+                    later = time.time() + seconds
+                    with mock.patch.object(tempo_fleet, "now", lambda: later):
+                        tempo_fleet.tick(tempo_fleet.load("K-1"))
+                    self.assertEqual(len(self.pushes()), before + (1 if seconds == 60 else 2), seconds)
+                self.assertEqual(tempo_fleet.load("K-1")["status"], "WAITING")
+
     def test_each_fleet_send_reads_the_settings_again(self):
         # the supervisor lives for hours: a failed read of the settings, or an old one, must not stay
         bad = self.tmp / "notify.yaml"  # the file TEMPO_NOTIFY_FILE names in Base
@@ -1084,6 +1108,26 @@ class Recovery(Faked):
         with mock.patch.object(FakeBackend, "launch", side_effect=tempo_fleet.NotStarted("refused")):
             rec = tempo_fleet.launch(self.record(status="RELAUNCH"))
         self.assertEqual((rec["status"], rec["launching"]), ("STALLED", None))
+
+    def test_words_that_come_in_while_a_failed_launch_is_looked_for_start_the_next_run(self):
+        def look(backend, rec):  # the command had read the record before the launch began
+            if tempo_fleet.load("K-1")["status"] == "STARTING":
+                tempo_fleet.wake({**rec, "terminal": None}, "NEW WORDS")
+            return "none", None
+
+        d = self.task("K-1")
+        for error in (tempo_fleet.NotStarted("refused"), RuntimeError("timed out")):
+            with self.subTest(type(error).__name__):
+                rec = self.record(status="RELAUNCH", task="T-001", task_dir=str(d))
+                with mock.patch.object(FakeBackend, "launch", side_effect=error), \
+                        mock.patch.object(FakeBackend, "look", look), mock.patch.object(tempo_fleet, "tell") as told:
+                    rec = tempo_fleet.launch(rec, "/tempo:resume T-001 OLD")
+                    if rec["launching"]:  # a time-out: looked for until the mark is old
+                        tempo_fleet.update("K-1", launching={**rec["launching"], "at": time.time() - 400})
+                        self.look_at()
+                rec = tempo_fleet.load("K-1")
+                self.assertEqual((rec["status"], rec["pending"], rec["launching"], told.call_count),
+                                 ("RELAUNCH", "/tempo:resume T-001 NEW WORDS", None, 0))
 
     def unrecorded(self, **task):
         d = self.task("K-1")
@@ -5100,6 +5144,14 @@ class DeadWorker(Base):
         self.assertEqual(self.looks(alive, dead, dead), ["RUNNING", "RUNNING", "STALLED"])
         rec = self.command("resume", "K-1", "--", "go on")
         self.assertEqual((rec["status"], rec["pending"]), ("RELAUNCH", "/tempo:resume T-001 go on"))
+
+    def test_words_for_a_dead_worker_are_not_typed_when_the_listing_fails(self):
+        _, alive, dead = self.worker()
+        self.looks(alive, dead, dead)
+        with mock.patch.object(tempo_procs, "snapshot", return_value={}):
+            rec = tempo_fleet.wake(tempo_fleet.load("K-1"), "go; touch x")
+        self.assertEqual((self.hc()["sent"], rec["status"], rec.get("pending")),
+                         ([], "RELAUNCH", "/tempo:resume T-001 go; touch x"))
 
     def test_an_open_question_keeps_a_dead_worker_waiting_and_a_lost_answer_comes_back(self):
         d, alive, dead = self.worker()
